@@ -75,6 +75,24 @@ After later crashes or restarts, missing chunk files cannot prove that no histor
 Without durable proof, an exact-cut request also resyncs.
 Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table_lineage`; every table a 2.0 build creates has it.
 
+### Restore to a WAL archive seal
+
+Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
+Take the backup after the first successful seal with archiving enabled.
+The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
+Starting a new chain requires a new backup for roll-forward.
+
+```sh
+chunkdb_verify --archive /backups/archive
+chunkdb_restore /backups/snapshot /var/lib/chunkdb/restored --archive /backups/archive --seal-ms 1760000000000
+```
+
+Restore rolls each sealed table forward to the revision recorded for it and prints a diagnostic for every busy, fenced or otherwise unsealed table it omits.
+Archive restore refuses a backup that skipped damaged chunks of any table it would restore.
+The diagnostic gives the table's last sealed revision when known and its fence reason when present.
+Point the tools at a complete local copy if you shipped the archive with `--archive-command`.
+The archive path you specify may be a symlink; restore and verification refuse symlinks and reparse points in the archive paths they open below that root.
+
 ## 3. Inspect a backup
 
 Serve a backup without restoring it:
@@ -155,7 +173,7 @@ BACKUP TO 'without-damage' SKIP DAMAGED
 ```
 
 The reply's `skipped` list and the backup's completion record name each chunk left out; `chunkdb_verify` reports each as warning `backup_chunk_skipped`.
-A restore of that backup has no data for those chunks.
+An ordinary restore of that backup has no data for those chunks.
 
 A damaged chunk can keep the server from starting.
 Stop the server and set the chunk aside:
@@ -165,6 +183,7 @@ chunkdb_admin --data-dir /var/lib/chunkdb quarantine --table world --chunk 3 -1
 ```
 
 It moves the chunk's image and WAL into `tables/world/.chunkdb.quarantine/` with a record of them, so the table opens without the chunk.
+Quarantine ends the current WAL archive chain; take a new backup after archiving publishes its first seal on restart.
 The chunk then reads as absent, or as its retained deletion, and takes new writes.
 Each healthy slot and all of its partitions are marked to resync on the next watch without AFTER.
 It refuses a chunk that passes the checks unless you add `--force`.

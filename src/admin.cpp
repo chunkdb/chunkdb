@@ -31,6 +31,7 @@
 #include "shared_file_input.hpp"
 #include "txn_history.hpp"
 #include "txn_intent_format.hpp"
+#include "wal_archive.hpp"
 
 namespace chunkdb {
 
@@ -244,6 +245,8 @@ QuarantinedChunk QuarantineChunk(const std::filesystem::path& data_dir, const st
     if (!std::filesystem::exists(DataDirManifestPath(data_dir)))
         throw std::invalid_argument("the directory " + data_dir.string() + " is not a chunkdb data directory");
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
+    const auto directory = ReadDataDirManifest(data_dir);
+    if (!directory) throw std::runtime_error("data directory manifest disappeared");
     RequireNoPendingTableSwap(data_dir);
     // Admit only a catalog whose ownership allows ordinary table artifacts.
     (void)CommitOwnerBootstrap::AdmitDirectory(data_dir, AccessMode::kReadWrite);
@@ -351,6 +354,10 @@ QuarantinedChunk QuarantineChunk(const std::filesystem::path& data_dir, const st
             /*fsync_directory=*/true, nullptr, nullptr, /*enable_generic_failpoints=*/false);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_QUARANTINE_AFTER_RECORD_ONCE");
     }
+    // Removing a live chunk has no WAL representation. End the chain before
+    // changing any live files, including when resuming a quarantine.
+    if ((directory->features.incompat & kFeatureWalArchive) != 0U)
+        RemoveWalArchiveStaging(data_dir, /*sync_if_missing=*/true);
     // Consumers saw changes of this chunk that its removal takes back.
     result.slots_marked = RequireSlotResync(table_dir, manifest->store_id, dims);
     for (const auto& path : present) {

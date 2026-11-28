@@ -28,8 +28,11 @@
 #include "chunkdb/migration_health.hpp"
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/statement_mutex.hpp"
+#include "chunkdb/wal_archive.hpp"
 
 namespace chunkdb {
+
+class WalArchiver;
 
 struct StoreManifest;
 struct BackupOptions;
@@ -129,6 +132,8 @@ struct CatalogConfig {
     // How often a writer samples the free space and the files of tables
     // with a max_disk_bytes option.
     std::chrono::milliseconds disk_check_interval{1000};
+    // Continuous WAL archiving; a writer only.
+    WalArchiveConfig wal_archive{};
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -348,6 +353,7 @@ class Table : public std::enable_shared_from_this<Table> {
     friend class SlotWatch;
     friend class TableCatalog;
     friend struct FeedSlotTestAccess;
+    friend class WalArchiver;
     friend class FeedSubscription;
     friend struct FeedTestAccess;
     friend struct BackupTestAccess;
@@ -386,6 +392,7 @@ class Table : public std::enable_shared_from_this<Table> {
     void EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& options,
                       bool check_feed_error = false);
     void ReleaseLease() noexcept;
+    [[nodiscard]] std::optional<Lease> TryAcquireForArchive(const char** fence_reason);
     // Snapshot capture drains ordinary admission without detaching the feed,
     // closing the store or changing its maintenance owner.
     class AdmissionPause {
@@ -726,6 +733,11 @@ class TableCatalog {
     // RecoverTable or a restart. `cancelled` ends the waits.
     void SwapTables(std::string_view first, std::string_view second, std::stop_token cancelled = {});
     void SetBackupHookForTests(BackupTestHook* hook) noexcept { backup_hook_.store(hook, std::memory_order_release); }
+    // std::nullopt without WAL archiving.
+    [[nodiscard]] std::optional<WalArchiveStatus> ArchiveStatus() const;
+    // Runs one archive pass now, as the archiver does every interval, and
+    // rethrows its failure.
+    void RunArchivePass();
 
     // Throws DiskFullError while the data directory's file system has fewer
     // than min_free_disk_bytes available, or while `table`, when given, has
@@ -748,9 +760,11 @@ class TableCatalog {
     // Asks the sampler for a sample now, after a change of max_disk_bytes.
     void WakeDiskSampler();
     void RunDiskSampler(std::stop_token stop);
+    friend class WalArchiver;
     [[nodiscard]] std::filesystem::path TablesDir() const;
     [[nodiscard]] BackupResult CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
         const BackupStreamRequest* stream);
+    friend struct WalArchiveTestAccess;
     friend struct BackupTestAccess;
     friend struct FeatureActivationTestAccess;
     [[nodiscard]] std::filesystem::path StagingDir() const;
@@ -898,8 +912,10 @@ class TableCatalog {
     std::mutex disk_sampler_mutex_;
     std::condition_variable_any disk_sampler_cv_;
     bool disk_sample_requested_ = false;
-    // Started last and stopped first by the destructor.
+    // Stops before the catalog closes any store.
     std::jthread disk_sampler_;
+    // The final pass runs after expiry has stopped and before stores close.
+    std::unique_ptr<WalArchiver> archiver_;
 };
 
 }  // namespace chunkdb

@@ -33,6 +33,7 @@ An older binary is not required to open data that uses a newer feature it does n
 
 Upgrade the binary before enabling such a feature.
 Use `ENABLE FEATURE '<name>'` with ADMIN on `*`; activation never clears existing bits.
+Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
 ENABLE FEATURE refuses any other feature while the directory lacks `feature_activation`; every directory a 2.0 build creates has it.
 A durable activation decision finishes during writer startup; read-only opening refuses a pending decision.
 An uncertain activation publication returns OUTCOME_UNKNOWN and fences serving until recovery.
@@ -51,6 +52,7 @@ Later 2.x servers still open valid 2.0 data.
 | `catalog_revision` | Directory: `chunkdb.catalog`, the catalog epoch and revision of WATCH CATALOG. | Before bit `0x80` was enabled. |
 | `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before bit `0x200` was enabled. |
 | `slot_partitions` | Tables: partitioned slot records and per-partition positions (slot header flag `0x4`). | Before bit `0x100` was enabled. |
+| `wal_archive` | Directory: continuous WAL archive chains. | Before bit `0x800` was enabled. |
 
 A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
 A binary with `slot_filters` also needs multi-area slot support to open tables whose [`chunkdb.slots`](STORAGE_FORMAT.md#feed-slots-and-archives) header carries flag `0x2`.
@@ -60,7 +62,7 @@ Use a restore tool that supports that backup's recorded features; restore refuse
 Dropping records or manually clearing masks does not establish a supported rollback.
 In a directory with `commit_groups`, an entry of `tables/` with a table name that is a symlink or junction refuses opening; a directory without the feature still skips it with a warning.
 A directory or standalone store that has no manifest and holds `chunkdb.manifest.tmp.*`, `table.manifest.tmp.*` or `chunkdb.index.tmp.*` files without a creation decision, such as those left by a crash of an earlier build, refuses opening and keeps them; remove them, or the whole directory, to create it again.
-New directories already enable these initial features; an older binary must support their masks to open them.
+New directories enable the baseline features at creation and enable `wal_archive` when explicitly enabled.
 
 Restore records the immediate parent epoch and completed backup cut, preserving committed revision values within a new epoch.
 A parent position continues only when its required prefix survives or a proven exact-fork boundary needs no missing changes.

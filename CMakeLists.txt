@@ -183,6 +183,7 @@ add_library(chunkdb_core STATIC
     src/zrle.cpp
     src/secondary_index.cpp
     src/table_disk_guard.cpp
+    src/wal_archive.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -1231,6 +1232,18 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feed_slots_crash COMMAND chunkdb_feed_slots_crash_test)
     set_tests_properties(feed_slots_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_wal_archive_test tests/wal_archive_tests.cpp)
+    target_link_libraries(chunkdb_wal_archive_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_wal_archive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME wal_archive COMMAND chunkdb_wal_archive_test)
+    set_tests_properties(wal_archive PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_wal_archive_crash_test tests/wal_archive_crash_tests.cpp)
+    target_link_libraries(chunkdb_wal_archive_crash_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_wal_archive_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME wal_archive_crash COMMAND chunkdb_wal_archive_crash_test)
+    set_tests_properties(wal_archive_crash PROPERTIES TIMEOUT 300 LABELS "crash")
+
     add_executable(chunkdb_feed_slots_durability_test tests/feed_slots_durability_tests.cpp)
     target_link_libraries(chunkdb_feed_slots_durability_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_feed_slots_durability_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1449,6 +1462,7 @@ if(CHUNKDB_BUILD_TESTS)
     if(NOT WIN32)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_exporter_test)
     endif()
+    list(APPEND CHUNKDB_TEST_TARGETS chunkdb_wal_archive_test chunkdb_wal_archive_crash_test)
     if(MSVC)
         set(CHUNKDB_TEST_UNDEBUG_OPTION /UNDEBUG)
     else()
@@ -1638,10 +1652,12 @@ if(CHUNKDB_BUILD_TESTS)
     if(NOT WIN32)
         list(APPEND CHUNKDB_CRASH_TESTS expiry_crash)
     endif()
+    list(APPEND CHUNKDB_CRASH_TESTS wal_archive_crash)
 
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_SMOKE_TESTS server_tls_error_queue)
     endif()
+    list(APPEND CHUNKDB_SMOKE_TESTS wal_archive)
     set_tests_properties(${CHUNKDB_SMOKE_TESTS} PROPERTIES LABELS "smoke")
     set_tests_properties(${CHUNKDB_STRESS_TESTS} PROPERTIES LABELS "stress")
     set_tests_properties(${CHUNKDB_CRASH_TESTS} PROPERTIES LABELS "crash")

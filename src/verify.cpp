@@ -45,6 +45,7 @@
 #include "txn_intent_format.hpp"
 #include "shared_file_input.hpp"
 #include "commit_group_coordinator.hpp"
+#include "wal_archive.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1389,6 +1390,131 @@ chunkdb::VerifyCounters chunkdb::VerifyDataDirectory(
         }
     }
     VerifyDataDirectoryImpl(data_dir, &counters, !backup);
+    return counters;
+}
+
+chunkdb::VerifyCounters chunkdb::VerifyWalArchive(const std::filesystem::path& source, std::ostream& out) {
+    ::VerifyCounters counters;
+    counters.out = &out;
+    const auto archive = CanonicalBackupPath(source);
+    for (const auto& name : ListBackupSourceDirectory(archive)) {
+        const auto directory_name = name.string();
+        if (!directory_name.starts_with("directory.")) continue;
+        const auto directory = archive / name;
+        std::map<std::uint64_t, std::filesystem::path> seals;
+        try {
+            for (const auto& file : ListBackupSourceDirectory(directory))
+                if (const auto capture = ParseWalArchiveRecordName(file.string())) seals.emplace(*capture, directory / file);
+        } catch (const std::exception& error) {
+            Report(&counters, true, "wal_archive_directory_invalid", directory, error.what());
+            continue;
+        }
+        std::map<StoreId, std::uint64_t> previous;
+        std::map<std::filesystem::path, WalArchiveFile> files;
+        std::set<std::filesystem::path> metadata;
+        std::map<std::filesystem::path, std::pair<StoreId, std::uint64_t>> manifests;
+        std::map<StoreId, StoreManifest> definitions;
+        for (const auto& [capture, path] : seals) {
+            ++counters.checked;
+            try {
+                const auto seal = ReadWalArchiveRecord(path);
+                const auto prior = previous.find(seal.chain);
+                if (seal.captured_ms != capture || WalArchiveDirectoryDirName(seal.directory) != directory_name ||
+                    (prior != previous.end() && seal.predecessor_ms != prior->second))
+                    throw std::runtime_error("seal identity or predecessor does not match the archive inventory");
+                previous[seal.chain] = capture;
+                if (!seal.users.empty()) {
+                    const auto users = directory / seal.users;
+                    if (!metadata.contains(users)) {
+                        (void)DecodeUsers(ReadWalArchiveMetadata(directory, seal.users, "users", "", kMaxUsersFileBytes));
+                        metadata.insert(users);
+                        ++counters.checked;
+                    }
+                }
+                if (!seal.ledger.empty()) {
+                    const auto ledger = directory / seal.ledger;
+                    if (!metadata.contains(ledger)) {
+                        (void)DecodeMigrationRecords(ReadWalArchiveMetadata(directory, seal.ledger,
+                            "migrations", "", kMaxMigrationRecordsBytes), seal.directory);
+                        metadata.insert(ledger);
+                        ++counters.checked;
+                    }
+                }
+                for (const auto& table : seal.tables) {
+                    if (table.manifest.empty() && table.files.empty()) continue;
+                    const auto parent = archive / WalArchiveTableDirName(table.epoch);
+                    if (!table.manifest.empty()) {
+                        const auto manifest = parent / table.manifest;
+                        auto known = manifests.find(manifest);
+                        if (known == manifests.end()) {
+                            auto decoded = ParseStoreManifest(ReadWalArchiveMetadata(parent, table.manifest,
+                                "table." + std::to_string(table.schema_version), ".manifest", kStoreManifestMaxSize));
+                            known = manifests.emplace(manifest, std::pair{decoded.store_id, decoded.schema.version}).first;
+                            const auto definition = definitions.find(table.epoch);
+                            if (decoded.store_id == table.epoch &&
+                                (definition == definitions.end() || definition->second.schema.version <= decoded.schema.version))
+                                definitions.insert_or_assign(table.epoch, std::move(decoded));
+                            ++counters.checked;
+                        }
+                        if (known->second != std::pair{table.epoch, table.schema_version})
+                            throw std::runtime_error("archive table manifest has the wrong identity: " + manifest.string());
+                    }
+                    for (const auto& file : table.files) {
+                        const auto [it, inserted] = files.try_emplace(parent / file.name, file);
+                        if (!inserted && it->second != file)
+                            throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
+                    }
+                }
+            } catch (const std::exception& error) {
+                Report(&counters, true, "wal_archive_seal_invalid", path, error.what());
+            }
+        }
+        for (const auto& [path, entry] : files) {
+            ++counters.checked;
+            try {
+                const auto input = OpenWalArchiveInventoryFile(path.parent_path(), entry);
+                const auto epoch = *ParseWalArchiveTableDirName(path.parent_path().filename().string());
+                if (entry.name.ends_with(".base")) {
+                    for (const auto dims : {std::uint8_t{2U}, std::uint8_t{3U}}) {
+                        ChunkCoord coord{};
+                        std::uint64_t first = 0U;
+                        if (!ParseArchiveBaseFileName(entry.name, dims, &coord, &first)) continue;
+                        std::vector<std::uint8_t> bytes(ArchiveBaseDescriptorBytes(dims));
+                        if (entry.size != bytes.size()) throw std::runtime_error("invalid archive descriptor length");
+                        input->read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                        if (!*input) throw std::runtime_error("cannot read archive descriptor");
+                        (void)ParseArchiveBaseDescriptor(bytes, dims, epoch, coord, first, kMaxChunkImageFileBytes);
+                        break;
+                    }
+                } else if (entry.name.ends_with(".wal")) {
+                    auto definition = definitions.find(epoch);
+                    if (definition == definitions.end()) {
+                        // Detached epochs can outlive the last seal naming their manifest.
+                        for (const auto& name : ListBackupSourceDirectory(path.parent_path())) {
+                            const auto spelling = name.string();
+                            if (!spelling.starts_with("table.") || !spelling.ends_with(".manifest")) continue;
+                            const auto dot = spelling.find('.', 6U);
+                            if (dot == std::string::npos) continue;
+                            auto decoded = ParseStoreManifest(ReadWalArchiveMetadata(path.parent_path(), spelling,
+                                spelling.substr(0U, dot), ".manifest", kStoreManifestMaxSize));
+                            if (decoded.store_id != epoch) throw std::runtime_error("archive table manifest has the wrong epoch");
+                            if (definition == definitions.end() || definition->second.schema.version <= decoded.schema.version)
+                                definition = definitions.insert_or_assign(epoch, std::move(decoded)).first;
+                        }
+                    }
+                    if (definition == definitions.end()) throw std::runtime_error("archive WAL has no table manifest");
+                    const auto& manifest = definition->second;
+                    const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+                    const auto segment = ParseWalArchiveSegmentName(entry.name, geometry.dims());
+                    if (!segment) throw std::runtime_error("archive WAL name has the wrong dimensions");
+                    const auto range = InspectWalStream(*input, entry.size, geometry, segment->coord, epoch, manifest.features);
+                    if (range.first != segment->first || range.last != segment->last)
+                        throw std::runtime_error("archive WAL range differs from its name");
+                }
+            }
+            catch (const std::exception& error) { Report(&counters, true, "wal_archive_file_invalid", path, error.what()); }
+        }
+    }
     return counters;
 }
 

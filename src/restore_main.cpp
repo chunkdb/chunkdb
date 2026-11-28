@@ -3,8 +3,10 @@
 //   chunkdb_restore <backup> <data-dir>
 //   chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]
 //                   [--allow-split] <backup> <data-dir>
+//   chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>
 
 #include <charconv>
+#include <cstdint>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -17,9 +19,10 @@
 namespace {
 
 constexpr const char* kUsage =
-    "Usage: chunkdb_restore <backup> <data-dir>\n"
+    "Usage: chunkdb_restore <backup-directory-or-stream> <data-dir>\n"
     "       chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]\n"
     "                       [--allow-split] <backup> <data-dir>\n"
+    "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>\n"
     "  Without --table, restores the whole backup into an absent or empty <data-dir>.\n"
     "  With --table, adds that table of the backup to <data-dir>, an existing data directory or a new one,\n"
     "  as a new table named <name> (default <table>); the server must be stopped.\n"
@@ -38,6 +41,8 @@ struct Arguments {
     std::string name;
     std::optional<chunkdb::ChunkAreaSelector> area;
     bool allow_split = false;
+    std::string archive;
+    std::optional<std::uint64_t> captured_ms;
     std::vector<std::string> positional;
 };
 
@@ -69,6 +74,16 @@ Arguments Parse(const std::vector<std::string>& args) {
             parsed.area = area;
         } else if (arg == "--allow-split") {
             parsed.allow_split = true;
+        } else if (arg == "--archive" && parsed.archive.empty() && i + 1 < args.size()) {
+            parsed.archive = args[++i];
+            if (parsed.archive.empty()) throw std::invalid_argument("--archive needs a path");
+        } else if (arg == "--seal-ms" && !parsed.captured_ms && i + 1 < args.size()) {
+            const auto& stamp = args[++i];
+            std::uint64_t value = 0;
+            const auto [end, error] = std::from_chars(stamp.data(), stamp.data() + stamp.size(), value);
+            if (error != std::errc{} || end != stamp.data() + stamp.size() || value == 0U)
+                throw std::invalid_argument("invalid seal capture timestamp");
+            parsed.captured_ms = value;
         } else if (arg.starts_with("--")) {
             throw std::invalid_argument("unknown or incomplete option " + arg);
         } else {
@@ -76,6 +91,11 @@ Arguments Parse(const std::vector<std::string>& args) {
         }
     }
     if (parsed.positional.size() != 2U) throw std::invalid_argument("give a backup and a data directory");
+    const bool has_archive = !parsed.archive.empty();
+    if (has_archive != parsed.captured_ms.has_value())
+        throw std::invalid_argument("--archive and --seal-ms must be used together");
+    if (parsed.captured_ms && (!parsed.table.empty() || !parsed.name.empty() || parsed.area || parsed.allow_split))
+        throw std::invalid_argument("archive restore cannot be combined with table or area restore");
     if (parsed.table.empty() && (!parsed.name.empty() || parsed.area || parsed.allow_split))
         throw std::invalid_argument("--as, --area and --allow-split need --table");
     if (parsed.name.empty()) parsed.name = parsed.table;
@@ -128,7 +148,13 @@ int main(int argc, char** argv) {
     }
     try {
         if (!arguments.table.empty()) return RestoreTable(arguments);
-        chunkdb::RestoreBackup(arguments.positional[0], arguments.positional[1]);
+        if (arguments.captured_ms) {
+            for (const auto& diagnosis : chunkdb::RestoreArchiveSeal(arguments.positional[0], arguments.positional[1],
+                     arguments.archive, *arguments.captured_ms))
+                std::cerr << "chunkdb_restore: " << diagnosis << '\n';
+        } else {
+            chunkdb::RestoreBackup(arguments.positional[0], arguments.positional[1]);
+        }
     } catch (const chunkdb::BackupPublicationUnknownError& error) {
         std::cerr << "chunkdb_restore: " << error.what() << '\n';
         return 3;
