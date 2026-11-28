@@ -26,6 +26,7 @@
 #include "login_helpers.hpp"
 #include "../src/chunk_store_internal.hpp"
 #include "../src/feed_slot_records.hpp"
+#include "../src/populated_index_format.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/statement_control.hpp"
@@ -1115,8 +1116,7 @@ void TestTableStatsFileBytes() {
     const auto table = f.catalog->Require("plain");
     const auto root = f.dir.path() / "tables" / "plain";
     const auto geometry = table->geometry();
-    // Make a retained deletion in a different shard so both kinds of index
-    // file exist before the slot starts retaining WALs.
+    // Make a retained deletion in a different shard from the live count.
     {
         auto lease = table->Acquire();
         auto& store = lease->store();
@@ -1143,7 +1143,10 @@ void TestTableStatsFileBytes() {
     const auto wals = fs::file_size(live_wal);
     const auto archives = fs::file_size(archive / (base + "-" + revision + ".wal")) +
         fs::file_size(archive / (base + ".chk")) + fs::file_size(archive / (base + ".base"));
-    const auto indexes = fs::file_size(root / "chunkdb.index") + fs::file_size(root / "L_0_1" / "chunkdb.index");
+    const auto live_count = chunkdb::ChunkCountPath(root, geometry, {0, 0});
+    assert(fs::is_regular_file(live_count));
+    const auto indexes = fs::file_size(root / "chunkdb.index") + fs::file_size(root / "L_0_1" / "chunkdb.index") +
+        fs::file_size(live_count);
     const auto check_buckets = [&](const std::string& stats) {
         assert(MapInteger(stats, "image_bytes") == images);
         assert(MapInteger(stats, "wal_bytes") == wals);

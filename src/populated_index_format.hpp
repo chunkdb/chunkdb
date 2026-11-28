@@ -2,12 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <istream>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -32,6 +34,13 @@ struct ChunkIndexRecord {
     // Legacy live records omit the count. Deleted and forget records imply zero.
     std::optional<std::uint32_t> present_blocks = std::nullopt;
 };
+
+inline constexpr std::string_view kChunkCountExtension = ".count";
+[[nodiscard]] std::filesystem::path ChunkCountPath(const std::filesystem::path& root,
+    const Geometry& geometry, const ChunkCoord& coord);
+[[nodiscard]] bool ParseChunkCountPath(const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* coord);
+[[nodiscard]] ChunkIndexRecord ReadChunkCountRecord(const std::filesystem::path& path,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeChunkIndexHeader(const ChunkIndexHeader& header);
 [[nodiscard]] ChunkIndexHeader ParseChunkIndexHeader(

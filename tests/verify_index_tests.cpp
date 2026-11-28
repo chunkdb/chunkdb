@@ -349,6 +349,21 @@ void PresentBlockCountMatchesArtifact() {
         count(11U, 0U); fixture.Check();
         count(11U, 1U); fixture.Check(true, "index_present_blocks_mismatch");
         count(9U, 1U); fixture.Check();
+
+        // The old first-shard crash left a complete log outside the inventory.
+        count(10U, 1U);
+        fixture.Inventory({});
+        fixture.Check(false, "index_log_unlisted");
+        const auto orphan = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 2U);
+        Save(fixture.Log(coord), orphan);
+        fixture.Check(true, "index_present_blocks_mismatch");
+
+        std::filesystem::remove(fixture.Log(coord));
+        const auto sidecar = ChunkCountPath(fixture.root, fixture.geometry, coord);
+        Save(sidecar, fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 1U));
+        fixture.Check();
+        Save(sidecar, orphan);
+        fixture.Check(true, "index_present_blocks_mismatch");
     }
 }
 

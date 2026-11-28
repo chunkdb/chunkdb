@@ -171,7 +171,7 @@ Read-only mode encodes an unknown frontier as null; read-write mode returns an u
 DESCRIBE of a fenced table adds `fenced` with its reason and encodes its frontier as null.
 The frontier includes terminal reservation gaps but never crosses an unfinished producer.
 
-SHOW TABLE STATS returns a map that includes `present_blocks` as an unsigned integer. It counts present block positions across the table, including present blocks with zero or NULL values. See [Table stats](reference/CHUNKS.md#table-stats) for the other fields.
+SHOW TABLE STATS returns a map that includes `present_blocks` as an unsigned integer. It counts present block positions across the table, including present blocks with zero or NULL values. Each transaction changes the count as a unit. See [Table stats](reference/CHUNKS.md#table-stats) for the other fields.
 
 | GET clauses | Encoded value |
 | --- | --- |

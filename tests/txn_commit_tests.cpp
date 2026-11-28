@@ -3,6 +3,7 @@
 // repair failure, the commit record, recovery of intents and how read-only
 // processes and chunkdb_verify see them.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -29,6 +30,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_test_utils.hpp"
 #include "checkpoint.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "txn_history.hpp"
 #include "store_manifest.hpp"
 #include "txn_test_utils.hpp"
@@ -59,6 +61,50 @@ constexpr ChunkCoord kA{0, 0};
 constexpr ChunkCoord kB{1, 0};
 constexpr ChunkCoord kC{2, 0};
 constexpr ChunkCoord kD{3, 0};
+
+void TestTransactionPublishesBlockTotalTogether() {
+    ScopedTempDir dir("chunkdb-txn-present-block-total");
+    ChunkStore store(Config(dir.path(), chunkdb::DurabilityMode::kFsyncWal));
+    WriteCounter(store, kA, 1);
+    WriteCounter(store, kB, 2);
+    assert(store.CoordinateStats().present_blocks == 2U);
+
+    struct Pause final : chunkdb::CoordinatePublicationTestHook {
+        std::promise<void> reached;
+        std::shared_future<void> resume;
+        void AfterPopulationChange(const ChunkCoord& coord) noexcept override {
+            assert(coord == kA);
+            reached.set_value();
+            resume.wait();
+        }
+    } pause;
+    std::promise<void> resume;
+    pause.resume = resume.get_future().share();
+    auto reached = pause.reached.get_future();
+    chunkdb::SetCoordinatePublicationTestHook(&pause);
+    auto commit = std::async(std::launch::async, [&] {
+        auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+        auto first = store.ReadChunkStateAt(*snapshot, kA.x, kA.y);
+        std::fill(first.payload.begin(), first.payload.end(), 0U);
+        chunkdb::SetBlockPresent(&first.presence_bitmap, 0U, false);
+        auto second = store.ReadChunkStateAt(*snapshot, kB.x, kB.y);
+        chunkdb::SetBlockPresent(&second.presence_bitmap, 1U, true);
+        return store.CommitTransaction(*snapshot, {}, {{.coord = kA, .state = std::move(first)},
+            {.coord = kB, .state = std::move(second)}});
+    });
+    assert(reached.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    const auto during = store.CoordinateStats().present_blocks;
+    resume.set_value();
+    assert(commit.get() != 0U);
+    chunkdb::SetCoordinatePublicationTestHook(nullptr);
+    assert(during == 2U && store.CoordinateStats().present_blocks == 2U);
+
+    auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+    auto third = store.ReadChunkStateAt(*snapshot, kC.x, kC.y);
+    SetCounter(&third, 3);
+    assert(store.CommitTransaction(*snapshot, {}, {{.coord = kC, .state = std::move(third)}}) != 0U);
+    assert(store.CoordinateStats().present_blocks == 3U);
+}
 
 std::uintmax_t FileSizeOr(const std::filesystem::path& path, std::uintmax_t absent) {
     std::error_code ec;
@@ -652,7 +698,11 @@ void TestRelaxedCommitSetsDurabilityFloor() {
                 assert(!std::filesystem::exists(WalOf(store, coord)));
                 return syncs;
             };
-            // Before the commit a relaxed checkpoint syncs nothing.
+            WriteCounter(store, kA, 2);
+            WriteCounter(store, kC, 2);
+            store.CheckpointForTests(kA.x, kA.y);
+            store.CheckpointForTests(kC.x, kC.y);
+            // Both measured checkpoints keep their already saved counts.
             WriteCounter(store, kC, 1);
             assert(checkpoint_dir_syncs(kC) == 0U);
 
@@ -667,7 +717,6 @@ void TestRelaxedCommitSetsDurabilityFloor() {
         assert(store.CommitTransaction(*snapshot, {}, Writes(store, *snapshot, {{kA, 7}})) > 0U);
     });
     run("chunkdb-txn-commit-relaxed-floor-cas", [](ChunkStore& store) {
-        WriteCounter(store, kA, 1);
         auto state = store.ReadChunkState(kA.x, kA.y);
         SetCounter(&state, 7);
         assert(store.CasChunkStateBytes(kA.x, kA.y, state.version, state.payload, state.presence_bitmap).ok);
@@ -1032,6 +1081,7 @@ int main(int argc, char** argv) {
     TestIntentsOnDisk();
     TestRelaxedBoundaryMakesImageDurable();
     TestRelaxedCommitSetsDurabilityFloor();
+    TestTransactionPublishesBlockTotalTogether();
     TestFewWalStreams();
     TestFailureAfterCommitPoint();
     return 0;

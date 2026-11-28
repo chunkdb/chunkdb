@@ -48,8 +48,10 @@ struct ChunkCoordinateNode {
     std::atomic<bool> populated{false};
     std::atomic<std::uint32_t> present_blocks{0U};
     // Serialized by this coordinate's checkpoint file ownership.
+    std::uint64_t retained_log_live_revision = 0U;
     std::uint64_t checkpoint_count_revision = 0U;
     std::uint32_t checkpoint_blocks = 0U;
+    bool has_count_file = false;
     // The owning index mutex protects this independently checked boundary.
     std::optional<ChunkIndexRecord> retained_empty;
     // Set and moved under the owning index mutex; a writer reads it after
@@ -69,7 +71,9 @@ class CoordinateReservation {
     CoordinateReservation(CoordinateReservation&& other) noexcept;
     CoordinateReservation& operator=(CoordinateReservation&& other) noexcept;
     ~CoordinateReservation();
-    void Publish(bool populated, std::uint64_t revision, std::size_t before, std::size_t after) noexcept;
+    // A transaction accumulates deltas while it publishes member identities.
+    void Publish(bool populated, std::uint64_t revision, std::size_t before, std::size_t after,
+        std::int64_t* transaction_delta = nullptr) noexcept;
 
   private:
     friend class ChunkCoordinateIndex;
@@ -107,6 +111,8 @@ class ChunkCoordinateIndex {
     // Admission is read-only; repairs start only after all other structures pass.
     void CompleteRecovery();
     void AdmitUnlistedLog(const LargeChunkCoord& coord);
+    void AdmitCount(const std::filesystem::path& path, const ChunkCoord& coord);
+    void AdmitCountTemporary(std::filesystem::path path);
     // Candidate construction only; no request may use this owner yet.
     void ObserveRecovered(const ChunkCoord& coord, const ChunkState& state);
     void ObserveRecoveredIdentity(const RecoveredCoordinateIdentity& state);
@@ -140,6 +146,8 @@ class ChunkCoordinateIndex {
     [[nodiscard]] std::uint64_t tombstone_count() const;
     [[nodiscard]] std::uint64_t populated_count() const;
     [[nodiscard]] StoreCoordinateStats stats() const;
+    // A transaction calls this once after publishing all its members.
+    void PublishPresentBlockDelta(std::int64_t delta) noexcept;
     // The caller owns the coordinate's checkpoint files and has published
     // the image identified by the record.
     void PublishCheckpointCount(ChunkCoordinateNode& node, const ChunkIndexRecord& record);
@@ -175,7 +183,7 @@ class ChunkCoordinateIndex {
         std::size_t budget, ChunkCoord& resume, const ChunkCoord* until, Visit&& visit) const;
     void ReleaseReservation(CoordinateReservation& reservation) noexcept;
     void PublishReservation(CoordinateReservation& reservation, bool populated, std::uint64_t revision,
-        std::size_t before, std::size_t after) noexcept;
+        std::size_t before, std::size_t after, std::int64_t* transaction_delta) noexcept;
     // Requires publication_mutex_.
     void AppendRecord(const ChunkIndexRecord& record);
     void PublishInventory(const IndexInventoryHeader& header, std::span<const IndexInventoryEntry> entries);
@@ -202,7 +210,10 @@ class ChunkCoordinateIndex {
     std::map<LargeChunkCoord, Shard> shards_;
     std::map<LargeChunkCoord, Shard> unlisted_;
     std::map<ChunkCoord, ChunkIndexRecord> recovered_live_hints_;
+    std::map<ChunkCoord, ChunkIndexRecord> recovered_count_records_;
+    std::vector<std::filesystem::path> count_temporaries_;
     std::uint64_t maximum_recovered_revision_ = 0U;
+    std::atomic<std::uint64_t> present_blocks_{0U};
     std::atomic<std::uint64_t> deletion_floor_{0U};
     std::atomic<bool> failed_{false};
     std::atomic<std::uint64_t> inventory_generation_{0U};

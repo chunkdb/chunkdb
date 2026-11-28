@@ -602,6 +602,12 @@ struct FileUsage {
             usage.index_bytes += size;
         else if (place == Place::kLarge) {
             const auto extension = file.extension();
+            if (extension == kChunkCountExtension) {
+                ChunkCoord coord;
+                if (ascii(file.stem()) && ParseChunkCountPath(file.lexically_relative(root), geometry, &coord))
+                    usage.index_bytes += size;
+                return;
+            }
             if (extension != ".chk" && extension != ".wal") return;
             ChunkCoord coord;
             if (!ascii(file.stem()) || !ParseChunkFilePath(file.lexically_relative(root), geometry, &coord)) return;

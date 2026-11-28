@@ -80,8 +80,26 @@ std::vector<ChunkCoord> ChunkStore::AdmitCoordinateArtifacts(ChunkCoordinateInde
                 index.AdmitUnlistedLog(large);
                 continue;
             }
-            if (path.extension() != ".wal" && path.extension() != ".chk") continue;
             ChunkCoord coord;
+            if (path.extension() == kChunkCountExtension) {
+                if (access_mode_ != AccessMode::kReadOnly) {
+                    if (!ParseChunkCountPath(path.lexically_relative(data_dir_), geometry_, &coord))
+                        throw std::runtime_error("coordinate count has noncanonical placement: " + path.string());
+                    RequirePlainPath(path, false);
+                    index.AdmitCount(path, coord);
+                }
+                continue;
+            }
+            if (access_mode_ != AccessMode::kReadOnly) {
+                const auto temp = file_name.find(".count.tmp.");
+                if (temp != std::string::npos && ParseChunkCountPath(
+                    (path.parent_path() / file_name.substr(0U, temp + kChunkCountExtension.size())).lexically_relative(data_dir_),
+                    geometry_, &coord)) {
+                    RequirePlainPath(path, false);
+                    index.AdmitCountTemporary(path);
+                }
+            }
+            if (path.extension() != ".wal" && path.extension() != ".chk") continue;
             if (!ParseChunkFilePath(path.lexically_relative(data_dir_), geometry_, &coord))
                 throw std::runtime_error("coordinate artifact has noncanonical placement: " + path.string());
             if (!AdmitCoordinateArtifact(path, coord)) continue;

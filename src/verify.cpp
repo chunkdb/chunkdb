@@ -180,7 +180,7 @@ struct CheckedIndex {
     chunkdb::IndexInventoryHeader inventory;
     std::map<chunkdb::ChunkCoord, chunkdb::ChunkIndexRecord> retained;
     std::map<chunkdb::ChunkCoord, chunkdb::ChunkIndexRecord> unpublished;
-    std::map<chunkdb::ChunkCoord, chunkdb::ChunkIndexRecord> counted;
+    std::multimap<chunkdb::ChunkCoord, chunkdb::ChunkIndexRecord> counted;
     std::map<chunkdb::ChunkCoord, Artifact> artifacts;
     std::map<chunkdb::ChunkCoord, std::uint64_t> wal_cuts;
 };
@@ -257,7 +257,7 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
         for (const auto& [coord, record] : checked.latest) {
             (void)geometry.LayoutAt(record.schema_version);
             ObserveRevision(counters, record.revision);
-            if (listed && record.present_blocks) result.counted.emplace(coord, record);
+            if (record.present_blocks) result.counted.emplace(coord, record);
         }
         for (const auto& [coord, boundary] : checked.empty_boundaries) {
             ObserveRevision(counters, boundary.revision);
@@ -285,11 +285,21 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
         chunkdb::LargeChunkCoord large{};
         if (!chunkdb::ParseLargeChunkName(directory.path().filename().string(), geometry.dims(), &large)) continue;
         RequirePlain(directory.path(), true);
-        if (entries.contains(large)) continue;
         const auto log = directory.path() / chunkdb::kChunkIndexFileName;
-        if (!std::filesystem::exists(log)) continue;
-        read_log(log, large, {}, false);
-        Report(counters, false, "index_log_unlisted", log, "requires writer admission before authorizing collection");
+        if (!entries.contains(large) && std::filesystem::exists(log)) {
+            read_log(log, large, {}, false);
+            Report(counters, false, "index_log_unlisted", log, "requires writer admission before authorizing collection");
+        }
+        for (const auto& file : chunkdb::backup_detail::DirectoryEntries(directory.path())) {
+            if (file.path().extension() != chunkdb::kChunkCountExtension) continue;
+            ++counters->checked;
+            chunkdb::ChunkCoord coord;
+            if (!chunkdb::ParseChunkCountPath(file.path().lexically_relative(root), geometry, &coord))
+                throw std::runtime_error("coordinate count has noncanonical placement: " + file.path().string());
+            RequirePlain(file.path());
+            const auto record = chunkdb::ReadChunkCountRecord(file.path(), geometry, manifest.store_id, coord);
+            result.counted.emplace(coord, record);
+        }
     }
     if (result.inventory.compaction_pending)
         Report(counters, false, "index_compaction_pending", path, "requires writer recovery; no files were changed");
@@ -362,14 +372,17 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
     std::uint64_t revision = 0U, time = 0U, schema = 0U;
     const auto check_count = [&](const std::filesystem::path& artifact) {
         if (!index) return;
-        const auto record = index->counted.find(coord);
-        if (record == index->counted.end() || record->second.revision != revision) return;
-        const auto count = chunkdb::PresentBlockCount(presence);
-        if (record->second.commit_time_ms != time || *record->second.present_blocks != count)
-            Report(counters, true, "index_present_blocks_mismatch", artifact,
-                "revision=" + std::to_string(revision) + " index=" + std::to_string(*record->second.present_blocks) +
-                " chunk=" + std::to_string(count) + " index_time=" + std::to_string(record->second.commit_time_ms) +
-                " chunk_time=" + std::to_string(time));
+        const auto [first, last] = index->counted.equal_range(coord);
+        for (auto at = first; at != last; ++at) {
+            const auto& record = at->second;
+            if (record.revision != revision) continue;
+            const auto count = chunkdb::PresentBlockCount(presence);
+            if (record.commit_time_ms != time || *record.present_blocks != count)
+                Report(counters, true, "index_present_blocks_mismatch", artifact,
+                    "revision=" + std::to_string(revision) + " index=" + std::to_string(*record.present_blocks) +
+                    " chunk=" + std::to_string(count) + " index_time=" + std::to_string(record.commit_time_ms) +
+                    " chunk_time=" + std::to_string(time));
+        }
     };
     if (std::filesystem::exists(image_path)) {
         ++counters->checked;
@@ -935,6 +948,8 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                 }
                 if (checked_coords.insert(coord).second)
                     VerifyChunkArtifacts(data_dir, geometry, *store_manifest, coord, index ? &*index : nullptr, counters);
+            } else if (ext == chunkdb::kChunkCountExtension) {
+                // Verified with the shard's coordinate index.
             } else if (file_name == chunkdb::kChunkIndexFileName || file_name == std::string(chunkdb::kChunkIndexFileName) + ".compact") {
                 if (file_name.ends_with(".compact") && index && !index->inventory.compaction_pending)
                     Report(counters, false, "index_compaction_staging_unpublished", file.path(), "no pending inventory decision");

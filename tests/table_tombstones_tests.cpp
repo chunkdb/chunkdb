@@ -8,6 +8,7 @@
 #include <iostream>
 #include <new>
 #include <sstream>
+#include <system_error>
 #include <tuple>
 
 #include "checkpoint.hpp"
@@ -408,17 +409,8 @@ void CrashCollection(const char* executable) {
 }
 
 ChunkIndexRecord PublishedCountRecord(ChunkStore& store, const ChunkCoord& coord) {
-    const auto large = store.geometry().ChunkToLarge(coord);
-    const auto inventory_path = store.data_dir() / kChunkIndexFileName;
-    const auto log_path = LargeChunkDirectory(store.data_dir(), large, store.geometry().dims()) / kChunkIndexFileName;
-    std::ifstream inventory(inventory_path, std::ios::binary);
-    std::uint64_t committed_bytes = 0U;
-    (void)ReadIndexInventory(inventory, std::filesystem::file_size(inventory_path), store.geometry(), store.store_id(),
-        [&](const auto& entry) { if (entry.coord == large) committed_bytes = entry.committed_bytes; });
-    assert(committed_bytes != 0U);
-    std::ifstream log(log_path, std::ios::binary);
-    return ReadChunkIndexLog(log, std::filesystem::file_size(log_path), store.geometry(), store.store_id(),
-        large, committed_bytes).latest.at(coord);
+    return ReadChunkCountRecord(ChunkCountPath(store.data_dir(), store.geometry(), coord),
+        store.geometry(), store.store_id(), coord);
 }
 
 void LegacyLiveCountIsRebuilt() {
@@ -437,13 +429,45 @@ void LegacyLiveCountIsRebuilt() {
         auto bytes = SerializeChunkIndexHeader({store.store_id(), store.geometry().dims(), {}});
         const auto legacy = SerializeChunkIndexRecord(record, store.geometry(), {});
         bytes.insert(bytes.end(), legacy.begin(), legacy.end());
+        assert(std::filesystem::remove(ChunkCountPath(store.data_dir(), store.geometry(), {})));
+        // Older builds left this log unlisted if they crashed before the inventory decision.
         AtomicWrite(path, bytes, true, true);
     }
     TableCatalog reopened(config);
     auto lease = reopened.Require("t")->Acquire();
     auto& store = lease->store();
-    assert(!PublishedCountRecord(store, {}).present_blocks);
+    assert(!std::filesystem::exists(ChunkCountPath(store.data_dir(), store.geometry(), {})));
     assert(store.CoordinateStats().present_blocks == 1U && store.ApproxLoadedChunkCount() == 0U);
+    const auto revision = store.GetChunkVersion(0, 0);
+    store.CheckpointForTests(0, 0);
+    const auto upgraded = PublishedCountRecord(store, {});
+    assert(upgraded.revision == revision && upgraded.present_blocks == 1U);
+}
+
+void CountPublicationEnospcKeepsWriterUsable() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-count-enospc");
+    TableCatalog catalog(CollectionConfig(directory.path(), "fsync"));
+    auto lease = catalog.Create("t", {2U, 2U, 2U, 2U, 8U}, catalog.default_options())->Acquire();
+    auto& store = lease->store();
+    store.SetBlockBits(0, 0, "00000001");
+    constexpr auto point = "CHUNKDB_FAILPOINT_COUNT_BEFORE_REPLACE_ENOSPC_ONCE";
+#ifdef _WIN32
+    assert(_putenv_s(point, "1") == 0);
+#else
+    assert(setenv(point, "1", 1) == 0);
+#endif
+    bool full = false;
+    try { store.CheckpointForTests(0, 0); }
+    catch (const std::system_error& error) { full = error.code() == std::errc::no_space_on_device; }
+    assert(full);
+    assert(std::filesystem::is_regular_file(ChunkDataPath(store.data_dir(), store.geometry(), {})));
+    assert(std::filesystem::is_regular_file(ChunkWalPath(store.data_dir(), store.geometry(), {})));
+    assert(!std::filesystem::exists(ChunkCountPath(store.data_dir(), store.geometry(), {})));
+    store.SetBlockBits(4, 0, "00000010");
+    assert(store.CoordinateStats().present_blocks == 2U);
+    store.CheckpointForTests(0, 0);
+    assert(PublishedCountRecord(store, {}).present_blocks == 1U);
 }
 
 int CrashDuringCountCheckpoint(const std::filesystem::path& root, const char* point) {
@@ -463,7 +487,9 @@ int CrashDuringCountCheckpoint(const std::filesystem::path& root, const char* po
 
 void CrashCheckpointCount(const char* executable) {
     if (!kFailpointsCompiled) return;
-    for (const auto* point : {"wal-only", kCollectionPoints[0], kCollectionPoints[1]}) {
+    constexpr auto after = "CHUNKDB_FAILPOINT_CRASH_COUNT_AFTER_PUBLISH_ONCE";
+    for (const bool first : {false, true}) for (const auto* point : {"wal-only",
+        "CHUNKDB_FAILPOINT_CRASH_COUNT_BEFORE_REPLACE_ONCE", after}) {
         test::ScopedTempDir directory("chunkdb-count-checkpoint-crash");
         const auto root = std::filesystem::canonical(directory.path());
         const auto config = CollectionConfig(root, "fsync");
@@ -471,9 +497,11 @@ void CrashCheckpointCount(const char* executable) {
             TableCatalog catalog(config);
             auto lease = catalog.Create("t", {2U, 2U, 2U, 2U, 8U}, catalog.default_options())->Acquire();
             auto& store = lease->store();
-            store.SetBlockBits(0, 0, "00000001");
-            store.CheckpointForTests(0, 0);
-            assert(PublishedCountRecord(store, {}).present_blocks == 1U);
+            if (!first) {
+                store.SetBlockBits(0, 0, "00000001");
+                store.CheckpointForTests(0, 0);
+                assert(PublishedCountRecord(store, {}).present_blocks == 1U);
+            }
         }
         const auto command = Quote(std::filesystem::absolute(executable).string()) + " --count-crash " +
             Quote(root.string()) + " " + Quote(point);
@@ -486,16 +514,20 @@ void CrashCheckpointCount(const char* executable) {
         TableCatalog reopened(config);
         auto lease = reopened.Require("t")->Acquire();
         auto& store = lease->store();
-        assert(store.CoordinateStats().present_blocks == 2U && store.ApproxLoadedChunkCount() == 0U);
-        const bool published = std::string_view(point) == kCollectionPoints[1];
-        assert(PublishedCountRecord(store, {}).present_blocks == (published ? 2U : 1U));
+        const auto expected = first ? 1U : 2U;
+        assert(store.CoordinateStats().present_blocks == expected && store.ApproxLoadedChunkCount() == 0U);
+        const bool published = std::string_view(point) == after;
+        const auto count_path = ChunkCountPath(store.data_dir(), store.geometry(), {});
+        assert(std::filesystem::is_regular_file(count_path) == (published || !first));
+        if (published || !first) assert(PublishedCountRecord(store, {}).present_blocks == (published ? expected : 1U));
+        for (const auto& entry : std::filesystem::directory_iterator(count_path.parent_path()))
+            assert(!entry.path().filename().string().starts_with("C_0_0.count.tmp."));
         store.CheckpointForTests(0, 0);
-        assert(PublishedCountRecord(store, {}).present_blocks == 2U);
-        const auto log_path = LargeChunkDirectory(store.data_dir(), {}, store.geometry().dims()) / kChunkIndexFileName;
-        const auto counted_log = LoadFile(log_path);
+        assert(PublishedCountRecord(store, {}).present_blocks == expected);
+        const auto count_bytes = LoadFile(count_path);
         store.SetBlockBits(1, 0, "00000100");
         store.CheckpointForTests(0, 0);
-        assert(LoadFile(log_path) == counted_log);
+        assert(LoadFile(count_path) == count_bytes);
     }
 }
 }
@@ -576,7 +608,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 4 && std::string_view(argv[1]) == "--count-crash") return CrashDuringCountCheckpoint(argv[2], argv[3]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash-children") {
-        CrashRequiredResurrection(argv[0]); CrashCollection(argv[0]); CrashCheckpointCount(argv[0]); return 0;
+        CrashRequiredResurrection(argv[0]); CrashCollection(argv[0]); CrashCheckpointCount(argv[0]);
+        CountPublicationEnospcKeepsWriterUsable(); return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--required-replay") { RequiredResurrectionSurvivesCompaction(); return 0; }
     if (argc == 1) { CompactionReopensAndReportsHistoryFloor(); CompactionFailureFencesUntilRecovery(); }

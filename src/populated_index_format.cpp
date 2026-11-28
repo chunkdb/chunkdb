@@ -7,6 +7,8 @@
 #include <stdexcept>
 
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "shared_file_input.hpp"
 
 namespace chunkdb {
 namespace {
@@ -158,6 +160,38 @@ void AddRecord(CheckedChunkIndexLog* log, const ChunkIndexRecord& record) {
 }
 
 }  // namespace
+
+std::filesystem::path ChunkCountPath(const std::filesystem::path& root, const Geometry& geometry, const ChunkCoord& coord) {
+    auto path = ChunkDataPath(root, geometry, coord);
+    path.replace_extension(kChunkCountExtension);
+    return path;
+}
+
+bool ParseChunkCountPath(const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* out) {
+    ChunkCoord coord;
+    if (!out || !ParseChunkFileStem(relative.stem().string(), geometry.dims(), &coord) ||
+        relative != ChunkCountPath({}, geometry, coord)) return false;
+    *out = coord;
+    return true;
+}
+
+ChunkIndexRecord ReadChunkCountRecord(const std::filesystem::path& path,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
+    SharedFileInput input(path);
+    if (!input) throw std::runtime_error("missing or unreadable coordinate count " + path.string());
+    std::array<std::uint8_t, 60U> buffer{};
+    const auto large = geometry.ChunkToLarge(coord);
+    const auto header = std::span(buffer).first(28U + 8U * geometry.dims());
+    ReadExact(input, header);
+    (void)ParseChunkIndexHeader(header, geometry, table_id, large);
+    const auto bytes = std::span(buffer).first(36U + 8U * geometry.dims());
+    ReadExact(input, bytes);
+    const auto record = ParseChunkIndexRecord(bytes, geometry, large);
+    RequireEnd(input);
+    if (record.coord != coord || !record.present_blocks || record.schema_version > geometry.layout().schema().version)
+        throw std::invalid_argument("coordinate count record does not match its chunk");
+    return record;
+}
 
 std::vector<std::uint8_t> SerializeChunkIndexHeader(const ChunkIndexHeader& header) {
     RequireLargeCoord(header.large_coord, header.dims);

@@ -57,6 +57,7 @@ chunkdb_server --data-dir /var/lib/chunkdb/restored
 
 Verification checks inventory, checksums, table cuts, and storage integrity without modifying the backup.
 The backup includes both column domains, coordinate-index boundaries, retained tombstones, and their deletion floors.
+The restored table rebuilds present-block counts from the backed-up images and WAL. The per-chunk count files are derived from that state and are omitted from the backup.
 Restore needs an absent or empty destination outside the backup directory.
 Stop any server intended to use that destination first.
 A server started without `--read-only` refuses a backup directory.

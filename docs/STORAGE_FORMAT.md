@@ -543,14 +543,14 @@ Replacement fields are nonzero only for a pending compaction decision.
 Each listed `L_<coordinates>/chunkdb.index` starts with `CKIX`, format tag `1:u16`, dimensions `u8`, zero `u8`, table identity, active large coordinates, and CRC32.
 Records contain total length `u32`, kind `u8` (1 live, 2 deleted, 3 forget), a three-byte little-endian count field, active chunk coordinates, producing revision `u64`, time `u64`, schema revision `u64`, and CRC32.
 The version 1 record has a zero count field. A version 2 live record stores `2` in bits 21–23 and the present-block count in bits 0–20, bounded by the table's blocks per chunk.
-The versions can share a log and have the same length. Deleted and forget records retain their version 1 encoding and imply zero present blocks.
-Older builds reject logs containing version 2 records.
+The versions have the same length. Deleted and forget records retain their version 1 encoding and imply zero present blocks. The reader also accepts counted live records in shard logs from earlier development builds.
 The inventory's committed boundary must cover a complete valid header and whole records; a shorter log or any invalid record inside that boundary is damage.
 Only unpublished bytes beyond an admitted boundary may be removed during recovery.
-If a checkpoint writes an image whose present-block count differs from the latest stored count for that chunk, it syncs the image and its directory first, then syncs a live record and advances the inventory boundary before removing or archiving the WAL. A coordinate with no recorded count starts with a saved count of zero for this comparison.
-Live records are hints tied to a producing revision and time. Startup rebuilds the live counts from the presence bitmaps it already loads from committed images and WAL, including when reading version 1 logs. It checks a counted live hint when its revision matches the recovered state. `chunkdb_verify` checks the latest published live count and its time against a matching-revision image or final replayed state when available.
+`L_<coordinates>/C_<coordinates>.count` consists of one CKIX header and one version 2 live record. The header binds the table identity and shard. The record binds the chunk coordinate in the filename, producing revision, time, schema and count. Writer checkpoints publish this file independently of the shard log and table inventory.
+If a checkpoint writes an image whose present-block count differs from the latest stored count for that chunk, it syncs the image and its directory first, then atomically replaces the count file with a synced file and syncs the directory before removing or archiving the WAL. With no saved count, the comparison starts at zero. A nonzero count can be saved at the same revision as a legacy live record that has no count.
+Startup rebuilds the live counts from committed images and WAL. When a count file or a counted hint in a listed or adoptable shard log matches the recovered revision, startup checks the count and time against the recovered state. `chunkdb_verify` makes the same comparison with a matching-revision image or final replayed state when available. Count files carry no replay authority and backups omit them.
 
-Collection syncs a deleted record and publishes its committed inventory boundary before removing an empty chunk's image or WAL.
+Collection syncs a deleted record and publishes its committed inventory boundary before removing an empty chunk's count file, image or WAL.
 The tombstone retains its producing version, time, and schema without allocating a user revision.
 A later committed write resurrects it; GET CHUNK otherwise synthesizes an empty current-schema form with that retained identity.
 Recovery validates the complete inventory, logs, and pending intents before changing owned artifacts.
