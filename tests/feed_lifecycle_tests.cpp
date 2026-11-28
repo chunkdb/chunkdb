@@ -447,6 +447,31 @@ void ChannelWatchProjection() {
     assert(Next(*first.watch)->position.revision == replaced);
 }
 
+void ChannelChunksResumeFromRowHistory() {
+    ScopedTempDir dir("chunkdb-feed-channel-chunks-resume");
+    TableCatalog catalog(Config(dir.path()));
+    auto table = CreateDefault(catalog);
+    auto rows = table->SubscribeFeed();
+    const auto start = rows->position();
+    const auto publish = [&](const FeedMessage& message, std::uint32_t value) {
+        auto lease = table->Acquire();
+        ScopedWriteMessage publishing(&message);
+        lease->store().SetBlockBits(0, 0, Bits(value));
+    };
+    publish({"other", "row only"}, 1U);
+    const auto row = Next(*rows);
+    assert(!row->chunk_forms_complete && OnlyMessage(*row, "other", "row only"));
+    auto audit = table->SubscribeFeed({.after = start, .chunks = true, .channels = {"audit"}});
+    auto other = table->SubscribeFeed({.after = start, .chunks = true, .channels = {"other"}});
+    assert(Next(*other)->kind == FeedEntry::Kind::kResync);
+    publish({"audit", "whole chunk"}, 2U);
+    const auto latest = Next(*rows);
+    assert(latest->chunk_forms_complete);
+    const auto kept = Next(*audit);
+    assert(kept->kind == FeedEntry::Kind::kChunks && kept->position == latest->position);
+    assert(kept->chunk_forms.size() == 1U && OnlyMessage(*kept, "audit", "whole chunk"));
+}
+
 // The MESSAGE TLV belongs to the `messages` feature and is bounded.
 void MessageFrames() {
     ScopedTempDir dir("chunkdb-feed-message-frames");
@@ -503,6 +528,11 @@ void PositionsAndLag() {
         (void)table->SubscribeFeed({.buffer_bytes = 8192U});
     }));
     assert(FeedTestAccess::BufferedBytes(*table) == buffered);
+    // A rejected channel list leaves the idle ring available for AFTER.
+    assert(txn_test::ThrowsAs<std::invalid_argument>([&] {
+        (void)table->SubscribeFeed({.after = old->position, .channels = {"Audit"}});
+    }));
+    assert(FeedTestAccess::Capturing(*table) && FeedTestAccess::BufferedBytes(*table) == buffered);
     {
         auto lease = table->Acquire();
         lease->store().SetBlockBits(0, 0, Bits(2));
@@ -1115,5 +1145,6 @@ int main(int argc, char** argv) {
     MessagesRideTheirCommit();
     MessagesFollowAreaFilters();
     ChannelWatchProjection();
+    ChannelChunksResumeFromRowHistory();
     MessageFrames();
 }

@@ -133,6 +133,40 @@ struct AckDeadlineIoTestAccess {
         const auto own = feed_test::Next(*reference);
         assert(own->position.revision == next && watch.output.size() == 1U && *watch.output.front().bytes == *own->protocol_frame);
     }
+    static void ChannelScanYields(ChunkServer& server, Table& table) {
+        constexpr std::size_t share = 1024U * 1024U;
+        FeedIo io(server);
+        FeedIo::Watch watch;
+        watch.connection = std::make_shared<ServerConnection>();
+        watch.connection->session.watch = table.SubscribeFeed({.channels = {"audit"}});
+        watch.next_progress = std::chrono::steady_clock::now() + std::chrono::hours(1);
+        auto reference = table.SubscribeFeed();
+        const auto write = [&](std::uint64_t value, const FeedMessage* message = nullptr) {
+            {
+                auto lease = table.Acquire();
+                ScopedWriteMessage publishing(message);
+                lease->store().SetBlock(0, 0, {{"n", value}});
+            }
+            return feed_test::Next(*reference);
+        };
+        for (std::uint64_t value = 1U; value < 64U; ++value) (void)write(value);
+        const auto batch_end = write(64U)->position;
+        (void)write(65U);
+        const FeedMessage audit{"audit", "kept"};
+        const auto kept = write(66U, &audit);
+        // Every revision is already in the ring and none of its publications
+        // can wake this test's poller.
+        io.poller_.DrainWake();
+        assert(!io.poller_.Wait({}, 0));
+        io.Pull(watch, share);
+        assert(watch.connection->session.watch->position() == batch_end && watch.output.empty());
+        assert(io.poller_.Wait({}, 0));
+        io.poller_.DrainWake();
+        io.Pull(watch, share);
+        assert(watch.connection->session.watch->position() == kept->position);
+        assert(watch.output.size() == 1U && *watch.output.front().bytes == *kept->protocol_frame);
+        assert(!io.poller_.Wait({}, 0));
+    }
     static void WatchAreaAfterBufferedChunks(ChunkServer& server, Table& table, bool shrink_share,
         const std::function<std::uint64_t(unsigned, int)>& write) {
         FeedIo io(server);
@@ -2683,6 +2717,13 @@ void LaggingChunksWatch(bool tls) {
         [&](unsigned value, int x) { return Set(*writer, value, x); });
 }
 
+void ChannelScanYields(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+    AckDeadlineIoTestAccess::ChannelScanYields(harness.server(), *harness.catalog->Find("t"));
+}
+
 void WatchAreaAfterBufferedChunks(bool tls) {
     for (const bool shrink_share : {false, true}) {
         Harness harness(tls);
@@ -3181,6 +3222,7 @@ int main(int argc, char** argv) {
         run("chunk-forms", ChunkForms);
         run("persistent-filters", PersistentFilterDelivery);
         run("channel-slot", ChannelSlotDelivery);
+        run("channel-scan-yields", ChannelScanYields);
         run("several-area-slot", SeveralAreaSlot);
         run("historical-schema", HistoricalSchemas); run("historical-schema-dimensional", HistoricalSchemasDimensional); run("held-lease", ArchiveWhileLeaseHeld);
         run("archive-diagnostics", ArchiveLogsAfterOpening);

@@ -5,6 +5,7 @@
 
 #include "feed_protocol.hpp"
 #include "feed_slot_logging.hpp"
+#include "feed_slots.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/logging.hpp"
 
@@ -249,10 +250,10 @@ bool SlotWatch::FlushAck(bool force) {
     { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
     if (!force && acknowledged <= written_) return true;
     table_->StageClaimedFeedSlotAck(claim_, {start_.epoch, acknowledged});
-    if (force && table_->ReadClaimedFeedSlot(claim_).durable_watermark < acknowledged)
+    if (force && table_->ReadClaimedFeedSlotStatus(claim_).durable_watermark < acknowledged)
         table_->SyncClaimedFeedSlot(claim_);
     table_->FlushClaimedFeedSlotAcks(claim_, force);
-    written_ = table_->ReadClaimedFeedSlot(claim_).position.revision;
+    written_ = table_->ReadClaimedFeedSlotStatus(claim_).position.revision;
     return acknowledged <= written_;
 }
 
@@ -401,7 +402,7 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (options_.notify) options_.notify();
     return true;
 }
-bool SlotWatch::Progress(const FeedSlot& slot) {
+bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     // The cursor has passed the merged pushes; no progress before their frame.
     if (Merging()) return FlushMerge();
     const auto now = std::chrono::steady_clock::now();
@@ -413,7 +414,7 @@ bool SlotWatch::Progress(const FeedSlot& slot) {
         if (!live_position) return false;
         position.revision = std::max(position.revision, live_position->revision);
     }
-    position.revision = std::min(position.revision, slot.durable_watermark);
+    position.revision = std::min(position.revision, durable_watermark);
     auto entry = std::make_shared<FeedEntry>();
     entry->kind = FeedEntry::Kind::kProgress;
     entry->position = position;
@@ -446,7 +447,7 @@ bool SlotWatch::Work() {
             {{"reason", "ack_timeout"}})), {}, true, false});
         return true;
     }
-    const auto slot = table_->ReadClaimedFeedSlot(claim_);
+    const auto slot = table_->ReadClaimedFeedSlotStatus(claim_);
     FlushAck(false);
     if (resync_) {
         auto entry = std::make_shared<FeedEntry>();
@@ -472,7 +473,7 @@ bool SlotWatch::Work() {
     }
     if (!joined_) {
         if (!archive_) {
-            if (slot.durable_watermark <= cursor_.revision) return Progress(slot) || changed;
+            if (slot.durable_watermark <= cursor_.revision) return Progress(slot.durable_watermark) || changed;
             const auto opening = std::chrono::steady_clock::now();
             archive_.emplace(table_->ReadClaimedFeedArchive(claim_, cursor_));
             auto elapsed = std::chrono::steady_clock::now() - opening;
@@ -509,7 +510,7 @@ bool SlotWatch::Work() {
         return true;
     }
     if (!pending_) pending_ = live_->Next();
-    if (!pending_) return Progress(slot) || changed;
+    if (!pending_) return Progress(slot.durable_watermark) || changed;
     if (pending_->kind == FeedEntry::Kind::kEnd) throw TableNotFoundError("watched table was dropped");
     if (pending_->kind == FeedEntry::Kind::kResync) {
         join_ = pending_->position.revision;

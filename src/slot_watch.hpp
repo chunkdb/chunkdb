@@ -167,7 +167,7 @@ class SlotWatch {
     bool Work();
     bool FlushAck(bool force);
     // True when it published a progress frame, or the merged pushes before it.
-    bool Progress(const FeedSlot& slot);
+    bool Progress(std::uint64_t durable_watermark);
     // Publishes or merges `pending_`, which the archive reader already
     // filtered when `filtered`; false when it waits for room.
     bool Deliver(bool filtered);

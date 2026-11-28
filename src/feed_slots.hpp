@@ -39,6 +39,11 @@ struct FeedSlotAckState {
     std::chrono::steady_clock::time_point flushed = std::chrono::steady_clock::now();
 };
 
+struct FeedSlotStatus {
+    FeedPosition position{};
+    std::uint64_t durable_watermark = 0U;
+};
+
 // Store-owned state. The table stops its worker before pausing/replacing the
 // feed or the store. Lock order is chunk -> publish -> records; no operation
 // holding records takes a chunk or publish lock.
@@ -64,6 +69,8 @@ class FeedSlots {
     bool FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false) const;
     [[nodiscard]] FeedSlot Get(std::string_view name) const;
+    // Returns only positions and reports an unavailable slot by exception.
+    [[nodiscard]] FeedSlotStatus GetStatus(std::string_view name) const;
     // Slots, lost ones included.
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] FeedArchiveReader Reader(FeedPosition after);
@@ -78,6 +85,8 @@ class FeedSlots {
   private:
     friend struct FeedSlotTestAccess;
     struct SyncTiming;
+    // Under mutex_.
+    [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
     void Persist(FeedSlotRecords next);
     void Run();
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing);

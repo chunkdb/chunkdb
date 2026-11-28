@@ -45,6 +45,7 @@ class CommitOwnerDirectoryContext;
 class CommitOwnerContext;
 class SlotWatch;
 struct FeedSlotClaim;
+struct FeedSlotStatus;
 struct FeedExcessPool;
 struct FeedSlotAckState;
 
@@ -348,7 +349,7 @@ class Table : public std::enable_shared_from_this<Table> {
     void ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed);
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
         bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
-    [[nodiscard]] FeedSlot ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
+    [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim);
     [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(const Lease& lease, bool include_lost);
     // Records `owner` for the claimed slot when it has none.
     void BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim, const std::string& owner);

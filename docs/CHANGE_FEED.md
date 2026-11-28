@@ -122,7 +122,7 @@ CHUNKS delivers exact post-commit whole-chunk forms, including unchanged blocks;
 COLUMNS projects each form in its declared column order, matching GET CHUNK with the same projection.
 Queued forms retain their commit's values even when later writes change the chunk.
 A CHUNKS watch that lags merges its next pushes, so each chunk arrives with its newest form; see [Feed statements](reference/FEED.md#notes).
-An ordinary resume over earlier row-only history requires resync; a slot can use its retained archive prefix.
+An ordinary CHUNKS resume requires resync if a commit that matches its channel filter lacks complete chunk forms. A watch without CHANNEL checks every commit for complete forms. A slot can use its retained archive prefix.
 
 `WATCH table SLOT 'consumer' TAKEOVER` replaces the slot's watching connection.
 The server persists its last accepted ACK and closes it before attaching the replacement.

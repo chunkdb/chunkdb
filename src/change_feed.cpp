@@ -837,11 +837,10 @@ std::string FeedSubscription::ResyncFrame() {
     return EncodeFeedResync(Resync(), feed_->lineage_);
 }
 
-FeedSubscription::FeedSubscription(std::shared_ptr<ChangeFeed> feed, std::weak_ptr<Table> table, const FeedOptions& options)
-    : feed_(std::move(feed)), table_(std::move(table)), areas_(options.areas), channels_(options.channels),
+FeedSubscription::FeedSubscription(std::shared_ptr<ChangeFeed> feed, const FeedOptions& options, std::vector<std::string> channels)
+    : feed_(std::move(feed)), areas_(options.areas), channels_(std::move(channels)),
       column_ids_(options.column_ids), no_before_(options.no_before) {
     SortFeedAreas(areas_);
-    NormalizeFeedChannels(channels_);
 }
 void FeedSubscription::Track(std::uint64_t revision) {
     if (group_) group_->Move(group_position_, revision);
@@ -873,8 +872,12 @@ std::optional<FeedPosition> FeedSubscription::Progress() {
 std::shared_ptr<const FeedEntry> FeedSubscription::Next(std::chrono::milliseconds timeout) {
     return feed_->Next(*this, timeout);
 }
-std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> table, const FeedOptions& options, bool slot) {
-    auto result = std::unique_ptr<FeedSubscription>(new FeedSubscription(shared_from_this(), {}, options));
+std::shared_ptr<const FeedEntry> FeedSubscription::NextAvailable(std::size_t& scan_budget) {
+    return feed_->Next(*this, std::chrono::milliseconds{0}, &scan_budget);
+}
+std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
+    std::vector<std::string> channels, bool slot) {
+    auto result = std::unique_ptr<FeedSubscription>(new FeedSubscription(shared_from_this(), options, std::move(channels)));
     // Trimmed group items are freed after mutex_ is released.
     FeedProjectionGroup::Released released;
     std::lock_guard lock(mutex_);
@@ -955,10 +958,11 @@ FeedPosition FeedSubscription::SetAreas(std::vector<FeedArea> areas) {
     }
     return position_;
 }
-std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::chrono::milliseconds timeout) {
+std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::chrono::milliseconds timeout,
+    std::size_t* scan_budget) {
     if (sub.ended_) return nullptr;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    for (;;) {
+    while (!scan_budget || *scan_budget != 0U) {
         // Group items pruned under mutex_ are freed after it is released.
         FeedProjectionGroup::Released released;
         std::unique_lock lock(mutex_);
@@ -997,6 +1001,7 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
                 return revision < retained.entry->position.revision;
             });
         if (next == ring_.end()) return nullptr;
+        if (scan_budget) --*scan_budget;
         auto entry = next->entry;
         // Another member of the projection group may already have projected it.
         auto shared = sub.group_ ? sub.group_->Find(entry, floor_, released) : std::nullopt;
@@ -1031,6 +1036,7 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
         sub.position_ = entry->position;
         if (filtered) return filtered;
     }
+    return nullptr;
 }
 
 FeedWriteGuard::FeedWriteGuard(ChunkStore& store) {

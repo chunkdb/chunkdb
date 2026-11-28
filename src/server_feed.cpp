@@ -386,9 +386,12 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         Queue(watch, std::move(bytes));
         lagging = true;
     }
-    for (std::size_t i = 0; i < 64U; ++i) {
-        auto entry = watch.held ? std::exchange(watch.held, nullptr) : watch.connection->session.watch->Next();
+    constexpr std::size_t kBatchSize = 64U;
+    std::size_t scan_budget = kBatchSize;
+    for (std::size_t i = 0; i < kBatchSize && scan_budget != 0U; ++i) {
+        auto entry = watch.held ? std::exchange(watch.held, nullptr) : watch.connection->session.watch->NextAvailable(scan_budget);
         if (!entry) {
+            if (scan_budget == 0U) WakePoll(); // More ring entries may already be ready.
             // The subscription has passed the merged pushes; no progress before their frame.
             if (!watch.merge.empty()) return;
             const auto now = std::chrono::steady_clock::now();

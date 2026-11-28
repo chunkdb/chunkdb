@@ -813,6 +813,12 @@ void TestCatalogSlotRecordUpgrade() {
     }
     auto record = ReadCatalogRevision(dir.path()).value();
     assert(!record.in_progress);
+    const std::string_view format = "slot_areaswatch_channel";
+    std::vector<std::uint8_t> inputs(format.begin(), format.end());
+    WriteLe64(inputs, config.feed_buffer_bytes);
+    WriteLe64(inputs, config.slot_max_bytes);
+    const auto digest = crypto::Sha256Of(inputs);
+    assert(std::equal(record.digest.begin(), record.digest.end(), digest.begin()));
     // Simulate a complete position from before slot filter maps included channels.
     const std::string_view old_format = "slot_areas";
     std::vector<std::uint8_t> old_inputs(old_format.begin(), old_format.end());

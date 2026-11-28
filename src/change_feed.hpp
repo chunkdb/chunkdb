@@ -118,7 +118,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void NotifyDurableWatermark();
     // A slot watch's live reader (`slot`) receives ring entries unprojected and
     // joins no projection group: the watch projects each entry itself.
-    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options, bool slot = false);
+    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
+        std::vector<std::string> channels, bool slot);
 
   private:
     friend class FeedWriteGuard;
@@ -200,7 +201,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void DiscardBuffers(RawWrite& write) noexcept;
     void Recycle(Producer& producer, RawWrite* write) noexcept;
     void ClearRing();
-    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout);
+    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout,
+        std::size_t* scan_budget = nullptr);
     std::shared_ptr<const FeedEntry> Decode(const RawWrite& write) const;
     void RunHook(FeedTestHook::Point point, std::uint64_t version) const;
 
