@@ -16,6 +16,7 @@
 #endif
 
 #include "backup.hpp"
+#include "catalog_revision.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "test_utils.hpp"
@@ -175,6 +176,23 @@ void Areas(const Fixture& f) {
     assert(f.Run(f.Args("--table t --as cube --area 0 0 0 TO 1 1 1", target), &output) == 1 && Contains(output, "dimensions"));
 }
 
+void MarksExistingCatalogAtPublication(const Fixture& f) {
+    const auto target = f.root / "catalog-revision";
+    std::string output;
+    assert(f.Run(f.Args("--table t", target), &output) == 0);
+    CatalogClock clock(target, CatalogClock::Mode::kDurable);
+    const auto revision = clock.Snapshot();
+    const auto before = ReadCatalogRevision(target);
+    assert(before && before->revision == revision && !before->in_progress);
+    assert(f.Run(f.Args("--table missing", target), &output) == 1);
+    assert(ReadCatalogRevision(target) == before);
+    assert(f.Run(f.Args("--table t --as copied", target), &output) == 0);
+    const auto after = ReadCatalogRevision(target);
+    assert(after && after->epoch == before->epoch && after->revision == revision && after->in_progress);
+    CatalogClock restarted(target, CatalogClock::Mode::kDurable);
+    assert(restarted.revision() == revision + 1U);
+}
+
 void Usage(const Fixture& f) {
     std::string output;
     const auto target = f.root / "usage";
@@ -259,6 +277,7 @@ int main(int argc, char** argv) {
     const Fixture f(std::filesystem::absolute(argv[1]).string());
     WholeTable(f);
     Areas(f);
+    MarksExistingCatalogAtPublication(f);
     Usage(f);
     CompetingDestination(f);
     Crash(f);

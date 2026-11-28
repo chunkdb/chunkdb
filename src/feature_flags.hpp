@@ -22,13 +22,21 @@ inline constexpr std::uint32_t kFeatureSlotFilters = 8U;
 inline constexpr std::uint32_t kFeatureActivation = 16U;
 // Dimension-aware chunk files, chunk columns and retained empty identities.
 inline constexpr std::uint32_t kFeatureChunkModel = 32U;
-// Reserved for directory commit decisions and the grouped WAL metadata they
-// authorize. Groups are not active in this build: the bit is outside the
-// registry and the known features, so it is never set on a new directory or
-// table, cannot be enabled, and a directory or table carrying it is refused as
-// an unknown incompat feature. The WAL format code takes it as an explicit
-// flag (InspectFeedFrame, ReplayFeedFrame).
+// Directory commit decisions and the grouped WAL metadata they authorize. A
+// directory or table carrying it binds a checked owner scope and a canonical
+// owner root; new directories and tables set it, and ENABLE FEATURE adds it.
+// In this build every owner stays INACTIVE: no grouped write path exists yet.
+// The WAL format code takes it as an explicit flag (InspectFeedFrame,
+// ReplayFeedFrame).
 inline constexpr std::uint32_t kFeatureCommitGroups = 64U;
+// The durable catalog epoch and revision in chunkdb.catalog; belongs only to
+// the directory. Older writers must refuse: they would change the catalog
+// without recording it.
+inline constexpr std::uint32_t kFeatureCatalogRevision = 128U;
+// MESSAGE WAL TLVs: application messages a write or transaction publishes
+// in its commit (docs/design/MESSAGES.md). Older writers must refuse: they
+// would read the TLV as damage.
+inline constexpr std::uint32_t kFeatureMessages = 512U;
 
 struct FeatureDefinition {
     std::string_view name;
@@ -36,16 +44,20 @@ struct FeatureDefinition {
     bool table_scoped;
     std::string_view ownership;
 };
-inline constexpr std::array<FeatureDefinition, 6> kFeatureRegistry{{
+inline constexpr std::array<FeatureDefinition, 9> kFeatureRegistry{{
     {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
     {"migrations", kFeatureMigrations, false, "migration ledger and redo decisions"},
     {"table_lineage", kFeatureTableLineage, true, "table parent-epoch and fork-revision TLVs"},
     {"slot_filters", kFeatureSlotFilters, true, "slot filter records and stable projection IDs"},
     {"feature_activation", kFeatureActivation, false, "directory feature activation decisions"},
     {"chunk_model", kFeatureChunkModel, true, "dimension-aware chunks, chunk metadata and coordinate indexes"},
+    {"commit_groups", kFeatureCommitGroups, true, "directory commit decisions and grouped table artifacts"},
+    {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
+    {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
 }};
 inline constexpr FeatureFlags kKnownFeatures{.incompat = kFeatureFeedSlots | kFeatureMigrations |
-    kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel};
+    kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel | kFeatureCommitGroups |
+    kFeatureCatalogRevision | kFeatureMessages};
 [[nodiscard]] constexpr FeatureFlags RegisteredTableFeatures() noexcept {
     FeatureFlags flags;
     for (const auto& feature : kFeatureRegistry) {

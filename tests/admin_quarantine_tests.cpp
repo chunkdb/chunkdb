@@ -22,6 +22,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "feed_slot_records.hpp"
 #include "quarantine_record.hpp"
+#include "table_swap_guard.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
@@ -182,6 +183,33 @@ void Refusals(const std::string& admin) {
     assert(f.Block(2, 0).empty() && f.Block(0, 0) == "00000001");
 }
 
+void RefusesPendingSwapAndFollower(const std::string& admin) {
+    Fixture f(admin);
+    std::string output;
+    const auto pending = f.data / kTableSwapPendingFileName;
+    {
+        std::ofstream marker(pending, std::ios::binary);
+        marker.put('x');
+        assert(marker);
+    }
+    assert(f.Run("quarantine --table t --chunk 1 0 --force", &output) == 1 && Contains(output, "pending swap"));
+    assert(std::filesystem::exists(f.File(1, 0, true)) && f.Entries().empty());
+    assert(std::filesystem::remove(pending));
+    {
+        TableCatalog catalog(f.Config());
+        GeometryConfig geometry;
+        geometry.chunk_width_blocks = 2U;
+        geometry.chunk_height_blocks = 2U;
+        geometry.block_bits = 8U;
+        const auto follower = [&] {
+            return TableDefinition{.geometry = geometry, .options = catalog.default_options(), .schema = std::nullopt,
+                .follower_epoch = StoreId{1U}};
+        };
+        (void)catalog.Create("replica", follower);
+    }
+    assert(f.Run("quarantine --table replica --chunk 0 0 --force", &output) == 1 && Contains(output, "follower"));
+}
+
 // A crash at each step leaves a table that opens or keeps the chunk whole,
 // and running the command again finishes the quarantine.
 void Crashes(const std::string& admin) {
@@ -254,6 +282,7 @@ int main(int argc, char** argv) {
     const std::string admin = std::filesystem::absolute(argv[1]).string();
     QuarantinesDamagedImage(admin);
     Refusals(admin);
+    RefusesPendingSwapAndFollower(admin);
     Crashes(admin);
     RefusesResumeWithoutSavedFile(admin);
     std::cout << "admin_quarantine tests passed\n";

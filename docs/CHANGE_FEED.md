@@ -52,6 +52,7 @@ It marks a sender-drained revision; slot progress also stays within the durable 
 ## Guarantees
 
 - One committed transaction produces one change containing all its affected blocks.
+- A write or transaction that [publishes a message](reference/BLOCKS.md#publish) delivers it in its change, never in another one.
 - Chunk metadata changes carry complete before and after rows, including changes with no affected blocks.
 - Every coordinate has exactly the table's active axes, and block-column projections preserve chunk metadata.
 - Schema descriptions precede changes that need their columns.
@@ -92,8 +93,8 @@ Reducing a table's limits can also trigger resync or mark existing slots lost.
 ## Slots watched with AREA
 
 ACK accepts at most the last change, chunks or progress revision delivered to your application.
-A slot watch with AREA filters mutations, while progress can advance its ACK through completed writes outside that area.
-Writes outside the area still add to the slot's retained history until acknowledged, which can exceed `slot_max_bytes` and mark the slot lost.
+A slot watch with AREA filters mutations, while progress can advance its ACK through completed writes outside its areas.
+Writes outside its areas still add to the slot's retained history until acknowledged, which can exceed `slot_max_bytes` and mark the slot lost.
 Consume and acknowledge progress as well as mutations, or raise `slot_max_bytes` to cover the writes between acknowledgements.
 SHOW SLOTS reports each slot's retained bytes.
 

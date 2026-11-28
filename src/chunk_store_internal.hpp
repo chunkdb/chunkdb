@@ -121,6 +121,10 @@ inline constexpr std::uint16_t kWalTlvTag = 1U;
 inline constexpr std::uint16_t kWalTlvSchema = 2U;
 inline constexpr std::uint16_t kWalTlvUser = 3U;
 inline constexpr std::uint16_t kWalTlvGroup = 4U;
+// An application message (FeedMessage): channel length u8, the channel,
+// then the payload; at most one per frame and one frame per commit, and only
+// in tables with the `messages` feature.
+inline constexpr std::uint16_t kWalTlvMessage = 5U;
 inline constexpr std::uint64_t kWriterHeartbeatIntervalMs = 250;
 inline constexpr std::uint64_t kWriterStaleThresholdMs = 5000;
 inline constexpr std::uint64_t kAtomicTmpCurrentPidCleanupMinAgeMs = 500;
@@ -203,6 +207,12 @@ inline constexpr bool kFailpointsCompiled = false;
 #endif
 [[nodiscard]] bool ConsumeFailpointEnv(const char* key);
 [[nodiscard]] std::chrono::milliseconds ConsumeFailpointDelayMs(const char* key);
+struct VersionClockWaitTestHook {
+    enum class Point { kBeforeWait, kCeilingPublished };
+    virtual ~VersionClockWaitTestHook() = default;
+    // kBeforeWait runs under the clock mutex; kCeilingPublished can pause outside it.
+    virtual void Run(Point point) = 0;
+};
 // Ends the process at once with `code`, as a crash does: no destructors,
 // exit handlers, stream flushes or, on Windows, DLL detach notifications.
 // Crash failpoints and crash test children end through it while other

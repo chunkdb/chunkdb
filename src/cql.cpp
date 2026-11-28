@@ -402,9 +402,22 @@ class Parser {
     // line is the one reported. A deque keeps earlier tokens in place.
     [[nodiscard]] const Token& Peek() {
         if (next_ == tokens_.size()) {
-            tokens_.push_back(Lex(line_, &at_));
+            tokens_.push_back(Next());
         }
         return tokens_[next_];
+    }
+    // The next token. Between the steps of MIGRATE a `;` ends a step: it reads
+    // as the end, with the text ";". Elsewhere the lexer refuses `;`.
+    [[nodiscard]] Token Next() {
+        if (steps_) {
+            std::size_t at = at_;
+            while (at < line_.size() && (line_[at] == ' ' || line_[at] == '\t')) ++at;
+            if (at < line_.size() && line_[at] == ';') {
+                at_ = at + 1U;
+                return Token{.kind = TokenKind::kEnd, .text = ";", .column = at + 1U};
+            }
+        }
+        return Lex(line_, &at_);
     }
     // The token after the next one; the end when the next one is the end.
     [[nodiscard]] const Token& PeekSecond() {
@@ -412,7 +425,7 @@ class Parser {
             return tokens_[next_];
         }
         if (next_ + 1U == tokens_.size()) {
-            tokens_.push_back(Lex(line_, &at_));
+            tokens_.push_back(Next());
         }
         return tokens_[next_ + 1U];
     }
@@ -467,6 +480,25 @@ class Parser {
             Fail(token.column, "names are lowercase: " + Quote(token));
         }
         return Take().text;
+    }
+
+    // The `epoch revision` after AFTER: 32 hex digits, read as text so that a
+    // leading digit is not lexed as a number, then an unsigned revision.
+    [[nodiscard]] FeedPosition AfterPosition() {
+        // AFTER consumed the lookahead. Read opaque hex without numeric lexing.
+        while (at_ < line_.size() && (line_[at_] == ' ' || line_[at_] == '\t')) ++at_;
+        const auto start = at_;
+        while (at_ < line_.size() && line_[at_] != ' ' && line_[at_] != '\t') ++at_;
+        const auto hex = line_.substr(start, at_ - start);
+        if (hex.size() != 32U || !std::all_of(hex.begin(), hex.end(), [](unsigned char c) {
+            return std::isxdigit(c) != 0;
+        })) Fail(start + 1U, "epoch must be 32 hex digits");
+        FeedPosition position;
+        const auto digit = [](char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; };
+        for (std::size_t i = 0; i < position.epoch.size(); ++i)
+            position.epoch[i] = static_cast<std::uint8_t>(digit(hex[i * 2U]) * 16 + digit(hex[i * 2U + 1U]));
+        position.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max());
+        return position;
     }
 
     [[nodiscard]] std::string SlotName() {
@@ -589,20 +621,14 @@ class Parser {
     bool FeedFilter(Filters& filters) {
         const auto column = Peek().column;
         if (Accept("area")) {
-            if constexpr (requires { filters.areas; }) {
-                if (!filters.areas.empty()) Fail(column, "AREA is given twice");
+            if (!filters.areas.empty()) Fail(column, "AREA is given twice");
+            filters.areas.push_back(FeedBounds());
+            while (AcceptToken(TokenKind::kComma)) {
+                const auto next = Peek().column;
+                Expect("area");
+                if (filters.areas.size() == kMaxFeedAreas) Fail(next, "a watch or slot takes at most 64 areas");
                 filters.areas.push_back(FeedBounds());
-                while (AcceptToken(TokenKind::kComma)) {
-                    const auto next = Peek().column;
-                    Expect("area");
-                    if (filters.areas.size() == kMaxFeedAreas) Fail(next, "a watch takes at most 64 areas");
-                    filters.areas.push_back(FeedBounds());
-                    if (filters.areas.back().dims != filters.areas.front().dims) Fail(next, "AREA dimensions differ");
-                }
-            } else {
-                if (filters.area) Fail(column, "AREA is given twice");
-                filters.area = FeedBounds();
-                if (Peek().kind == TokenKind::kComma) Fail(Peek().column, "a slot takes one AREA");
+                if (filters.areas.back().dims != filters.areas.front().dims) Fail(next, "AREA dimensions differ");
             }
         } else if (Accept("columns")) {
             if (filters.columns) Fail(column, "COLUMNS is given twice");
@@ -659,7 +685,8 @@ class Parser {
         const std::set<std::size_t> before = parameters_;
         try {
             *values = Assignments();
-            if (Peek().kind == TokenKind::kEnd || IsKeyword(Peek(), "if") || IsKeyword(Peek(), "returning")) return;
+            if (Peek().kind == TokenKind::kEnd || IsKeyword(Peek(), "if") || IsKeyword(Peek(), "returning") ||
+                IsKeyword(Peek(), "publish")) return;
         } catch (const ParseError&) {
             // Not single values: read again as expressions below.
         }
@@ -713,6 +740,27 @@ class Parser {
         return returning;
     }
 
+    // PUBLISH 'channel' (text | bytes | $n), or nothing: the message the
+    // write's commit publishes (docs/design/MESSAGES.md).
+    [[nodiscard]] std::shared_ptr<const Publish> PublishClause() {
+        if (!Accept("publish")) return nullptr;
+        auto publish = std::make_shared<Publish>();
+        const Token& channel = Peek();
+        if (channel.kind != TokenKind::kText) Fail(channel.column, "expected a quoted channel name, got " + Quote(channel));
+        if (!IsValidFeedChannel(channel.text))
+            Fail(channel.column, "channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
+        publish->channel = Take().text;
+        const std::size_t column = Peek().column;
+        publish->payload = Value(true);
+        const auto* text = std::get_if<Text>(&publish->payload);
+        const auto* bytes = std::get_if<Bytes>(&publish->payload);
+        if (text == nullptr && bytes == nullptr && !std::holds_alternative<Parameter>(publish->payload))
+            Fail(column, "a message is text, bytes or a parameter");
+        if ((text != nullptr ? text->value.size() : bytes != nullptr ? bytes->value.size() : 0U) > kMaxFeedMessageBytes)
+            Fail(column, "a message has at most " + std::to_string(kMaxFeedMessageBytes) + " bytes");
+        return publish;
+    }
+
     [[nodiscard]] std::uint8_t Point(std::int64_t& x, std::int64_t& y, std::int64_t& z, bool chunk = false) {
         x = Coordinate(chunk ? "a chunk x" : "x");
         y = Coordinate(chunk ? "a chunk y" : "y");
@@ -731,6 +779,24 @@ class Parser {
         // token after WHERE may have been read yet.
         if (next_ != tokens_.size()) throw std::logic_error("WHERE was parsed after a lookahead");
         return std::make_shared<const expr::Expression>(expr::ParseConditionAt(line_, &at_, &parameters_));
+    }
+
+    // After AREA, or BLOCKS with `blocks`: a TO b, or for AREA also AROUND c
+    // RADIUS r, into `out` (GetArea or Aggregate).
+    template <typename Out>
+    void SelectionBody(Out& out, bool blocks) {
+        out.blocks = blocks;
+        if (!blocks && Accept("around")) {
+            out.around = true;
+            out.dims = Point(out.x0, out.y0, out.z0);
+            Expect("radius");
+            out.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
+            return;
+        }
+        out.dims = Point(out.x0, out.y0, out.z0);
+        Expect("to");
+        if (Point(out.x1, out.y1, out.z1) != out.dims)
+            Fail(1, blocks ? "BLOCKS endpoints have different dimensions" : "AREA endpoints have different dimensions");
     }
 
     // CHUNK c | AREA a TO b | AREA AROUND c RADIUS r, or nothing.
@@ -757,8 +823,8 @@ class Parser {
         return selector;
     }
 
-    // After AGGREGATE: CHUNK c | AREA a TO b | AREA AROUND c RADIUS r, then
-    // FROM t, the functions, WHERE and BY CHUNK.
+    // After AGGREGATE: CHUNK c | AREA a TO b | AREA AROUND c RADIUS r |
+    // BLOCKS a TO b, then FROM t, the functions, WHERE and BY CHUNK.
     [[nodiscard]] Aggregate AggregateStatement() {
         Aggregate aggregate;
         if (Accept("chunk")) {
@@ -767,19 +833,11 @@ class Parser {
             aggregate.y1 = aggregate.y0;
             aggregate.z1 = aggregate.z0;
         } else if (Accept("area")) {
-            if (Accept("around")) {
-                aggregate.around = true;
-                aggregate.dims = Point(aggregate.x0, aggregate.y0, aggregate.z0);
-                Expect("radius");
-                aggregate.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
-            } else {
-                aggregate.dims = Point(aggregate.x0, aggregate.y0, aggregate.z0);
-                Expect("to");
-                if (Point(aggregate.x1, aggregate.y1, aggregate.z1) != aggregate.dims)
-                    Fail(1, "AREA endpoints have different dimensions");
-            }
+            SelectionBody(aggregate, false);
+        } else if (Accept("blocks")) {
+            SelectionBody(aggregate, true);
         } else {
-            Fail(Peek().column, "expected CHUNK or AREA, got " + Quote(Peek()));
+            Fail(Peek().column, "expected CHUNK, AREA or BLOCKS, got " + Quote(Peek()));
         }
         Expect("from");
         aggregate.table = Name("a table name");
@@ -1013,6 +1071,7 @@ class Parser {
     [[nodiscard]] cql::Statement ParseStatement() {
         const Token& first = Peek();
         if (Accept("backup")) {
+            if (Accept("stream")) return Backup{};
             Expect("to");
             const auto& path = Peek();
             if (path.kind != TokenKind::kText)
@@ -1028,24 +1087,39 @@ class Parser {
             Migrate migration;
             migration.name = SlotName();
             const auto start = Peek().column - 1U;
-            if (IsKeyword(Peek(), "migrate"))
-                Fail(start + 1U, "MIGRATE cannot contain another MIGRATE");
-            auto statement = ParseStatement();
-            bool allowed = false;
-            std::visit([&](auto&& value) {
-                using T = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<T, CreateTable> || std::is_same_v<T, AlterTable> ||
-                              std::is_same_v<T, DropTable> || std::is_same_v<T, GrantRight> ||
-                              std::is_same_v<T, CreateSlot> || std::is_same_v<T, DropSlot>) {
-                    migration.statement = std::move(value);
-                    allowed = true;
-                }
-            }, statement);
-            if (!allowed || !parameters_.empty())
-                Fail(start + 1U, "MIGRATE takes one schema statement without parameters");
-            if (const auto* alter = std::get_if<AlterTable>(&migration.statement);
-                alter != nullptr && std::holds_alternative<RenameTable>(alter->change))
-                Fail(start + 1U, "MIGRATE cannot rename a table; run ALTER TABLE ... RENAME TO on its own");
+            // Steps are separated by `;`; a single statement is one step.
+            steps_ = true;
+            for (std::size_t step = 1U;; ++step) {
+                const auto column = Peek().column;
+                if (IsKeyword(Peek(), "migrate"))
+                    Fail(column, "MIGRATE cannot contain another MIGRATE");
+                if (step > 1U && Peek().kind == TokenKind::kEnd)
+                    Fail(column, "a MIGRATE step is empty; separate statements with one ';' and end the last one without it");
+                auto statement = ParseStatement();
+                MigrationStatement* target = step == 1U ? &migration.statement : &migration.then.emplace_back();
+                bool allowed = false;
+                std::visit([&](auto&& value) {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, CreateTable> || std::is_same_v<T, AlterTable> ||
+                                  std::is_same_v<T, DropTable> || std::is_same_v<T, GrantRight> ||
+                                  std::is_same_v<T, CreateSlot> || std::is_same_v<T, DropSlot>) {
+                        *target = std::move(value);
+                        allowed = true;
+                    }
+                }, statement);
+                if (!allowed || !parameters_.empty())
+                    Fail(column, step == 1U ? "MIGRATE takes one schema statement without parameters"
+                                            : "each MIGRATE step is one schema statement without parameters");
+                if (const auto* alter = std::get_if<AlterTable>(target);
+                    alter != nullptr && std::holds_alternative<RenameTable>(alter->change))
+                    Fail(column, "MIGRATE cannot rename a table; run ALTER TABLE ... RENAME TO on its own");
+                if (Peek().kind != TokenKind::kEnd || Peek().text != ";") break;
+                if (step == kMaxMigrationSteps)
+                    Fail(Peek().column, "a migration has at most " + std::to_string(kMaxMigrationSteps) + " steps");
+                // Past the `;`, which Take keeps as the end.
+                ++next_;
+            }
+            steps_ = false;
             const auto end = line_.find_last_not_of(" \t");
             migration.text = std::string(line_.substr(start, end == std::string_view::npos ? 0U : end + 1U - start));
             return migration;
@@ -1084,18 +1158,10 @@ class Parser {
                 get.columns = Columns();
                 return get;
             }
-            if (Accept("area")) {
+            const bool area = Accept("area");
+            if (area || Accept("blocks")) {
                 GetArea get;
-                if (Accept("around")) {
-                    get.around = true;
-                    get.dims = Point(get.x0, get.y0, get.z0);
-                    Expect("radius");
-                    get.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
-                } else {
-                    get.dims = Point(get.x0, get.y0, get.z0);
-                    Expect("to");
-                    if (Point(get.x1, get.y1, get.z1) != get.dims) Fail(1, "AREA endpoints have different dimensions");
-                }
+                SelectionBody(get, !area);
                 Expect("from");
                 get.table = Name("a table name");
                 bool columns = false;
@@ -1133,11 +1199,14 @@ class Parser {
                         else if (Accept("any")) scale.reduction = ChunkFormReduction::kAny;
                         else Fail(reduction, "expected MAX, MIN, MODE, FIRST or ANY, got " + Quote(Peek()));
                         get.scale = scale;
+                    } else if (Accept("where")) {
+                        if (get.where) Fail(column, "WHERE is given twice");
+                        get.where = Where();
                     } else break;
                 }
                 return get;
             }
-            Fail(Peek().column, "expected BLOCK, CHUNK or AREA, got " + Quote(Peek()));
+            Fail(Peek().column, "expected BLOCK, BLOCKS, CHUNK or AREA, got " + Quote(Peek()));
         }
         if (Accept("aggregate")) return AggregateStatement();
         if (Accept("set")) {
@@ -1151,6 +1220,7 @@ class Parser {
                 BlockCondition(&set.if_version, &expressions);
                 set.expressions = std::move(expressions);
                 set.returning = ReturningClause(false);
+                set.publish = PublishClause();
                 return set;
             }
             if (Accept("chunk")) {
@@ -1176,6 +1246,7 @@ class Parser {
                         set.if_version = Unsigned("a version", std::numeric_limits<std::uint64_t>::max());
                     }
                 }
+                set.publish = PublishClause();
                 return set;
             }
             Fail(Peek().column, "expected BLOCK or CHUNK, got " + Quote(Peek()));
@@ -1190,6 +1261,7 @@ class Parser {
             BlockCondition(&del.if_version, &expressions);
             del.expressions = std::move(expressions);
             del.returning = ReturningClause(true);
+            del.publish = PublishClause();
             return del;
         }
         if (Accept("create")) {
@@ -1500,6 +1572,12 @@ class Parser {
             swap.second = Name("a table name");
             return swap;
         }
+        if (Accept("apply")) {
+            const std::size_t column = Peek().column;
+            const Literal push = Value(true);
+            if (!std::holds_alternative<Parameter>(push)) Fail(column, "the push is sent as a parameter ($1)");
+            return Apply{.push = std::get<Parameter>(push)};
+        }
         if (Accept("compact")) {
             Expect("tombstones");
             CompactTombstones compact{.table = Name("a table name")};
@@ -1539,6 +1617,13 @@ class Parser {
             // CATALOG is a keyword here: a table named catalog cannot be watched.
             if (Accept("catalog")) {
                 watch.catalog = true;
+                if (Accept("after")) watch.after = AfterPosition();
+                return watch;
+            }
+            // WATCH AREA ... replaces the areas of an open watch. No option starts
+            // with a coordinate, so WATCH area ... still watches a table named area.
+            if (IsKeyword(Peek(), "area") && PeekSecond().kind == TokenKind::kInteger) {
+                (void)FeedFilter(watch);
                 return watch;
             }
             watch.table = Name("a table name");
@@ -1558,20 +1643,7 @@ class Parser {
                     if (*watch.ack_timeout_ms == 0U) Fail(column, "ACK TIMEOUT must be positive");
                 } else if (Accept("after")) {
                     if (watch.after) Fail(column, "AFTER is given twice");
-                    // AFTER consumed the lookahead. Read opaque hex without numeric lexing.
-                    while (at_ < line_.size() && (line_[at_] == ' ' || line_[at_] == '\t')) ++at_;
-                    const auto start = at_;
-                    while (at_ < line_.size() && line_[at_] != ' ' && line_[at_] != '\t') ++at_;
-                    const auto hex = line_.substr(start, at_ - start);
-                    if (hex.size() != 32U || !std::all_of(hex.begin(), hex.end(), [](unsigned char c) {
-                        return std::isxdigit(c) != 0;
-                    })) Fail(start + 1U, "epoch must be 32 hex digits");
-                    FeedPosition position;
-                    const auto digit = [](char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; };
-                    for (std::size_t i = 0; i < position.epoch.size(); ++i)
-                        position.epoch[i] = static_cast<std::uint8_t>(digit(hex[i * 2U]) * 16 + digit(hex[i * 2U + 1U]));
-                    position.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max());
-                    watch.after = position;
+                    watch.after = AfterPosition();
                 } else break;
             }
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
@@ -1583,6 +1655,22 @@ class Parser {
             Expect("from");
             ScanChunks scan;
             scan.table = Name("a table name");
+            if (Accept("area")) {
+                scan.has_area = true;
+                auto& area = scan.area;
+                area.around = Accept("around");
+                area.dims = Point(area.first.x, area.first.y, area.first.z, true);
+                if (area.around) {
+                    Expect("radius");
+                    area.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
+                } else {
+                    Expect("to");
+                    if (Point(area.last.x, area.last.y, area.last.z, true) != area.dims)
+                        Fail(1, "AREA endpoints have different dimensions");
+                    if (area.first.x > area.last.x || area.first.y > area.last.y || area.first.z > area.last.z)
+                        Fail(1, "AREA bounds are reversed");
+                }
+            }
             while (true) {
                 const auto column = Peek().column;
                 if (Accept("after")) {
@@ -1606,10 +1694,22 @@ class Parser {
                 } else if (Accept("where")) {
                     if (scan.where) Fail(column, "WHERE is given twice");
                     scan.where = Where();
+                } else if (Accept("blocks")) {
+                    if (scan.has_area || scan.blocks) Fail(column, "AREA or BLOCKS is given twice");
+                    auto& blocks = scan.blocks.emplace();
+                    blocks.dims = Point(blocks.first.x, blocks.first.y, blocks.first.z);
+                    Expect("to");
+                    if (Point(blocks.last.x, blocks.last.y, blocks.last.z) != blocks.dims)
+                        Fail(1, "BLOCKS endpoints have different dimensions");
                 } else break;
             }
+            if (scan.after && ((scan.has_area && scan.area.dims != scan.dims) ||
+                                  (scan.blocks && scan.blocks->dims != scan.dims)))
+                Fail(1, "the AFTER cursor and the selection have different dimensions");
             if (!scan.columns.empty() && !scan.with_data) Fail(1, "COLUMNS requires WITH DATA");
             if (scan.where && scan.since && !scan.with_data) Fail(1, "WHERE with SINCE requires WITH DATA");
+            if (scan.blocks && scan.since && !scan.with_data)
+                Fail(1, "BLOCKS with SINCE requires WITH DATA");
             return scan;
         }
         throw UnknownCommandError("column " + std::to_string(first.column) + ": unknown statement " +
@@ -1621,6 +1721,8 @@ class Parser {
     std::deque<Token> tokens_;
     std::size_t next_ = 0;
     std::set<std::size_t> parameters_;
+    // While MIGRATE reads its steps.
+    bool steps_ = false;
 };
 
 }  // namespace
@@ -1651,6 +1753,19 @@ std::size_t CountParameterTokens(std::string_view line) noexcept {
 
 Parsed Parse(std::string_view line) {
     return Parser(line).Statement();
+}
+
+std::vector<Statement> ParseMigrationSteps(std::string_view text) {
+    const std::string line = "MIGRATE 'steps' " + std::string(text);
+    const auto parsed = Parse(line);
+    const auto& migrate = std::get<Migrate>(parsed.statement);
+    std::vector<Statement> steps;
+    const auto add = [&](const MigrationStatement& step) {
+        std::visit([&](const auto& inner) { steps.emplace_back(inner); }, step);
+    };
+    add(migrate.statement);
+    for (const auto& step : migrate.then) add(step);
+    return steps;
 }
 
 std::string AggregateFunctionName(const AggregateFunction& function) {
