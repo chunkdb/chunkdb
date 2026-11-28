@@ -5,6 +5,10 @@ Each table records its durability mode.
 Your filesystem and device must honor the required sync and atomic publication operations.
 
 Restore publishes its checked successor clock and immediate-parent lineage inside a guarded private copy before exposing the new epoch.
+An ordinary table that takes a name by RESTORE TABLE, SWAP TABLES or RENAME TO records a name floor above every chunk version a table of that name gave before, synced before the name changes, and opens its version clock above it.
+Each written chunk of an ordinary table reports the higher of its stored revision and the name floor, so IF VERSION refuses a version from an earlier table of the name and accepts the token from a fresh read while its version still matches.
+Follower tables retain the primary's revisions and take data writes through APPLY.
+Revisions used as positions keep their stored values: SCAN CHUNKS SINCE, feed and slot positions, the versions in feed entries, lineage fork revisions and the catalog revision.
 Committed revisions keep their values; missing chunks after a later crash do not prove that replay history remains available.
 
 ## Guarantees
@@ -12,7 +16,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | Operation | Success guarantees |
 | --- | --- |
 | Ordinary write, relaxed | Applied in memory; power loss can lose acknowledged writes, and a process crash can lose those not yet written to the WAL, up to four checkpoint intervals per chunk while a background checkpoint syncs it. |
-| Ordinary write, fsync-wal | The WAL and required directory entries are synced before success; a checkpoint syncs its image and directory before it removes the WAL. |
+| Ordinary write, fsync-wal | The WAL and required directory entries are synced before success; a checkpoint syncs its image and directory before it removes the WAL; a checkpoint that fails leaves the synced WAL in place ([Disk full](#disk-full)). |
 | Ordinary write, fsync-checkpoint | The same as fsync-wal. |
 | FLUSH WAL, every mode | All writes acknowledged before its arrival are durable in every table. |
 | Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
@@ -88,6 +92,32 @@ Read-only inspection remains available and reports an unknown completed revision
 With `catalog_revision`, the catalog revision record is synced before a catalog statement changes anything and again before its revision is published to WATCH CATALOG.
 A crash between the two moves the next start to a new revision, so a published revision never names two catalog states; see [catalog revision](design/CATALOG_REVISION.md).
 A filesystem rollback or a cold copy of the data directory keeps the catalog epoch, so a consumer must not resume against it with AFTER.
+
+## Disk full
+
+An ordinary block or chunk write that answers `DISK_FULL reason=disk_full` is unapplied in every mode.
+If its failed append reached the WAL, the WAL is cut back to its prior length before this reply.
+
+| Mode | Writes acknowledged before it |
+| --- | --- |
+| relaxed | Kept in memory and in the WAL batch; the next batch flush, eviction or FLUSH WAL writes them again. While writing the batch meets ENOSPC, FLUSH WAL answers DISK_FULL, and a crash before then loses them. |
+| fsync-wal, fsync-checkpoint | Already durable. |
+
+If writing or closing a COMMIT WAL frame reports ENOSPC and rollback succeeds, COMMIT answers `DISK_FULL reason=disk_full` in every mode and leaves the transaction unapplied.
+A checkpoint image that cannot be written leaves the chunk's image and WAL as they were; the write that started the checkpoint stays acknowledged, in fsync-checkpoint mode too, the server log reports the failure, and a later write or eviction tries again.
+The WAL grows until a checkpoint succeeds.
+A recoverable ENOSPC during WAL append or checkpoint image creation leaves the table serving.
+A WAL that a backup on the same file system hard-links is cut back by writing a shortened copy, which itself needs free space.
+When a WAL cannot be cut back, the table refuses changes until RECOVER TABLE or a restart.
+An ordinary write whose records may remain answers OUTCOME_UNKNOWN.
+A COMMIT answers INTERNAL and is unapplied because recovery removes its records.
+A statement whose eviction of a chunk from its own table could not cut back the WAL answers INTERNAL and is also unapplied.
+A failed file or directory sync during FLUSH WAL leaves the table refusing changes until RECOVER TABLE or a restart, since a retried sync can succeed after the system dropped the unwritten data.
+The table's error is `OUTCOME_UNKNOWN stage=barrier_sync`, or `OUTCOME_UNKNOWN stage=wal_append_repair` if the WAL cutback also fails.
+FLUSH WAL waits for barriers on all serving tables, even after a failure, and reports an unknown outcome with its `table` name before any definite error.
+SWAP TABLES stops at its first failed barrier before exchanging the names and reports `table` if that barrier's outcome is unknown.
+
+Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the table option `max_disk_bytes` to bound one table; see [Server flags](SERVER_FLAGS.md#disk-space).
 
 ## Platforms and scope
 

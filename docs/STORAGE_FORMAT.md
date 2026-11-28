@@ -143,8 +143,11 @@ A `compat` extension can be discarded by a writer that does not understand it.
 | 5 | CRC32 of all preceding bytes (`u32`) |
 
 Options are consecutive `type:u16, length:u16, value:length` entries filling the declared area.
-Type 1 is `version_floor:u64`, the lower bound for a newly initialized table clock.
-DROP raises it to at least the dropped table’s reserved ceiling, preventing token reuse after recreation.
+Type 1 is `version_floor:u64`, the lower bound for ordinary table clocks: a new clock starts at or above it, and an existing clock below it is raised to it and synced before its first token.
+DROP TABLE raises it to at least the dropped table’s reserved ceiling sampled after draining writers, ALTER TABLE ... RENAME TO to at least the renamed table’s ceiling and SWAP TABLES to at least both tables’ ceilings.
+The floor is synced before the name changes so an ordinary table that takes a name never reissues a token of a table that held it.
+RENAME and SWAP wait for an in-flight clock extension and include the ceiling that reopening would read from its record.
+An exhausted directory floor can still be persisted as an ordinary table's clock ceiling, so the table remains readable and writes that require new local revisions fail with clock exhaustion.
 Missing floor is zero; new clocks start at least at 1, and duplicate floor entries or a wrong length are invalid.
 Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_groups` is set.
 It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
@@ -217,24 +220,34 @@ Options use the same TLV layout as the root manifest:
 | 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
 | 14 | follower base revision `u64`, including zero | absent |
 | 13 | `expire_column`: block column ID `u32`, nonzero, of an unsigned 64-bit column | absent: no expiry |
+| 15 | name floor `u64`, positive | absent |
+| 12 | table file byte limit `u64`, positive | absent (no limit) |
 
 Catalog tables repeat their directory's exact scope and require its admitted directory context when opened.
 A standalone table uses role 1 with its own `store_id` as the scope's directory identity; opening an isolated catalog table does not infer standalone ownership.
-Scope is separate from mutable options and survives schema, option and lineage replacements.
+Scope is separate from mutable options and survives schema, option, lineage and name-floor replacements.
 
-Each known option appears at most once; absent options take defaults, and incorrect lengths or values are invalid. Types 8 and 9 are written only for explicit table overrides; leaving them absent preserves inheritance across restart and unrelated option changes. Type 7 is not a known option.
+Each known option appears at most once; absent options take defaults, and incorrect lengths or values are invalid.
+Types 8 and 9 are written only for explicit table overrides; leaving them absent preserves inheritance across restart and unrelated option changes.
+Type 7 is not a known option.
 Type 13 is written only while the table has an `expire_column`; a manifest whose type 13 names no unsigned 64-bit block column, or one a pending narrowing changes, is refused, and so is any change that would write one.
+Type 12 is written only while the table sets a limit; a build without it refuses to open such a table until `ALTER TABLE ... SET max_disk_bytes = 0` removes it.
 
+Type 15 is the name floor: SWAP TABLES, ALTER TABLE ... RENAME TO and RESTORE TABLE write the directory version floor there for an ordinary table, synced before the name changes, when it is higher than the table's name floor.
+A written chunk whose stored revision is below it reports the name floor as its version to clients and to IF VERSION; its stored revision keeps its value, and the table's clock opens strictly above the name floor.
+A build that does not know type 15 refuses the manifest.
+SWAP TABLES, ALTER TABLE ... RENAME TO and online RESTORE TABLE refuse an effective name floor that leaves too little space for a reservation above it before publishing an ordinary table under the new name.
 Types 10 and 11 belong to incompatibility feature `table_lineage` (`0x4`) and must appear together.
 The parent epoch differs from the table's current epoch; the fork revision preserves its exact unsigned value.
 New tables omit both fields.
-Schema and option replacements preserve lineage, the follower marker and unknown compatible option entries.
-Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields.
+Schema and option replacements preserve lineage, the follower marker, the name floor and unknown compatible option entries.
+Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields, and the restored table opens at least at the directory version floor and above its name floor.
 Committed image and WAL revisions retain their numeric values; reserved tokens belonging to the parent epoch do not set the restored frontier.
 
 Type 14 marks a follower table, which changes only through APPLY; its store id is the primary's epoch.
 A build that does not know type 14 refuses to open the table.
 At a start the follower's completed revision is the higher of the base revision and the highest revision its coordinate index recovers; its version clock starts above it, below the persisted ceiling when that is higher.
+A follower reports the primary's versions and opens its clock independently of the directory version floor and the table name floor.
 
 ### Feature activation decision
 

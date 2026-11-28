@@ -668,7 +668,8 @@ struct FileUsage {
     const auto expire_column = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
         [&](const Column& column) { return column.id == info.options.expire_column; });
     const bool expires = info.options.expire_column != 0U && expire_column != info.schema.columns.end();
-    Protocol::AppendMapHeader(reply, 8U + (follower ? 1U : 0U) + (expires ? 1U : 0U));
+    Protocol::AppendMapHeader(reply, 8U + (follower ? 1U : 0U) + (expires ? 1U : 0U) +
+        (info.options.max_disk_bytes ? 1U : 0U));
     key("durability_mode");
     Protocol::AppendBulk(reply, DurabilityModeName(info.options.durability_mode));
     key("checkpoint_updates");
@@ -692,6 +693,10 @@ struct FileUsage {
     if (expires) {
         key("expire_column");
         Protocol::AppendBulk(reply, expire_column->name);
+    }
+    if (info.options.max_disk_bytes) {
+        key("max_disk_bytes");
+        Protocol::AppendInteger(reply, static_cast<std::uint64_t>(*info.options.max_disk_bytes));
     }
     key("epoch");
     Protocol::AppendBulk(reply, StoreIdHex(store != nullptr ? store->store_id() : info.store_id));
@@ -1077,7 +1082,8 @@ void RequireLocalWrites(const ChunkStore& store, std::string_view table, std::st
 
 // APPLY $1 into the follower whose epoch the push names.
 [[nodiscard]] std::string ApplyPush(
-    const std::function<std::shared_ptr<Table>(const StoreId&)>& find, const std::optional<std::string>& frame) {
+    const TableCatalog& catalog, const std::function<std::shared_ptr<Table>(const StoreId&)>& find,
+    const std::optional<std::string>& frame) {
     if (!frame.has_value()) throw std::invalid_argument("the push cannot be NULL");
     const auto value = DecodeReplicationValue(*frame);
     const auto header = ReadReplicationPushHeader(value);
@@ -1091,8 +1097,9 @@ void RequireLocalWrites(const ChunkStore& store, std::string_view table, std::st
     const Geometry& geometry = store.geometry();
     const auto push = ReadReplicationPush(value, geometry.dims(), name);
     const auto apply = store.LockReplicationApply();
-    if (push.kind == ReplicationPushKind::kProgress) return ApplyReply(store.ApplyReplicatedProgress(push.revision));
     if (const auto completed = store.CompletedRevision(); completed && push.revision <= *completed) return ApplyReply(false);
+    catalog.RequireDiskRoom(table.get());
+    if (push.kind == ReplicationPushKind::kProgress) return ApplyReply(store.ApplyReplicatedProgress(push.revision));
     const auto& schema = geometry.layout().schema();
     if (push.schema_version != schema.version) return ApplySchemaMismatch(schema.version, push.schema_version, name);
     const auto coordinates = [](const ChunkCoord& coord) {
@@ -1979,6 +1986,7 @@ std::string CommandEngine::ExecuteStatement(
                         if (!MayReplayMigration(require_auth, user.get(), record))
                             throw PermissionDeniedError("migration name '" + record.name + "' is recorded for a change outside your rights");
                     };
+                    catalog_->RequireDiskRoom();
                     return Protocol::SimpleString(catalog_->Migrate(request, config_.users.get()) ? "applied" : "skipped");
                 },
                 [&](const cql::ShowMigrations&) {
@@ -2256,8 +2264,7 @@ std::string CommandEngine::ExecuteStatement(
                                                                : MetricsRegistry::CommandClass::kPointWrite;
                     RequireRight(session, set.table, Right::kWrite);
                     RequireNoVersionInTxn(session, set.if_version);
-                    const auto lease = session.transaction != nullptr ? TxnLease(session, set.table)
-                                                                      : AcquireNamedTable(session, set.table);
+                    const auto lease = WriteLease(session, set.table);
                     ChunkStore& store = lease.store();
                     RequireLocalWrites(store, set.table, "SET BLOCK");
                     RequireDimensions(store.geometry(), set.dims);
@@ -2314,7 +2321,7 @@ std::string CommandEngine::ExecuteStatement(
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
-                    const auto lease = AcquireNamedTable(session, del.table);
+                    const auto lease = WriteLease(session, del.table);
                     RequireLocalWrites(lease.store(), del.table, "DELETE BLOCK");
                     RequireDimensions(lease.store().geometry(), del.dims);
                     const auto message = PublishedMessage(del.publish.get(), lease.store(), parameters);
@@ -2345,6 +2352,7 @@ std::string CommandEngine::ExecuteStatement(
                         private_state = own != txn.writes.end();
                         state = own != txn.writes.end() ? own->second
                                                         : store.ReadChunkStateAt(*txn.snapshot, coord);
+                        state.version = store.ReportedVersion(state.version);
                     } else {
                         state = store.ReadChunkState(coord);
                     }
@@ -2360,8 +2368,7 @@ std::string CommandEngine::ExecuteStatement(
                     RequireNoVersionInTxn(session, set.if_version);
                     if (session.transaction != nullptr && set.if_absent)
                         throw std::invalid_argument("IF ABSENT is not used inside a transaction: COMMIT checks every chunk the transaction touched");
-                    const auto lease = session.transaction != nullptr ? TxnLease(session, set.table)
-                                                                      : AcquireNamedTable(session, set.table);
+                    const auto lease = WriteLease(session, set.table);
                     ChunkStore& store = lease.store();
                     RequireLocalWrites(store, set.table, "SET CHUNK");
                     const auto& geometry = store.geometry();
@@ -2556,7 +2563,7 @@ std::string CommandEngine::ExecuteStatement(
                                 Protocol::AppendInteger(row.text, coord.y);
                                 if (get.dims == 3U) Protocol::AppendInteger(row.text, coord.z);
                                 const bool private_state = session.transaction != nullptr && session.transaction->writes.contains(coord);
-                                ChunkState state{.version = entry->version, .payload = std::move(entry->payload),
+                                ChunkState state{.version = store.ReportedVersion(entry->version), .payload = std::move(entry->payload),
                                     .presence_bitmap = std::move(entry->presence_bitmap), .vars = std::move(entry->vars), .written = true,
                                     .commit_time_ms = entry->commit_time_ms, .chunk_columns = std::move(entry->chunk_columns)};
                                 if (scaled) state = ScaleChunkState(store.geometry(), *scaled, *scale, columns, state);
@@ -2696,6 +2703,7 @@ std::string CommandEngine::ExecuteStatement(
                     cql::CreateTable plain = create;
                     const auto follower = TakeFollowerOption(plain);
                     if (follower) RequireReplication(session);
+                    catalog_->RequireDiskRoom();
                     (void)catalog_->Create(create.table, [&] {
                         auto definition = DefinitionFrom(plain, catalog_->default_options());
                         definition.follower_epoch = follower;
@@ -2942,7 +2950,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::Apply& apply) {
                     command_class = MetricsRegistry::CommandClass::kChunkWrite;
                     RequireReplication(session);
-                    return ApplyPush([this](const StoreId& epoch) { return TableOfEpoch(epoch); },
+                    return ApplyPush(*catalog_, [this](const StoreId& epoch) { return TableOfEpoch(epoch); },
                         parameters[apply.push.index - 1U]);
                 },
                 [&](const cql::Backup& backup) {
@@ -3032,6 +3040,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (config_.backup_dir.empty())
                         throw std::invalid_argument("RESTORE TABLE is disabled: set --backup-dir <path>");
+                    catalog_->RequireDiskRoom();
                     TableRestoreRequest request;
                     request.backup = ResolveBackupSource(config_.backup_dir, restore.path);
                     request.table = restore.table;
@@ -3185,16 +3194,19 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendMapHeader(reply.text(), filtered ? 6U : 5U);
                     Protocol::AppendBulk(reply.text(), "chunks");
                     Protocol::AppendArrayHeader(reply.text(), page.entries.size());
-                    for (const auto& entry : page.entries) {
+                    for (auto& entry : page.entries) {
                         CheckStatementCancellation();
                         Protocol::AppendArrayHeader(reply.text(), static_cast<std::size_t>(geometry.dims()) + 1U + (scan.with_data ? 1U : 0U));
                         Protocol::AppendInteger(reply.text(), entry.coord.x);
                         Protocol::AppendInteger(reply.text(), entry.coord.y);
                         if (geometry.dims() == 3U) Protocol::AppendInteger(reply.text(), entry.coord.z);
-                        Protocol::AppendInteger(reply.text(), entry.version);
+                        const auto version = lease.store().ReportedVersion(entry.version);
+                        Protocol::AppendInteger(reply.text(), version);
                         if (scan.with_data) {
-                            if (entry.data) AppendChunkState(reply, geometry, *entry.data, columns, false);
-                            else Protocol::AppendNull(reply.text());
+                            if (entry.data) {
+                                entry.data->version = version;
+                                AppendChunkState(reply, geometry, *entry.data, columns, false);
+                            } else Protocol::AppendNull(reply.text());
                         }
                         if (reply.size() > kMaxChunkRangeResponseBytes)
                             throw std::invalid_argument("scan response exceeds its byte limit");
@@ -3523,6 +3535,13 @@ Table::Lease CommandEngine::TxnLease(SessionState& session, const std::string& t
     return std::move(*lease);
 }
 
+Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table) {
+    if (session.transaction != nullptr) return TxnLease(session, table);
+    auto lease = AcquireNamedTable(session, table);
+    catalog_->RequireDiskRoom(session.table.get());
+    return lease;
+}
+
 void CommandEngine::TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const {
     // COMMIT of a READ ONLY transaction checks no chunk: no read set, no
     // read limit.
@@ -3686,7 +3705,7 @@ std::string CommandEngine::BlockWriteWithExpressions(
     // E3); WRITE includes READ.
     RequireRight(session, table, Right::kWrite);
     RequireNoVersionInTxn(session, if_version);
-    const auto lease = session.transaction != nullptr ? TxnLease(session, table) : AcquireNamedTable(session, table);
+    const auto lease = WriteLease(session, table);
     ChunkStore& store = lease.store();
     RequireLocalWrites(store, table, set != nullptr ? "SET BLOCK" : "DELETE BLOCK");
     const Geometry& geometry = store.geometry();
@@ -3838,7 +3857,7 @@ std::string CommandEngine::BlockWriteWithExpressions(
         const ChunkState& state = own->second;
         block = geometry.dims() == 3U ? store.BlockInState3D(state, x, y, z) : store.BlockInState(state, x, y);
         if (plan.reads_chunk_columns) chunk_columns = store.ChunkColumnValues(state.chunk_columns.get());
-        version = state.version;
+        version = store.ReportedVersion(state.version);
     } else {
         auto read = geometry.dims() == 3U ? store.GetBlockWithVersion3DAt(*txn.snapshot, x, y, z)
                                           : store.GetBlockWithVersionAt(*txn.snapshot, x, y);
@@ -3908,6 +3927,8 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     if (!store.OwnsTxnSnapshot(*txn->snapshot)) {
         throw changed();
     }
+    // Refused like a plain write; the transaction ends unapplied.
+    if (!txn->writes.empty()) catalog_->RequireDiskRoom(session.table.get());
     std::vector<ChunkCoord> read_set;
     read_set.reserve(txn->read_set.size());
     for (const auto& coord : txn->read_set) {
