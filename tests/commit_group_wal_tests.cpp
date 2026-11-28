@@ -12,6 +12,7 @@
 #include "chunkdb/crc32.hpp"
 #include "commit_group_wal.hpp"
 #include "feature_flags.hpp"
+#include "owner_artifact_allocation_guard.hpp"
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
 
@@ -54,6 +55,16 @@ Bytes Frame(std::uint64_t revision, std::optional<WalGroupRef> group = {}, std::
 }
 
 void Append(Bytes& wal, const Bytes& frame) { wal.insert(wal.end(), frame.begin(), frame.end()); }
+
+std::size_t FrameBodyOffset(const Bytes& frame) {
+    return kWalFrameFixedHeaderSize + ReadLe16(frame, 22U) + kWalFrameHeaderCrcSize;
+}
+
+void RefreshFrameBodyCrc(Bytes& frame) {
+    const auto at = FrameBodyOffset(frame);
+    frame.resize(frame.size() - kWalFrameTrailerSize);
+    WriteLe32(frame, Crc32(frame.data() + at, frame.size() - at));
+}
 
 template <typename F>
 void RejectWith(std::string_view reason, F&& action) {
@@ -181,6 +192,18 @@ void CutsAndDamage() {
     Append(wal, Frame(4U));
     RejectWith("frame_crc_mismatch", [&] { (void)Scan(wal, geometry); });
 
+    // An unchecked TLV length cannot hide a later checksum-valid member.
+    auto oversized_tlv = Frame(3U);
+    oversized_tlv[22U] = 0xffU;
+    oversized_tlv[23U] = 0xffU;
+    wal = prefix;
+    Append(wal, oversized_tlv);
+    const auto unverified_tail = Scan(wal, geometry);
+    assert(unverified_tail.scan.end == CommitGroupWalEnd::kCrashTail &&
+        unverified_tail.scan.complete_bytes == prefix.size());
+    Append(wal, Frame(4U, WalGroupRef{{5U}, 1U, 0U}));
+    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
+
     wal = prefix;
     Append(wal, Frame(2U));
     RejectWith("frame_revision_order", [&] { (void)Scan(wal, geometry); });
@@ -220,6 +243,105 @@ void CutsAndDamage() {
     });
 }
 
+void SchemaOrder() {
+    const auto base = MakeGeometry();
+    const auto blocks = AddColumn(base.layout().schema(), {.id = 0U, .name = "extra",
+        .type = {ColumnKind::kUnsigned, 8U}, .has_default = true, .default_value = {9U}});
+    auto config = base.config();
+    config.block_bits = FixedBitsPerBlock(blocks);
+    const Geometry geometry(config, blocks);
+    assert(geometry.LayoutAt(1U).schema().version == 1U && geometry.LayoutAt(2U).schema().version == 2U);
+    const WalGroupRef group{kGroup, 1U, 0U};
+    auto forward = BuildWalHeader(kCoord, kTable, kGrouped);
+    Append(forward, Frame(2U));
+    Append(forward, Frame(3U, group, 7U, 2U));
+    const auto admitted = Scan(forward, geometry);
+    assert(admitted.frames.size() == 1U && admitted.frames.front().schema_version == 2U);
+
+    auto backward = BuildWalHeader(kCoord, kTable, kGrouped);
+    Append(backward, Frame(2U, {}, 7U, 2U));
+    Append(backward, Frame(3U, group));
+    std::istringstream input(std::string(backward.begin(), backward.end()), std::ios::binary);
+    bool visited = false;
+    RejectWith("frame_schema_version_order", [&] {
+        (void)ScanCommitGroupWal(input, backward.size(), geometry, kCoord, kTable, kGrouped,
+            [&](const auto&) { visited = true; });
+    });
+    assert(!visited);
+}
+
+void DiscoveryDoesNotMaterializeSpans() {
+    const auto geometry = MakeGeometry();
+    const WalGroupRef group{kGroup, 1U, 0U};
+    auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    WalFrameBuilder frame(&wal, 1U, {}, {}, false, group);
+    constexpr std::size_t spans = 8192U;
+    frame.Reserve(spans * WalFrameBuilder::SpanRecordBytes(1U));
+    const std::uint8_t value = 7U;
+    for (std::size_t i = 0U; i < spans; ++i) frame.AppendSpan(0U, &value, 1U);
+    (void)frame.Finish(2U, 20U);
+    std::istringstream input(std::string(wal.begin(), wal.end()), std::ios::binary);
+    // One raw frame fits. The former vector of three size_t fields per span does not.
+    const owner_artifact_allocation::Guard bounded(wal.size() + 1024U);
+    std::size_t visited = 0U;
+    const auto result = ScanCommitGroupWal(input, wal.size(), geometry, kCoord, kTable, kGrouped,
+        [&](const auto& discovered) { assert(discovered.group == group); ++visited; });
+    assert(result.end == CommitGroupWalEnd::kComplete && result.complete_bytes == wal.size() && visited == 1U);
+}
+
+void ValidationOnlyRecordChecks() {
+    const auto base = MakeGeometry();
+    const auto blocks = AddColumn(base.layout().schema(), {.id = 0U, .name = "data",
+        .type = {ColumnKind::kBytes, 8U}, .nullable = true, .default_value = {}});
+    auto config = base.config();
+    config.block_bits = FixedBitsPerBlock(blocks);
+    const Geometry geometry(config, blocks);
+    constexpr FeatureFlags features{.incompat = kGrouped.incompat | kFeatureFeedSlots};
+    const auto header = BuildWalHeader(kCoord, kTable, features);
+    const WalGroupRef group{kGroup, 1U, 0U};
+    const auto check = [&](const Bytes& records) {
+        auto wal = header;
+        Append(wal, records);
+        return Scan(wal, geometry, features);
+    };
+    const Bytes value{7U};
+    Bytes updates;
+    WalFrameBuilder update(&updates, 2U, {}, {}, false, group);
+    update.AppendVarPut({2U, 0U}, value);
+    update.AppendVarDel({2U, 1U});
+    (void)update.Finish(2U, 20U);
+    assert(check(updates).frames.size() == 1U);
+    const auto deletion = FrameBodyOffset(updates) + kWalRecordHeaderSize + kVarEntryHeaderBytes + value.size();
+    updates[deletion + kWalRecordHeaderSize + 4U] = 0U;
+    RefreshFrameBodyCrc(updates);
+    RejectWith("record_vars_order", [&] { (void)check(updates); });
+
+    Bytes encoded;
+    ChunkVars replacement;
+    replacement.Assign({2U, 0U}, value);
+    WalFrameBuilder replace(&encoded, 2U, {}, {}, false, group);
+    replace.AppendVarReplace(replacement);
+    (void)replace.Finish(2U, 20U);
+    assert(check(encoded).frames.size() == 1U);
+    encoded[FrameBodyOffset(encoded) + kWalRecordHeaderSize + 8U] = 2U;
+    RefreshFrameBodyCrc(encoded);
+    RejectWith("record_vars_invalid", [&] { (void)check(encoded); });
+
+    const auto gc = [&](std::uint8_t payload_byte) {
+        Bytes records;
+        WalFrameBuilder collect(&records, 2U, {}, {}, true);
+        const Bytes payload(geometry.ChunkPayloadBytes(), payload_byte);
+        const Bytes presence(ChunkPresenceBitmapBytes(geometry), 0U);
+        collect.AppendSpan(0U, payload.data(), payload.size());
+        collect.AppendSpan(static_cast<std::uint32_t>(payload.size()), presence.data(), presence.size());
+        collect.AppendVarReplace(ChunkVars{});
+        (void)collect.Finish(2U, 20U);
+        return records;
+    };
+    assert(check(gc(0U)).scan.end == CommitGroupWalEnd::kComplete);
+    RejectWith("frame_gc_invalid", [&] { (void)check(gc(1U)); });
+}
+
 void ReplayStillRefusesGroupFrames() {
     const auto geometry = MakeGeometry();
     auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
@@ -237,7 +359,11 @@ void ReplayStillRefusesGroupFrames() {
 }  // namespace
 
 int main() {
+    owner_artifact_allocation::CalibrateAligned();
     ExactMemberBinding();
     CutsAndDamage();
+    SchemaOrder();
+    DiscoveryDoesNotMaterializeSpans();
+    ValidationOnlyRecordChecks();
     ReplayStillRefusesGroupFrames();
 }

@@ -164,6 +164,7 @@ Journal tests cover exact creation syncs, refused re-creation, arrivals and subs
 Canonical-root tests cover installation, idempotent re-admission with fresh syncs, refusal of ACTIVE, foreign-scope and generation-two roots, identical and foreign arrivals and substitution.
 Crash children stop after the stage, leaf and directory syncs of journal creation and the temporary, root and directory syncs of installation, then require an absent name or the exact bytes; they model a process crash, while sync order is checked by observer counts.
 Journal append crash children stop after each decision and receipt append and sync, and after the inventory temporary, published file and directory syncs.
+The journal file's post-sync observer drives both sync stops. Append stops and inventory staging check the number of journal syncs already completed.
 Reopening against the original inventory finds only uncertified records beyond its original cut. A visible new inventory checks against the exact complete journal prefix and remains unselected under the canonical INACTIVE root.
 No test can inject a failed journal write or a change during a native scan, so those fences are checked by review only.
 Isolated omission controls target no-follow and native type admission, digest and measured-length checks, namespace scope, correct writer ownership and publication ordering.

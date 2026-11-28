@@ -66,6 +66,17 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
     return selection;
 }
 
+void CommitGroupCoordinator::DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
+    const CommitGroupLiveWalVisitor& visit_wal) const {
+    if (!writable_) Fail("live WAL discovery requires the exclusive writer");
+    if (!visit_frame || !visit_wal) throw std::invalid_argument("live WAL discovery requires both visitors");
+    const auto owner = ReadOwner();
+    if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("live WAL discovery requires an ACTIVE owner");
+    io_.DiscoverLiveWals(visit_frame, visit_wal);
+    const auto current = ReadOwner();
+    if (!current || current->reference != owner->reference) Fail("canonical owner changed during live WAL discovery");
+}
+
 CommitOwnerStagedArtifact CommitGroupCoordinator::InstallInactiveOwner() {
     if (!writable_) Fail("read-only coordinator cannot install an owner");
     return io_.InstallCanonicalInactive();

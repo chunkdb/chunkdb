@@ -922,19 +922,19 @@ struct JournalCrashRecords {
     auto journal = writer.OpenJournal(kJournal);
     (void)journal.Scan(EmptyInventory());
     const JournalCrashRecords records;
-    (void)journal.Append(records.decision);
-    if (point == JournalCrashPoint::kDecisionAppend) ExitAbruptly(86);
-    journal.Sync();
-    if (point == JournalCrashPoint::kDecisionSync) ExitAbruptly(86);
-    (void)journal.Append(records.receipt);
-    if (point == JournalCrashPoint::kReceiptAppend) ExitAbruptly(86);
-    journal.Sync();
-    if (point == JournalCrashPoint::kReceiptSync) ExitAbruptly(86);
-
     const auto inventory = records.Inventory();
     const auto leaf = root / kObjects / Hex(crypto::Sha256Of(SerializeCommitJournalInventory(inventory)));
+    const auto journal_leaf = JournalLeaf(root);
+    unsigned journal_syncs = 0U;
     bool inventory_synced = false;
     SetFileSyncObserverForTests([&](const auto& path) {
+        if (path == journal_leaf) {
+            ++journal_syncs;
+            if ((point == JournalCrashPoint::kDecisionSync && journal_syncs == 1U) ||
+                (point == JournalCrashPoint::kReceiptSync && journal_syncs == 2U))
+                ExitAbruptly(86);
+            return;
+        }
         if (point == JournalCrashPoint::kInventoryTemporarySync && path.filename().string().starts_with(".owner-stage-"))
             ExitAbruptly(86);
         if (path == leaf) {
@@ -946,6 +946,17 @@ struct JournalCrashRecords {
         if (point == JournalCrashPoint::kInventoryDirectorySync && inventory_synced && path == root / kObjects)
             ExitAbruptly(86);
     });
+
+    (void)journal.Append(records.decision);
+    assert(journal_syncs == 0U);
+    if (point == JournalCrashPoint::kDecisionAppend) ExitAbruptly(86);
+    journal.Sync();
+    assert(journal_syncs == 1U);
+    (void)journal.Append(records.receipt);
+    assert(journal_syncs == 1U);
+    if (point == JournalCrashPoint::kReceiptAppend) ExitAbruptly(86);
+    journal.Sync();
+    assert(journal_syncs == 2U);
     (void)writer.StageJournalInventory(inventory);
     ExitAbruptly(87);
 }

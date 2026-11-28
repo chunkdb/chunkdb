@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -17,10 +19,12 @@
 #include "commit_owner_artifact_identity.hpp"
 #include "file_permissions.hpp"
 #include "process_lock.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "store_manifest.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "populated_index_format.hpp"
+#include "table_swap_guard.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -472,6 +476,178 @@ void RequireExactRoot(const Native& file, std::span<const std::uint8_t> expected
     if (Extent(file) == actual.size()) ReadAt(file, 0U, actual);
     if (Extent(file) != actual.size() || !std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()))
         Damage("canonical owner root is not the generation-one INACTIVE root");
+}
+
+template <typename Match, typename Visit>
+void VisitNativeChildren(const Native& directory, const Match& match, const Visit& visit) {
+#ifdef _WIN32
+    alignas(8) std::array<std::uint8_t, 64U * 1024U> buffer{};
+    bool first = true;
+    for (;;) {
+        if (!GetFileInformationByHandleEx(directory.get(), first ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo,
+                buffer.data(), static_cast<DWORD>(buffer.size()))) {
+            const auto error = GetLastError();
+            if (error == ERROR_NO_MORE_FILES) return;
+            NativeError("enumerate pinned directory", error);
+        }
+        first = false;
+        std::size_t at = 0U;
+        for (;;) {
+            constexpr auto fixed = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
+            if (at > buffer.size() - fixed) Damage("invalid native directory entry");
+            const auto* entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + at);
+            const auto length = static_cast<std::size_t>(entry->FileNameLength);
+            if (length % sizeof(WCHAR) != 0U || length > buffer.size() - at - fixed)
+                Damage("invalid native directory name extent");
+            std::string name;
+            for (std::size_t i = 0U; i < length / sizeof(WCHAR); ++i) {
+                // Keep reserved ASCII prefixes and suffixes detectable even
+                // when a non-ASCII interior makes the name noncanonical.
+                const auto unit = entry->FileName[i];
+                name.push_back(unit > 127U ? static_cast<char>(0x80U) : static_cast<char>(unit));
+            }
+            if (match(name))
+                visit(name, (entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U,
+                    (entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U);
+            if (entry->NextEntryOffset == 0U) break;
+            const auto next = static_cast<std::size_t>(entry->NextEntryOffset);
+            if (next % 8U != 0U || next < fixed + length || next > buffer.size() - at - fixed)
+                Damage("invalid native directory continuation");
+            at += next;
+        }
+    }
+#else
+    const auto fd = ::openat(directory.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) NativeError("open pinned directory for enumeration");
+    auto* stream = ::fdopendir(fd);
+    if (!stream) { const auto error = errno; (void)::close(fd); NativeError("enumerate pinned directory", error); }
+    struct CloseDirectory { void operator()(DIR* value) const noexcept { (void)::closedir(value); } };
+    const std::unique_ptr<DIR, CloseDirectory> owned(stream);
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(stream);
+        if (!entry) { if (errno != 0) NativeError("read pinned directory"); return; }
+        const std::string name(entry->d_name);
+        if (!match(name)) continue;
+        struct stat status{};
+        if (::fstatat(directory.get(), name.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0)
+            NativeError("inspect pinned directory entry");
+        visit(name, S_ISDIR(status.st_mode), S_ISLNK(status.st_mode));
+    }
+#endif
+}
+
+std::vector<std::string> ManagedTableNames(const Native& tables, bool discovering_groups = false) {
+    constexpr std::string_view parked_prefix = ".chunkdb.swap.";
+    std::vector<std::string> names;
+    VisitNativeChildren(tables, [&](std::string_view name) {
+        return IsValidTableName(name) || (discovering_groups && name.starts_with(parked_prefix));
+    }, [&](const std::string& name, bool directory, bool redirected) {
+        if (name.starts_with(parked_prefix)) Damage("parked table needs metadata recovery before live WAL discovery");
+        if (redirected) Damage("redirected managed table directory");
+        if (directory) names.push_back(name);
+    });
+    std::sort(names.begin(), names.end());
+    if (std::adjacent_find(names.begin(), names.end()) != names.end()) Damage("catalog inventory changed during enumeration");
+    return names;
+}
+
+void RequireNoPendingMetadataAt(const Native& directory, const std::filesystem::path& label) {
+    for (const auto* name : {"chunkdb.bootstrap.pending", "chunkdb.feature.pending", "chunkdb.migration.pending",
+            ".chunkdb.restore.incomplete", ".chunkdb.backup.incomplete"}) {
+        const auto pending = OpenChild(directory, name, false, false, false, true, label / name);
+        if (pending) Damage("pending metadata requires completed writer recovery");
+    }
+}
+
+std::optional<std::vector<std::uint8_t>> ReadManifestAt(const Native& directory, const std::filesystem::path& label,
+    bool catalog) {
+    const auto name = std::string(catalog ? kDataDirManifestFileName : kStoreManifestFileName);
+    const auto file = OpenChild(directory, name, false, false, false, true, label / name);
+    if (!file) return {};
+    const auto extent = Extent(file);
+    const auto maximum = catalog ? kDataDirManifestMaxSize : kStoreManifestMaxSize;
+    if (extent > maximum) Damage("manifest extent exceeds its format ceiling");
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(extent));
+    ReadAt(file, 0U, bytes);
+    if (Extent(file) != extent) Damage("manifest extent changed during admission");
+    return bytes;
+}
+
+// The WAL scanner seeks from the beginning and reads exact bounded spans.
+// This adapter retains the native relative open for both reads and measures.
+class NativeWalInput final : public std::streambuf {
+  public:
+    NativeWalInput(const Native& file, std::uint64_t extent) : file_(file), extent_(extent) {}
+
+  protected:
+    std::streamsize xsgetn(char* output, std::streamsize count) override {
+        if (count < 0 || static_cast<std::uint64_t>(count) > extent_ - offset_) return 0;
+        auto bytes = std::span(reinterpret_cast<std::uint8_t*>(output), static_cast<std::size_t>(count));
+        ReadAt(file_, offset_, bytes);
+        offset_ += bytes.size();
+        return count;
+    }
+
+    pos_type seekoff(off_type offset, std::ios_base::seekdir direction, std::ios_base::openmode mode) override {
+        if (direction != std::ios_base::beg || mode != std::ios_base::in ||
+            offset < 0 || static_cast<std::uint64_t>(offset) > extent_) return pos_type(off_type(-1));
+        offset_ = static_cast<std::uint64_t>(offset);
+        return pos_type(offset);
+    }
+
+  private:
+    const Native& file_;
+    std::uint64_t extent_ = 0U;
+    std::uint64_t offset_ = 0U;
+};
+
+void RequireChildBinding(const Native& parent, const Native& opened, const std::string& name, bool directory,
+    const std::filesystem::path& label) {
+    const auto current = OpenChild(parent, name, directory, false, false, false, label, true, true);
+    if (!SameObject(opened.get(), current.get())) Damage("path generation changed during live WAL discovery");
+}
+
+bool HasWalSuffix(std::string_view name) {
+    if (name.size() < 4U) return false;
+    const auto suffix = name.substr(name.size() - 4U);
+    return suffix[0] == '.' && (suffix[1] == 'w' || suffix[1] == 'W') &&
+        (suffix[2] == 'a' || suffix[2] == 'A') && (suffix[3] == 'l' || suffix[3] == 'L');
+}
+
+void ScanTableWals(const Native& table, const std::filesystem::path& table_label, const StoreManifest& manifest,
+    const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) {
+    const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+    VisitNativeChildren(table, [](std::string_view name) {
+        return name.starts_with("L_") || name.starts_with("l_") ||
+            ((name.starts_with("C_") || name.starts_with("c_")) && HasWalSuffix(name));
+    }, [&](const std::string& name, bool directory, bool redirected) {
+        if (HasWalSuffix(name) && (name.starts_with("C_") || name.starts_with("c_")))
+            Damage("live WAL is outside its large-chunk directory");
+        LargeChunkCoord large{};
+        if (!ParseLargeChunkName(name, geometry.dims(), &large)) Damage("noncanonical large-chunk directory name");
+        if (!directory || redirected) Damage("large-chunk entry is not a plain directory");
+        const auto label = table_label / name;
+        const auto chunk_dir = OpenChild(table, name, true, false, false, false, label);
+        VisitNativeChildren(chunk_dir, HasWalSuffix, [&](const std::string& wal, bool wal_directory, bool wal_redirected) {
+            ChunkCoord coord{};
+            if (!wal.ends_with(".wal") || !ParseChunkFileStem(std::string_view(wal).substr(0U, wal.size() - 4U),
+                    geometry.dims(), &coord)) Damage("noncanonical live WAL name");
+            if (geometry.ChunkToLarge(coord) != large) Damage("live WAL is in the wrong large-chunk directory");
+            if (wal_directory || wal_redirected) Damage("live WAL is not a plain file");
+            const auto wal_label = label / wal;
+            const auto file = OpenChild(chunk_dir, wal, false, false, false, false, wal_label);
+            const auto extent = Extent(file);
+            NativeWalInput buffer(file, extent);
+            std::istream input(&buffer);
+            input.exceptions(std::ios_base::badbit);
+            const auto scan = ScanCommitGroupWal(input, extent, geometry, coord, manifest.store_id, manifest.features, visit_frame);
+            RequireChildBinding(chunk_dir, file, wal, false, wal_label);
+            if (Extent(file) != extent) Damage("live WAL extent changed during discovery");
+            visit_wal({manifest.store_id, coord, geometry.dims(), extent, scan});
+        });
+        RequireChildBinding(table, chunk_dir, name, true, label);
+    });
 }
 }  // namespace
 
@@ -968,90 +1144,67 @@ bool CommitOwnerArtifactIo::MatchesDirectory(const std::filesystem::path& direct
 }
 
 void CommitOwnerArtifactIo::RequireNoPendingMetadata() const {
-    for (const auto* name : {"chunkdb.bootstrap.pending", "chunkdb.feature.pending", "chunkdb.migration.pending",
-            ".chunkdb.restore.incomplete", ".chunkdb.backup.incomplete"}) {
-        const auto pending = OpenChild(impl_->root, name, false, false, false, true, impl_->directory / name);
-        if (pending) Damage("pending metadata requires completed writer recovery");
-    }
+    RequireNoPendingMetadataAt(impl_->root, impl_->directory);
 }
 
 std::optional<std::vector<std::uint8_t>> CommitOwnerArtifactIo::ReadManifestBytes(bool directory) const {
-    const auto name = std::string(directory ? kDataDirManifestFileName : kStoreManifestFileName);
-    auto file = OpenChild(impl_->root, name, false, false, false, true, impl_->directory / name);
-    if (!file) return {};
-    const auto extent = Extent(file);
-    const auto maximum = directory ? kDataDirManifestMaxSize : kStoreManifestMaxSize;
-    if (extent > maximum) Damage("manifest extent exceeds its format ceiling");
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(extent));
-    ReadAt(file, 0U, bytes);
-    if (Extent(file) != extent) Damage("manifest extent changed during admission");
-    return bytes;
+    return ReadManifestAt(impl_->root, impl_->directory, directory);
 }
 
 std::vector<std::string> CommitOwnerArtifactIo::CatalogTableNames() const {
-    auto tables = OpenChild(impl_->root, "tables", true, false, false, true, impl_->directory / "tables", false, true);
+    const auto tables = OpenChild(impl_->root, "tables", true, false, false, true, impl_->directory / "tables", false, true);
     if (!tables) return {};
-    std::vector<std::string> names;
-#ifdef _WIN32
-    alignas(8) std::array<std::uint8_t, 64U * 1024U> buffer{};
-    bool first = true;
-    for (;;) {
-        if (!GetFileInformationByHandleEx(tables.get(), first ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo,
-                buffer.data(), static_cast<DWORD>(buffer.size()))) {
-            const auto error = GetLastError();
-            if (error == ERROR_NO_MORE_FILES) break;
-            NativeError("enumerate pinned catalog tables", error);
-        }
-        first = false;
-        std::size_t at = 0U;
-        for (;;) {
-            constexpr auto fixed = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
-            if (at > buffer.size() - fixed) Damage("invalid native table entry");
-            const auto* entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + at);
-            const auto length = static_cast<std::size_t>(entry->FileNameLength);
-            if (length % sizeof(WCHAR) != 0U || length > buffer.size() - at - fixed)
-                Damage("invalid native table name extent");
-            std::string name;
-            bool ascii = true;
-            for (std::size_t i = 0U; i < length / sizeof(WCHAR); ++i) {
-                if (entry->FileName[i] > 127U) { ascii = false; break; }
-                name.push_back(static_cast<char>(entry->FileName[i]));
-            }
-            if (ascii && IsValidTableName(name)) {
-                if ((entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
-                    Damage("redirected managed table directory");
-                if ((entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) names.push_back(std::move(name));
-            }
-            if (entry->NextEntryOffset == 0U) break;
-            const auto next = static_cast<std::size_t>(entry->NextEntryOffset);
-            if (next % 8U != 0U || next < fixed + length || next > buffer.size() - at - fixed)
-                Damage("invalid native table continuation");
-            at += next;
-        }
+    return ManagedTableNames(tables);
+}
+
+void CommitOwnerArtifactIo::DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
+    const CommitGroupLiveWalVisitor& visit_wal) const {
+    const auto& scope = impl_->scope;
+    std::set<StoreId> epochs;
+    const auto scan = [&](const Native& table, const std::filesystem::path& label) {
+        RequireNoPendingMetadataAt(table, label);
+        const auto bytes = ReadManifestAt(table, label, false);
+        if (!bytes) Damage("missing table manifest during live WAL discovery");
+        const auto manifest = ParseStoreManifest(*bytes);
+        RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+        if (manifest.commit_owner != scope) Damage("table manifest claims another commit owner scope");
+        if (!epochs.insert(manifest.store_id).second) Damage("duplicate table epoch during live WAL discovery");
+        ScanTableWals(table, label, manifest, visit_frame, visit_wal);
+        if (ReadManifestAt(table, label, false) != bytes) Damage("table manifest changed during live WAL discovery");
+        RequireNoPendingMetadataAt(table, label);
+    };
+
+    if (scope.role == CommitOwnerRole::kStandalone) {
+        scan(impl_->root, impl_->directory);
+        return;
     }
-#else
-    const auto fd = ::openat(tables.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) NativeError("open pinned catalog enumeration");
-    auto* stream = ::fdopendir(fd);
-    if (!stream) { const auto error = errno; (void)::close(fd); NativeError("enumerate pinned catalog tables", error); }
-    struct CloseDirectory { void operator()(DIR* value) const noexcept { (void)::closedir(value); } };
-    const std::unique_ptr<DIR, CloseDirectory> owned(stream);
-    for (;;) {
-        errno = 0;
-        const auto* entry = ::readdir(stream);
-        if (!entry) { if (errno != 0) NativeError("read pinned catalog tables"); break; }
-        const std::string name(entry->d_name);
-        if (!IsValidTableName(name)) continue;
-        struct stat status{};
-        if (::fstatat(tables.get(), name.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0)
-            NativeError("inspect pinned catalog table");
-        if (S_ISLNK(status.st_mode)) Damage("redirected managed table directory");
-        if (S_ISDIR(status.st_mode)) names.push_back(name);
+
+    RequireNoPendingMetadata();
+    const auto manifest_bytes = ReadManifestBytes(true);
+    if (!manifest_bytes) Damage("missing catalog manifest during live WAL discovery");
+    const auto manifest = ParseDataDirManifest(*manifest_bytes);
+    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+    if (manifest.commit_owner != scope) Damage("catalog manifest claims another commit owner scope");
+    const auto require_no_swap = [&] {
+        const auto name = std::string(kTableSwapPendingFileName);
+        if (OpenChild(impl_->root, name, false, false, false, true, impl_->directory / name))
+            Damage("pending swap needs metadata recovery before live WAL discovery");
+    };
+    require_no_swap();
+
+    const auto label = impl_->directory / "tables";
+    const auto tables = OpenChild(impl_->root, "tables", true, false, false, true, label);
+    if (tables) {
+        for (const auto& name : ManagedTableNames(tables, true)) {
+            const auto table = OpenChild(tables, name, true, false, false, false, label / name);
+            scan(table, label / name);
+            RequireChildBinding(tables, table, name, true, label / name);
+        }
+        RequireChildBinding(impl_->root, tables, "tables", true, label);
     }
-#endif
-    std::sort(names.begin(), names.end());
-    if (std::adjacent_find(names.begin(), names.end()) != names.end()) Damage("catalog inventory changed during enumeration");
-    return names;
+    require_no_swap();
+    RequireNoPendingMetadata();
+    if (ReadManifestBytes(true) != manifest_bytes) Damage("catalog manifest changed during live WAL discovery");
 }
 
 std::optional<CommitOwnerRootArtifact> CommitOwnerArtifactIo::ReadCanonicalRoot() const {

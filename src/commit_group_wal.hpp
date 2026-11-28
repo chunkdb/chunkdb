@@ -31,6 +31,17 @@ struct CommitGroupWalScan {
     std::uint64_t complete_bytes = 0U;
 };
 
+struct CommitGroupLiveWal {
+    StoreId table_epoch{};
+    ChunkCoord coord{};
+    std::uint8_t dims = 0U;
+    std::uint64_t measured_bytes = 0U;
+    CommitGroupWalScan scan{};
+};
+
+using CommitGroupWalFrameVisitor = std::function<void(const CommitGroupWalFrame&)>;
+using CommitGroupLiveWalVisitor = std::function<void(const CommitGroupLiveWal&)>;
+
 // Scans a pinned, measured live WAL from byte zero. The caller binds its
 // namespace and table context and retains ownership of the input generation.
 // Each complete GROUP frame is visited in WAL order, retaining one bounded
@@ -40,7 +51,7 @@ struct CommitGroupWalScan {
 // replay or trimming before base, prefix and whole-group admission.
 [[nodiscard]] CommitGroupWalScan ScanCommitGroupWal(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void(const CommitGroupWalFrame&)>& visit);
+    const CommitGroupWalFrameVisitor& visit);
 
 // Binds a discovered frame to its exact changed member in an already parsed
 // directory decision. A match alone is neither a replay nor a durability proof.

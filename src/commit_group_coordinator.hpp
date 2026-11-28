@@ -45,6 +45,14 @@ class CommitGroupCoordinator {
     // PENDING roots, nonempty trees and retained ID entries.
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root) const;
 
+    // Visits every live WAL in a quiescent ACTIVE directory or standalone
+    // store. The caller must own exclusive writer admission, with metadata
+    // recovery complete and table opens and mutations excluded. Visitors
+    // collect private facts only and discard all of them on refusal. Each
+    // WAL's frame visits precede its WAL visit. Journal, history-only epochs
+    // and rollback evidence need separate admission before repair.
+    void DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) const;
+
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims
     // the feature; late initialization of an existing directory is forbidden.

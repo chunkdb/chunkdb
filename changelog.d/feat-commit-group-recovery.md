@@ -1,1 +1,1 @@
-- Add internal WAL discovery and exact decision-member validation for commit group recovery (#136)
+- Add bounded live WAL discovery across managed tables and exact decision-member validation for commit group recovery (#136)
