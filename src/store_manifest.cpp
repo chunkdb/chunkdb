@@ -30,12 +30,26 @@ constexpr std::size_t kDataDirOptionsOffset = 40U;
 
 [[nodiscard]] bool IsKnownTableOptionType(std::uint16_t type) noexcept {
     return (type >= kOptionDurabilityMode && type <= kOptionVarMaxChunkBytes) ||
-           type == kOptionFeedBufferBytes || type == kOptionSlotMaxBytes;
+           type == kOptionFeedBufferBytes || type == kOptionSlotMaxBytes || type == kOptionExpireColumn;
+}
+
+// The value of the first well-formed expire_column entry, or 0.
+[[nodiscard]] std::uint32_t ExpireColumnEntry(const std::vector<std::uint8_t>& options) {
+    for (std::size_t at = 0; options.size() - at >= kOptionEntryHeaderSize;) {
+        const auto type = ReadLe16(options, at);
+        const auto length = ReadLe16(options, at + 2U);
+        const auto value_at = at + kOptionEntryHeaderSize;
+        if (options.size() - value_at < length) break;
+        if (type == kOptionExpireColumn && length == 4U) return ReadLe32(options, value_at);
+        at = value_at + length;
+    }
+    return 0U;
 }
 
 [[nodiscard]] bool IsKnownTableManifestType(std::uint16_t type) noexcept {
     return IsKnownTableOptionType(type) || type == kOptionParentEpoch ||
-           type == kOptionForkRevision || type == kOptionCommitOwnerScope || type == kOptionNameFloor;
+           type == kOptionForkRevision || type == kOptionCommitOwnerScope || type == kOptionFollower ||
+           type == kOptionNameFloor;
 }
 
 void RequireOwnerScope(const FeatureFlags& features, const std::optional<CommitOwnerScope>& scope,
@@ -138,28 +152,30 @@ void DecodeLineage(StoreManifest* manifest) {
     manifest->options = std::move(options);
 }
 
-// Removes the owned name floor TLV into manifest->name_floor.
-void DecodeNameFloor(StoreManifest* manifest) {
+// Moves the owned follower and name floor TLVs out of the options area.
+void DecodeFollowerAndNameFloor(StoreManifest* manifest) {
     std::vector<std::uint8_t> options;
     options.reserve(manifest->options.size());
-    bool found = false;
     for (std::size_t at = 0; at < manifest->options.size();) {
         const auto type = ReadLe16(manifest->options, at);
         const auto length = ReadLe16(manifest->options, at + 2U);
         const auto next = at + kOptionEntryHeaderSize + length;
-        if (type == kOptionNameFloor) {
-            if (found) throw std::runtime_error("name floor appears twice");
+        if (type == kOptionFollower) {
+            if (manifest->follower) throw std::runtime_error("follower option appears twice");
+            if (length != 8U) throw std::runtime_error("follower option has invalid length");
+            manifest->follower = ReadLe64(manifest->options, at + 4U);
+        } else if (type == kOptionNameFloor) {
+            if (manifest->name_floor != 0U) throw std::runtime_error("name floor appears twice");
             if (length != 8U) throw std::runtime_error("name floor has invalid length");
             manifest->name_floor = ReadLe64(manifest->options, at + 4U);
             if (manifest->name_floor == 0U) throw std::runtime_error("name floor is zero");
-            found = true;
         } else {
             options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
                 manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
         }
         at = next;
     }
-    if (found) manifest->options = std::move(options);
+    manifest->options = std::move(options);
 }
 
 // Walks a TLV options area: every entry must lie inside it, and an entry of a
@@ -305,10 +321,13 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
             " fixed bits per block");
     }
     (void)Geometry(manifest.geometry, manifest.schema, chunk_schema);
+    // Malformed options are ParseStoreManifest's to refuse; a well-formed
+    // expire_column must name a column the schema keeps.
+    RequireValidExpireColumn(TableOptions{.expire_column = ExpireColumnEntry(manifest.options)}, manifest.schema);
     const auto schema = EncodeTableSchema(manifest.schema);
     const auto encoded_chunk_schema = EncodeChunkSchema(chunk_schema);
-    const auto owned_bytes = (manifest.lineage ? 32U : 0U) + (manifest.commit_owner ? 44U : 0U) +
-        (manifest.name_floor != 0U ? 12U : 0U);
+    const auto owned_bytes = (manifest.lineage ? 32U : 0U) + (manifest.commit_owner ? 44U : 0U)
+        + (manifest.follower ? 12U : 0U) + (manifest.name_floor != 0U ? 12U : 0U);
     if (manifest.options.size() > kStoreManifestMaxSize - owned_bytes)
         throw std::invalid_argument("store manifest options and schema are too large");
     const auto options_size = manifest.options.size() + owned_bytes;
@@ -344,6 +363,7 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
         AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
     }
     AppendOwnerScope(bytes, kOptionCommitOwnerScope, manifest.commit_owner);
+    if (manifest.follower) AppendOption(bytes, kOptionFollower, *manifest.follower);
     if (manifest.name_floor != 0U) AppendOption(bytes, kOptionNameFloor, manifest.name_floor);
     WriteLe32(bytes, static_cast<std::uint32_t>(schema.size()));
     bytes.insert(bytes.end(), schema.begin(), schema.end());
@@ -446,8 +466,12 @@ StoreManifest ParseStoreManifest(const std::vector<std::uint8_t>& bytes) {
     manifest.commit_owner = ExtractOwnerScope(manifest.options, kOptionCommitOwnerScope);
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.store_id, false);
     DecodeLineage(&manifest);
-    DecodeNameFloor(&manifest);
-    (void)DecodeTableOptions(manifest.options);
+    DecodeFollowerAndNameFloor(&manifest);
+    try {
+        RequireValidExpireColumn(DecodeTableOptions(manifest.options), manifest.schema);
+    } catch (const std::invalid_argument& e) {
+        throw std::runtime_error(std::string("invalid options: ") + e.what());
+    }
     return manifest;
 }
 
@@ -485,7 +509,27 @@ std::vector<std::uint8_t> EncodeTableOptions(const TableOptions& options) {
     AppendOption(out, kOptionVarMaxChunkBytes, static_cast<std::uint64_t>(options.var_max_chunk_bytes));
     if (options.feed_buffer_bytes) AppendOption(out, kOptionFeedBufferBytes, static_cast<std::uint64_t>(*options.feed_buffer_bytes));
     if (options.slot_max_bytes) AppendOption(out, kOptionSlotMaxBytes, static_cast<std::uint64_t>(*options.slot_max_bytes));
+    if (options.expire_column != 0U) {
+        WriteLe16(out, kOptionExpireColumn);
+        WriteLe16(out, 4U);
+        WriteLe32(out, options.expire_column);
+    }
     return out;
+}
+
+void RequireValidExpireColumn(const TableOptions& options, const TableSchema& schema) {
+    if (options.expire_column == 0U) return;
+    const auto at = std::find_if(schema.columns.begin(), schema.columns.end(),
+        [&](const Column& column) { return column.id == options.expire_column; });
+    if (at == schema.columns.end()) {
+        throw std::invalid_argument("the expire_column is not a column of the table; set expire_column = NULL first");
+    }
+    if (at->type != ColumnType{.kind = ColumnKind::kUnsigned, .size = 64U}) {
+        throw std::invalid_argument("expire_column " + at->name + " must be u64; set expire_column = NULL first");
+    }
+    if (schema.pending && schema.pending->column_id == at->id && !schema.pending->not_null) {
+        throw std::invalid_argument("expire_column " + at->name + " must stay u64; set expire_column = NULL first");
+    }
 }
 
 void ReplaceTableOptions(StoreManifest* manifest, const TableOptions& options) {
@@ -525,6 +569,12 @@ TableOptions DecodeTableOptions(const std::vector<std::uint8_t>& options) {
             throw std::runtime_error("option " + std::to_string(type) + " appears twice");
         }
         seen |= bit;
+        if (type == kOptionExpireColumn) {
+            if (length != 4U) throw std::runtime_error("option " + std::to_string(type) + " has length " + std::to_string(length));
+            decoded.expire_column = ReadLe32(options, value_at);
+            if (decoded.expire_column == 0U) throw std::runtime_error("option " + std::to_string(type) + " has value 0");
+            continue;
+        }
         const bool is_u8 =
             type == kOptionDurabilityMode || type == kOptionCheckpointCompression;
         if (length != (is_u8 ? 1U : 8U)) {

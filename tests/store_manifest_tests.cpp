@@ -196,7 +196,8 @@ void TestNewStoreRecordsGeometryAndId() {
     std::vector<std::string_view> enabled;
     for (const auto& feature : chunkdb::kFeatureRegistry)
         if ((manifest.features.incompat & feature.incompat) != 0U) enabled.push_back(feature.name);
-    assert(enabled == (std::vector<std::string_view>{"feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups"}));
+    assert(enabled == (std::vector<std::string_view>{
+        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups", "messages"}));
     // Every option is recorded, as the store was opened with it.
     const auto config = Config(data_dir, geometry);
     assert(manifest.options == chunkdb::EncodeTableOptions(chunkdb::TableOptions{
@@ -1071,8 +1072,8 @@ void TestLineageManifestCodec() {
     assert(Contains(ExpectRefused([&] { (void)chunkdb::SerializeStoreManifest(disabled); }), "requires table_lineage"));
 }
 
-// Option 15, the name floor, round-trips alongside lineage and the owner
-// scope, survives option replacement, and refuses invalid entries.
+// Option 15, the name floor, round-trips alongside lineage, owner scope and
+// follower metadata, survives option replacement, and refuses invalid entries.
 void TestNameFloorManifestCodec() {
     chunkdb::StoreManifest manifest{
         .features = {.incompat = chunkdb::kFeatureTableLineage | chunkdb::kFeatureChunkModel},
@@ -1093,16 +1094,18 @@ void TestNameFloorManifestCodec() {
     manifest.features.incompat |= chunkdb::kFeatureCommitGroups;
     manifest.commit_owner = chunkdb::CommitOwnerScope{manifest.store_id, chunkdb::NewStoreId(),
         chunkdb::CommitOwnerRole::kStandalone};
+    manifest.follower = 0U;
     const auto combined = chunkdb::SerializeStoreManifest(manifest);
     auto decoded = chunkdb::ParseStoreManifest(combined);
     assert(decoded.name_floor == manifest.name_floor && decoded.commit_owner == manifest.commit_owner &&
-        decoded.lineage == manifest.lineage && decoded.options == original_options);
+        decoded.lineage == manifest.lineage && decoded.follower == manifest.follower && decoded.options == original_options);
     assert(chunkdb::SerializeStoreManifest(decoded) == combined);
     chunkdb::TableOptions replacement;
     replacement.checkpoint_update_interval = 17U;
     chunkdb::ReplaceTableOptions(&decoded, replacement);
     decoded = chunkdb::ParseStoreManifest(chunkdb::SerializeStoreManifest(decoded));
-    assert(decoded.name_floor == manifest.name_floor && decoded.commit_owner == manifest.commit_owner);
+    assert(decoded.name_floor == manifest.name_floor && decoded.commit_owner == manifest.commit_owner &&
+        decoded.follower == manifest.follower);
 
     const auto raw = [](std::uint64_t value, std::uint16_t length = 8U) {
         std::vector<std::uint8_t> bytes;
@@ -1136,14 +1139,14 @@ void TestNamedFeatureRegistry() {
         assert((bits & feature.incompat) == 0U);
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
-            feature.incompat != chunkdb::kFeatureMigrations));
+            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision));
     }
     assert(!chunkdb::FindFeature("unknown"));
     assert(bits == chunkdb::kKnownFeatures.incompat);
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
     assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);
-    assert(table.incompat == 109U);
+    assert(table.incompat == 621U);
     assert(table.ro_compat == 0U && table.compat == 0U);
     assert(chunkdb::UnknownFeatures(future).incompat == (1U << 30U));
 }

@@ -639,11 +639,14 @@ int main() {
     TestFailedNameMoveVersions(false, "CHUNKDB_FAILPOINT_RENAME_TABLE_MOVE_FAIL_ONCE", true);
     TestFailedNameMoveVersions(false, "CHUNKDB_FAILPOINT_NAME_FLOOR_WRITE_FAIL_ONCE", false);
     TestFailedNameMoveVersions(false, "CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE", false);
-#ifndef _WIN32
+#ifdef _WIN32
+    TestFailedNameMoveVersions(true, "CHUNKDB_FAILPOINT_SWAP_TABLES_PUBLISH_FAIL_ONCE", true);
+    TestFailedNameMoveVersions(true, "CHUNKDB_FAILPOINT_SWAP_TABLES_PARK_FIRST_FAIL_ONCE", true);
+#else
     TestFailedNameMoveVersions(true, "CHUNKDB_FAILPOINT_SWAP_TABLES_EXCHANGE_UNSUPPORTED_ONCE", true);
+#endif
     TestFailedNameMoveVersions(true, "CHUNKDB_FAILPOINT_NAME_FLOOR_WRITE_FAIL_ONCE", false);
     TestFailedNameMoveVersions(true, "CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE", false);
-#endif
     std::puts("conditional writes tests passed");
     return 0;
 }

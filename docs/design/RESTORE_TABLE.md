@@ -58,12 +58,12 @@ The reply names the table, epoch, parent epoch, fork revision, files and bytes.
 SWAP takes the feature and backup metadata gates shared, as RECOVER TABLE does, so no backup pins a table while a swap waits for it.
 It then takes the tables' DDL locks and exclusive access in name order, so two swaps of overlapping tables cannot deadlock, then the catalog's table operations.
 It waits for running statements on both tables, makes their acknowledged writes durable with a WAL barrier and closes both stores; files a closing store leaves unsynced are carried to the reopened store under the new path.
-CANCEL, KILL CONNECTION or a statement timeout can stop the swap before it closes the stores and records their name floors, leaving both tables serving under their names.
-One atomic directory exchange then swaps `tables/t` and `tables/t_restored` (`renameat2(RENAME_EXCHANGE)` on Linux, `renamex_np(RENAME_SWAP)` on macOS).
-A file system without an atomic exchange refuses the swap and reopens both tables under their old names with their recorded name floors, and Windows refuses it before closing either table.
-The [swap guard design](SWAP_GUARD.md) replaces this refusal with three renames under one guard record.
+CANCEL, KILL CONNECTION or a statement timeout can stop the swap before it closes the stores and records name floors for ordinary tables, leaving both tables serving under their names.
+On Linux and macOS an atomic directory exchange swaps `tables/t` and `tables/t_restored` (`renameat2(RENAME_EXCHANGE)` or `renamex_np(RENAME_SWAP)`).
+On Linux and macOS, a file system without an atomic exchange refuses the swap and both tables reopen under their original names with their recorded name floors.
+Windows uses three renames under one [swap guard](SWAP_GUARD.md).
 After the exchange the parent directory is synced and each store is reopened under its new name as a new table object.
-A crash at any point leaves both directories under their old names or both exchanged; each directory is a complete table.
+After writer recovery, both directories are under their old names or both are exchanged. Each directory is a complete table.
 A name-floor replacement with an unconfirmed directory sync and a failure after the exchange that leaves a name unserved both fence the affected name until RECOVER TABLE or a restart.
 Open transactions on either table end with CONFLICT at their next statement, because their snapshot belongs to the closed store.
 
@@ -73,11 +73,12 @@ Open transactions on either table end with CONFLICT at their next statement, bec
 It needs ADMIN on both names, because the grants move with the table: each user's grant on `t` goes to `u`, the higher right kept where a user has both, and `t` keeps none.
 The name `u` must be free: no table, no fence, and no directory under `tables/`.
 It makes acknowledged writes durable with a WAL barrier and closes the store; CANCEL, KILL CONNECTION or a statement timeout stops it only before that.
-The grants are copied to `u` first, then the closed table's name floor is recorded, then one rename that cannot replace an entry moves `tables/t` to `tables/u`.
+The grants are copied to `u` first, then the name floor is recorded if the table is ordinary, then one rename that cannot replace an entry moves `tables/t` to `tables/u`.
 The parent directory is synced before the renamed table opens, and the grants on `t` are removed last.
 GRANT and REVOKE take the catalog's table operations too, as DROP TABLE and MIGRATE change grants under them, so each runs before or after the whole rename.
 A crash leaves the directory under one of the names, complete; the grants never name neither, and at worst name both, as a crash during DROP TABLE can leave grants of a dropped name.
 A refused rename puts the copied grants back and reopens the table under `t` with its recorded name floor, or fences `t` if the replacement's sync was unconfirmed.
+A grant copy whose outcome is unknown also attempts to restore the prior grants on `u`.
 A failure to sync the rename fences both names, as a failed swap does, because a crash could still undo it; the grants then stay on both names.
 A failure to open the renamed table fences `u`; the rename is durable, so the grants on `t` are removed.
 Each fence lasts until RECOVER TABLE of its name or a restart; RECOVER TABLE t then finds no directory and frees the name.
@@ -105,4 +106,4 @@ Subprocess crash tests stop at every restore step and every swap step; the resta
 Rename tests check epoch, data, tombstones and slots under the new name, the ended watch, the refusals and each injected failure, the grants after a failed copy or open, and a REVOKE that waits for the rename; crash tests stop before the rename, after it and after its sync.
 Feed tests watch a swapped name from the old epoch and receive resync, or continue from the exact fork revision.
 Slot tests watch restored and swapped slots without AFTER and receive resync until an acknowledgement, and check the marks after each swap crash point and a refused swap.
-`chunkdb_verify` needs no new checks: restore and swap create no new file kinds.
+`chunkdb_verify` reports pending Windows swaps and checks their guards and table identities.
