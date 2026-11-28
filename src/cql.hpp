@@ -10,6 +10,7 @@
 #include <variant>
 #include <vector>
 
+#include "chunkdb/area_selector.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunkdb/change_feed.hpp"
 #include "sectioned_chunk_form.hpp"
@@ -149,7 +150,8 @@ struct SetChunk {
     std::vector<std::string> columns;
     bool if_absent = false;
 };
-// A chunk range or ball; dims selects whether z0 and z1 participate.
+// A chunk range or ball, or with `blocks` a range of block coordinates
+// (BLOCKS); dims selects whether z0 and z1 participate.
 struct GetArea {
     bool around = false;
     std::int64_t x0 = 0;
@@ -167,6 +169,10 @@ struct GetArea {
     std::optional<ChunkCoord> after;
     // SCALE k USING reduction: one cell per k blocks on every active axis.
     std::optional<ChunkFormScale> scale;
+    // BLOCKS x0 y0 TO x1 y1: x0 to z1 are block coordinates.
+    bool blocks = false;
+    // WHERE (expr.hpp): only the present blocks for which it is TRUE.
+    std::shared_ptr<const expr::Expression> where;
 };
 
 // One function of AGGREGATE; `column` is empty for COUNT(*).
@@ -192,6 +198,8 @@ struct Aggregate {
     std::uint8_t dims = 2;
     // WHERE (expr.hpp): only the present blocks for which it is TRUE.
     std::shared_ptr<const expr::Expression> where;
+    // BLOCKS x0 y0 TO x1 y1: x0 to z1 are block coordinates.
+    bool blocks = false;
 };
 
 // CHECK [name] (expr): the condition's text as written, trimmed.
@@ -297,7 +305,8 @@ struct CreateSlot {
     std::string name;
     std::string table;
     bool if_not_exists = false;
-    std::optional<FeedArea> area{};
+    // Empty for the whole table; AREA ..., AREA ... gives several.
+    std::vector<FeedArea> areas{};
     std::optional<std::vector<std::string>> columns{};
     bool no_before = false;
     bool chunks = false;
@@ -344,6 +353,8 @@ struct ReloadTls {};
 struct Ping {};
 struct Watch {
     // WATCH CATALOG: the catalog, not a table; every other field is empty.
+    // WATCH AREA ...: `table` is empty and only `areas` is given; it replaces
+    // the areas of the watch open on the connection.
     bool catalog = false;
     std::string table;
     std::optional<std::vector<std::string>> columns{};
@@ -408,6 +419,12 @@ struct Begin {
 };
 struct Commit {};
 struct Rollback {};
+// Inclusive BLOCKS endpoints in block coordinates.
+struct ScanBlockRange {
+    ChunkCoord first{};
+    ChunkCoord last{};
+    std::uint8_t dims = 2;
+};
 // The populated chunks of table, ordered by every active coordinate axis.
 struct ScanChunks {
     std::string table;
@@ -420,16 +437,26 @@ struct ScanChunks {
     std::vector<std::string> columns;
     // WHERE (expr.hpp): only the present blocks for which it is TRUE.
     std::shared_ptr<const expr::Expression> where;
+    // AREA a TO b or AREA AROUND c RADIUS r: only the chunks inside it.
+    bool has_area = false;
+    ChunkAreaSelector area{};
+    // BLOCKS a TO b: clip the blocks in each intersecting chunk.
+    std::optional<ScanBlockRange> blocks{};
 };
 
 using MigrationStatement = std::variant<CreateTable, AlterTable, DropTable, GrantRight, CreateSlot, DropSlot>;
-struct Migrate { std::string name; std::string text; MigrationStatement statement; };
+// A migration of several steps is one unit (docs/reference/MIGRATIONS.md):
+// `statement` is its first step and `then` the steps after it, in order.
+inline constexpr std::size_t kMaxMigrationSteps = 64U;
+struct Migrate { std::string name; std::string text; MigrationStatement statement; std::vector<MigrationStatement> then; };
 struct ShowMigrations {};
 struct CompactTombstones {
     std::string table;
     std::uint64_t before = 0U;
 };
 struct ShowTableStats { std::string table; };
+// APPLY $1: one WATCH t REPLICATION push (docs/design/REPLICATION_APPLY.md).
+struct Apply { Parameter push; };
 
 using Statement = std::variant<
     GetBlock,
@@ -475,7 +502,8 @@ using Statement = std::variant<
     Migrate,
     ShowMigrations,
     CompactTombstones,
-    ShowTableStats>;
+    ShowTableStats,
+    Apply>;
 
 struct Parsed {
     Statement statement;
@@ -492,6 +520,9 @@ struct Parsed {
 // Parses one statement (docs/CQL.md). Throws ParseError naming the
 // first token that does not fit, with its 1-based column.
 [[nodiscard]] Parsed Parse(std::string_view line);
+// The steps of a recorded MIGRATE statement: one statement, or several
+// separated by `;`. Throws ParseError as MIGRATE does.
+[[nodiscard]] std::vector<Statement> ParseMigrationSteps(std::string_view text);
 // How AGGREGATE names `function` in its reply and errors: `count(*)`,
 // `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
 [[nodiscard]] std::string AggregateFunctionName(const AggregateFunction& function);

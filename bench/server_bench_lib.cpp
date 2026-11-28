@@ -1,5 +1,6 @@
 #include "chunkdb/server_bench.hpp"
 #include "chunkdb/bench_build.hpp"
+#include "server_bench_geometry.hpp"
 #include "server_bench_cpu.hpp"
 
 #include <algorithm>
@@ -42,6 +43,7 @@
 #include "scram.hpp"
 #include "user_registry.hpp"
 #include "sectioned_chunk_form.hpp"
+#include "server_bench_system.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -63,6 +65,8 @@ namespace chunkdb::server_bench {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr std::size_t kSpawnMaxLineBytes = 65536U;
+constexpr std::size_t kMaxSquareChunkSide = 1024U;
 
 #ifdef _WIN32
 using SocketHandle = SOCKET;
@@ -228,6 +232,19 @@ constexpr std::array<double, 8> kPercentiles{
         throw std::invalid_argument("invalid value for " + std::string(arg_name) + ": " + std::string(text));
     }
     return static_cast<std::size_t>(value);
+}
+
+void RequireGeometrySize(std::size_t value, const char* flag, std::size_t maximum) {
+    if (value == 0U || value > maximum)
+        throw std::invalid_argument(std::string(flag) + " must be between 1 and " + std::to_string(maximum));
+}
+
+[[nodiscard]] std::size_t ParseGeometrySize(std::string_view text, const char* flag, std::size_t maximum) {
+    std::size_t value = 0U;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) value = 0U;
+    RequireGeometrySize(value, flag, maximum);
+    return value;
 }
 
 [[nodiscard]] std::uint32_t ParseU32(std::string_view text, const char* arg_name) {
@@ -659,6 +676,8 @@ struct GeometryInfo {
     // The schema version a chunk form must be encoded for.
     std::uint64_t schema_version = 1;
     std::uint32_t column_id = 1U;
+    // The line limit of the server this benchmark spawned, when known.
+    std::size_t block_write_line_limit = std::numeric_limits<std::size_t>::max();
 };
 
 void ReadReplyScalars(Client& client, std::vector<std::string>* out);
@@ -1101,6 +1120,7 @@ class WatchingClient {
     geometry.chunk_bytes = CeilDiv(geometry.chunk_bits, static_cast<std::size_t>(8));
     geometry.presence_bytes = CeilDiv(
         geometry.chunk_width_blocks * geometry.chunk_height_blocks, static_cast<std::size_t>(8));
+    if (args.server_mode == ServerMode::kSpawn) geometry.block_write_line_limit = kSpawnMaxLineBytes;
     return geometry;
 }
 
@@ -1244,13 +1264,27 @@ struct ScenarioRegion {
 }
 
 [[nodiscard]] RequestPlan BlockSetPlan(std::int64_t x, std::int64_t y, const GeometryInfo& geometry, std::size_t request_index) {
-    return RequestPlan{
-        .command = "SET BLOCK " + std::to_string(x) + " " + std::to_string(y) + " IN default bits = b'" +
-                   AlternatingBits(geometry.block_bits, (request_index % 2) == 0) + "'",
+    RequestPlan plan{
+        .command = "SET BLOCK " + std::to_string(x) + " " + std::to_string(y) + " IN default bits = b'",
         .payload = {},
         .expected = IntegerExpected(),
         .kind = RequestKind::kSetBlock,
     };
+    const bool first_one = request_index % 2U == 0U;
+    constexpr std::size_t literal_end_bytes = std::string_view("'\r\n").size();
+    if (plan.command.size() + geometry.block_bits + literal_end_bytes <= geometry.block_write_line_limit) {
+        plan.command = std::move(plan.command) + AlternatingBits(geometry.block_bits, first_one) + "'";
+    } else {
+        plan.command.replace(plan.command.size() - 2U, 2U, "$1");
+        const auto bytes = CeilDiv(geometry.block_bits, 8U);
+        // A binary bits parameter packs the first digit into the low bit.
+        const unsigned pattern = first_one ? 0x55U : 0xAAU;
+        plan.payload = "$" + std::to_string(bytes) + "\r\n";
+        plan.payload.append(bytes, static_cast<char>(pattern));
+        const auto tail = geometry.block_bits % 8U;
+        if (tail != 0U) plan.payload.back() = static_cast<char>(pattern & ((1U << tail) - 1U));
+    }
+    return plan;
 }
 
 [[nodiscard]] RequestPlan BlockGetPlan(std::int64_t x, std::int64_t y, const GeometryInfo& geometry) {
@@ -1669,10 +1703,16 @@ struct ThreadWork {
     return active;
 }
 
+void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string, std::string>>& stats) {
+    out << "System:";
+    for (const auto& [name, value] : stats) out << " " << name << "=" << value;
+}
+
 [[nodiscard]] ScenarioResult RunScenario(
     Scenario scenario,
     const Args& args,
-    const GeometryInfo& geometry) {
+    const GeometryInfo& geometry,
+    const SystemWindow::EngineStats& engine_stats) {
     const auto payload = ScenarioPayloadInfo(scenario, geometry);
     const auto work_split = BuildWorkSplit(args.requests, args.clients);
     if (IsGridScenario(scenario)) {
@@ -1714,6 +1754,8 @@ struct ThreadWork {
     std::atomic<std::size_t> failed_logins{0};
     double client_cpu_s = 0.0;
 
+    std::optional<SystemWindow> system_window;
+    if (args.system_stats) system_window.emplace(engine_stats);
     const auto usage_start = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
     const auto start = Clock::now();
     std::vector<std::thread> workers;
@@ -1876,19 +1918,26 @@ struct ThreadWork {
     }
     const auto end = Clock::now();
     const auto usage_end = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
-    for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
     {
         std::lock_guard lock(login_mutex);
         measured_done = true;
     }
     login_changed.notify_all();
+    auto system_stats = system_window ? system_window->Finish() : std::vector<std::pair<std::string, std::string>>{};
+    for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
     for (auto& client : failing) client.join();
     if (!failing.empty() && !failed.load(std::memory_order_acquire)) AwaitLoginAfterBan(args);
 
     if (failed.load(std::memory_order_acquire)) {
-        throw std::runtime_error(
-            "scenario=" + std::string(ScenarioName(scenario)) +
-            " failed: " + (first_error.empty() ? std::string("unknown error") : first_error));
+        auto message = "scenario=" + std::string(ScenarioName(scenario)) +
+            " failed: " + (first_error.empty() ? std::string("unknown error") : first_error);
+        if (!system_stats.empty()) {
+            std::ostringstream details;
+            details << '\n';
+            WriteSystemStats(details, system_stats);
+            message += details.str();
+        }
+        throw std::runtime_error(message);
     }
     if (latencies_ms.size() != args.requests) {
         throw std::runtime_error(
@@ -1932,6 +1981,15 @@ struct ThreadWork {
     result.percentiles_ms.reserve(kPercentiles.size());
     for (const double p : kPercentiles) {
         result.percentiles_ms.push_back({p, PercentileFromSorted(latencies_ms, p)});
+    }
+    if (system_window) {
+        // Requests of 100 ms or more and their total time.
+        const auto slow = std::lower_bound(latencies_ms.begin(), latencies_ms.end(), 100.0);
+        system_stats.emplace_back("requests_over_100ms", std::to_string(latencies_ms.end() - slow));
+        std::ostringstream slow_s;
+        slow_s << std::fixed << std::setprecision(6) << std::accumulate(slow, latencies_ms.end(), 0.0) / 1000.0;
+        system_stats.emplace_back("requests_over_100ms_s", slow_s.str());
+        result.system_stats = std::move(system_stats);
     }
     result.payload_bytes = payload.bytes;
     result.payload_label = payload.label;
@@ -2084,9 +2142,11 @@ bool TakeoverTerminal(std::string_view line) {
     return result;
 }
 
-void ValidateEnabledArgs(const Args& args) {
+void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false) {
     if (args.port == 0 && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--port 0 requires --server-mode spawn");
+    if (args.server_mode != ServerMode::kSpawn && (geometry_flags_supplied || args.chunk_blocks != 16U || args.block_bits != 16U))
+        throw std::invalid_argument("--chunk-blocks and --block-bits require --server-mode spawn");
     if (args.with_metadata != "none" && args.with_metadata != "version" &&
         args.with_metadata != "schema" && args.with_metadata != "both") throw std::invalid_argument("invalid --with value");
     if (args.watch_mode != "ordinary" && args.watch_mode != "progress" &&
@@ -2129,6 +2189,23 @@ void WaitForServerReady(const Args& args) {
 }
 
 }  // namespace
+
+GeometryConfig SpawnGeometry(const Args& args) {
+    RequireGeometrySize(args.chunk_blocks, "--chunk-blocks", kMaxSquareChunkSide);
+    RequireGeometrySize(args.block_bits, "--block-bits", kMaxFixedBitsPerBlock);
+    const GeometryConfig config{
+        .large_chunk_width_chunks = 8U,
+        .large_chunk_height_chunks = 8U,
+        .chunk_width_blocks = static_cast<std::uint32_t>(args.chunk_blocks),
+        .chunk_height_blocks = static_cast<std::uint32_t>(args.chunk_blocks),
+        .block_bits = static_cast<std::uint32_t>(args.block_bits),
+        .dims = 2U,
+        .chunk_depth_blocks = 1U,
+        .large_chunk_depth_chunks = 1U,
+    };
+    (void)Geometry(config);
+    return config;
+}
 
 const char* ServerModeName(ServerMode mode) noexcept {
     switch (mode) {
@@ -2211,13 +2288,18 @@ std::string UsageText() {
         << "                                   --io-timeout-ms fails; measure: counts resyncs, waits\n"
         << "                                   while pushes arrive, reports each watch\n"
         << "  --slot-create-timeout-ms <N>     measure: CREATE SLOT reply wait (default: 600000)\n"
-        << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --with <none|version|schema|both> report-only metadata on applicable block/area reads\n"
         << "  --tests takeover                report-only idle ownership cycles; clients/pipeline must be 1\n"
         << "  --server-workers <N>             spawn mode: server worker threads (default: 4); a\n"
         << "                                   connection holds one, so use at least --clients\n"
+        << "  --chunk-blocks <N>               spawn mode: N x N blocks (1..1024, default: 16)\n"
+        << "  --block-bits <N>                 spawn mode: bits(N) blocks (1..65535, default: 16)\n"
+        << "                                   Combined chunk payload must fit in 64 MiB.\n"
         << "  --failed-logins <N>              report-only: N clients log in with a wrong password\n"
         << "                                   beside the measured clients; requires --user\n"
+        << "  --system-stats                   report-only: process and machine counters of each window\n"
+        << "                                   except takeover, plus engine counters and close time in spawn mode\n"
+        << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
         << "                                   idle until it ends; an external server's\n"
         << "                                   --idle-connection-timeout-ms must outlast the run\n"
@@ -2244,6 +2326,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     bool host_overridden = false;
     bool port_overridden = false;
     bool user_overridden = false;
+    bool geometry_flags_supplied = false;
 
     for (std::size_t i = 1; i < argv.size(); ++i) {
         const std::string& arg = argv[i];
@@ -2373,8 +2456,20 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.server_workers = ParsePositiveSize(require_value("--server-workers"), "--server-workers");
             continue;
         }
+        if (arg == "--chunk-blocks" || arg == "--block-bits") {
+            const bool chunk_blocks = arg == "--chunk-blocks";
+            const auto value = require_value(arg.c_str());
+            auto& width = chunk_blocks ? args.chunk_blocks : args.block_bits;
+            width = ParseGeometrySize(value, arg.c_str(), chunk_blocks ? kMaxSquareChunkSide : kMaxFixedBitsPerBlock);
+            geometry_flags_supplied = true;
+            continue;
+        }
         if (arg == "--failed-logins") {
             args.failed_logins = ParsePositiveSize(require_value("--failed-logins"), "--failed-logins");
+            continue;
+        }
+        if (arg == "--system-stats") {
+            args.system_stats = true;
             continue;
         }
         if (arg == "--idle-connections") {
@@ -2448,12 +2543,14 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     if (args.keyspace == 0) {
         throw std::invalid_argument("--keyspace must be > 0");
     }
-    ValidateEnabledArgs(args);
+    ValidateEnabledArgs(args, geometry_flags_supplied);
+    if (args.server_mode == ServerMode::kSpawn) (void)SpawnGeometry(args);
     return args;
 }
 
 BenchmarkReport Run(const Args& requested) {
     ValidateEnabledArgs(requested);
+    const auto spawn_geometry = requested.server_mode == ServerMode::kSpawn ? SpawnGeometry(requested) : GeometryConfig{};
     // A spawned server on port 0 sets the port the clients use.
     Args args = requested;
     if (args.io_timeout_ms == 0 || args.io_timeout_ms > 86400000) {
@@ -2492,6 +2589,16 @@ BenchmarkReport Run(const Args& requested) {
         if (args.watch_slots) report.watch += ":slots";
     }
 
+    // The spawned server's table, for the engine counters of --system-stats.
+    TableCatalog* stats_catalog = nullptr;
+    const SystemWindow::EngineStats engine_stats = [&]() -> std::optional<StoreRuntimeStats> {
+        if (stats_catalog == nullptr) return std::nullopt;
+        const auto table = stats_catalog->Find("default");
+        if (!table) return std::nullopt;
+        const auto lease = table->Acquire();
+        if (!lease) return std::nullopt;
+        return lease->store().RuntimeStats();
+    };
     auto run_against_endpoint = [&]() {
         const GeometryInfo geometry = LoadGeometryInfo(args);
         report.chunk_width_blocks = geometry.chunk_width_blocks;
@@ -2501,7 +2608,7 @@ BenchmarkReport Run(const Args& requested) {
         report.results.reserve(args.tests.size());
         for (const Scenario scenario : args.tests) {
             report.results.push_back(scenario == Scenario::kTakeover
-                ? RunTakeover(args) : RunScenario(scenario, args, geometry));
+                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats));
         }
     };
 
@@ -2520,13 +2627,7 @@ BenchmarkReport Run(const Args& requested) {
     std::thread server_thread;
     try {
         const StoreConfig store_config{
-            .geometry = {
-                .large_chunk_width_chunks = 8,
-                .large_chunk_height_chunks = 8,
-                .chunk_width_blocks = 16,
-                .chunk_height_blocks = 16,
-                .block_bits = 16,
-            },
+            .geometry = spawn_geometry,
             .data_dir = data_dir,
             .durability_mode = ParseDurabilityMode(args.durability_mode),
             .checkpoint_update_interval = 512,
@@ -2565,7 +2666,7 @@ BenchmarkReport Run(const Args& requested) {
             ServerConfig{
                 .host = args.host,
                 .port = args.port,
-                .max_line_bytes = 65536,
+                .max_line_bytes = kSpawnMaxLineBytes,
                 .worker_threads = args.server_workers,
                 .client_io_timeout_ms = args.io_timeout_ms,
                 // Idle connections stay open for the whole run.
@@ -2587,8 +2688,11 @@ BenchmarkReport Run(const Args& requested) {
         report.spawned_server = true;
         report.chunk_lock_mode = chunkdb::ChunkLockModeName();
         report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
+        stats_catalog = catalog.get();
         run_against_endpoint();
 
+        stats_catalog = nullptr;
+        const auto close_started = Clock::now();
         server->Stop();
         if (server_thread.joinable()) {
             server_thread.join();
@@ -2596,6 +2700,7 @@ BenchmarkReport Run(const Args& requested) {
         server.reset();
         engine.reset();
         catalog.reset();
+        if (args.system_stats) report.server_close_s = std::chrono::duration<double>(Clock::now() - close_started).count();
         RemoveDataDirForBenchmark(data_dir);
         return report;
     } catch (...) {
@@ -2657,6 +2762,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                          << " watch_mode=" << report.watch_mode
                          << (report.watch_delivery == "measure" ? " watch_delivery=measure" : "") << "\n";
     if (report.failed_login_clients != 0U) out << "report_only failed_login_clients=" << report.failed_login_clients << "\n";
+    if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
 
     for (const auto& result : report.results) {
@@ -2688,6 +2794,10 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                     << result.ownership_cycles / result.duration_s << " latency_unit=ownership_cycle ACKs=0\n";
         }
         if (report.failed_login_clients != 0U) out << "Failed logins: " << result.failed_logins << "\n";
+        if (!result.system_stats.empty()) {
+            WriteSystemStats(out, result.system_stats);
+            out << "\n";
+        }
         if (report.report_cpu)
             out << "CPU: process_s=" << result.cpu_s << " clients_s=" << result.client_cpu_s << " watchers_s=" << result.watch_cpu_s
                 << " context_switches=" << result.context_switches << "\n";
@@ -2745,6 +2855,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         << JsonEscape(report.watch_mode) << "\""
         << (report.watch_delivery == "measure" ? ",\"watch_delivery\":\"measure\"" : "") << "},";
     if (report.failed_login_clients != 0U) out << "\"failed_login_clients\":" << report.failed_login_clients << ",";
+    if (report.server_close_s) out << "\"server_close_s\":" << std::fixed << std::setprecision(6) << *report.server_close_s << ",";
     if (report.idle_connections != 0U) out << "\"idle_connections\":" << report.idle_connections << ",";
     out << "\"results\":[";
     for (std::size_t i = 0; i < report.results.size(); ++i) {
@@ -2762,6 +2873,12 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         out << "\"throughput_blocks_s\":" << r.throughput_blocks_s << ",";
         out << "\"returned_area_chunks\":" << r.returned_area_chunks << ",";
         if (report.failed_login_clients != 0U) out << "\"failed_logins\":" << r.failed_logins << ",";
+        if (!r.system_stats.empty()) {
+            out << "\"system\":{";
+            for (std::size_t k = 0; k < r.system_stats.size(); ++k)
+                out << (k ? "," : "") << "\"" << JsonEscape(r.system_stats[k].first) << "\":" << r.system_stats[k].second;
+            out << "},";
+        }
         if (report.report_cpu)
             out << "\"cpu_s\":" << r.cpu_s << ",\"client_cpu_s\":" << r.client_cpu_s << ",\"watch_cpu_s\":" << r.watch_cpu_s
                 << ",\"context_switches\":" << r.context_switches << ",";

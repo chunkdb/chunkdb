@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -39,6 +40,8 @@ struct MigrationRecord;
 class UserRegistry;
 
 class ProcessLock;
+class CommitOwnerDirectoryContext;
+class CommitOwnerContext;
 class SlotWatch;
 struct FeedSlotClaim;
 struct FeedExcessPool;
@@ -150,6 +153,8 @@ struct TableInfo {
     std::size_t feed_buffer_bytes = kDefaultFeedBufferBytes;
     std::size_t slot_max_bytes = kDefaultSlotMaxBytes;
     TableSchema chunk_schema{};
+    // A follower table (docs/design/REPLICATION_APPLY.md).
+    bool follower = false;
 };
 
 struct CatalogTableStatus {
@@ -159,6 +164,9 @@ struct CatalogTableStatus {
     std::optional<FeatureFlags> features;
     // Why the table is fenced; std::nullopt while it serves.
     std::optional<std::string> fence;
+    // Table::SlotFrontierFrozen: fenced, and its slots' durable frontier
+    // stopped advancing.
+    bool frontier_frozen = false;
 };
 
 struct CatalogFeatureStatus {
@@ -173,6 +181,18 @@ struct TableDefinition {
     TableOptions options;
     std::optional<TableSchema> schema;
     std::optional<TableSchema> chunk_schema{};
+    // A follower of this epoch at revision 0 (docs/design/REPLICATION_APPLY.md).
+    std::optional<StoreId> follower_epoch{};
+};
+
+// A table refused for a reason a client can test: INVALID_ARGUMENT reason=...
+class TableArgumentError : public std::invalid_argument {
+  public:
+    TableArgumentError(std::string reason, const std::string& message)
+        : std::invalid_argument(message), reason_(std::move(reason)) {}
+    [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
+  private:
+    std::string reason_;
 };
 
 // RESTORE TABLE (docs/design/RESTORE_TABLE.md).
@@ -240,6 +260,12 @@ class Table : public std::enable_shared_from_this<Table> {
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     [[nodiscard]] const StoreId& store_id() const noexcept { return store_id_; }
+    // A follower table (docs/design/REPLICATION_APPLY.md), fixed when the
+    // table opens: APPLY alone changes its data, schema, tombstones and slots.
+    [[nodiscard]] bool follower() const noexcept { return follower_; }
+    // Throws TableArgumentError reason=follower for a follower; DDL calls it
+    // under ddl_mutex_.
+    void RequireLocalDdl(std::string_view verb) const;
     [[nodiscard]] const std::optional<TableLineage>& lineage() const noexcept { return lineage_; }
     // Changes when the table's columns change.
     [[nodiscard]] Geometry geometry() const;
@@ -271,9 +297,11 @@ class Table : public std::enable_shared_from_this<Table> {
     struct FeedCounts {
         std::size_t slots = 0U;
         std::size_t watches = 0U;
+        std::size_t feed_bytes = 0U;
     };
-    // Durable slots, lost ones included, and open watches, slot watches
-    // included, under `lease`, a lease of this table.
+    // Durable slots, lost ones included, open watches, slot watches included,
+    // and the bytes the live feed buffers, under `lease`, a lease of this
+    // table.
     [[nodiscard]] FeedCounts CountFeeds(const Lease& lease) const;
     // Whether the durable frontier of this table's slots stopped advancing,
     // under `lease`, a lease of this table: it has a slot that is not lost
@@ -380,6 +408,7 @@ class Table : public std::enable_shared_from_this<Table> {
     const std::filesystem::path dir_;
     const StoreId store_id_;
     const std::optional<TableLineage> lineage_;
+    const bool follower_;
     const std::size_t feed_buffer_bytes_;
     std::atomic<std::size_t> effective_feed_buffer_bytes_;
     const std::chrono::milliseconds feed_linger_;
@@ -472,6 +501,8 @@ class TableCatalog {
 
     // nullptr when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Find(std::string_view name) const;
+    // The serving table whose epoch (store id) is `epoch`, or null.
+    [[nodiscard]] std::shared_ptr<Table> FindByEpoch(const StoreId& epoch) const;
     // Captures one common directory boundary before the first transaction
     // statement. Callers hold no table lease; later reads use these original
     // snapshots even when they first touch a table in a later statement.
@@ -628,8 +659,8 @@ class TableCatalog {
     void OpenDataDirManifest();
     // Raises the data directory's version floor (chunkdb.manifest) durably.
     void RaiseVersionFloor(std::uint64_t floor);
-    // Every interrupted operation, or only those of `table`; the staging
-    // directory of a running RESTORE TABLE is not interrupted.
+    // Cleans interrupted operations, optionally for one table, and preserves
+    // staging directories registered by running restores and migrations.
     void RemoveInterruptedOperations(std::string_view table = {});
     void OpenExistingTables();
     struct FoundTable;
@@ -649,13 +680,17 @@ class TableCatalog {
         const std::filesystem::path& dir,
         const GeometryConfig& geometry,
         std::uint32_t geometry_fields,
-        const TableOptions& options);
+        const TableOptions& options,
+        std::shared_ptr<const CommitOwnerContext> owner_admission = {});
     // " --flag value (table 'name' stores value)" for every option named in
     // default_option_fields that differs from `stored`; empty when none.
     [[nodiscard]] std::string OptionFlagMismatches(
         const std::string& name,
         const TableOptions& stored) const;
     void RequireWritable(const char* operation) const;
+    // Migrate for a request with steps after it: every step of one table is
+    // applied under one migration decision, or none is.
+    [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
     // reopens it with `options`. Before the manifest is replaced a failure
@@ -695,10 +730,16 @@ class TableCatalog {
         // nullptr for a table that never served.
         std::shared_ptr<Table> table;
         const char* reason = nullptr;
+        // The epoch on disk under this name, which can differ from table
+        // after a swap. A rename can leave a fence with no directory.
+        std::optional<StoreId> epoch{};
     };
     using FenceNode = std::map<std::string, Fenced, std::less<>>::node_type;
     // Made before the step that may fail, so that fencing does not allocate.
-    [[nodiscard]] static FenceNode PrepareFence(std::shared_ptr<Table> table, const std::string& name, const char* reason);
+    [[nodiscard]] static FenceNode PrepareFence(std::shared_ptr<Table> table, const std::string& name, const char* reason,
+        std::optional<StoreId> epoch = std::nullopt);
+    // Called under catalog operations admission, before publishing a table.
+    void RequireUnusedEpoch(const StoreId& epoch, std::string_view except = {}) const;
     // RetireTable, with the table's name fenced until RecoverTable.
     void FenceTable(Table& table, const TableOptions& options, FenceNode fence);
     void ThrowIfFenced(std::string_view name) const;
@@ -708,6 +749,7 @@ class TableCatalog {
     CatalogConfig config_;
     std::shared_ptr<StoreResources> resources_;
     std::unique_ptr<ProcessLock> process_lock_;
+    std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;
     [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockFeatureMetadataShared();
@@ -723,9 +765,9 @@ class TableCatalog {
     // The data directory's version floor (see DataDirVersionFloor); changed
     // under operations_mutex_.
     std::uint64_t version_floor_ = 0;
-    // Staging directory names of running RESTORE TABLE statements, which
+    // Staging directory names of running restores and migration creates, which
     // RECOVER TABLE leaves alone; changed under operations_mutex_.
-    std::set<std::string, std::less<>> restore_staging_;
+    std::set<std::string, std::less<>> active_staging_;
     mutable std::shared_mutex tables_mutex_;
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables_;
     // Out of service until RecoverTable; disjoint from tables_, which

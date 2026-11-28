@@ -19,13 +19,14 @@ Both statements are refused inside a transaction and on a `--read-only` server.
 The restored table gets a new epoch; its lineage records the backed-up epoch and the backup cut as parent epoch and fork revision.
 Its clock restarts at the cut's successor, and every chunk keeps its committed revision, commit time and deletion floor.
 Retained slots get the new epoch at the cut, with no archived history, exactly as the offline restore does.
-The table must have `table_lineage`, and its table-owned feature bits must equal the directory's; otherwise the copy is removed and nothing is published.
+The table must have `table_lineage` and match the directory's table-owned feature bits apart from `commit_groups`, which follows the destination owner.
 SWAP keeps each table's epoch: identity travels with the data, and only the name that reaches it changes.
 The 2.0 plan asked for new epochs on both tables; that would rewrite every file of both, and would end the exact-fork resume of a restored table, while a name reaching another epoch already makes its consumers resume by lineage or resync.
 
 ## Building and publication
 
 The restore copies only the table's inventory files into a private directory under `.chunkdb.staging`, the place CREATE TABLE builds tables.
+Before copying, it checks the source directory manifest and any claimed INACTIVE owner root against the backup inventory.
 Each copied file's length and CRC must match the backup inventory, and the table directory in the backup must hold exactly those files, all regular.
 The copy is then checked against its cut like a backup inventory check, rebound to the new identity with the offline restore's code, verified like `chunkdb_verify`, and synced.
 Rebinding drops a column narrowing, DROP NULL check or ADD CHECK that the backup caught running: it belonged to the backed-up table, and the restored schema is the one before it.
@@ -36,7 +37,8 @@ A failure before the rename removes the private directory; a crash before it lea
 The catalog records the private directory while the restore runs, so RECOVER TABLE of the same name, which removes the interrupted operations of that name, leaves it alone.
 A failure after the rename that leaves the table unopened moves it out again, or fences its name until RECOVER TABLE.
 The backup is only read; a backup that changes while it is copied fails the checksum check.
-The feature check runs after the copy and again at publication, under the feature metadata gate held shared until the table serves, so a feature cannot be enabled in between.
+After copying, the restore takes the feature metadata gate shared and checks the destination features and scope before rewriting the staged table.
+It holds that gate through verification, sync, publication and serving admission so feature activation cannot change the chosen owner.
 The copy itself holds no catalog gate, so other DDL, backups and feature activation proceed while it runs.
 
 ## Cancellation and progress
@@ -55,11 +57,11 @@ SWAP takes the feature and backup metadata gates shared, as RECOVER TABLE does, 
 It then takes the tables' DDL locks and exclusive access in name order, so two swaps of overlapping tables cannot deadlock, then the catalog's table operations.
 It waits for running statements on both tables, makes their acknowledged writes durable with a WAL barrier and closes both stores; files a closing store leaves unsynced are carried to the reopened store under the new path.
 CANCEL, KILL CONNECTION or a statement timeout stops the swap only before the exchange, and both tables then keep serving under their names.
-One atomic directory exchange then swaps `tables/t` and `tables/t_restored` (`renameat2(RENAME_EXCHANGE)` on Linux, `renamex_np(RENAME_SWAP)` on macOS).
-A file system without an atomic exchange refuses the swap and reopens both tables unchanged; Windows refuses it before closing either table; there is no non-atomic fallback.
-The [swap guard design](SWAP_GUARD.md) replaces this refusal with three renames under one guard record.
+On Linux and macOS an atomic directory exchange swaps `tables/t` and `tables/t_restored` (`renameat2(RENAME_EXCHANGE)` or `renamex_np(RENAME_SWAP)`).
+On Linux and macOS, a file system without an atomic exchange refuses the swap and both tables reopen under their original names.
+Windows uses three renames under one [swap guard](SWAP_GUARD.md).
 After the exchange the parent directory is synced and each store is reopened under its new name as a new table object.
-A crash at any point leaves both directories under their old names or both exchanged; each directory is a complete table.
+After writer recovery, both directories are under their old names or both are exchanged. Each directory is a complete table.
 A failure after the exchange that leaves a name unserved fences that name until RECOVER TABLE or a restart.
 Open transactions on either table end with CONFLICT at their next statement, because their snapshot belongs to the closed store.
 
@@ -100,4 +102,4 @@ Subprocess crash tests stop at every restore step and every swap step; the resta
 Rename tests check epoch, data, tombstones and slots under the new name, the ended watch, the refusals and each injected failure, the grants after a failed copy or open, and a REVOKE that waits for the rename; crash tests stop before the rename, after it and after its sync.
 Feed tests watch a swapped name from the old epoch and receive resync, or continue from the exact fork revision.
 Slot tests watch restored and swapped slots without AFTER and receive resync until an acknowledgement, and check the marks after each swap crash point and a refused swap.
-`chunkdb_verify` needs no new checks: restore and swap create no new file kinds.
+`chunkdb_verify` reports pending Windows swaps and checks their guards and table identities.
