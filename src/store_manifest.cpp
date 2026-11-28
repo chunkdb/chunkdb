@@ -48,7 +48,7 @@ constexpr std::size_t kDataDirOptionsOffset = 40U;
 
 [[nodiscard]] bool IsKnownTableManifestType(std::uint16_t type) noexcept {
     return IsKnownTableOptionType(type) || type == kOptionParentEpoch ||
-           type == kOptionForkRevision || type == kOptionCommitOwnerScope;
+           type == kOptionForkRevision || type == kOptionCommitOwnerScope || type == kOptionFollower;
 }
 
 void RequireOwnerScope(const FeatureFlags& features, const std::optional<CommitOwnerScope>& scope,
@@ -146,6 +146,27 @@ void DecodeLineage(StoreManifest* manifest) {
         if (type != kOptionParentEpoch && type != kOptionForkRevision)
             options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
                 manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
+        at = next;
+    }
+    manifest->options = std::move(options);
+}
+
+// Moves the owned follower TLV out of the options area.
+void DecodeFollower(StoreManifest* manifest) {
+    std::vector<std::uint8_t> options;
+    options.reserve(manifest->options.size());
+    for (std::size_t at = 0; at < manifest->options.size();) {
+        const auto type = ReadLe16(manifest->options, at);
+        const auto length = ReadLe16(manifest->options, at + 2U);
+        const auto next = at + kOptionEntryHeaderSize + length;
+        if (type == kOptionFollower) {
+            if (manifest->follower) throw std::runtime_error("follower option appears twice");
+            if (length != 8U) throw std::runtime_error("follower option has invalid length");
+            manifest->follower = ReadLe64(manifest->options, at + 4U);
+        } else {
+            options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
+                manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
+        }
         at = next;
     }
     manifest->options = std::move(options);
@@ -299,7 +320,8 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     RequireValidExpireColumn(TableOptions{.expire_column = ExpireColumnEntry(manifest.options)}, manifest.schema);
     const auto schema = EncodeTableSchema(manifest.schema);
     const auto encoded_chunk_schema = EncodeChunkSchema(chunk_schema);
-    const auto owned_bytes = (manifest.lineage ? 32U : 0U) + (manifest.commit_owner ? 44U : 0U);
+    const auto owned_bytes = (manifest.lineage ? 32U : 0U) + (manifest.commit_owner ? 44U : 0U)
+        + (manifest.follower ? 12U : 0U);
     if (manifest.options.size() > kStoreManifestMaxSize - owned_bytes)
         throw std::invalid_argument("store manifest options and schema are too large");
     const auto options_size = manifest.options.size() + owned_bytes;
@@ -335,6 +357,7 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
         AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
     }
     AppendOwnerScope(bytes, kOptionCommitOwnerScope, manifest.commit_owner);
+    if (manifest.follower) AppendOption(bytes, kOptionFollower, *manifest.follower);
     WriteLe32(bytes, static_cast<std::uint32_t>(schema.size()));
     bytes.insert(bytes.end(), schema.begin(), schema.end());
     WriteLe32(bytes, static_cast<std::uint32_t>(encoded_chunk_schema.size()));
@@ -436,6 +459,7 @@ StoreManifest ParseStoreManifest(const std::vector<std::uint8_t>& bytes) {
     manifest.commit_owner = ExtractOwnerScope(manifest.options, kOptionCommitOwnerScope);
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.store_id, false);
     DecodeLineage(&manifest);
+    DecodeFollower(&manifest);
     try {
         RequireValidExpireColumn(DecodeTableOptions(manifest.options), manifest.schema);
     } catch (const std::invalid_argument& e) {

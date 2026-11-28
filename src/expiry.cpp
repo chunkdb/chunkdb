@@ -53,6 +53,7 @@ void ChunkStore::SetExpiryDecideHookForTests(void (*hook)()) noexcept {
 ExpiryPass ChunkStore::ExpireBlocks(std::uint32_t column_id, bool has_cursor, ChunkCoord cursor,
     std::size_t max_chunks, std::uint64_t now_ms, std::atomic<std::uint64_t>* deleted_total) {
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
+    if (follower()) throw std::invalid_argument("a follower takes its revisions only through APPLY");
     ThrowIfDurabilityPoisoned();
     const auto& layout = geometry_.layout();
     const auto index = layout.IndexOfId(column_id);

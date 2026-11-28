@@ -92,13 +92,14 @@ bool Table::ExpiryJob::Step() noexcept {
     return end();
 }
 
-bool Table::HasExpireColumn() const {
+bool Table::ExpiryEnabled() const {
+    if (follower_) return false;
     std::lock_guard options(mutex_);
     return options_.expire_column != 0U;
 }
 
 void Table::SetOptionsLocked(const TableOptions& options) {
-    if (options_.expire_column != options.expire_column) {
+    if (!follower_ && options_.expire_column != options.expire_column) {
         ++expiry_generation_;
         expiry_frontier_ms_.store(options.expire_column == 0U ? 0U : UnixMillisNow(), std::memory_order_relaxed);
         expired_blocks_.store(0U, std::memory_order_relaxed);
@@ -108,7 +109,7 @@ void Table::SetOptionsLocked(const TableOptions& options) {
 }
 
 void Table::RequestExpiry(const std::shared_ptr<MaintenancePool>& pool, std::chrono::milliseconds interval, bool now) {
-    if (!HasExpireColumn()) return;
+    if (!ExpiryEnabled()) return;
     std::lock_guard lock(expiry_mutex_);
     if (expiry_stopped_) return;
     if (expiry_) {
@@ -150,6 +151,7 @@ void Table::StopExpiry() noexcept {
 }
 
 std::optional<Table::ExpiryStatus> Table::Expiry(std::uint64_t now_ms) const {
+    if (follower_) return std::nullopt;
     std::lock_guard options(mutex_);
     if (options_.expire_column == 0U) return std::nullopt;
     const auto frontier = expiry_frontier_ms_.load(std::memory_order_relaxed);
@@ -174,8 +176,8 @@ void TableCatalog::StartExpiryTicker() {
                     tables.reserve(tables_.size());
                     for (const auto& [name, table] : tables_) tables.push_back(table);
                 }
-                std::erase_if(tables, [](const std::shared_ptr<Table>& table) { return !table->HasExpireColumn(); });
-                // The pool starts only for a table with an expire_column.
+                std::erase_if(tables, [](const std::shared_ptr<Table>& table) { return !table->ExpiryEnabled(); });
+                // The pool starts only for a table eligible for local expiry.
                 if (!tables.empty()) {
                     const auto pool = resources_->MaintenanceWorkers();
                     for (const auto& table : tables) table->RequestExpiry(pool, config_.expiry_interval);

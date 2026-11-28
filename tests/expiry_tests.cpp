@@ -203,6 +203,30 @@ void TestCommitTimeWrites() {
     assert(server.Get("3 0", "t", "at") == Int(10'000U));
 }
 
+void TestMessageOnlyCommitKeepsBlockTime() {
+    ScopedTempDir dir("chunkdb-expiry-publish");
+    Server server(dir.path());
+    server.Ok("CREATE TABLE t (v u8, at u64 DEFAULT COMMIT_TIME) CHUNK 2 x 2");
+    g_now = 1'000U;
+    server.Write("SET BLOCK 0 0 IN t v = 1");
+    const std::string get = "GET BLOCK 0 0 FROM t COLUMNS at WITH VERSION";
+    const auto original = server.Run(get);
+
+    g_now = 2'000U;
+    const std::string publish = "SET BLOCK 0 0 IN t v = 1 PUBLISH 'audit' 'unchanged'";
+    server.Write(publish);
+    const auto published = server.Run(get);
+    assert(published != original);
+    assert(server.Get("0 0", "t", "at") == Int(1'000U));
+
+    g_now = 3'000U;
+    server.Ok("BEGIN");
+    ExpectReply(server.Run(publish), "_\r\n");
+    server.Write("COMMIT");
+    assert(server.Run(get) != published);
+    assert(server.Get("0 0", "t", "at") == Int(1'000U));
+}
+
 void TestCommitTimePeerColumns() {
     ScopedTempDir dir("chunkdb-expiry-peer-commit-times");
     Server server(dir.path());
@@ -264,10 +288,12 @@ void TestExpireColumnOption() {
         ExpectReply(server.Run("MIGRATE 'drop_expiry' ALTER TABLE e SET expire_column = NULL"), "+applied\r\n");
         assert(!Contains(server.Run("DESCRIBE e"), "expire_column"));
         ExpectReply(server.Run("MIGRATE 'add_expiry' ALTER TABLE e SET expire_column = deadline"), "+applied\r\n");
+        ExpectReply(server.Run("MIGRATE 'move_expiry' ALTER TABLE e RENAME COLUMN deadline TO expires; "
+            "ALTER TABLE e SET expire_column = expires"), "+applied\r\n");
     }
     // Option type 13 survives a restart.
     Server server(dir.path());
-    Expect(server.Run("DESCRIBE e"), "$13\r\nexpire_column\r\n$8\r\ndeadline");
+    Expect(server.Run("DESCRIBE e"), "$13\r\nexpire_column\r\n$7\r\nexpires");
 }
 
 // Writes `count` chunks of a 2 x 2 table, each with an expired block (time
@@ -588,6 +614,7 @@ int main(int argc, char** argv) {
     assert(argc == 1);
     TestCommitTimeRules();
     TestCommitTimeWrites();
+    TestMessageOnlyCommitKeepsBlockTime();
     TestCommitTimePeerColumns();
     TestExpireColumnOption();
     TestBoundedPasses();

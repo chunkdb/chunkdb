@@ -104,6 +104,13 @@ struct Returning {
     // In the order given; empty for *, every column in schema order.
     std::vector<std::string> columns;
 };
+// PUBLISH 'channel' payload on a write (docs/design/MESSAGES.md): the message
+// its commit publishes in the change feed.
+struct Publish {
+    std::string channel;
+    // Text, Bytes or a Parameter.
+    Literal payload;
+};
 struct SetBlock {
     std::int64_t x = 0;
     std::int64_t y = 0;
@@ -117,6 +124,8 @@ struct SetBlock {
     std::shared_ptr<const expr::WriteExpressions> expressions;
     // RETURNING; null without it.
     std::shared_ptr<const Returning> returning;
+    // PUBLISH; null without it.
+    std::shared_ptr<const Publish> publish;
 };
 struct DeleteBlock {
     std::int64_t x = 0;
@@ -129,6 +138,8 @@ struct DeleteBlock {
     std::shared_ptr<const expr::WriteExpressions> expressions;
     // RETURNING (OLD only); null without it.
     std::shared_ptr<const Returning> returning;
+    // PUBLISH; null without it.
+    std::shared_ptr<const Publish> publish;
 };
 struct GetChunk {
     std::int64_t chunk_x = 0;
@@ -149,6 +160,8 @@ struct SetChunk {
     std::optional<std::vector<Assignment>> metadata;
     std::vector<std::string> columns;
     bool if_absent = false;
+    // PUBLISH; null without it.
+    std::shared_ptr<const Publish> publish;
 };
 // A chunk range or ball, or with `blocks` a range of block coordinates
 // (BLOCKS); dims selects whether z0 and z1 participate.
@@ -329,7 +342,8 @@ struct Describe {
 };
 struct FlushWal {};
 struct Backup {
-    std::string path;
+    // A path selects BACKUP TO; no path selects BACKUP STREAM.
+    std::optional<std::string> path{};
 };
 // Restores table `table` of a completed backup as a new table `name`
 // (docs/design/RESTORE_TABLE.md); without AS, `name` is `table`.
@@ -354,7 +368,7 @@ struct ReloadTls {};
 // Answers +PONG: for health checks.
 struct Ping {};
 struct Watch {
-    // WATCH CATALOG: the catalog, not a table; every other field is empty.
+    // WATCH CATALOG [AFTER epoch revision] sets `catalog` and optionally `after`.
     // WATCH AREA ...: `table` is empty and only `areas` is given; it replaces
     // the areas of the watch open on the connection.
     bool catalog = false;
@@ -447,13 +461,18 @@ struct ScanChunks {
 };
 
 using MigrationStatement = std::variant<CreateTable, AlterTable, DropTable, GrantRight, CreateSlot, DropSlot>;
-struct Migrate { std::string name; std::string text; MigrationStatement statement; };
+// A migration of several steps is one unit (docs/reference/MIGRATIONS.md):
+// `statement` is its first step and `then` the steps after it, in order.
+inline constexpr std::size_t kMaxMigrationSteps = 64U;
+struct Migrate { std::string name; std::string text; MigrationStatement statement; std::vector<MigrationStatement> then; };
 struct ShowMigrations {};
 struct CompactTombstones {
     std::string table;
     std::uint64_t before = 0U;
 };
 struct ShowTableStats { std::string table; };
+// APPLY $1: one WATCH t REPLICATION push (docs/design/REPLICATION_APPLY.md).
+struct Apply { Parameter push; };
 
 using Statement = std::variant<
     GetBlock,
@@ -499,7 +518,8 @@ using Statement = std::variant<
     Migrate,
     ShowMigrations,
     CompactTombstones,
-    ShowTableStats>;
+    ShowTableStats,
+    Apply>;
 
 struct Parsed {
     Statement statement;
@@ -516,6 +536,9 @@ struct Parsed {
 // Parses one statement (docs/CQL.md). Throws ParseError naming the
 // first token that does not fit, with its 1-based column.
 [[nodiscard]] Parsed Parse(std::string_view line);
+// The steps of a recorded MIGRATE statement: one statement, or several
+// separated by `;`. Throws ParseError as MIGRATE does.
+[[nodiscard]] std::vector<Statement> ParseMigrationSteps(std::string_view text);
 // How AGGREGATE names `function` in its reply and errors: `count(*)`,
 // `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
 [[nodiscard]] std::string AggregateFunctionName(const AggregateFunction& function);
