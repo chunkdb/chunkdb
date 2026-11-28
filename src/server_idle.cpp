@@ -2,6 +2,7 @@
 
 #include "chunkdb/logging.hpp"
 #include "proxy_protocol.hpp"
+#include "server_deadlines.hpp"
 #include "server_feed.hpp"
 #include "server_tls.hpp"
 #include "source_address.hpp"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <climits>
 #include <limits>
+#include <unordered_map>
 
 namespace chunkdb {
 using namespace server_detail;
@@ -41,7 +43,7 @@ bool ControlRequest(std::string_view line) {
 }
 
 IdleIo::IdleIo(ChunkServer& server)
-    : server_(server), poller_(std::numeric_limits<std::uint32_t>::max() - 1U) {}
+    : server_(server) {}
 IdleIo::~IdleIo() { Stop(); }
 void IdleIo::Start() {
     const auto wake = [weak = weak_from_this()] { if (auto io = weak.lock()) io->Wake(); };
@@ -63,6 +65,13 @@ void IdleIo::Start() {
 }
 void IdleIo::Stop() { Wake(); if (thread_.joinable()) thread_.join(); }
 void IdleIo::Wake() noexcept { poller_.Wake(); }
+void IdleIo::Touch(const std::shared_ptr<ServerConnection>& connection) {
+    {
+        std::lock_guard lock(mutex_);
+        touched_incoming_.push_back(connection);
+    }
+    Wake();
+}
 bool IdleIo::Add(std::shared_ptr<ServerConnection> connection) {
     {
         std::lock_guard lock(mutex_);
@@ -229,7 +238,7 @@ bool IdleIo::Initialize(ServerConnection& connection) {
         std::shared_ptr<StatementControl> statement;
         { std::lock_guard lock(target->record->mutex); statement = target->record->statement; }
         if (statement) (void)statement->RequestStop(StatementStopReason::kKilled);
-        Wake();
+        Touch(target);
         server_.WakeWaitingWorker(*target);
         if (auto feed = server_.FeedIoHandle()) feed->Wake();
         return killed;
@@ -524,6 +533,7 @@ void IdleIo::CheckStatements() {
                 Reply(*connection, StatementStoppedReply(*stopped));
                 if (connection->record->killed.load()) connection->session.close_after_reply = true;
                 if (queued) clients_returned_.push_back(connection);
+                else touched_.push_back(connection);
             } catch (const std::exception& error) { Abandon(connection, error); }
         }
     }
@@ -582,6 +592,7 @@ void IdleIo::PumpCredits() {
             connection->read_ready = true;
             if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditGranted, connection->session.connection_id);
+            granted_.push_back(connection);
             waiters.pop_front();
             if (data) data_waiter_count_.fetch_sub(1U, std::memory_order_release);
         }
@@ -590,16 +601,7 @@ void IdleIo::PumpCredits() {
     pump(data_waiters_, data_credit_, true);
 }
 
-bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::chrono::steady_clock::time_point> now) {
-    const auto clock = [&now] { return now ? *now : std::chrono::steady_clock::now(); };
-    // Only a held-back login reply has a time before which it is not written.
-    if (connection.session.reply_not_before != std::chrono::steady_clock::time_point{} &&
-        clock() < connection.session.reply_not_before) return true;
-    if (connection.response_offset == connection.response.size() && connection.reply_continuation) {
-        connection.response = connection.reply_continuation->Next(65536U);
-        connection.response_offset = 0U;
-        if (connection.reply_continuation->done()) connection.reply_continuation.reset();
-    }
+bool IdleIo::WriteBuffer(ServerConnection& connection) {
     const auto remaining = connection.response.size() - connection.response_offset;
     if (remaining != 0U) {
         if (!connection.reply_credit) throw std::logic_error("reply write requires reserved output credit");
@@ -643,12 +645,138 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
         if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kAfterReplyBufferWrite, connection.response_offset);
         connection.io_wait = POLLOUT;
-        // Progress restarts the deadline of a reply that is still being written.
-        if (connection.response_offset != connection.response.size() || connection.reply_continuation) {
+    }
+    return true;
+}
+
+void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
+    const std::shared_ptr<StatementControl>& control,
+    const std::function<void(const BackupStreamWrite&)>& produce, bool& close_on_error) {
+    bool has_input = !connection.pending.empty();
+#ifdef CHUNKDB_WITH_OPENSSL
+    if (connection.tls && SSL_pending(connection.tls) > 0) has_input = true;
+#endif
+    if (has_input) {
+        connection.session.close_after_reply = true;
+        throw std::invalid_argument("BACKUP STREAM requires a connection without pipelined input");
+    }
+    if (connection.worker_blocking) {
+        std::string error;
+        if (!SetSocketNonBlocking(connection.socket, true, &error))
+            throw std::runtime_error("cannot configure backup stream socket: " + error);
+        connection.worker_blocking = false;
+    }
+    const auto input = std::make_shared<BackupInput>(connection.socket, control);
+    {
+        std::lock_guard lock(mutex_);
+        if (!server_.running_.load()) throw std::runtime_error("server is stopping");
+        incoming_backup_inputs_.push_back(input);
+    }
+    Wake();
+    struct Registration {
+        IdleIo& owner;
+        BackupInput& input;
+        bool& close_on_error;
+        bool started = false;
+        bool finished = false;
+        bool released = false;
+        bool peer_input = false;
+        void Release() {
+            if (released) return;
+            std::unique_lock lock(input.mutex);
+            peer_input = input.state.exchange(BackupInput::kReleased) == BackupInput::kPeerInput;
+            if (input.registered) {
+                owner.Wake();
+                input.unregistered.wait(lock, [&] { return !input.registered; });
+            }
+            released = true;
+        }
+        ~Registration() {
+            Release();
+            close_on_error = peer_input || (started && !finished);
+        }
+    } registration{*this, *input, close_on_error};
+    const auto wake_worker = [&] { wait.poller.Wake(); };
+    const auto stopped = control->StopToken();
+    std::stop_callback statement(stopped, wake_worker);
+    std::stop_callback shutdown(connection.session.backup_cancelled, wake_worker);
+    const auto check = [&] {
+        control->Check();
+        if (!server_.running_.load() || connection.record->killed.load() ||
+            input->state.load() == BackupInput::kPeerInput)
+            throw std::runtime_error("backup stream connection closed");
+    };
+    const auto interval = std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+    const auto check_deadline = [&] {
+        if (std::chrono::steady_clock::now() >= *connection.output_deadline) {
+            LogConnectionTermination(MakePhaseDeadlineTermination("write", "reply progress deadline exceeded"));
+            throw std::runtime_error("backup stream output deadline exceeded");
+        }
+    };
+    produce([&](std::span<const std::uint8_t> bytes, bool last) {
+        check();
+        if (!registration.started) {
+            connection.response.reserve(65536U);
+            connection.response.assign("+BACKUP STREAM\r\n");
+            connection.output_deadline = std::chrono::steady_clock::now() + interval;
+            std::lock_guard lock(connection.record->mutex);
+            connection.record->state = "writing";
+        } else connection.response.clear();
+        Protocol::AppendBulk(connection.response,
+            std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        if (last) Protocol::AppendBulk(connection.response, "");
+        connection.response_offset = 0U;
+        connection.io_wait = POLLOUT;
+        if (connection.response.size() > connection.reply_credit_bytes)
+            throw std::logic_error("backup stream frame exceeds reserved output credit");
+        if (last) {
+            // The terminal frame commits the result. A following request
+            // may arrive as soon as the client has read its terminator.
+            registration.Release();
+            if (registration.peer_input) throw std::runtime_error("backup stream connection closed");
+            control->EnterDecision();
+        }
+        registration.started = true;
+        while (connection.response_offset != connection.response.size()) {
+            check();
+            check_deadline();
+            const auto offset = connection.response_offset;
+            if (!WriteBuffer(connection)) throw std::runtime_error("backup stream write failed");
+            if (connection.response_offset != offset) {
+                connection.output_deadline = std::chrono::steady_clock::now() + interval;
+                continue;
+            }
+            wait.poller.DrainWake();
+            check(); // Observe any stop published before the drain.
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                *connection.output_deadline - std::chrono::steady_clock::now()).count();
+            SocketInterest interest{connection.socket, connection.io_wait, 0};
+            (void)wait.poller.Wait(std::span(&interest, 1U),
+                static_cast<int>(std::clamp<std::int64_t>(remaining, 0, INT_MAX)));
+            if ((interest.ready & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                throw std::runtime_error("backup stream connection closed");
+        }
+    });
+    registration.finished = true;
+}
+
+bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::chrono::steady_clock::time_point> now) {
+    const auto clock = [&now] { return now ? *now : std::chrono::steady_clock::now(); };
+    // Only a held-back login reply has a time before which it is not written.
+    if (connection.session.reply_not_before != std::chrono::steady_clock::time_point{} &&
+        clock() < connection.session.reply_not_before) return true;
+    if (connection.response_offset == connection.response.size() && connection.reply_continuation) {
+        connection.response = connection.reply_continuation->Next(65536U);
+        connection.response_offset = 0U;
+        if (connection.reply_continuation->done()) connection.reply_continuation.reset();
+    }
+    const auto offset = connection.response_offset;
+    if (!WriteBuffer(connection)) return false;
+    if (connection.response_offset != connection.response.size() || connection.reply_continuation) {
+        if (connection.response_offset != offset)
             connection.output_deadline = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
-            return true;
-        }
+        return true;
     }
     ++connection.completed_replies;
     std::string{}.swap(connection.response);
@@ -881,9 +1009,12 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
         connection.reset();
         PumpCredits();
     } else if (connection->phase == Phase::kReady) {
+        // Out of this thread's wait before another thread can own or close the socket.
+        poller_.Remove(connection->io_token);
         if (server_.DispatchClient(connection)) connection.reset();
     } else if (connection->phase == Phase::kInput &&
         (connection->session.Watching())) {
+        poller_.Remove(connection->io_token);
         if (server_.HandOff(connection)) connection.reset();
         else { server_.CloseClient(*connection); connection.reset(); }
     }
@@ -902,77 +1033,187 @@ void IdleIo::Abandon(std::shared_ptr<ServerConnection>& connection, const std::e
 }
 
 void IdleIo::Run() {
-    std::vector<std::shared_ptr<ServerConnection>> clients;
-    std::vector<SocketInterest> interests;
+    using Clock = std::chrono::steady_clock;
+    using Phase = ServerConnection::Phase;
+    struct Owned {
+        Owned(std::shared_ptr<ServerConnection> client, std::uint64_t token)
+            : connection(std::move(client)), deadline(token) {}
+        std::shared_ptr<ServerConnection> connection;
+        ConnectionDeadlines::Entry deadline;
+    };
+    // The connections this thread owns, by poller token. The map keeps timer
+    // entries at stable addresses even when it rehashes.
+    std::unordered_map<std::uint64_t, Owned> clients;
+    ConnectionDeadlines deadlines;
+    std::uint64_t next_token = 0U;
+    // serve: this pass. waiting: a queue refusal or line credit, retried on
+    // every pass. immediate: buffered input or granted credit, served by a
+    // pass that does not wait.
+    std::vector<std::uint64_t> serve, waiting, immediate;
+    std::vector<std::shared_ptr<ServerConnection>> arrived;
+    std::vector<std::weak_ptr<ServerConnection>> touched;
+    std::vector<server_detail::ReadinessPoller::Ready> ready;
+    std::vector<std::shared_ptr<BackupInput>> backup_arrived;
+    std::unordered_map<std::uint64_t, std::shared_ptr<BackupInput>> backup_inputs;
+    const auto stop_backup = [](BackupInput& input) {
+        auto watching = BackupInput::kWatching;
+        if (input.state.compare_exchange_strong(watching, BackupInput::kPeerInput))
+            (void)input.control->RequestStop(StatementStopReason::kKilled);
+    };
+    const auto release_backup = [](BackupInput& input) {
+        {
+            std::lock_guard lock(input.mutex);
+            input.registered = false;
+        }
+        input.unregistered.notify_one();
+    };
     const auto fail = [&](const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer,
             "connection transport terminated", {{"error", error.what()}});
         server_.Stop();
+    };
+    const auto own = [&](std::shared_ptr<ServerConnection> connection) {
+        const auto token = ++next_token;
+        connection->io_token = token;
+        clients.try_emplace(token, std::move(connection), token);
+        serve.push_back(token);
+    };
+    const auto mark = [&](const std::shared_ptr<ServerConnection>& connection, std::vector<std::uint64_t>& into) {
+        const auto found = clients.find(connection->io_token);
+        if (found != clients.end() && found->second.connection == connection) into.push_back(found->first);
+    };
+    // After a step: the events the connection waits for and its next deadline.
+    const auto settle = [&](std::uint64_t token, Owned& owned, Clock::time_point now) {
+        const auto& connection = *owned.connection;
+        const bool delayed = connection.phase == Phase::kReply && now < connection.session.reply_not_before;
+        const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
+        poller_.Set(token, connection.socket,
+            static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait));
+        auto due = Clock::time_point::max();
+        const auto until = [&](Clock::time_point at) { due = std::min(due, at); };
+        if (delayed) until(connection.session.reply_not_before);
+        if (!connection.session.greeted && !DelayedLoginReply(connection)) until(connection.handshake_deadline);
+        if (connection.input_deadline) until(*connection.input_deadline);
+        if (connection.output_deadline) until(*connection.output_deadline);
+        if (connection.waiting_credit && connection.credit_deadline) until(*connection.credit_deadline);
+        else if (connection.phase == Phase::kInput && !connection.input_deadline) until(connection.idle_deadline);
+        deadlines.Set(owned.deadline, due);
+        if (parked) waiting.push_back(token);
+        if (connection.read_ready && !connection.waiting_credit && connection.phase == Phase::kInput)
+            immediate.push_back(token);
     };
     try {
         while (server_.running_.load()) {
             poller_.DrainWake();
             {
                 std::lock_guard lock(mutex_);
-                clients.insert(clients.end(), std::make_move_iterator(incoming_.begin()),
-                    std::make_move_iterator(incoming_.end()));
-                incoming_.clear();
+                arrived.swap(incoming_);
                 statements_.insert(statements_.end(), std::make_move_iterator(incoming_statements_.begin()),
                     std::make_move_iterator(incoming_statements_.end()));
                 incoming_statements_.clear();
+                touched.swap(touched_incoming_);
+                backup_arrived.swap(incoming_backup_inputs_);
             }
+            for (const auto& input : backup_arrived) {
+                std::lock_guard lock(input->mutex);
+                if (input->state.load() != BackupInput::kWatching) continue;
+                const auto token = ++next_token;
+                const auto registered = backup_inputs.try_emplace(token, input).first;
+                try {
+                    poller_.Set(token, input->socket, POLLIN);
+                    input->registered = true;
+                } catch (const std::exception& error) {
+                    poller_.Remove(token);
+                    backup_inputs.erase(registered);
+                    stop_backup(*input);
+                    LogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
+                        {{"error", error.what()}});
+                }
+            }
+            backup_arrived.clear();
+            for (auto& connection : arrived) own(std::move(connection));
+            arrived.clear();
+            for (const auto& weak : touched) if (const auto connection = weak.lock()) mark(connection, serve);
+            touched.clear();
             CheckStatements();
-            clients.insert(clients.end(), std::make_move_iterator(clients_returned_.begin()),
-                std::make_move_iterator(clients_returned_.end()));
+            for (auto& connection : clients_returned_) own(std::move(connection));
             clients_returned_.clear();
+            for (const auto& connection : touched_) mark(connection, serve);
+            touched_.clear();
             PumpCredits();
-            for (auto& connection : clients) {
+            for (const auto& connection : granted_) mark(connection, serve);
+            granted_.clear();
+            serve.insert(serve.end(), waiting.begin(), waiting.end());
+            waiting.clear();
+            serve.insert(serve.end(), immediate.begin(), immediate.end());
+            immediate.clear();
+            const auto due_now = Clock::now();
+            while (const auto token = deadlines.TakeDue(due_now)) serve.push_back(*token);
+            std::sort(serve.begin(), serve.end());
+            serve.erase(std::unique(serve.begin(), serve.end()), serve.end());
+            for (const auto token : serve) {
+                const auto found = clients.find(token);
+                if (found == clients.end()) continue;
+                auto connection = found->second.connection;
                 // Closed while its stopped statement was answered.
-                if (connection->socket == kInvalidSocket) { connection.reset(); continue; }
-                try { Serve(connection); }
-                catch (const std::exception& error) { Abandon(connection, error); }
+                if (connection->socket == kInvalidSocket) connection.reset();
+                else {
+                    try { Serve(connection); }
+                    catch (const std::exception& error) { Abandon(connection, error); }
+                }
+                if (connection) {
+                    // A registration the poller refuses closes only this connection.
+                    try { settle(token, found->second, Clock::now()); continue; }
+                    catch (const std::exception& error) { Abandon(connection, error); }
+                }
+                // Handed on, which Serve took out of the wait first, or closed.
+                poller_.Forget(token);
+                deadlines.Remove(found->second.deadline);
+                clients.erase(found);
             }
-            std::erase(clients, nullptr);
+            serve.clear();
             PumpCredits();
-            interests.clear();
-            interests.reserve(clients.size());
+            for (const auto& connection : granted_) mark(connection, immediate);
+            granted_.clear();
             int timeout = -1;
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = Clock::now();
             const auto wait_until = [&](auto until) {
                 const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
                 const auto bounded = static_cast<int>(std::clamp<std::int64_t>(remaining, 0, INT_MAX));
                 timeout = timeout < 0 ? bounded : std::min(timeout, bounded);
             };
-            for (const auto& connection : clients) {
-                const bool delayed = connection->phase == ServerConnection::Phase::kReply &&
-                    now < connection->session.reply_not_before;
-                interests.push_back({connection->socket,
-                    static_cast<short>(connection->phase == ServerConnection::Phase::kReady || delayed ||
-                        connection->waiting_credit || connection->waiting_line_credit ? 0 : connection->io_wait), 0});
-                if (delayed) wait_until(connection->session.reply_not_before);
-                if (!connection->session.greeted && !DelayedLoginReply(*connection))
-                    wait_until(connection->handshake_deadline);
-                if (connection->input_deadline) wait_until(*connection->input_deadline);
-                if (connection->output_deadline) wait_until(*connection->output_deadline);
-                if (connection->waiting_credit && connection->credit_deadline) wait_until(*connection->credit_deadline);
-                else if (connection->phase == ServerConnection::Phase::kInput && !connection->input_deadline)
-                    wait_until(connection->idle_deadline);
-                if (connection->read_ready && !connection->waiting_credit && connection->phase == ServerConnection::Phase::kInput) timeout = 0;
-            }
+            if (const auto deadline = deadlines.Next()) wait_until(*deadline);
             for (const auto& tracked : statements_)
                 if (const auto deadline = tracked.statement->deadline(); deadline && *deadline > now) wait_until(*deadline);
+            std::erase_if(backup_inputs, [&](const auto& entry) {
+                if (entry.second->state.load() == BackupInput::kWatching) return false;
+                poller_.Remove(entry.first);
+                release_backup(*entry.second);
+                return true;
+            });
+            if (!immediate.empty()) timeout = 0;
             if (!server_.running_.load()) break;
-            (void)poller_.Wait(interests, timeout);
-            // A writable reply is not input: Write runs in its phase regardless.
-            for (std::size_t i = 0U; i < clients.size(); ++i)
-                if (interests[i].ready != 0 && clients[i]->phase != ServerConnection::Phase::kReply)
-                    clients[i]->read_ready = true;
+            (void)poller_.Wait(timeout, ready);
+            for (const auto& reported : ready) {
+                const auto found = clients.find(reported.token);
+                if (found == clients.end()) {
+                    if (const auto backup = backup_inputs.find(reported.token); backup != backup_inputs.end())
+                        stop_backup(*backup->second);
+                    continue;
+                }
+                // A writable reply is not input: Write runs in its phase regardless.
+                if (found->second.connection->phase != Phase::kReply) found->second.connection->read_ready = true;
+                serve.push_back(reported.token);
+            }
         }
     } catch (const std::exception& error) {
         // Only the poller, wake-ups and the scan itself fail here.
         fail(error);
     }
-    for (const auto& connection : clients) if (connection) server_.CloseClient(*connection);
+    // The poller will not wait again. Workers can close their borrowed sockets,
+    // including when an error prevented removal of a kernel registration.
+    for (const auto& entry : backup_inputs) release_backup(*entry.second);
+    for (const auto& entry : clients) if (entry.second.connection) server_.CloseClient(*entry.second.connection);
     const auto close_queued = [&](const auto& tracked) {
         if (tracked.statement) (void)tracked.statement->RequestStop(StatementStopReason::kKilled);
         if (tracked.io_claimed || (tracked.statement && tracked.statement->TakeQueuedStop()))
@@ -985,5 +1226,6 @@ void IdleIo::Run() {
     incoming_statements_.clear();
     for (const auto& connection : incoming_) if (connection) server_.CloseClient(*connection);
     incoming_.clear();
+    incoming_backup_inputs_.clear();
 }
 }  // namespace chunkdb

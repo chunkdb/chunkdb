@@ -5,6 +5,7 @@
 #include <cmath>
 #include <future>
 #include <limits>
+#include <new>
 #include <string_view>
 #include <thread>
 
@@ -14,6 +15,9 @@
 #include "scram.hpp"
 #include "feed_test_utils.hpp"
 #include "feed_protocol.hpp"
+#include "feature_flags.hpp"
+#include "wal_replay.hpp"
+#include "wal_writer.hpp"
 #include "user_registry.hpp"
 
 namespace {
@@ -308,6 +312,123 @@ void WritingUser(bool authenticated) {
         lease->store().SetBlockBits(8, 0, Bits(3));
     }
     assert(!Next(*feed)->user);
+}
+
+// Whether the entry carries exactly this one message.
+bool OnlyMessage(const FeedEntry& entry, std::string_view channel, std::string_view payload) {
+    return entry.messages.size() == 1U && entry.messages[0].channel == channel && entry.messages[0].payload == payload;
+}
+
+std::uint64_t VersionReply(const std::string& reply) {
+    assert(reply.size() > 3U && reply.front() == ':');
+    return std::stoull(reply.substr(1U));
+}
+
+// A message rides the commit of its write or transaction, with that commit's
+// data (docs/design/MESSAGES.md).
+void MessagesRideTheirCommit() {
+    ScopedTempDir dir("chunkdb-feed-messages");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState session;
+    (void)engine.Execute(session, "HELLO 3\r\n");
+    assert(engine.Execute(session, "CREATE TABLE notes (kind u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    auto feed = catalog->Find("notes")->SubscribeFeed();
+
+    const auto first = VersionReply(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 1 PUBLISH 'orders.paid' 'order 7'\r\n"));
+    auto entry = Next(*feed);
+    assert(entry->position.revision == first && entry->blocks.size() == 1U);
+    assert(OnlyMessage(*entry, "orders.paid", "order 7"));
+    assert(entry->protocol_frame->starts_with(">11\r\n$6\r\nchange\r\n"));
+    assert(entry->protocol_frame->ends_with("*1\r\n*2\r\n$11\r\norders.paid\r\n$7\r\norder 7\r\n"));
+
+    // A write that publishes commits even when it changes nothing.
+    const auto second = VersionReply(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 1 PUBLISH 'orders' x'00ff'\r\n"));
+    assert(second > first);
+    entry = Next(*feed);
+    assert(entry->position.revision == second && entry->blocks.empty());
+    assert(OnlyMessage(*entry, "orders", std::string_view("\0\xff", 2U)));
+    // Without a message it commits nothing; the next change is the DELETE.
+    assert(VersionReply(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 1\r\n")) == second);
+    const std::vector<std::optional<std::string>> payload{std::string("\0\1", 2U)};
+    const auto third = VersionReply(engine.Execute(session, "DELETE BLOCK 0 0 FROM notes PUBLISH 'orders' $1\r\n", payload));
+    entry = Next(*feed);
+    assert(entry->position.revision == third && entry->blocks.size() == 1U && !entry->blocks[0].after);
+    assert(entry->messages.size() == 1U && entry->messages[0].payload == *payload[0]);
+    const std::vector<std::optional<std::string>> null{std::nullopt};
+    assert(engine.Execute(session, "SET BLOCK 1 1 IN notes kind = 4 PUBLISH 'orders' $1\r\n", null).starts_with("-ERR INVALID_ARGUMENT"));
+    assert(engine.Execute(session, "SET BLOCK 1 1 IN notes kind = 4 IF kind = 9 PUBLISH 'orders' 'no'\r\n").starts_with("-ERR CONDITION_FAILED"));
+    const auto conditional = VersionReply(engine.Execute(session, "SET BLOCK 1 1 IN notes kind = 4 IF kind IS NULL PUBLISH 'orders' 'expr'\r\n"));
+    entry = Next(*feed);
+    assert(entry->position.revision == conditional && entry->messages.size() == 1U && entry->messages[0].payload == "expr");
+
+    // One transaction is one change with its message, from any statement.
+    assert(engine.Execute(session, "BEGIN\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 2\r\n") == "_\r\n");
+    assert(engine.Execute(session, "SET BLOCK 2 2 IN notes kind = 3 PUBLISH 'orders' 'both'\r\n") == "_\r\n");
+    assert(engine.Execute(session, "SET BLOCK 3 3 IN notes kind = 3 PUBLISH 'orders' 'again'\r\n").starts_with("-ERR INVALID_ARGUMENT"));
+    const auto committed = VersionReply(engine.Execute(session, "COMMIT\r\n"));
+    entry = Next(*feed);
+    assert(entry->position.revision == committed && entry->blocks.size() == 2U);
+    assert(OnlyMessage(*entry, "orders", "both"));
+    // A transaction that publishes commits even when it changes nothing.
+    assert(engine.Execute(session, "BEGIN\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 2 2 IN notes kind = 3 PUBLISH 'audit' 'same'\r\n") == "_\r\n");
+    const auto unchanged = VersionReply(engine.Execute(session, "COMMIT\r\n"));
+    entry = Next(*feed);
+    assert(entry->position.revision == unchanged && entry->blocks.empty());
+    assert(OnlyMessage(*entry, "audit", "same"));
+}
+
+// Only AREA drops a change, with its messages; the wire form adds the
+// messages element only to a change that carries one.
+void MessagesFollowAreaFilters() {
+    auto entry = std::make_shared<FeedEntry>();
+    entry->messages.push_back({"orders", std::string("\0\r\n", 3U)});
+    const std::vector<FeedArea> elsewhere{FeedArea{.first = {5, 5, 0}, .last = {6, 6, 0}, .dims = 2U}};
+    assert(!FilterFeedEntry(entry, elsewhere, std::nullopt, false, {}));
+    const auto kept = FilterFeedEntry(entry, {}, std::nullopt, true, {});
+    assert(kept && kept->messages == entry->messages);
+    const auto tail = std::string("_\r\n_\r\n*0\r\n*1\r\n*2\r\n$6\r\norders\r\n$3\r\n") + std::string("\0\r\n", 3U) + "\r\n";
+    assert(kept->protocol_frame->starts_with(">11\r\n$6\r\nchange\r\n") && kept->protocol_frame->ends_with(tail));
+    FeedEntry chunks = *entry;
+    chunks.kind = FeedEntry::Kind::kChunks;
+    const auto encoded = EncodeFeedEntry(chunks);
+    assert(encoded.starts_with(">10\r\n$6\r\nchunks\r\n"));
+    assert(encoded.ends_with(std::string("*0\r\n_\r\n_\r\n*1\r\n*2\r\n$6\r\norders\r\n$3\r\n") + std::string("\0\r\n", 3U) + "\r\n"));
+}
+
+// The MESSAGE TLV belongs to the `messages` feature and is bounded.
+void MessageFrames() {
+    ScopedTempDir dir("chunkdb-feed-message-frames");
+    TableCatalog catalog(Config(dir.path()));
+    const auto geometry = CreateDefault(catalog)->geometry();
+    const FeedMessage message{"orders", std::string(kMaxFeedMessageBytes, 'm')};
+    std::vector<std::uint8_t> frame;
+    WalFrameBuilder builder(&frame, 1U, {}, std::nullopt, false, &message);
+    const std::uint8_t presence = 0U;
+    builder.AppendSpan(static_cast<std::uint32_t>(geometry.ChunkPayloadBytes()), &presence, 1U);
+    (void)builder.Finish(3U, 30U);
+    assert(InspectFeedFrame(frame, geometry, {.incompat = kFeatureMessages}).message == message);
+    bool refused = false;
+    try {
+        (void)InspectFeedFrame(frame, geometry, {});
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("tlv_message_without_feature") != std::string_view::npos;
+    }
+    assert(refused);
+    for (const auto& invalid : {FeedMessage{"Orders", ""}, FeedMessage{"", "x"}, FeedMessage{"9th", ""},
+             FeedMessage{std::string(kMaxFeedChannelBytes + 1U, 'c'), ""},
+             FeedMessage{"orders", std::string(kMaxFeedMessageBytes + 1U, 'm')}}) {
+        std::vector<std::uint8_t> bytes;
+        bool threw = false;
+        try {
+            WalFrameBuilder invalid_builder(&bytes, 1U, {}, std::nullopt, false, &invalid);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        assert(threw && bytes.empty());
+    }
 }
 
 void PositionsAndLag() {
@@ -618,6 +739,117 @@ void SeveralAreasShareOneProjection() {
     assert(txn_test::ThrowsAs<std::invalid_argument>([&] { (void)table->SubscribeFeed({.areas = {low, FeedArea{{0, 0, 0}, {0, 0, 0}, 3U}}}); }));
 }
 
+void FailedChunkProjectionJoinKeepsCaptureMode() {
+    class FailJoin final : public FeedTestHook {
+      public:
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kBeforeProjectionJoin) throw std::bad_alloc();
+        }
+    } fail_join;
+    ScopedTempDir dir("chunkdb-feed-failed-projection-join");
+    TableCatalog catalog(Config(dir.path()));
+    auto table = CreateDefault(catalog);
+    auto ordinary = table->SubscribeFeed();
+    FeedTestAccess::SetHook(*table, &fail_join);
+    const bool failed = txn_test::ThrowsAs<std::bad_alloc>([&] { (void)table->SubscribeFeed({.chunks = true}); });
+    FeedTestAccess::SetHook(*table, nullptr);
+    assert(failed);
+
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+    store.SetBlock(0, 0, {{"bits", BitsValue{Bits(1U)}}});
+    const auto entry = Next(*ordinary);
+    assert(entry->kind == FeedEntry::Kind::kChange && !entry->chunk_forms_complete);
+}
+
+// WATCH AREA on a watching session replaces the areas of its watch after the
+// position it answers, and the watch then shares the projection of its new
+// filters; a refused replacement keeps the areas, and a full WATCH stays refused.
+void ReplaceWatchAreas() {
+    ScopedTempDir dir("chunkdb-feed-replace-areas");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState session;
+    (void)engine.Execute(session, "HELLO 3\r\n");
+    const auto run = [&](const std::string& statement) { assert(engine.Execute(session, statement + "\r\n")[0] != '-'); };
+    run("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    auto table = catalog->Find("t");
+    const FeedArea low{{0, 0}, {0, 0}}, high{{2, 2}, {2, 2}};
+    auto other = table->SubscribeFeed({.areas = {high}});
+    SessionState watching;
+    (void)engine.Execute(watching, "HELLO 3\r\n");
+    const auto none = engine.Execute(watching, "WATCH AREA 0 0 TO 0 0\r\n");
+    assert(none.starts_with("-ERR INVALID_ARGUMENT") && none.find("no watch is open") != std::string::npos);
+    assert(engine.Execute(watching, "WATCH t AREA 0 0 TO 0 0\r\n")[0] == '%');
+    run("SET BLOCK 0 0 IN t n = 1");
+    const auto first = Next(*watching.watch);
+    assert(first->blocks.size() == 1U && first->blocks[0].chunk == low.first);
+    const auto replaced = engine.Execute(watching, "WATCH AREA 2 2 TO 2 2\r\n");
+    assert(replaced[0] == '%' && replaced.ends_with("$8\r\nrevision\r\n:" + std::to_string(first->position.revision) + "\r\n"));
+    const auto* open = watching.watch.get();
+    assert(engine.Execute(watching, "WATCH AREA 0 0 0 TO 0 0 0\r\n").starts_with("-ERR INVALID_ARGUMENT"));
+    assert(engine.Execute(watching, "WATCH t AREA 0 0 TO 0 0\r\n").starts_with("-ERR INVALID_ARGUMENT"));
+    assert(watching.watch.get() == open);
+    run("BEGIN");
+    run("SET BLOCK 0 0 IN t n = 2");
+    run("SET BLOCK 4 4 IN t n = 3");
+    run("COMMIT");
+    const auto second = Next(*watching.watch);
+    assert(second->blocks.size() == 1U && second->blocks[0].chunk == high.first);
+    assert(Next(*other) == second);
+}
+
+// Areas replaced while writes flow: the watch keeps the old area through the
+// answered revision and the new one after it, and another watch of the old
+// area, its former group, still receives every change of that area.
+void ReplaceWatchAreasWhileWriting() {
+    ScopedTempDir dir("chunkdb-feed-replace-areas-writes");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState session;
+    (void)engine.Execute(session, "HELLO 3\r\n");
+    const auto run = [&](SessionState& on, const std::string& statement) {
+        const auto reply = engine.Execute(on, statement + "\r\n");
+        assert(reply[0] != '-');
+        return reply;
+    };
+    const auto revision = [](const std::string& reply) { return std::stoull(reply.substr(reply.rfind(':') + 1U)); };
+    run(session, "CREATE TABLE t (n u8) CHUNK 2 x 2");
+    auto table = catalog->Find("t");
+    const FeedArea low{{0, 0}, {0, 0}}, high{{2, 2}, {2, 2}};
+    auto peer = table->SubscribeFeed({.areas = {low}});
+    SessionState watching;
+    (void)engine.Execute(watching, "HELLO 3\r\n");
+    assert(engine.Execute(watching, "WATCH t AREA 0 0 TO 0 0\r\n")[0] == '%');
+    constexpr int kWrites = 200;
+    std::thread writer([&] {
+        SessionState writes;
+        (void)engine.Execute(writes, "HELLO 3\r\n");
+        // Each area's value changes on every write, so each write is one change.
+        for (int i = 0; i < kWrites; ++i)
+            (void)run(writes, std::string("SET BLOCK ") + (i % 2 == 0 ? "0 0" : "4 4") + " IN t n = " + std::to_string(i / 2 + 1));
+    });
+    std::vector<std::shared_ptr<const FeedEntry>> entries;
+    for (int i = 0; i < 10; ++i) entries.push_back(Next(*watching.watch));
+    const auto replaced = revision(engine.Execute(watching, "WATCH AREA 2 2 TO 2 2\r\n"));
+    writer.join();
+    const auto last_high = revision(run(session, "SET BLOCK 4 4 IN t n = 255"));
+    const auto last_low = revision(run(session, "SET BLOCK 0 0 IN t n = 255"));
+    while (entries.back()->position.revision < last_high) entries.push_back(Next(*watching.watch));
+    assert(entries.back()->position.revision == last_high);
+    for (const auto& entry : entries) {
+        assert(entry->kind == FeedEntry::Kind::kChange && entry->blocks.size() == 1U);
+        assert(entry->blocks[0].chunk == (entry->position.revision <= replaced ? low.first : high.first));
+    }
+    std::size_t low_changes = 0U;
+    for (auto entry = Next(*peer);; entry = Next(*peer)) {
+        assert(entry->kind == FeedEntry::Kind::kChange && entry->blocks.size() == 1U && entry->blocks[0].chunk == low.first);
+        ++low_changes;
+        if (entry->position.revision == last_low) break;
+    }
+    assert(low_changes == static_cast<std::size_t>(kWrites / 2 + 1));
+}
+
 // A projection group keeps an item only while another member must still read
 // it, within its share of the feed budget and above the ring floor; an item
 // that is the ring entry itself does not outlive the ring.
@@ -825,7 +1057,13 @@ int main(int argc, char** argv) {
     ChunkCoordinatesBeyondAbsoluteBlockDomain();
     AbsentBlockBytesAreCanonicalizedBeforeCommit();
     SeveralAreasShareOneProjection();
+    FailedChunkProjectionJoinKeepsCaptureMode();
+    ReplaceWatchAreas();
+    ReplaceWatchAreasWhileWriting();
     ProjectionGroupBounds();
     ProjectionGroupsShareTheBudget();
     ProjectionGroupFreesOutsideRing();
+    MessagesRideTheirCommit();
+    MessagesFollowAreaFilters();
+    MessageFrames();
 }

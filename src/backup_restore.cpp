@@ -9,11 +9,14 @@
 #include <system_error>
 
 #include "checkpoint.hpp"
+#include "chunkdb/logging.hpp"
+#include "chunk_file_header.hpp"
 #include "file_permissions.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "verify.hpp"
 #include "migrations_records.hpp"
 #include "wal_replay.hpp"
@@ -56,8 +59,9 @@ ChunkCoord Coordinate(const std::filesystem::path& path, const Geometry& geometr
         throw std::runtime_error("invalid restored chunk name");
     return coord;
 }
-std::vector<std::uint8_t> RecoverWal(const std::filesystem::path& path, const Geometry& geometry,
-    ChunkCoord coord, const StoreId& epoch, FeatureFlags features, const ChunkCoordinateIndex& retained) {
+std::uint64_t RecoverWal(const std::filesystem::path& path, const Geometry& geometry,
+    ChunkCoord coord, const StoreId& epoch, FeatureFlags features, const ChunkCoordinateIndex& retained,
+    const std::function<void()>& check_cancelled) {
     std::vector<std::uint8_t> payload(geometry.ChunkPayloadBytes(), 0U), presence(ChunkPresenceBitmapBytes(geometry), 0U);
     ChunkVars vars; std::uint64_t revision = 0U, schema = 0U, time = 0U;
     std::shared_ptr<const ChunkColumnState> chunk_columns;
@@ -73,15 +77,16 @@ std::vector<std::uint8_t> RecoverWal(const std::filesystem::path& path, const Ge
     if (boundary)
         (void)ApplyRetainedEmptyBase(geometry, *boundary, revision, time, schema,
             payload, presence, vars, chunk_columns);
-    auto bytes = LoadFile(path);
-    const auto replay = ReplayWal(bytes, geometry, coord, epoch, features, revision, schema,
-        &payload, &presence, &vars, nullptr, &chunk_columns, time,
+    SharedFileInput input(path);
+    if (!input) throw std::runtime_error("cannot open restored WAL");
+    const auto size = std::filesystem::file_size(path);
+    const auto replay = ReplayWalStream(input, size, geometry, coord, epoch, features, revision, schema,
+        &payload, &presence, &vars, nullptr, &chunk_columns, check_cancelled, time,
         boundary ? std::optional{WalKnownIdentity{boundary->revision, boundary->commit_time_ms}} : std::nullopt);
-    if (replay.torn_creation) return {};
+    if (replay.torn_creation) return 0U;
     if (!replay.replayable || (replay.tail_truncated_or_corrupt && !replay.stopped_at_crash_tail) || !replay.vars_problem.empty())
         throw std::runtime_error("restored WAL is damaged: " + path.string());
-    if (replay.tail_truncated_or_corrupt) bytes.resize(replay.valid_end);
-    return bytes;
+    return replay.tail_truncated_or_corrupt ? replay.valid_end : size;
 }
 
 class SinkBuffer final : public std::streambuf {
@@ -150,7 +155,8 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
 }
 } // namespace
 StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
-    const std::vector<std::filesystem::path>& files, const BackupCancel& cancelled) {
+    const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
+    const BackupCancel& cancelled) {
     const auto check_cancelled = [&] { if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled"); };
     auto manifest = *ReadStoreManifest(directory);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
@@ -171,15 +177,31 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
         if (!chunk_file(relative) || relative.extension() != ".wal") continue;
         const auto path = directory / relative;
         const auto coord = Coordinate(relative, geometry);
-        auto bytes = RecoverWal(path, geometry, coord, old_epoch, manifest.features, retained);
-        if (bytes.empty()) {
+        const auto size = RecoverWal(path, geometry, coord, old_epoch, manifest.features, retained, check_cancelled);
+        if (size == 0U) {
             std::filesystem::remove(path);
             if (backup_detail::DirectoryEntries(path.parent_path()) == backup_detail::DirectoryEntries{})
                 std::filesystem::remove(path.parent_path());
         } else {
-            bytes = RewriteWalStoreId(std::move(bytes), coord, old_epoch, new_epoch,
-                manifest.features, geometry.dims());
-            AtomicWrite(path, bytes, true, true);
+            AtomicWriteStream(path, [&](const AtomicFileSink& sink) {
+                SharedFileInput input(path);
+                if (!input) throw std::runtime_error("cannot reopen restored WAL");
+                std::vector<std::uint8_t> header(ChunkWalHeaderBytes(geometry.dims()));
+                if (size < header.size()) throw std::runtime_error("restored WAL is shorter than its header");
+                input.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+                if (!input) throw std::runtime_error("cannot read restored WAL header");
+                auto remaining = size - header.size();
+                sink(RewriteWalStoreId(std::move(header), coord, old_epoch, new_epoch, manifest.features, geometry.dims()));
+                std::array<std::uint8_t, 65536U> block{};
+                while (remaining != 0U) {
+                    check_cancelled();
+                    const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, block.size()));
+                    input.read(reinterpret_cast<char*>(block.data()), static_cast<std::streamsize>(count));
+                    if (!input) throw std::runtime_error("restored WAL shortened during identity rewrite");
+                    sink(std::span(block).first(count));
+                    remaining -= count;
+                }
+            }, true, true);
         }
     }
     for (const auto& relative : files) {
@@ -187,7 +209,9 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
         if (!chunk_file(relative)) continue;
         const auto path = directory / relative;
         if (relative.extension() == ".chk") {
-            auto bytes = RewriteChunkImageStoreId(LoadFile(path), geometry, Coordinate(relative, geometry), old_epoch, new_epoch, manifest.features);
+            const auto coord = Coordinate(relative, geometry);
+            auto bytes = RewriteChunkImageStoreId(LoadChunkImageFile(path, geometry, coord, old_epoch, manifest.features),
+                geometry, coord, old_epoch, new_epoch, manifest.features);
             AtomicWrite(path, bytes, true, true);
         }
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_FILE_ONCE");
@@ -210,13 +234,24 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     // belongs to the backed-up table, not to this one.
     manifest.schema = WithoutPendingNarrowing(manifest.schema);
     manifest.store_id = new_epoch;
+    // The table joins the destination directory's owner. Only INACTIVE
+    // owners exist in this build, so no grouped artifact refers to the old one.
+    manifest.commit_owner = owner;
+    if (owner) manifest.features.incompat |= kFeatureCommitGroups;
+    else manifest.features.incompat &= ~kFeatureCommitGroups;
     manifest.lineage = TableLineage{old_epoch, cut.revision};
+    // A new epoch is no copy of a primary: the restored table takes writes.
+    manifest.follower.reset();
     AtomicWrite(StoreManifestPath(directory), SerializeStoreManifest(manifest), true, true);
     Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE");
     return new_epoch;
 }
 void RestoreBackup(const std::filesystem::path& source, const std::filesystem::path& destination) {
     RequireBackupTarget(source, destination);
+    if (std::filesystem::is_regular_file(source)) {
+        RestoreBackupStream(source, destination);
+        return;
+    }
 #ifdef _WIN32
     const auto backup = CanonicalBackupPath(source);
 #else
@@ -264,7 +299,9 @@ void RestoreBackup(const std::filesystem::path& source, const std::filesystem::p
         RequireOpenableFeatures(directory_manifest.features, AccessMode::kReadWrite);
         const auto old_directory_id = directory_manifest.data_dir_id;
         const auto migrations = ReadMigrationRecords(temporary);
-        directory_manifest.data_dir_id = NewStoreId();
+        if (directory_manifest.commit_owner)
+            directory_manifest = CommitOwnerBootstrap::RewriteInactiveRestore(temporary, record);
+        else directory_manifest.data_dir_id = NewStoreId();
         if (directory_manifest.data_dir_id == old_directory_id) throw std::runtime_error("restore generated an existing data-directory id");
         AtomicWrite(DataDirManifestPath(temporary), SerializeDataDirManifest(directory_manifest), true, true);
         if (std::filesystem::exists(temporary / kMigrationsFileName))
@@ -276,7 +313,7 @@ void RestoreBackup(const std::filesystem::path& source, const std::filesystem::p
                 auto relative = file.relative_path.lexically_relative(prefix);
                 if (!relative.empty() && relative.begin()->string() != "..") files.push_back(std::move(relative));
             }
-            cut.epoch = RebindRestoredTable(temporary / prefix, cut, files);
+            cut.epoch = RebindRestoredTable(temporary / prefix, cut, files, directory_manifest.commit_owner);
         }
         std::erase_if(record.files, [&](const auto& file) { return !std::filesystem::exists(temporary / file.relative_path); });
         for (auto& file : record.files) file = InspectBackupFile(temporary, file.relative_path);
@@ -295,6 +332,17 @@ void RestoreBackup(const std::filesystem::path& source, const std::filesystem::p
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE");
         CompleteBackupGuard(target, kRestoreIncompleteName, "RESTORE");
         // No cleanup or fallible callback follows the completion point.
+    } catch (const CommitOwnerRestoreOwnershipError&) {
+        // The detected replacement is not our private tree to clean up.
+        // Retain the guard/name and preserve the original ownership failure.
+        try {
+            LogMessage(LogLevel::kWarn, LogComponent::kStore,
+                "restore kept its private copy because the copy no longer admits its name",
+                {{"path", temporary.string()}});
+        } catch (const std::exception&) {
+            // The log line is best effort; the ownership failure is reported.
+        }
+        throw;
     } catch (const std::exception& failure) {
         if (!moved) {
             const auto error = RemoveBackupTemporaryTree(temporary);
