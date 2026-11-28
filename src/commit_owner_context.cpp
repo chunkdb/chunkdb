@@ -10,6 +10,7 @@
 
 #include "backup.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "table_swap_guard.hpp"
 
 namespace chunkdb {
 namespace {
@@ -36,6 +37,38 @@ void RequireTableFeatures(const std::string& name, const FeatureFlags& features,
     } catch (const std::runtime_error& error) {
         throw std::runtime_error("table '" + name + "': " + error.what());
     }
+}
+
+void ValidateUngroupedTables(const std::filesystem::path& directory, AccessMode access_mode,
+    std::string_view parked_swap_table = {}) {
+    if (std::filesystem::symlink_status(directory / "chunkdb.groups.owner").type() != std::filesystem::file_type::not_found)
+        Bad("unclaimed canonical owner exists");
+    // An ungrouped catalog keeps the pathname rules it had before owners:
+    // an entry of tables/ that is not a plain directory, or that has no
+    // manifest, is left for table opening.
+    std::set<StoreId> epochs;
+    const auto check = [&](const std::filesystem::path& dir) {
+        std::error_code inspected;
+        if (std::filesystem::symlink_status(dir, inspected).type() != std::filesystem::file_type::directory) return;
+        std::optional<StoreManifest> read;
+        try {
+            read = ReadStoreManifest(dir);
+        } catch (const std::invalid_argument&) {
+            return;  // Table opening reports the damaged manifest.
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        if (!read) return;
+        if (Grouped(read->features)) Bad("table claims an owner absent from its directory");
+        if (!epochs.insert(read->store_id).second) Bad("duplicate table epoch in catalog inventory");
+        RequireTableFeatures(dir.filename().string(), read->features, access_mode);
+    };
+    const auto tables = directory / "tables";
+    std::error_code listed;
+    for (const auto& entry : std::filesystem::directory_iterator(tables, listed)) {
+        if (IsValidTableName(entry.path().filename().string())) check(entry.path());
+    }
+    if (!parked_swap_table.empty()) check(tables / parked_swap_table);
 }
 }  // namespace
 
@@ -115,32 +148,7 @@ std::shared_ptr<const CommitOwnerDirectoryContext> CommitOwnerBootstrap::AdmitDi
     if (!initial) Bad("catalog manifest is missing");
     RequireOpenableFeatures(initial->features, access_mode);
     if (!Grouped(initial->features)) {
-        if (std::filesystem::symlink_status(path / "chunkdb.groups.owner").type() != std::filesystem::file_type::not_found)
-            Bad("unclaimed canonical owner exists");
-        // An ungrouped catalog keeps the pathname rules it had before owners:
-        // an entry of tables/ that is not a plain directory, or that has no
-        // manifest, is left for table opening, which skips it with a warning.
-        std::set<StoreId> epochs;
-        std::error_code listed;
-        for (const auto& entry : std::filesystem::directory_iterator(path / "tables", listed)) {
-            const auto name = entry.path().filename().string();
-            std::error_code inspected;
-            if (!IsValidTableName(name) || std::filesystem::symlink_status(entry.path(), inspected).type() !=
-                    std::filesystem::file_type::directory) continue;
-            std::optional<StoreManifest> read;
-            try {
-                read = ReadStoreManifest(entry.path());
-            } catch (const std::invalid_argument&) {
-                continue;  // Table opening reports the damaged manifest.
-            } catch (const std::runtime_error&) {
-                continue;
-            }
-            if (!read) continue;
-            const auto& manifest = *read;
-            if (Grouped(manifest.features)) Bad("table claims an owner absent from its directory");
-            if (!epochs.insert(manifest.store_id).second) Bad("duplicate table epoch in catalog inventory");
-            RequireTableFeatures(name, manifest.features, access_mode);
-        }
+        ValidateUngroupedTables(path, access_mode);
         return {};
     }
     if (!initial->commit_owner || initial->commit_owner->role != CommitOwnerRole::kCatalog)
@@ -174,8 +182,10 @@ void CommitOwnerBootstrap::ValidateDirectoryScopes(const std::filesystem::path& 
     const auto initial = ReadDataDirManifest(directory);
     if (!initial) Bad("catalog manifest is missing");
     RequireOpenableFeatures(initial->features, access_mode);
+    std::string parked_swap_table;
+    (void)ValidatePendingTableSwap(directory, &parked_swap_table);
     if (!Grouped(initial->features)) {
-        (void)AdmitDirectory(directory, access_mode);
+        ValidateUngroupedTables(CommitOwnerPath(directory), access_mode, parked_swap_table);
         return;
     }
     auto root = std::make_shared<CommitOwnerArtifactIo>(directory, *initial->commit_owner);
@@ -183,7 +193,9 @@ void CommitOwnerBootstrap::ValidateDirectoryScopes(const std::filesystem::path& 
     CommitOwnerRoot expected; expected.scope = *initial->commit_owner;
     if (!selected || selected->value != expected) Bad("catalog requires its complete initial INACTIVE owner");
     std::set<StoreId> epochs;
-    for (const auto& name : root->CatalogTableNames()) {
+    auto names = root->CatalogTableNames();
+    if (!parked_swap_table.empty()) names.push_back(std::move(parked_swap_table));
+    for (const auto& name : names) {
         const std::array<std::string, 2U> components{"tables", name};
         const auto table = root->PinDirectories(components);
         const auto bytes = table->ReadManifestBytes(false);

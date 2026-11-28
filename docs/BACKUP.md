@@ -92,7 +92,7 @@ Server shutdown, CANCEL, KILL CONNECTION or a statement timeout cancels a runnin
 The backed-up table must have `table_lineage` and options the server's option flags allow.
 Its other table features must match the destination except for `commit_groups`, which follows the destination directory's owner.
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
-SWAP TABLES then exchanges the names atomically, and DROP TABLE removes the replaced data now under the other name.
+SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE removes the replaced data now under the other name.
 A consumer of `world` then sees the restored epoch and resumes by its [lineage](CHANGE_FEED.md) or receives resync.
 See [Tables](reference/TABLES.md) for SWAP TABLES.
 
