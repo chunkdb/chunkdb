@@ -27,6 +27,7 @@
 #include "feed_archive.hpp"
 #include "replication_push.hpp"
 #include "store_manifest.hpp"
+#include "table_expiry.hpp"
 #include "test_utils.hpp"
 #include "wal_replay.hpp"
 
@@ -474,6 +475,32 @@ void TestApplyRows() {
     assert(DescribeField(pair.follower.Run("DESCRIBE f"), "revision") != ":" + std::to_string(version));
 }
 
+void TestApplyCommitTimeAndExpiry() {
+    Server follower("chunkdb-apply-expiry");
+    const std::string epoch(32U, '1');
+    assert(follower.Run("CREATE TABLE f (v u8, at u64 DEFAULT COMMIT_TIME, until u64) CHUNK 2 x 2 "
+        "WITH follower = '" + epoch + "', expire_column = until") == "+OK\r\n");
+    const auto describe = follower.Run("DESCRIBE f");
+    assert(describe.find("$7\r\noptions\r\n%10\r\n") != std::string::npos);
+    assert(DescribeField(describe, "follower") == "#t");
+    assert(DescribeField(describe, "expire_column") == "until");
+
+    // A stored zero can come from a block that predates DEFAULT COMMIT_TIME.
+    const std::vector<std::optional<std::string>> after{U64Parameter(7), U64Parameter(0), U64Parameter(1)};
+    assert(follower.Apply(CommitPush(epoch, 1U, 10U, std::nullopt, 1U,
+        {RowsChunk(0, 0, 1U, {Row{0, 0, after}})})) == "+applied\r\n");
+    assert(FormTime(Form(follower.Run("GET CHUNK 0 0 FROM f"))) == 10U);
+    const std::string get = "GET BLOCK 0 0 FROM f COLUMNS at";
+    assert(follower.Run(get) == "*1\r\n:0\r\n");
+
+    ExpiryTestAccess::RunSweep(*follower.catalog, "f");
+    assert(follower.Run(get) == "*1\r\n:0\r\n");
+    assert(follower.Run("SHOW METRICS").find("chunkdb_expiry_lag_seconds") == std::string::npos);
+    assert(follower.Apply(CommitPush(epoch, 2U, 20U, std::string("@expire"), 1U,
+        {RowsChunk(0, 0, 2U, {Row{0, 0, std::nullopt}})})) == "+applied\r\n");
+    assert(follower.Run(get) == "_\r\n");
+}
+
 void TestApplyRefusals() {
     Pair pair;
     assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
@@ -865,6 +892,7 @@ int main(int argc, char** argv) {
     TestApplyTxnTables();
     TestFollowerRevisionCeiling();
     TestApplyRows();
+    TestApplyCommitTimeAndExpiry();
     TestApplyRefusals();
     TestProgressAndRestart();
     TestDdlRacingReopen();
