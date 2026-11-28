@@ -23,12 +23,14 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "catalog_revision.hpp"
 #include "feature_flags.hpp"
 #include "feature_activation_records.hpp"
 #include "feed_archive.hpp"
 #include "feed_prefix.hpp"
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
+#include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "txn_history.hpp"
@@ -1161,6 +1163,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             std::string(e.what()) + "; tables were not checked");
     }
 
+    std::string parked_swap_table;
     if (check_tables) {
         ++counters->checked;
         try {
@@ -1179,6 +1182,14 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             }
         } catch (const std::exception& error) {
             Report(counters, true, "migration_pending_invalid", data_dir / chunkdb::kMigrationPendingFileName, error.what());
+        }
+        ++counters->checked;
+        try {
+            if (chunkdb::ValidatePendingTableSwap(data_dir, &parked_swap_table))
+                Report(counters, false, "swap_recovery_pending", data_dir / chunkdb::kTableSwapPendingFileName,
+                    "table swap requires a read-write start to finish");
+        } catch (const std::exception& error) {
+            Report(counters, true, "swap_pending_invalid", data_dir / chunkdb::kTableSwapPendingFileName, error.what());
         }
     }
 
@@ -1203,7 +1214,18 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (name == chunkdb::kDataDirManifestFileName || name == chunkdb::kBackupMarkerName || name == "tables" ||
             name == chunkdb::kMigrationsFileName || name == chunkdb::kMigrationPendingFileName || name == chunkdb::kFeaturePendingFileName ||
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
+            name == chunkdb::kTableSwapPendingFileName ||
             name.rfind(".chunkdb.lock", 0) == 0) {
+            continue;
+        }
+        if (name == chunkdb::kCatalogRevisionFileName) {
+            ++counters->checked;
+            try {
+                (void)chunkdb::DecodeCatalogRevision(chunkdb::LoadFile(entry.path()));
+            } catch (const std::exception& error) {
+                // The next catalog statement or catalog watch replaces it with a new epoch.
+                Report(counters, false, "catalog_revision_invalid", entry.path(), error.what());
+            }
             continue;
         }
         if (name == chunkdb::kUsersFileName) {
@@ -1270,7 +1292,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     bool scopes_valid = true;
     for (const auto& entry : chunkdb::backup_detail::DirectoryEntries(tables_dir)) {
         const auto name = entry.path().filename().string();
-        if (chunkdb::IsValidTableName(name)) {
+        if (chunkdb::IsValidTableName(name) || name == parked_swap_table) {
             if (expected) {
                 const auto status = entry.symlink_status();
                 if (std::filesystem::is_symlink(status)) {

@@ -20,9 +20,9 @@ Generated passwords, epochs, and timestamps appear as named placeholders.
 | [Tables](reference/TABLES.md) | CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE |
 | [Migrations](reference/MIGRATIONS.md) | MIGRATE, SHOW MIGRATIONS |
 | [Transaction statements](reference/TRANSACTION_STATEMENTS.md) | BEGIN, COMMIT, ROLLBACK |
-| [Feed statements](reference/FEED.md) | WATCH, ACK, UNWATCH, CREATE SLOT, DROP SLOT, SHOW SLOTS |
+| [Feed statements](reference/FEED.md) | WATCH, WATCH AREA, ACK, UNWATCH, CREATE SLOT, DROP SLOT, SHOW SLOTS, APPLY |
 | [User statements](reference/USER_STATEMENTS.md) | CREATE USER, ALTER USER, DROP USER, GRANT, REVOKE, SHOW USERS |
-| [Server statements](reference/SERVER.md) | PING, FLUSH WAL, SHOW METRICS, BACKUP TO, RESTORE TABLE, RELOAD TLS, SHOW CONNECTIONS, CANCEL, KILL CONNECTION |
+| [Server statements](reference/SERVER.md) | PING, FLUSH WAL, SHOW METRICS, BACKUP TO, BACKUP STREAM, RESTORE TABLE, RELOAD TLS, SHOW CONNECTIONS, CANCEL, KILL CONNECTION |
 
 ## Names and values
 
@@ -46,6 +46,7 @@ DESCRIBE's schema `version` differs from its completed commit `revision`; read-o
 Use IF VERSION for equality checks against the containing chunk, including changes to other blocks in that chunk.
 Use IF with a [condition](#conditions) to test the block's own values in the same step as the write.
 Add RETURNING to SET BLOCK or DELETE BLOCK to receive the block before or after the write in the same reply; see [Blocks](reference/BLOCKS.md#returns).
+Add PUBLISH to a write to deliver an application message in its commit's change; see [Blocks](reference/BLOCKS.md#publish).
 
 ## Conditions
 

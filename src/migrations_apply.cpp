@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#include "catalog_revision.hpp"
 #include "checkpoint.hpp"
 #include "durability_io.hpp"
 #include "store_manifest.hpp"
@@ -97,6 +98,10 @@ void RecoverMigrations(const std::filesystem::path& root, AccessMode access_mode
                 (journal->catalog_operation ? "DROP TABLE or RENAME TO" : "decided migration") +
                 " has not finished; a running writer may "
                 "be finishing it, so try again, and with no writer running open it read-write once to recover it");
+        // A failed DROP or RENAME could publish a catalog revision before
+        // recovery decides which name and grants survive. Invalidate that
+        // revision before resolving or removing the journal.
+        if (journal->catalog_operation) MarkCatalogRevision(root);
         // A catalog operation whose directory move did not happen changed
         // nothing: its table keeps its name and grants.
         if (journal->catalog_operation && !CatalogOperationMoved(root, *journal)) {
