@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -88,9 +89,10 @@ struct Fixture {
     chunkdb::SessionState a;
     chunkdb::SessionState b;
 
-    explicit Fixture(chunkdb::EngineConfig config = {}) {
+    explicit Fixture(chunkdb::EngineConfig config = {}, chunkdb::QueryLimits limits = {}) {
         chunkdb::CatalogConfig catalog_config;
         catalog_config.data_dir = dir.path();
+        catalog_config.query_limits = limits;
         catalog = std::make_shared<chunkdb::TableCatalog>(catalog_config);
         config.require_auth = false;
         config.server_version = "test";
@@ -106,8 +108,8 @@ struct Fixture {
         return engine->Execute(session, line + "\r\n", parameters);
     }
 
-    std::size_t RegisteredSnapshots() {
-        const auto lease = catalog->Find("t")->Acquire();
+    std::size_t RegisteredSnapshots(const char* table = "t") {
+        const auto lease = catalog->Find(table)->Acquire();
         return lease->store().TxnRegisteredCountForTests();
     }
 };
@@ -226,7 +228,7 @@ void TestRollbackAndStatements() {
     ExpectError(f.Run(f.a, "CREATE TABLE x (n u8) CHUNK 4 x 4"), "INVALID_ARGUMENT inside a transaction");
     ExpectError(f.Run(f.a, "SCAN CHUNKS FROM t"), "INVALID_ARGUMENT inside a transaction");
     ExpectError(f.Run(f.a, "FLUSH WAL"), "INVALID_ARGUMENT inside a transaction");
-    ExpectError(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "INVALID_ARGUMENT a transaction covers one table");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
     ExpectError(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1 IF VERSION 3"), "INVALID_ARGUMENT IF VERSION is not used");
     ExpectError(f.Run(f.a, "SET BLOCK 1 1 IN t n = 70000"), "INVALID_ARGUMENT");
     ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
@@ -236,7 +238,7 @@ void TestRollbackAndStatements() {
 
     ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
-    assert(f.RegisteredSnapshots() == 0);
+    assert(f.RegisteredSnapshots() == 0 && f.RegisteredSnapshots("other") == 0);
 
     // A closed connection rolls its transaction back.
     {
@@ -244,9 +246,9 @@ void TestRollbackAndStatements() {
         assert(f.engine->Execute(c, "HELLO 3\r\n").rfind("%14\r\n", 0) == 0);
         ExpectReply(f.Run(c, "BEGIN"), "+OK\r\n");
         ExpectReply(f.Run(c, "SET BLOCK 0 0 IN t n = 9"), "_\r\n");
-        assert(f.RegisteredSnapshots() == 1);
+        assert(f.RegisteredSnapshots() == 1 && f.RegisteredSnapshots("other") == 1);
     }
-    assert(f.RegisteredSnapshots() == 0);
+    assert(f.RegisteredSnapshots() == 0 && f.RegisteredSnapshots("other") == 0);
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
 }
 
@@ -274,13 +276,13 @@ constexpr std::chrono::milliseconds kPastShortDuration{400};
 
 void TestDurationLimit() {
     Fixture f(chunkdb::EngineConfig{.txn_max_duration = kShortDuration});
-    // Before its first table statement a transaction holds nothing: only
-    // that statement or COMMIT checks the duration.
+    // BEGIN alone holds no snapshot. PING is an executable statement and
+    // checks the duration before capturing.
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     std::this_thread::sleep_for(kPastShortDuration);
-    ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
-    ExpectError(f.Run(f.a, "BEGIN"), "INVALID_ARGUMENT a transaction is already open");
-    ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
+    ExpectError(f.Run(f.a, "PING"), "CONFLICT reason=duration");
+    ExpectError(f.Run(f.a, "BEGIN"), "CONFLICT reason=duration");
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=duration");
     // The limit counts from BEGIN.
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     std::this_thread::sleep_for(kPastShortDuration);
@@ -552,6 +554,117 @@ void TestTableChanged() {
     ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=table_changed");
 }
 
+void TestCrossTableCommit() {
+    Fixture f;
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 7"));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(2));
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 9"), "_\r\n");
+    for (const char* statement : {"SET BLOCK 0 0 IN other n = 3", "DELETE BLOCK 0 0 FROM other",
+            "SET BLOCK 0 0 IN other n = n + 1 RETURNING n", "SET CHUNK 0 0 IN other META m = 1"}) {
+        ExpectError(f.Run(f.a, statement), "INVALID_ARGUMENT a transaction can write to at most one table");
+    }
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(9));
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
+    assert(Contains(f.Run(f.a, "AGGREGATE CHUNK 0 0 FROM other SUM(n)"), "$6\r\nsum(n)\r\n:7\r\n"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 4 0 IN other n = 8"));
+    ExpectReply(f.Run(f.b, "DROP TABLE default"), "+OK\r\n");
+    const auto version = VersionOf(f.Run(f.a, "COMMIT"));
+    assert(ChunkVersionOf(f.Run(f.b, "GET CHUNK 0 0 FROM t")) == version);
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(9));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(7));
+    assert(f.RegisteredSnapshots() == 0 && f.RegisteredSnapshots("other") == 0);
+}
+
+void TestLateReadConflicts() {
+    for (const bool describe : {false, true}) {
+        Fixture f;
+        (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 1"));
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        assert(f.RegisteredSnapshots("other") == 0U);
+        if (describe) assert(f.Run(f.a, "DESCRIBE t").starts_with("%"));
+        else ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
+        assert(f.RegisteredSnapshots("other") == 1U);
+        // A later first read uses the original cut, even for an absent chunk.
+        (void)VersionOf(f.Run(f.b, std::string("SET BLOCK ") + (describe ? "4" : "0") + " 0 IN other n = 2"));
+        if (describe) ExpectReply(f.Run(f.a, "GET AREA 1 0 TO 1 0 FROM other"), "*0\r\n");
+        else ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(1));
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 3"), "_\r\n");
+        ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
+        assert(f.RegisteredSnapshots() == 0 && f.RegisteredSnapshots("other") == 0);
+    }
+}
+
+void TestCrossTableReadLimit() {
+    Fixture f({}, chunkdb::QueryLimits{.txn_max_read_chunks = 1U});
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
+    ExpectError(f.Run(f.a, "GET BLOCK 0 0 FROM t"), "INVALID_ARGUMENT a transaction reads at most 1 chunks");
+    assert(f.a.transaction->tables.at("t").read_set.empty());
+    ExpectReply(f.Run(f.a, "GET BLOCK 1 0 FROM other"), "_\r\n");
+    ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
+}
+
+void TestCrossTableWriteSkew() {
+    Fixture f(chunkdb::EngineConfig{.txn_max_duration = std::chrono::seconds(60)});
+    for (auto* session : {&f.a, &f.b}) ExpectReply(f.Run(*session, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+    ExpectReply(f.Run(f.b, "SET BLOCK 0 0 IN other n = 1"), "_\r\n");
+    auto commit = std::async(std::launch::async, [&] { return f.Run(f.a, "COMMIT"); });
+    const auto second = f.Run(f.b, "COMMIT");
+    const auto first = commit.get();
+    if (first.starts_with(":")) ExpectError(second, "CONFLICT reason=chunk_changed");
+    else {
+        (void)VersionOf(second);
+        ExpectError(first, "CONFLICT reason=chunk_changed");
+    }
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), first.starts_with(":") ? Value(1) : "_\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), second.starts_with(":") ? Value(1) : "_\r\n");
+}
+
+void TestCrossTableDdlConflict() {
+    for (const char* statement : {"DROP TABLE other", "SWAP TABLES other, default", "ALTER TABLE other RENAME TO moved"}) {
+        Fixture f;
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+        ExpectReply(f.Run(f.b, statement), "+OK\r\n");
+        ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=table_changed");
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    }
+}
+
+void TestTxnParameterTableChanged() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
+    ExpectReply(f.Run(f.b, "DROP TABLE other"), "+OK\r\n");
+    // The live parameter planner refuses the missing table. The transaction
+    // still reports its snapshot conflict before returning a parameter error.
+    constexpr auto line = "SET BLOCK 0 0 IN other n = $1\r\n";
+    const auto plan = f.engine->PlanPayload(f.a, line);
+    assert(plan.plan == CommandEngine::PayloadPlan::kDiscard);
+    ExpectError(f.engine->RejectPayload(f.a, line, plan.reject_response), "CONFLICT reason=table_changed");
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=table_changed");
+}
+
+void TestEmptySnapshotVector() {
+    Fixture f;
+    for (const char* statement : {"DROP TABLE t", "DROP TABLE other", "DROP TABLE default"})
+        ExpectReply(f.Run(f.b, statement), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
+    ExpectReply(f.Run(f.b, "CREATE TABLE t (n u16 REQUIRED) CHUNK 4 x 4"), "+OK\r\n");
+    ExpectError(f.Run(f.a, "GET BLOCK 0 0 FROM t"), "CONFLICT reason=table_changed");
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+    assert(f.RegisteredSnapshots() == 0U);
+}
+
 }  // namespace
 
 int main() {
@@ -569,6 +682,13 @@ int main() {
     TestExpiredTransactionEndsDuringSessionClose();
     TestByteAndChunkLimits();
     TestTableChanged();
+    TestCrossTableCommit();
+    TestLateReadConflicts();
+    TestCrossTableReadLimit();
+    TestCrossTableWriteSkew();
+    TestCrossTableDdlConflict();
+    TestTxnParameterTableChanged();
+    TestEmptySnapshotVector();
     std::puts("txn engine tests passed");
     return 0;
 }

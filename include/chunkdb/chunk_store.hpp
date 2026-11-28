@@ -716,6 +716,15 @@ struct TxnChunkWrite {
     ChunkState state{};
 };
 
+class ChunkStore;
+
+// Read dependencies on another leased store at the same directory cut.
+struct TxnTableReads {
+    ChunkStore* store = nullptr;
+    TxnSnapshot* snapshot = nullptr;
+    std::vector<ChunkCoord> coords{};
+};
+
 // A transaction's area read: its private copy of a chunk in place of the
 // snapshot's (null when it has none), and the chunks the read covered,
 // populated or not.
@@ -1126,6 +1135,14 @@ class ChunkStore {
         TxnSnapshot& snapshot,
         const std::vector<ChunkCoord>& read_set,
         std::vector<TxnChunkWrite> writes);
+    // When writing only this store, also validates reads of other stores
+    // under chunk locks held through publication. The caller holds all
+    // participating table leases until this returns.
+    std::uint64_t CommitTransactionWithReads(
+        TxnSnapshot& snapshot,
+        const std::vector<ChunkCoord>& read_set,
+        std::vector<TxnChunkWrite> writes,
+        std::vector<TxnTableReads> other_reads);
     // Follower tables only: APPLY of a primary's commit or progress. The
     // caller holds LockReplicationApply() across reading the chunks it
     // replaces and applying, and sets the commit's user (ScopedWriteUser).
@@ -1988,7 +2005,8 @@ class ChunkStore {
         std::uint64_t commit_time_ms = 0U;
     };
     std::uint64_t CommitTransactionImpl(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
-        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated);
+        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
+        std::vector<TxnTableReads> other_reads = {});
     // Raises an ordinary writer's clock to its floors after recovery, durably
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();

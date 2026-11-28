@@ -142,13 +142,13 @@ struct Fixture {
     }
 };
 
-// Every read of the transaction sees the table as of its first statement:
-// chunks changed, emptied or created later, on every SCAN page, in AGGREGATE
-// and in point reads. COMMIT checks nothing and ends it.
+// SCAN pages, aggregates and points use the captured revisions, including
+// on a table first scanned after it changed. COMMIT checks table identity.
 void TestSnapshotScanAndAggregate() {
     Fixture f;
     const auto v0 = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
     const auto v1 = VersionOf(f.Run(f.b, "SET BLOCK 4 0 IN t n = 2"));
+    const auto other = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 7"));
     const auto data_before = f.Run(f.b, "SCAN CHUNKS FROM t WITH DATA");
     const auto sum_before = f.Run(f.b, "AGGREGATE AREA 0 0 TO 3 3 FROM t COUNT(*), SUM(n)");
 
@@ -162,6 +162,7 @@ void TestSnapshotScanAndAggregate() {
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 5"));
     (void)VersionOf(f.Run(f.b, "DELETE BLOCK 4 0 FROM t"));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 8 0 IN t n = 3"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 8"));
     assert(!Contains(f.Run(f.b, "SCAN CHUNKS FROM t"), Row(1, 0, v1)));
 
     ExpectReply(f.Run(f.a, "SCAN CHUNKS FROM t"), first);
@@ -178,7 +179,10 @@ void TestSnapshotScanAndAggregate() {
     ExpectReply(f.Run(f.a, "GET BLOCK 4 0 FROM t"), Value(2));
     ExpectReply(f.Run(f.a, "GET BLOCK 8 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "GET CHUNK 2 0 FROM t"), "_\r\n");
-    assert(f.a.transaction->read_set.empty());
+    ExpectContains(f.Run(f.a, "SCAN CHUNKS FROM other"), "$6\r\nchunks\r\n*1\r\n" + Row(0, 0, other));
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
+    assert(f.a.transaction->tables.at("t").read_set.empty());
+    assert(f.a.transaction->tables.at("other").read_set.empty());
 
     ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
     assert(f.a.transaction == nullptr);
@@ -213,7 +217,7 @@ void TestRefusedStatements() {
     ExpectError(f.Run(f.a, "FLUSH WAL"), refused);
     ExpectError(f.Run(f.a, "FLUSH WAL"), "PING, SHOW CONNECTIONS, CANCEL, KILL CONNECTION, COMMIT and ROLLBACK run");
     ExpectError(f.Run(f.a, "SCAN CHUNKS FROM t SINCE 0"), "SINCE does not run inside a transaction");
-    ExpectError(f.Run(f.a, "SCAN CHUNKS FROM other"), "a transaction covers one table");
+    ExpectContains(f.Run(f.a, "SCAN CHUNKS FROM other"), "$6\r\nchunks\r\n*0\r\n");
     ExpectError(f.Run(f.a, "BEGIN READ ONLY"), "a transaction is already open");
     ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
     assert(f.Run(f.a, "DESCRIBE t").starts_with("%"));
@@ -244,7 +248,7 @@ void TestNoReadSetLimit() {
     ExpectReply(f.Run(f.a, "GET BLOCK 4 0 FROM t"), Value(2));
     ExpectContains(f.Run(f.a, "GET AREA 0 0 TO 3 3 FROM t"), "*3\r\n");
     ExpectContains(f.Run(f.a, "SCAN CHUNKS FROM t"), "$6\r\nchunks\r\n*3\r\n");
-    assert(f.a.transaction->read_set.empty());
+    assert(f.a.transaction->tables.at("t").read_set.empty());
     // Later changes to every chunk it read do not fail COMMIT.
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 9"));
     ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
@@ -352,14 +356,6 @@ struct PausedWrite {
         assert(Store().WaitForTxnPauseForTests(chunkdb::TxnPausePoint::kWriteAfterOpenCount));
     }
     chunkdb::ChunkStore& Store() { return f.catalog->Find("t")->Acquire()->store(); }
-    // Waits until `count` snapshots are registered.
-    void AwaitSnapshots(std::size_t count) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (f.RegisteredSnapshots() != count) {
-            assert(std::chrono::steady_clock::now() < deadline);
-            std::this_thread::yield();
-        }
-    }
     std::uint64_t Finish() {
         Store().ResumeTxnForTests(chunkdb::TxnPausePoint::kWriteAfterOpenCount);
         writer.join();
@@ -368,30 +364,25 @@ struct PausedWrite {
     }
 };
 
-// Point and area reads do not wait for a write the snapshot includes; SCAN
-// CHUNKS waits for it, so it lists the chunk.
+// A direct store snapshot can include a version whose writer still holds
+// its lease. Session snapshots drain those leases before registering.
 void TestScanWaitsForIncludedWrites() {
     Fixture f;
     const auto first = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
     PausedWrite paused(f);
-    SessionState reader;
-    f.Hello(reader);
-    ExpectReply(f.Run(reader, "BEGIN READ ONLY"), "+OK\r\n");
-    ExpectReply(f.Run(reader, "GET BLOCK 0 0 FROM t"), Value(1));
-    ExpectContains(f.Run(reader, "AGGREGATE AREA 0 0 TO 1 1 FROM t SUM(n)"), "$6\r\nsum(n)\r\n:1\r\n");
-    std::string scanned;
-    std::thread scanner([&] { scanned = f.Run(reader, "SCAN CHUNKS FROM t"); });
-    // A scan cannot answer before the write completes.
-    paused.AwaitSnapshots(2U);
-    assert(scanned.empty());
+    auto& store = paused.Store();
+    const auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(60));
+    assert(store.GetBlockWithVersionAt(*snapshot, 0, 0).version == first);
+    chunkdb::ChunkIdentityScanPage page;
+    std::thread scanner([&] { page = store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U); });
     const auto version = paused.Finish();
     scanner.join();
-    ExpectContains(scanned, "*2\r\n" + Row(0, 0, first) + Row(10, 10, version));
-    ExpectContains(scanned, "$8\r\nposition\r\n:" + std::to_string(version) + "\r\n");
-    ExpectReply(f.Run(reader, "COMMIT"), "_\r\n");
+    assert(page.entries.size() == 2U && page.entries[0].version == first && page.entries[1].version == version);
+    assert(page.position == version);
 }
 
-// The transaction's duration and a stopped statement end the scan's wait.
+// The session duration bounds capture, and cancellation bounds a direct
+// store scan's wait for the versions its snapshot includes.
 void TestScanWaitEnds() {
     Fixture f({}, chunkdb::kDefaultTxnHistoryBytes, std::chrono::milliseconds(300));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));

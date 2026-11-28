@@ -39,7 +39,7 @@ Maintenance prevents checkpoint replacement; destructive WAL repair or rollback 
 No frame above S is admitted into the completed cut, including chunks loaded or written while pinning.
 Durability poison, failed snapshot generation and resident WAL repair failure abort.
 All mutations load and lock their targets before reserving revisions; transactions lock every target before their one revision.
-A server transaction belongs to one table, so its cut includes it whole.
+Each server transaction writes to one table, so the cut for that table includes the transaction whole.
 
 Record frozen table manifests with schema history, a clock ceiling above S, initialized markers and an even snapshot generation for the independent copy.
 Slot metadata keeps names and loss state, clamping positions to S; archives are excluded because restore resets consumption to S.

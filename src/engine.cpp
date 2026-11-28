@@ -416,12 +416,7 @@ std::string CommandEngine::Execute(
     {
         // The session's transaction belongs to this statement until it ends.
         // A continuation owns copies of what it sends, never the snapshot.
-        struct TxnStatement {
-            CommandEngine& engine;
-            SessionState& session;
-            bool started;
-            ~TxnStatement() { engine.TxnStatementDone(session, started); }
-        } txn_statement{*this, session, TxnStatementStart(session)};
+        TxnStatement txn_statement{*this, session, TxnStatementStart(session)};
         response = ExecuteStatement(session, line, parameters, command_class, logged ? &info : nullptr,
             continuation, reserve_reply, backup_stream);
     }
@@ -439,6 +434,11 @@ std::string CommandEngine::RejectPayload(SessionState& session, std::string_view
     // Whatever the planned rejection, a connection that lost its user gets
     // the same reply as from Execute.
     if (std::string lost = AnswerLostUser(session, line, started); !lost.empty()) return lost;
+    if (session.transaction != nullptr) {
+        TxnStatement transaction{*this, session, TxnStatementStart(session)};
+        auto command_class = MetricsRegistry::CommandClass::kOther;
+        response = ExecuteStatement(session, line, {}, command_class, nullptr, nullptr, nullptr, nullptr, &response);
+    }
     const auto name = ExtractCommandName(line);
     const bool auth = Protocol::CommandEquals(name, "HELLO") || (!session.greeted && Protocol::CommandEquals(name, "AUTH"));
     if (!session.greeted) {

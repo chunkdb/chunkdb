@@ -1,6 +1,6 @@
 # BEGIN, COMMIT, ROLLBACK
 
-You read one table consistently and commit changes to its chunks together.
+You can read several tables at one snapshot and commit changes to the chunks of one table together.
 Use the [CLI shell](../QUICK_START.md#2-connect-the-shell), because a transaction belongs to one connection.
 
 ## Examples
@@ -63,8 +63,10 @@ ROLLBACK
 
 - `READ ONLY`: the transaction only reads, keeps no read set and may run SCAN CHUNKS.
 
-The first table statement after BEGIN chooses the table and snapshot.
-A snapshot is the table's state at that moment.
+The first executable statement after BEGIN, including PING or DESCRIBE, captures a snapshot of the directory.
+Each table has its own revision in that snapshot. A later statement uses the revision captured for its table.
+SHOW CONNECTIONS, CANCEL and KILL CONNECTION can run without capturing a snapshot.
+The first staged write selects the only table the transaction can write.
 
 ## Returns
 
@@ -77,11 +79,12 @@ A snapshot is the table's state at that moment.
 
 | Error | When | What to do |
 | --- | --- | --- |
-| CONFLICT reason=chunk_changed | Another write changes a chunk you read or wrote. | ROLLBACK, then retry from BEGIN. |
-| CONFLICT reason=table_changed | The table is altered or dropped. | ROLLBACK, refresh schema, and retry. |
-| CONFLICT reason=duration | Duration exceeds the configured limit. After the first table statement, the next statement the server runs past the limit answers it, PING and DESCRIBE too; HELLO and statements refused before they run do not. SHOW CONNECTIONS, CANCEL and KILL CONNECTION end it but return their own reply; the statement after them gets the conflict. | ROLLBACK and shorten the transaction. |
+| CONFLICT reason=chunk_changed | A COMMIT with writes finds an intervening change in a chunk you read or wrote on any participating table. | ROLLBACK, then retry from BEGIN. |
+| CONFLICT reason=table_changed | A statement tries to use a table absent from the snapshot or a table that has since been replaced or reopened. COMMIT also checks the tables you used. | ROLLBACK, refresh schema, and retry. |
+| CONFLICT reason=duration | Duration from BEGIN exceeds the configured limit. SHOW CONNECTIONS, CANCEL and KILL CONNECTION return their own reply even if they end an expired transaction. | ROLLBACK and shorten the transaction. |
 | CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | ROLLBACK and retry promptly. |
-| INVALID_ARGUMENT | You use a prohibited statement, IF VERSION, NOW() in a write, another table, or exceed write/read limits. | Correct the statement or reduce the transaction. |
+| INVALID_ARGUMENT | You try to write to a second table. | Stage writes in one table per transaction. |
+| INVALID_ARGUMENT | You use a prohibited statement, IF VERSION, NOW() in a write, or exceed write/read limits. | Correct the statement or reduce the transaction. |
 | INVALID_ARGUMENT | You write inside a READ ONLY transaction, or run SCAN CHUNKS SINCE inside a transaction. | COMMIT or ROLLBACK first. |
 | INVALID_ARGUMENT | You run BEGIN on a server started with `--read-only`. | Run the transaction on a server started without `--read-only`. |
 | PERMISSION_DENIED | You lose a required right; COMMIT checks WRITE again. | Request access or ROLLBACK. |
@@ -92,7 +95,9 @@ Allowed statements are GET BLOCK, GET CHUNK, GET AREA, AGGREGATE, SET BLOCK, DEL
 A READ ONLY transaction refuses SET BLOCK, DELETE BLOCK and SET CHUNK and also allows SCAN CHUNKS without SINCE.
 Its SCAN CHUNKS pages, with or without WHERE and WITH DATA, list the chunks populated at the snapshot, also those emptied since, and report the snapshot's revision as `position`.
 Its SCAN CHUNKS first waits for the writes its snapshot includes to finish; CANCEL, a statement timeout or the duration limit ends that wait.
-Its reads are not checked again: COMMIT and ROLLBACK only end it, and `--txn-max-read-chunks` does not apply.
+COMMIT checks the identities of the tables used by a READ ONLY transaction. It keeps no chunk read set, and `--txn-max-read-chunks` does not apply.
+DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a COMMIT that has already admitted the affected tables. If the catalog change happens first, COMMIT reports `CONFLICT reason=table_changed` for an affected table the transaction used.
+DESCRIBE inside a transaction reports the snapshot revision for its table.
 Ordinary statement errors leave the transaction open without applying the failed statement.
 CANCEL and a statement timeout stop the running statement; the transaction stays open.
 An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING read the transaction's view and count as a read of the chunk; CONDITION_FAILED also leaves the transaction open ([Expressions](EXPRESSIONS.md#in-writes)).
@@ -108,5 +113,5 @@ COMMIT is durable in every [Durability](../DURABILITY_CONTRACT.md) mode.
 
 ## Limits
 
-See [Transactions](../TRANSACTIONS.md#limits) for chunk, duration, memory, and history bounds.
+The read bound counts distinct table and chunk-coordinate pairs. See [Transactions](../TRANSACTIONS.md#limits) for duration, memory and history bounds.
 Use [Retry a transaction](../TRANSACTION_RETRY.md) for a two-session conflict example.

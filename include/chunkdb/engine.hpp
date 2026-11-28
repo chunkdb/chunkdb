@@ -149,11 +149,20 @@ struct TxnBudget {
     std::list<SessionTransaction*> open;
 };
 
+struct SessionTxnTable {
+    std::shared_ptr<Table> table{};
+    std::unique_ptr<TxnSnapshot> snapshot{};
+    bool touched = false;
+    std::set<ChunkCoord, ChunkCoordLess> read_set{};
+    std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes{};
+};
+
 // A connection's open transaction (docs/design/TRANSACTIONS_DESIGN.md).
 // While `in_statement` is set only its session's statement uses it; while
 // it is clear, the engine may end it under the budget's mutex once it is
 // past --txn-max-duration-ms, so its bytes do not wait for the client.
 struct SessionTransaction {
+    using Tables = std::map<std::string, SessionTxnTable, std::less<>>;
     // Registers the transaction in `budget`.
     SessionTransaction(TxnBudget* budget, std::chrono::steady_clock::time_point started);
     SessionTransaction(const SessionTransaction&) = delete;
@@ -168,17 +177,15 @@ struct SessionTransaction {
     // budget->mutex.
     bool in_statement = false;
     std::chrono::steady_clock::time_point started;
-    // BEGIN READ ONLY: writes are refused, reads keep no read set, and COMMIT
-    // only ends it.
+    // BEGIN READ ONLY: writes are refused and reads keep no read set.
     bool read_only = false;
-    // The table of the first statement and the snapshot it took; empty
-    // before.
-    std::string table{};
-    std::unique_ptr<TxnSnapshot> snapshot{};
-    // The chunks read, and the private copies of the chunks written.
-    std::set<ChunkCoord, ChunkCoordLess> read_set{};
-    std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes{};
-    // The bytes of `writes`, also counted in budget->bytes.
+    // Capture can succeed when the directory has no tables.
+    bool captured = false;
+    Tables tables{};
+    std::size_t read_chunks = 0;
+    // Points into tables after the first successfully staged write.
+    SessionTxnTable* writer = nullptr;
+    // The bytes of the private writes, also counted in budget->bytes.
     std::size_t bytes = 0;
     // The message a write's PUBLISH gave, which COMMIT publishes; at most
     // kMaxFeedMessageBytes, outside `bytes`.
@@ -191,9 +198,7 @@ struct SessionTransaction {
 
     // What Detach takes out of the transaction.
     struct Released {
-        std::unique_ptr<TxnSnapshot> snapshot;
-        std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes;
-        std::set<ChunkCoord, ChunkCoordLess> read_set;
+        Tables tables{};
         std::optional<FeedMessage> message{};
     };
 
@@ -201,8 +206,9 @@ struct SessionTransaction {
     // bytes; the snapshot, copies and message are returned, so a caller
     // holding a lock can destroy them after releasing it.
     [[nodiscard]] Released Detach(std::string reply) {
-        Released released{std::move(snapshot), std::exchange(writes, {}), std::exchange(read_set, {}),
-            std::exchange(message, std::nullopt)};
+        writer = nullptr;
+        read_chunks = 0;
+        Released released{std::exchange(tables, {}), std::exchange(message, std::nullopt)};
         budget->bytes.fetch_sub(bytes);
         bytes = 0;
         aborted = std::move(reply);
@@ -442,7 +448,8 @@ class CommandEngine {
         StatementLogInfo* info,
         std::unique_ptr<ReplyContinuation>* continuation,
         const std::function<void(std::size_t)>* reserve_reply,
-        BackupStreamTransport* backup_stream);
+        BackupStreamTransport* backup_stream,
+        std::string* payload_rejection = nullptr);
     // Writes the audit and slow-statement lines of a finished statement.
     void LogStatement(
         const SessionState& session,
@@ -539,14 +546,21 @@ class CommandEngine {
     // TxnStatementDone clears the mark when the statement left it open.
     [[nodiscard]] bool TxnStatementStart(SessionState& session);
     void TxnStatementDone(SessionState& session, bool started) noexcept;
+    struct TxnStatement {
+        CommandEngine& engine;
+        SessionState& session;
+        bool started = false;
+        ~TxnStatement() { engine.TxnStatementDone(session, started); }
+    };
     // Ends every transaction past --txn-max-duration-ms that holds a snapshot
     // and that no statement is using, releasing its private copies and
     // snapshot; its next statement answers CONFLICT reason=duration.
     void EndExpiredTransactions();
-    // The table's lease for a statement inside the transaction. The first
-    // statement binds the transaction to its table and takes the snapshot;
-    // a later one on another table is refused, and a table altered or
-    // dropped since ends the transaction (TransactionConflictError).
+    [[nodiscard]] std::chrono::milliseconds TxnRemaining(const SessionTransaction& txn) const;
+    [[nodiscard]] static SessionTxnTable& TxnTable(SessionTransaction& txn, const std::string& table);
+    [[nodiscard]] Table::Lease LeaseTxnEntry(const SessionTransaction& txn, const SessionTxnTable& table);
+    // A statement leases the original table and checks that it still owns
+    // the snapshot captured at the first executable statement.
     [[nodiscard]] Table::Lease TxnLease(SessionState& session, const std::string& table);
     // TxnLease inside a transaction, which COMMIT checks; otherwise
     // AcquireNamedTable for a data write, refused with DISK_FULL while
@@ -554,15 +568,17 @@ class CommandEngine {
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
     // Adds chunks to the transaction's read set, or throws past its limit
     // leaving it as it was.
-    void TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const;
+    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, std::span<const ChunkCoord> coords) const;
     // Throws as TxnWrite would for a change that leaves the chunk's private
     // copy at `after` bytes, before that change is built or the chunk read.
-    void RequireTxnRoom(const SessionTransaction& txn, const ChunkCoord& coord, std::size_t after);
+    void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,
+        const ChunkCoord& coord, std::size_t after);
     // Applies `change` to the transaction's private copy of the chunk, made
     // from the snapshot when it has none. The copy is unchanged when
     // `change` or a limit throws.
     void TxnWrite(
         SessionTransaction& txn,
+        SessionTxnTable& table,
         ChunkStore& store,
         const ChunkCoord& coord,
         const std::function<void(ChunkState&)>& change);

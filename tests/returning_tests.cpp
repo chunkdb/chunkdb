@@ -318,7 +318,7 @@ void TestTransactions() {
     const chunkdb::ChunkCoord coord{2, 2, 0};
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 1 RETURNING OLD coins"), Answer(true, std::nullopt, "*0\r\n"));
-    assert(f.session.transaction->read_set.contains(coord));
+    assert(f.session.transaction->tables.at("bank").read_set.contains(coord));
     (void)VersionOf(f.Run(other, "SET BLOCK 9 9 IN bank coins = 7"));
     ExpectError(f.Run("COMMIT"), "CONFLICT");
     ExpectReply(f.Run("GET BLOCK 8 8 FROM bank"), "_\r\n");
@@ -422,7 +422,7 @@ void TestResponseBound() {
 
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectError(f.Run("DELETE BLOCK 0 0 FROM bank RETURNING coins, name"), "OUT_OF_RANGE");
-    assert(f.session.transaction != nullptr && f.session.transaction->writes.empty());
+    assert(f.session.transaction != nullptr && f.session.transaction->tables.at("bank").writes.empty());
     ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
     ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:10\r\n");
 }

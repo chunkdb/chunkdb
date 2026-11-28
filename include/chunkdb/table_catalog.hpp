@@ -570,6 +570,10 @@ class TableCatalog {
     // snapshots even when they first touch a table in a later statement.
     [[nodiscard]] std::vector<CatalogTxnSnapshot> CaptureTxnSnapshots(
         std::chrono::milliseconds max_duration, std::stop_token cancelled = {});
+    // Admits a statement on its original table. The participant owns the
+    // table for the lifetime of the returned lease.
+    [[nodiscard]] Table::Lease AcquireTxnTable(const CatalogTxnParticipant& participant,
+        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled);
     // Admits a complete original table cohort in epoch order. Callers hold
     // no table lease and must not re-enter cohort admission while it lives.
     // An optional snapshot must belong to that exact store owner.

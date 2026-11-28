@@ -402,13 +402,13 @@ void TestTransactionReadSet() {
     const chunkdb::ChunkCoord second{2, 2, 0};
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 9 9 IN bank coins = 2 * 3"), "_\r\n");
-    assert(!f.session.transaction->read_set.contains(second));
+    assert(!f.session.transaction->tables.at("bank").read_set.contains(second));
     ExpectReply(f.Run("SET BLOCK 0 0 IN bank coins = coins + 1"), "_\r\n");
-    assert(f.session.transaction->read_set.contains(first));
+    assert(f.session.transaction->tables.at("bank").read_set.contains(first));
     ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 9 9 IN bank a = chunk.status"), "_\r\n");
-    assert(f.session.transaction->read_set.contains(second));
+    assert(f.session.transaction->tables.at("bank").read_set.contains(second));
     ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
 }
 
@@ -423,7 +423,7 @@ void TestTransactionRefusalTakesNoWriteRoom() {
     ExpectReply(f.Run("SET BLOCK 0 0 IN bank coins = 1"), "_\r\n");
     ExpectError(f.Run("SET BLOCK 8 8 IN bank coins = 5 IF coins > 4"), "CONDITION_FAILED");
     ExpectError(f.Run("DELETE BLOCK 100 100 FROM bank IF EXISTS"), "CONDITION_FAILED current=0 ");
-    assert(f.session.transaction->writes.size() == 1U);
+    assert(f.session.transaction->tables.at("bank").writes.size() == 1U);
     ExpectError(f.Run("SET BLOCK 8 8 IN bank coins = 5 IF coins = 4"), "INVALID_ARGUMENT a transaction writes at most 1 chunks");
     (void)VersionOf(f.Run("COMMIT"));
     ExpectReply(f.Coins(8, 8), Int(4));

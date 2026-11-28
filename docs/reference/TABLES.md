@@ -209,12 +209,13 @@ At least one fixed-width column must remain.
 A text-only application can use `kind u1 DEFAULT 0` alongside its text column.
 DROP TABLE deletes its data, durable slots, and table-specific grants.
 It waits for a running backup to pin its tables and save their grants, so a backup holds the table with its grants or neither.
+DROP TABLE, SWAP TABLES and RENAME TO wait for a COMMIT that holds a lease on an affected table. If they change a table before COMMIT acquires its leases, a transaction that used that table gets `CONFLICT reason=table_changed`. See [Transaction statements](TRANSACTION_STATEMENTS.md).
 Use [Migrations](MIGRATIONS.md) to record repeatable schema changes.
 
 SWAP TABLES exchanges two tables' names. Data, epochs, lineage and durable slots stay with their tables, and grants stay with the names.
 It waits for running statements and backups on both tables and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout can stop it before it commits to the exchange, and both tables then keep their names.
-Open transactions on either table answer CONFLICT, and watches of either table end with INTERNAL `watched table was swapped; watch it again`.
+Watches of either table end with INTERNAL `watched table was swapped; watch it again`.
 A consumer that watches the name again sees another epoch, so it resumes by [lineage](../CHANGE_FEED.md) or rebuilds.
 Each slot of either table is then reached by another name, so its next watch without AFTER starts with resync.
 On Windows, a writer restart finishes an interrupted swap recorded on disk before serving either name.
@@ -231,7 +232,7 @@ An IF VERSION write with a version read from an earlier table of the name is ref
 Revisions used as positions keep their stored values after SWAP TABLES, RENAME TO and RESTORE TABLE: SCAN CHUNKS SINCE, feed and slot positions, lineage fork revisions and the catalog revision.
 It waits for running statements and backups on the table and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout stops it only before the rename.
-Open transactions on the table answer CONFLICT, and watches end with INTERNAL `watched table was renamed; watch it again`.
+Watches end with INTERNAL `watched table was renamed; watch it again`.
 A consumer watches the new name and resumes in the same epoch; slots keep their positions.
 GRANT and REVOKE wait for a running RENAME TO, so each applies before or after it.
 A crash during RENAME TO leaves the table under one of the two names; the grants then may name both, and REVOKE removes those no longer wanted.

@@ -4,15 +4,34 @@
 #include <chrono>
 #include <utility>
 
+#include "statement_control.hpp"
+
 namespace chunkdb {
 namespace {
 [[noreturn]] void SnapshotWaitEnded(std::stop_token cancelled) {
-    if (cancelled.stop_requested()) throw std::runtime_error("transaction snapshot cancelled");
+    if (cancelled.stop_requested()) {
+        CheckStatementCancellation();
+        throw std::runtime_error("transaction snapshot cancelled");
+    }
     throw TransactionConflictError(TxnConflictReason::kDuration, "transaction duration elapsed during snapshot capture");
 }
 [[noreturn]] void LeaseWaitEnded(std::stop_token cancelled) {
-    if (cancelled.stop_requested()) throw std::runtime_error("transaction table admission cancelled");
+    if (cancelled.stop_requested()) {
+        CheckStatementCancellation();
+        throw std::runtime_error("transaction table admission cancelled");
+    }
     throw TransactionConflictError(TxnConflictReason::kDuration, "transaction duration elapsed during table admission");
+}
+
+[[noreturn]] void TxnTableChanged(const Table& table) {
+    throw TransactionConflictError(TxnConflictReason::kTableChanged,
+        "table '" + table.name() + "' changed during the transaction");
+}
+
+Table::Lease RequireTxnSnapshotOwner(const CatalogTxnParticipant& participant, std::optional<Table::Lease> lease) {
+    if (!lease || (participant.snapshot && !lease->store().OwnsTxnSnapshot(*participant.snapshot)))
+        TxnTableChanged(*participant.table);
+    return std::move(*lease);
 }
 }  // namespace
 
@@ -138,6 +157,14 @@ std::optional<Table::Lease> Table::AcquireUntil(
     }
 }
 
+Table::Lease TableCatalog::AcquireTxnTable(const CatalogTxnParticipant& participant,
+    std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
+    const auto& table = participant.table;
+    if (!table) throw std::invalid_argument("transaction table owner is missing");
+    if (Find(table->name()) != table) TxnTableChanged(*table);
+    return RequireTxnSnapshotOwner(participant, table->AcquireUntil(deadline, cancelled));
+}
+
 std::vector<CatalogTxnLease> TableCatalog::AcquireTxnTables(
     std::span<const CatalogTxnParticipant> participants,
     std::chrono::milliseconds max_duration, std::stop_token cancelled) {
@@ -158,21 +185,15 @@ std::vector<CatalogTxnLease> TableCatalog::AcquireTxnTables(
     if (!feature_metadata_gate_.lock_until(deadline, cancelled)) LeaseWaitEnded(cancelled);
     std::unique_lock metadata(feature_metadata_gate_, std::adopt_lock);
     migration_health_->Check();
-    const auto changed = [](const Table& table) {
-        return TransactionConflictError(TxnConflictReason::kTableChanged,
-            "table '" + table.name() + "' was altered or dropped during the transaction");
-    };
     for (const auto& participant : ordered)
-        if (Find(participant.table->name()) != participant.table) throw changed(*participant.table);
+        if (Find(participant.table->name()) != participant.table) TxnTableChanged(*participant.table);
     // Declared after metadata so every partial cohort releases its leases
     // before another metadata owner can obtain admission.
     std::vector<CatalogTxnLease> leases;
     leases.reserve(ordered.size());
     for (const auto& participant : ordered) {
-        auto lease = participant.table->AcquireUntil(deadline, cancelled);
-        if (!lease || (participant.snapshot && !lease->store().OwnsTxnSnapshot(*participant.snapshot)))
-            throw changed(*participant.table);
-        leases.push_back({participant.table, std::move(*lease)});
+        auto lease = RequireTxnSnapshotOwner(participant, participant.table->AcquireUntil(deadline, cancelled));
+        leases.push_back({participant.table, std::move(lease)});
     }
     if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
         hook->Run(MigrationTestHook::Point::kBeforeTxnCohortPublication, {});

@@ -395,6 +395,15 @@ std::uint64_t ChunkStore::CommitTransaction(
     return CommitTransactionImpl(snapshot, read_set, std::move(writes), nullptr);
 }
 
+std::uint64_t ChunkStore::CommitTransactionWithReads(
+    TxnSnapshot& snapshot,
+    const std::vector<ChunkCoord>& read_set,
+    std::vector<TxnChunkWrite> writes,
+    std::vector<TxnTableReads> other_reads) {
+    if (writes.empty()) throw std::invalid_argument("cross-table read validation requires a write");
+    return CommitTransactionImpl(snapshot, read_set, std::move(writes), nullptr, std::move(other_reads));
+}
+
 std::unique_lock<std::mutex> ChunkStore::LockReplicationApply() {
     return std::unique_lock<std::mutex>(replication_apply_mutex_);
 }
@@ -428,7 +437,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     TxnSnapshot& snapshot,
     const std::vector<ChunkCoord>& read_set,
     std::vector<TxnChunkWrite> writes,
-    const ReplicatedIdentity* replicated) {
+    const ReplicatedIdentity* replicated,
+    std::vector<TxnTableReads> other_reads) {
     RequireOwnTxnSnapshot(snapshot);
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("store is read-only");
@@ -455,9 +465,29 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     std::vector<ChunkCoord> reads = read_set;
     std::sort(reads.begin(), reads.end(), TxnCoordLess{});
     reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
-    if (reads.size() > query_limits_.txn_max_read_chunks) {
-        throw std::invalid_argument(
+    const auto too_many_reads = [&] {
+        return std::invalid_argument(
             "a transaction reads at most " + std::to_string(query_limits_.txn_max_read_chunks) + " chunks");
+    };
+    if (reads.size() > query_limits_.txn_max_read_chunks) throw too_many_reads();
+    for (const auto& participant : other_reads) {
+        if (!participant.store || !participant.snapshot || participant.store->store_id() == store_id())
+            throw std::invalid_argument("invalid cross-table transaction read participant");
+        participant.store->RequireOwnTxnSnapshot(*participant.snapshot);
+    }
+    std::sort(other_reads.begin(), other_reads.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.store->store_id() < rhs.store->store_id();
+    });
+    std::size_t read_count = reads.size();
+    for (std::size_t i = 0; i < other_reads.size(); ++i) {
+        auto& participant = other_reads[i];
+        if (i != 0U && other_reads[i - 1U].store->store_id() == participant.store->store_id())
+            throw std::invalid_argument("duplicate cross-table transaction read participant");
+        std::sort(participant.coords.begin(), participant.coords.end(), TxnCoordLess{});
+        participant.coords.erase(std::unique(participant.coords.begin(), participant.coords.end()), participant.coords.end());
+        if (participant.coords.size() > query_limits_.txn_max_read_chunks - read_count) throw too_many_reads();
+        read_count += participant.coords.size();
+        participant.store->ThrowIfDurabilityPoisoned();
     }
     std::sort(writes.begin(), writes.end(), [](const TxnChunkWrite& lhs, const TxnChunkWrite& rhs) {
         return TxnCoordLess{}(lhs.coord, rhs.coord);
@@ -513,20 +543,20 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     }
     ThrowIfDurabilityPoisoned();
 
-    // The chunks in coordinate order, each once: written ones locked
-    // exclusively, read ones shared. Plain operations lock one chunk at a
-    // time, so this order cannot deadlock with them or with other commits.
+    // The chunks in epoch and coordinate order, each once: written ones
+    // locked exclusively, read ones shared.
     struct Target {
         ChunkCoord coord;
         // Index into `writes`, or kNoWrite.
         std::size_t write;
         std::shared_ptr<RegularChunk> chunk;
+        ChunkStore* store = nullptr;
     };
     constexpr std::size_t kNoWrite = static_cast<std::size_t>(-1);
     std::vector<Target> targets;
-    targets.reserve(writes.size() + reads.size());
+    targets.reserve(writes.size() + read_count);
     for (std::size_t i = 0; i < writes.size(); ++i) {
-        targets.push_back(Target{.coord = writes[i].coord, .write = i, .chunk = nullptr});
+        targets.push_back(Target{.coord = writes[i].coord, .write = i, .chunk = nullptr, .store = this});
     }
     for (const auto& coord : reads) {
         if (!std::binary_search(
@@ -534,16 +564,20 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 [](const TxnChunkWrite& lhs, const TxnChunkWrite& rhs) {
                     return TxnCoordLess{}(lhs.coord, rhs.coord);
                 })) {
-            targets.push_back(Target{.coord = coord, .write = kNoWrite, .chunk = nullptr});
+            targets.push_back(Target{.coord = coord, .write = kNoWrite, .chunk = nullptr, .store = this});
         }
     }
+    for (const auto& participant : other_reads)
+        for (const auto& coord : participant.coords)
+            targets.push_back(Target{.coord = coord, .write = kNoWrite, .chunk = nullptr, .store = participant.store});
     std::sort(targets.begin(), targets.end(), [](const Target& lhs, const Target& rhs) {
+        if (lhs.store != rhs.store) return lhs.store->store_id() < rhs.store->store_id();
         return TxnCoordLess{}(lhs.coord, rhs.coord);
     });
     // Loaded and pinned before any is locked: a load may evict, and a
     // pinned chunk is never evicted.
     for (auto& target : targets) {
-        target.chunk = GetOrLoadRegularChunk(target.coord);
+        target.chunk = target.store->GetOrLoadRegularChunk(target.coord);
     }
 
     struct HeldLocks {
@@ -581,6 +615,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     }
 
     ThrowIfDurabilityPoisoned();
+    for (const auto& participant : other_reads) participant.store->ThrowIfDurabilityPoisoned();
     for (const auto& target : targets) {
         if (target.chunk->wal_repair_failed) {
             throw std::runtime_error(
@@ -615,10 +650,12 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // cannot both commit.
     {
         std::vector<ChunkCoord> coords;
-        coords.reserve(targets.size());
+        coords.reserve(writes.size() + reads.size());
         for (const auto& target : targets) {
-            coords.push_back(target.coord);
+            if (target.store == this) coords.push_back(target.coord);
         }
+        for (const auto& participant : other_reads)
+            participant.store->txn_history_->ValidateAndEnd(*participant.snapshot, participant.coords);
         txn_history_->ValidateAndEnd(snapshot, coords);
     }
 

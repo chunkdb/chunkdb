@@ -10,6 +10,7 @@
 #include "change_feed.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "statement_control.hpp"
 #include "test_utils.hpp"
 
 namespace chunkdb {
@@ -409,6 +410,42 @@ void CohortsDuringBackgroundCheckpointFiles() {
     assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
     assert(engine.Execute(session, "GET BLOCK 0 0 FROM t\r\n").find(replaced) != std::string::npos);
 }
+
+void DdlWaitsForCrossTableCommit(std::string_view ddl) {
+    test::ScopedTempDir directory("chunkdb-catalog-cross-table-commit");
+    auto catalog = std::make_shared<TableCatalog>(Config(directory.path()));
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
+    SessionState transaction, admin;
+    const auto run = [&](SessionState& session, std::string_view command) {
+        return engine.Execute(session, std::string(command) + "\r\n");
+    };
+    assert(run(transaction, "HELLO 3").starts_with("%") && run(admin, "HELLO 3").starts_with("%"));
+    assert(run(admin, "CREATE TABLE writer (n u8) CHUNK 1 x 1") == "+OK\r\n");
+    assert(run(admin, "CREATE TABLE dependency (n u8) CHUNK 1 x 1") == "+OK\r\n");
+    assert(run(transaction, "BEGIN") == "+OK\r\n");
+    assert(run(transaction, "GET BLOCK 0 0 FROM dependency") == "_\r\n");
+    assert(run(transaction, "SET BLOCK 0 0 IN writer n = 1") == "_\r\n");
+    const auto dependency = catalog->Require("dependency");
+    auto& writer = catalog->Require("writer")->Acquire()->store();
+    constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
+    writer.ArmTxnPauseForTests(point);
+    auto commit = std::async(std::launch::async, [&] { return run(transaction, "COMMIT"); });
+    assert(writer.WaitForTxnPauseForTests(point));
+    auto change = std::async(std::launch::async, [&] {
+        StatementControl control(std::chrono::steady_clock::now(), 0U);
+        assert(control.Start());
+        ScopedStatementControl current(&control);
+        return run(admin, ddl);
+    });
+    CatalogTxnTestAccess::WaitPaused(*dependency);
+    assert(CatalogTxnTestAccess::ActiveLeases(*dependency) == 1U);
+    assert(change.wait_for(0s) == std::future_status::timeout);
+    writer.ResumeTxnForTests(point);
+    assert(commit.get().starts_with(":"));
+    assert(change.get() == "+OK\r\n");
+    assert(run(admin, "GET BLOCK 0 0 FROM writer") == "*1\r\n:1\r\n");
+}
+
 // SHOW METRICS leaves out the store samples of a table that an exclusive
 // statement waits for, or one that failed, instead of waiting for it or
 // failing; its chunkdb_table_fenced sample stays.
@@ -466,4 +503,7 @@ int main() {
     CohortCancellationAfterAdmission(true);
     CohortCancellationAfterAdmission(false);
     CohortsDuringBackgroundCheckpointFiles();
+    DdlWaitsForCrossTableCommit("DROP TABLE dependency");
+    DdlWaitsForCrossTableCommit("SWAP TABLES dependency, default");
+    DdlWaitsForCrossTableCommit("ALTER TABLE dependency RENAME TO moved");
 }
