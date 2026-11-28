@@ -290,6 +290,33 @@ void RollbackVisibility() {
         fixture.Check(true, "rollback_visibility_invalid");
     }
 }
+void NoncanonicalConditionalIntentIsInvalid() {
+    Fixture fixture;
+    const auto invalid = ConditionalIntentDirectory(fixture.root) / "L_0_0__C_00_0.wal.rollback";
+    Bytes marker{'C', 'K', 'R', 'C'};
+    WriteLe64(marker, 0U);
+    WriteLe32(marker, Crc32(marker));
+    Save(invalid, marker);
+    const auto findings = fixture.Check(true, "VERIFY error conditional_rollback_invalid");
+    assert(findings.find("conditional_commit_cleanup_pending") == std::string::npos);
+}
+
+void MissingClockUsesStartupInventory() {
+    for (const bool checkpoint : {false, true}) {
+        Fixture fixture;
+        const auto coord = fixture.Coord();
+        assert(std::filesystem::remove(fixture.root / "chunkdb.version"));
+        std::filesystem::create_directories(ChunkWalPath(fixture.root, fixture.geometry, coord).parent_path());
+        const auto empty = fixture.Check();
+        assert(empty.find("version_bookkeeping_missing") == std::string::npos);
+
+        if (checkpoint) fixture.Image(coord, 10U, true);
+        else fixture.Wal(coord, 10U, true);
+        const auto findings = fixture.Check(true, "VERIFY error version_bookkeeping_missing");
+        assert(findings.find("chunkdb_admin rebuild-version-clock") != std::string::npos);
+    }
+}
+
 void UnlistedAndForgetBindings() {
     Fixture fixture;
     const auto coord = fixture.Coord();
@@ -460,6 +487,8 @@ int main(int argc, char** argv) {
     run("retained", RetainedOverlapAndResurrection); run("unlisted", UnlistedAndForgetBindings);
     run("compaction", CompactionDecisions); run("bindings", CheckedBindings); run("archive", ArchiveDescriptors);
     run("rollback", RollbackVisibility);
+    run("conditional-names", NoncanonicalConditionalIntentIsInvalid);
+    run("clock", MissingClockUsesStartupInventory);
     run("aliases", ManagedAliases);
     run("identity-cuts", ImageBaseTimeAndConflictingVisibilityCuts);
     run("intent-counts", HistoricalIntentCounts);

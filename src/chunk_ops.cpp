@@ -104,8 +104,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     std::filesystem::path rollback_intent_path;
     try {
         rollback_intent_path =
-            WriteConditionalRollbackIntent(
-                chunk_coord, chunk, committed_wal_size);
+            WriteConditionalRollbackIntent(chunk_coord, committed_wal_size);
     } catch (...) {
         snapshot_write.Finish();
         throw;

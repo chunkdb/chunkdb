@@ -4,9 +4,14 @@
 #include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 
 namespace chunkdb {
 namespace {
+
+constexpr const char* kFenceTombstoneReopen = "tombstone compaction could not reopen it";
+constexpr const char* kFenceTombstoneCompaction = "tombstone compaction failed during publication";
+
 template <typename Fn>
 class ScopeExit {
   public:
@@ -28,7 +33,7 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
     std::lock_guard ddl(table->ddl_mutex_);
     table->RequireLocalDdl("COMPACT TOMBSTONES");
     const auto options = table->Info().options;
-    auto fence = PrepareFence(table, table->name_, "tombstone compaction could not reopen it");
+    auto fence = PrepareFence(table, table->name_, kFenceTombstoneReopen);
     auto store = table->BeginExclusive();
     if (!store) throw TableNotFoundError("table was dropped");
     ScopeExit retire([&] { FenceTable(*table, options, std::move(fence)); store.reset(); });
@@ -53,6 +58,7 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
         const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
         store->HandOverUnsyncedOnClose(unsynced);
         publication_started = true;
+        fence.mapped().reason = kFenceTombstoneCompaction;
         // A current WAL may omit the REQUIRED metadata initialized by an old
         // retained base. Publish complete durable current states before that
         // base can disappear, while each checkpoint owns its normal locks.
@@ -117,10 +123,17 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
         table->EndExclusive(store, options);
         retire.Dismiss();
         return floor;
-    } catch (const std::exception&) {
-        // Resume the old owner explicitly while its artifacts are unchanged.
-        // If resume itself fails, the prepared fence still closes admission.
-        if (!publication_started && store) {
+    } catch (const std::exception& error) {
+        if (publication_started) {
+            try {
+                LogMessage(LogLevel::kError, LogComponent::kStore,
+                    "tombstone compaction failed; the table is fenced until RECOVER TABLE or a restart",
+                    {{"table", table->name_}, {"error", error.what()}});
+            } catch (const std::exception&) {
+                // Preserve the compaction failure if logging also fails.
+            }
+        } else if (store) {
+            // If resuming the old owner fails, the prepared fence closes admission.
             table->EndExclusive(store, options);
             retire.Dismiss();
         }

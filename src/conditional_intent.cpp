@@ -75,75 +75,11 @@ std::filesystem::path ConditionalIntentDirectory(
     return data_dir / std::string(kConditionalIntentDirName);
 }
 
-std::filesystem::path ConditionalIntentPathForWal(
+std::filesystem::path ConditionalIntentPath(
     const std::filesystem::path& data_dir,
-    const std::filesystem::path& wal_path) {
-    auto relative = wal_path.lexically_relative(data_dir).generic_string();
-    if (relative.empty() || relative.rfind("..", 0) == 0) {
-        // A WAL outside the data directory cannot occur through the layout
-        // helpers; fail loudly rather than fabricate an ambiguous name.
-        throw std::invalid_argument(
-            "WAL path is not inside the data directory: " + wal_path.string());
-    }
-    std::string flat;
-    flat.reserve(relative.size());
-    for (const char c : relative) {
-        if (c == '/') {
-            flat += "__";
-        } else {
-            flat += c;
-        }
-    }
-    return ConditionalIntentDirectory(data_dir) /
-           (flat + std::string(kRollbackIntentSuffix));
-}
-
-std::filesystem::path WalPathForConditionalIntent(
-    const std::filesystem::path& data_dir,
-    const std::filesystem::path& intent_path) {
-    const std::string name = intent_path.filename().string();
-    if (name.size() <= kRollbackIntentSuffix.size() ||
-        name.substr(name.size() - kRollbackIntentSuffix.size()) !=
-            kRollbackIntentSuffix) {
-        throw std::invalid_argument(
-            "not a conditional intent file name: " + intent_path.string());
-    }
-    const std::string flat =
-        name.substr(0, name.size() - kRollbackIntentSuffix.size());
-    std::filesystem::path wal_path = data_dir;
-    std::size_t start = 0;
-    while (true) {
-        const std::size_t separator = flat.find("__", start);
-        const std::string component = separator == std::string::npos
-            ? flat.substr(start)
-            : flat.substr(start, separator - start);
-        // Components are always "L_<int>_<int>" or "C_<int>_<int>.wal" as produced
-        // by the layout helpers, so none can be empty, "..", or absolute. Reject
-        // anything else: the reconstructed path feeds resize_file() and remove()
-        // during startup recovery, and this is the one place where a path is built
-        // from a filename read off disk rather than from numeric coordinates.
-        if (component.empty() || component == "." || component == ".." ||
-            component.find('/') != std::string::npos ||
-            component.find('\\') != std::string::npos) {
-            throw std::invalid_argument(
-                "malformed conditional intent file name: " + intent_path.string());
-        }
-        wal_path /= component;
-        if (separator == std::string::npos) {
-            break;
-        }
-        start = separator + 2U;
-    }
-
-    // Belt and braces: the component grammar above already forbids traversal, but
-    // assert containment the same way ConditionalIntentPathForWal does before the
-    // caller acts on this path destructively.
-    const auto relative = wal_path.lexically_relative(data_dir).generic_string();
-    if (relative.empty() || relative == ".." || relative.rfind("../", 0) == 0) {
-        throw std::invalid_argument(
-            "conditional intent resolves outside the data directory: " + intent_path.string());
-    }
-    return wal_path;
+    const Geometry& geometry,
+    const ChunkCoord& coord) {
+    return ConditionalIntentDirectory(data_dir) / CanonicalConditionalIntentFileName(geometry, coord);
 }
 
 namespace {
@@ -348,13 +284,8 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
 
 std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
     const ChunkCoord& chunk_coord,
-    const std::shared_ptr<RegularChunk>& chunk,
     std::uint64_t committed_size) {
-    const auto wal_path =
-        chunk->wal_path.empty()
-            ? ChunkWalPath(data_dir_, geometry_, chunk_coord)
-            : chunk->wal_path;
-    const auto intent_path = ConditionalIntentPathForWal(data_dir_, wal_path);
+    const auto intent_path = ConditionalIntentPath(data_dir_, geometry_, chunk_coord);
     // Intent publication is durable in every mode, so its directory must be
     // durably present as well.
     EnsureDirectoryPathExists(intent_path.parent_path(), /*durable_sync=*/true);

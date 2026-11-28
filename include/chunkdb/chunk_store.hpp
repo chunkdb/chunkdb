@@ -2105,7 +2105,6 @@ class ChunkStore {
         bool force_sync);
     [[nodiscard]] std::filesystem::path WriteConditionalRollbackIntent(
         const ChunkCoord& chunk_coord,
-        const std::shared_ptr<RegularChunk>& chunk,
         std::uint64_t committed_size);
     [[nodiscard]] bool PublishConditionalCommitIntent(
         const std::filesystem::path& intent_path,

@@ -29,6 +29,7 @@
 #include "feature_flags.hpp"
 #include "snapshot_generation.hpp"
 #include "txn_history.hpp"
+#include "txn_intent_format.hpp"
 #include "wal_replay.hpp"
 #include "typed_chunk_form.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -306,6 +307,7 @@ struct FeedArchiveReader::Impl {
 
         std::vector<std::vector<std::uint8_t>> transactions;
         const auto intent_dir = ConditionalIntentDirectory(root);
+        std::map<ChunkCoord, std::uint64_t> conditional_cuts;
         if (std::filesystem::exists(intent_dir)) for (const auto& item : std::filesystem::directory_iterator(intent_dir)) {
             const auto name = item.path().filename().string();
             if (IsTxnIntentFileName(name)) {
@@ -315,13 +317,19 @@ struct FeedArchiveReader::Impl {
                 if (intent.state == TxnIntentState::kRollback) through = std::min(through, intent.version - 1U);
                 transactions.push_back(std::move(bytes));
             } else if (name.ends_with(".rollback")) {
+                ChunkCoord coord;
+                if (!std::filesystem::is_regular_file(item.symlink_status()) ||
+                    !ParseConditionalIntentFileName(name, geometry, &coord))
+                    throw std::runtime_error("invalid conditional intent name: " + item.path().string());
                 ConditionalIntentState state;
                 std::uint64_t size = 0U;
                 if (!TryParseConditionalIntent(LoadFile(item.path()), &state, &size))
                     throw std::runtime_error("feed archive contains a malformed conditional intent");
-                if (state == ConditionalIntentState::kRollback && size != 0U &&
-                    !std::filesystem::exists(WalPathForConditionalIntent(root, item.path())))
-                    throw std::runtime_error("feed archive is missing a conditional WAL");
+                if (state == ConditionalIntentState::kRollback) {
+                    if (size != 0U && !std::filesystem::exists(ChunkWalPath(root, geometry, coord)))
+                        throw std::runtime_error("feed archive is missing a conditional WAL");
+                    conditional_cuts.emplace(coord, size);
+                }
             }
         }
         // Validate even an intent whose chunk has no WAL in the listing.
@@ -361,13 +369,12 @@ struct FeedArchiveReader::Impl {
                 cursor.path = item.path();
                 cursor.limit = std::filesystem::file_size(cursor.path);
                 auto boundary = TxnRollbackBoundaryForChunk(transactions, cursor.coord, geometry, epoch);
-                const auto intent_path = ConditionalIntentPathForWal(root, cursor.path);
-                if (std::filesystem::exists(intent_path)) {
-                    ConditionalIntentState state;
-                    std::uint64_t size = 0;
-                    if (!TryParseConditionalIntent(LoadFile(intent_path), &state, &size))
-                        throw std::runtime_error("feed archive contains a malformed conditional intent");
-                    if (state == ConditionalIntentState::kRollback) boundary = std::min(boundary.value_or(size), size);
+                if (const auto cut = conditional_cuts.find(cursor.coord); cut != conditional_cuts.end()) {
+                    LargeChunkCoord large_coord;
+                    if (!ParseLargeChunkName(large_name, geometry.dims(), &large_coord) ||
+                        large_coord != geometry.ChunkToLarge(cursor.coord))
+                        throw std::runtime_error("feed archive conditional WAL is in the wrong directory");
+                    boundary = std::min(boundary.value_or(cut->second), cut->second);
                 }
                 if (boundary) {
                     if (cursor.limit < *boundary) throw std::runtime_error("feed archive WAL is shorter than its intent boundary");

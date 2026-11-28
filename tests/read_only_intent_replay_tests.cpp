@@ -156,9 +156,8 @@ std::filesystem::path WalPath(
 }
 
 std::filesystem::path IntentPath(
-    const std::filesystem::path& data_dir,
-    const std::filesystem::path& wal_path) {
-    const auto path = chunkdb::ConditionalIntentPathForWal(data_dir, wal_path);
+    const chunkdb::StoreConfig& config) {
+    const auto path = chunkdb::ConditionalIntentPath(config.data_dir, chunkdb::Geometry(config.geometry), {0, 0});
     std::filesystem::create_directories(path.parent_path());
     return path;
 }
@@ -281,7 +280,7 @@ void TestPersistedCkrbRejectedMutation() {
             }
 
             assert((ReadBytes(config.data_dir / "chunkdb.snapshot")[4] & 1U) == 0U);
-            assert(std::filesystem::exists(IntentPath(config.data_dir, WalPath(config))));
+            assert(std::filesystem::exists(IntentPath(config)));
             AssertReadOnlyBitsWithoutMutation(
                 config, existing_prefix ? "10101" : "00000");
 
@@ -290,7 +289,7 @@ void TestPersistedCkrbRejectedMutation() {
                 assert(recovered.GetBlockBits(0, 0) ==
                        (existing_prefix ? "10101" : "00000"));
             }
-            assert(!std::filesystem::exists(IntentPath(config.data_dir, WalPath(config))));
+            assert(!std::filesystem::exists(IntentPath(config)));
         }
     }
 }
@@ -312,7 +311,7 @@ void TestRetainedCkrcIsCommittedAndNonMutating() {
             assert(writer.GetBlockBits(0, 0) == CommittedBits(kind));
         }
 
-        const auto intent_path = IntentPath(config.data_dir, WalPath(config));
+        const auto intent_path = IntentPath(config);
         assert(std::filesystem::exists(intent_path));
         const auto intent_before = ReadBytes(intent_path);
         assert(intent_before.size() == 16U);
@@ -392,7 +391,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
             chunkdb::ChunkStore writer(config);
             writer.SetBlockBits(0, 0, "10101");
         }
-        WriteBytes(IntentPath(config.data_dir, WalPath(config)), {'C', 'K', 'R'});
+        WriteBytes(IntentPath(config), {'C', 'K', 'R'});
         ExpectReadOnlyLoadFailure(config, "malformed conditional intent");
     }
 
@@ -405,7 +404,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         }
         const auto wal_path = WalPath(config);
         const auto boundary = ReadBytes(wal_path).size();
-        WriteBytes(IntentPath(config.data_dir, wal_path), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
         assert(std::filesystem::remove(wal_path));
         ExpectReadOnlyLoadFailure(config, "missing the WAL required");
     }
@@ -419,7 +418,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         }
         const auto wal_path = WalPath(config);
         const auto boundary = ReadBytes(wal_path).size();
-        WriteBytes(IntentPath(config.data_dir, wal_path), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
         std::filesystem::resize_file(wal_path, boundary - 1U);
         ExpectReadOnlyLoadFailure(config, "shorter than CKRB boundary");
     }
@@ -438,7 +437,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         assert(boundary > chunkdb::kWalHeaderSize);
         wal.back() ^= 0x80U;
         WriteBytes(wal_path, wal);
-        WriteBytes(IntentPath(config.data_dir, wal_path), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
         // Flipping the last byte hits the frame trailer CRC.
         ExpectReadOnlyLoadFailure(config, "frame_crc_mismatch");
     }
@@ -456,7 +455,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         const auto boundary = wal.size();
         wal.insert(wal.end(), {'b', 'a', 'd', 't', 'a', 'i', 'l'});
         WriteBytes(wal_path, wal);
-        WriteBytes(IntentPath(config.data_dir, wal_path), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
         AssertReadOnlyBitsWithoutMutation(config, "10101");
     }
 }
@@ -660,7 +659,7 @@ void TestExactTwoTransactionAbaSchedule() {
                 first_writer.join();
                 assert(first_writer_error != nullptr);
                 assert(!std::filesystem::exists(
-                    IntentPath(config.data_dir, wal_path)));
+                    IntentPath(config)));
                 assert(
                     std::filesystem::exists(wal_path) ==
                     w0_present);
@@ -727,7 +726,7 @@ void TestExactTwoTransactionAbaSchedule() {
                     second_writer.join();
                     assert(second_writer_error != nullptr);
                     assert(!std::filesystem::exists(
-                        IntentPath(config.data_dir, wal_path)));
+                        IntentPath(config)));
                     assert(
                         std::filesystem::exists(wal_path) ==
                         w0_present);

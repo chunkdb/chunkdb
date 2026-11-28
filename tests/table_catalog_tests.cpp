@@ -133,6 +133,31 @@ void TestSymlinkedTableEntry() {
 #endif
 }
 
+void TestInterruptedOperationsRequireWriterLockForCleanup() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-interrupted-operations");
+    const auto exclusive = Config(dir.path());
+    { TableCatalog catalog(exclusive); }
+
+    const auto staging = dir.path() / ".chunkdb.staging" / "creating.0123456789abcdef";
+    const auto dropped = dir.path() / ".chunkdb.dropped" / "dropping.0123456789abcdef";
+    for (const auto& operation : {staging, dropped}) {
+        std::filesystem::create_directories(operation);
+        std::ofstream(operation / "sentinel") << "in use";
+    }
+    auto shared = exclusive;
+    shared.allow_multiple_processes = true;
+    {
+        TableCatalog catalog(shared);
+        assert(std::filesystem::is_regular_file(staging / "sentinel"));
+        assert(std::filesystem::is_regular_file(dropped / "sentinel"));
+    }
+    {
+        TableCatalog catalog(exclusive);
+        assert(!std::filesystem::exists(staging));
+        assert(!std::filesystem::exists(dropped));
+    }
+}
+
 void TestNewDataDirectoryStartsEmpty() {
     chunkdb::test::ScopedTempDir dir("chunkdb-catalog-new");
     {
@@ -1409,6 +1434,7 @@ int main(int argc, char** argv) {
     chunkdb::SetLogLevel(chunkdb::LogLevel::kWarn);
     TestConditionalCatalogOperations();
     TestNewDataDirectoryStartsEmpty();
+    TestInterruptedOperationsRequireWriterLockForCleanup();
     TestSymlinkedTableEntry();
     TestTablesWithDifferentGeometry();
     TestTableNames();

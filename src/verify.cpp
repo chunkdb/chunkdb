@@ -115,7 +115,7 @@ void Report(
     if (is_error) {
         ++counters->errors;
         if (counters->damage != nullptr && code != "version_clock_missing" && code != "version_clock_invalid" &&
-            code != "initialized_marker_invalid")
+            code != "version_bookkeeping_missing" && code != "initialized_marker_invalid")
             ++*counters->damage;
     } else {
         ++counters->warnings;
@@ -603,7 +603,6 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
     std::optional<chunkdb::CommitOwnerScope> owner_scope, TableVerifyContext context = TableVerifyContext::kCatalog) {
     counters->highest_revision = 0;
     bool initialized_marker_present = false;
-    bool has_storage_artifacts = false;
 
     // Chunk artifacts are interpreted with the geometry the store was
     // created with, which only the manifest records.
@@ -864,10 +863,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             continue;
         }
 
-        if (!store_geometry) {
-            has_storage_artifacts = has_storage_artifacts || name.starts_with("L_");
-            continue;
-        }
+        if (!store_geometry) continue;
         chunkdb::LargeChunkCoord large{};
         if (!chunkdb::ParseLargeChunkName(name, store_geometry->dims(), &large)) {
             if (name.starts_with("L_")) {
@@ -877,7 +873,6 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             ReportInfo(counters, "foreign_entry", entry.path(), "not chunkdb data; ignored");
             continue;
         }
-        has_storage_artifacts = true;
         try { RequirePlain(entry.path(), true); }
         catch (const std::exception& error) {
             Report(counters, true, "large_chunk_path_invalid", entry.path(), error.what());
@@ -1031,16 +1026,15 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                         "expected 16-byte CKRB-or-CKRC/u64/CRC32 record");
                     continue;
                 }
-                try {
-                    (void)chunkdb::WalPathForConditionalIntent(
-                        data_dir, file.path());
-                } catch (const std::exception& name_error) {
+                chunkdb::ChunkCoord coord;
+                if (!store_geometry || !chunkdb::ParseConditionalIntentFileName(file_name, *store_geometry, &coord)) {
                     Report(
                         counters,
                         true,
                         "conditional_rollback_invalid",
                         file.path(),
-                        name_error.what());
+                        store_geometry ? "expected the canonical WAL path flattened into a .rollback name"
+                                       : "table manifest was not admitted");
                     continue;
                 }
                 Report(
@@ -1075,17 +1069,24 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             true,
             "version_clock_missing",
             version_path,
-            "initialized store cannot safely issue deterministic chunk versions");
-    } else if (
-        !version_present && !version_exists_ec && store_geometry.has_value() &&
-        !initialized_marker_present && has_storage_artifacts) {
-        Report(
-            counters,
-            false,
-            "version_bookkeeping_missing",
-            version_path,
-            "chunk data without version-clock bookkeeping; read-write startup "
-            "will start a new clock");
+            "initialized store cannot safely issue deterministic chunk versions; "
+            "run chunkdb_admin rebuild-version-clock offline");
+    } else if (!version_present && !version_exists_ec && !initialized_exists_ec && store_geometry) {
+        const auto inventory = chunkdb::ScanStartupRecovery(data_dir);
+        if (inventory.scan_error) {
+            Report(counters, true, "version_clock_uninspectable", version_path,
+                "both version records are missing and the startup inventory is unavailable: " +
+                    inventory.scan_error.message() +
+                    "; restore access to the table files before running chunkdb_admin rebuild-version-clock offline");
+        } else if (inventory.wal_files != 0U || inventory.checkpoint_files != 0U || inventory.scan_capped) {
+            Report(
+                counters,
+                true,
+                "version_bookkeeping_missing",
+                version_path,
+                "both version records are missing and the startup inventory cannot prove this is a new store; "
+                "run chunkdb_admin rebuild-version-clock offline");
+        }
     }
 }
 
@@ -1246,8 +1247,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                     backup ? "interrupted_backup" : staging ? "interrupted_table_create" : "interrupted_table_drop",
                     leftover.path(),
                     backup ? "backup staging remains; the next backup or writer start removes recognized copies owned by this data directory; inspect unrecognized entries"
-                            : staging ? "a table creation was interrupted; the next writer start removes it"
-                            : "a table drop was interrupted; the next writer start removes it");
+                            : staging ? "an unpublished table remains; a writer with the exclusive lock removes it"
+                            : "a dropped table remains; a writer with the exclusive lock removes it");
             }
             continue;
         }

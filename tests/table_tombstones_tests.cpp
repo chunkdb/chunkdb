@@ -14,6 +14,7 @@
 #include "change_feed.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 #include "feed_slots.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "test_utils.hpp"
@@ -124,13 +125,22 @@ void CompactionFailureFencesUntilRecovery() {
             if (header.compaction_pending == (fail_at == 2U))
                 throw std::runtime_error("injected compaction directory sync failure");
         });
+        std::string failure_log;
+        SetLogSinkForTests([&](const std::string& line) {
+            if (line.find("tombstone compaction failed") != std::string::npos) failure_log = line;
+        });
         bool failed = false;
         try { (void)catalog.CompactTombstones("t", deleted + 1U); }
         catch (const std::runtime_error& error) {
             failed = std::string_view(error.what()).find("injected compaction") != std::string_view::npos;
         }
         SetDirectorySyncObserverForTests({});
-        assert(failed && !catalog.Find("t") && catalog.Fence("t"));
+        ResetLogSinkForTests();
+        const auto fence = catalog.Fence("t");
+        assert(failed && !catalog.Find("t") && fence);
+        assert(fence->reason == "tombstone compaction failed during publication");
+        assert(failure_log.find("table=t") != std::string::npos);
+        assert(failure_log.find("injected compaction directory sync failure") != std::string::npos);
         catalog.RecoverTable("t");
         auto lease = catalog.Require("t")->Acquire();
         assert(lease->store().GetBlockBits(2, 0) == "01000000");

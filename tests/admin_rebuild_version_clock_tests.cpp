@@ -125,8 +125,8 @@ bool HasFileWithExtension(const std::filesystem::path& dir, const std::string& e
     return false;
 }
 
-// Rebuilds a deleted clock, a malformed clock and a deleted initialized
-// marker; the reopened tables then issue revisions above every old one.
+// Rebuilds a deleted clock and its missing marker along with a malformed
+// clock; the reopened tables then issue revisions above every old one.
 void TestRebuildAfterLostClock() {
     chunkdb::test::ScopedTempDir dir("chunkdb-admin-rebuild-clock");
     const auto world = dir.path() / "tables" / "world";
@@ -140,6 +140,7 @@ void TestRebuildAfterLostClock() {
     }
     assert(HasFileWithExtension(world, ".chk") && HasFileWithExtension(world, ".wal"));
     std::filesystem::remove(world / "chunkdb.version");
+    std::filesystem::remove(world / ".chunkdb.initialized");
     WriteBytes(other / "chunkdb.version", {'n', 'o', 't', ' ', 'a', ' ', 'c', 'l', 'o', 'c', 'k'});
     std::filesystem::remove(other / ".chunkdb.initialized");
     const auto refused = ErrorOf([&] {
@@ -156,7 +157,8 @@ void TestRebuildAfterLostClock() {
         assert(table.rewritten && !table.previous_ceiling.has_value());
         assert(table.ceiling == table.highest_revision + chunkdb::kRebuiltVersionClockMargin);
     }
-    assert(rebuilt[0].marker_rewritten && !rebuilt[1].marker_rewritten);
+    assert(Contains(findings.str(), "VERIFY error version_bookkeeping_missing"));
+    assert(rebuilt[0].marker_rewritten && rebuilt[1].marker_rewritten);
     assert(rebuilt[0].highest_revision == other_highest && rebuilt[1].highest_revision == world_highest);
     assert(Ceiling(world) == rebuilt[1].ceiling && Ceiling(other) == rebuilt[0].ceiling);
     assert(chunkdb::IsValidInitializedStoreMarker(ReadBytes(other / ".chunkdb.initialized")));

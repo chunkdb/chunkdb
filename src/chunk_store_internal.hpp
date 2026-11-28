@@ -280,12 +280,10 @@ inline constexpr std::string_view kConditionalIntentDirName = ".chunkdb.intents"
 inline constexpr std::string_view kProcessLockDirName = ".chunkdb.lock";
 [[nodiscard]] std::filesystem::path ConditionalIntentDirectory(
     const std::filesystem::path& data_dir);
-[[nodiscard]] std::filesystem::path ConditionalIntentPathForWal(
+[[nodiscard]] std::filesystem::path ConditionalIntentPath(
     const std::filesystem::path& data_dir,
-    const std::filesystem::path& wal_path);
-[[nodiscard]] std::filesystem::path WalPathForConditionalIntent(
-    const std::filesystem::path& data_dir,
-    const std::filesystem::path& intent_path);
+    const Geometry& geometry,
+    const ChunkCoord& coord);
 
 // Serializes a chunk image. With zrle compression each section is stored
 // compressed; the section CRCs cover the raw bytes either way. Non-empty

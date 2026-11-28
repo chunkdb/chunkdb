@@ -72,14 +72,16 @@ An ordinary rejected mutation changes nothing, except when its error explicitly 
 An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
+Recovery and offline feed replay validate the canonical WAL names in conditional intents before trusting their recorded boundaries.
 
 Named migrations use a durable decision containing their metadata change and completion record.
 After an unknown migration outcome, restart and retry the same name and text.
 Checkpoint or collection failures do not silently weaken synced durability.
+A failure during tombstone compaction publication fences the table until RECOVER TABLE or a writer restart. The server logs the failed operation and the cause.
 Malformed WAL headers and interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
 
 Keep `chunkdb.version` and `.chunkdb.initialized` with every table's artifacts.
-With both records missing, a writer refuses chunk artifacts or a startup inventory that is capped or unavailable.
+With both records missing, a writer refuses chunk artifacts or a startup inventory that is capped or unavailable. Offline verification reports an error in the same cases.
 It leaves revision and recovery records unchanged; restore a consistent backup, [rebuild the clock](REBUILD_VERSION_CLOCK.md) offline with `chunkdb_admin rebuild-version-clock`, or reinitialize the whole store.
 A missing or malformed clock beside a valid initialized marker, or a malformed marker, is also refused and has the same remedies.
 Read-only inspection remains available and reports an unknown completed revision as null.

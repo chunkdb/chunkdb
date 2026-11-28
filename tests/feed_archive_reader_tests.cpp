@@ -208,7 +208,7 @@ void ConditionalBoundaries() {
     const auto live = ChunkWalPath(fixture.directory.path(), fixture.geometry, coord);
     const auto a = fixture.Frame(2U, 8U), b = fixture.Frame(3U, 9U);
     Save(live, fixture.Wal(coord, {a, b}));
-    const auto intent = ConditionalIntentPathForWal(fixture.directory.path(), live);
+    const auto intent = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, coord);
     const auto save_intent = [&](bool committed, std::uint64_t boundary) {
         std::vector<std::uint8_t> bytes{'C', 'K', 'R', static_cast<std::uint8_t>(committed ? 'C' : 'B')};
         WriteLe64(bytes, boundary);
@@ -232,6 +232,29 @@ void ConditionalBoundaries() {
     save_intent(false, 0U);
     auto missing_zero = fixture.Reader(0U, 3U);
     assert(!missing_zero.Next());
+}
+
+void NoncanonicalConditionalIntentRefusesCatchUp() {
+    Fixture fixture;
+    const ChunkCoord coord{0, 0};
+    const auto live = ChunkWalPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto wal = fixture.Wal(coord, {fixture.Frame(2U, 8U)});
+    Save(live, wal);
+    fixture.NeverWritten();
+
+    const auto canonical = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto invalid = canonical.parent_path() / "L_0_0__C_00_0.wal.rollback";
+    for (const char state : {'B', 'C'}) {
+        std::vector<std::uint8_t> bytes{'C', 'K', 'R', static_cast<std::uint8_t>(state)};
+        WriteLe64(bytes, 0U);
+        WriteLe32(bytes, Crc32(bytes));
+        Save(invalid, bytes);
+        std::string failure;
+        try { (void)fixture.Reader(0U, 2U); }
+        catch (const std::runtime_error& error) { failure = error.what(); }
+        assert(failure.starts_with("invalid conditional intent name"));
+        assert(LoadFile(invalid) == bytes && LoadFile(live) == wal);
+    }
 }
 
 void UserCollectionAndCoordinates() {
@@ -487,6 +510,7 @@ int main() {
     LinkedBaseAndRollover();
     PartialAndBoundaries();
     ConditionalBoundaries();
+    NoncanonicalConditionalIntentRefusesCatchUp();
     UserCollectionAndCoordinates();
     HistoricLayout();
     TypedValuesAndBitEquality();
