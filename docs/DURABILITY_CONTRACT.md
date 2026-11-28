@@ -16,6 +16,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | Ordinary write, fsync-checkpoint | The same as fsync-wal. |
 | FLUSH WAL, every mode | All writes acknowledged before its arrival are durable in every table. |
 | Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
+| BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
 | RESTORE TABLE | The restored table is durable and complete under its name, or nothing is published. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
 | ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably; after a crash it has one of the two names. |
@@ -23,6 +24,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
+A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 
 ## Make earlier writes durable
 
@@ -60,10 +62,16 @@ Above 65,536 changed large-chunk directories, the barrier syncs every file and d
 
 ## Failures
 
+An interrupted BACKUP STREAM without its complete trailer is unusable for restore. A complete input is validated before offline restore publishes its guarded destination.
+
 An ordinary rejected mutation changes nothing, except when its error explicitly reports an unknown write outcome.
 An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
+
+Named migrations use a durable decision containing their metadata change and completion record.
+After an unknown migration outcome, restart and retry the same name and text.
+Checkpoint or collection failures do not silently weaken synced durability.
 
 A required sync can fail after the kernel has cleared dirty pages. A subsequent sync may succeed even though the failed writeback never reached storage.
 A failed sync of a live WAL, image, metadata record or directory fences its table for writes, barriers and feed-slot advancement until RECOVER TABLE or a writer restart. Reads can continue where the table still has a coherent state.
@@ -82,7 +90,7 @@ The server finishes the other tables' barriers before returning. A failure befor
 | Named migration and feature activation records | A failed private preparation can be discarded. After a decision becomes visible, a sync failure fences the catalog until writer restart, which checks and completes any retained decision. Named migrations can then be retried by the same name and text. |
 | Data directory manifest | A sync failure during first publication refuses startup. A failed version-floor update stops DROP before it moves the table. A later attempt writes a fresh manifest and only a successful publication advances the in-memory floor. Feature activation follows the catalog fence above. |
 | Backup and restore staging | A failed sync aborts the copy or its publication. A fresh attempt writes fresh output files, and a copy that still has its incomplete guard is treated as interrupted. A failed destination sync leaves the source tables' admission unchanged. |
-| Table directory publication | CREATE and RESTORE TABLE attempt to retire a failed publication and fence the name if they cannot. A failed sync after DROP moves a table reserves the name until recovery. A failed sync after a swap or rename fences the affected names. |
+| Table directory publication | CREATE and RESTORE TABLE attempt to retire a failed publication and fence the name if they cannot. A failed sync after DROP moves a table reserves the name until recovery. A failed sync after a swap or rename fences the affected names. Recovery of a guarded swap writes a fresh copy of any retained decision before continuing. |
 | Slot records and version clock | Startup initialization and recovery refuse table opening on a sync failure. A failure in a private restored copy aborts that copy. SWAP uses a fence for each closed participant while writing its slot marks. A live slot record or clock publication uses its open table's fence. A failed offline clock rebuild returns an error to the operator. |
 | Recovery and rollback | Failed startup repairs refuse writer opening. An already fenced table can still repair a rejected WAL tail or publish a fresh snapshot close record where read-only replay is coherent. Those operations leave the durability fence in force. |
 
@@ -94,15 +102,27 @@ It leaves revision and recovery records unchanged; restore a consistent backup, 
 A missing or malformed clock beside a valid initialized marker, or a malformed marker, is also refused and has the same remedies.
 Read-only inspection remains available and reports an unknown completed revision as null.
 
+## Catalog revision
+
+With `catalog_revision`, the catalog revision record is synced before a catalog statement changes anything and again before its revision is published to WATCH CATALOG.
+A crash between the two moves the next start to a new revision, so a published revision never names two catalog states; see [catalog revision](design/CATALOG_REVISION.md).
+A failed catalog revision write leaves the record to be written anew before it can cover another change or publish a revision.
+A filesystem rollback or a cold copy of the data directory keeps the catalog epoch, so a consumer must not resume against it with AFTER.
+
 ## Platforms and scope
 
 - Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
 - macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations.
 - Windows requires FlushFileBuffers, native file IDs for scoped live-artifact syncs, and the directory-sync capability used by publication and snapshot bookkeeping.
 - Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
-- SWAP TABLES needs an atomic directory exchange (Linux `renameat2`, macOS `renamex_np`); Windows and file systems without one refuse it.
+- On Linux and macOS, SWAP TABLES requires an atomic directory exchange and syncs `tables/` before acknowledging success.
+- On Windows, SWAP TABLES requires the exclusive writer lock. It syncs a guard record before moving either table, syncs the completed moves, then removes the record and syncs its removal before acknowledging success.
 - Replication and durability across machines are unavailable.
 
-`chunkdb_verify` inspects files without modifying them; the server always opens its data directory for writing.
+On Windows, a crash before guard publication leaves both names as they were. A guard that survives a crash tells the next writer to finish the swap by table identity before it opens any tables.
+An error before publication or a failed first move whose guard was durably removed leaves the tables under their old names. A failure that leaves the outcome unresolved fences both names. RECOVER TABLE on either name finishes a retained guard and opens that name. Restarting opens both.
+Read-only and multi-process starts refuse a pending guard, and `chunkdb_verify` reports it as recovery pending or damaged.
+
+`chunkdb_verify` inspects files without modifying them. A writer start performs recovery.
 See [Storage format](STORAGE_FORMAT.md), [Backup and restore](BACKUP.md), and [Limitations](KNOWN_LIMITATIONS.md).
 Implementation details are in [Persistence design](design/PERSISTENCE.md).
