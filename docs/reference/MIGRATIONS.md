@@ -37,7 +37,7 @@ SHOW MIGRATIONS
 ## Arguments
 
 - `name`: quoted `[a-z_][a-z0-9_]*`, from 1 through 63 bytes.
-- `statement`: one CREATE TABLE, ALTER TABLE, DROP TABLE, GRANT, REVOKE, CREATE SLOT, or DROP SLOT statement; ALTER TABLE ... RENAME TO is refused.
+- `statement` can be CREATE TABLE, ALTER TABLE, DROP TABLE, GRANT, REVOKE, CREATE SLOT or DROP SLOT. The inner syntax excludes parameters and ALTER TABLE ... RENAME TO. Follower creation uses standalone CREATE TABLE.
 - Several statements separated by `;`, at most 64, are the steps of one migration on one table or grant target; see [Steps](#steps).
 - Conditional IF NOT EXISTS and IF EXISTS forms are supported inside a migration.
 
@@ -45,7 +45,7 @@ SHOW MIGRATIONS
 
 - New name: `applied`, including when the inner statement does nothing.
 - Same name and statement: `skipped`.
-- SHOW MIGRATIONS: name, application timestamp, applying user, and statement, in applied order, for records within your rights; the applying user is null without MANAGES USERS.
+- SHOW MIGRATIONS returns records in application order, with `name`, `applied_ms`, `user`, and `statement` in each map. `applied_ms` is Unix milliseconds. Under SCRAM, `user` is null without MANAGES USERS. An unauthenticated migration records an empty user name.
 
 ## Errors
 
@@ -53,11 +53,12 @@ SHOW MIGRATIONS
 | --- | --- | --- |
 | MIGRATION_MISMATCH | A recorded name has different statement text. | Use a new name for the new change. |
 | PERMISSION_DENIED | You lack the inner statement's rights, or the name is recorded for a change outside your rights. | Request access, or use another name. |
-| INVALID_ARGUMENT | You run MIGRATE inside a transaction or submit an unsupported statement. | Run the allowed statement outside a transaction. |
+| SYNTAX | A recognized inner statement is disallowed, uses parameters or ALTER TABLE ... RENAME TO, or the step list has a trailing semicolon or more than 64 steps. | Use an allowed statement and put semicolons only between steps. |
+| INVALID_ARGUMENT | You run MIGRATE inside a transaction. | End the transaction first. |
 | INVALID_ARGUMENT | You run MIGRATE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT | The steps name different tables or grant targets, include DROP TABLE, put CREATE TABLE, ADD CHECK, DROP NULL or a narrowing ALTER COLUMN ... TYPE without USING after the first step, or change slots of a table the same migration creates. | Give those steps migrations of their own. |
 | OUT_OF_RANGE | The ledger exceeds 16384 records or 16777216 bytes. | Stop adding new migration names. |
-| OUTCOME_UNKNOWN | Publishing or completing the migration decision failed, so the outcome is unknown. | Restart the writer to recover, then retry the same name and text. |
+| OUTCOME_UNKNOWN stage=migration_completion | Publishing or completing the migration decision failed, so the outcome is unknown. | Restart the writer to recover, then retry the same name and text. |
 | INTERNAL | The inner statement names a fenced table. | Run [RECOVER TABLE](TABLES.md#notes), then retry the same name and text. |
 
 ## Notes
@@ -97,7 +98,7 @@ A migration with table or slot steps waits for running statements on its table, 
 
 ## Limits
 
-The migration ledger holds at most 16384 records and 16777216 bytes.
+The migration ledger holds at most 16384 records and 16777216 bytes. A recorded statement is at most 65536 bytes, subject to the request-line limit.
 Existing names remain retryable when the ledger is full.
 Migrations require the server's data-directory writer lock.
 

@@ -1,4 +1,4 @@
-# WATCH, ACK, UNWATCH, CREATE SLOT, DROP SLOT, SHOW SLOTS
+# WATCH, WATCH AREA, WATCH CATALOG, ACK, UNWATCH, CREATE SLOT, DROP SLOT, SHOW SLOTS, APPLY
 
 You stream a table's committed changes and retain a consumer position with a durable slot.
 A durable slot retains changes until your acknowledged position is saved.
@@ -90,15 +90,17 @@ OK
 ## Syntax
 
 ```text
-CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user]
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user]
 DROP SLOT [IF EXISTS] 'name' ON table
 SHOW SLOTS [ON table] [PREFIX 'name']
-WATCH table [SLOT 'name'] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
+WATCH table [SLOT 'name'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
 WATCH CATALOG [AFTER epoch revision]
-WATCH AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]
+WATCH AREA bounds [, AREA bounds ...]
 ACK revision
 UNWATCH
 APPLY $1
+
+bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 ```
 
 ## Arguments
@@ -112,19 +114,19 @@ APPLY $1
 - `CHUNKS`: receive each relevant committed chunk's version and whole form instead of block changes; while the watch lags, repeated changes of a chunk merge (see [Notes](#notes)).
 - `OWNER`: the user the slot belongs to; it defaults to the user running CREATE SLOT, and the user need not exist yet.
 - `PREFIX`: list only slots whose names start with this quoted text, which follows the slot-name rule.
-- `epoch`: the table's identity; dropping and recreating a table changes it.
-- `revision`: a position increasing with committed changes; gaps are allowed.
+- `epoch` is a 32-hex-digit table or catalog identity. Dropping and recreating a table changes its identity.
+- `revision` is an unsigned 64-bit position. Revisions increase with committed changes and can have gaps.
 - `AFTER`: resume after this position; it does not acknowledge anything.
 - `TAKEOVER`: replace the slot's watcher after publishing its accepted ACK and closing its connection.
   The owner replacing its own watch needs READ; replacing another user additionally needs ADMIN on `*`.
-- `ACK TIMEOUT`: positive milliseconds for a slot watch; closes the connection when its oldest fully sent, unacknowledged mutation expires.
+- `ACK TIMEOUT` takes positive milliseconds and requires SLOT. The connection closes when its oldest fully sent, unacknowledged mutation expires.
 - `SLOT`: retain history for this named consumer across restarts; only one watcher can hold a slot at a time. After RESTORE TABLE, an offline restore or SWAP TABLES, its next watch without AFTER starts with resync until you acknowledge a later revision.
   Its owner needs READ; another user also needs ADMIN on `*`, with or without AFTER or TAKEOVER, for as long as the watch lasts.
 
 ## Returns
 
 - CREATE and DROP SLOT: `OK`, including authorized conditional no-ops.
-- SHOW SLOTS: visible table (every table with MONITOR), name, epoch, saved `acked` revision, `revision`, `lag_revisions`, retained bytes, `attached`, `peer`, `last_ack_ms`, lost state, loss reason, filters, and owner; in filters, `areas` lists the slot's areas in coordinate order, or is null for the whole table, and `area` is the only area, or null with none or several; the owner is shown to that user and to MANAGES USERS, and is null otherwise; a table ADMIN can still test an owner name with CREATE SLOT IF NOT EXISTS ... OWNER, and SHOW MIGRATIONS shows statement text with its OWNER.
+- SHOW SLOTS returns maps with `table`, `name`, `epoch`, `acked`, `revision`, `lag_revisions`, `retained_bytes`, `attached`, `peer`, `last_ack_ms`, `lost`, `lost_reason`, `filters`, and `owner`, in that order. The [protocol](../PROTOCOL.md#errors-and-uris) gives the `filters` fields. Owners are visible to themselves and to MANAGES USERS. An authorized conditional CREATE SLOT with OWNER still checks for a matching owner, and visible migration records include their statement text.
 - WATCH: start position, followed by change or chunks, schema, progress, or resync events.
 - WATCH CATALOG: the catalog epoch and the revision it starts at, followed by catalog, progress and resync events; see [WATCH CATALOG](#watch-catalog).
 - WATCH AREA: `{epoch, revision}`, after the pushes sent with the old areas, including buffered CHUNKS pushes.
@@ -138,14 +140,16 @@ APPLY $1
 
 | Error | When | What to do |
 | --- | --- | --- |
-| PERMISSION_DENIED | WATCH lacks READ, slot creation/removal lacks ADMIN, or watching another user's slot or takeover of another user lacks ADMIN on `*`. | Request access. |
+| PERMISSION_DENIED | A user with table access lacks ADMIN for slot creation or removal, or watching another user's slot or taking over another user's watch requires ADMIN on `*`. | Request access. |
 | PERMISSION_DENIED | WATCH CATALOG lacks MONITOR and ADMIN on `*`, or the watch lost them, or MANAGES USERS when it shows users (sent best-effort before the connection closes). | Request access. |
-| BUSY | A watcher or catch-up worker limit is reached. | Close another watcher or retry later. |
-| SLOT_BUSY | The slot already has a watcher. | Close its existing watcher. |
-| SLOT_LOST | Retained history exceeds its limit, or a projected column was dropped. | Rebuild state and recreate the slot. |
+| BUSY | The watch limit is reached. A slot catch-up worker refusal includes `reason=slot_worker_limit` and `table`. | Close another watcher or retry later. |
+| SLOT_BUSY | `reason=slot_attached` means the slot already has a watcher. `reason=takeover_pending` means a handoff is in progress. | Close the existing watcher or let the handoff finish. |
+| SLOT_LOST | `reason=retention_limit` means retained history is unavailable. `reason=schema_filter` means a projected column was dropped. `reason=slot_lost` can end a watch whose slot was dropped. | Rebuild state and recreate the slot. |
 | INVALID_ARGUMENT reason=slot_filters | WATCH or conditional creation uses different slot filters, or conditional creation gives another OWNER. | Inherit its filters or create another slot. |
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
-| INVALID_ARGUMENT | ACK exceeds the last fully delivered position. | Acknowledge only processed events. |
+| INVALID_ARGUMENT | ACK decreases the accepted position or exceeds the last eligible position fully sent, or ACK or UNWATCH is sent outside a watch. | Acknowledge only processed events on a slot watch. |
+| INVALID_ARGUMENT | A slot already exists without IF NOT EXISTS, or is absent for WATCH SLOT or DROP SLOT without IF EXISTS. | Check SHOW SLOTS. |
+| TIMEOUT reason=ack_timeout | At a clean frame boundary, the slot watch reports an expired ACK deadline before closing. | Resume from the last applied position. |
 | INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`) or a catalog watch, or with axes other than the table's; an open watch keeps its areas. | Watch the table without SLOT, or give the table's axes. |
 | INVALID_ARGUMENT | You run WATCH, CREATE SLOT or DROP SLOT on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT | You run WATCH CATALOG on a server that shares its data directory with other processes. | Watch the catalog on a server that is the only process of its data directory. |
@@ -159,7 +163,7 @@ APPLY $1
 ## Notes
 
 CREATE SLOT accepts AREA, COLUMNS, NO BEFORE, CHUNKS, and OWNER once each, in any order after ON.
-COLUMNS also accepts parentheses around its names.
+WATCH table accepts its options once each in any order. COLUMNS on both statements accepts parentheses around its names. SHOW SLOTS accepts ON and PREFIX in either order.
 Under `--auth none`, CREATE SLOT without OWNER records no owner.
 A slot without a recorded owner takes the user of its first granted attach without ADMIN on `*`, saved before that watch starts; an attach with ADMIN on `*` records nobody.
 
@@ -174,7 +178,7 @@ SHOW SLOTS `revision` is the durable revision recorded for the table's slots, wh
 `peer` is the `[address]:port` of that watch's client, as SHOW CONNECTIONS names it, and `last_ack_ms` the milliseconds since that watch's last accepted ACK; both are null without a watch, and `last_ack_ms` also before the watch's first ACK.
 `peer` is shown to the watch's user and to ADMIN on `*` or MONITOR, as SHOW CONNECTIONS shows connections, and is null to others.
 
-Expiry deletions ([Expiry](TABLES.md#expiry)) are change events of user `@expire`, one per chunk, with the deleted blocks' before rows and no after rows; slots carry them like any other delete.
+Expiry deletions ([Expiry](TABLES.md#expiry)) are change events of user `@expire`, one per chunk. The deleted blocks have null after rows. Their before rows follow the watch's NO BEFORE option.
 No user name starts with `@`, so `@expire` never names a client.
 
 Conditional removal still checks rights and requires an existing table.
@@ -247,7 +251,7 @@ When present, `txn_tables` must be null or an array containing only the name of 
 Each chunk is `[cx, cy(, cz), version, kind, data]` with `version` equal to `revision`.
 Kind `form` carries the chunk's form after the commit, or null when the commit left it empty; kind `rows` carries `[blocks, chunk_row]`, each block `[x, y(, z), row]` with the row's values in column order as bulk strings in their [parameter encoding](../PROTOCOL.md#parameters), null for NULL, or null for a deleted block, and `chunk_row` the chunk columns the same way, or null when unchanged.
 A `progress` push, `[progress, epoch, revision]`, raises the follower's revision.
-The reply is `applied`, or `skipped` when the follower's revision is already at or above the push's.
+The reply is `applied` or `skipped`. A push at or below the follower's applied position is skipped after admission to the follower.
 Every chunk of a push commits at its revision, whole or not at all, and is durable when APPLY answers, in every durability mode.
 After a restart the follower's revision is its last applied commit; progress applied since is not kept.
 A commit applies whatever the follower's `--txn-max-written-chunks`; the follower's `var_max_chunk_bytes` must be at least the primary's.

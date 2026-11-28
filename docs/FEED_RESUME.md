@@ -1,7 +1,7 @@
 # Resume a consumer
 
 You reconnect a consumer and rebuild its state when retained history is unavailable.
-Use a dedicated connection with READ on the table.
+Use a dedicated connection with READ on the table. Creating or dropping a slot requires table ADMIN.
 See [Change feed](CHANGE_FEED.md) for epochs, revisions, and durable slots.
 
 ## Retain changes
@@ -18,25 +18,22 @@ OK
 OK
 ```
 
-Connect using the saved position, if you have one:
+With no application-saved position, let the slot supply its start position:
 
 ```sh
 chunk-cli --uri "$CHUNKDB_URI" watch world --slot consumer
 ```
 
-After applying each fully delivered change, acknowledge its revision through your client API.
+After applying each fully delivered change, acknowledge its revision through your client API. You can also acknowledge progress after applying all preceding changes.
 The CLI acknowledges after printing, which is useful for inspection rather than atomic external processing.
 Persist the applied epoch and revision with your output before acknowledging.
-Reconnect AFTER that position and skip changes you already applied.
+Reconnect AFTER the saved epoch and revision and skip changes you already applied. In the CLI use `--after "$epoch:$revision"`.
 
 ## Rebuild after resync
 
-1. Keep consuming the stream while a second connection reads DESCRIBE and the required GET AREA.
-2. For a larger table, use SCAN CHUNKS followed by GET CHUNK.
-3. Replace the scanned state, including blocks or chunks that have disappeared.
-4. Save the resync position with that state.
-
-5. Apply later changes to a chunk only when their revision exceeds the chunk version you read.
+1. Keep consuming and buffering the stream after resync. On a second connection, read DESCRIBE and fetch the area with GET AREA, or page through a larger table with SCAN CHUNKS WITH DATA.
+2. Replace the scanned state, removing blocks or chunks absent from the replacement. Keep each returned chunk version.
+3. Replay buffered events in order, applying changes to each chunk only above the version read for it. For CHUNKS, use each entry's chunk version. Save the applied feed position with the state before acknowledging it.
 
 To start from a writer's scan, use `SCAN CHUNKS FROM table WITH DATA` and keep the first page's `epoch` and `position`.
 Start WATCH AFTER that position on another connection, buffer its changes, and finish the scan using AFTER coordinates.
@@ -52,10 +49,11 @@ A scan with WHERE follows the same steps; see [Filter a scan](reference/CHUNKS.m
 ## If it fails
 
 - `resync`: rebuild; an old epoch, restart, expired ordinary history, or overflow can make resume unavailable.
-- `SLOT_LOST`: rebuild state, drop the lost slot, and recreate it before consuming new changes.
+- `SLOT_LOST`: rebuild state and recreate the slot before consuming new changes. Drop any existing lost slot first.
 - `SLOT_BUSY`: close the slot's other watcher.
 - `BUSY`: close another watcher or wait for capacity.
-- `OUT_OF_RANGE`: increase the live output budget before reconnecting.
+- `OUT_OF_RANGE` on a slot watch: increase the table's `feed_buffer_bytes` if an event cannot fit.
+- `TIMEOUT reason=ack_timeout`: reconnect from the last applied position and acknowledge completed work before the mutation deadline.
 - `INTERNAL`: run RECOVER TABLE on the table or restart the affected writer, then watch again from your saved position; ordinary consumers rebuild their state after resync.
 
 See [Feed statements](reference/FEED.md) for options and acknowledgement rules.

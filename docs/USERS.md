@@ -67,7 +67,7 @@ REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and 
 
 | Statement | Required right |
 | --- | --- |
-| GET BLOCK, GET CHUNK, GET AREA, SCAN CHUNKS, AGGREGATE, DESCRIBE, WATCH | READ on the table |
+| GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, WATCH | READ on the table |
 | SHOW TABLE STATS | READ on the table, or MONITOR |
 | WATCH SLOT on a slot another user owns | READ on the table and ADMIN on all tables |
 | SET BLOCK, DELETE BLOCK, SET CHUNK | WRITE on the table |
@@ -81,11 +81,11 @@ REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and 
 | RELOAD TLS, ENABLE FEATURE | ADMIN on all tables |
 | FLUSH WAL | WRITE on at least one table or prefix |
 | SHOW TABLES | None; results include accessible tables only |
-| SHOW SLOTS | None; results include accessible tables only, or every table with MONITOR |
+| SHOW SLOTS | None for an unscoped listing, which includes accessible tables only. SHOW SLOTS ON needs READ on that table. MONITOR can list slots on any table. |
 | SHOW CONNECTIONS | None; results include your own connections, or every connection with MONITOR or ADMIN on all tables |
-| CANCEL, KILL CONNECTION | None for your own connections; ADMIN on all tables for every connection |
-| SHOW MIGRATIONS | None; results include records on tables with ADMIN, and GRANT and REVOKE records with MANAGES USERS; applying users show with MANAGES USERS |
-| ACK | An open slot watch |
+| CANCEL, KILL CONNECTION | None for your own connections. ADMIN on `*` can control any connection. Missing or unauthorized targets return false. |
+| SHOW MIGRATIONS | None. Every step of a returned record must be within your rights. MANAGES USERS also reveals who applied it. |
+| ACK, UNWATCH, WATCH AREA | ACK requires a slot watch, UNWATCH an open watch, and WATCH AREA an open table watch without a slot. |
 | PING | None |
 | User management, SHOW USERS, GRANT, REVOKE | MANAGES USERS |
 | BACKUP TO, BACKUP STREAM | BACKUP, or MANAGES USERS |
@@ -93,7 +93,7 @@ REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and 
 | MIGRATE | The inner statement's rights |
 
 Changing your own password is the exception to the user-management requirement.
-A table with no rights for your user appears absent with NO_TABLE.
+A table with no rights for your user appears absent with NO_TABLE in statements that require an existing table. CREATE TABLE, the destination of RENAME TO, and RESTORE TABLE check the right to use the name and can return PERMISSION_DENIED even when that name is absent.
 Missing rights otherwise produce PERMISSION_DENIED.
 Rights changes affect existing connections immediately.
 An open watch whose user loses READ on its table ends as soon as the change is applied: the server sends NO_TABLE best-effort and closes the connection.
@@ -134,6 +134,6 @@ Failure to obtain operating-system randomness is an error.
 Passwords use exact UTF-8 bytes without normalization.
 The last user with MANAGES USERS cannot lose that permission or be dropped.
 
-`--auth none` disables user authentication and grants every connection all rights.
-Use it only for local development.
+`--auth none` disables user authentication and bypasses rights checks. User management, GRANT, REVOKE and SHOW USERS require `--auth scram` and return INVALID_ARGUMENT without a user registry.
+Use `--auth none` only for local development.
 For a forgotten password, follow [Reset a forgotten password](PASSWORD_RESET.md).

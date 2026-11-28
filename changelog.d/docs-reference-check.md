@@ -1,0 +1,1 @@
+- Align the server guides and CQL references with the shipped grammar, limits, rights, replies, and recovery behavior. (#151)
