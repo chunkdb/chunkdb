@@ -18,8 +18,8 @@ namespace chunkdb {
 
 inline constexpr std::string_view kCatalogRevisionFileName = "chunkdb.catalog";
 inline constexpr std::size_t kCatalogRevisionFileSize = 56U;
-// The first 16 bytes of SHA-256 over the server's feed and slot byte defaults
-// and the user records WATCH CATALOG shows, in name order.
+// The first 16 bytes of SHA-256 over the catalog record shape, the server's
+// feed and slot byte defaults, and the user records WATCH CATALOG shows.
 using CatalogRevisionDigest = std::array<std::uint8_t, 16>;
 
 // `chunkdb.catalog`: the catalog epoch, the last catalog revision and whether

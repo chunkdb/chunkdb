@@ -19,9 +19,12 @@
 
 #include "catalog_feed.hpp"
 #include "change_feed.hpp"
+#include "chunk_store_internal.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "crypto.hpp"
 #include "statement_control.hpp"
+#include "store_manifest.hpp"
 #include "test_utils.hpp"
 
 namespace {
@@ -798,6 +801,53 @@ void TestCatalogDefaultsAcrossStarts() {
     (void)watch(position, false);
 }
 
+void TestCatalogSlotRecordUpgrade() {
+    test::ScopedTempDir dir("chunkdb-catalog-slot-upgrade");
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    {
+        auto catalog = std::make_shared<TableCatalog>(config);
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3").starts_with("%"));
+        assert(engine.Execute(session, "CREATE TABLE realm (n u8) CHUNK 4 x 4") == "+OK\r\n");
+        assert(engine.Execute(session, "CREATE SLOT 'old_slot' ON realm AREA 0 0 TO 1 1") == "+OK\r\n");
+    }
+    auto record = ReadCatalogRevision(dir.path()).value();
+    assert(!record.in_progress);
+    // Simulate a complete position from before slot filter maps included areas.
+    std::vector<std::uint8_t> old_inputs;
+    WriteLe64(old_inputs, config.feed_buffer_bytes);
+    WriteLe64(old_inputs, config.slot_max_bytes);
+    const auto old_digest = crypto::Sha256Of(old_inputs);
+    std::copy_n(old_digest.begin(), record.digest.size(), record.digest.begin());
+    const auto bytes = EncodeCatalogRevision(record);
+    {
+        std::ofstream out(dir.path() / std::string(kCatalogRevisionFileName), std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        assert(out);
+    }
+
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3").starts_with("%"));
+    const auto position = StoreIdHex(record.epoch) + " " + std::to_string(record.revision);
+    assert(engine.Execute(session, "WATCH CATALOG AFTER " + position).starts_with("%2\r\n"));
+    assert(IsResync(NextBytes(*session.catalog_watch)));
+    const auto whole = Parse(NextBytes(*session.catalog_watch));
+    assert(whole.items.at(0).value == "catalog");
+    const auto& events = whole.items.at(5).items;
+    const auto slot = std::find_if(events.begin(), events.end(), [](const Resp& event) {
+        return Field(event, "kind").value == "slot" && Field(event, "name").value == "old_slot";
+    });
+    assert(slot != events.end());
+    const auto& filters = Field(Field(*slot, "data"), "filters");
+    const auto& areas = Field(filters, "areas");
+    assert(areas.type == '*' && areas.items.size() == 1U);
+}
+
 void ArmFailpoint(const char* name) {
 #ifdef _WIN32
     (void)_putenv_s(name, "1");
@@ -939,6 +989,7 @@ int main() {
     TestCancelKeepsNeededMark();
     TestDurableResume();
     TestCatalogDefaultsAcrossStarts();
+    TestCatalogSlotRecordUpgrade();
     TestStatementDuringSubscribeRead();
     TestFailedRecordWrites();
     TestUnreadTableKeepsMark();
