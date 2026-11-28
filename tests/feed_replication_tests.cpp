@@ -6,6 +6,7 @@
 #include <future>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -136,7 +137,10 @@ struct Fixture {
     std::string Run(std::string_view line, std::span<const std::optional<std::string>> arguments = {}) {
         return engine.Execute(session, std::string(line) + "\r\n", arguments);
     }
-    void Ok(std::string_view line) { assert(Run(line) == "+OK\r\n"); }
+    void Ok(std::string_view line) {
+        const auto reply = Run(line);
+        if (reply != "+OK\r\n") throw std::runtime_error("expected OK for " + std::string(line) + ": " + reply);
+    }
 
     test::ScopedTempDir dir;
     std::shared_ptr<TableCatalog> catalog;
@@ -389,7 +393,7 @@ void ResyncsAcrossOrdinaryOnlyHistory() {
 
 void BoundedHistory() {
     Fixture f("chunkdb-replication-budget");
-    f.Ok("CREATE TABLE t (data bytes(2048)) CHUNK 4 x 4");
+    f.Ok("CREATE TABLE t (n u8 DEFAULT 0, data bytes(2048)) CHUNK 4 x 4");
     auto table = f.catalog->Require("t");
     constexpr std::size_t budget = 16U * 1024U;
     auto options = Replication();
@@ -398,9 +402,9 @@ void BoundedHistory() {
     auto current = table->SubscribeFeed(options);
     for (char digit = 'a'; digit < 'i'; ++digit) {
         const std::array<std::optional<std::string>, 1> args{std::string(1024U, digit)};
-        const auto written = f.Run("SET BLOCK 0 0 IN t data = $1", args);
+        const auto revision = Unsigned(Parse(f.Run("SET BLOCK 0 0 IN t data = $1", args)));
         const auto next = feed_test::Next(*current);
-        assert(next->kind == FeedEntry::Kind::kReplication && next->position.revision == Unsigned(Parse(written)));
+        assert(next->kind == FeedEntry::Kind::kReplication && next->position.revision == revision);
         assert(FeedTestAccess::BufferedBytes(*table) <= budget);
     }
     assert(feed_test::Next(*lagging)->kind == FeedEntry::Kind::kResync);
