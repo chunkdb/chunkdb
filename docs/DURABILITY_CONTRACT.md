@@ -21,9 +21,10 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | FLUSH WAL, every mode | All writes acknowledged before its arrival are durable in every table. |
 | Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
 | BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
-| RESTORE TABLE | The restored table is durable and complete under its name, or nothing is published. |
+| RESTORE TABLE, `chunkdb_restore --table` | The restored table is durable and complete under its name, or nothing is published. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
 | ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably; after a crash it has one of the two names. |
+| `chunkdb_admin quarantine` | The chunk's files and their record are synced in the quarantine entry before the WAL, then the image, leave the table; a crash leaves the chunk whole, without its WAL, or gone, and a rerun finishes. |
 
 The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
