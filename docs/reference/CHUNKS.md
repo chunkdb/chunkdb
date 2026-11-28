@@ -128,7 +128,9 @@ selection:
 - SET CHUNK: destination chunk version; the input's version and time do not select the committed identity.
 - GET AREA and GET BLOCKS: populated chunks, including metadata-only chunks unless WHERE or BLOCKS leaves them out, in lexicographic coordinate order.
 - SCAN CHUNKS: `chunks`, `more`, `epoch`, `position`, and `retained_deletion_floor`; with WHERE or BLOCKS, `after` follows `more`.
-- Each scan row contains the active chunk coordinates and producing version, followed by a form or null when WITH DATA is present.
+- Each scan row contains the active chunk coordinates and the version used by IF VERSION, followed by a form or null when WITH DATA is present.
+- For a written chunk in an ordinary table, the returned version is its producing revision or the table's name floor, whichever is higher.
+- For a written chunk in a follower, the returned version is the primary's producing revision.
 - Scan rows ascend by cx, then cy, then cz, within a page and across pages continued AFTER.
 - With WHERE or BLOCKS, continue AFTER the returned `after` while `more` is true, since a page may return no rows.
 - In other scans, continue AFTER the last returned coordinate while `more` is true.
@@ -176,6 +178,7 @@ SHOW TABLE STATS needs READ on the table, or MONITOR.
 `chunks` counts populated chunks, the ones SCAN CHUNKS lists; `loaded_chunks` counts the table's chunks held in the chunk cache.
 `cache_bytes` estimates the memory of loaded chunk objects and their retained payload, presence, text and bytes values and offsets, chunk columns, WAL batch, and write scratch buffers.
 Shared chunk-column state is counted for each loaded chunk that references it.
+The server's cache byte limit uses this estimate at each load and checkpoint, while SHOW TABLE STATS measures the current buffers.
 `history_bytes` counts the chunk states kept for open transactions; `open_transactions` counts the open transactions that have used the table; one that a limit ended no longer counts.
 `files` and `disk_bytes` count the regular files under the table's directory and their sizes, WAL, images, feed archive and index files included.
 Of `disk_bytes`, `image_bytes` and `wal_bytes` count live chunk images and WALs at their canonical coordinate paths.
@@ -215,7 +218,7 @@ LIMIT, AFTER and `max_area_chunks` still count requested chunk positions, not sa
 ## Tombstones
 
 GET CHUNK returns an empty form for a retained tombstone; ordinary areas and scans omit it.
-SCAN SINCE returns its coordinates and producing version so consumers can observe deletion.
+SCAN SINCE selects the tombstone by its stored producing revision and returns its coordinates and the version used by IF VERSION.
 A scan reports current identities rather than every intervening change; use WATCH for an ordered change stream.
 COMPACT TOMBSTONES requires table ADMIN and is unavailable inside transactions or on read-only servers.
 BEFORE n forgets eligible retained tombstones through `min(n - 1, completed_revision)`; zero changes nothing.

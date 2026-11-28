@@ -331,8 +331,8 @@ void WriteFeedSlotRecords(const std::filesystem::path& dir, const FeedSlotRecord
     const auto bytes = SerializeFeedSlotRecords(records);
     // Crash tests stop a slot record change before and after its replace.
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_BEFORE_REPLACE_ONCE")) ExitAbruptly(86);
-    AtomicWrite(dir / kFeedSlotsFileName, bytes, true, true, published, nullptr, true, EnterStatementDecision);
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_AFTER_REPLACE_ONCE")) ExitAbruptly(86);
+    AtomicWrite(dir / kFeedSlotsFileName, bytes, true, true, published, nullptr, true, EnterStatementDecision,
+        "CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_AFTER_REPLACE_ONCE");
 }
 
 }  // namespace chunkdb

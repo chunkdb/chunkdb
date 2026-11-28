@@ -816,8 +816,7 @@ void PersistentPartitions() {
         FeedSlotTestAccess::Sync(*table);
         acked = table->ListFeedSlots().front().durable_watermark;
         assert(acked > start);
-        FeedSlotTestAccess::StageAck(*table, "parts", {slot.position.epoch, acked}, {1U, 3U});
-        assert(FeedSlotTestAccess::FlushAcks(*table, true, std::chrono::steady_clock::now()));
+        assert(FeedSlotTestAccess::StageAndFlushAck(*table, "parts", {slot.position.epoch, acked}, {1U, 3U}));
         const auto slots = table->ListFeedSlots();
         const auto parts = named(slots, "parts");
         assert(parts.position.revision == start && parts.partitions[0].written == start && parts.partitions[2].written == start);

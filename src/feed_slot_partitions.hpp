@@ -51,7 +51,8 @@ namespace chunkdb {
 // `resync` set exactly when a partition has it.
 void SetFeedSlotRecordPosition(FeedSlotRecord& slot, std::uint64_t revision);
 void LowerFeedSlotRecordPositions(FeedSlotRecord& slot, std::uint64_t ceiling);
-void MarkFeedSlotRecordResync(FeedSlotRecord& slot);
+// Marks a healthy slot and every partition. True when any mark changed.
+bool MarkFeedSlotRecordResync(FeedSlotRecord& slot);
 void MarkFeedSlotRecordLost(FeedSlotRecord& slot);
 // Raises the held partitions (empty: all) to `revision` where it is higher,
 // with `clear_resync` also clearing their resync; true when something changed.

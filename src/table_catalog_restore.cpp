@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <sstream>
 #include <utility>
@@ -139,11 +140,19 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         RequireRecoverableOptions(request.name, manifest);
         result.parent_epoch = copy.cut.epoch;
         result.fork_revision = copy.cut.revision;
-        result.files = copy.files.size();
+        auto files = copy.files;
+        if (request.area) {
+            auto selected = SelectRestoredArea(staging, copy.cut, copy.files, *request.area, request.allow_split, request.cancelled);
+            files = std::move(selected.files);
+            result.chunks = selected.chunks;
+            result.split_revisions = std::move(selected.split_revisions);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_AFTER_AREA_ONCE");
+        }
+        result.files = files.size();
         result.bytes = copy.bytes;
         const auto owner = commit_owner_context_ ? std::optional(commit_owner_context_->scope()) : std::nullopt;
         if (owner != directory_manifest->commit_owner) throw std::runtime_error("destination commit owner scope changed");
-        result.epoch = RebindRestoredTable(staging, copy.cut, copy.files, owner, request.cancelled);
+        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled);
         manifest.store_id = result.epoch;
         manifest.commit_owner = owner;
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;
@@ -161,6 +170,13 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         RequireUnusedEpoch(result.epoch);
         undo_fence = PrepareFence(nullptr, request.name, kFenceRestore, result.epoch);
         entry = PrepareServed(request.name);
+        // The copied chunks keep their versions, which may equal versions a
+        // table dropped or renamed away under this name gave: they report the
+        // name floor, recorded in the copy under the catalog's table
+        // operations, which keep the version floor where it is. The copy is
+        // still private, and any store that serves it opens from its manifest.
+        RecordNameFloor(staging);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_AFTER_NAME_FLOOR_ONCE");
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RESTORE_TABLE_PUBLISH_FAIL_ONCE"))
             throw std::runtime_error("injected failure before publishing a restored table");
         // A stop accepted until here leaves nothing restored; after it the
@@ -232,6 +248,7 @@ namespace {
 constexpr const char* kFenceSwapUnknown = "a failed swap could not make its exchange durable";
 constexpr const char* kFenceSwapReopen = "a swap could not open it under its new name";
 constexpr const char* kFenceSwapRefusedReopen = "a refused swap could not reopen it";
+constexpr const char* kFenceNameFloorUnknown = "a name floor replacement could not be made durable";
 constexpr const char* kWatchSwapped = "watched table was swapped; watch it again";
 
 // `path` below `from`, moved below `to`; any other path unchanged.
@@ -250,13 +267,7 @@ std::optional<FeedSlotRecords> RequireSlotResync(const std::filesystem::path& di
     if (!records) return std::nullopt;
     auto marked = *records;
     bool changed = false;
-    for (auto& slot : marked.slots) {
-        // Every partition of a partitioned slot is marked.
-        if (slot.lost || (slot.resync && std::all_of(slot.partitions.begin(), slot.partitions.end(),
-            [](const auto& partition) { return partition.resync; }))) continue;
-        MarkFeedSlotRecordResync(slot);
-        changed = true;
-    }
+    for (auto& slot : marked.slots) changed = MarkFeedSlotRecordResync(slot) || changed;
     if (!changed) return std::nullopt;
     WriteFeedSlotRecords(dir, marked);
     return records;
@@ -303,12 +314,26 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
         if (const char* reason = Table::StoreFenceReason(*stores[i]))
             throw TableFencedError("table '" + names[i] + "' is fenced: " + reason + "; run RECOVER TABLE " + names[i]);
     }
-    // Everything acknowledged becomes durable under the old names first.
-    for (auto& store : stores) store->WalBarrier();
-    const std::array<std::filesystem::path, 2U> dirs{tables[0]->dir_, tables[1]->dir_};
 #ifdef _WIN32
     RequireNoPendingTableSwap(config_.data_dir);
 #endif
+    // Everything acknowledged becomes durable under the old names first.
+    // A failed barrier stops the swap before it publishes a name floor.
+    for (std::size_t i = 0U; i < stores.size(); ++i) {
+        try {
+            stores[i]->WalBarrier();
+        } catch (const WriteOutcomeUnknownError& error) {
+            throw WriteOutcomeUnknownError(error, {tables[i], &tables[i]->name()});
+        }
+    }
+    // An ordinary table must not accept tokens from either old table: the
+    // version floor rises above both clocks durably before the exchange.
+    const auto floor = std::max({version_floor_, stores[0]->VersionClockCeilingForNameMove(),
+        stores[1]->VersionClockCeilingForNameMove()});
+    if (!stores[0]->follower() || !stores[1]->follower()) ChunkStore::RequireWritableNameFloor(floor);
+    RaiseVersionFloor(floor);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_VERSION_FLOOR_ONCE");
+    const std::array<std::filesystem::path, 2U> dirs{tables[0]->dir_, tables[1]->dir_};
     // Made now, so that fencing does not allocate.
     std::array<FenceNode, 2U> fences{PrepareFence(tables[0], names[0], kFenceSwapUnknown),
         PrepareFence(tables[1], names[1], kFenceSwapUnknown)};
@@ -316,9 +341,21 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
         std::make_shared<ChunkStore::UnsyncedArtifacts>(), std::make_shared<ChunkStore::UnsyncedArtifacts>()};
     // Unsynced paths are spelled below each store's own directory.
     const std::array<std::string, 2U> store_dirs{stores[0]->data_dir().string(), stores[1]->data_dir().string()};
-    // A stop accepted until here leaves both tables serving as they were;
-    // after it the statement reports its real outcome.
+    // Carry the fork across the exchange only when this instance proves it
+    // issued no revision after the fork. The persisted ceiling alone cannot
+    // distinguish a clock jump at open from a reservation used for writes.
+    std::array<std::uint64_t, 2U> fork_starts{};
+    for (std::size_t i = 0; i < stores.size(); ++i) {
+        const auto& store = *stores[i];
+        const auto start = store.FeedStartClock(store.version_clock_.load(std::memory_order_seq_cst));
+        if (store.lineage_ && store.lineage_->fork_revision == start - 1U) fork_starts[i] = start;
+    }
+    // Accept a stop before changing either table manifest. Once closed, any
+    // table served again reads its floor from disk even if the exchange fails.
     EnterStatementDecision();
+    std::array<std::atomic<bool>, 2U> sync_failed{};
+    std::array<DurabilitySyncState, 2U> sync_states{
+        DurabilitySyncState(sync_failed[0]), DurabilitySyncState(sync_failed[1])};
     serving.Dismiss();
     for (std::size_t i = 0; i < stores.size(); ++i) {
         stores[i]->HandOverUnsyncedOnClose(unsynced[i]);
@@ -329,6 +366,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
         const auto manifest = ReadOpenableManifest(dirs[name]);
         const auto table_options = DecodeTableOptions(manifest.options);
         auto store = OpenStore(names[name], dirs[name], manifest.geometry, 0U, table_options);
+        if (fork_starts[from] != 0U) store->opened_clock_ = fork_starts[from];
         ChunkStore::UnsyncedArtifacts moved;
         moved.overflow = unsynced[from]->overflow;
         const auto& old_dir = store_dirs[from];
@@ -346,14 +384,25 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     // consumer must resync. The marks are durable before the exchange, so no
     // crash loses them; a crash before it leaves only an extra resync.
     std::array<std::optional<FeedSlotRecords>, 2U> slot_records;
+    std::array<bool, 2U> uncertain_floor{};
     std::error_code exchanged;
     std::exception_ptr failure;
 #ifdef _WIN32
     bool swap_recovery_required = false;
 #endif
     try {
-        for (std::size_t i = 0; i < dirs.size(); ++i)
+        for (const auto& pending : unsynced)
+            if (pending->durability_failed_on_close)
+                throw std::runtime_error("table durability failed during SWAP TABLES; run RECOVER TABLE or restart");
+        for (std::size_t i = 0; i < dirs.size(); ++i) {
+            const ScopedDurabilitySync sync_scope(&sync_states[i]);
+            RecordNameFloor(dirs[i], &uncertain_floor[i]);
+        }
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_NAME_FLOOR_ONCE");
+        for (std::size_t i = 0; i < dirs.size(); ++i) {
+            const ScopedDurabilitySync sync_scope(&sync_states[i]);
             slot_records[i] = RequireSlotResync(dirs[i], tables[i]->store_id(), tables[i]->geometry().dims());
+        }
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_SLOT_MARK_FAIL_ONCE"))
             throw std::runtime_error("injected failure marking swapped slots");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_BEFORE_EXCHANGE_ONCE");
@@ -383,10 +432,22 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     }
 #endif
     if (exchanged || failure) {
-        // Nothing moved: both tables serve again as they were.
+        // Nothing moved. Healthy participants reopen under their old names
+        // with any recorded floors.
         for (std::size_t i = 0; i < stores.size(); ++i) {
+            if (unsynced[i]->durability_failed_on_close) {
+                fences[i].mapped().reason = "its store failed a durability step while closing for swap";
+                FenceTable(*tables[i], options[i], std::move(fences[i]));
+                continue;
+            }
+            if (uncertain_floor[i]) {
+                fences[i].mapped().reason = kFenceNameFloorUnknown;
+                FenceTable(*tables[i], options[i], std::move(fences[i]));
+                continue;
+            }
             if (slot_records[i]) {
                 try {
+                    const ScopedDurabilitySync sync_scope(&sync_states[i]);
                     WriteFeedSlotRecords(dirs[i], *slot_records[i]);
                 } catch (const std::exception& error) {
                     LogMessage(LogLevel::kWarn, LogComponent::kStore,
@@ -394,8 +455,14 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
                         {{"table", names[i]}, {"error", error.what()}});
                 }
             }
+            if (sync_failed[i].load(std::memory_order_acquire)) {
+                fences[i].mapped().reason = "its slot records could not be synced before swapping";
+                FenceTable(*tables[i], options[i], std::move(fences[i]));
+                continue;
+            }
             try {
                 auto store = OpenStore(names[i], dirs[i], tables[i]->geometry().config(), 0U, options[i]);
+                if (fork_starts[i] != 0U) store->opened_clock_ = fork_starts[i];
                 store->AdoptUnsynced(*unsynced[i]);
                 tables[i]->EndExclusive(std::move(store), options[i]);
             } catch (const std::exception& error) {
@@ -414,9 +481,11 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
 #ifndef _WIN32
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_EXCHANGE_ONCE");
     try {
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_SYNC_FAIL_ONCE"))
-            throw std::runtime_error("injected directory sync failure after exchanging tables");
+#ifdef CHUNKDB_FAILPOINTS
+        SyncDirectoryPath(TablesDir(), ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_SYNC_FAIL_ONCE"));
+#else
         SyncDirectoryPath(TablesDir());
+#endif
     } catch (const std::exception& error) {
         // Exchanged now, but a crash could still undo it: neither name serves
         // until a recovery opens what its directory holds.
@@ -508,7 +577,18 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     if (Find(to) != nullptr)
         throw TableExistsError("table '" + to + "' already exists; use another name, or DROP TABLE " + to + " first");
     // Everything acknowledged becomes durable under the old name first.
-    store->WalBarrier();
+    try {
+        store->WalBarrier();
+    } catch (const WriteOutcomeUnknownError& error) {
+        throw WriteOutcomeUnknownError(error, {table, &table->name()});
+    }
+    // As DROP TABLE: a table created later under the old name must not issue
+    // this table's tokens, and an ordinary table taking the new name must
+    // not issue those of a table dropped under it.
+    const auto floor = std::max(version_floor_, store->VersionClockCeilingForNameMove());
+    if (!store->follower()) ChunkStore::RequireWritableNameFloor(floor);
+    RaiseVersionFloor(floor);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_AFTER_VERSION_FLOOR_ONCE");
     const std::filesystem::path old_dir = table->dir_;
     const std::filesystem::path new_dir = TablesDir() / to;
     // Made now, so that fencing and publishing do not allocate.
@@ -516,9 +596,10 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     auto old_fence = PrepareFence(table, from, kFenceRenameRefusedReopen);
     auto entry = PrepareServed(to);
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
+    std::atomic<bool> name_floor_sync_failed{false};
+    DurabilitySyncState name_floor_sync_state(name_floor_sync_failed);
     const std::string store_dir = store->data_dir().string();
-    // A stop accepted until here leaves the table serving under its name;
-    // after it the statement reports its real outcome.
+    // Accept a stop before changing the grants or the table manifest.
     EnterStatementDecision();
     // The grants move first: a crash from here leaves them on both names,
     // never on neither. A failure here still serves the table unchanged.
@@ -544,12 +625,35 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     serving.Dismiss();
     store->HandOverUnsyncedOnClose(unsynced);
     store.reset();
-    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_BEFORE_RENAME_ONCE");
-    const auto moved = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_TABLE_MOVE_FAIL_ONCE")
-        ? std::make_error_code(std::errc::io_error) : MoveDirectoryNoReplace(old_dir, new_dir);
-    if (moved) {
-        // Nothing moved: the table serves again under its name.
+    if (unsynced->durability_failed_on_close) {
+        old_fence.mapped().reason = "its store failed a durability step while closing for rename";
+        FenceTable(*table, options, std::move(old_fence));
         if (users) take_back_grants();
+        throw std::runtime_error("table durability failed during ALTER TABLE RENAME TO; run RECOVER TABLE or restart");
+    }
+    bool uncertain_floor = false;
+    std::error_code moved;
+    std::exception_ptr failure;
+    try {
+        {
+            const ScopedDurabilitySync sync_scope(&name_floor_sync_state);
+            RecordNameFloor(old_dir, &uncertain_floor);
+        }
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_AFTER_NAME_FLOOR_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_BEFORE_RENAME_ONCE");
+        moved = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_TABLE_MOVE_FAIL_ONCE")
+            ? std::make_error_code(std::errc::io_error) : MoveDirectoryNoReplace(old_dir, new_dir);
+    } catch (const std::exception&) {
+        failure = std::current_exception();
+    }
+    if (moved || failure) {
+        // Nothing moved. The old name reopens with any recorded floor.
+        if (users) take_back_grants();
+        if (uncertain_floor || name_floor_sync_failed.load(std::memory_order_acquire)) {
+            old_fence.mapped().reason = kFenceNameFloorUnknown;
+            FenceTable(*table, options, std::move(old_fence));
+            std::rethrow_exception(failure);
+        }
         try {
             auto reopened = OpenStore(from, old_dir, table->geometry().config(), 0U, options);
             reopened->AdoptUnsynced(*unsynced);
@@ -560,6 +664,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
                 {{"table", from}, {"error", error.what()}});
             FenceTable(*table, options, std::move(old_fence));
         }
+        if (failure) std::rethrow_exception(failure);
         if (moved == std::errc::file_exists)
             throw TableExistsError("cannot rename table '" + from + "': " + new_dir.string() +
                 " exists but is not a table this server opened");
@@ -567,9 +672,11 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_AFTER_RENAME_ONCE");
     try {
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_TABLE_SYNC_FAIL_ONCE"))
-            throw std::runtime_error("injected directory sync failure after renaming a table");
+#ifdef CHUNKDB_FAILPOINTS
+        SyncDirectoryPath(TablesDir(), ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_TABLE_SYNC_FAIL_ONCE"));
+#else
         SyncDirectoryPath(TablesDir());
+#endif
     } catch (const std::exception& error) {
         // Renamed now, but a crash could still undo it: as after a failed
         // swap, neither name serves until a recovery opens what its

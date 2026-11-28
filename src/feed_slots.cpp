@@ -8,6 +8,7 @@
 
 #include "change_feed.hpp"
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
@@ -142,6 +143,22 @@ void FeedSlotTestAccess::StageAck(Table& table, std::string_view name, FeedPosit
     auto lease = table.Acquire();
     if (!lease) throw TableNotFoundError("table was dropped");
     lease->store().feed_slots_->StageAck(name, position, partitions);
+}
+bool FeedSlotTestAccess::StageAndFlushAck(Table& table, std::string_view name, FeedPosition position,
+    const std::vector<std::uint16_t>& partitions) {
+    // Exclusive table admission joins the slot worker and drains other leases.
+    auto store = table.BeginExclusive();
+    if (!store) throw TableNotFoundError("table was dropped");
+    bool flushed;
+    try {
+        store->feed_slots_->StageAck(name, position, partitions);
+        flushed = store->feed_slots_->FlushAcks(true, std::chrono::steady_clock::now());
+    } catch (...) {
+        table.EndExclusive(std::move(store), table.options_);
+        throw;
+    }
+    table.EndExclusive(std::move(store), table.options_);
+    return flushed;
 }
 bool FeedSlotTestAccess::FlushAcks(Table& table, bool force, std::chrono::steady_clock::time_point now) {
     auto lease = table.Acquire();
@@ -332,6 +349,8 @@ void FeedSlots::Run() {
     }
 }
 void FeedSlots::Persist(FeedSlotRecords next) {
+    store_.ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
     next.filter_format = next.filter_format || std::any_of(next.slots.begin(), next.slots.end(),
         [](const auto& slot) { return !slot.filters.empty() || slot.schema_filter_lost; });
     next.partition_format = next.partition_format || std::any_of(next.slots.begin(), next.slots.end(),
@@ -405,7 +424,7 @@ void FeedSlots::Drop(std::string_view name, bool if_exists) {
     }
     next.slots.erase(it);
     Persist(std::move(next));
-    acknowledgements_->Erase(std::string(name));
+    acknowledgements_->Erase(name);
 }
 std::string FeedSlots::BindOwner(std::string_view name, std::string user,
     const std::function<void(std::string_view)>& authorize_owner) {
@@ -534,15 +553,30 @@ std::vector<std::uint64_t> FeedSlots::RetainedBytes(const std::vector<std::uint6
     }
     return result;
 }
-std::vector<FeedSlot> FeedSlots::List(bool include_lost) const {
+std::vector<FeedSlot> FeedSlots::List(bool include_lost, std::string_view prefix,
+    const std::function<void(std::size_t)>& reserve) const {
     std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
     std::lock_guard lock(mutex_);
+    const auto matches = [&](const auto& slot) { return (!slot.lost || include_lost) && slot.name.starts_with(prefix); };
+    if (reserve) {
+        // Cover the listing snapshot, holders, and RESP output including
+        // buffer growth. The record codec bounds counts, so one table fits
+        // these sums even on a 32-bit size_t.
+        std::size_t bytes = 0U;
+        for (const auto& slot : records_.slots) {
+            if (!matches(slot)) continue;
+            const auto columns = slot.filters.column_ids ? slot.filters.column_ids->size() : 0U;
+            bytes += 4096U + 512U * FeedSlotPartitionCount(slot.partitions) +
+                512U * slot.filters.areas.size() + 384U * columns;
+        }
+        reserve(bytes);
+    }
     std::vector<std::uint64_t> positions;
-    for (const auto& slot : records_.slots) if (!slot.lost || include_lost) positions.push_back(slot.written);
+    for (const auto& slot : records_.slots) if (matches(slot)) positions.push_back(slot.written);
     const auto retained = positions.empty() ? positions : RetainedBytes(positions);
     std::vector<FeedSlot> result;
     for (const auto& slot : records_.slots) {
-        if (slot.lost && !include_lost) continue;
+        if (!matches(slot)) continue;
         result.push_back({slot.name, {records_.epoch, slot.written}, records_.durable_watermark, retained[result.size()], slot.lost, slot.filters, slot.schema_filter_lost, slot.owner});
         result.back().resync = slot.resync;
         result.back().partitions = slot.partitions;
@@ -654,6 +688,8 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     };
     const auto began = now();
     std::unique_lock barrier_lock(store_.wal_barrier_mutex_);
+    store_.ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforeFlush, completed);
     std::vector<std::shared_ptr<ChunkStore::LargeChunk>> large_chunks;
     {
@@ -723,7 +759,8 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterDrain, completed);
         timing.files += store_.SyncUnsynced(drained);
     } catch (const std::exception&) {
-        store_.RestoreUnsynced(std::move(drained));
+        if (!store_.durability_poisoned_.load(std::memory_order_acquire))
+            store_.RestoreUnsynced(std::move(drained));
         throw;
     }
     synced_ = true;
@@ -743,6 +780,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
 }
 void FeedSlots::Retain() {
     store_.ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
     std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
     std::lock_guard lock(mutex_);
     auto next = records_;

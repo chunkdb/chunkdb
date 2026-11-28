@@ -1263,6 +1263,89 @@ void FirstAttachOwner(bool tls) {
     Error(other.Command("WATCH t SLOT 'legacy'"), "PERMISSION_DENIED");
 }
 
+void WatchAdmissionPrecedesSlotChanges(bool tls) {
+    Harness harness(tls, true, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 60000ms, 0ms, {}, 1U);
+    auto admin = harness.Connect(); Create(*admin);
+    const auto table = harness.catalog->Require("t");
+    (void)table->CreateFeedSlot("workers", false, {}, std::nullopt, false, 2U);
+    const std::array<std::uint8_t, 16> salt{};
+    const auto verifier = scram::FormatVerifier(test::PrepareLoginVerifier("pw", salt, scram::kMinIterations));
+    for (const auto* user : {"first", "second"}) {
+        admin->Ok(std::string("CREATE USER ") + user + " VERIFIER '" + verifier + "'");
+        admin->Ok(std::string("GRANT READ ON t TO ") + user);
+    }
+    auto ordinary = harness.Connect(); (void)Start(ordinary->Command("WATCH t"));
+    Client first(harness.port, tls); first.Login("first", "pw");
+    Error(first.Command("WATCH t SLOT 'workers' PARTITION 0"), "BUSY");
+    const auto slots = admin->Command("SHOW SLOTS ON t");
+    assert(Field(Slot(slots, "t", "workers"), "owner").type == '_');
+    Unwatch(*ordinary);
+    assert(ordinary->Command("PING").value == "PONG"); // Its capacity has returned to the pool.
+    Client second(harness.port, tls); second.Login("second", "pw");
+    (void)Start(second.Command("WATCH t SLOT 'workers' PARTITION 0"));
+    Error(admin->Command("WATCH t SLOT 'workers' PARTITION 0 TAKEOVER"), "BUSY");
+    Unwatch(second); // The refused takeover left the original socket attached.
+}
+
+void ShutdownBeforeSlotOwnerBind(bool tls) {
+    struct Schedule final : CommandEngineTestHook, FeedDeliveryTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool binding = false, joined = false, released = false, finished = false;
+        void Run(CommandEngineTestHook::Point point, std::string_view) override {
+            if (point != CommandEngineTestHook::Point::kBeforeSlotOwnerBind) return;
+            std::unique_lock lock(mutex);
+            binding = true; changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
+        void Run(FeedDeliveryTestHook::Point point, std::size_t) override {
+            std::lock_guard lock(mutex);
+            if (point == FeedDeliveryTestHook::Point::kAfterCatchUpJoin) joined = true;
+            if (point == FeedDeliveryTestHook::Point::kAfterSlotFinish) finished = true;
+            changed.notify_all();
+        }
+        void Wait(bool& flag) {
+            std::unique_lock lock(mutex);
+            if (!changed.wait_for(lock, 10s, [&] { return flag; })) throw std::runtime_error("slot bind shutdown hook timed out");
+        }
+        void Release() {
+            std::lock_guard lock(mutex);
+            released = true; changed.notify_all();
+        }
+    } schedule;
+    Harness harness(tls, true);
+    auto admin = harness.Connect(); Create(*admin);
+    const auto table = harness.catalog->Require("t");
+    (void)table->CreateFeedSlot("workers", false, {}, std::nullopt, false, 2U);
+    harness.engine().SetHookForTests(&schedule);
+    FeedDeliveryTestAccess::SetHook(harness.server(), &schedule);
+    Cleanup release([&] { schedule.Release(); harness.engine().SetHookForTests(nullptr); });
+    admin->Line("WATCH t SLOT 'workers' PARTITION 0");
+    schedule.Wait(schedule.binding);
+    harness.server().Stop();
+    schedule.Wait(schedule.joined);
+    { std::lock_guard lock(schedule.mutex); assert(!schedule.finished); }
+    schedule.Release();
+    harness.Restart();
+    for (const auto& slot : table->ListFeedSlots()) assert(!slot.attached);
+}
+
+void SlotListingReservesReply(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+    for (unsigned i = 0; i < 8U; ++i)
+        writer->Ok("CREATE SLOT 'workers_" + std::to_string(i) + "' ON t PARTITIONS 256");
+    auto credit = FeedDeliveryTestAccess::ReserveReplyCredit(harness.server(), 2147483648ULL - 1048576U);
+    assert(credit);
+    const auto refused = writer->Command("SHOW SLOTS");
+    Error(refused, "BUSY");
+    assert(refused.value.find("reason=reply_budget") != std::string::npos);
+    assert(writer->Command("SHOW SLOTS ON t PREFIX 'workers_0'").items.size() == 1U);
+    credit.reset();
+    assert(writer->Command("SHOW SLOTS").items.size() == 8U);
+}
+
 void ArchiveHandover(bool tls) {
     // Fit the two-chunk transaction's raw state; the separate held-lease test
     // forces a witnessed reset with a 4096-byte single-chunk feed.
@@ -3535,6 +3618,9 @@ int main(int argc, char** argv) {
         run("partition-holder-details", PartitionHolderDetails);
         run("migration-unit-drop-partitioned-slot", UnitDropsPartitionedSlot);
         run("partition-messages", PartitionMessages);
+        run("watch-admission-precedes-slot-changes", WatchAdmissionPrecedesSlotChanges);
+        run("shutdown-before-slot-owner-bind", ShutdownBeforeSlotOwnerBind);
+        run("slot-listing-reserves-reply", SlotListingReservesReply);
         std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " slot protocol groups passed\n";
     }
     if (total == 0U) { std::cerr << "no matching test group\n"; return 2; }

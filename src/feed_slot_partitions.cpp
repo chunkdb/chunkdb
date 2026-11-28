@@ -1,6 +1,7 @@
 #include "feed_slot_partitions.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -94,21 +95,30 @@ std::shared_ptr<const FeedEntry> PartitionFeedEntry(const std::shared_ptr<const 
     const auto revision = entry->position.revision;
     const auto keep = [&](const ChunkCoord& chunk) { return FeedSlotPartitionIncludes(floors, chunk, revision); };
     const bool owns_message = !entry->messages.empty() && entry->message_chunk && keep(*entry->message_chunk);
-    const auto has_data = [&](const FeedEntry& selected) {
-        if (chunks || selected.kind == FeedEntry::Kind::kChunks) return !selected.chunk_forms.empty();
-        return !selected.blocks.empty() || !selected.chunk_changes.empty();
-    };
-    const bool all = std::all_of(entry->blocks.begin(), entry->blocks.end(), [&](const auto& block) { return keep(block.chunk); }) &&
-        std::all_of(entry->chunk_changes.begin(), entry->chunk_changes.end(), [&](const auto& change) { return keep(change.chunk); }) &&
-        std::all_of(entry->chunk_forms.begin(), entry->chunk_forms.end(), [&](const auto& form) { return keep(form.chunk); });
-    if (all) return has_data(*entry) || owns_message ? entry : nullptr;
-    auto kept = std::make_shared<FeedEntry>(*entry);
-    kept->protocol_frame.reset();
-    std::erase_if(kept->blocks, [&](const auto& block) { return !keep(block.chunk); });
-    std::erase_if(kept->chunk_changes, [&](const auto& change) { return !keep(change.chunk); });
-    std::erase_if(kept->chunk_forms, [&](const auto& form) { return !keep(form.chunk); });
-    if (has_data(*kept) || owns_message) return kept;
-    return nullptr;
+    const auto selected = [&](const auto& item) { return keep(item.chunk); };
+    const bool forms = chunks || entry->kind == FeedEntry::Kind::kChunks;
+    const auto any = [&](const auto& items) { return std::any_of(items.begin(), items.end(), selected); };
+    if (!owns_message && !(forms ? any(entry->chunk_forms) : any(entry->blocks) || any(entry->chunk_changes)))
+        return nullptr;
+    const auto all = [&](const auto& items) { return std::all_of(items.begin(), items.end(), selected); };
+    if (all(entry->blocks) && all(entry->chunk_changes) && all(entry->chunk_forms)) return entry;
+
+    auto kept = std::make_shared<FeedEntry>();
+    kept->kind = entry->kind;
+    kept->position = entry->position;
+    kept->commit_time_ms = entry->commit_time_ms;
+    kept->user = entry->user;
+    kept->schema_version = entry->schema_version;
+    kept->chunk_forms_complete = entry->chunk_forms_complete;
+    kept->columns = entry->columns;
+    kept->dims = entry->dims;
+    kept->chunk_columns = entry->chunk_columns;
+    kept->messages = entry->messages;
+    kept->message_chunk = entry->message_chunk;
+    std::copy_if(entry->blocks.begin(), entry->blocks.end(), std::back_inserter(kept->blocks), selected);
+    std::copy_if(entry->chunk_changes.begin(), entry->chunk_changes.end(), std::back_inserter(kept->chunk_changes), selected);
+    std::copy_if(entry->chunk_forms.begin(), entry->chunk_forms.end(), std::back_inserter(kept->chunk_forms), selected);
+    return kept;
 }
 
 void SetFeedSlotRecordPosition(FeedSlotRecord& slot, std::uint64_t revision) {
@@ -122,9 +132,15 @@ void LowerFeedSlotRecordPositions(FeedSlotRecord& slot, std::uint64_t ceiling) {
     Summarize(slot);
 }
 
-void MarkFeedSlotRecordResync(FeedSlotRecord& slot) {
+bool MarkFeedSlotRecordResync(FeedSlotRecord& slot) {
+    if (slot.lost) return false;
+    bool changed = !slot.resync;
     slot.resync = true;
-    for (auto& partition : slot.partitions) partition.resync = true;
+    for (auto& partition : slot.partitions) {
+        changed = changed || !partition.resync;
+        partition.resync = true;
+    }
+    return changed;
 }
 
 void MarkFeedSlotRecordLost(FeedSlotRecord& slot) {

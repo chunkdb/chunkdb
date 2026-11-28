@@ -279,9 +279,8 @@ int PartitionCrash(const std::filesystem::path& path, const char* point, std::st
         return 3;
     }
     const auto slot = table->ListFeedSlots().front();
-    FeedSlotTestAccess::StageAck(*table, "parts", {slot.position.epoch, slot.durable_watermark}, {1U, 3U});
     txn_test::ScopedEnv armed(point, "1");
-    (void)FeedSlotTestAccess::FlushAcks(*table, true, std::chrono::steady_clock::now());
+    (void)FeedSlotTestAccess::StageAndFlushAck(*table, "parts", {slot.position.epoch, slot.durable_watermark}, {1U, 3U});
     return 3;
 }
 

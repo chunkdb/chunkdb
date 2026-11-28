@@ -31,6 +31,8 @@ struct FeedSlotTestAccess {
     static void Retain(Table& table);
     static void SetHook(Table& table, FeedSlotTestHook* hook);
     static void StageAck(Table& table, std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
+    static bool StageAndFlushAck(Table& table, std::string_view name, FeedPosition position,
+        const std::vector<std::uint16_t>& partitions);
     static bool FlushAcks(Table& table, bool force, std::chrono::steady_clock::time_point now);
 };
 
@@ -38,13 +40,13 @@ struct FeedSlotTestAccess {
 // records mutex protects it; replacement drains leases and stops that manager.
 struct FeedSlotAckState {
     // Slots without partitions, by name.
-    std::map<std::string, std::uint64_t> pending;
+    std::map<std::string, std::uint64_t, std::less<>> pending;
     // Partitioned slots, by name and partition.
     std::map<std::pair<std::string, std::uint16_t>, std::uint64_t> partition_pending;
     std::chrono::steady_clock::time_point flushed = std::chrono::steady_clock::now();
     [[nodiscard]] bool empty() const noexcept { return pending.empty() && partition_pending.empty(); }
-    void Erase(const std::string& name) {
-        pending.erase(name);
+    void Erase(std::string_view name) noexcept {
+        if (const auto found = pending.find(name); found != pending.end()) pending.erase(found);
         std::erase_if(partition_pending, [&](const auto& item) { return item.first.first == name; });
     }
 };
@@ -77,7 +79,8 @@ class FeedSlots {
     // For the given partitions of a partitioned slot; empty for all of them.
     void StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
     bool FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-    [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false) const;
+    [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false, std::string_view prefix = {},
+        const std::function<void(std::size_t)>& reserve = {}) const;
     [[nodiscard]] FeedSlot Get(std::string_view name) const;
     // Slots, lost ones included.
     [[nodiscard]] std::size_t size() const;
