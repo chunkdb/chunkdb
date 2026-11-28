@@ -776,6 +776,7 @@ Restore removes the backup marker and publishes the destination with its incompl
 ### Backup stream file
 
 The file is the concatenation of the nonempty [BACKUP STREAM bulk payloads](PROTOCOL.md#backup-stream), in order. Integers are little-endian.
+The file begins only after a successful BACKUP STREAM start reply. A [connection-closing reply](PROTOCOL.md#connection-closing-replies) sent at admission is a protocol error frame outside the file.
 
 1. Header `CKST`, version `1:u16`, reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`, file count `u32`.
 2. One descriptor per table. Name length `u32`, name bytes, epoch (16 bytes), completed revision cut `u64`.

@@ -2359,6 +2359,9 @@ void TestMonitorListsConnectionsWithoutControl() {
     assert(mon.ReadReply() == "%1\r\n$6\r\nkilled\r\n#f\r\n");
     bot.SendLine("PING");
     assert(bot.ReadLine() == "+PONG\r\n");
+    bot.SendBytes("KILL CONNECTION " + std::to_string(bot_id) + "\r\nPING\r\n");
+    assert(bot.ReadReply() == "%2\r\n$6\r\nkilled\r\n#t\r\n$6\r\nreason\r\n$9\r\nself_kill\r\n");
+    assert(bot.WaitForClose(std::chrono::seconds(5)));
 }
 
 class ShutdownPublicationHook : public RateQueueHook {
@@ -3351,11 +3354,11 @@ void TestProtocolOneClientIsRefused() {
          {"PING", "INFO", "HELLO 1", "HELLO 2", "HELLO 2 AUTH secret", "HELLO 4 AUTH secret"}) {
         RawClient client("127.0.0.1", harness.port);
         client.SendLine(first);
-        assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+        assert(client.ReadLine() == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
         assert(client.WaitForClose(std::chrono::seconds(5)));
     }
     // AUTH <token> of protocol 2 now reads as an AUTH without HELLO 3 USER.
-    const std::string stray_auth = "-ERR PROTOCOL reason=protocol AUTH follows HELLO 3 USER <name> $1\r\n";
+    const std::string stray_auth = "-ERR PROTOCOL reason=auth_without_hello AUTH follows HELLO 3 USER <name> $1\r\n";
     {
         RawClient client("127.0.0.1", harness.port);
         client.SendLine("AUTH secret");
@@ -3375,6 +3378,9 @@ void TestProtocolOneClientIsRefused() {
     client.SendLine("HELLO 3");
     assert(client.ReadLine().rfind("-ERR PROTOCOL reason=protocol HELLO was already sent", 0) == 0);
     client.SendLine("PING");
+    assert(client.ReadLine() == "+PONG\r\n");
+    client.SendBytes("HELLO 3 WITH client_name=$1\r\n" + Frame("duplicate") + "PING\r\n");
+    assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol HELLO was already sent on this connection\r\n");
     assert(client.ReadLine() == "+PONG\r\n");
 }
 
@@ -3529,14 +3535,14 @@ void TestChunkPutWritesAndFraming() {
     assert(chunk_absent(3));
 
     // A frame not followed by an empty line desynchronizes the stream, so
-    // the server answers BAD_REQUEST and closes.
+    // the server answers PROTOCOL and closes.
     {
         RawClient bad_terminator("127.0.0.1", harness.port);
         bad_terminator.Hello();
         const std::string form = ChunkFormOf(full_presence, payload);
         bad_terminator.SendBytes(
             "SET CHUNK 3 0 IN default $1\r\n$" + std::to_string(form.size()) + "\r\n" + form + "XX\r\n");
-        assert(bad_terminator.ReadLine() == "-ERR PROTOCOL reason=protocol a parameter must be followed by an empty line\r\n");
+        assert(bad_terminator.ReadLine() == "-ERR PROTOCOL reason=parameter_framing a parameter must be followed by an empty line\r\n");
         assert(bad_terminator.WaitForClose(std::chrono::seconds(5)));
     }
 
@@ -3548,7 +3554,7 @@ void TestChunkPutWritesAndFraming() {
         oversize.SendBytes("SET CHUNK 3 0 IN default $1\r\n$" + std::to_string(frame_limit + 1) + "\r\n");
         assert(
             oversize.ReadLine() ==
-            "-ERR PROTOCOL reason=protocol $1 is longer than its column holds (" + std::to_string(frame_limit) + " bytes)\r\n");
+            "-ERR PROTOCOL reason=parameter_frame_limit $1 is longer than its column holds (" + std::to_string(frame_limit) + " bytes)\r\n");
         assert(oversize.WaitForClose(std::chrono::seconds(5)));
     }
     // Frame headers that cannot be framed (unparsable length) are refused
@@ -3557,7 +3563,7 @@ void TestChunkPutWritesAndFraming() {
         RawClient bad("127.0.0.1", harness.port);
         bad.Hello();
         bad.SendBytes("SET CHUNK 3 0 IN default $1\r\n" + std::string(header) + "\r\n");
-        assert(bad.ReadLine().rfind("-ERR PROTOCOL reason=protocol expected a parameter frame", 0) == 0);
+        assert(bad.ReadLine().rfind("-ERR PROTOCOL reason=parameter_framing expected a parameter frame", 0) == 0);
         assert(bad.WaitForClose(std::chrono::seconds(5)));
     }
     assert(chunk_absent(3));
@@ -3612,7 +3618,7 @@ void TestParameterFrameSum() {
             // the server did not wait to read it; source-order validation
             // also keeps read_bytes allocation behind this check.
             assert(bounded.ReadLine() ==
-                   "-ERR INVALID_ARGUMENT reason=invalid_argument the parameters of one statement take at most 67117056 bytes together\r\n");
+                   "-ERR INVALID_ARGUMENT reason=statement_parameter_limit the parameters of one statement take at most 67117056 bytes together\r\n");
             assert(bounded.WaitForClose(std::chrono::seconds(5)));
         } else {
             bounded.SendBytes(std::string(final_length, 'y'));
@@ -3717,7 +3723,7 @@ void TestHandshakeIsBounded() {
                 closed = true;
                 break;
             }
-            if (last.rfind("-ERR PROTOCOL reason=protocol HELLO 3 was not completed", 0) == 0) {
+            if (last.rfind("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed", 0) == 0) {
                 closed = client.WaitForClose(std::chrono::seconds(1));
                 break;
             }
@@ -3768,7 +3774,7 @@ void TestHandshakeIsBounded() {
         assert(stalled.ReadLine().rfind("+SCRAM r=", 0) == 0);
         std::string line;
         if (stalled.ReadLineWithin(std::chrono::seconds(3), &line)) {
-            assert(line.rfind("-ERR PROTOCOL reason=protocol HELLO 3 was not completed", 0) == 0);
+            assert(line.rfind("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed", 0) == 0);
         }
         assert(stalled.WaitForClose(std::chrono::seconds(1)));
         assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(2500));
@@ -3783,7 +3789,7 @@ void TestHelloDeadlineEndsAPartialLine() {
     server_cfg.client_io_timeout_ms = 1000;
     server_cfg.idle_connection_timeout_ms = 10000;
     ServerHarness harness("hello-partial", BaseStoreConfig(), engine_cfg, server_cfg);
-    const std::string refused = "-ERR PROTOCOL reason=protocol HELLO 3 was not completed within the I/O timeout\r\n";
+    const std::string refused = "-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed within the I/O timeout\r\n";
     {
         // The line starts half way to the deadline; a line deadline of its
         // own would end it 500 ms after the HELLO deadline.
@@ -3863,7 +3869,7 @@ void CheckTrickledFramesAreBounded(std::uint16_t port, std::size_t io_timeout_ms
         // A frame that arrives as the server closes turns the close into a
         // reset, which may discard the reply.
         try {
-            assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol HELLO 3 was not completed within the I/O timeout\r\n");
+            assert(client.ReadLine() == "-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed within the I/O timeout\r\n");
         } catch (const std::runtime_error&) {
         }
     }
@@ -3893,7 +3899,7 @@ void CheckTrickledFramesAreBounded(std::uint16_t port, std::size_t io_timeout_ms
         const auto elapsed = Clock::now() - start;
         assert(ended);
         assert(ClosedAtDeadline(elapsed, io_timeout));
-        assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol incomplete parameter frame\r\n");
+        assert(client.ReadLine() == "-ERR PROTOCOL reason=parameter_timeout incomplete parameter frame\r\n");
     }
     {
         // A drained body, like a kept one, arrives whole within the timeout
@@ -3910,7 +3916,7 @@ void CheckTrickledFramesAreBounded(std::uint16_t port, std::size_t io_timeout_ms
         assert(ended);
         assert(ClosedAtDeadline(elapsed, io_timeout));
         try {
-            assert(drained.ReadLine() == "-ERR PROTOCOL reason=protocol incomplete parameter frame\r\n");
+            assert(drained.ReadLine() == "-ERR PROTOCOL reason=parameter_timeout incomplete parameter frame\r\n");
         } catch (const std::runtime_error&) {
         }
     }
@@ -3941,7 +3947,7 @@ void CheckTrickledAuthIsBounded(std::uint16_t port, std::size_t io_timeout_ms) {
     assert(refused);
     assert(ClosedAtDeadline(elapsed, io_timeout));
     try {
-        assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol HELLO 3 was not completed within the I/O timeout\r\n");
+        assert(client.ReadLine() == "-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed within the I/O timeout\r\n");
     } catch (const std::runtime_error&) {
     }
 }
@@ -4007,7 +4013,7 @@ void TestHandshakesPerIpAreLimited() {
         const auto start = Clock::now();
         std::string reply;
         assert(third.ReadLineWithin(std::chrono::milliseconds(2000), &reply));
-        assert(reply == "-ERR BUSY reason=busy too many connections before HELLO from this address\r\n");
+        assert(reply == "-ERR BUSY reason=handshake_limit too many connections before HELLO from this address\r\n");
         assert(Clock::now() - start < std::chrono::milliseconds(1500));
     }
     first.Hello();
@@ -4129,7 +4135,7 @@ void TestChunkPutRequiresHelloBeforePayload() {
     {
         RawClient client("127.0.0.1", harness.port);
         client.SendLine("SET CHUNK 0 0 IN default $1");
-        assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+        assert(client.ReadLine() == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
         assert(client.WaitForClose(std::chrono::seconds(5)));
     }
 
@@ -4344,7 +4350,7 @@ void TestPipelinedBadRequestDisconnectPolicy() {
 
     assert(client.ReadLine() == "+PONG\r\n");
     const std::string response = client.ReadLine();
-    assert(response.rfind("-ERR PROTOCOL", 0) == 0);
+    assert(response == "-ERR PROTOCOL reason=request_line_limit request line exceeds max_line_bytes\r\n");
     assert(client.WaitForClose(std::chrono::seconds(2)));
 }
 
@@ -4362,7 +4368,7 @@ void TestMaxLineOverflowDisconnects() {
 
     client.SendLine("PING " + std::string(80, 'A'));
     const std::string response = client.ReadLine();
-    assert(response.rfind("-ERR PROTOCOL", 0) == 0);
+    assert(response == "-ERR PROTOCOL reason=request_line_limit a request line before login takes at most 32 bytes\r\n");
     assert(client.WaitForClose(std::chrono::seconds(2)));
 }
 
@@ -4396,7 +4402,7 @@ void CheckHelloNegotiation(std::uint16_t port) {
         // One more is refused before any frame is read.
         Client too_many("127.0.0.1", port);
         too_many.SendBytes(HelloWithOptionFrames(13U));
-        assert(too_many.ReadLine() == "-ERR PROTOCOL reason=protocol HELLO takes at most 12 parameters\r\n");
+        assert(too_many.ReadLine() == "-ERR PROTOCOL reason=hello_parameter_limit HELLO takes at most 12 parameters\r\n");
         if constexpr (requires { too_many.WaitForClose(std::chrono::seconds(2)); })
             assert(too_many.WaitForClose(std::chrono::seconds(2)));
         else assert(too_many.WaitForRawClose(std::chrono::seconds(2)));
@@ -4511,7 +4517,7 @@ void TestGrammarIndependentFrames() {
         RawClient excessive("127.0.0.1", harness.port);
         excessive.Hello();
         excessive.SendBytes(request);
-        assert(excessive.ReadLine().rfind("-ERR PROTOCOL", 0U) == 0U);
+        assert(excessive.ReadLine() == "-ERR PROTOCOL reason=parameter_framing unparsed parameter bytes exceed the configured limit\r\n");
         assert(excessive.WaitForClose(std::chrono::seconds(2)));
     }
 }
@@ -4545,7 +4551,7 @@ void TestProtocolThreeFrames() {
     assert(client.ReadLine() == "_\r\n");
 
     client.SendBytes("SET BLOCK 3 1 IN default bits = $1\r\n$2\r\nxx\r\n");
-    assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol $1 is longer than its column holds (1 bytes)\r\n");
+    assert(client.ReadLine() == "-ERR PROTOCOL reason=parameter_frame_limit $1 is longer than its column holds (1 bytes)\r\n");
     assert(client.WaitForClose(std::chrono::seconds(2)));
 }
 
@@ -4560,10 +4566,23 @@ void TestMaxAuthFailuresDisconnects() {
     ServerHarness harness("auth-fail-limit", store_cfg, engine_cfg, server_cfg);
     RawClient client("127.0.0.1", harness.port);
 
-    assert(FailedLoginReply(client, kAdminUser, "no1").rfind("-ERR AUTH_FAILED", 0) == 0);
-    assert(FailedLoginReply(client, kAdminUser, "no2").rfind("-ERR AUTH_FAILED", 0) == 0);
-
+    const std::string message = "invalid user or password; check the user name and password your client sends, "
+        "or reset the password with chunkdb_admin reset-password\r\n";
+    assert(FailedLoginReply(client, kAdminUser, "no1") == "-ERR AUTH_FAILED reason=auth_failed " + message);
+    assert(FailedLoginReply(client, kAdminUser, "no2") ==
+        "-ERR AUTH_FAILED reason=auth_failure_limit login_reason=auth_failed " + message);
     assert(client.WaitForClose(std::chrono::seconds(2)));
+
+    for (const auto malformed : {"HELLO 3 BOGUS\r\n", "HELLO 3 USER admin $1 BOGUS\r\n$0\r\n\r\n"}) {
+        RawClient syntax("127.0.0.1", harness.port);
+        syntax.SendBytes(malformed);
+        const auto first = syntax.ReadLine();
+        const std::string_view prefix = "-ERR SYNTAX reason=syntax ";
+        assert(first.starts_with(prefix));
+        syntax.SendBytes(malformed);
+        assert(syntax.ReadLine() == "-ERR SYNTAX reason=auth_failure_limit login_reason=syntax " + first.substr(prefix.size()));
+        assert(syntax.WaitForClose(std::chrono::seconds(2)));
+    }
 }
 
 // A delivery hook is refused before the server's transports exist, which it
@@ -4912,7 +4931,7 @@ void TestLoginOverTls() {
     assert(client.ReadLine().rfind("-ERR AUTH_REQUIRED", 0) == 0);
     assert(FailedLoginReply(client, kAdminUser, "wrong") == "-ERR AUTH_FAILED reason=auth_failed invalid user or password; check the user name and password your client sends, or reset the password with chunkdb_admin reset-password\r\n");
     client.SendLine("PING");
-    assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+    assert(client.ReadLine() == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
     TlsClient authed("127.0.0.1", harness.port);
     authed.Login();
     authed.SendLine("PING");
@@ -5861,7 +5880,7 @@ void TestStalledLoginsLeaveLoginsAndReads() {
     assert(long_name.ReadLine().starts_with("-ERR INVALID_ARGUMENT reason=option_value option=client_name "));
     RawClient long_line("127.0.0.1", harness.port); long_line.SetReadDeadline(std::chrono::seconds(10));
     long_line.SendBytes("HELLO 3 WITH client_name='" + std::string(8200, 'a') + "'\r\n");
-    assert(long_line.ReadLine().starts_with("-ERR PROTOCOL "));
+    assert(long_line.ReadLine().starts_with("-ERR PROTOCOL reason=request_line_limit "));
     assert(long_line.WaitForClose(std::chrono::seconds(5)));
 }
 
@@ -5945,6 +5964,33 @@ void CheckPayloadCreditWait(bool granted) {
 void TestPayloadCreditWaitIsRefused() { CheckPayloadCreditWait(false); }
 void TestPayloadCreditGrantRestartsFrameDeadline() { CheckPayloadCreditWait(true); }
 
+void TestAggregateInputRefusals() {
+    LoginCreditHook hook;
+    auto config = BaseServerConfig();
+    config.client_io_timeout_ms = 30000U;
+    // One data line reservation fits in the fixed 64 MiB pool.
+    config.max_line_bytes = 40U * 1024U * 1024U;
+    config.max_unparsed_parameter_bytes = std::size_t{2147483649ULL};
+    ServerHarness harness("aggregate-input-refusals", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient holder("127.0.0.1", harness.port); holder.Hello();
+    RawClient refused("127.0.0.1", harness.port); refused.Hello();
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    holder.SendLine("SET BLOCK 0 0 IN default bits = $1");
+    hook.WaitGranted(1U);
+    refused.SendBytes("SET BLOCK 1 0 IN default bits = $1\r\n$-1\r\nPING\r\n");
+    assert(refused.ReadLine() == "-ERR BUSY reason=request_line_budget aggregate request line byte bound reached\r\n");
+    assert(refused.WaitForClose(std::chrono::seconds(5)));
+    holder.SendBytes("$1\r\n\x01\r\n");
+    assert(ReadVersion(holder) != 0U);
+
+    // An invalid parameterized statement needs the configured discard
+    // allowance, which exceeds the whole 2 GiB data input pool here.
+    holder.SendLine("SET BLOCK 0 0 IN missing bits = $1");
+    assert(holder.ReadLine() == "-ERR PROTOCOL reason=aggregate_input_limit request exceeds the aggregate input byte bound\r\n");
+    assert(holder.WaitForClose(std::chrono::seconds(5)));
+}
+
 void TestWideNullableReadHasBoundedReplyAdmission() {
     ServerHarness harness("wide-nullable-reply", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
     RawClient client("127.0.0.1", harness.port); client.SetReadDeadline(std::chrono::seconds(10)); client.Hello();
@@ -5996,6 +6042,10 @@ void TestListingReplyShare() {
     assert(held);
     controller.SendLine("SHOW CONNECTIONS");
     assert(controller.ReadLine().starts_with("-ERR BUSY reason=reply_budget "));
+    RawClient early("127.0.0.1", harness.port); early.SetReadDeadline(std::chrono::seconds(10));
+    early.SendLine("SHOW CONNECTIONS");
+    assert(early.ReadLine() == "-ERR BUSY reason=closing_reply_budget control reply budget is full\r\n");
+    assert(early.WaitForClose(std::chrono::seconds(5)));
     RawClient login("127.0.0.1", harness.port); login.SetReadDeadline(std::chrono::seconds(10));
     login.SendLine("HELLO 3"); (void)ReadHelloReply(login);
     login.SendLine("HELLO 3"); assert(login.ReadLine().starts_with("-ERR PROTOCOL"));
@@ -6736,7 +6786,7 @@ void TestTablesOverProtocol() {
         on_default.SendBytes("$" + std::to_string(long_form.size()) + "\r\n");
         assert(
             on_default.ReadLine() ==
-            "-ERR PROTOCOL reason=protocol $1 is longer than its column holds (" + std::to_string(default_limit) + " bytes)\r\n");
+            "-ERR PROTOCOL reason=parameter_frame_limit $1 is longer than its column holds (" + std::to_string(default_limit) + " bytes)\r\n");
         assert(on_default.WaitForClose(std::chrono::seconds(5)));
     }
 
@@ -6805,14 +6855,14 @@ void TestTableCommandsRequireAuth() {
           "ALTER TABLE default SET checkpoint_updates = 3", "DROP TABLE default"}) {
         RawClient early("127.0.0.1", harness.port);
         early.SendLine(command);
-        assert(early.ReadLine() == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+        assert(early.ReadLine() == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
         assert(early.WaitForClose(std::chrono::seconds(5)));
     }
     RawClient client("127.0.0.1", harness.port);
     client.SendLine("HELLO 3");
     assert(client.ReadLine().rfind("-ERR AUTH_REQUIRED", 0) == 0);
     client.SendLine("SHOW TABLES");
-    assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+    assert(client.ReadLine() == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
     assert(client.WaitForClose(std::chrono::seconds(5)));
     RawClient authed("127.0.0.1", harness.port);
     authed.Login();
@@ -6914,7 +6964,10 @@ template <typename Client> void TestWatchProtocol(bool tls) {
     assert(ReadFeedReply(area) == schema);
     writer.SendLine("DESCRIBE t"); assert(FeedMap(ReadFeedReply(writer), "columns") == FeedMap(schema.items[1], "columns"));
     writer.SendLine("DROP TABLE t"); assert(writer.ReadLine() == "+OK\r\n");
-    assert(whole.ReadLine().rfind("-ERR NO_TABLE", 0) == 0 && area.ReadLine().rfind("-ERR NO_TABLE", 0) == 0);
+    for (auto* watch : {&whole, &area}) {
+        assert(watch->ReadLine() == "-ERR NO_TABLE reason=watch_table_dropped watched table was dropped\r\n");
+        assert(watch->WaitForClose(std::chrono::seconds(5)));
+    }
     // A command other than UNWATCH terminates the stream, after an error.
     writer.SendLine("WATCH default"); assert(!FeedStart(ReadFeedReply(writer)).empty());
     writer.SendLine("PING"); assert(writer.ReadLine().rfind("-ERR PROTOCOL", 0) == 0);
@@ -6955,7 +7008,7 @@ void TestPublishParameterFraming() {
     RawClient oversized("127.0.0.1", harness.port);
     oversized.Hello();
     oversized.SendBytes("DELETE BLOCK 0 0 FROM default PUBLISH 'audit' $1\r\n$" + std::to_string(message_limit + 1U) + "\r\n");
-    assert(oversized.ReadLine().starts_with("-ERR PROTOCOL "));
+    assert(oversized.ReadLine().starts_with("-ERR PROTOCOL reason=parameter_frame_limit "));
     assert(oversized.WaitForClose(std::chrono::seconds(5)));
     writer.SendLine("DELETE BLOCK 0 0 FROM default PUBLISH 'audit' '" + std::string(message_limit + 1U, 'm') + "'");
     assert(writer.ReadLine().starts_with("-ERR SYNTAX "));
@@ -7009,7 +7062,7 @@ template <typename Client> void TestWatchPipelinedLines(bool tls) {
         Client pipelined("127.0.0.1", harness.port); pipelined.SetReadDeadline(std::chrono::seconds(10)); pipelined.Hello();
         pipelined.SendBytes("WATCH default\r\nPING\r\nPING\r\nWATCH default\r\nUNWATCH\r\n");
         assert(!FeedStart(ReadFeedReply(pipelined)).empty());
-        assert(pipelined.ReadLine().rfind("-ERR PROTOCOL", 0) == 0);
+        assert(pipelined.ReadLine() == "-ERR PROTOCOL reason=watch_protocol only UNWATCH, WATCH AREA and a slot's ACK are accepted while watching\r\n");
         assert(pipelined.WaitForClose(std::chrono::seconds(10)));
     }
     // UNWATCH in the same packet ends the watch, and the next line runs as a statement.
@@ -7180,11 +7233,11 @@ void TestWatchCatalogRights() {
 
     // Losing MANAGES USERS ends a watch that shows users.
     admin.SendLine("ALTER USER um NO MANAGES USERS"); assert(admin.ReadLine() == "+OK\r\n");
-    assert(ReadWatchError(um).rfind("ERR PERMISSION_DENIED", 0) == 0);
+    assert(ReadWatchError(um).starts_with("ERR PERMISSION_DENIED reason=watch_access_lost right=MANAGES%20USERS table= "));
     assert(um.WaitForClose(std::chrono::seconds(5)));
     // A dropped user's watch ends.
     admin.SendLine("DROP USER gone"); assert(admin.ReadLine() == "+OK\r\n");
-    assert(ReadWatchError(gone).rfind("ERR AUTH_REQUIRED", 0) == 0);
+    assert(ReadWatchError(gone).starts_with("ERR AUTH_REQUIRED reason=user_dropped "));
     assert(gone.WaitForClose(std::chrono::seconds(5)));
     // The ADMIN watch saw neither user change and goes on.
     admin.SendLine("DROP TABLE rights_t"); assert(admin.ReadLine() == "+OK\r\n");
@@ -7210,7 +7263,16 @@ void TestWatchCatalog() {
     RawClient mon("127.0.0.1", harness.port); mon.SetReadDeadline(std::chrono::seconds(15)); mon.Login("mon", "pw");
     // Re-arm the read windows after the SCRAM setup of every client.
     for (auto* client : {&admin, &reader, &full, &mon}) client->SetReadDeadline(std::chrono::seconds(15));
-    reader.SendLine("WATCH CATALOG"); assert(reader.ReadLine().rfind("-ERR PERMISSION_DENIED", 0) == 0);
+    reader.SendLine("WATCH CATALOG");
+    assert(reader.ReadLine() == "-ERR PERMISSION_DENIED reason=permission_denied right=MONITOR%20or%20ADMIN table=* "
+        "MONITOR or ADMIN on *; ask an administrator to grant this right\r\n");
+    reader.SendLine("SET BLOCK 0 0 IN default bits = b'1000'");
+    assert(reader.ReadLine() == "-ERR PERMISSION_DENIED reason=permission_denied right=WRITE table=default "
+        "WRITE on default; ask an administrator to grant this right\r\n");
+    reader.SendBytes("APPLY $1\r\n$0\r\n\r\nPING\r\n");
+    assert(reader.ReadLine() == "-ERR PERMISSION_DENIED reason=permission_denied right=REPLICATION table= "
+        "REPLICATION; ask an administrator to grant this right\r\n");
+    assert(reader.ReadLine() == "+PONG\r\n");
 
     // ADMIN on * with MANAGES USERS: tables, users and slot owners.
     full.SendLine("WATCH CATALOG");
@@ -7291,7 +7353,7 @@ void TestWatchCatalog() {
 
     // Losing MONITOR ends that watch; the other one receives the user change.
     admin.SendLine("REVOKE MONITOR ON * FROM mon"); assert(admin.ReadLine() == "+OK\r\n");
-    assert(ReadWatchError(mon).rfind("ERR PERMISSION_DENIED", 0) == 0);
+    assert(ReadWatchError(mon).starts_with("ERR PERMISSION_DENIED reason=watch_access_lost right=MONITOR%20or%20ADMIN table=* "));
     assert(mon.WaitForClose(std::chrono::seconds(5)));
     const auto revoke_push = ReadCatalogPush(full);
     const auto* revoked = CatalogEvent(revoke_push, "user", "mon");
@@ -8513,7 +8575,7 @@ void TestDelayedAuthReplyOutlivesHelloDeadline() {
     banned.SetReadDeadline(std::chrono::seconds(5));
     const auto banned_login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
     banned.SendBytes(chunkdb::test::HelloUserBytes(banned_login, kAdminUser));
-    assert(banned.ReadLine().find("temporary auth ban") != std::string::npos);
+    assert(banned.ReadLine().starts_with("-ERR RATE_LIMITED reason=auth_ban retry_after_ms="));
     assert(banned.WaitForClose(std::chrono::seconds(5)));
 }
 
@@ -8727,7 +8789,7 @@ void TestProxyProtocolSourceAddress() {
             busy.SendBytes(ProxyV2Header("203.0.113.1"));
             std::string reply;
             assert(busy.ReadLineWithin(std::chrono::milliseconds(3000), &reply));
-            assert(reply == "-ERR BUSY reason=busy too many connections before HELLO from this address\r\n");
+            assert(reply == "-ERR BUSY reason=handshake_limit too many connections before HELLO from this address\r\n");
         }
         RawClient elsewhere("127.0.0.1", harness.port);
         elsewhere.SendBytes(ProxyV2Header("203.0.113.2"));
@@ -9064,6 +9126,7 @@ int main(int argc, char** argv) {
         run("TestStalledLoginsLeaveLoginsAndReads", TestStalledLoginsLeaveLoginsAndReads);
         run("TestPayloadCreditWaitIsRefused", TestPayloadCreditWaitIsRefused);
         run("TestPayloadCreditGrantRestartsFrameDeadline", TestPayloadCreditGrantRestartsFrameDeadline);
+        run("TestAggregateInputRefusals", TestAggregateInputRefusals);
         run("TestKillIdleTransactionReleasesHistory", [] { TestKillIdleTransactionReleasesHistory<RawClient>(false); });
         run("TestKillDecidedCommitPreservesOutcome", [] { TestKillDecidedCommitPreservesOutcome<RawClient>(false); });
 #ifdef CHUNKDB_WITH_OPENSSL

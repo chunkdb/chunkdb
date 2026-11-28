@@ -513,7 +513,7 @@ void RecordedNamesFollowRights() {
     Error(refused, "PERMISSION_DENIED");
     assert(refused.find("ALTER") == std::string::npos && refused.find("realm") == std::string::npos);
     Reply(as(owner, "MIGRATE 'add_flag' ALTER TABLE own ADD COLUMN other u8 NULL"), refused);
-    Reply(as(owner, "MIGRATE 'create_realm' DROP TABLE own"), "-ERR PERMISSION_DENIED reason=permission_denied migration name 'create_realm' is recorded for a change outside your rights; ask an administrator to grant this right\r\n");
+    Reply(as(owner, "MIGRATE 'create_realm' DROP TABLE own"), "-ERR PERMISSION_DENIED reason=permission_denied right=MIGRATION%20ACCESS table= migration name 'create_realm' is recorded for a change outside your rights; ask an administrator to grant this right\r\n");
     assert(e.catalog->Find("own")->Info().schema.columns.size() == 1U && e.catalog->Migrations().size() == 4U);
     Reply(as(owner, "MIGRATE 'own_flag' ALTER TABLE own ADD COLUMN flag u8 NULL"), "+applied\r\n");
     Reply(as(owner, "MIGRATE 'own_flag' ALTER TABLE own ADD COLUMN flag u8 NULL"), "+skipped\r\n");

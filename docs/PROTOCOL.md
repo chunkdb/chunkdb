@@ -9,16 +9,16 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 
 TCP uses `chunk://`; TLS uses `chunks://` with certificate validation in the client.
 Lines end with LF or CRLF; a line cut off at end of stream is never executed.
-The terminator counts toward `--max-line-bytes` (65536 by default); overflow sends BAD_REQUEST and closes.
-Before authentication a request line and a kept parameter frame each take at most 8192 bytes, or `--max-line-bytes` when smaller: a longer line receives PROTOCOL and closes, and a longer `client_name` value receives `INVALID_ARGUMENT reason=option_value`.
+The terminator counts toward `--max-line-bytes` (65536 by default). An overlong request line receives `PROTOCOL reason=request_line_limit` and closes the connection.
+Before authentication the request line limit is 8192 bytes or `--max-line-bytes`, whichever is smaller. A `client_name` parameter over that bound receives `INVALID_ARGUMENT reason=option_value` if the server can drain it.
 Binary parameter frames do not count toward that line limit.
 A PROXY protocol v2 header and the TLS handshake each have their own `--client-io-timeout-ms`, in that order, before the HELLO deadline starts.
-Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start; later ones receive PROTOCOL and close.
-After authentication, each request line must arrive within `--client-io-timeout-ms` of its first byte, each frame header within it of the end of the line or of the previous frame, and each frame body, kept or drained, within it of the end of its header; a frame that misses its deadline receives `PROTOCOL incomplete parameter frame` and the connection closes.
+Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start. An unfinished greeting receives `PROTOCOL reason=hello_timeout` before the connection closes if the server can send a reply.
+After authentication, each request line must arrive within `--client-io-timeout-ms` of its first byte, each frame header within it of the end of the line or of the previous frame, and each frame body, kept or drained, within it of the end of its header. A frame that misses its deadline receives `PROTOCOL reason=parameter_timeout` before the connection closes.
 Waiting for the server's input credit does not count: a request's frame deadline starts again when the credit is granted, and a wait longer than `--client-io-timeout-ms` receives `BUSY reason=input_budget` and the connection closes.
 Before authentication a request does not wait for input credit: each kept frame is charged the length its header gives when the header arrives, and a frame the server's login input credit cannot hold receives `BUSY reason=input_budget` and the connection closes.
 
-The first line must be HELLO 3; a different version or statement receives PROTOCOL and closes without execution.
+The first line must be HELLO 3. The closing reasons for an unsupported version, an early statement or AUTH without a pending SCRAM exchange are listed under [Connection-closing replies](#connection-closing-replies).
 `HELLO 3` alone is accepted only under `--auth none`; otherwise it receives AUTH_REQUIRED.
 An authenticated exchange uses these grammar forms:
 
@@ -115,7 +115,7 @@ Users control sessions belonging to their current user incarnation; ADMIN on `*`
 Missing, idle, decision-entered and self targets return false.
 An accepted cancellation normally ends that statement with `CANCELLED applied=false` and leaves the connection available for its next request. During a started BACKUP STREAM reply it closes the connection.
 `KILL CONNECTION id` returns `{killed: bool}` and closes the target after any decision-entered statement completes.
-Self-KILL sends its reply before closing.
+An accepted self-KILL adds `reason: "self_kill"` to the reply map before closing.
 KILL closes a pending read-only reply immediately and releases its retained state.
 WATCH has completed its initiating statement, so CANCEL returns false and KILL releases its subscription and slot ownership.
 
@@ -332,7 +332,7 @@ A slot belongs to its owner; another user needs ADMIN on `*` to watch it, see [f
 DROP TABLE ends watches with NO_TABLE; a fenced or recovered table ends them with INTERNAL, and a new WATCH resumes; watches have no idle timeout.
 SWAP TABLES and RENAME TO end watches with INTERNAL `watched table was swapped; watch it again` or `watched table was renamed; watch it again`; watch the table by its name from the saved position.
 On Windows, SWAP TABLES requires the exclusive writer lock and returns `OK` when both names serve the swapped tables durably. An interrupted swap can return INTERNAL and fence both names until RECOVER TABLE or a writer restart.
-Losing READ on the table ends a watch with a best-effort NO_TABLE, as losing ADMIN on `*` ends a watch of a slot its user does not own, and a dropped user with a best-effort `AUTH_REQUIRED reason=user_dropped`; the connection closes either way; see [users](USERS.md#rights).
+Losing READ on the table ends a watch with a best-effort `NO_TABLE reason=watch_access_lost`. The same reply ends a watch of another user's slot after loss of ADMIN on `*`. A dropped user receives a best-effort `AUTH_REQUIRED reason=user_dropped`. See [users](USERS.md#rights).
 See [change feed](CHANGE_FEED.md) for catch-up, resync, retention and consumer recovery.
 
 ## Errors and URIs
@@ -341,15 +341,16 @@ PROTOCOL, AUTH_REQUIRED and AUTH_FAILED describe greeting/authentication failure
 `AUTH_REQUIRED reason=user_dropped` answers a statement on a connection whose user was dropped, and the connection closes.
 UNKNOWN_COMMAND identifies an unavailable statement.
 SYNTAX, INVALID_ARGUMENT and OUT_OF_RANGE describe parsing, validation and response/ledger limits.
-Malformed or unbounded parameter framing receives PROTOCOL and closes the connection.
 INVALID_ARGUMENT also refuses a statement the server configuration rules out, such as a write on a server started with `--read-only`.
-PERMISSION_DENIED identifies the missing right; NO_TABLE also hides tables on which a user has no rights.
+PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the required grant, such as `WRITE` or `MANAGES USERS`. Alternatives use ` or `; combined requirements use ` and ` with parentheses for grouping.
+`table` gives the table name, `*` for a wildcard grant, or an empty value when the check has no specific table scope. `MIGRATION ACCESS` refers to the permissions for a recorded migration and carries an empty `table` to keep its targets private.
+NO_TABLE also hides tables on which a user has no rights.
 
 TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
 Errors contain a code, structured keys, and optional diagnostic text.
 Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII bytes in values.
 Every error includes `reason`; additional keys identify versions, options, publication stages, or retry delays.
-Clients classify errors by code, never diagnostic text, and preserve unknown keys.
+Clients classify errors by code and structured keys and preserve unknown keys.
 
 | Retry class | Codes | Action |
 | --- | --- | --- |
@@ -367,7 +368,8 @@ SLOT_BUSY identifies an attached slot; SLOT_LOST identifies unavailable retained
 `DISK_FULL reason=max_disk_bytes` also leaves the request unapplied and reports `table`, `used` and `limit` when the table's files reach its option.
 `DISK_FULL reason=disk_full` means the file system reported no space and leaves ordinary block and chunk writes and transaction commits unapplied ([durability](DURABILITY_CONTRACT.md#disk-full)).
 A catalog change can report `reason=disk_full` after publication, such as when a rename completes but its directory sync fails, so inspect the catalog state before retrying.
-`reason=schema_filter` identifies a lost stable-ID projection; `reason=retention_limit` identifies retained-history overflow.
+`schema_filter` identifies a lost stable-ID projection, and `retention_limit` identifies retained-history overflow.
+SLOT_LOST reports these values in `reason` when opening a watch or in `slot_reason` when ending an open watch with a known loss cause.
 SHOW SLOTS adds `lost_reason` (null while healthy), a `filters` map, and `owner` (shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner).
 The six keys in the `filters` map are `area`, `areas`, `column_ids`, `columns`, `no_before`, and `chunks`.
 
@@ -384,7 +386,7 @@ OUTCOME_UNKNOWN includes `stage` and requires writer recovery before retrying ([
 An unknown barrier outcome from FLUSH WAL or SWAP TABLES also includes the affected `table`.
 FLUSH WAL waits for all serving tables' barriers and reports an unknown outcome if any occurred, otherwise it reports the first definite error.
 SWAP TABLES stops at its first failed barrier.
-INTERNAL reports other operational failures without exposing internal diagnostics.
+INTERNAL reports operational failures.
 
 ```text
 -ERR SCHEMA_MISMATCH current=2 actual=1 table=world reason=schema_mismatch the chunk was encoded for schema version 1
@@ -400,3 +402,40 @@ Concurrent handoffs receive `SLOT_BUSY reason=takeover_pending`.
 
 An ambiguous durable-slot metadata publication reports `OUTCOME_UNKNOWN stage=slot_records` and fences table writes until recovery.
 Takeover propagates this outcome to the replacement instead of installing a new watch after failed ACK publication.
+
+## Connection-closing replies
+
+A reply with a reason below is terminal. Requests pipelined behind it are not executed.
+An ordinary error can use the same code and leave the connection usable, including PROTOCOL for a repeated HELLO on an authenticated session, BUSY with `reason=reply_budget`, and CANCELLED with `reason=cancelled`.
+
+| Reason | Reply code | When the server closes |
+| --- | --- | --- |
+| `hello_required` | PROTOCOL | A statement arrives before HELLO 3 or HELLO gives an unsupported version. |
+| `auth_without_hello` | PROTOCOL | AUTH arrives without a pending SCRAM exchange. |
+| `hello_parameter_limit` | PROTOCOL | An initial HELLO names more than 12 parameters. |
+| `hello_timeout` | PROTOCOL | The greeting is incomplete at the handshake deadline. |
+| `handshake_limit` | BUSY | A plaintext connection exceeds the per-address limit for concurrent handshakes. |
+| `auth_failure_limit` | The code of the failed login attempt | A failed HELLO or AUTH reaches the connection's failure limit. `login_reason` gives the underlying error reason. |
+| `auth_ban` | RATE_LIMITED | The login source is banned. `retry_after_ms` gives the remaining delay. |
+| `user_dropped` | AUTH_REQUIRED | The session's authenticated user was dropped. This includes an open watch. |
+| `request_line_limit` | PROTOCOL | A request line exceeds its byte limit. |
+| `request_line_budget` | BUSY | The shared data request-line pool cannot admit the line. |
+| `input_budget` | BUSY | Input credit is unavailable at login or is not granted by the wait deadline after login. |
+| `aggregate_input_limit` | PROTOCOL | The request's planned retained and discard sizes exceed the entire applicable input credit pool. |
+| `statement_parameter_limit` | INVALID_ARGUMENT | The sum of declared parameter body lengths exceeds the statement's combined byte limit. |
+| `parameter_frame_limit` | PROTOCOL | A declared parameter body length exceeds the bound for that frame. |
+| `parameter_framing` | PROTOCOL | Parameter framing is invalid, or parameter bytes that would be discarded exceed the configured limit. |
+| `parameter_timeout` | PROTOCOL | A parameter frame misses its input deadline after login. |
+| `closing_reply_budget` | BUSY | The listing reserve is full when sending a control reply that would already close the connection. |
+| `connection_killed` | CANCELLED | A kill stopped the statement before its commit decision and a refusal could be sent. `applied=false`. |
+| `self_kill` | Successful KILL CONNECTION map | The session successfully killed itself. |
+| `backup_stream_pipeline` | INVALID_ARGUMENT | BACKUP STREAM finds another request already buffered before it starts. |
+| `watch_protocol` | PROTOCOL | An open watch receives invalid or disallowed input. |
+| `watch_access_lost` | NO_TABLE, PERMISSION_DENIED | The open watch's authorization is revoked. |
+| `watch_table_dropped` | NO_TABLE | The table of a non-slot watch was dropped. |
+| `watch_feed_failed` | INTERNAL | A table or catalog watch feed fails or a table feed is retired during recovery. |
+| `slot_watch_failed` | INTERNAL, NO_TABLE, OUT_OF_RANGE, OUTCOME_UNKNOWN, SLOT_LOST | An open slot watch fails. `slot_reason` gives the known loss cause and `stage` gives the publication stage when applicable. |
+| `ack_timeout` | TIMEOUT | The oldest outstanding slot mutation reached its ACK deadline. |
+| `slot_takeover` | KILLED | Another connection took over the slot. |
+
+Transport failure, a deadline with no reply to write, and an asynchronous KILL can close a socket without a terminal reply. An already-started reply or stream can also be interrupted. A completed ordinary reply can precede an asynchronous KILL, including the reply of a statement that entered its commit decision.

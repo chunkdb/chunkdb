@@ -289,7 +289,8 @@ std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const Fee
 }
 
 std::string EncodeFeedEntry(const FeedEntry& entry) {
-    if (entry.kind == FeedEntry::Kind::kEnd) return Protocol::Error("NO_TABLE", "watched table was dropped");
+    if (entry.kind == FeedEntry::Kind::kEnd)
+        return Protocol::Error("NO_TABLE", "watched table was dropped", {{"reason", "watch_table_dropped"}});
     if (entry.kind == FeedEntry::Kind::kResync) return EncodeFeedResync(entry.position, std::nullopt);
     if (entry.kind != FeedEntry::Kind::kProgress) ValidateDims(entry.dims);
     std::string out;

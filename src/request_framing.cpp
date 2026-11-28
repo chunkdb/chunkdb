@@ -47,7 +47,7 @@ bool ParameterFrameDecoder::Consume(PendingLineBuffer& pending, std::size_t max_
                 throw std::invalid_argument("unparsed parameter bytes exceed the configured limit");
             if (opaque_) opaque_total_ += *length;
             if (!opaque_ && *length > rules_.limits[frame_])
-                throw std::invalid_argument("$" + std::to_string(frame_ + 1U) +
+                throw ParameterFrameLimitError("$" + std::to_string(frame_ + 1U) +
                     " is longer than its column holds (" + std::to_string(rules_.limits[frame_]) + " bytes)");
             if (*length > rules_.total_limit - total_) {
                 total_exceeded_ = true;

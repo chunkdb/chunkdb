@@ -1474,7 +1474,7 @@ void TerminalErrorBeforeAck(bool tls) {
         schedule.Release();
         const std::string code = drop_table ? "NO_TABLE" : "SLOT_LOST";
         const auto terminal = watch->Read();
-        if (terminal.type != '-' || !terminal.value.starts_with("ERR " + code + " "))
+        if (terminal.type != '-' || !terminal.value.starts_with("ERR " + code + " reason=slot_watch_failed "))
             throw std::runtime_error("terminal ACK expected " + code + ", got " + terminal.value);
         Closed(*watch); // Exactly one terminal error, with no INVALID_ARGUMENT before it.
         if (!drop_table) assert(writer->Command("SHOW SLOTS ON t").items.empty());
@@ -1666,13 +1666,20 @@ void PersistentFilterDelivery(bool tls) {
     assert(new_schema.items[0].value == "schema" && Field(Field(new_schema.items[1], "columns").items[0], "name").value == "renamed");
     assert(Change(NextChange(*watch)) == second);
     watch->Line("ACK " + std::to_string(second)); Unwatch(*watch);
+    auto live = harness.Connect();
+    (void)Start(live->Command("WATCH t SLOT 'filtered'"));
     writer->Ok("ALTER TABLE t DROP COLUMN renamed");
+    auto terminal = live->Read();
+    while (terminal.type == '>') terminal = live->Read();
+    assert(terminal.type == '-' && terminal.value.starts_with("ERR SLOT_LOST reason=slot_watch_failed slot_reason=schema_filter "));
+    Closed(*live);
     const auto lost = writer->Command("SHOW SLOTS ON t");
     const auto& slot = Slot(lost, "t", "filtered");
     assert(Boolean(Field(slot, "lost")) && Field(slot, "lost_reason").value == "schema_filter");
     assert(Field(Field(slot, "filters"), "columns").items[0].type == '_');
     const auto error = watch->Command("WATCH t SLOT 'filtered'"); Error(error, "SLOT_LOST");
     assert(error.value.find("reason=schema_filter") != std::string::npos);
+    assert(watch->Command("PING").value == "PONG");
     const auto applied = writer->Command("MIGRATE 'filtered_create' CREATE SLOT 'migration_slot' ON t COLUMNS n NO BEFORE AREA -1 -1 TO 1 1");
     assert(applied.type == '+' && applied.value == "applied");
     assert(Field(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "migration_slot"), "filters"), "columns").items[0].value == "n");
@@ -2945,7 +2952,8 @@ void FencedWatch(bool tls) {
     const auto revision = Set(*writer, 7); assert(Change(NextChange(*watch)) == revision);
     Fence(*writer);
     const auto failure = watch->Read(); Error(failure, "INTERNAL");
-    assert(failure.value == "ERR INTERNAL reason=internal " + std::string(kMigrationRecoveryRequiredMessage));
+    assert(failure.value == "ERR INTERNAL reason=slot_watch_failed " + std::string(kMigrationRecoveryRequiredMessage));
+    Closed(*watch);
     // A live subscription was destroyed under the fence. The affected stream
     // ends, while the listener and statement workers still answer commands.
     auto observer = harness.Connect();

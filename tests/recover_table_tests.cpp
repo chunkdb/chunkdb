@@ -404,7 +404,7 @@ void WatchesEnd() {
         Seed(e, "reopen");
         auto feed = e.catalog->Find("realm")->SubscribeFeed();
         Fence(e, "reopen");
-        Same(end_reply(*feed), "-ERR INTERNAL reason=internal watched table is fenced; watch it again after RECOVER TABLE\r\n");
+        Same(end_reply(*feed), "-ERR INTERNAL reason=watch_feed_failed watched table is fenced; watch it again after RECOVER TABLE\r\n");
     }
     test::ScopedTempDir dir("chunkdb-recover-table-watch-recovered");
     Engine e(dir.path(), true);
@@ -417,7 +417,7 @@ void WatchesEnd() {
     slot->Activate();
     Fence(e, "snapshot");
     Reply(e.Run("RECOVER TABLE realm"), "+OK\r\n");
-    const std::string recovered = "-ERR INTERNAL reason=internal watched table was recovered; watch it again to resume\r\n";
+    const std::string recovered = "-ERR INTERNAL reason=watch_feed_failed watched table was recovered; watch it again to resume\r\n";
     Same(end_reply(*feed), recovered);
     for (int i = 0; i < 1000 && !slot->Finished(); ++i) slot->WorkStep();
     std::string last;

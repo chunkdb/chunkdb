@@ -219,6 +219,7 @@ class ReadRightCheck {
     // MANAGES USERS too when `manages_users`. The table is empty.
     void RequireCatalog(bool manages_users) noexcept { catalog_ = true; catalog_users_ = manages_users; }
     [[nodiscard]] bool catalog() const noexcept { return catalog_; }
+    [[nodiscard]] std::string_view missing_catalog_right() const noexcept { return missing_catalog_right_; }
 
   private:
     State Recheck(std::uint64_t generation);
@@ -227,6 +228,7 @@ class ReadRightCheck {
     const std::string table_;
     const std::uint64_t incarnation_;
     std::uint64_t generation_;
+    std::string_view missing_catalog_right_{};
     State state_ = State::kHeld;
     bool every_table_admin_ = false;
     bool catalog_ = false;

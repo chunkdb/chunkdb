@@ -63,7 +63,7 @@ KILL CONNECTION id
 - RELOAD TLS: `OK` once connections that start from then on use the certificate and key read again from the `--tls-cert` and `--tls-key` files.
 - SHOW CONNECTIONS: an array of maps with `id`, `user`, `peer`, `state`, `statement`, and `progress`.
 - CANCEL: `{cancelled: bool}`, indicating whether cancellation was accepted before the target statement's decision boundary.
-- KILL CONNECTION: `{killed: bool}`, indicating whether closure was requested for the target connection.
+- KILL CONNECTION: `{killed: bool}`, indicating whether closure was requested for the target connection. An accepted self-kill includes `reason: "self_kill"`.
 
 ## Errors
 
@@ -76,6 +76,8 @@ KILL CONNECTION id
 | INVALID_ARGUMENT | You run FLUSH WAL, BACKUP or RESTORE TABLE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT | RELOAD TLS on a server without a `chunks://` listener, or the files hold no readable certificate and matching key. | Fix the files; the previous certificate stays in use. |
 | INTERNAL | Required persistence or copying fails, a restored backup is incomplete, damaged or changed, or the server stops during a restore. | Check the error and [Durability](../DURABILITY_CONTRACT.md). |
+
+PERMISSION_DENIED includes the required `right` and its `table` scope. See [protocol errors](../PROTOCOL.md#errors-and-uris) and [connection-closing replies](../PROTOCOL.md#connection-closing-replies).
 
 ## Notes
 

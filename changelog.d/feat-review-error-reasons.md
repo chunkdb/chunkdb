@@ -1,0 +1,1 @@
+- Add stable reasons to protocol replies that close a connection, and include the required right and table scope in permission errors (#353)

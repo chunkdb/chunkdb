@@ -570,9 +570,11 @@ bool SlotWatch::WorkStep() {
         // A loss reason belongs to SLOT_LOST, not to a table that ended.
         const auto* lost = code == "SLOT_LOST" ? dynamic_cast<const FeedSlotLostError*>(&error) : nullptr;
         const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error);
-        const auto reply = outcome ? Protocol::Error("OUTCOME_UNKNOWN", message.substr(0U, 96U), {{"stage", outcome->stage()}})
-            : lost ? Protocol::Error(code, message.substr(0U, 96U), {{"reason", lost->reason()}})
-                                : Protocol::Error(code, message.substr(0U, 96U));
+        const auto detail = message.substr(0U, 96U);
+        const auto reply = outcome
+            ? Protocol::Error("OUTCOME_UNKNOWN", detail, {{"reason", "slot_watch_failed"}, {"stage", outcome->stage()}})
+            : lost ? Protocol::Error(code, detail, {{"reason", "slot_watch_failed"}, {"slot_reason", lost->reason()}})
+                   : Protocol::Error(code, detail, {{"reason", "slot_watch_failed"}});
         Finish(Output{std::make_shared<const std::string>(reply), {}, true, false});
     };
     const auto fail = [&](std::string_view code, const std::exception& error) {

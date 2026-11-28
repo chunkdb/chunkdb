@@ -429,7 +429,14 @@ ReadRightCheck::State ReadRightCheck::Recheck(std::uint64_t generation) {
         const auto every = user.grants.find(kEveryTable);
         const bool admin_all = every != user.grants.end() && every->second >= Right::kAdmin;
         const bool monitor = (user.server_rights & static_cast<std::uint8_t>(ServerRight::kMonitor)) != 0U;
-        if ((!monitor && !admin_all) || (catalog_users_ && !user.manages_users)) state_ = State::kNoRight;
+        const bool no_monitor = !monitor && !admin_all;
+        const bool no_users = catalog_users_ && !user.manages_users;
+        if (no_monitor || no_users) {
+            state_ = State::kNoRight;
+            missing_catalog_right_ = no_monitor
+                ? (no_users ? "(MONITOR or ADMIN) and MANAGES USERS" : "MONITOR or ADMIN")
+                : "MANAGES USERS";
+        }
     }
     else if (!RightOn(found->second.grants, found->second.prefix_grants, table_).has_value()) state_ = State::kNoRight;
     else if (every_table_admin_) {

@@ -263,7 +263,7 @@ void TestUserLimitStatementsAndAdmissionHook() {
     server.users->Create("bot", chunkdb::scram::MakeVerifier("secret", std::vector<std::uint8_t>(16U, 7U), chunkdb::scram::kMinIterations), false);
     server.users->Grant("bot", "default", chunkdb::Right::kAdmin);
     const auto stale = server.Run(bot, "GET BLOCK 0 0 FROM default");
-    assert(stale.starts_with("-ERR NO_TABLE ") || stale.starts_with("-ERR AUTH_REQUIRED "));
+    assert(stale.starts_with("-ERR AUTH_REQUIRED reason=user_dropped ") && bot.close_after_reply);
     auto replacement = server.LoggedIn("bot", "secret");
     assert(replacement.user_incarnation > old_incarnation);
     ExpectReply(server.Run(replacement, "GET BLOCK 0 0 FROM default"), "_\r\n");

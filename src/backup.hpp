@@ -77,6 +77,10 @@ class BackupBusyError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
 };
+class BackupStreamPipelineError : public std::invalid_argument {
+  public:
+    BackupStreamPipelineError() : std::invalid_argument("BACKUP STREAM requires a connection without pipelined input") {}
+};
 class BackupPublicationUnknownError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;

@@ -139,7 +139,7 @@ APPLY $1
 | Error | When | What to do |
 | --- | --- | --- |
 | PERMISSION_DENIED | WATCH lacks READ, slot creation/removal lacks ADMIN, or watching another user's slot or takeover of another user lacks ADMIN on `*`. | Request access. |
-| PERMISSION_DENIED | WATCH CATALOG lacks MONITOR and ADMIN on `*`, or the watch lost them, or MANAGES USERS when it shows users (sent best-effort before the connection closes). | Request access. |
+| PERMISSION_DENIED | WATCH CATALOG lacks both MONITOR and ADMIN on `*`. Loss of access during a catalog watch receives best-effort `reason=watch_access_lost` before the connection closes. | Check `right` and `table`, then request access. |
 | BUSY | A watcher or catch-up worker limit is reached. | Close another watcher or retry later. |
 | SLOT_BUSY | The slot already has a watcher. | Close its existing watcher. |
 | SLOT_LOST | Retained history exceeds its limit, or a projected column was dropped. | Rebuild state and recreate the slot. |

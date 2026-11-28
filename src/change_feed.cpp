@@ -972,7 +972,8 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
             entry->kind = FeedEntry::Kind::kEnd;
             entry->position = {epoch_, watermark_};
             if (ended_ != nullptr)
-                entry->protocol_frame = std::make_shared<const std::string>(Protocol::Error("INTERNAL", ended_));
+                entry->protocol_frame = std::make_shared<const std::string>(Protocol::Error("INTERNAL", ended_,
+                    {{"reason", "watch_feed_failed"}}));
             sub.position_ = entry->position;
             sub.ended_ = true;
             return entry;

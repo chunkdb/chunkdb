@@ -271,7 +271,8 @@ bool FeedIo::ReadyToEnd(Watch& watch) {
 }
 void FeedIo::Reject(Watch& watch, std::string message) {
     watch.close = true;
-    Queue(watch, std::make_shared<const std::string>(Protocol::Error("PROTOCOL", message)));
+    Queue(watch, std::make_shared<const std::string>(Protocol::Error("PROTOCOL", message,
+        {{"reason", "watch_protocol"}})));
 }
 bool FeedIo::Permitted(Watch& watch) {
     if (watch.right_lost) return false;
@@ -289,7 +290,7 @@ bool FeedIo::Permitted(Watch& watch) {
             if (output.charged) slot->Consumed(output.bytes->size());
     watch.output.clear(); watch.bytes = 0U; watch.excess_frames = 0U;
     Queue(watch, std::make_shared<const std::string>(
-        right->catalog() ? CommandEngine::LostCatalogWatchReply(state == ReadRightCheck::State::kNoUser)
+        right->catalog() ? CommandEngine::LostCatalogWatchReply(state == ReadRightCheck::State::kNoUser, right->missing_catalog_right())
             : CommandEngine::LostWatchReply(state == ReadRightCheck::State::kNoUser, right->table())));
     watch.close = true;
     watch.close_immediate = true; // One best-effort nonblocking terminal write, then close.
@@ -308,8 +309,11 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
             if (slot->TakingOver()) {
                 Queue(watch, std::make_shared<const std::string>(Protocol::Error("KILLED", "slot ownership was taken over",
                     {{"reason", "slot_takeover"}})), {}, false);
-            } else if (auto terminal = slot->Take(128U))
-                Queue(watch, std::move(terminal->bytes), terminal->revision, terminal->charged);
+            } else {
+                // A finished ACK timeout leaves at most one terminal control.
+                if (auto terminal = slot->Take(std::numeric_limits<std::size_t>::max()))
+                    Queue(watch, std::move(terminal->bytes), terminal->revision, terminal->charged);
+            }
             watch.close = true;
             watch.close_immediate = true; // One best-effort nonblocking terminal write, then close.
             return;
@@ -685,7 +689,8 @@ void FeedIo::Run() {
                     const auto feed_error = [&](const std::exception& error) {
                         LogMessage(LogLevel::kError, LogComponent::kServer, "watch feed terminated", {{"error", error.what()}});
                         watch.close = true;
-                        Queue(watch, std::make_shared<const std::string>(Protocol::Error("INTERNAL", error.what())));
+                        Queue(watch, std::make_shared<const std::string>(Protocol::Error("INTERNAL", error.what(),
+                            {{"reason", "watch_feed_failed"}})));
                     };
                     try {
                         Pull(watch, watch.share);

@@ -213,6 +213,19 @@ class StreamPause : public CommandEngineTestHook {
 };
 
 enum class StopStream { kCancel, kKill, kDisconnect, kTimeout };
+
+void BufferedPipelineRefusesBackupStream() {
+    // TLS sends both short requests in one record, so the second line is
+    // already buffered when the worker starts the first.
+    Harness harness(true, false);
+    auto client = harness.Connect();
+    client->Send("BACKUP STREAM\r\nPING\r\n");
+    const auto reply = client->Read();
+    assert(reply.type == '-' && reply.value == "ERR INVALID_ARGUMENT reason=backup_stream_pipeline "
+        "BACKUP STREAM requires a connection without pipelined input");
+    Closed(*client);
+}
+
 void StreamStopped(bool tls, StopStream stop) {
     StreamPause pause;
     Harness harness(tls, false);
@@ -777,6 +790,7 @@ int main() {
         StreamStopped(tls, StopStream::kKill);
         StreamStopped(tls, StopStream::kDisconnect);
         if (!tls) Disconnect(false, false, true);
+        if (tls) BufferedPipelineRefusesBackupStream();
 #ifdef CHUNKDB_WITH_OPENSSL
         if (tls) Disconnect(true, true);
 #endif
