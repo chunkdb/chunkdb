@@ -286,7 +286,8 @@ Slot progress cannot pass the durable frontier or changes not yet queued ahead o
 An excessive ACK receives INVALID_ARGUMENT and leaves the watch open.
 Slot pushes stop at the persisted durable frontier; see [durable slots](reference/FEED.md#notes) for ACK persistence and batching.
 SHOW SLOTS reports the saved `acked` revision, the durable `revision`, lag, retained bytes, attachment, peer address, ACK age, loss state, filters, and owner.
-The `partitions` array follows `owner` and contains one `{partition, acked, attached}` map per partition, in partition number order.
+The `partitions` array follows `owner` and contains one `{partition, acked, attached, peer, last_ack_ms}` map per partition, in partition number order.
+Each partition's `peer` and `last_ack_ms` describe its current watch and are null while unattached. Peer visibility follows the top-level rule. ACK age is null before the watch's first accepted ACK.
 The slot's `acked` is the lowest partition position.
 See [SHOW SLOTS](reference/FEED.md#returns) and its [notes](reference/FEED.md#notes) for when `peer`, `last_ack_ms` and `filters.areas` are null.
 CHUNKS pushes use `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`.

@@ -542,6 +542,8 @@ Header flag `0x4` is the partition format; it requires `slot_partitions` and sta
 With both flags set, the area count stays with the area section and the partition section still follows the owner at the end of every slot.
 A partition count of 1 stores no positions in the partition section; partition flag `0x1` is resync and the other bits are zero.
 CREATE SLOT refuses, with OUT_OF_RANGE, a slot that would take the file past 1024 slots or 1 MiB.
+Slot creation counts 64 bytes of owner space for every ownerless record, including the new one. The reservation covers the owner length byte and a 63-byte user name and occupies no bytes in the file until binding.
+A first authenticated attach to an older file returns OUT_OF_RANGE if its owner would exceed 1 MiB. The slot remains unowned.
 A partitioned slot's written revision is the lowest partition position and its resync flag is set exactly when a partition's is; every position is at or below the watermark.
 Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.
 The owner flag needs no header flag or feature bit.
@@ -550,7 +552,7 @@ Each area stores the first active signed coordinates followed by the last active
 Readers refuse other format tags and any header flags they do not recognize. Writers use tag 4.
 
 Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`; every written revision is at or below the watermark, and epoch matches the table StoreId.
-Owners are user names with the same rule; a slot without an owner records the user of its first granted attach without ADMIN on `*`.
+Owners are user names with the same rule. A slot without an owner records the user of its first authenticated attachment before the watch starts.
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
 Checkpoint archives use `.chunkdb.feed/C_<cx>_<cy>.<first>.chk` for the hard-linked old base image, when one existed, and `C_<cx>_<cy>.<first>-<last>.wal` for a closed WAL range.

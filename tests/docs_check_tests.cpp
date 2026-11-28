@@ -130,7 +130,7 @@ void MultilineSlotEpochPreservesFields() {
         "  attached = false\n  peer = NULL\n  last_ack_ms = NULL\n  lost = false\n  lost_reason = NULL\n  filters:\n"
         "    area = NULL\n    areas = NULL\n    column_ids = NULL\n    columns = NULL\n"
         "    no_before = false\n    chunks = false\n  owner = admin\n  partitions:\n"
-        "    1) partition = 0, acked = 0, attached = false\n";
+        "    1) partition = 0, acked = 0, attached = false, peer = NULL, last_ack_ms = NULL\n";
     for (const std::string& changed :
          {source, Replace(source, "acked = 0", "acked = 37"),
           Replace(source, "revision = 0", "revision = 40"), Replace(source, "lag_revisions = 0", "lag_revisions = 3"),

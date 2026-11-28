@@ -81,7 +81,8 @@ struct FeedSlotClaim {
     std::mutex owner_mutex;
     std::weak_ptr<SlotWatch> owner;
     const std::string user;
-    const std::uint64_t completed;
+    // Set before the watch receives this claim, after a takeover if needed.
+    std::uint64_t completed;
     // Table-wide slot output charges: output within watch shares and
     // receipts, and output above a share. Each stays within the table budget.
     const std::shared_ptr<std::atomic<std::size_t>> output_bytes;
@@ -95,6 +96,9 @@ struct FeedSlotClaim {
     // The partitions held, sorted; empty for the whole slot. Set before the
     // claim is published.
     std::vector<std::uint16_t> partitions{};
+    // Set and cleared under exclusive table admission. While set, this
+    // claim blocks overlapping claims but holds no watch.
+    bool takeover_reserved = false;
     FeedSlotClaim(std::string value, std::uint64_t revision, std::shared_ptr<std::atomic<std::size_t>> bytes,
         std::shared_ptr<FeedExcessPool> pool, std::string owner_user, std::string client = {})
         : name(std::move(value)), user(std::move(owner_user)), completed(revision), output_bytes(std::move(bytes)),
@@ -116,19 +120,16 @@ class SlotWatch {
     };
     // `authorize_owner` throws to refuse a user name: the slot's recorded
     // owner, and on takeover the user of the replaced watch. `user` is the
-    // claim's user; claiming never records an owner. `peer` is the
+    // claim's user; claiming leaves owner binding to BindOwner. `peer` is the
     // "[address]:port" of the watch's client, which SHOW SLOTS reports.
     static std::shared_ptr<SlotWatch> Create(std::shared_ptr<Table> table,
         std::string name, FeedOptions options, bool takeover = false, std::string user = {},
         const std::function<void(std::string_view)>& authorize_owner = {}, std::string peer = {});
     ~SlotWatch();
     [[nodiscard]] FeedPosition position() const noexcept { return start_; }
-    // The slot's owner when it was claimed, or as BindOwner recorded it.
-    [[nodiscard]] const std::optional<std::string>& owner() const noexcept { return slot_owner_; }
-    // Records `user` as the owner of a slot claimed without one, before the
-    // watch is activated. A failure ends this watch; it records nothing
-    // unless the outcome of the write is unknown, which fences the store.
-    void BindOwner(const std::string& user);
+    // Returns the recorded owner, binding or authorizing under the records
+    // lock before activation. A failure releases the claim.
+    [[nodiscard]] std::string BindOwner(const std::function<void(std::string_view)>& authorize_owner);
     [[nodiscard]] std::size_t budget() const noexcept { return options_.buffer_bytes.value_or(table_->FeedBufferBytes()); }
     [[nodiscard]] std::optional<Output> Take(std::size_t room);
     void SetQuota(std::size_t bytes);
@@ -215,7 +216,6 @@ class SlotWatch {
     bool LeaveExcessQueue() noexcept;
     const std::shared_ptr<Table> table_;
     std::shared_ptr<FeedSlotClaim> claim_;
-    std::optional<std::string> slot_owner_;
     const std::weak_ptr<FeedSlotClaim> generation_;
     const std::shared_ptr<std::atomic<std::size_t>> table_bytes_;
     const std::shared_ptr<FeedExcessPool> pool_;

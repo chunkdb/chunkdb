@@ -38,7 +38,7 @@ OK
     chunks = false
   owner = admin
   partitions:
-    1) partition = 0, acked = 0, attached = false
+    1) partition = 0, acked = 0, attached = false, peer = NULL, last_ack_ms = NULL
 ```
 
 To watch the table from a separate terminal:
@@ -130,7 +130,7 @@ UNWATCH
 - SHOW SLOTS: visible table (every table with MONITOR), name, epoch, saved `acked` revision, `revision`, `lag_revisions`, retained bytes, `attached`, `peer`, `last_ack_ms`, lost state, loss reason, filters, owner, and `partitions`.
   `filters.areas` lists the areas in coordinate order, or is null for the whole table. `filters.area` gives the only area, or is null with none or several.
   `owner` is shown to that user and to MANAGES USERS, and is null otherwise. A table ADMIN can still test an owner name with CREATE SLOT IF NOT EXISTS ... OWNER, and SHOW MIGRATIONS shows statement text with its OWNER.
-  `partitions` lists one `{partition, acked, attached}` map per partition, including partition 0 for a slot created without PARTITIONS.
+  `partitions` lists one `{partition, acked, attached, peer, last_ack_ms}` map per partition, including partition 0 for a slot created without PARTITIONS.
 - WATCH: start position, followed by change or chunks, schema, progress, or resync events.
 - WATCH CATALOG: the catalog epoch and revision, followed by catalog events; see [WATCH CATALOG](#watch-catalog).
 - WATCH AREA: `{epoch, revision}`, after the pushes sent with the old areas, including buffered CHUNKS pushes.
@@ -151,6 +151,7 @@ UNWATCH
 | SLOT_LOST | Retained history exceeds its limit, or a projected column was dropped. | Rebuild state and recreate the slot. |
 | INVALID_ARGUMENT reason=slot_filters | WATCH or conditional creation uses different slot filters, or conditional creation gives another OWNER or partition count. | Inherit its filters or create another slot. |
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
+| OUT_OF_RANGE | An older slot file has insufficient space to record the first authenticated watch's user name. | Free room in the table's slot records before attaching. |
 | INVALID_ARGUMENT | ACK exceeds the last fully delivered position. | Acknowledge only processed events. |
 | INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`) or a catalog watch, or with axes other than the table's; an open watch keeps its areas. | Watch the table without SLOT, or give the table's axes. |
 | INVALID_ARGUMENT | WATCH names a partition the slot does not have, or MIGRATE gives PARTITIONS. | Name partitions below the slot's count; create a partitioned slot outside MIGRATE. |
@@ -168,7 +169,7 @@ UNWATCH
 CREATE SLOT accepts an AREA list, COLUMNS, NO BEFORE, CHUNKS, OWNER, and PARTITIONS once each, in any order after ON.
 COLUMNS also accepts parentheses around its names.
 Under `--auth none`, CREATE SLOT without OWNER records no owner.
-A slot without a recorded owner takes the user of its first granted attach without ADMIN on `*`, saved before that watch starts; an attach with ADMIN on `*` records nobody.
+A slot without a recorded owner takes the user of its first authenticated attachment, saved before the watch starts. Concurrent attachments use the saved owner when checking access.
 
 Conditional slot creation preserves an existing position, owner and lost state when its filters and partition count match, and its OWNER when given.
 WATCH inherits omitted slot filters and rejects supplied filters that differ.
@@ -180,6 +181,7 @@ SHOW SLOTS `revision` is the durable revision recorded for the table's slots, wh
 `attached` is true while any watch holds the slot or one of its partitions; a WATCH asking for a held partition answers SLOT_BUSY unless it uses TAKEOVER.
 `peer` gives the sole attached watch's client as `[address]:port`, as SHOW CONNECTIONS names it. It is visible to that user, ADMIN on `*`, and MONITOR. It is null for other viewers, when the address is unknown, or when zero or several watches are attached.
 `last_ack_ms` is the elapsed time in milliseconds since the most recent accepted ACK among the attached watches, or null until one of them has acknowledged.
+Each partition reports the peer and ACK age of its holder. The same peer visibility rule applies. Both fields are null for an unattached partition, and the age is null until the holder accepts its first ACK.
 
 Conditional removal still checks rights and requires an existing table.
 Change events contain complete before and after metadata rows when chunk columns change.
@@ -217,7 +219,7 @@ Schema, progress and resync events go to every watch.
 Each partition keeps its own acknowledged position: `ACK r` saves r for every partition of the watch, and a watch starts at the lowest position of its partitions and skips each partition's changes at or below its position.
 SHOW SLOTS `acked` is the lowest partition position; history is retained from it, and `lag_revisions` and `retained_bytes` count from it.
 A partition that no watch acknowledges therefore holds history for the whole slot: once that history exceeds the slot's retained byte limit (`--slot-max-bytes`), the whole slot is lost.
-A partition is held by one watch at a time; TAKEOVER replaces the one watch holding the partitions it asks for, and answers SLOT_BUSY when they are held by several watches.
+A partition is held by one watch at a time. TAKEOVER reserves all requested partitions before replacing their holder. It returns SLOT_BUSY before replacing a watch if several watches hold the requested partitions or another takeover has reserved any of them.
 A restore or SWAP TABLES marks every partition to resync; a watch starts with resync while any of its partitions has the mark.
 MIGRATE does not create partitioned slots.
 A table's slot records hold at most 1024 slots in 1 MiB, and a partition takes 9 bytes of them, so about 450 slots of 256 partitions fill them; CREATE SLOT beyond that answers OUT_OF_RANGE.

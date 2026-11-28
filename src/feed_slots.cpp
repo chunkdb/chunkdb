@@ -402,16 +402,25 @@ void FeedSlots::Drop(std::string_view name, bool if_exists) {
     Persist(std::move(next));
     acknowledgements_->Erase(std::string(name));
 }
-void FeedSlots::BindOwner(std::string_view name, const std::string& owner) {
-    RequireValidFeedSlotOwner(owner);
-    store_.ThrowIfDurabilityPoisoned();
+std::string FeedSlots::BindOwner(std::string_view name, std::string user,
+    const std::function<void(std::string_view)>& authorize_owner) {
+    RequireValidFeedSlotOwner(user);
     std::lock_guard lock(mutex_);
+    store_.ThrowIfDurabilityPoisoned();
+    const auto current = std::find_if(records_.slots.begin(), records_.slots.end(), [&](const auto& slot) { return slot.name == name; });
+    if (current == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
+    if (current->owner) authorize_owner(*current->owner);
+    if (current->lost) throw FeedSlotLostError(current->schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
+        current->schema_filter_lost ? "schema_filter" : "retention_limit");
+    if (current->owner) return *current->owner;
+    const auto index = static_cast<std::size_t>(current - records_.slots.begin());
     auto next = records_;
-    const auto it = std::find_if(next.slots.begin(), next.slots.end(), [&](const auto& slot) { return slot.name == name; });
-    if (it == next.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
-    if (it->owner) return;
-    it->owner = owner;
+    next.slots[index].owner = user;
+    RequireFeedSlotOwnerRoom(next);
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(FeedSlotTestHook::Point::kBeforeOwnerPersist, 0U);
     Persist(std::move(next));
+    return user;
 }
 void FeedSlots::Advance(std::string_view name, FeedPosition position) {
     RequireValidFeedSlotName(name);

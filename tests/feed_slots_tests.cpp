@@ -4,8 +4,10 @@
 #include <barrier>
 #include <condition_variable>
 #include <fstream>
+#include <future>
 #include <thread>
 
+#include "chunkdb/engine.hpp"
 #include "feed_slots.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
@@ -697,9 +699,10 @@ void PersistentPartitions() {
         const auto parts = named(slots, "parts");
         assert(parts.position.revision == start && parts.partitions[0].written == start && parts.partitions[2].written == start);
         assert(parts.partitions[1].written == acked && parts.partitions[3].written == acked);
-        assert(!parts.attached && parts.partitions_attached == std::vector<bool>(4U, false));
+        assert(!parts.attached && parts.partition_holders.size() == 4U);
+        for (const auto& holder : parts.partition_holders) assert(!holder);
         const auto single = named(slots, "single");
-        assert(single.partitions.empty() && single.partitions_attached.size() == 1U);
+        assert(single.partitions.empty() && single.partition_holders.size() == 1U && !single.partition_holders[0]);
         const auto records = ReadFeedSlotRecords(root, table->Info().store_id);
         assert(records && records->partition_format);
     }
@@ -791,17 +794,16 @@ void UnownedSlotBindsAtFirstAttach() {
         close(SlotWatch::Create(table, "anonymous", {})); // No user: nothing to record.
         const auto unowned_bytes = LoadFile(root / kFeedSlotsFileName);
         {
-            auto watch = SlotWatch::Create(table, "legacy", {}, false, "alice", only("bob"));
-            assert(!watch->owner() && LoadFile(root / kFeedSlotsFileName) == unowned_bytes); // Claiming records nothing.
+            auto watch = SlotWatch::Create(table, "legacy", {}, false, "alice", only("alice"));
+            assert(LoadFile(root / kFeedSlotsFileName) == unowned_bytes); // Claiming records nothing.
             {
                 txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE", "1");
-                assert(txn_test::Throws([&] { watch->BindOwner("alice"); }));
+                assert(txn_test::Throws([&] { (void)watch->BindOwner(only("alice")); }));
             }
-            assert(!watch->owner() && LoadFile(root / kFeedSlotsFileName) == unowned_bytes);
+            assert(LoadFile(root / kFeedSlotsFileName) == unowned_bytes);
             assert(!table->ListFeedSlots().front().owner);
-            auto again = SlotWatch::Create(table, "legacy", {}, false, "alice", only("bob")); // The slot is free.
-            again->BindOwner("alice");
-            assert(again->owner() == "alice");
+            auto again = SlotWatch::Create(table, "legacy", {}, false, "alice", only("alice")); // The slot is free.
+            assert(again->BindOwner(only("alice")) == "alice");
             close(again); close(watch);
         }
         const auto records = ReadFeedSlotRecords(root, epoch);
@@ -814,16 +816,136 @@ void UnownedSlotBindsAtFirstAttach() {
     assert(table->ListFeedSlots().front().owner == "alice");
     assert(txn_test::Throws([&] { (void)SlotWatch::Create(table, "legacy", {}, false, "bob", only("bob")); }));
     auto owner = SlotWatch::Create(table, "legacy", {}, false, "alice", only("alice"));
-    owner->BindOwner("bob"); // A recorded owner never changes.
-    assert(owner->owner() == "alice"); close(owner);
-    close(SlotWatch::Create(table, "legacy", {}, false, "admin", [](std::string_view) {})); // An allowed other user.
+    assert(owner->BindOwner(only("alice")) == "alice"); close(owner);
+    const auto allow = [](std::string_view) {};
+    auto admin = SlotWatch::Create(table, "legacy", {}, false, "admin", allow);
+    assert(admin->BindOwner(allow) == "alice"); close(admin); // An allowed other user gets the persisted owner.
     assert(ReadFeedSlotRecords(root, epoch)->slots[0].owner == "alice");
+}
+
+void PartitionedOwnerBinding() {
+    struct PauseBinding final : FeedSlotTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool reached = false, released = false;
+        void Run(Point point, std::uint64_t) override {
+            if (point != Point::kBeforeOwnerPersist) return;
+            std::unique_lock lock(mutex);
+            reached = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
+    } pause;
+    ScopedTempDir dir("chunkdb-partition-owners");
+    TableCatalog catalog(SlotsConfig(dir.path()));
+    auto table = CreateDefault(catalog);
+    (void)table->CreateFeedSlot("parts", false, {}, std::nullopt, false, 3U);
+    const auto only = [](std::string_view user) {
+        return [user](std::string_view owner) {
+            if (owner != user) throw PermissionDeniedError("ADMIN on *");
+        };
+    };
+    // Pass claim-time authorization for all three while the slot is unowned.
+    const auto alice = SlotWatch::Create(table, "parts", {.partitions = {0U}}, false, "alice", only("alice"));
+    const auto bob = SlotWatch::Create(table, "parts", {.partitions = {1U}}, false, "bob", only("bob"));
+    const auto same = SlotWatch::Create(table, "parts", {.partitions = {2U}}, false, "alice", only("alice"));
+    FeedSlotTestAccess::SetHook(*table, &pause);
+    auto first = std::async(std::launch::async, [&] { return alice->BindOwner(only("alice")); });
+    {
+        std::unique_lock lock(pause.mutex);
+        assert(pause.changed.wait_for(lock, std::chrono::seconds(10), [&] { return pause.reached; }));
+    }
+    const auto root = dir.path() / "tables" / "default";
+    assert(!ReadFeedSlotRecords(root, table->store_id())->slots.front().owner);
+    std::barrier attempting(3);
+    auto different = std::async(std::launch::async, [&] {
+        attempting.arrive_and_wait();
+        return bob->BindOwner(only("bob"));
+    });
+    auto same_user = std::async(std::launch::async, [&] {
+        attempting.arrive_and_wait();
+        return same->BindOwner(only("alice"));
+    });
+    attempting.arrive_and_wait();
+    {
+        std::lock_guard lock(pause.mutex);
+        pause.released = true;
+        pause.changed.notify_all();
+    }
+    assert(first.get() == "alice" && same_user.get() == "alice");
+    try { (void)different.get(); assert(false); }
+    catch (const PermissionDeniedError&) {}
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    const auto listed = table->ListFeedSlots().front();
+    assert(listed.owner == "alice" && listed.partition_holders[0] && !listed.partition_holders[1] && listed.partition_holders[2]);
+    assert(ReadFeedSlotRecords(root, table->store_id())->slots.front().owner == "alice");
+}
+
+void OwnerSpaceAtFileLimit() {
+    constexpr std::size_t limit = 1024U * 1024U;
+    ScopedTempDir dir("chunkdb-slot-owner-room");
+    const auto config = SlotsConfig(dir.path());
+    const auto root = dir.path() / "tables" / "default";
+    StoreId epoch{};
+    {
+        TableCatalog catalog(config);
+        epoch = CreateDefault(catalog)->store_id();
+    }
+    // Leave exactly 102 bytes: a six-byte name, two partitions and a
+    // reserved 64-byte owner field. Every padding record has a real owner.
+    FeedSlotRecords records{epoch, 0U, {}};
+    const auto add = [&](std::string name, std::size_t partitions) {
+        FeedSlotRecord slot{std::move(name), 0U, false, {}, false, "a"};
+        slot.partitions.resize(partitions);
+        records.slots.push_back(std::move(slot));
+    };
+    for (unsigned i = 0U; i < 449U; ++i) add("wide_" + std::to_string(10000U + i), 256U);
+    add("padding", 249U);
+    const auto file = root / kFeedSlotsFileName;
+    WriteFeedSlotRecords(root, records);
+    assert(LoadFile(file).size() == limit - 102U);
+    const std::string user(63U, 'a');
+    const auto authorize = [&](std::string_view owner) { assert(owner == user); };
+    {
+        TableCatalog catalog(config);
+        const auto table = catalog.Find("default");
+        const auto refuse = [&](std::string_view name) {
+            const auto before = LoadFile(file);
+            try { (void)table->CreateFeedSlot(name, false, {}, std::nullopt, false, 2U); assert(false); }
+            catch (const std::out_of_range&) {}
+            assert(LoadFile(file) == before);
+        };
+        refuse("targets"); // Would exceed the limit by one after binding.
+        (void)table->CreateFeedSlot("target", false, {}, std::nullopt, false, 2U);
+        assert(LoadFile(file).size() == limit - 64U);
+        refuse("extra"); // Existing owner reservations still count.
+        auto watch = SlotWatch::Create(table, "target", {}, false, user, authorize);
+        assert(watch->BindOwner(authorize) == user && LoadFile(file).size() == limit);
+        assert(ReadFeedSlotRecords(root, epoch)->slots.back().owner == user);
+    }
+    // A legacy record file can still open with insufficient owner space.
+    auto legacy = *ReadFeedSlotRecords(root, epoch);
+    legacy.slots.back().owner.reset();
+    legacy.slots.push_back({"extra", 0U, false, {}, false, "a"});
+    WriteFeedSlotRecords(root, legacy);
+    TableCatalog catalog(config);
+    const auto table = catalog.Find("default");
+    const auto before = LoadFile(file);
+    auto watch = SlotWatch::Create(table, "target", {}, false, user, authorize);
+    try { (void)watch->BindOwner(authorize); assert(false); }
+    catch (const std::out_of_range& error) { assert(std::string_view(error.what()).starts_with("cannot record the slot owner")); }
+    assert(LoadFile(file) == before);
+    (void)SlotWatch::Create(table, "target", {}); // The refused bind released its claim.
+    table->DropFeedSlot("extra");
+    assert(SlotWatch::Create(table, "target", {}, false, user, authorize)->BindOwner(authorize) == user);
 }
 
 }  // namespace
 
 int main() {
     UnownedSlotBindsAtFirstAttach();
+    PartitionedOwnerBinding();
+    OwnerSpaceAtFileLimit();
     PersistentFilters();
     PersistentPartitions();
     LaggingPartitionLosesSlot();

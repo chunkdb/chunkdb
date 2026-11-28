@@ -42,9 +42,12 @@ struct FeedSlotRecords {
 };
 
 void RequireValidFeedSlotName(std::string_view name);
-// Throws std::out_of_range when `slot` added to `records` would exceed what
-// chunkdb.slots holds: 1024 slots in 1 MiB.
+// Throws std::out_of_range when adding `slot` would exceed 1024 slots or
+// 1 MiB, including space reserved for each ownerless slot's first owner.
 void RequireFeedSlotRoom(const FeedSlotRecords& records, const FeedSlotRecord& slot);
+// Checks the actual bytes after binding an owner, including for older files
+// written without reserving space for one.
+void RequireFeedSlotOwnerRoom(const FeedSlotRecords& records);
 // Owners are user names; the user need not exist.
 void RequireValidFeedSlotOwner(std::string_view owner);
 [[nodiscard]] std::vector<std::uint8_t> SerializeFeedSlotRecords(const FeedSlotRecords& records);

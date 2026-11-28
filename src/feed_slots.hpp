@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <map>
 #include <thread>
@@ -13,7 +14,8 @@
 namespace chunkdb {
 class ChangeFeed;
 struct FeedSlotTestHook {
-    enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain };
+    enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain,
+        kBeforeOwnerPersist };
     virtual ~FeedSlotTestHook() = default;
     virtual void Run(Point point, std::uint64_t captured) = 0;
     // Only the diagnostic timestamps use this clock.
@@ -66,8 +68,9 @@ class FeedSlots {
         std::optional<std::string> owner = std::nullopt, std::uint32_t partitions = 1U);
     // Throws std::out_of_range when `slot` would not fit the records.
     void RequireRoom(const FeedSlotRecord& slot) const;
-    // Records `owner` for a slot that has none; a recorded owner never changes.
-    void BindOwner(std::string_view name, const std::string& owner);
+    // Records the first owner, or authorizes against the owner already on disk.
+    [[nodiscard]] std::string BindOwner(std::string_view name, std::string user,
+        const std::function<void(std::string_view)>& authorize_owner);
     void Drop(std::string_view name, bool if_exists = false);
     void Advance(std::string_view name, FeedPosition position);
     void UseAckState(const std::shared_ptr<FeedSlotAckState>& state) noexcept { acknowledgements_ = state; }

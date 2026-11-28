@@ -21,6 +21,7 @@ constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'S', 'L'};
 constexpr std::size_t kFixedBytes = 4U + 2U + 2U + 16U + 8U + 4U + 4U;
 constexpr std::size_t kMaxRecordsBytes = 1024U * 1024U;
 constexpr std::size_t kMaxSlots = 1024U;
+constexpr std::size_t kMaxOwnerBytes = 63U;
 // Versions 1 to 3 are earlier development layouts. Version 4 carries the table
 // dimensionality, the filter format and an optional owner for each slot.
 constexpr std::uint16_t kVersion = 4U;
@@ -37,10 +38,12 @@ constexpr unsigned kSlotFlags = 1U | 2U | 4U | 8U | 16U | 32U | kOwnerFlag | kRe
 
 // The bytes one slot record takes in chunkdb.slots.
 // `counts_areas`: the records give each slot's count of areas (header flag 0x2).
-std::size_t SlotRecordBytes(const FeedSlotRecord& slot, std::uint8_t dims, bool counts_areas, bool partition_format) {
+std::size_t SlotRecordBytes(const FeedSlotRecord& slot, std::uint8_t dims, bool counts_areas, bool partition_format,
+    bool reserve_owner = false) {
+    const auto owner_bytes = slot.owner ? 1U + slot.owner->size() : (reserve_owner ? 1U + kMaxOwnerBytes : 0U);
     return 12U + slot.name.size() +
         (slot.filters.areas.empty() ? 0U : (counts_areas ? 1U : 0U) + 16U * dims * slot.filters.areas.size()) +
-        (slot.filters.column_ids ? slot.filters.column_ids->size() * 4U : 0U) + (slot.owner ? 1U + slot.owner->size() : 0U) +
+        (slot.filters.column_ids ? slot.filters.column_ids->size() * 4U : 0U) + owner_bytes +
         (partition_format ? 2U + 9U * slot.partitions.size() : 0U);
 }
 bool PartitionFormat(const FeedSlotRecords& records) {
@@ -119,11 +122,19 @@ void RequireFeedSlotRoom(const FeedSlotRecords& records, const FeedSlotRecord& s
     if (records.slots.size() >= kMaxSlots) throw std::out_of_range("a table has at most 1024 slots");
     const bool partition_format = PartitionFormat(records) || !slot.partitions.empty();
     const bool counts_areas = CountsAreas(records) || slot.filters.areas.size() > 1U;
-    std::size_t bytes = kFixedBytes + SlotRecordBytes(slot, records.dims, counts_areas, partition_format);
-    for (const auto& existing : records.slots) bytes += SlotRecordBytes(existing, records.dims, counts_areas, partition_format);
+    std::size_t bytes = kFixedBytes + SlotRecordBytes(slot, records.dims, counts_areas, partition_format, true);
+    for (const auto& existing : records.slots) bytes += SlotRecordBytes(existing, records.dims, counts_areas, partition_format, true);
     if (bytes > kMaxRecordsBytes)
-        throw std::out_of_range("a table's slot records take at most 1048576 bytes, and this slot would need " +
-                                std::to_string(bytes) + "; a slot takes about 9 bytes per partition");
+        throw std::out_of_range("a table's slot records take at most 1048576 bytes, and this slot would bring them to " +
+                                std::to_string(bytes) + " bytes including owner reservations");
+}
+
+void RequireFeedSlotOwnerRoom(const FeedSlotRecords& records) {
+    const bool counted = CountsAreas(records), partitioned = PartitionFormat(records);
+    std::size_t bytes = kFixedBytes;
+    for (const auto& slot : records.slots) bytes += SlotRecordBytes(slot, records.dims, counted, partitioned);
+    if (bytes > kMaxRecordsBytes)
+        throw std::out_of_range("cannot record the slot owner: the table's slot records would exceed 1048576 bytes");
 }
 
 void RequireValidFeedSlotOwner(std::string_view owner) {
@@ -257,7 +268,7 @@ FeedSlotRecords ParseRecords(const std::vector<std::uint8_t>& bytes, const Store
         if ((flags & kOwnerFlag) != 0U) {
             if (crc_at - at < 1U) BadRecords("truncated slot owner length");
             const auto owner_length = bytes[at];
-            if (owner_length == 0U || owner_length > 63U) BadRecords("slot owner length");
+            if (owner_length == 0U || owner_length > kMaxOwnerBytes) BadRecords("slot owner length");
             if (crc_at - at - 1U < owner_length) BadRecords("truncated slot owner");
             slot.owner.emplace(bytes.begin() + static_cast<std::ptrdiff_t>(at + 1U),
                                bytes.begin() + static_cast<std::ptrdiff_t>(at + 1U + owner_length));

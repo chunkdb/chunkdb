@@ -1771,18 +1771,17 @@ std::string CommandEngine::ExecuteStatement(
                         if (config_.require_auth && !user) throw UserDroppedError();
                         const bool admin_all = !config_.require_auth || (user && user->grants.contains(kEveryTable) &&
                             user->grants.at(kEveryTable) >= Right::kAdmin);
+                        const auto authorize_owner = [&](std::string_view owner) {
+                            if (config_.require_auth && owner != session.user && !admin_all)
+                                throw PermissionDeniedError("ADMIN on *");
+                        };
                         auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
-                            config_.require_auth ? session.user : std::string{}, [&](std::string_view old_user) {
-                                if (config_.require_auth && old_user != session.user && !admin_all)
-                                    throw PermissionDeniedError("ADMIN on *");
-                            }, session.remote_endpoint);
+                            config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint);
                         if (session.register_slot_watch && !session.register_slot_watch(state))
                             return Protocol::Error("BUSY", "maximum slot catch-up workers reached", {{"reason", "slot_worker_limit"}, {"table", watch.table}});
-                        // A slot without an owner takes the user of its first
-                        // granted attach; one by ADMIN on * records nobody.
-                        if (config_.require_auth && !admin_all && !state->owner()) state->BindOwner(session.user);
-                        // A watch that ADMIN on * allows ends once that right is gone.
-                        if (session.watch_right && state->owner() != session.user) session.watch_right->RequireEveryTableAdmin();
+                        // Bind or reauthorize after worker admission and before activation.
+                        if (session.watch_right && state->BindOwner(authorize_owner) != session.user)
+                            session.watch_right->RequireEveryTableAdmin();
                         session.slot_watch = std::move(state);
                     } else session.watch = table->SubscribeFeed(options);
                     session.table = std::move(table);
@@ -1850,6 +1849,17 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendArrayHeader(reply, slots.size());
                     const bool show_peers = ControlAccess(session).list_all;
                     const auto now = std::chrono::steady_clock::now();
+                    const auto append_holder = [&](std::string_view user, std::string_view peer,
+                        std::optional<std::chrono::steady_clock::time_point> last_ack) {
+                        Protocol::AppendBulk(reply, "peer");
+                        if (!peer.empty() && (show_peers || user == session.user)) Protocol::AppendBulk(reply, peer);
+                        else Protocol::AppendNull(reply);
+                        Protocol::AppendBulk(reply, "last_ack_ms");
+                        if (last_ack) {
+                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+                                std::chrono::duration_cast<std::chrono::milliseconds>(now - *last_ack).count())));
+                        } else Protocol::AppendNull(reply);
+                    };
                     for (const auto& [name, slot] : slots) {
                         Protocol::AppendMapHeader(reply, 15);
                         Protocol::AppendBulk(reply, "table");
@@ -1870,14 +1880,7 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, "attached");
                         Protocol::AppendBoolean(reply, slot.attached);
                         // A sole watch's client and the time since the latest ACK of any attached watch.
-                        Protocol::AppendBulk(reply, "peer");
-                        if (!slot.peer.empty() && (show_peers || slot.watch_user == session.user)) Protocol::AppendBulk(reply, slot.peer);
-                        else Protocol::AppendNull(reply);
-                        Protocol::AppendBulk(reply, "last_ack_ms");
-                        if (slot.last_ack) {
-                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(std::max<std::int64_t>(0,
-                                std::chrono::duration_cast<std::chrono::milliseconds>(now - *slot.last_ack).count())));
-                        } else Protocol::AppendNull(reply);
+                        append_holder(slot.watch_user, slot.peer, slot.last_ack);
                         Protocol::AppendBulk(reply, "lost");
                         reply += slot.lost ? "#t\r\n" : "#f\r\n";
                         Protocol::AppendBulk(reply, "lost_reason");
@@ -1889,15 +1892,18 @@ std::string CommandEngine::ExecuteStatement(
                         else Protocol::AppendNull(reply);
                         // One entry per partition; a slot without partitions has one.
                         Protocol::AppendBulk(reply, "partitions");
-                        Protocol::AppendArrayHeader(reply, slot.partitions_attached.size());
-                        for (std::size_t i = 0U; i < slot.partitions_attached.size(); ++i) {
-                            Protocol::AppendMapHeader(reply, 3U);
+                        Protocol::AppendArrayHeader(reply, slot.partition_holders.size());
+                        for (std::size_t i = 0U; i < slot.partition_holders.size(); ++i) {
+                            const auto& holder = slot.partition_holders[i];
+                            Protocol::AppendMapHeader(reply, 5U);
                             Protocol::AppendBulk(reply, "partition");
                             Protocol::AppendInteger(reply, static_cast<std::uint64_t>(i));
                             Protocol::AppendBulk(reply, "acked");
                             Protocol::AppendInteger(reply, slot.partitions.empty() ? slot.position.revision : slot.partitions[i].written);
                             Protocol::AppendBulk(reply, "attached");
-                            Protocol::AppendBoolean(reply, slot.partitions_attached[i]);
+                            Protocol::AppendBoolean(reply, static_cast<bool>(holder));
+                            if (holder) append_holder(holder->user, holder->peer, holder->last_ack);
+                            else append_holder({}, {}, std::nullopt);
                         }
                     }
                     return reply;

@@ -739,12 +739,17 @@ std::vector<FeedSlot> Table::ListFeedSlots(const Lease& lease, bool include_lost
     auto slots = lease.store().feed_slots_->List(include_lost);
     const auto& columns = lease.store().geometry().layout().schema().columns;
     for (auto& slot : slots) {
-        slot.partitions_attached.assign(FeedSlotPartitionCount(slot.partitions), false);
+        slot.partition_holders.resize(FeedSlotPartitionCount(slot.partitions));
         if (const auto claimed = slot_claims_.find(slot.name); claimed != slot_claims_.end()) {
             auto latest_ack = FeedSlotClaim::kNoAck;
             for (const auto& held : claimed->second) {
                 const auto claim = held.lock();
-                if (!claim || !claim->valid.load(std::memory_order_acquire)) continue;
+                if (!claim || !claim->valid.load(std::memory_order_acquire) || claim->takeover_reserved) continue;
+                const auto ack = claim->last_ack.load(std::memory_order_acquire);
+                const auto holder = std::make_shared<const FeedSlotHolder>(FeedSlotHolder{
+                    .user = claim->user, .peer = claim->peer,
+                    .last_ack = ack == FeedSlotClaim::kNoAck ? std::nullopt :
+                        std::optional{std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ack))}});
                 if (!slot.attached) {
                     slot.watch_user = claim->user;
                     slot.peer = claim->peer;
@@ -754,11 +759,9 @@ std::vector<FeedSlot> Table::ListFeedSlots(const Lease& lease, bool include_lost
                     slot.peer.clear();
                 }
                 slot.attached = true;
-                latest_ack = std::max(latest_ack, claim->last_ack.load(std::memory_order_acquire));
-                for (std::size_t i = 0U; i < slot.partitions_attached.size(); ++i)
-                    if (claim->partitions.empty() ||
-                        std::binary_search(claim->partitions.begin(), claim->partitions.end(), static_cast<std::uint16_t>(i)))
-                        slot.partitions_attached[i] = true;
+                latest_ack = std::max(latest_ack, ack);
+                if (claim->partitions.empty()) std::fill(slot.partition_holders.begin(), slot.partition_holders.end(), holder);
+                else for (const auto partition : claim->partitions) slot.partition_holders[partition] = holder;
             }
             if (latest_ack != FeedSlotClaim::kNoAck)
                 slot.last_ack = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(latest_ack));
@@ -807,6 +810,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     const FeedOptions& options, bool takeover, std::string user,
     const std::function<void(std::string_view)>& authorize_owner, std::string peer) {
     std::shared_ptr<FeedSlotClaim> old;
+    std::shared_ptr<FeedSlotClaim> replacement;
     std::shared_ptr<SlotWatch> owner;
     std::vector<std::uint16_t> partitions;
     const auto validate = [&](ChunkStore& store) {
@@ -841,11 +845,10 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
                 result.push_back(std::move(claim));
         return result;
     };
-    const auto publish = [&](ChunkStore& store, std::vector<std::weak_ptr<FeedSlotClaim>>& claims, FeedSlot slot) {
+    const auto make_claim = [&](ChunkStore& store) {
         auto claim = std::make_shared<FeedSlotClaim>(std::string(name), store.version_clock_.load(std::memory_order_seq_cst) - 1U, slot_output_bytes_, slot_excess_, std::move(user), std::move(peer));
         claim->partitions = partitions;
-        claims.push_back(claim);
-        return std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>>{FeedSlotPartitionView(std::move(slot), partitions), std::move(claim)};
+        return claim;
     };
     {
         auto store = BeginExclusive();
@@ -854,9 +857,15 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         auto slot = validate(*store);
         auto& claims = slot_claims_[std::string(name)];
         const auto held = holders(claims);
-        if (std::any_of(held.begin(), held.end(), [](const auto& claim) { return claim->takeover_pending.load(std::memory_order_acquire); }))
+        if (std::any_of(held.begin(), held.end(), [](const auto& claim) {
+            return claim->takeover_reserved || claim->takeover_pending.load(std::memory_order_acquire);
+        }))
             throw FeedSlotBusyError("feed slot ownership handoff is pending", "takeover_pending");
-        if (held.empty()) return publish(*store, claims, std::move(slot));
+        if (held.empty()) {
+            auto claim = make_claim(*store);
+            claims.push_back(claim);
+            return {FeedSlotPartitionView(std::move(slot), partitions), std::move(claim)};
+        }
         if (!takeover) throw FeedSlotBusyError("feed slot already has a watch");
         // TAKEOVER replaces one watch.
         if (held.size() != 1U) throw FeedSlotBusyError("feed slot partitions are held by several watches");
@@ -869,7 +878,13 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
                 throw FeedSlotBusyError("feed slot owner is attaching or returning", "takeover_pending");
             if (auto* hook = owner->hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeTakeoverReservation, 0U);
+            // Reserve the entire request before the displaced watch is fenced.
+            // If the decision throws, the weak reservation expires in place.
+            auto reserved = make_claim(*store);
+            reserved->takeover_reserved = true;
+            claims.push_back(reserved);
             EnterStatementDecision();
+            replacement = std::move(reserved);
             old->takeover_pending.store(true, std::memory_order_release);
         }
     }
@@ -893,24 +908,23 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     const auto found = slot_claims_.find(std::string(name));
-    if (!old->valid.load(std::memory_order_acquire) || found == slot_claims_.end() ||
-        std::none_of(found->second.begin(), found->second.end(), [&](const auto& held) { return held.lock() == old; }))
+    if (!replacement->valid.load(std::memory_order_acquire) || !old->valid.load(std::memory_order_acquire) ||
+        found == slot_claims_.end())
         throw FeedSlotLostError("feed slot was removed during takeover");
-    auto slot = validate(*store);
-    // Another watch may have taken a partition the replaced one did not hold.
-    const auto held = holders(found->second);
-    if (std::any_of(held.begin(), held.end(), [&](const auto& claim) { return claim != old; }))
-        throw FeedSlotBusyError("feed slot already has a watch");
+    auto slot = FeedSlotPartitionView(validate(*store), replacement->partitions);
     old->valid.store(false, std::memory_order_release);
     std::erase_if(found->second, [&](const auto& claim) { return claim.lock() == old; });
-    return publish(*store, found->second, std::move(slot));
+    replacement->completed = store->version_clock_.load(std::memory_order_seq_cst) - 1U;
+    replacement->takeover_reserved = false;
+    return {std::move(slot), std::move(replacement)};
 }
 
-void Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim, const std::string& owner) {
+std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
+    const std::function<void(std::string_view)>& authorize_owner) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    lease->store().feed_slots_->BindOwner(claim->name, owner);
+    return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
 
 FeedSlot Table::ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {

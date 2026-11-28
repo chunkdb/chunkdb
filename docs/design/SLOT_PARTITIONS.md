@@ -23,7 +23,7 @@ Schema, progress and resync pushes go to every watch of the slot.
 A watch whose partitions overlap another watch's gets SLOT_BUSY; TAKEOVER replaces the one watch holding them, after publishing its accepted ACK, and refuses when they are held by several watches.
 The watch starts at the lowest position of its partitions; for each partition it skips the changes at or below that partition's position.
 `ACK r` raises every partition of the watch to at least r: the watch was sent every change of its partitions through r.
-SHOW SLOTS `acked` is the lowest partition position, which history retention and `lag_revisions` use; `partitions` lists each partition's `acked` and `attached`.
+SHOW SLOTS `acked` is the lowest partition position, which history retention and `lag_revisions` use. Each `partitions` entry includes its saved `acked`, whether a watch is attached, and the live holder's `peer` and `last_ack_ms`.
 A restore or SWAP TABLES marks every partition to resync; a watch starts with resync when any of its partitions has the mark, and an ACK past a partition's position clears that partition's mark.
 
 ## Groups

@@ -53,7 +53,6 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     auto floors = FeedSlotPartitionFloors(slot, claim->partitions);
     auto result = std::shared_ptr<SlotWatch>(new SlotWatch(std::move(table), std::move(claim), start,
         std::move(options), resync, std::move(floors)));
-    result->slot_owner_ = slot.owner;
     result->acknowledged_ = slot.position.revision;
     result->written_ = slot.position.revision;
     FeedOptions live_options = result->options_;
@@ -67,9 +66,8 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     { std::lock_guard lock(result->claim_->owner_mutex); result->claim_->owner = result; }
     return result;
 }
-void SlotWatch::BindOwner(const std::string& user) {
-    if (slot_owner_) return;
-    try { table_->BindClaimedFeedSlotOwner(claim_, user); }
+std::string SlotWatch::BindOwner(const std::function<void(std::string_view)>& authorize_owner) {
+    try { return table_->BindClaimedFeedSlotOwner(claim_, authorize_owner); }
     catch (const std::exception&) {
         // The attach was never granted: free the slot now, not when the
         // catch-up worker drops this watch.
@@ -77,7 +75,6 @@ void SlotWatch::BindOwner(const std::string& user) {
         Cancel();
         throw;
     }
-    slot_owner_ = user;
 }
 SlotWatch::SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
     FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors)

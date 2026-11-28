@@ -209,7 +209,7 @@ SHOW SLOTS retains `table`, `name`, `epoch`, `acked`, `retained_bytes` and `lost
 | `filters.chunks` | Boolean; false by default. |
 | `lost_reason` | Null for a live slot; `retention_limit` or `schema_filter` for a persisted loss. |
 | `owner` | Bulk user name, shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner. |
-| `partitions` | Array after `owner` containing one `{partition, acked, attached}` map per partition. The slot's top-level `acked` is the lowest partition position. |
+| `partitions` | Array after `owner` containing one `{partition, acked, attached, peer, last_ack_ms}` map per partition. The slot's top-level `acked` is the lowest partition position. Each holder's peer address and ACK age come from live state. |
 
 Area arrays contain `2*d` values: `[x0,y0,x1,y1]` in 2D and `[x0,y0,z0,x1,y1,z1]` in 3D, and clients do not hard-code four entries.
 A rename changes only the display name; a dropped ID retains its position with a null display name.
@@ -232,15 +232,16 @@ All accepted TCP connections, including TLS, set keepalive with `--tcp-keepalive
 Platform rounding and probe counts are documented; this OS probe interval is not a promise of an exact consumer-death detection time.
 
 TAKEOVER serializes with old-claim ACK validation, revokes that claim, stops its reader/pump, and closes its connection with best-effort KILLED reason=slot_takeover.
+It first checks and reserves every requested partition. The reservation blocks competing claims until the replacement attaches or the request fails.
 It publishes only the last actually received and validated ACK, including a pending durable publication, before attaching the new owner.
 It never automatically ACKs merely sent/delivered changes, chunks or progress; unacknowledged revisions remain replayable.
 The replacement starts at the persisted ACK; crash before persistence can replay events, never lose acknowledged durable progress.
 A claim generation fences late old ACKs. Valid claims can send and acknowledge concurrently when they hold disjoint partitions.
 Lock ordering never waits for socket drainage or worker shutdown while holding table/catalog locks.
 Concurrent ownership handoffs return SLOT_BUSY reason=takeover_pending rather than create a second owner.
-An ordinary attach needs READ; a slot another user owns, or one without a recorded owner attached by ADMIN on `*`, additionally needs ADMIN on `*` for as long as the watch lasts.
+An ordinary attach needs READ. Watching a slot another user owns additionally needs ADMIN on `*` for as long as the watch lasts.
 Takeover of the same user's connection needs READ, and another user's connection additionally needs ADMIN on `*`, matching G2.
-A slot without a recorded owner takes the user of its first granted attach that ADMIN on `*` does not allow, saved before the watch starts.
+A slot without a recorded owner takes the user of its first authenticated attachment, saved before the watch starts. The slot record lock serializes owner binding and authorization against the recorded owner.
 
 ## Lineage and restoration (A9)
 

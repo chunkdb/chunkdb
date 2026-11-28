@@ -38,6 +38,13 @@ struct FeedSlotPartition {
     friend bool operator==(const FeedSlotPartition&, const FeedSlotPartition&) = default;
 };
 
+// A table listing's snapshot of a watch. One holder can cover several partitions.
+struct FeedSlotHolder {
+    std::string user{};
+    std::string peer{};
+    std::optional<std::chrono::steady_clock::time_point> last_ack{};
+};
+
 struct FeedSlot {
     std::string name;
     FeedPosition position;
@@ -62,8 +69,8 @@ struct FeedSlot {
     // Empty for a slot without partitions; otherwise one per partition, and
     // `position` and `resync` are the lowest of them and any of them.
     std::vector<FeedSlotPartition> partitions{};
-    // Filled by a table listing: per partition, whether a watch holds it.
-    std::vector<bool> partitions_attached{};
+    // Filled by a table listing: the current holder of each partition, if any.
+    std::vector<std::shared_ptr<const FeedSlotHolder>> partition_holders{};
 };
 
 class FeedSlotFiltersError : public std::invalid_argument {
