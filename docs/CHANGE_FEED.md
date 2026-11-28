@@ -64,7 +64,7 @@ It marks a sender-drained revision; slot progress also stays within the durable 
 
 A slot is a named consumer that retains changes until its saved acknowledgement advances.
 A restore or SWAP TABLES moves a slot away from its consumer's position, so its next watch without AFTER starts with resync until an acknowledgement passes it; a watch with AFTER follows the epoch and lineage rules above.
-Create it with fixed AREA, COLUMNS, NO BEFORE, or CHUNKS filters when a consumer needs a restricted stream.
+Create it with fixed AREA, COLUMNS, CHANNEL, NO BEFORE, or CHUNKS filters when a consumer needs a restricted stream.
 WATCH inherits these filters; changing them requires a different slot.
 Projection IDs survive renames, but dropping a projected column makes its slot lost with `reason=schema_filter`.
 Acknowledgements alone cannot make writes to another system atomic.
@@ -93,11 +93,11 @@ An ordinary watch resyncs instead of queuing a change larger than its share.
 A slot becomes lost when its retained history exceeds its limit.
 Reducing a table's limits can also trigger resync or mark existing slots lost.
 
-## Slots watched with AREA
+## Slots watched with AREA or CHANNEL
 
 ACK accepts at most the last change, chunks or progress revision delivered to your application.
-A slot watch with AREA filters mutations, while progress can advance its ACK through completed writes outside its areas.
-Writes outside its areas still add to the slot's retained history until acknowledged, which can exceed `slot_max_bytes` and mark the slot lost.
+A slot with AREA or CHANNEL can skip mutations. Progress can advance its ACK through completed commits that the watch skipped.
+Skipped commits still add to the slot's retained history until acknowledged, which can exceed `slot_max_bytes` and mark the slot lost.
 Consume and acknowledge progress as well as mutations, or raise `slot_max_bytes` to cover the writes between acknowledgements.
 SHOW SLOTS reports each slot's retained bytes.
 

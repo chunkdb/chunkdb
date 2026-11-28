@@ -44,11 +44,14 @@ A change whose commit published a message has one more element after `chunk_chan
 A CHUNKS push likewise appends `messages` after `txn`.
 A lagging CHUNKS watch never merges a push that carries a message with other pushes.
 Other pushes keep their element count, so clients that read the elements they know keep working.
-AREA drops a change that keeps no data in its areas, with its message: a message belongs to its commit's data.
-COLUMNS, NO BEFORE and CHUNKS shape the data and never drop a change that carries a message, so a watch without AREA receives a published change even when it has no blocks.
-HELLO lists the `messages` feature.
+CHANNEL on WATCH or CREATE SLOT selects commits that publish on any of up to 64 quoted channel names. A matching change carries its message and the same data it would carry without CHANNEL.
+AREA drops a change that keeps no data in its areas, with its message. The message belongs to the whole commit, so a transaction can keep its message when only a different chunk survives the AREA filter.
+COLUMNS, NO BEFORE and CHUNKS shape the data of qualifying commits. A watch without AREA can receive a matching message even when its change has no blocks.
+Channel sets are ordered and deduplicated before use as projection keys or slot filters. A slot persists its set in the [slot records](../STORAGE_FORMAT.md#feed-slots-and-archives) and applies it during live delivery and replay.
+The archive reader walks a revision's frames in coordinate order. It reads the first frame's channel before collecting output for a filtered slot, and still validates and applies skipped frames to its replay state.
+HELLO lists `messages` for publishing and `watch_channel` for filtering.
 
 ## Cost
 
 A write without PUBLISH writes the same frame bytes as before and does no new work but reading one thread-local pointer.
-The feed, the archive reader and replay only test whether a frame has the TLV.
+Channel matching runs on the watch readers. Ordinary watches with the same channel set and other filters share the ring projection and its encoded frame.

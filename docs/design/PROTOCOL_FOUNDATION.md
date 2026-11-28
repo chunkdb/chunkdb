@@ -185,26 +185,29 @@ ACK remains monotonic, in the watch epoch and no greater than the last eligible 
 
 A `chunks` push carries mutations exactly like `change`, so a fully written `chunks` frame delivered to the application is ACK-eligible and starts (or keeps) the deadline of the oldest unacknowledged mutation; progress stays ACK-eligible but never starts or extends the timeout; schema, resync and unknown pushes move nothing.
 
-CREATE SLOT persists normalized AREA, COLUMNS, NO BEFORE and CHUNKS filters with its ACK position.
+CREATE SLOT persists normalized AREA, COLUMNS, CHANNEL, NO BEFORE and CHUNKS filters with its ACK position.
 WATCH omitting filters inherits them; explicitly supplied filters must match exactly after canonicalization, or return INVALID_ARGUMENT reason=slot_filters.
 Column projections persist stable column ids in declared order; equivalent area bounds normalize identically, independent of spelling.
+Channel filters persist distinct names in lexical order.
 A dropped projected column makes the slot lost with reason=schema_filter; it never silently broadens or changes the projection.
 Changing filters requires creating a different slot; IF NOT EXISTS must compare filters rather than silently accept incompatible existing state.
 Task 51 implements these fixed filters, including a CHUNKS event for each relevant committed chunk; task 56 adds lagging-consumer coalescing; watches and slots take several areas.
 The chunk push prefix is selected by dims and does not depend on the form format.
 
-CREATE SLOT accepts each AREA, COLUMNS, NO BEFORE, CHUNKS and OWNER suffix once, in any order after `ON table`.
+CREATE SLOT accepts each AREA, COLUMNS, CHANNEL, NO BEFORE, CHUNKS and OWNER suffix once, in any order after `ON table`.
 OWNER names the user the slot belongs to, by default the user running CREATE SLOT; IF NOT EXISTS with OWNER also requires an existing slot to have that owner, or returns INVALID_ARGUMENT reason=slot_filters.
 SHOW SLOTS retains `table`, `name`, `epoch`, `acked`, `retained_bytes` and `lost`, adding the following keys.
 
 | Key | Shape |
 | --- | --- |
-| `filters` | Map `{area,columns,column_ids,no_before,chunks}`. |
-| `filters.area` | Null for no area; otherwise `[lower_axis_0,…,lower_axis_d-1,upper_axis_0,…,upper_axis_d-1]`, with signed coordinates and inclusive bounds. |
+| `filters` | Map `{area,areas,columns,column_ids,no_before,chunks,channels}`. |
+| `filters.area` | One inclusive area with signed coordinates, or null with no area or several areas. |
+| `filters.areas` | All areas in coordinate order, or null with no area filter. |
 | `filters.columns` | Null for all columns; otherwise `[bulk_name_or_null,…]`, aligned with `column_ids`. |
 | `filters.column_ids` | Null for all columns; otherwise `[unsigned_column_id,…]`, containing persisted stable IDs in projection order. |
 | `filters.no_before` | Boolean; false by default. |
 | `filters.chunks` | Boolean; false by default. |
+| `filters.channels` | Sorted array of distinct channel names, or null with no channel filter. |
 | `lost_reason` | Null for a live slot; `retention_limit` or `schema_filter` for a persisted loss. |
 | `owner` | Bulk user name, shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner. |
 
@@ -213,6 +216,7 @@ A rename changes only the display name; a dropped ID retains its position with a
 Persisted IDs determine WATCH and IF NOT EXISTS identity, rather than names that can change.
 Checked slot records use format 4, with the table dimensionality and a filter-format header flag owned by incompatibility bit 8.
 Their flags store loss, AREA, COLUMNS, NO BEFORE, CHUNKS, schema-filter loss and an owner; projection IDs retain declared order.
+Header flag `0x8` adds the channel list to each slot, as specified in [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
 The filter-format flag never clears after filtering metadata was recorded.
 The owner needs no feature bit; earlier development formats 1 to 3 are refused.
 Schema replacement and startup compare every live projection ID before serving, persisting schema-filter loss for a missing ID.

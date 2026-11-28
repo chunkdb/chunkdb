@@ -326,6 +326,7 @@ struct CreateSlot {
     bool no_before = false;
     bool chunks = false;
     std::optional<std::string> owner{};
+    std::vector<std::string> channels{};
 };
 struct DropSlot {
     std::string name;
@@ -382,6 +383,7 @@ struct Watch {
     std::optional<FeedPosition> after{};
     std::optional<std::uint64_t> ack_timeout_ms{};
     bool takeover = false;
+    std::vector<std::string> channels{};
 };
 struct Unwatch {};
 struct Ack {

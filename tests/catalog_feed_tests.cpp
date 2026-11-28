@@ -813,8 +813,9 @@ void TestCatalogSlotRecordUpgrade() {
     }
     auto record = ReadCatalogRevision(dir.path()).value();
     assert(!record.in_progress);
-    // Simulate a complete position from before slot filter maps included areas.
-    std::vector<std::uint8_t> old_inputs;
+    // Simulate a complete position from before slot filter maps included channels.
+    const std::string_view old_format = "slot_areas";
+    std::vector<std::uint8_t> old_inputs(old_format.begin(), old_format.end());
     WriteLe64(old_inputs, config.feed_buffer_bytes);
     WriteLe64(old_inputs, config.slot_max_bytes);
     const auto old_digest = crypto::Sha256Of(old_inputs);
@@ -844,6 +845,18 @@ void TestCatalogSlotRecordUpgrade() {
     const auto& filters = Field(Field(*slot, "data"), "filters");
     const auto& areas = Field(filters, "areas");
     assert(areas.type == '*' && areas.items.size() == 1U);
+    assert(Field(filters, "channels").type == '_');
+
+    SessionState writer;
+    assert(engine.Execute(writer, "HELLO 3").starts_with("%"));
+    assert(engine.Execute(writer, "CREATE SLOT 'new_slot' ON realm CHANNEL 'orders', 'audit', 'orders'") == "+OK\r\n");
+    const auto update = Parse(NextBytes(*session.catalog_watch));
+    assert(update.items.at(0).value == "catalog" && update.items.at(5).items.size() == 1U);
+    const auto& created = update.items.at(5).items.front();
+    assert(Field(created, "kind").value == "slot" && Field(created, "name").value == "new_slot");
+    const auto& channels = Field(Field(Field(created, "data"), "filters"), "channels");
+    assert(channels.type == '*' && channels.items.size() == 2U);
+    assert(channels.items[0].value == "audit" && channels.items[1].value == "orders");
 }
 
 void ArmFailpoint(const char* name) {

@@ -40,6 +40,7 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     options.areas = slot.filters.areas;
     options.column_ids = slot.filters.column_ids;
     options.no_before = slot.filters.no_before; options.chunks = slot.filters.chunks;
+    options.channels = slot.filters.channels;
     if (options.after && table->lineage() && options.after->epoch == table->lineage()->parent_epoch &&
         options.after->revision == table->lineage()->fork_revision) options.after->epoch = table->store_id();
     auto start = slot.position;
@@ -57,6 +58,7 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     live_options.after.reset();
     live_options.ack_timeout_ms.reset();
     live_options.areas.clear();
+    live_options.channels.clear();
     live_options.column_ids.reset(); live_options.no_before = false;
     result->live_ = result->table_->SubscribeFeed(live_options, true);
     result->join_ = result->live_->position().revision;
@@ -461,6 +463,7 @@ bool SlotWatch::Work() {
         options.after.reset();
         options.ack_timeout_ms.reset();
         options.areas.clear();
+        options.channels.clear();
         options.column_ids.reset(); options.no_before = false;
         live_ = table_->SubscribeFeed(options, true);
         join_ = live_->position().revision;
@@ -489,7 +492,8 @@ bool SlotWatch::Work() {
             }
             // The reader keeps only what this watch sends, so its budget
             // counts the frames this watch sends.
-            if (Filtered()) archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks});
+            if (Filtered())
+                archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels});
             changed = true;
         }
         if (!pending_) {
@@ -524,6 +528,14 @@ bool SlotWatch::Work() {
 }
 bool SlotWatch::Deliver(bool filtered) {
     const bool mutation = pending_->kind == FeedEntry::Kind::kChange || pending_->kind == FeedEntry::Kind::kChunks;
+    // The archive omits the frame for skipped mutations. Skip them before
+    // CHUNKS can merge them, while still moving the progress cursor.
+    if (mutation && (filtered ? !pending_->protocol_frame : !FeedEntryMatchesChannels(*pending_, options_.channels))) {
+        cursor_ = pending_->position;
+        pending_.reset();
+        projected_ = false;
+        return true;
+    }
     if (options_.chunks && mutation && !filtered && !projected_) {
         // Projected once, so a waiting push keeps its built frame and its place in the pool queue.
         auto projected = ChunkFeedEntry(pending_, table_->geometry(), options_.areas, options_.column_ids);

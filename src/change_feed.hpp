@@ -71,6 +71,7 @@ class FeedProjectionGroup {
         std::optional<std::vector<std::uint32_t>> column_ids;
         bool no_before = false;
         bool chunks = false;
+        std::vector<std::string> channels{};
         friend bool operator==(const Key&, const Key&) = default;
     };
     explicit FeedProjectionGroup(Key key) : key_(std::move(key)) {}

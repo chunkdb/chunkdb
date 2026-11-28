@@ -28,6 +28,7 @@ class FeedRecoveryRequiredError : public std::runtime_error {
 inline constexpr std::size_t kDefaultFeedBufferBytes = 64ULL * 1024ULL * 1024ULL;
 // The most chunk-coordinate areas one watch can give.
 inline constexpr std::size_t kMaxFeedAreas = 64U;
+inline constexpr std::size_t kMaxFeedChannels = 64U;
 
 struct FeedPosition {
     StoreId epoch{};
@@ -58,6 +59,8 @@ struct FeedOptions {
     // Publication/control wake notification: must not block, throw or re-enter.
     // Runs on the sender or exclusive table control, never ordinary writers.
     std::function<void()> notify{};
+    // Empty accepts every commit; otherwise at least one channel must match.
+    std::vector<std::string> channels{};
 };
 
 struct FeedBlockChange {
@@ -155,6 +158,7 @@ class FeedSubscription {
     std::weak_ptr<Table> table_;
     FeedPosition position_;
     std::vector<FeedArea> areas_;
+    std::vector<std::string> channels_;
     std::optional<std::vector<std::uint32_t>> column_ids_;
     bool no_before_ = false;
     bool chunks_ = false;

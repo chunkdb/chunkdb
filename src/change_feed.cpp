@@ -838,8 +838,10 @@ std::string FeedSubscription::ResyncFrame() {
 }
 
 FeedSubscription::FeedSubscription(std::shared_ptr<ChangeFeed> feed, std::weak_ptr<Table> table, const FeedOptions& options)
-    : feed_(std::move(feed)), table_(std::move(table)), areas_(options.areas), column_ids_(options.column_ids), no_before_(options.no_before) {
+    : feed_(std::move(feed)), table_(std::move(table)), areas_(options.areas), channels_(options.channels),
+      column_ids_(options.column_ids), no_before_(options.no_before) {
     SortFeedAreas(areas_);
+    NormalizeFeedChannels(channels_);
 }
 void FeedSubscription::Track(std::uint64_t revision) {
     if (group_) group_->Move(group_position_, revision);
@@ -895,8 +897,8 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     return result;
 }
 void ChangeFeed::JoinGroup(FeedSubscription& sub, bool chunks, FeedProjectionGroup::Released& released) {
-    if (sub.slot_ || (sub.areas_.empty() && !sub.column_ids_ && !sub.no_before_ && !chunks)) return;
-    FeedProjectionGroup::Key key{sub.areas_, sub.column_ids_, sub.no_before_, chunks};
+    if (sub.slot_ || (sub.areas_.empty() && !sub.column_ids_ && !sub.no_before_ && !chunks && sub.channels_.empty())) return;
+    FeedProjectionGroup::Key key{sub.areas_, sub.column_ids_, sub.no_before_, chunks, sub.channels_};
     std::erase_if(groups_, [](const auto& group) { return group.expired(); });
     std::shared_ptr<FeedProjectionGroup> group;
     for (const auto& weak : groups_) {
@@ -996,19 +998,20 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
             });
         if (next == ring_.end()) return nullptr;
         auto entry = next->entry;
-        if (sub.chunks_ && entry->kind == FeedEntry::Kind::kChange && !entry->chunk_forms_complete) {
+        // Another member of the projection group may already have projected it.
+        auto shared = sub.group_ ? sub.group_->Find(entry, floor_, released) : std::nullopt;
+        const bool project = !shared && (sub.channels_.empty() || FeedEntryMatchesChannels(*entry, sub.channels_));
+        if (project && sub.chunks_ && entry->kind == FeedEntry::Kind::kChange && !entry->chunk_forms_complete) {
             // Earlier ordinary-only captures contain one row, not a whole chunk.
             // Force a truthful rebuild instead of inventing the missing image.
             sub.invalid_ = true;
             continue;
         }
-        // Another member of the projection group may already have projected it.
-        auto shared = sub.group_ ? sub.group_->Find(entry, floor_, released) : std::nullopt;
         // Snapshot the historical schema under the sender's ring lock, then
         // project outside it. Ordinary unfiltered reads allocate no schema copy.
         std::vector<Column> columns;
         std::optional<Geometry> chunk_geometry;
-        if (!shared) {
+        if (project) {
             if (sub.column_ids_) columns = geometry_->LayoutAt(entry->schema_version).schema().columns;
             if (sub.chunks_ && !sub.slot_) chunk_geometry = geometry_;
         }
@@ -1016,9 +1019,11 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
         std::shared_ptr<const FeedEntry> filtered;
         if (shared) filtered = std::move(*shared);
         else {
-            filtered = sub.chunks_ && !sub.slot_ && entry->kind == FeedEntry::Kind::kChange
-                ? ChunkFeedEntry(entry, *chunk_geometry, sub.areas_, sub.column_ids_)
-                : FilterFeedEntry(entry, sub.areas_, sub.column_ids_, sub.no_before_, columns);
+            if (project) {
+                filtered = sub.chunks_ && !sub.slot_ && entry->kind == FeedEntry::Kind::kChange
+                    ? ChunkFeedEntry(entry, *chunk_geometry, sub.areas_, sub.column_ids_)
+                    : FilterFeedEntry(entry, sub.areas_, sub.column_ids_, sub.no_before_, columns);
+            }
             // Each group shares at most an equal part of the feed budget.
             if (sub.group_) sub.group_->Add(entry, filtered, budget(), group_count_);
         }

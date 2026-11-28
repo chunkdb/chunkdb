@@ -24,6 +24,7 @@
 #include "feature_flags.hpp"
 #include "feature_activation_records.hpp"
 #include "feed_slots.hpp"
+#include "feed_protocol.hpp"
 #include "backup.hpp"
 #include "slot_watch.hpp"
 #include "snapshot_generation.hpp"
@@ -575,9 +576,10 @@ void Table::StopFeed() {
 FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const FeedSlotFilters& given,
     std::optional<std::string> owner, bool owner_given) {
     RequireValidFeedSlotName(name);
-    // A slot records its areas in one order, so equal sets compare equal.
+    // A slot records each area and channel set in one order.
     auto filters = given;
     SortFeedAreas(filters.areas);
+    NormalizeFeedChannels(filters.channels);
     if (filters.areas.size() > kMaxFeedAreas) throw std::invalid_argument("a slot takes at most 64 areas");
     if (owner) RequireValidFeedSlotOwner(*owner);
     std::lock_guard ddl(ddl_mutex_);
@@ -795,6 +797,8 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     const std::function<void(std::string_view)>& authorize_owner, std::string peer) {
     std::shared_ptr<FeedSlotClaim> old;
     std::shared_ptr<SlotWatch> owner;
+    auto channels = options.channels;
+    NormalizeFeedChannels(channels);
     const auto validate = [&](ChunkStore& store) {
         if (store.access_mode_ != AccessMode::kReadWrite || store.allow_multiple_processes_)
             throw std::invalid_argument("feed slots require a single-process read-write table");
@@ -807,6 +811,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         auto areas = options.areas;
         SortFeedAreas(areas);
         if ((!areas.empty() && areas != slot.filters.areas) ||
+            (!channels.empty() && channels != slot.filters.channels) ||
             (options.column_ids && options.column_ids != slot.filters.column_ids) ||
             (options.no_before && !slot.filters.no_before) || (options.chunks && !slot.filters.chunks))
             throw FeedSlotFiltersError("feed slot filters differ from WATCH filters");

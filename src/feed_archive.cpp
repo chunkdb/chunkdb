@@ -622,6 +622,10 @@ struct FeedArchiveReader::Impl {
         use_empty(first_schema, 0U, 0U);
     }
 
+    bool MatchesChannel(const std::optional<FeedMessage>& message) const {
+        return !filter || filter->channels.empty() || (message && FeedChannelHolds(filter->channels, message->channel));
+    }
+
     bool Apply(Cursor& cursor, FeedEntry* entry, std::size_t* frame_bytes, std::optional<FeedMessage>& message) {
         if (!cursor.initialized) {
             Initialize(cursor);
@@ -646,7 +650,8 @@ struct FeedArchiveReader::Impl {
             throw std::runtime_error("feed archive collection frame would delete present blocks");
         (void)ReplayFeedFrame(bytes, geometry, &cursor.state, features);
         if (entry && !info.gc) {
-            if (entry->schema_version != 0U && (entry->schema_version != info.schema_version ||
+            const bool first = entry->schema_version == 0U;
+            if (!first && (entry->schema_version != info.schema_version ||
                 entry->commit_time_ms != info.commit_time_ms || entry->user != info.user))
                 throw std::runtime_error("frames of an archived feed change disagree");
             entry->schema_version = info.schema_version;
@@ -656,8 +661,14 @@ struct FeedArchiveReader::Impl {
             if (info.message) {
                 // One frame of a commit carries its message.
                 if (message) throw std::runtime_error("an archived feed change carries more than one message");
+                if (filter && !filter->channels.empty() && !first)
+                    throw std::runtime_error("an archived feed message is not on the first frame");
                 message = std::move(info.message);
             }
+        }
+        // Slot cursors are in coordinate order and the first frame carries
+        // the message. Decide before collecting or budgeting any output.
+        if (entry && !info.gc && MatchesChannel(message)) {
             const auto& layout = geometry.LayoutAt(info.schema_version);
             std::optional<Geometry> historical_geometry;
             if (info.schema_version != geometry.layout().schema().version) {
@@ -760,7 +771,8 @@ struct FeedArchiveReader::Impl {
             }
             if (filter && chunk_forms) entry->kind = FeedEntry::Kind::kChunks;
             // A filtered watch sends nothing of a change that keeps nothing.
-            const bool sent = !filter || FeedEntryKept(*entry, !filter->areas.empty(), message.has_value());
+            const bool sent = MatchesChannel(message) &&
+                (!filter || FeedEntryKept(*entry, !filter->areas.empty(), message.has_value()));
             if (sent && message) {
                 // AREA applies to the whole revision: a different chunk can
                 // keep a change whose MESSAGE was on an excluded chunk.

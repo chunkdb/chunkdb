@@ -380,8 +380,7 @@ void MessagesRideTheirCommit() {
     assert(OnlyMessage(*entry, "audit", "same"));
 }
 
-// Only AREA drops a change, with its messages; the wire form adds the
-// messages element only to a change that carries one.
+// AREA drops changes without data in its bounds, with their messages.
 void MessagesFollowAreaFilters() {
     auto entry = std::make_shared<FeedEntry>();
     entry->messages.push_back({"orders", std::string("\0\r\n", 3U)});
@@ -396,6 +395,56 @@ void MessagesFollowAreaFilters() {
     const auto encoded = EncodeFeedEntry(chunks);
     assert(encoded.starts_with(">10\r\n$6\r\nchunks\r\n"));
     assert(encoded.ends_with(std::string("*0\r\n_\r\n_\r\n*1\r\n*2\r\n$6\r\norders\r\n$3\r\n") + std::string("\0\r\n", 3U) + "\r\n"));
+}
+
+void ChannelWatchProjection() {
+    ScopedTempDir dir("chunkdb-feed-channel-projection");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState writer, first, second, other, all, chunks;
+    for (auto* session : {&writer, &first, &second, &other, &all, &chunks})
+        assert(engine.Execute(*session, "HELLO 3\r\n")[0] == '%');
+    assert(engine.Execute(writer, "CREATE TABLE t (n u8, m u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    const std::string projected = "WATCH t AREA 1 0 TO 1 0 COLUMNS m CHANNEL ";
+    assert(engine.Execute(first, projected + "'audit', 'orders'\r\n")[0] == '%');
+    assert(engine.Execute(second, projected + "'orders', 'audit', 'audit'\r\n")[0] == '%');
+    assert(engine.Execute(other, projected + "'other'\r\n")[0] == '%');
+    assert(engine.Execute(all, "WATCH t CHANNEL 'orders'\r\n")[0] == '%');
+    assert(engine.Execute(chunks, "WATCH t CHUNKS CHANNEL 'orders'\r\n")[0] == '%');
+
+    (void)VersionReply(engine.Execute(writer, "SET BLOCK 2 0 IN t n = 1, m = 2\r\n"));
+    const auto different = VersionReply(engine.Execute(writer, "SET BLOCK 2 0 IN t m = 3 PUBLISH 'other' 'wrong channel'\r\n"));
+    const auto outside = VersionReply(engine.Execute(writer, "SET BLOCK 0 0 IN t n = 4, m = 4 PUBLISH 'orders' 'outside'\r\n"));
+    assert(engine.Execute(writer, "BEGIN\r\n") == "+OK\r\n");
+    assert(engine.Execute(writer, "SET BLOCK 0 0 IN t m = 5\r\n") == "_\r\n");
+    assert(engine.Execute(writer, "SET BLOCK 2 0 IN t m = 6 PUBLISH 'orders' 'mixed'\r\n") == "_\r\n");
+    const auto mixed = VersionReply(engine.Execute(writer, "COMMIT\r\n"));
+
+    const auto projected_change = Next(*first.watch);
+    assert(projected_change->position.revision == mixed && projected_change->blocks.size() == 1U);
+    assert((projected_change->blocks[0].chunk == ChunkCoord{1, 0}));
+    assert(projected_change->blocks[0].after->size() == 1U && OnlyMessage(*projected_change, "orders", "mixed"));
+    assert(Next(*second.watch) == projected_change && projected_change->protocol_frame);
+    const auto other_change = Next(*other.watch);
+    assert(other_change->position.revision == different && OnlyMessage(*other_change, "other", "wrong channel"));
+    assert(Next(*all.watch)->position.revision == outside);
+    const auto whole = Next(*all.watch);
+    assert(whole->position.revision == mixed && whole->blocks.size() == 2U && whole->blocks[0].after->size() == 2U);
+    assert(OnlyMessage(*whole, "orders", "mixed"));
+    assert(Next(*chunks.watch)->position.revision == outside);
+    const auto forms = Next(*chunks.watch);
+    assert(forms->kind == FeedEntry::Kind::kChunks && forms->position.revision == mixed && forms->chunk_forms.size() == 2U);
+    assert(OnlyMessage(*forms, "orders", "mixed"));
+
+    const auto unchanged = VersionReply(engine.Execute(writer, "SET BLOCK 2 0 IN t m = 6 PUBLISH 'orders' 'same'\r\n"));
+    const auto message_only = Next(*all.watch);
+    assert(message_only->position.revision == unchanged && message_only->blocks.empty());
+    assert(OnlyMessage(*message_only, "orders", "same"));
+    // Replacing AREA keeps the channel filter and joins the new projection.
+    assert(engine.Execute(first, "WATCH AREA 0 0 TO 0 0\r\n")[0] == '%');
+    (void)VersionReply(engine.Execute(writer, "SET BLOCK 0 0 IN t m = 7 PUBLISH 'other' 'skip'\r\n"));
+    const auto replaced = VersionReply(engine.Execute(writer, "SET BLOCK 0 0 IN t m = 8 PUBLISH 'audit' 'kept'\r\n"));
+    assert(Next(*first.watch)->position.revision == replaced);
 }
 
 // The MESSAGE TLV belongs to the `messages` feature and is bounded.
@@ -1065,5 +1114,6 @@ int main(int argc, char** argv) {
     ProjectionGroupFreesOutsideRing();
     MessagesRideTheirCommit();
     MessagesFollowAreaFilters();
+    ChannelWatchProjection();
     MessageFrames();
 }

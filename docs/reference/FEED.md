@@ -36,6 +36,7 @@ OK
     columns = NULL
     no_before = false
     chunks = false
+    channels = NULL
   owner = admin
 ```
 
@@ -90,10 +91,10 @@ OK
 ## Syntax
 
 ```text
-CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user]
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [CHANNEL 'name' [, 'name' ...]] [NO BEFORE] [CHUNKS] [OWNER user]
 DROP SLOT [IF EXISTS] 'name' ON table
 SHOW SLOTS [ON table] [PREFIX 'name']
-WATCH table [SLOT 'name'] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
+WATCH table [SLOT 'name'] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [CHANNEL 'name' [, 'name' ...]] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
 WATCH CATALOG [AFTER epoch revision]
 WATCH AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]
 ACK revision
@@ -108,6 +109,7 @@ APPLY $1
 - `AREA ..., AREA ...`: WATCH and CREATE SLOT take up to 64 areas with the same axes and keep a chunk inside any of them; WATCH SLOT accepts areas only when they are the slot's areas, in any order and with repeats.
 - `WATCH AREA`: replaces the areas of a streaming table watch without SLOT and takes the same areas as WATCH.
 - `COLUMNS`: project block values in declared order; column IDs preserve the projection across renames, and chunk metadata remains complete.
+- `CHANNEL` accepts up to 64 quoted channel names of 1 to 63 bytes matching `[a-z_][a-z0-9_.]*`. A change qualifies when its commit publishes on any of these channels.
 - `NO BEFORE`: omit previous block and chunk-metadata rows from mutation events.
 - `CHUNKS`: receive each relevant committed chunk's version and whole form instead of block changes; while the watch lags, repeated changes of a chunk merge (see [Notes](#notes)).
 - `OWNER`: the user the slot belongs to; it defaults to the user running CREATE SLOT, and the user need not exist yet.
@@ -158,13 +160,16 @@ APPLY $1
 
 ## Notes
 
-CREATE SLOT accepts AREA, COLUMNS, NO BEFORE, CHUNKS, and OWNER once each, in any order after ON.
+CREATE SLOT accepts AREA, COLUMNS, CHANNEL, NO BEFORE, CHUNKS, and OWNER once each, in any order after ON.
 COLUMNS also accepts parentheses around its names.
 Under `--auth none`, CREATE SLOT without OWNER records no owner.
 A slot without a recorded owner takes the user of its first granted attach without ADMIN on `*`, saved before that watch starts; an attach with ADMIN on `*` records nobody.
 
 Conditional slot creation preserves an existing position, owner and lost state when its filters match, and its OWNER when given.
 WATCH inherits omitted slot filters and rejects supplied filters that differ.
+For CHANNEL it compares distinct names, ignoring order and repeats. SHOW SLOTS and catalog slot records report `filters.channels` in lexical order, with null for a slot without CHANNEL.
+A matching commit carries its message and the same data it would carry without CHANNEL. AREA clips that data and drops the change and its message if no data remains inside the areas. COLUMNS, NO BEFORE and CHUNKS keep their usual effects.
+Without AREA a watch can receive a matching message from an unchanged write. Skipped commits can advance progress, and WATCH AREA changes only the areas.
 A dropped projected column makes the slot lost with `reason=schema_filter`.
 SHOW SLOTS preserves its IDs and uses null for names that no longer exist.
 SHOW SLOTS `revision` is the durable revision recorded for the table's slots, which slot delivery never passes; it advances with each durable frontier pass (`--slot-sync-ms`).
@@ -214,7 +219,8 @@ An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, wit
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
 A table's `data` is its DESCRIBE map without `revision`, so columns, CHECK constraints and options changes appear as `alter`.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
-A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including both `area` and `areas`.
+A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including `area`, `areas` and `channels`.
+Resuming a catalog position saved before `channels` was added sends a resync and a fresh catalog snapshot.
 Changes to a slot's position, lag or loss state leave its catalog record as it was.
 RENAME TO appears as `drop` of the old name and `create` of the new one, SWAP TABLES as `alter` of both names.
 A table that cannot be read without waiting, such as one ALTER TABLE is reopening or one that is fenced, keeps its published records; its changes follow in a later event.

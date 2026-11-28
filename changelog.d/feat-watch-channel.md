@@ -1,0 +1,1 @@
+- Add CHANNEL filters to WATCH and CREATE SLOT, persisted across restart and reported by SHOW SLOTS and WATCH CATALOG. (#156)

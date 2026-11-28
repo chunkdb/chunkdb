@@ -23,8 +23,10 @@ struct FeedSlotFilters {
     std::optional<std::vector<std::uint32_t>> column_ids{};
     bool no_before = false;
     bool chunks = false;
+    // Channel names in sorted order, without repeats; empty accepts every commit.
+    std::vector<std::string> channels{};
     friend bool operator==(const FeedSlotFilters&, const FeedSlotFilters&) = default;
-    [[nodiscard]] bool empty() const noexcept { return areas.empty() && !column_ids && !no_before && !chunks; }
+    [[nodiscard]] bool empty() const noexcept { return areas.empty() && !column_ids && !no_before && !chunks && channels.empty(); }
 };
 
 struct FeedSlot {

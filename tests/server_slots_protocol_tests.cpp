@@ -1673,10 +1673,56 @@ void PersistentFilterDelivery(bool tls) {
     assert(Field(Field(slot, "filters"), "columns").items[0].type == '_');
     const auto error = watch->Command("WATCH t SLOT 'filtered'"); Error(error, "SLOT_LOST");
     assert(error.value.find("reason=schema_filter") != std::string::npos);
-    const auto applied = writer->Command("MIGRATE 'filtered_create' CREATE SLOT 'migration_slot' ON t COLUMNS n NO BEFORE AREA -1 -1 TO 1 1");
+    const auto applied = writer->Command("MIGRATE 'filtered_create' CREATE SLOT 'migration_slot' ON t COLUMNS n NO BEFORE AREA -1 -1 TO 1 1 CHANNEL 'orders', 'audit'");
     assert(applied.type == '+' && applied.value == "applied");
-    assert(Field(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "migration_slot"), "filters"), "columns").items[0].value == "n");
+    const auto migrated = writer->Command("SHOW SLOTS ON t");
+    const auto& migrated_filters = Field(Slot(migrated, "t", "migration_slot"), "filters");
+    assert(Field(migrated_filters, "columns").items[0].value == "n");
+    assert(Field(migrated_filters, "channels").items.size() == 2U && Field(migrated_filters, "channels").items[0].value == "audit");
     Error(writer->Command("MIGRATE 'filtered_conflict' CREATE SLOT IF NOT EXISTS 'migration_slot' ON t COLUMNS n"), "INVALID_ARGUMENT");
+}
+
+void ChannelSlotDelivery(bool tls) {
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect();
+    Create(*writer, " CHANNEL 'orders', 'audit', 'orders' AREA 1 0 TO 1 0 COLUMNS n");
+    writer->Ok("CREATE SLOT IF NOT EXISTS 'consumer' ON t AREA 1 0 TO 1 0 COLUMNS n CHANNEL 'audit', 'orders'");
+    const auto mismatch = writer->Command("CREATE SLOT IF NOT EXISTS 'consumer' ON t AREA 1 0 TO 1 0 COLUMNS n");
+    Error(mismatch, "INVALID_ARGUMENT"); assert(mismatch.value.find("reason=slot_filters") != std::string::npos);
+    const auto shown = writer->Command("SHOW SLOTS ON t");
+    const auto& channels = Field(Field(Slot(shown, "t", "consumer"), "filters"), "channels");
+    assert(channels.type == '*' && channels.items.size() == 2U);
+    assert(channels.items[0].value == "audit" && channels.items[1].value == "orders");
+
+    auto watch = harness.Connect();
+    const auto wrong = watch->Command("WATCH t SLOT 'consumer' CHANNEL 'audit'");
+    Error(wrong, "INVALID_ARGUMENT"); assert(wrong.value.find("reason=slot_filters") != std::string::npos);
+    const auto start = Start(watch->Command("WATCH t SLOT 'consumer' CHANNEL 'audit', 'orders', 'audit'"));
+    (void)Set(*writer, 1, 4);
+    (void)Number(writer->Command("SET BLOCK 4 0 IN t n = 2 PUBLISH 'other' 'skip'"));
+    (void)Number(writer->Command("SET BLOCK 0 0 IN t n = 3 PUBLISH 'audit' 'outside'"));
+    writer->Ok("BEGIN");
+    assert(writer->Command("SET BLOCK 0 0 IN t n = 4").type == '_');
+    assert(writer->Command("SET BLOCK 4 0 IN t n = 5 PUBLISH 'orders' x'00ff'").type == '_');
+    const auto revision = Number(writer->Command("COMMIT"));
+    auto table = harness.catalog->Find("t");
+    FeedSlotTestAccess::Sync(*table);
+    const auto live = NextMessageChange(*watch);
+    assert(Number(live.items[2]) == revision && live.items[6].items.size() == 1U);
+    const auto& block = live.items[6].items[0].items;
+    assert(Number(block[0]) == 4U && block[3].items.size() == 1U && Number(block[3].items[0]) == 5U);
+    const auto& message = live.items[10].items[0].items;
+    assert(message[0].value == "orders" && message[1].value == std::string("\0\xff", 2U));
+    Unwatch(*watch); // Reattach without ACK; CHANNEL is inherited.
+    {
+        auto lease = table->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+        lease->store().CheckpointForTests(1, 0);
+    }
+    assert(Start(watch->Command("WATCH t SLOT 'consumer'")) == start);
+    assert(NextMessageChange(*watch) == live);
+    watch->Line("ACK " + std::to_string(revision)); Unwatch(*watch);
+    assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == revision);
 }
 
 void HistoricalSchemas(bool tls) {
@@ -2015,6 +2061,26 @@ void FilteredArchiveColumns(bool tls) {
         (void)Change(change, kArchivedLabels + 1U);
         for (const auto& block : change.items[6].items) assert(block.items[3].items.size() == 1U);
     });
+}
+void FilteredArchiveChannel(bool tls) {
+    constexpr std::size_t budget = 16384U;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, budget);
+    auto writer = harness.Connect(); Create(*writer, " CHANNEL 'audit'");
+    auto table = harness.catalog->Find("t");
+    const auto large = LabelTransaction(*writer, kArchivedLabels, 4U);
+    const auto published = Number(writer->Command("SET BLOCK 0 4 IN t n = 1 PUBLISH 'audit' 'kept'"));
+    FeedSlotTestAccess::Sync(*table);
+    auto archive = table->ReadFeedArchive(table->ListFeedSlots().front().position);
+    const auto whole = archive.Next();
+    assert(whole && whole->position.revision == large && whole->protocol_frame->size() > budget);
+    auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
+    // Replay must apply the large commit for the following preimage, but
+    // its rows must never count against this watch's output budget.
+    const auto change = NextMessageChange(*watch);
+    assert(Number(change.items[2]) == published && change.items[6].items.size() == 1U);
+    const auto& row = change.items[6].items[0].items;
+    assert(row[2].items[1].value == std::string(120U, 'x') && row[3].items[1].value == row[2].items[1].value);
+    Unwatch(*watch);
 }
 void FilteredArchiveChunks(bool tls) {
     FilteredArchiveChange(tls, " CHUNKS AREA 0 0 TO 0 0", [](const Reply& chunks) {
@@ -2420,11 +2486,12 @@ void FilteredAndIdleProgress(bool tls) {
     Harness harness(tls, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 100ms);
     FeedDeliveryTestAccess::SetHook(harness.server(), &observer);
     Cleanup clear_hook([&] { FeedDeliveryTestAccess::SetHook(harness.server(), nullptr); });
-    auto writer = harness.Connect(); Create(*writer, " AREA 0 0 TO 0 0");
+    auto writer = harness.Connect(); Create(*writer, " AREA 0 0 TO 0 0 CHANNEL 'audit'");
     auto table = harness.catalog->Find("t");
     auto watch = harness.Connect();
     const auto start = Start(watch->Command("WATCH t SLOT 'consumer' AREA 0 0 TO 0 0"));
-    const auto revision = Set(*writer, 7, 4);
+    (void)Number(writer->Command("SET BLOCK 4 0 IN t n = 7 PUBLISH 'audit' 'outside'"));
+    const auto revision = Number(writer->Command("SET BLOCK 0 0 IN t n = 7 PUBLISH 'other' 'skip'"));
     FeedSlotTestAccess::Sync(*table);
     const auto deadline = Clock::now() + 10s;
     std::uint64_t progress = start.second;
@@ -2461,15 +2528,15 @@ void FilteredAndIdleProgress(bool tls) {
 
     // An ordinary filtered watch receives the same idle cut without ACK state.
     auto ordinary = harness.Connect();
-    const auto ordinary_start = Start(ordinary->Command("WATCH t AREA 0 0 TO 0 0"));
-    const auto outside = Set(*writer, 8, 4);
+    const auto ordinary_start = Start(ordinary->Command("WATCH t AREA 0 0 TO 0 0 CHANNEL 'audit'"));
+    const auto skipped = Number(writer->Command("SET BLOCK 0 0 IN t n = 8 PUBLISH 'other' 'skip'"));
     do {
         assert(Clock::now() < deadline);
         const auto event = ordinary->Read();
         assert(event.type == '>' && event.items.size() == 3U && event.items[0].value == "progress");
         assert(event.items[1].value == ordinary_start.first);
         progress = Number(event.items[2]);
-    } while (progress < outside);
+    } while (progress < skipped);
     Unwatch(*ordinary);
 }
 
@@ -3086,6 +3153,7 @@ int main(int argc, char** argv) {
         if (shares_only || !selected.empty()) {
             run("share-independent-delivery", ShareIndependentDelivery); run("share-metadata-delivery", ShareMetadataDelivery); run("table-budget-terminates", TableBudgetStillTerminates);
             run("filtered-archive-area", FilteredArchiveArea); run("filtered-archive-columns", FilteredArchiveColumns);
+            run("filtered-archive-channel", FilteredArchiveChannel);
             run("filtered-archive-chunks", FilteredArchiveChunks);
             run("excess-pool-bound", ExcessPoolBound); run("excess-pool-receipts", ExcessPoolReceipts);
             run("excess-stalled-holder", ExcessStalledHolder); run("TLS-write-cap", TlsWriteCap);
@@ -3112,6 +3180,7 @@ int main(int argc, char** argv) {
         run("terminal-ACK", TerminalErrorBeforeAck);
         run("chunk-forms", ChunkForms);
         run("persistent-filters", PersistentFilterDelivery);
+        run("channel-slot", ChannelSlotDelivery);
         run("several-area-slot", SeveralAreaSlot);
         run("historical-schema", HistoricalSchemas); run("historical-schema-dimensional", HistoricalSchemasDimensional); run("held-lease", ArchiveWhileLeaseHeld);
         run("archive-diagnostics", ArchiveLogsAfterOpening);

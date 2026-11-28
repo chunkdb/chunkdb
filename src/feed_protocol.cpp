@@ -434,6 +434,22 @@ void SortFeedAreas(std::vector<FeedArea>& areas) {
 bool FeedAreaHolds(std::span<const FeedArea> areas, std::uint8_t dims, ChunkCoord coord) {
     return InArea(coord, dims, areas);
 }
+void NormalizeFeedChannels(std::vector<std::string>& channels) {
+    if (channels.size() > kMaxFeedChannels) throw std::invalid_argument("a watch or slot takes at most 64 channels");
+    if (std::any_of(channels.begin(), channels.end(), [](const auto& channel) { return !IsValidFeedChannel(channel); }))
+        throw std::invalid_argument("channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
+    std::sort(channels.begin(), channels.end());
+    channels.erase(std::unique(channels.begin(), channels.end()), channels.end());
+}
+bool FeedChannelHolds(std::span<const std::string> channels, const std::string& channel) {
+    return std::binary_search(channels.begin(), channels.end(), channel);
+}
+bool FeedEntryMatchesChannels(const FeedEntry& entry, std::span<const std::string> channels) {
+    if (channels.empty() || (entry.kind != FeedEntry::Kind::kChange && entry.kind != FeedEntry::Kind::kChunks)) return true;
+    return std::any_of(entry.messages.begin(), entry.messages.end(), [&](const auto& message) {
+        return FeedChannelHolds(channels, message.channel);
+    });
+}
 std::vector<std::size_t> FeedProjectionIndexes(const std::vector<Column>& columns, const std::vector<std::uint32_t>& ids) {
     if (ids.empty()) throw std::invalid_argument("feed projection must not be empty");
     std::vector<std::size_t> selected;

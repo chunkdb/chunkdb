@@ -29,6 +29,7 @@ The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
+A slot's CHANNEL filter is synced with its slot record and applies to live delivery and replay after restart. Filtered commits still count toward retained history, and progress can advance the consumer through them only up to the durable frontier.
 
 ## Make earlier writes durable
 
