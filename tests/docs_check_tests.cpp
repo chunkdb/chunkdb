@@ -120,10 +120,12 @@ void OnlyVolatileMetadataChanges() {
            "  1) table = world, epoch = <epoch>, acked = 3\n");
     assert(Normalize("change revision 2 time_ms -5 user admin\r\n") ==
            "change revision 2 time_ms <time-ms> user admin\n");
-    const std::string migration_tail =
-        "\n  user = admin\n  statement = DROP TABLE t\n  outcome = applied\n  steps = [DROP TABLE t]\n";
-    assert(Normalize("1)\n  name = step\n  applied_ms = 456" + migration_tail) ==
-           "1)\n  name = step\n  applied_ms = <time-ms>" + migration_tail);
+    for (const auto* user : {"admin", "", "NULL"}) {
+        const std::string migration_tail = std::string("\n  user = ") + user +
+            "\n  statement = DROP TABLE t\n  outcome = applied\n  steps = [DROP TABLE t]\n";
+        assert(Normalize("1)\n  name = step\n  applied_ms = 456" + migration_tail) ==
+               "1)\n  name = step\n  applied_ms = <time-ms>" + migration_tail);
+    }
     assert(Normalize("1)\n  name = step\n  applied_ms = 456\n") == "1)\n  name = step\n  applied_ms = 456\n");
 }
 

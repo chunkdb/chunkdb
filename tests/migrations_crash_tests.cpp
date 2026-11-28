@@ -183,6 +183,8 @@ void Check(const std::filesystem::path& root, const Operation& operation, const 
             assert(image && image->store_id == table->store_id() && image->schema == info.schema);
             const auto catalog = ReadDataDirManifest(root);
             assert(catalog && catalog->commit_owner && image->commit_owner == catalog->commit_owner);
+        } else {
+            assert(!std::filesystem::exists(root / "tables" / "realm"));
         }
         return;
     }
@@ -344,6 +346,12 @@ void UnitBoundaries(const std::string& executable) {
             std::cout << operation.name << ' ' << point << '\n' << std::flush;
             assert(RunChild(executable, {"--crash", dir.path().string(), operation.name, point}) == 86);
             assert(!ReadMigrationJournal(dir.path()));
+            if (std::string_view(operation.name) == "unit_create") {
+                const auto staging = dir.path() / ".chunkdb.staging";
+                const bool staged = std::filesystem::exists(staging) && !std::filesystem::is_empty(staging);
+                // CREATE and ALTER stop while the manifest is in memory. GRANT runs after staging.
+                assert(staged == (step == steps));
+            }
             Check(dir.path(), operation, before, false);
             {
                 Engine e(dir.path(), true);

@@ -1994,26 +1994,25 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::ShowMigrations&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    const User* user = CurrentUser(session);
-                    // Without MANAGES USERS or an ADMIN grant no record is within the
-                    // caller's rights: the ledger is not read.
-                    if (config_.require_auth && (user == nullptr || (!user->manages_users && !HasAnyGrant(*user, Right::kAdmin)))) {
-                        std::string empty;
-                        Protocol::AppendArrayHeader(empty, 0U);
-                        return empty;
-                    }
+                    auto ledger = catalog_->Migrations([&] {
+                        const User* user = CurrentUser(session);
+                        // Without MANAGES USERS or ADMIN there is no visible record.
+                        return !config_.require_auth ||
+                            (user != nullptr && (user->manages_users || HasAnyGrant(*user, Right::kAdmin)));
+                    });
+                    const User* user = session.user_rights.get();
                     struct VisibleMigration {
                         MigrationRecord record;
                         std::vector<std::string> steps{};
                     };
                     std::vector<VisibleMigration> records;
-                    for (auto& record : catalog_->Migrations()) {
+                    for (auto& record : ledger) {
                         std::vector<std::string> steps;
                         if (MayReplayMigration(config_.require_auth, user, record, &steps))
                             records.push_back({std::move(record), std::move(steps)});
                     }
                     // Who applied a record is user information: MANAGES USERS shows it.
-                    const bool show_user = !config_.require_auth || user->manages_users;
+                    const bool show_user = !config_.require_auth || (user != nullptr && user->manages_users);
                     std::string reply;
                     Protocol::AppendArrayHeader(reply, records.size());
                     for (const auto& [record, steps] : records) {

@@ -423,10 +423,13 @@ Span MigrationTime(const std::string& text, std::size_t line) {
     const std::size_t begin = s.pos();
     if (!s.Digits()) return std::nullopt;
     const auto end = s.pos();
-    if (multiline && (!s.Newline() || !s.Literal("  user = ") || !s.RestOfLine() ||
-        !s.Newline() || !s.Literal("  statement = ") || !s.RestOfLine() ||
-        !s.Newline() || !s.Literal("  outcome = applied") || !s.Newline() || !s.Literal("  steps = ["))) {
-        return std::nullopt;
+    if (multiline) {
+        if (!s.Newline() || !s.Literal("  user = ")) return std::nullopt;
+        s.RestOfLine(); // The applying user can be empty with authentication disabled.
+        if (!s.Newline() || !s.Literal("  statement = ") || !s.RestOfLine() ||
+            !s.Newline() || !s.Literal("  outcome = applied") || !s.Newline() || !s.Literal("  steps = [")) {
+            return std::nullopt;
+        }
     }
     return std::pair{begin, end};
 }

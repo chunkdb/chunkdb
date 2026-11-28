@@ -291,6 +291,7 @@ Unsigned values may exceed signed int64 and use big numbers; decode values and m
 | `steps` | Array of bulk strings or null | Step text in execution order, with surrounding spaces and tabs removed. Null if the recorded statement cannot be parsed by this server. |
 
 A `skipped` reply leaves the original record unchanged. A caller needs visibility rights for every step to see the unit. See [Migrations](reference/MIGRATIONS.md) for rights and recovery behavior.
+Earlier servers return the four keys `name`, `applied_ms`, `user`, and `statement`. Clients that support those servers should accept records with both `outcome` and `steps` absent.
 
 ## WATCH and durable slots
 
