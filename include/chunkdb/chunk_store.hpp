@@ -272,6 +272,9 @@ class ChunkCacheFullError : public std::runtime_error {
     ChunkCacheFullError() : std::runtime_error("large-chunk cache capacity reached") {}
 };
 class ProcessLock;
+class CommitOwnerContext;
+class CommitOwnerDirectoryContext;
+class CommitOwnerStoreAdmission;
 
 // Default limit of the chunk states a store keeps for open transactions.
 inline constexpr std::size_t kDefaultTxnHistoryBytes = 64ULL * 1024ULL * 1024ULL;
@@ -352,6 +355,15 @@ struct StoreConfig {
     // The chunk-column domain, sharing the block schema's revision history.
     std::optional<TableSchema> chunk_schema = std::nullopt;
     QueryLimits query_limits{};
+    // Opaque catalog admission; never a caller-supplied scope value.
+    std::shared_ptr<const CommitOwnerContext> commit_owner_context{};
+    // Borrowed only during fresh standalone initialization when locking is
+    // delegated. Without it, a store opened with acquire_process_lock=false or
+    // allow_multiple_processes takes a short exclusive lock to create a new
+    // directory; when another holder has that lock, the store opens what the
+    // holder has published, and refuses while its creation is unfinished, so a
+    // caller that holds its own lock passes it here.
+    const ProcessLock* bootstrap_process_lock = nullptr;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -459,9 +471,15 @@ struct ChunkIdentityScanPage {
 // Which identities a scan keeps (SCAN CHUNKS WHERE). `keep` may change the
 // state it is given and returns false to leave the identity out of the page.
 struct ChunkScanFilter {
+    // When set, decides each identity from its state, which it may change.
     std::function<bool(const ChunkCoord&, ChunkRangeEntry&)> keep;
     // Whether `keep` reads text and bytes values.
     bool needs_vars = false;
+    // When set, only identities with an x from `x_range.first` to
+    // `x_range.second` are visited, and of them only those `covers` accepts
+    // reach `keep`; both are checked before the state is read.
+    std::optional<std::pair<std::int64_t, std::int64_t>> x_range{};
+    std::function<bool(const ChunkCoord&)> covers{};
 };
 
 class TombstoneHistoryLostError : public std::invalid_argument {
@@ -705,6 +723,8 @@ class ChunkStore {
     }
     [[nodiscard]] const StoreId& store_id() const noexcept { return store_id_; }
     [[nodiscard]] const std::optional<TableLineage>& lineage() const noexcept { return lineage_; }
+    // A follower table changes only through APPLY (docs/design/REPLICATION_APPLY.md).
+    [[nodiscard]] bool follower() const noexcept { return follower_base_.has_value(); }
     [[nodiscard]] const FeatureFlags& features() const noexcept { return features_; }
     [[nodiscard]] const std::filesystem::path& data_dir() const noexcept { return data_dir_; }
     [[nodiscard]] DurabilityMode durability_mode() const noexcept { return durability_mode_; }
@@ -833,9 +853,9 @@ class ChunkStore {
         bool has_cursor,
         ChunkCoord cursor,
         std::size_t limit);
-    // With `filter`, the page reads each identity's state, and every identity it
-    // visits counts toward `limit`, whether the filter keeps it or not. With
-    // `area`, only identities inside it, still in ascending x, y, z order.
+    // With `filter`, every candidate visited counts toward `limit`, including
+    // those it rejects before reading their state. With `area`, only identities
+    // inside it are visited, still in ascending x, y, z order.
     [[nodiscard]] ChunkIdentityScanPage ScanChunkIdentities(
         bool has_cursor, ChunkCoord cursor, std::size_t limit,
         std::optional<std::uint64_t> since = {}, bool with_data = false,
@@ -1026,6 +1046,17 @@ class ChunkStore {
         TxnSnapshot& snapshot,
         const std::vector<ChunkCoord>& read_set,
         std::vector<TxnChunkWrite> writes);
+    // Follower tables only: APPLY of a primary's commit or progress. The
+    // caller holds LockReplicationApply() across reading the chunks it
+    // replaces and applying, and sets the commit's user (ScopedWriteUser).
+    // A commit writes every chunk in `writes` at `revision` and
+    // `commit_time_ms`, also an unchanged one, whole or not at all, and is
+    // durable when this returns, as CommitTransaction. Both return false,
+    // changing nothing, when `revision` is not above CompletedRevision().
+    [[nodiscard]] std::unique_lock<std::mutex> LockReplicationApply();
+    [[nodiscard]] bool ApplyReplicatedCommit(
+        std::uint64_t revision, std::uint64_t commit_time_ms, std::vector<TxnChunkWrite> writes);
+    [[nodiscard]] bool ApplyReplicatedProgress(std::uint64_t revision);
     // A transaction's writes go to its private copy of a chunk: SET BLOCK and
     // DELETE BLOCK applied to `state`, the chunk holding the block, with the
     // checks SetBlock and UnsetBlock make. Throw std::invalid_argument and
@@ -1379,6 +1410,7 @@ class ChunkStore {
     };
 
     const QueryLimits query_limits_;
+    std::unique_ptr<CommitOwnerStoreAdmission> owner_admission_;
     Geometry geometry_;
     // Declared before the cache so borrowed node pointers outlive cached chunks.
     std::shared_ptr<ChunkCoordinateIndex> coordinate_index_;
@@ -1406,10 +1438,15 @@ class ChunkStore {
 
     // Held while the store is open, unless the directory's owner holds it.
     std::unique_ptr<ProcessLock> process_lock_;
+    std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
 
     std::filesystem::path snapshot_generation_path_;
     StoreId store_id_{};
     std::optional<TableLineage> lineage_;
+    // The follower option's base revision; std::nullopt for an ordinary table.
+    std::optional<std::uint64_t> follower_base_;
+    // Serializes APPLY on a follower.
+    std::mutex replication_apply_mutex_;
     FeatureFlags features_{};
     std::uint64_t snapshot_generation_ = 0;
     // The generation record existed when the store opened (a writer never
@@ -1827,14 +1864,25 @@ class ChunkStore {
     void PauseVersionClockExtensionIfArmed();
     // Waits for the extension in flight and starts no other.
     void StopVersionClockExtension() noexcept;
+    // Reserve space for a replicated revision without advancing the live clock.
+    void ReserveReplicatedRevision(std::uint64_t revision);
     // Moves the clock past a persisted chunk revision seen at load time, so
     // tokens issued from now on are above every revision the store holds even
     // when the clock bookkeeping was lost and restarted low.
     void RaiseVersionClockAbove(std::uint64_t revision);
+    // A follower's clock starts just above the revision its data holds.
+    void StartFollowerClock();
+    // The commit identity APPLY gives CommitTransactionImpl.
+    struct ReplicatedIdentity {
+        std::uint64_t revision = 0U;
+        std::uint64_t commit_time_ms = 0U;
+    };
+    std::uint64_t CommitTransactionImpl(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
+        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated);
     void RecoverConditionalRollbackIntents(bool validate_only = false);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
-    void InitializeStoreManifest();
+    void InitializeStoreManifest(const ProcessLock* bootstrap_owner);
     void InitializeSnapshotGeneration(bool store_preexisting);
     void FinishSnapshotGenerationRecovery();
     void BeginSnapshotGenerationWrite();
