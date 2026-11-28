@@ -39,20 +39,6 @@
 #include "shared_file_input.hpp"
 
 namespace chunkdb {
-namespace {
-constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'B', 'P'};
-void Cancelled(const BackupCancel& cancelled) {
-    if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled");
-}
-void Crash(const char* point) noexcept { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
-bool Present(const std::filesystem::path& path) {
-    const auto status = std::filesystem::symlink_status(path);
-    return status.type() != std::filesystem::file_type::not_found;
-}
-void RequirePath(const std::filesystem::path& path) {
-    if (path.native().find(typename std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos)
-        throw std::invalid_argument("backup path contains a NUL byte");
-}
 #ifdef _WIN32
 std::filesystem::path AbsoluteWindowsBackupPath(const std::filesystem::path& path) {
     const auto required = GetFullPathNameW(path.c_str(), 0U, nullptr, nullptr);
@@ -70,7 +56,23 @@ std::filesystem::path AbsoluteWindowsBackupPath(const std::filesystem::path& pat
     return std::filesystem::path(BackupWindowsApiName(SplitBackupWindowsPath(native).Name(),
         path.native().starts_with(L"\\\\?\\")));
 }
+#endif
 
+namespace {
+constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'B', 'P'};
+void Cancelled(const BackupCancel& cancelled) {
+    if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled");
+}
+void Crash(const char* point) noexcept { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
+bool Present(const std::filesystem::path& path) {
+    const auto status = std::filesystem::symlink_status(path);
+    return status.type() != std::filesystem::file_type::not_found;
+}
+void RequirePath(const std::filesystem::path& path) {
+    if (path.native().find(typename std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos)
+        throw std::invalid_argument("backup path contains a NUL byte");
+}
+#ifdef _WIN32
 bool WindowsBackupDirectoryEmpty(const std::filesystem::path& path) {
     auto pattern = path.native();
     if (pattern.empty() || (pattern.back() != L'\\' && pattern.back() != L'/')) pattern += L'\\';

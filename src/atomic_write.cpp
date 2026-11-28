@@ -27,12 +27,28 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include "backup_windows_path.hpp"
 #else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 
 namespace chunkdb {
+
+#ifdef _WIN32
+namespace {
+bool NeedsExtendedTemporaryPath(const std::filesystem::path& temporary) {
+    return temporary.native().size() >= static_cast<std::size_t>(MAX_PATH) &&
+        !temporary.native().starts_with(L"\\\\?\\");
+}
+
+std::filesystem::path ExtendedTemporaryPath(const std::filesystem::path& temporary) {
+    const auto parent = temporary.parent_path();
+    const auto absolute = AbsoluteWindowsBackupPath(parent.empty() ? std::filesystem::path(".") : parent);
+    return std::filesystem::path(BackupWindowsApiName((absolute / temporary.filename()).native(), true));
+}
+}  // namespace
+#endif
 
 bool IsAtomicWriteTransientError(const std::error_code& ec) {
     if (!ec) {
@@ -64,10 +80,13 @@ std::filesystem::path BuildAtomicTmpPath(const std::filesystem::path& path) {
     const auto tid = static_cast<std::uint64_t>(
         std::hash<std::thread::id>{}(std::this_thread::get_id()));
     const auto id = seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    return path.string() + ".tmp." + std::to_string(CurrentProcessIdValue()) +
-           "." + std::to_string(tid) +
-           "." + std::to_string(now) +
-           "." + std::to_string(id);
+    std::filesystem::path temporary = path.string() + ".tmp." + std::to_string(CurrentProcessIdValue()) +
+        "." + std::to_string(tid) + "." + std::to_string(now) + "." + std::to_string(id);
+#ifdef _WIN32
+    // The target can be below MAX_PATH while its temporary name exceeds it.
+    if (NeedsExtendedTemporaryPath(temporary)) return ExtendedTemporaryPath(temporary);
+#endif
+    return temporary;
 }
 std::uint64_t TmpArtifactAgeMs(const std::filesystem::path& tmp_path) {
     std::error_code ts_ec;
@@ -124,8 +143,16 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
     }
 
     for (const auto& entry : std::filesystem::directory_iterator(parent)) {
+#ifdef _WIN32
+        std::filesystem::path extended;
+        if (NeedsExtendedTemporaryPath(entry.path())) extended = ExtendedTemporaryPath(entry.path());
+        const auto& tmp_path = extended.empty() ? entry.path() : extended;
+        const bool regular = extended.empty() ? entry.is_regular_file() : std::filesystem::is_regular_file(extended);
+#else
         const auto& tmp_path = entry.path();
-        if (!entry.is_regular_file()) {
+        const bool regular = entry.is_regular_file();
+#endif
+        if (!regular) {
             continue;
         }
         if (!ShouldCleanupTmpArtifactForCurrentProcess(target_path, tmp_path)) {

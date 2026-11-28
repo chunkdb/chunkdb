@@ -504,9 +504,11 @@ void RetrySyncsExistingArchiveFiles() {
     });
     Throws([&] { catalog.RunArchivePass(); });
     assert(interrupted && catalog.ArchiveStatus()->last_seal_ms == last);
+    assert(catalog.ArchiveStatus()->staged_bytes > 0U);
     catalog.RunArchivePass();
     SetDirectorySyncObserverForTests({});
     assert(resynced && catalog.ArchiveStatus()->last_seal_ms > last && !catalog.ArchiveStatus()->error);
+    assert(catalog.ArchiveStatus()->staged_bytes == 0U);
 }
 
 void CheckRestoredHealthy(const std::filesystem::path& target, std::uint32_t value) {

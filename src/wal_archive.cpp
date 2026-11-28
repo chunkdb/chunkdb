@@ -32,7 +32,9 @@
 #include "store_manifest.hpp"
 #include "users.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "backup_windows_path.hpp"
+#else
 #include <cerrno>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -699,7 +701,13 @@ void WalArchiver::Start() {
         }
         for (const auto& file : SortedEntries(entry)) {
             const auto file_name = file.filename().string();
-            if (file_name.front() == '.' || file_name.find(".tmp.") != std::string::npos) std::filesystem::remove_all(file);
+            if (file_name.front() != '.' && file_name.find(".tmp.") == std::string::npos) continue;
+#ifdef _WIN32
+            std::filesystem::remove_all(std::filesystem::path(BackupWindowsApiName(file.native(),
+                file.native().starts_with(L"\\\\?\\"))));
+#else
+            std::filesystem::remove_all(file);
+#endif
         }
     }
     const auto chain = staging_ / std::string(kWalArchiveChainName);
@@ -1111,6 +1119,10 @@ std::uint64_t WalArchiver::StagedBytes() const {
     std::uint64_t bytes = 0U;
     std::error_code ec;
     for (std::filesystem::recursive_directory_iterator it(staging_, ec), end; !ec && it != end; it.increment(ec)) {
+        // The chain and last catalog snapshot live at the root and never ship.
+        if (it.depth() == 0) continue;
+        const auto name = it->path().filename().string();
+        if (name.starts_with('.') || name.find(".tmp.") != std::string::npos) continue;
         std::error_code entry_ec;
         if (!it->is_regular_file(entry_ec) || entry_ec) continue;
         const auto size = it->file_size(entry_ec);
