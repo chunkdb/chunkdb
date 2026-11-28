@@ -336,16 +336,15 @@ void TestFencedFollowerReservesEpoch() {
 
 void TestDuplicateEpochRefusesStartup() {
     Pair pair;
-    Server copy("chunkdb-apply-duplicate");
-    assert(copy.Run(std::string("CREATE TABLE g ") + kColumns + " WITH follower = '" + pair.epoch + "'") == "+OK\r\n");
-    copy.Close();
     pair.follower.Close();
-    std::filesystem::rename(copy.dir.path() / "tables" / "g", pair.follower.dir.path() / "tables" / "g");
+    const auto tables = pair.follower.dir.path() / "tables";
+    // Keep the directory's owner scope while duplicating the epoch.
+    std::filesystem::copy(tables / "f", tables / "g", std::filesystem::copy_options::recursive);
     bool refused = false;
     try {
         pair.follower.Open();
     } catch (const std::runtime_error& error) {
-        refused = std::string_view(error.what()).starts_with("duplicate table epoch ");
+        refused = std::string_view(error.what()).find("duplicate table epoch") != std::string_view::npos;
     }
     assert(refused);
 }

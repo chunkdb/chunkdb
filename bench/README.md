@@ -1,8 +1,11 @@
 # Protocol benchmark
 
-`chunkdb_server_bench --help` lists workload and connection options; the additions below produce report-only data.
+`chunkdb_server_bench --help` lists workload, connection and reporting options.
 Default workloads and JSON fields stay unchanged when these additions are unused.
 
+- With `--server-mode spawn`, `--chunk-blocks N` (1–1024, default 16) sets both chunk dimensions of `default`, and `--block-bits M` (1–65535, default 16) sets the width of its single `bits(M)` column.
+- The fixed chunk payload, `ceil(N * N * M / 8)` bytes, must fit in 64 MiB.
+- In spawn mode, a `SET BLOCK` write uses a packed binary parameter when the inline bits literal would exceed the request-line limit.
 - `--with none|version|schema|both` defaults to `none`; GET BLOCK gets selected metadata, GET AREA gets schema metadata with `schema` or `both`, and GET CHUNK stays unchanged.
 - `--watch <table>[:N][:slots]` starts N subscriptions (default 1) after each untimed grid fill and consumes pushes through UNWATCH completion; with `slots`, each owns a durable slot with the watch mode's filters, acknowledges what it reads, counts its initial schema push in `watch_other`, and drops the slot afterwards.
 - `--watch-mode ordinary|progress|filtered|chunks` defaults to `ordinary`; other modes require `--watch default`.
@@ -30,6 +33,18 @@ A drain in `measure` mode waits while pushes arrive and fails after `--io-timeou
 `lag_revisions_at_end` is the write frontier minus the watch position when the last write replied, and `catch_up_s` is the time from then until the watch reached the frontier; revisions can have gaps, so lag counts revisions, not changes.
 Takeover adds `report_only`, `ownership_cycles`, `ownership_cycles_s`, `latency_unit="ownership_cycle"` and `acks_sent=0`; `throughput_req_s` counts HELLO/WATCH requests plus AUTH when logging in, and `throughput_blocks_s` is zero.
 Compare matching workload settings and retain absolute requests/s, blocks/s and p50/p99 with the run count and configuration.
+
+`--system-stats` adds `system` to each result except takeover, using snapshots taken before the measured client threads start and after they join.
+`window_s` is the elapsed time between completion of the two snapshots.
+A spawned run also reports `server_close_s`, the time from stopping the server until its store closes.
+If a measured client fails, the benchmark prints the collected system counters with the error on stderr and exits with status 1.
+`process_*` comes from `getrusage` on POSIX and includes byte counters from `/proc/self/io` on Linux.
+On Linux, `threads_*` sums the benchmark process's threads alive at both snapshots, with off-CPU time including idle waits and `threads_blkio_s` requiring `kernel.task_delayacct=1`.
+Process and thread counters include the server in spawn mode and cover the benchmark client process in external mode.
+On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover the host running the benchmark, with disk counters reported for devices with activity in the window.
+`engine_*` covers the spawned store's checkpoints, evictions, WAL batch flushes and barriers, completed foreground and background version clock ceiling writes and their time, and the time each writer spent obtaining a ceiling at the limit, including failed attempts.
+`requests_over_100ms` counts requests of 100 ms or more, and `requests_over_100ms_s` sums their latencies.
+`sampler_max_gap_ms` is the longest interval between wakes of a 10 ms timer thread, including the intervals from the initial snapshot to its first wake and from its last wake to the end of sampling.
 
 See [artifact formats](artifacts/README.md) for stored results.
 
