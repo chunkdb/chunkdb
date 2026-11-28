@@ -50,9 +50,11 @@ Later 2.x servers still open valid 2.0 data.
 | `commit_groups` | Directory and tables: the commit owner scope and its canonical owner root, created INACTIVE. | Before bit `0x40` was enabled. |
 | `catalog_revision` | Directory: `chunkdb.catalog`, the catalog epoch and revision of WATCH CATALOG. | Before bit `0x80` was enabled. |
 | `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before bit `0x200` was enabled. |
+| `slot_partitions` | Tables: partitioned slot records and per-partition positions (slot header flag `0x4`). | Before bit `0x100` was enabled. |
 
 A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
 A binary with `slot_filters` also needs multi-area slot support to open tables whose [`chunkdb.slots`](STORAGE_FORMAT.md#feed-slots-and-archives) header carries flag `0x2`.
+A binary needs partitioned slot support to open a slot record file with header flag `0x4`, independently of the area-count flag. A reader that recognizes only one of these flags refuses files carrying the other flag.
 To use a binary lacking a feature, restore the whole consistent backup identified above.
 Use a restore tool that supports that backup's recorded features; restore refuses backed-up tables without `table_lineage`, which every table a 2.0 build creates has.
 Dropping records or manually clearing masks does not establish a supported rollback.

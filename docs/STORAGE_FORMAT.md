@@ -121,6 +121,7 @@ Directory and table incompat bit 6 (`0x40`), named `commit_groups`, owns checked
 It also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`; a missing claimed owner is damage.
 Directory incompat bit 7 (`0x80`), named `catalog_revision`, owns `chunkdb.catalog`; a build without it would change the catalog without recording a revision, so it must refuse the directory.
 Directory and table incompat bit 9 (`0x200`), named `messages`, owns MESSAGE WAL TLVs.
+Directory and table incompat bit 8 (`0x100`), named `slot_partitions`, owns the partition format of `chunkdb.slots`.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
 
 Data-directory incompat bit 1 (`0x2`) enables named migrations.
@@ -633,19 +634,32 @@ Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 1. `CKSL`, format tag `4:u16`, dimensions `u8`, header flags `u8`, table epoch (16 bytes).
 2. Durable watermark `u64`, slot count `u32` (at most 1024).
-3. Per slot: name length `u8`, slot flags `u8`, projection count `u16`, written revision `u64`, name bytes, then the parts its flags select: areas, each as its coordinates (`i64` each), preceded by their count `u8` (1 to 64) when header flag `0x2` is set, projection IDs (`u32` each), and owner length `u8` with owner bytes.
+3. Per slot, in order:
+   - Name length `u8` (1 to 63), slot flags `u8`, projection count `u16` (0 to 1024), written revision `u64`, and name bytes.
+   - If the slot's area flag is set, area count `u8` (1 to 64) when header flag `0x2` is set, followed by the areas (one area when the count is omitted), with each coordinate an `i64`.
+   - Projection IDs (`u32` each), using the count in the slot prefix.
+   - If the slot's owner flag is set, owner length `u8` (1 to 63) and owner bytes.
+   - If header flag `0x4` is set, partition count `u16` (1 to 256), followed for counts of 2 or more by each partition's position `u64` and flags `u8`, in partition number order.
 4. CRC32 over all preceding bytes.
 
-Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10` CHUNKS, `0x20` lost by a dropped projected column, `0x40` owner, and `0x80` resync, set by a restore or SWAP TABLES and never with `0x1`; the projection count is nonzero exactly with `0x4`.
+Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10` CHUNKS, `0x20` lost by a dropped projected column, `0x40` owner, and `0x80` resync, set by a restore, SWAP TABLES, or quarantine and never with `0x1`; the projection count is nonzero exactly with `0x4`.
 Header flag `0x1` is the filter format; it permits the filter flags `0x2` through `0x20`, requires `slot_filters`, and stays set once written.
-Header flag `0x2` gives each slot's count of areas and requires `0x1`; a writer sets it only when a slot has several areas, so without it the area flag means one area.
+Header flag `0x2` requires `0x1`; a writer sets it only when a slot has several areas.
+Header flag `0x4` is the partition format; it requires `slot_partitions` and stays set once written.
+With both flags set, the area count stays with the area section and the partition section still follows the owner at the end of every slot.
+A partition count of 1 stores no positions in the partition section; partition flag `0x1` is resync and the other bits are zero.
+CREATE SLOT refuses, with OUT_OF_RANGE, a slot that would take the file past 1024 slots or 1 MiB.
+Slot creation counts 64 bytes of owner space for every ownerless record, including the new one. The reservation covers the owner length byte and a 63-byte user name and occupies no bytes in the file until binding.
+A first authenticated attach to an older file returns OUT_OF_RANGE if its owner would exceed 1 MiB. The slot remains unowned.
+A partitioned slot's written revision is the lowest partition position and its resync flag is set exactly when a partition's is; every position is at or below the watermark.
+Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.
 The owner flag needs no header flag or feature bit.
 The dimensions byte is 2 or 3 and must match the owning table.
 Each area stores the first active signed coordinates followed by the last active coordinates (x, y and, in a three-dimensional table, z); endpoints must be ordered, and a slot's areas are distinct and ordered by their first and then their last coordinates, x before y before z.
-Other format tags are refused; a writer writes only tag 4.
+Readers refuse other format tags and any header flags they do not recognize. Writers use tag 4.
 
 Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`; every written revision is at or below the watermark, and epoch matches the table StoreId.
-Owners are user names with the same rule; a slot without an owner records the user of its first granted attach without ADMIN on `*`.
+Owners are user names with the same rule. A slot without an owner records the user of its first authenticated attachment before the watch starts.
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
 Checkpoint archives use `.chunkdb.feed/C_<cx>_<cy>.<first>.chk` for the hard-linked old base image, when one existed, and `C_<cx>_<cy>.<first>-<last>.wal` for a closed WAL range.
@@ -804,7 +818,7 @@ It hard-links the chunk's WAL and image there under their own names, syncs them 
 3. Each file: name length `u32` and the chunk's `.chk` or `.wal` name, length `u64`, CRC32 `u32`.
 4. CRC32 over all preceding bytes.
 
-It then marks the table's slots to resync and removes the live WAL before the live image, syncing the large-chunk directory after each.
+It then marks every healthy slot and all of its partitions to resync and removes the live WAL before the live image, syncing the large-chunk directory after each.
 A rerun removes this chunk's entries without a record and matches each remaining live file to a recorded name, length and CRC32.
 It verifies every saved file against the record before removing any remaining live files or reporting the chunk as already quarantined.
 It refuses a chunk whose deletion boundary sits in a log the inventory does not list, since recovery needs the chunk's files to admit it.

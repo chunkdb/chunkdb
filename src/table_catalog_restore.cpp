@@ -14,6 +14,7 @@
 #include "chunkdb/logging.hpp"
 #include "durability_io.hpp"
 #include "feature_flags.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "file_permissions.hpp"
 #include "statement_control.hpp"
@@ -266,11 +267,7 @@ std::optional<FeedSlotRecords> RequireSlotResync(const std::filesystem::path& di
     if (!records) return std::nullopt;
     auto marked = *records;
     bool changed = false;
-    for (auto& slot : marked.slots) {
-        if (slot.lost || slot.resync) continue;
-        slot.resync = true;
-        changed = true;
-    }
+    for (auto& slot : marked.slots) changed = MarkFeedSlotRecordResync(slot) || changed;
     if (!changed) return std::nullopt;
     WriteFeedSlotRecords(dir, marked);
     return records;

@@ -125,15 +125,31 @@ struct Fixture {
 };
 
 // A damaged image keeps the table from opening; quarantine sets the chunk
-// aside, records it and marks the slot, and the table serves without it.
+// aside, records it and marks slots and their partitions, and the table
+// serves without the chunk.
 void QuarantinesDamagedImage(const std::string& admin) {
     Fixture f(admin);
+    StoreId epoch{};
+    {
+        TableCatalog catalog(f.Config());
+        const auto table = catalog.Require("t");
+        epoch = table->store_id();
+        (void)table->CreateFeedSlot("workers", false, {}, std::nullopt, false, 2U);
+        (void)table->CreateFeedSlot("partly_marked", false, {}, std::nullopt, false, 2U);
+    }
+    auto before = ReadFeedSlotRecords(f.table_dir, epoch, 2U).value();
+    // A slot can already have its summary mark while one partition has cleared it.
+    auto& partly_marked = before.slots.at(2U);
+    assert(partly_marked.name == "partly_marked" && partly_marked.partitions.size() == 2U);
+    partly_marked.resync = true;
+    partly_marked.partitions[0].resync = true;
+    WriteFeedSlotRecords(f.table_dir, before);
     Damage(f.File(0, 0, false));
     assert(!f.Opens());
     std::string output;
     assert(f.Run("quarantine --table t --chunk 0 0", &output) == 0);
     assert(Contains(output, "quarantined chunk 0 0 of table t in tables/t/.chunkdb.quarantine/C_0_0."));
-    assert(Contains(output, "C_0_0.wal C_0_0.chk (chunk_image_invalid)") && Contains(output, "1 slots start their next watch"));
+    assert(Contains(output, "C_0_0.wal C_0_0.chk (chunk_image_invalid)") && Contains(output, "3 slots start their next watch"));
     assert(!std::filesystem::exists(f.File(0, 0, false)) && !std::filesystem::exists(f.File(0, 0, true)));
     const auto entries = f.Entries();
     assert(entries.size() == 1U);
@@ -147,7 +163,15 @@ void QuarantinesDamagedImage(const std::string& admin) {
     assert(VerifyDataDirectory(f.data, findings).errors == 0U);
     assert(Contains(findings.str(), "chunk_quarantined"));
     const auto slots = ReadFeedSlotRecords(f.table_dir, record.table_epoch, 2U);
-    assert(slots && slots->slots.size() == 1U && slots->slots[0].resync);
+    assert(slots && slots->slots.size() == before.slots.size());
+    for (std::size_t i = 0U; i < before.slots.size(); ++i) {
+        const auto& old = before.slots[i];
+        const auto& marked = slots->slots[i];
+        assert(marked.name == old.name && marked.resync && marked.written == old.written);
+        assert(marked.partitions.size() == old.partitions.size());
+        for (std::size_t p = 0U; p < old.partitions.size(); ++p)
+            assert(marked.partitions[p].resync && marked.partitions[p].written == old.partitions[p].written);
+    }
     // The table opens: the quarantined chunk is absent, the others serve.
     assert(f.Block(0, 0).empty() && f.Block(0, 1).empty());
     assert(f.Block(2, 0) == "00000100");

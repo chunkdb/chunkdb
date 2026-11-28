@@ -166,7 +166,7 @@ chunkdb_admin --data-dir /var/lib/chunkdb quarantine --table world --chunk 3 -1
 
 It moves the chunk's image and WAL into `tables/world/.chunkdb.quarantine/` with a record of them, so the table opens without the chunk.
 The chunk then reads as absent, or as its retained deletion, and takes new writes.
-Each slot of the table starts its next watch with resync.
+Each healthy slot and all of its partitions are marked to resync on the next watch without AFTER.
 It refuses a chunk that passes the checks unless you add `--force`.
 It also refuses a chunk whose WAL a pending recovery needs, or whose deletion the coordinate inventory does not list yet, because opening the table needs its files; restore the table from a backup then.
 Finish a pending SWAP TABLES before quarantining any chunk in that data directory.

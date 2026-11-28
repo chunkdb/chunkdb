@@ -23,6 +23,7 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "file_permissions.hpp"
 #include "quarantine_record.hpp"
@@ -222,17 +223,14 @@ void RequirePublishedBoundary(const std::filesystem::path& table_dir, const Geom
             "table needs its files; restore the table from a backup instead");
 }
 
-// Marks every slot that is not lost so that its next watch starts with
-// resync; returns how many it marked.
+// Marks every healthy slot and all its partitions for resync. Returns the
+// number of slots whose marks changed.
 std::size_t RequireSlotResync(const std::filesystem::path& table_dir, const StoreId& epoch, std::uint8_t dims) {
     auto records = ReadFeedSlotRecords(table_dir, epoch, dims);
     if (!records) return 0U;
     std::size_t marked = 0U;
-    for (auto& slot : records->slots) {
-        if (slot.lost || slot.resync) continue;
-        slot.resync = true;
-        ++marked;
-    }
+    for (auto& slot : records->slots)
+        if (MarkFeedSlotRecordResync(slot)) ++marked;
     if (marked != 0U) WriteFeedSlotRecords(table_dir, *records);
     return marked;
 }
