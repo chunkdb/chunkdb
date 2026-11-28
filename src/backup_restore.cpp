@@ -219,6 +219,8 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     if (owner) manifest.features.incompat |= kFeatureCommitGroups;
     else manifest.features.incompat &= ~kFeatureCommitGroups;
     manifest.lineage = TableLineage{old_epoch, cut.revision};
+    // A new epoch is no copy of a primary: the restored table takes writes.
+    manifest.follower.reset();
     AtomicWrite(StoreManifestPath(directory), SerializeStoreManifest(manifest), true, true);
     Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE");
     return new_epoch;

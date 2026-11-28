@@ -132,6 +132,7 @@ add_library(chunkdb_core STATIC
     src/protocol.cpp
     src/request_framing.cpp
     src/reply_stream.cpp
+    src/replication_push.cpp
     src/returning.cpp
     src/snapshot_generation.cpp
     src/shared_file_input.cpp
@@ -1201,6 +1202,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_table_feed_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME table_feed_limits COMMAND chunkdb_table_feed_limits_test)
 
+    add_executable(chunkdb_replication_apply_test tests/replication_apply_tests.cpp)
+    target_link_libraries(chunkdb_replication_apply_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_apply_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_apply COMMAND chunkdb_replication_apply_test)
+    add_test(NAME replication_apply_crash COMMAND chunkdb_replication_apply_test --crash)
+
     # Documentation checks (scripts/test/docker-quickstart.sh and the CI docs job).
     add_library(chunkdb_docs_check_lib STATIC tests/docs_check.cpp)
     target_include_directories(chunkdb_docs_check_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -1377,6 +1384,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_kill_test
         chunkdb_txn_concurrency_test
         chunkdb_docs_check_test
+        chunkdb_replication_apply_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test)
@@ -1535,6 +1543,7 @@ if(CHUNKDB_BUILD_TESTS)
         user_admission
         maintenance_pool
         admin_rebuild_version_clock
+        replication_apply
     )
     if(WIN32)
         add_test(
@@ -1563,6 +1572,7 @@ if(CHUNKDB_BUILD_TESTS)
         recover_table
         version_clock_crash
         restore_table_crash
+        replication_apply_crash
     )
 
     if(TARGET chunkdb_server_tls_error_queue_test)

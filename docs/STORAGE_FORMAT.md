@@ -188,6 +188,7 @@ Options use the same TLV layout as the root manifest:
 | 10 | immediate restore parent epoch, 16 nonzero bytes | absent |
 | 11 | completed fork revision `u64`, including zero | absent |
 | 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
+| 14 | follower base revision `u64`, including zero | absent |
 
 Catalog tables repeat their directory's exact scope and require its admitted directory context when opened.
 A standalone table uses role 1 with its own `store_id` as the scope's directory identity; opening an isolated catalog table does not infer standalone ownership.
@@ -201,6 +202,10 @@ New tables omit both fields.
 Schema and option replacements preserve lineage and unknown compatible option entries.
 Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields.
 Committed image and WAL revisions retain their numeric values; reserved tokens belonging to the parent epoch do not set the restored frontier.
+
+Type 14 marks a follower table, which changes only through APPLY; its store id is the primary's epoch.
+A build that does not know type 14 refuses to open the table.
+At a start the follower's completed revision is the higher of the base revision and the highest revision its coordinate index recovers; its version clock starts above it, below the persisted ceiling when that is higher.
 
 ### Feature activation decision
 
