@@ -115,6 +115,7 @@ Directory and table incompat bit 5 (`0x20`), named `chunk_model`, owns dimension
 Directory and table incompat bit 6 (`0x40`), named `commit_groups`, owns checked group decisions, grouped WAL metadata, durability receipts and retained result identities.
 It also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`; a missing claimed owner is damage.
 Directory incompat bit 7 (`0x80`), named `catalog_revision`, owns `chunkdb.catalog`; a build without it would change the catalog without recording a revision, so it must refuse the directory.
+Directory and table incompat bit 9 (`0x200`), named `messages`, owns MESSAGE WAL TLVs.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
 
 Data-directory incompat bit 1 (`0x2`) enables named migrations.
@@ -407,9 +408,13 @@ TLVs fill their declared area exactly; each known type appears at most once:
 | 2 SCHEMA | schema version `u64`; absent means version 1 |
 | 3 USER | nonempty writer-identity bytes, requiring the feed-slots feature; absent for anonymous writes |
 | 4 GROUP | reserved for commit groups: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal; this build refuses a frame that carries it, also in a table with `commit_groups` |
+| 5 MESSAGE | channel length `u8` (1–63), the channel (`[a-z_][a-z0-9_.]*`), then 0–16384 message bytes, requiring the `messages` feature; never in a collection frame |
 
 All TLVs including their four-byte headers must fit the 65535-byte area; TAG's usable size therefore depends on other metadata in the frame.
 GROUP is exactly 32 bytes, its count is positive and its ordinal is below that count.
+A commit's MESSAGE is on one frame only: a single-chunk write's frame, or a transaction's first frame in coordinate order; see [Messages](design/MESSAGES.md).
+An unchanged write that publishes a message still logs a record, its unchanged presence or state, which replay applies without effect.
+Replay validates MESSAGE with the frame and does not apply it to chunk state.
 Collection frames have no TAG and zero spans for the full payload/presence.
 They have an empty VAR_REPLACE when the schema has variable columns.
 Archives apply them without an extra user change.

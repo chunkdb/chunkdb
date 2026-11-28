@@ -49,6 +49,7 @@ Later 2.x servers still open valid 2.0 data.
 | `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | No conversion to an earlier development layout. |
 | `commit_groups` | Directory and tables: the commit owner scope and its canonical owner root, created INACTIVE. | Before bit `0x40` was enabled. |
 | `catalog_revision` | Directory: `chunkdb.catalog`, the catalog epoch and revision of WATCH CATALOG. | Before bit `0x80` was enabled. |
+| `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before bit `0x200` was enabled. |
 
 A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
 A binary with `slot_filters` also needs multi-area slot support to open tables whose [`chunkdb.slots`](STORAGE_FORMAT.md#feed-slots-and-archives) header carries flag `0x2`.

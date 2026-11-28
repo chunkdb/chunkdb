@@ -422,6 +422,9 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // revisions against this clock without advancing it.
     if (replicated != nullptr && replicated->revision < version_clock_.load(std::memory_order_seq_cst))
         throw std::invalid_argument("the push's revision is not above the follower's revision");
+    // Only a local COMMIT publishes the message from the write scope.
+    const FeedMessage* const message = replicated == nullptr ? WriteMessage() : nullptr;
+    if (message != nullptr && writes.empty()) throw std::invalid_argument("a transaction's message needs a write");
 
     // Everything the caller passed is checked before any chunk is touched.
     // APPLY takes the primary's commit whatever this table's limit: a commit
@@ -636,7 +639,16 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         changes.push_back(Change{.target = &target, .write = &write});
     }
     if (changes.empty()) {
-        return 0;
+        if (message == nullptr) return 0;
+        // A transaction that publishes a message commits even when it
+        // changes nothing: its first written chunk carries the frame.
+        for (const auto& target : targets) {
+            if (target.write != kNoWrite) {
+                changes.push_back(Change{.target = &target, .write = &writes[target.write]});
+                break;
+            }
+        }
+        if (changes.empty()) throw std::logic_error("a transaction's message has no written chunk");
     }
 
     if (replicated != nullptr) ReserveReplicatedRevision(replicated->revision);
@@ -697,7 +709,9 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         }
         feed->Before(change.target->coord, chunk.payload, chunk.presence_bitmap, chunk.vars, chunk.chunk_columns.get(), chunk.written);
         const auto user = replicated != nullptr ? std::optional{CurrentWriteUser()} : SlotWriteUser();
-        WalFrameBuilder frame(&change.bytes, geometry_.layout().schema().version, {}, user);
+        // The first frame carries the commit's message.
+        WalFrameBuilder frame(&change.bytes, geometry_.layout().schema().version, {}, user, false,
+            &change == &changes.front() ? message : nullptr);
         AppendDiffSpans(&frame, 0U, chunk.payload, state.payload);
         AppendDiffSpans(&frame, geometry_.ChunkPayloadBytes(), chunk.presence_bitmap, state.presence_bitmap);
         AppendVarDiff(&frame, chunk.vars, state.vars);
