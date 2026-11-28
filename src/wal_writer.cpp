@@ -568,6 +568,15 @@ void ChunkStore::FlushWalBatch(
             output.flush();
             ExitAbruptly(86);
         }
+        // A full file system: half of the batch reaches the file, then the
+        // write fails with ENOSPC.
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE")) {
+            output.write(reinterpret_cast<const char*>(chunk->wal_batch.data()),
+                static_cast<std::streamsize>(chunk->wal_batch.size() / 2U));
+            output.flush();
+            throw std::system_error(ENOSPC, std::generic_category(),
+                "injected ENOSPC while appending a WAL record batch: " + chunk->wal_path.string());
+        }
         output.write(
             reinterpret_cast<const char*>(chunk->wal_batch.data()),
             static_cast<std::streamsize>(chunk->wal_batch.size()));
@@ -954,9 +963,12 @@ void ChunkStore::FlushWalBatchForEviction(
                     std::to_string(chunk_coord.x) + "," + std::to_string(chunk_coord.y) + "): " + repair_error.what();
                 PoisonDurability(reason);
                 chunk->wal_repair_failed = true;
-                // The batch holds acknowledged writes only. Refuse a retry
-                // of this statement on a table that now requires recovery.
-                throw std::runtime_error(reason + "; the store is fail-closed until RECOVER TABLE or a restart");
+                // Not the original error: a DISK_FULL reply would invite a
+                // retry on a table that now refuses changes. The batch holds
+                // acknowledged writes only, so the statement itself applied
+                // nothing.
+                throw std::runtime_error(
+                    reason + "; the store is fail-closed until RECOVER TABLE or a restart");
             }
             throw;
         }

@@ -520,7 +520,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 try {
                     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_MIGRATION_RESUME_FAIL_ONCE"))
                         throw std::runtime_error("injected migration preparation resume failure");
-                    if (maintenance_stopped && store->background_maintenance_) store->StartMaintenanceThread();
+                    if (maintenance_stopped) store->StartMaintenanceThread();
                     table->EndExclusive(std::move(store), previous);
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
@@ -1084,6 +1084,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             }
             table->EndExclusive(std::move(reopened), next_options);
             serving_finished = true;
+            if (previous.max_disk_bytes != next_options.max_disk_bytes) WakeDiskSampler();
         }
         return true;
     } catch (...) {
@@ -1102,7 +1103,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 try {
                     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_MIGRATION_RESUME_FAIL_ONCE"))
                         throw std::runtime_error("injected migration preparation resume failure");
-                    if (maintenance_stopped && store->background_maintenance_) store->StartMaintenanceThread();
+                    if (maintenance_stopped) store->StartMaintenanceThread();
                     table->EndExclusive(std::move(store), previous);
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);

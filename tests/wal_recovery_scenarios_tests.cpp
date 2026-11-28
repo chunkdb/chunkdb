@@ -746,6 +746,12 @@ void TestMacosDurabilityUsesFullSync() {
         assert(fails("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE", [&] { store.WalBarrier(); }));
         assert(fenced(store));
     }
+    {
+        // Recovery reads what the files hold.
+        chunkdb::ChunkStore reopened(relaxed);
+        reopened.SetBlockBits(1, 0, "00000001");
+        reopened.WalBarrier();
+    }
     std::filesystem::remove_all(strict_dir);
     std::filesystem::remove_all(relaxed_dir);
 }

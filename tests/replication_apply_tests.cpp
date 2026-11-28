@@ -27,6 +27,7 @@
 #include "feed_archive.hpp"
 #include "replication_push.hpp"
 #include "store_manifest.hpp"
+#include "table_expiry.hpp"
 #include "test_utils.hpp"
 #include "wal_replay.hpp"
 
@@ -438,6 +439,30 @@ void TestFollowerRevisionCeiling() {
     assert(FormVersion(Form(follower.Run("GET CHUNK 0 0 FROM f"))) == UINT64_MAX - 1U);
 }
 
+void TestFollowerAfterNameMoves() {
+    Pair pair;
+    auto& follower = pair.follower;
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    const auto revision = DescribeField(follower.Run("DESCRIBE f"), "revision");
+    const auto chunk = follower.Run("GET CHUNK 0 0 FROM f");
+    assert(follower.Run(std::string("CREATE TABLE ordinary ") + kColumns) == "+OK\r\n");
+    assert(follower.Run("SET BLOCK 0 0 IN ordinary n = 9").front() == ':');
+    const auto local_token = FormVersion(Form(follower.Run("GET CHUNK 0 0 FROM ordinary")));
+    assert(follower.Run("SWAP TABLES f, ordinary") == "+OK\r\n");
+    assert(follower.Run("GET CHUNK 0 0 FROM ordinary") == chunk);
+    const auto floor = FormVersion(Form(follower.Run("GET CHUNK 0 0 FROM f")));
+    assert(floor > local_token && floor > FormVersion(Form(chunk)));
+    assert(follower.Run("ALTER TABLE ordinary RENAME TO moved") == "+OK\r\n");
+    follower.Restart();
+    assert(follower.Run("GET CHUNK 0 0 FROM moved") == chunk);
+    assert(DescribeField(follower.Run("DESCRIBE moved"), "revision") == revision);
+
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 2").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    assert(follower.Run("GET CHUNK 0 0 FROM moved") == pair.primary.Run("GET CHUNK 0 0 FROM t"));
+}
+
 void TestApplyRows() {
     Pair pair;
     // SET BLOCK: the full row, each value in its parameter encoding.
@@ -472,6 +497,37 @@ void TestApplyRows() {
         {RowsChunk(0, 0, version, {Row{2, 0, std::vector<std::optional<std::string>>{U64Parameter(9), std::nullopt}}})})),
         "INVALID_ARGUMENT reason=apply ");
     assert(DescribeField(pair.follower.Run("DESCRIBE f"), "revision") != ":" + std::to_string(version));
+}
+
+void TestApplyCommitTimeAndExpiry() {
+    Server follower("chunkdb-apply-expiry");
+    const std::string epoch(32U, '1');
+    assert(follower.Run("CREATE TABLE f (v u8, at u64 DEFAULT COMMIT_TIME, until u64) CHUNK 2 x 2 "
+        "WITH follower = '" + epoch + "', expire_column = until") == "+OK\r\n");
+    const auto describe = follower.Run("DESCRIBE f");
+    assert(describe.find("$7\r\noptions\r\n%10\r\n") != std::string::npos);
+    assert(DescribeField(describe, "follower") == "#t");
+    assert(DescribeField(describe, "expire_column") == "until");
+    assert(follower.Run("ALTER TABLE f SET max_disk_bytes = 1073741824") == "+OK\r\n");
+    const auto with_disk_limit = follower.Run("DESCRIBE f");
+    assert(with_disk_limit.find("$7\r\noptions\r\n%11\r\n") != std::string::npos);
+    assert(with_disk_limit.find("$8\r\nfollower\r\n#t\r\n$13\r\nexpire_column\r\n$5\r\nuntil\r\n"
+        "$14\r\nmax_disk_bytes\r\n:1073741824\r\n") != std::string::npos);
+
+    // A stored zero can come from a block that predates DEFAULT COMMIT_TIME.
+    const std::vector<std::optional<std::string>> after{U64Parameter(7), U64Parameter(0), U64Parameter(1)};
+    assert(follower.Apply(CommitPush(epoch, 1U, 10U, std::nullopt, 1U,
+        {RowsChunk(0, 0, 1U, {Row{0, 0, after}})})) == "+applied\r\n");
+    assert(FormTime(Form(follower.Run("GET CHUNK 0 0 FROM f"))) == 10U);
+    const std::string get = "GET BLOCK 0 0 FROM f COLUMNS at";
+    assert(follower.Run(get) == "*1\r\n:0\r\n");
+
+    ExpiryTestAccess::RunSweep(*follower.catalog, "f");
+    assert(follower.Run(get) == "*1\r\n:0\r\n");
+    assert(follower.Run("SHOW METRICS").find("chunkdb_expiry_lag_seconds") == std::string::npos);
+    assert(follower.Apply(CommitPush(epoch, 2U, 20U, std::string("@expire"), 1U,
+        {RowsChunk(0, 0, 2U, {Row{0, 0, std::nullopt}})})) == "+applied\r\n");
+    assert(follower.Run(get) == "_\r\n");
 }
 
 void TestApplyRefusals() {
@@ -529,6 +585,40 @@ void TestProgressAndRestart() {
     pair.follower.Restart();
     pair.ExpectSameChunk(0, 0);
     pair.ExpectSameRevision();
+}
+
+void TestApplyDiskLimitAndFence() {
+    Pair pair;
+    auto& follower = pair.follower;
+    assert(follower.Run("ALTER TABLE f SET max_disk_bytes = 1") == "+OK\r\n");
+    follower.catalog->SampleDisk();
+    const auto describe = follower.Run("DESCRIBE f");
+    assert(describe.find("$7\r\noptions\r\n%10\r\n") != std::string::npos);
+    assert(describe.find("$8\r\nfollower\r\n#t\r\n$14\r\nmax_disk_bytes\r\n:1\r\n") != std::string::npos);
+
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    const auto revision = FormVersion(Form(pair.primary.Run("GET CHUNK 0 0 FROM t")));
+    const auto refused = "DISK_FULL reason=max_disk_bytes table=f ";
+    ExpectError(pair.ApplyForms({{0, 0}}), refused);
+    ExpectError(follower.Apply(ProgressPush(pair.epoch, revision)), refused);
+    assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":0");
+    assert(follower.Run("GET CHUNK 0 0 FROM f") == "_\r\n");
+    assert(follower.Apply(ProgressPush(pair.epoch, 0U)) == "+skipped\r\n");
+
+    assert(follower.Run("ALTER TABLE f SET max_disk_bytes = 0") == "+OK\r\n");
+    follower.catalog->SampleDisk();
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    pair.ExpectSameChunk(0, 0);
+    {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE", "1");
+        ExpectError(follower.Run("FLUSH WAL"), "OUTCOME_UNKNOWN stage=barrier_sync table=f ");
+    }
+    assert(follower.catalog->Fence("f"));
+    ExpectError(follower.Apply(ProgressPush(pair.epoch, revision + 1U)), "INTERNAL ");
+    const auto table = follower.catalog->Find("f");
+    assert(table);
+    const auto lease = table->Acquire();
+    assert(lease && lease->store().CompletedRevision() == revision);
 }
 
 void TestDecoder() {
@@ -865,13 +955,16 @@ int main(int argc, char** argv) {
     TestApplyTxnTables();
     TestFollowerRevisionCeiling();
     TestApplyRows();
+    TestApplyCommitTimeAndExpiry();
     TestApplyRefusals();
     TestProgressAndRestart();
+    TestApplyDiskLimitAndFence();
     TestDdlRacingReopen();
     TestFollowerCheckpoint();
     TestApplyRollbackCanRetry();
     TestAppliedAuthorSurvivesReopen();
     TestOutcomeUnknownResend();
     TestRestoreFollowerWritable();
+    TestFollowerAfterNameMoves();
     return 0;
 }
