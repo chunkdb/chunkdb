@@ -20,6 +20,7 @@
 
 #include "chunkdb/chunk_columns.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/engine.hpp"
 #include "chunk_store_internal.hpp"
 #include "txn_test_utils.hpp"
 
@@ -458,6 +459,37 @@ void TestUnconditionalWholeStateCrash(const std::string& executable) {
     }
 }
 
+void RunRelaxedInputChild(const std::filesystem::path& dir, bool flush) {
+    const auto config = CrashConfig(dir, DurabilityMode::kRelaxed);
+    auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
+    chunkdb::CommandEngine engine({.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%14\r\n"));
+    assert(engine.Execute(session, "CREATE TABLE input (n u16 REQUIRED) CHUNK 4 x 4\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "CREATE TABLE derived (n u16 REQUIRED) CHUNK 4 x 4\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN input n = 7\r\n").starts_with(':'));
+    if (flush) assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "BEGIN\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "GET BLOCK 0 0 FROM input\r\n") == "*1\r\n:7\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN derived n = 14\r\n") == "_\r\n");
+    assert(engine.Execute(session, "COMMIT\r\n").starts_with(':'));
+    chunkdb::ExitAbruptly(kCrashExit);
+}
+
+void TestRelaxedInputDurability(const std::string& executable) {
+    for (const bool flush : {false, true}) {
+        ScopedTempDir dir("chunkdb-txn-relaxed-input");
+        assert(RunChild(executable, {"--relaxed-input-child", dir.path().string(), flush ? "flush" : "batch"}) == kCrashExit);
+        const auto config = CrashConfig(dir.path(), DurabilityMode::kRelaxed);
+        auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
+        chunkdb::CommandEngine engine({.require_auth = false}, catalog);
+        chunkdb::SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%14\r\n"));
+        assert(engine.Execute(session, "GET BLOCK 0 0 FROM derived\r\n") == "*1\r\n:14\r\n");
+        assert(engine.Execute(session, "GET BLOCK 0 0 FROM input\r\n") == (flush ? "*1\r\n:7\r\n" : "_\r\n"));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -476,10 +508,15 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--recovery-crash-child") {
         return RunRecoveryChild(argv[2], ParseMode(argv[3]));
     }
+    if (argc == 4 && std::string(argv[1]) == "--relaxed-input-child") {
+        RunRelaxedInputChild(argv[2], std::string(argv[3]) == "flush");
+        return 3;
+    }
     TestCrashAtEveryFailpoint(argv[0]);
     TestCrashDuringRecovery(argv[0]);
     TestDimensionalMetadataCrash(argv[0]);
     TestDimensionalAutocommitMetadataCrash(argv[0]);
     TestUnconditionalWholeStateCrash(argv[0]);
+    TestRelaxedInputDurability(argv[0]);
     return 0;
 }

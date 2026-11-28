@@ -743,6 +743,7 @@ Completed copies use the same metadata/image/WAL formats and add `chunkdb.backup
 4. CRC32 over all preceding bytes.
 
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
+New multi-table captures sample all table revisions at one common cut. Version 1 records each table's revision and continues to admit backups created by earlier servers.
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
@@ -753,7 +754,7 @@ Named migration publication and backup metadata capture exclude each other, keep
 Backup waits for an active migration to release metadata admission, then captures its completed outcome.
 A fenced catalog, a fenced table or a leftover pending decision requires recovery and refuses backup.
 RECOVER TABLE waits for backup metadata capture and pinning, so a backup copies a recovered table or refuses.
-For table enumeration, tables dropped before pinning are omitted from the record, and tables created after enumeration are outside the copy.
+The multi-table capture keeps the catalog inventory stable through its cut. Tables created after capture are outside the copy.
 
 Resident pinning flushes staged frames under chunk locks; cold chunks are hard-linked without loading payloads, and file validation/copying occurs after the pin phase.
 Accepted frames above a table's cut are excluded; a cold WAL with no such frames preserves its captured whole file, including a recoverable interrupted tail.

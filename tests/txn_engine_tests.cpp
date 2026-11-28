@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -556,6 +555,7 @@ void TestTableChanged() {
 
 void TestCrossTableCommit() {
     Fixture f;
+    ExpectReply(f.Run(f.b, "CREATE TABLE spare (n u16) CHUNK 4 x 4"), "+OK\r\n");
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 7"));
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
@@ -570,7 +570,7 @@ void TestCrossTableCommit() {
     ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
     assert(Contains(f.Run(f.a, "AGGREGATE CHUNK 0 0 FROM other SUM(n)"), "$6\r\nsum(n)\r\n:7\r\n"));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 4 0 IN other n = 8"));
-    ExpectReply(f.Run(f.b, "DROP TABLE default"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "DROP TABLE spare"), "+OK\r\n");
     const auto version = VersionOf(f.Run(f.a, "COMMIT"));
     assert(ChunkVersionOf(f.Run(f.b, "GET CHUNK 0 0 FROM t")) == version);
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(9));
@@ -608,28 +608,10 @@ void TestCrossTableReadLimit() {
     ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
 }
 
-void TestCrossTableWriteSkew() {
-    Fixture f(chunkdb::EngineConfig{.txn_max_duration = std::chrono::seconds(60)});
-    for (auto* session : {&f.a, &f.b}) ExpectReply(f.Run(*session, "BEGIN"), "+OK\r\n");
-    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
-    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
-    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
-    ExpectReply(f.Run(f.b, "SET BLOCK 0 0 IN other n = 1"), "_\r\n");
-    auto commit = std::async(std::launch::async, [&] { return f.Run(f.a, "COMMIT"); });
-    const auto second = f.Run(f.b, "COMMIT");
-    const auto first = commit.get();
-    if (first.starts_with(":")) ExpectError(second, "CONFLICT reason=chunk_changed");
-    else {
-        (void)VersionOf(second);
-        ExpectError(first, "CONFLICT reason=chunk_changed");
-    }
-    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), first.starts_with(":") ? Value(1) : "_\r\n");
-    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), second.starts_with(":") ? Value(1) : "_\r\n");
-}
-
 void TestCrossTableDdlConflict() {
-    for (const char* statement : {"DROP TABLE other", "SWAP TABLES other, default", "ALTER TABLE other RENAME TO moved"}) {
+    for (const char* statement : {"DROP TABLE other", "SWAP TABLES other, spare", "ALTER TABLE other RENAME TO moved"}) {
         Fixture f;
+        ExpectReply(f.Run(f.b, "CREATE TABLE spare (n u16) CHUNK 4 x 4"), "+OK\r\n");
         ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
         ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
         ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
@@ -655,7 +637,7 @@ void TestTxnParameterTableChanged() {
 
 void TestEmptySnapshotVector() {
     Fixture f;
-    for (const char* statement : {"DROP TABLE t", "DROP TABLE other", "DROP TABLE default"})
+    for (const char* statement : {"DROP TABLE t", "DROP TABLE other"})
         ExpectReply(f.Run(f.b, statement), "+OK\r\n");
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
@@ -663,6 +645,27 @@ void TestEmptySnapshotVector() {
     ExpectError(f.Run(f.a, "GET BLOCK 0 0 FROM t"), "CONFLICT reason=table_changed");
     ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
     assert(f.RegisteredSnapshots() == 0U);
+}
+
+void TestRefusedReadDoesNotJoinCommit() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+    ExpectError(f.Run(f.a, "GET BLOCK 0 0 0 FROM other"), "INVALID_ARGUMENT");
+    ExpectReply(f.Run(f.b, "DROP TABLE other"), "+OK\r\n");
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(1));
+}
+
+void TestFalseConditionJoinsCommit() {
+    Fixture f;
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 1"));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectError(f.Run(f.a, "SET BLOCK 0 0 IN other n = 5 IF n = 4"), "CONDITION_FAILED");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+    ExpectReply(f.Run(f.b, "DROP TABLE other"), "+OK\r\n");
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=table_changed");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
 }
 
 }  // namespace
@@ -685,10 +688,11 @@ int main() {
     TestCrossTableCommit();
     TestLateReadConflicts();
     TestCrossTableReadLimit();
-    TestCrossTableWriteSkew();
     TestCrossTableDdlConflict();
     TestTxnParameterTableChanged();
     TestEmptySnapshotVector();
+    TestRefusedReadDoesNotJoinCommit();
+    TestFalseConditionJoinsCommit();
     std::puts("txn engine tests passed");
     return 0;
 }

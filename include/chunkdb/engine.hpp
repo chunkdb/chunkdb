@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -152,6 +153,7 @@ struct TxnBudget {
 struct SessionTxnTable {
     std::shared_ptr<Table> table{};
     std::unique_ptr<TxnSnapshot> snapshot{};
+    std::exception_ptr unavailable{};
     bool touched = false;
     std::set<ChunkCoord, ChunkCoordLess> read_set{};
     std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes{};

@@ -1,1 +1,2 @@
-- Read several tables at one transaction snapshot and validate their reads when committing writes to one table (#136)
+- Read several tables at one completed transaction cut and validate their reads when committing writes to one table (#136)
+- Capture one common cut for multi-table directory and streamed backups (#136)

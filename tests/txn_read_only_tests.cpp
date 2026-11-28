@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <memory>
 #include <optional>
 #include <random>
@@ -20,6 +21,7 @@
 
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "change_feed.hpp"
 #include "statement_control.hpp"
 #include "txn_test_utils.hpp"
 
@@ -301,6 +303,17 @@ void TestHistoryLimit() {
     assert(Metric(metrics, "chunkdb_txn_history_bytes") == 0U);
 }
 
+void TestCommitAfterHistoryLimit() {
+    Fixture f({}, 1U);
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+    ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=history_limit");
+    assert(f.a.transaction == nullptr && f.RegisteredSnapshots() == 0U);
+}
+
 // Writers copy a chunk's state only while a snapshot is registered; the
 // metrics count those copies and their bytes, and the gauge drops when the
 // transaction ends.
@@ -345,11 +358,12 @@ struct PausedWrite {
     std::string written;
     std::thread writer;
 
-    explicit PausedWrite(Fixture& fixture) : f(fixture) {
+    explicit PausedWrite(Fixture& fixture, chunkdb::FeedTestHook* hook = nullptr) : f(fixture) {
         f.Hello(holder);
         ExpectReply(f.Run(holder, "BEGIN"), "+OK\r\n");
         ExpectReply(f.Run(holder, "GET BLOCK 0 0 FROM t"), Value(1));
         Store().ArmTxnPauseForTests(chunkdb::TxnPausePoint::kWriteAfterOpenCount);
+        if (hook != nullptr) chunkdb::FeedTestAccess::SetWriteHook(*f.catalog->Require("t"), hook);
         // A new value each time: a write that changes nothing keeps nothing.
         static int value = 0;
         writer = std::thread([this, n = ++value] { written = f.Run(f.b, "SET BLOCK 40 40 IN t n = " + std::to_string(n)); });
@@ -359,30 +373,38 @@ struct PausedWrite {
     std::uint64_t Finish() {
         Store().ResumeTxnForTests(chunkdb::TxnPausePoint::kWriteAfterOpenCount);
         writer.join();
+        chunkdb::FeedTestAccess::SetWriteHook(*f.catalog->Require("t"), nullptr);
         (void)f.Run(holder, "ROLLBACK");
         return VersionOf(written);
     }
 };
 
-// A direct store snapshot can include a version whose writer still holds
-// its lease. Session snapshots drain those leases before registering.
+// A direct store snapshot can include an unfinished version. The scan
+// checks its producer and reaches the wait before that writer is released.
 void TestScanWaitsForIncludedWrites() {
+    struct ScanWait final : chunkdb::FeedTestHook {
+        std::promise<void> waiting;
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kBeforeCompletionWait) waiting.set_value();
+        }
+    } hook;
     Fixture f;
     const auto first = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
-    PausedWrite paused(f);
+    PausedWrite paused(f, &hook);
     auto& store = paused.Store();
     const auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(60));
     assert(store.GetBlockWithVersionAt(*snapshot, 0, 0).version == first);
     chunkdb::ChunkIdentityScanPage page;
     std::thread scanner([&] { page = store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U); });
+    assert(hook.waiting.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     const auto version = paused.Finish();
     scanner.join();
     assert(page.entries.size() == 2U && page.entries[0].version == first && page.entries[1].version == version);
     assert(page.position == version);
 }
 
-// The session duration bounds capture, and cancellation bounds a direct
-// store scan's wait for the versions its snapshot includes.
+// CQL refuses a table that missed its completed cut. A direct store scan
+// waiting for an unfinished version can still be cancelled.
 void TestScanWaitEnds() {
     Fixture f({}, chunkdb::kDefaultTxnHistoryBytes, std::chrono::milliseconds(300));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
@@ -391,7 +413,7 @@ void TestScanWaitEnds() {
         SessionState reader;
         f.Hello(reader);
         ExpectReply(f.Run(reader, "BEGIN READ ONLY"), "+OK\r\n");
-        ExpectError(f.Run(reader, "SCAN CHUNKS FROM t"), "CONFLICT reason=duration");
+        ExpectError(f.Run(reader, "SCAN CHUNKS FROM t"), "CONFLICT reason=snapshot_busy");
         ExpectReply(f.Run(reader, "ROLLBACK"), "+OK\r\n");
         (void)paused.Finish();
     }
@@ -459,7 +481,7 @@ void TestReadersBesideWriters() {
     threads.emplace_back([&] {
         SessionState session;
         f.Hello(session);
-        for (int i = 0; running_writers.load() > 0; ++i) {
+        for (int i = 0; i < kTransfers * 4 && running_writers.load() > 0; ++i) {
             (void)VersionOf(f.Run(session, i % 2 == 0 ? "SET BLOCK 40 0 IN t n = 1" : "DELETE BLOCK 40 0 FROM t"));
         }
     });
@@ -468,9 +490,13 @@ void TestReadersBesideWriters() {
         threads.emplace_back([&] {
             SessionState session;
             f.Hello(session);
-            for (int i = 0; i < kReads; ++i) {
+            for (int i = 0; i < kReads;) {
                 ExpectReply(f.Run(session, "BEGIN READ ONLY"), "+OK\r\n");
                 const auto scan = f.Run(session, "SCAN CHUNKS FROM t WITH DATA");
+                if (scan.starts_with("-ERR CONFLICT reason=snapshot_busy")) {
+                    ExpectReply(f.Run(session, "ROLLBACK"), "+OK\r\n");
+                    continue;
+                }
                 assert(scan.starts_with("%5\r\n"));
                 ExpectContains(f.Run(session, "AGGREGATE AREA 0 0 TO 3 0 FROM t SUM(n)"), total);
                 std::string pages;
@@ -490,6 +516,7 @@ void TestReadersBesideWriters() {
                 ExpectContains(scan, "$6\r\nchunks\r\n");
                 assert(scan.find(pages) != std::string::npos && !pages.empty());
                 ExpectReply(f.Run(session, "COMMIT"), "_\r\n");
+                ++i;
             }
         });
     }
@@ -506,6 +533,7 @@ int main() {
     TestNoReadSetLimit();
     TestDurationLimit();
     TestHistoryLimit();
+    TestCommitAfterHistoryLimit();
     TestCopyCostMetrics();
     TestScanWaitsForIncludedWrites();
     TestScanWaitEnds();

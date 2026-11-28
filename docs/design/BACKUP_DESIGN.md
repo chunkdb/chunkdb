@@ -12,9 +12,8 @@ Ordinary failure leaves an incomplete marker; uncertain durable publication has 
 
 ## Cut and pin
 
-Each table has its own backup pin acquired while open.
-Exclusive operations wait for these pins before publishing Busy and before taking catalog operations_mutex, so a waiting ALTER or DROP does not prevent unrelated-table DDL or ordinary writes.
-Backup takes no catalog-wide DDL hold through the pin phase.
+Each table has a backup pin acquired while open.
+Exclusive table operations wait for it before publishing Busy and before taking catalog operations_mutex.
 A separate metadata gate serializes capture against named migrations: MIGRATE holds its shared side through decision publication and completion, and backup holds its exclusive side through table/schema capture and the catalog, users and migration-ledger snapshot.
 A backup started during a healthy migration waits for that operation to finish, then captures its completed metadata.
 After acquiring the gate, backup rechecks catalog health and refuses a pending migration journal; it never copies an unfinished decision.
@@ -24,10 +23,16 @@ A mutex/CV maintenance gate excludes maintenance replacement, collection and arc
 Releasing a holder and requesting shutdown directly notify cancellable waits; no timed locks or periodic cancellation acquisition loops are used.
 Pinning never loads regular chunks, so it cannot trigger inline eviction or recursively enter maintenance.
 
+Backup prepares its destination and staging before taking feature admission for the cut. It reads the staging directory's source identity under a short initial hold. For a multi-table inventory, it reacquires feature admission exclusively, then reacquires backup metadata admission and refreshes the inventory. It verifies the source identity and reads the admitted owner under that hold.
+With the inventory stable, backup acquires the table pins and maintenance holds for every table. It then pauses table admission and drains existing leases in epoch order.
+Once all admissions are paused, it samples each table's next revision minus one. This gives one data cut before any admission resumes.
+The pauses release before WAL flushing and file linking. Backup freezes the root manifest and releases feature admission before linking, and each table releases its pin and maintenance hold after linking its own files. Transactions can admit cohorts during linking and copying. DDL can proceed on a released table subject to backup metadata admission.
+The current backup supports the commit paths that write at most one table. Active commit groups will also require capturing their journal boundary and associated artifacts.
+
 The store owns the feed's stable per-thread Producer registry even without subscriptions.
 Before reserving a version, a write stores its lower bound on its own aligned producer; the bound remains through postcommit durability work and is cleared at scope completion.
 Clock loads, bound publication and version reservation use the watermark's sequentially consistent Dekker pairing.
-Backup samples S = next revision minus one, then reads the clock and producer bounds until every in-flight bound <=S clears.
+For a single table, backup samples S = next revision minus one, then reads the clock and producer bounds until every in-flight bound <=S clears.
 Waiting may poll/yield; writers take no completion mutex and perform no completion notification or syscall.
 Feed End clears its capture buffers and detaches its registry reference; ended subscriptions cannot later clear another feed's buffers.
 The store keeps producer nodes alive through feed recreation and until its own close.

@@ -26,7 +26,7 @@ namespace chunkdb {
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
     enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
-        kBeforeLingerPause, kBeforeProjectionJoin };
+        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeCompletionWait };
     virtual ~FeedTestHook() = default;
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };

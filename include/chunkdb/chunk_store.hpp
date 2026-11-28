@@ -72,6 +72,15 @@ class RegularChunkMutex {
         exclusive_ = true;
         return true;
     }
+    [[nodiscard]] bool lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
+        std::unique_lock lock(mutex_);
+        WriterWaiter waiter(*this);
+        const auto ready = [this] { return !exclusive_ && readers_ == 0U; };
+        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
+        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
+        exclusive_ = true;
+        return true;
+    }
     bool try_lock() {
         std::lock_guard lock(mutex_);
         if (exclusive_ || readers_ != 0U) return false;
@@ -89,6 +98,14 @@ class RegularChunkMutex {
         const auto ready = [this] { return CanRead(); };
         if (!ready() && !Wait(lock, cancelled, ready)) return false;
         if (cancelled.stop_requested()) return false;
+        ++readers_;
+        return true;
+    }
+    [[nodiscard]] bool lock_shared_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
+        std::unique_lock lock(mutex_);
+        const auto ready = [this] { return CanRead(); };
+        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
+        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
         ++readers_;
         return true;
     }
@@ -120,6 +137,12 @@ class RegularChunkMutex {
         ++waiters_;
         struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
         return changed_.wait(lock, std::move(cancelled), ready);
+    }
+    template <typename Ready> bool WaitUntil(std::unique_lock<std::mutex>& lock,
+        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled, Ready ready) {
+        ++waiters_;
+        struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
+        return changed_.wait_until(lock, std::move(cancelled), deadline, ready);
     }
     bool CanRead() const { return !exclusive_ && writers_ == 0U && (!kSerialChunkReaders || readers_ == 0U); }
     std::mutex mutex_;
@@ -659,6 +682,8 @@ enum class TxnConflictReason {
     kHistoryLimit,
     // The table was altered or dropped after the snapshot.
     kTableChanged,
+    // A table could not be included in a completed directory cut.
+    kSnapshotBusy,
 };
 
 [[nodiscard]] const char* TxnConflictReasonName(TxnConflictReason reason) noexcept;
@@ -2034,6 +2059,7 @@ class ChunkStore {
     // inconsistent with acknowledged results.
     void PoisonDurability(std::string reason) noexcept;
     void ThrowIfDurabilityPoisoned() const;
+    [[nodiscard]] std::unique_ptr<TxnSnapshot> RegisterTxnSnapshot(std::chrono::steady_clock::time_point deadline);
 
     // The conditional write path (IF VERSION, IF ABSENT, CAS and chunk
     // transformations): a durable rollback boundary before the change and a
@@ -2068,13 +2094,15 @@ class ChunkStore {
     // The same wait for a statement before its decision: a stop ends it and
     // the chunk lock's retaking after it, and throws StatementStoppedError
     // with `lock` released.
-    void AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk);
+    void AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     // Waits only while an ordinary write would also pass the hard bound of
     // deferred checkpoints (MaybeCheckpointChunk); a statement's stop ends it
     // like AwaitStatementChunkFilesLocked.
     void AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk);
     template <typename Ready>
-    void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready);
+    void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     [[nodiscard]] bool CheckpointHardBoundReached(std::size_t updates, std::size_t wal_bytes) const noexcept;
     // Before a synced checkpoint publishes an image into `directory`. A
     // chunk directory this store has not prepared itself may have been made

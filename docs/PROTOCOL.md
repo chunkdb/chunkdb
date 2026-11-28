@@ -92,9 +92,12 @@ The configured positive area bounds appear as both `max_area_chunks`/`max_respon
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
 The read bound counts distinct table and chunk-coordinate pairs and applies to ordinary BEGIN. READ ONLY keeps no chunk read set.
 
-BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut with a revision per table.
+BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut and records errors for tables unavailable at that cut.
+An authorized statement that uses a table that was busy or advanced during capture receives `CONFLICT reason=snapshot_busy`.
 COMMIT with writes returns the written table's revision, or null when it publishes nothing. A write to a second table returns `INVALID_ARGUMENT reason=invalid_argument` and leaves the earlier writes staged.
 COMMIT with writes checks for intervening changes to chunks read or written across the participating tables and returns `CONFLICT reason=chunk_changed` if one changed.
+Predecision chunk-lock and checkpoint waits can return `CONFLICT reason=duration` if the transaction deadline expires.
+Earlier relaxed writes used as inputs have their own durability boundary. See the [durability contract](DURABILITY_CONTRACT.md).
 An absent or changed snapshot table can return `CONFLICT reason=table_changed` on a table statement or COMMIT. See [Transaction statements](reference/TRANSACTION_STATEMENTS.md).
 
 The statement timeout starts after the complete request is framed and includes queue wait.
@@ -126,6 +129,8 @@ KILL closes a pending read-only reply immediately and releases its retained stat
 WATCH has completed its initiating statement, so CANCEL returns false and KILL releases its subscription and slot ownership.
 
 ## Backup stream
+
+BACKUP TO and BACKUP STREAM capture a common cut of the table data in a multi-table catalog. The directory reply and stream file still enumerate one epoch and revision per table.
 
 Send `BACKUP STREAM\r\n` on an authenticated session (or after HELLO 3 with auth none) and wait for the complete reply before sending another request.
 Admission and preparation failures use an ordinary error reply.

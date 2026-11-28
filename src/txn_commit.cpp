@@ -124,6 +124,15 @@ void AppendVarDiff(WalFrameBuilder* frame, const ChunkVars& before, const ChunkV
 }  // namespace
 
 std::unique_ptr<TxnSnapshot> ChunkStore::BeginTxnSnapshot(std::chrono::milliseconds max_duration) {
+    if (max_duration.count() <= 0) {
+        throw std::invalid_argument("a transaction's duration limit must be positive");
+    }
+    const auto duration =
+        std::min(max_duration, std::chrono::duration_cast<std::chrono::milliseconds>(kTxnMaxDurationCap));
+    return RegisterTxnSnapshot(std::chrono::steady_clock::now() + duration);
+}
+
+std::unique_ptr<TxnSnapshot> ChunkStore::RegisterTxnSnapshot(std::chrono::steady_clock::time_point deadline) {
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("transactions need a table opened read-write");
     }
@@ -132,12 +141,7 @@ std::unique_ptr<TxnSnapshot> ChunkStore::BeginTxnSnapshot(std::chrono::milliseco
             "transactions are refused on a table shared by several writer processes: its history would not see "
             "every write");
     }
-    if (max_duration.count() <= 0) {
-        throw std::invalid_argument("a transaction's duration limit must be positive");
-    }
-    const auto duration =
-        std::min(max_duration, std::chrono::duration_cast<std::chrono::milliseconds>(kTxnMaxDurationCap));
-    return txn_history_->Register(txn_history_, version_clock_, std::chrono::steady_clock::now() + duration);
+    return txn_history_->Register(txn_history_, version_clock_, deadline);
 }
 
 void ChunkStore::WaitForTxnSnapshotWrites(const TxnSnapshot& snapshot) {
@@ -600,15 +604,22 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     } locks;
     locks.held.reserve(targets.size());
     ReserveThreadChunkLocks(targets.size());
+    const auto stop = StatementStopToken();
     for (const auto& target : targets) {
         const bool exclusive = target.write != kNoWrite;
+        auto& mutex = target.chunk->mutex;
+        const bool locked = exclusive ? mutex.lock_until(snapshot.deadline_, stop)
+                                      : mutex.lock_shared_until(snapshot.deadline_, stop);
+        if (!locked) {
+            CheckStatementCancellation();
+            throw TransactionConflictError(TxnConflictReason::kDuration,
+                "the transaction's duration limit passed while waiting for a chunk lock");
+        }
         if (exclusive) {
-            auto files = LockStatementChunk(target.chunk->mutex);
+            std::unique_lock files(mutex, std::adopt_lock);
             // A transaction writes the chunk's WAL itself.
-            AwaitStatementChunkFilesLocked(files, *target.chunk);
+            AwaitStatementChunkFilesLocked(files, *target.chunk, snapshot.deadline_);
             (void)files.release();
-        } else {
-            (void)LockStatementChunkShared(target.chunk->mutex).release();
         }
         locks.held.emplace_back(target.chunk.get(), exclusive);
         NoteThreadHoldsChunkLock(target.chunk.get());
@@ -648,6 +659,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // With every touched chunk locked no write can come between this check
     // and the commit, so two transactions that read what the other writes
     // cannot both commit.
+    // This checks the read dependency, while durability is provided for
+    // the changed chunks below. Relaxed inputs need their own WAL barrier.
     {
         std::vector<ChunkCoord> coords;
         coords.reserve(writes.size() + reads.size());

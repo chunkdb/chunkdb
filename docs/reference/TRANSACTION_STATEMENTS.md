@@ -65,6 +65,7 @@ ROLLBACK
 
 The first executable statement after BEGIN, including PING or DESCRIBE, captures a snapshot of the directory.
 Each table has its own revision in that snapshot. A later statement uses the revision captured for its table.
+A table unavailable at that cut keeps its capture error. The server reports the error when an authorized statement uses that table.
 SHOW CONNECTIONS, CANCEL and KILL CONNECTION can run without capturing a snapshot.
 The first staged write selects the only table the transaction can write.
 
@@ -81,6 +82,7 @@ The first staged write selects the only table the transaction can write.
 | --- | --- | --- |
 | CONFLICT reason=chunk_changed | A COMMIT with writes finds an intervening change in a chunk you read or wrote on any participating table. | ROLLBACK, then retry from BEGIN. |
 | CONFLICT reason=table_changed | A statement tries to use a table absent from the snapshot or a table that has since been replaced or reopened. COMMIT also checks the tables you used. | ROLLBACK, refresh schema, and retry. |
+| CONFLICT reason=snapshot_busy | The table was busy or its revision advanced during capture. | ROLLBACK, then retry from BEGIN. |
 | CONFLICT reason=duration | Duration from BEGIN exceeds the configured limit. SHOW CONNECTIONS, CANCEL and KILL CONNECTION return their own reply even if they end an expired transaction. | ROLLBACK and shorten the transaction. |
 | CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | ROLLBACK and retry promptly. |
 | INVALID_ARGUMENT | You try to write to a second table. | Stage writes in one table per transaction. |
@@ -94,8 +96,7 @@ The first staged write selects the only table the transaction can write.
 Allowed statements are GET BLOCK, GET CHUNK, GET AREA, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION.
 A READ ONLY transaction refuses SET BLOCK, DELETE BLOCK and SET CHUNK and also allows SCAN CHUNKS without SINCE.
 Its SCAN CHUNKS pages, with or without WHERE and WITH DATA, list the chunks populated at the snapshot, also those emptied since, and report the snapshot's revision as `position`.
-Its SCAN CHUNKS first waits for the writes its snapshot includes to finish; CANCEL, a statement timeout or the duration limit ends that wait.
-COMMIT checks the identities of the tables used by a READ ONLY transaction. It keeps no chunk read set, and `--txn-max-read-chunks` does not apply.
+COMMIT checks the identities and snapshot registrations of the tables used by a READ ONLY transaction. It keeps no chunk read set, and `--txn-max-read-chunks` does not apply.
 DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a COMMIT that has already admitted the affected tables. If the catalog change happens first, COMMIT reports `CONFLICT reason=table_changed` for an affected table the transaction used.
 DESCRIBE inside a transaction reports the snapshot revision for its table.
 Ordinary statement errors leave the transaction open without applying the failed statement.
@@ -110,6 +111,7 @@ The CLI automatically rolls back a statement conflict; direct clients must clear
 ROLLBACK without an open transaction succeeds; COMMIT without one fails.
 Closing the connection rolls back its transaction.
 COMMIT is durable in every [Durability](../DURABILITY_CONTRACT.md) mode.
+Earlier relaxed writes that supplied inputs can still be lost. Run FLUSH WAL after those input writes and before BEGIN, or use synced durability on the input tables.
 
 ## Limits
 

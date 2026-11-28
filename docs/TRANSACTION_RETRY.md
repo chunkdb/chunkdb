@@ -68,6 +68,7 @@ gold = 105
 - `duration`: perform less work between BEGIN and COMMIT.
 - `history_limit`: close transactions promptly or increase the history budget.
 - `table_changed`: refresh the schema before retrying.
+- `snapshot_busy`: retry from BEGIN to capture the table at a new cut.
 
 Bound retries in your application and report persistent conflicts to its caller.
 See [Transaction statements](reference/TRANSACTION_STATEMENTS.md#errors) for the complete error behavior.

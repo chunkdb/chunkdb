@@ -24,7 +24,7 @@ OK
 
 ## Guarantees
 
-- Your first executable statement after BEGIN, including PING or DESCRIBE, captures a revision for every table at one directory cut.
+- Your first executable statement after BEGIN, including PING or DESCRIBE, captures one directory cut. A table that cannot be included stays unavailable for that attempt. If it was busy during capture, using it returns `CONFLICT reason=snapshot_busy`.
 - Reads see the captured revision of their table and your own pending writes to that table.
 - The first staged write selects the transaction's write table. A write to a second table returns `INVALID_ARGUMENT` and leaves the earlier writes staged.
 - Other connections see none of your changes before COMMIT.
@@ -37,10 +37,12 @@ Plain GET AREA reads chunks separately and can see a partially observed multi-ch
 Use a transaction when those chunks must share one consistent view.
 An ordinary transaction with no staged writes checks that the snapshots of its touched tables are still registered.
 
+COMMIT makes its own writes durable. A relaxed write that supplied an input can still be lost in a crash. Coordinate with the input writers and run FLUSH WAL after the input writes but before BEGIN, or use synced durability on the input tables. [Durability contract](DURABILITY_CONTRACT.md)
+
 ## Read-only transactions
 
 `BEGIN READ ONLY` reads the same directory cut with GET, AGGREGATE and SCAN CHUNKS.
-It keeps no chunk read set, so `--txn-max-read-chunks` does not apply. COMMIT checks the identities of the tables it used.
+It keeps no chunk read set, so `--txn-max-read-chunks` does not apply. COMMIT checks the identities and snapshot registrations of the tables it used.
 `--txn-max-duration-ms` and `--txn-history-bytes` bound it as any transaction.
 
 While a snapshot is open, a write copies the state of the chunk it changes and keeps the copy while an older open snapshot needs it.

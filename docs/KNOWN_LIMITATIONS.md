@@ -12,7 +12,7 @@
 - **No automatic layout conversion:** unsupported data layouts are refused; see [Storage format](STORAGE_FORMAT.md).
 - **Bounded live history:** ordinary watches resync when history is unavailable; see [Change feed](CHANGE_FEED.md).
 - **Bounded slot history:** slots default to 1073741824 retained bytes; lost slots require rebuilding consumer state and recreating the slot.
-- **Per-table backup cuts:** backups do not share a cross-table snapshot; a whole backup restores offline into a new directory, one table online with RESTORE TABLE; see [Backup and restore](BACKUP.md).
+- **Restore scope:** a whole backup restores offline into a new directory. RESTORE TABLE restores one table online. See [Backup and restore](BACKUP.md).
 - **SWAP TABLES on Linux and macOS requires file system support for atomic directory exchange.**
 - **Fixed geometry:** chunk and large-chunk dimensions cannot change after table creation.
 - **Table-wide rights:** you cannot grant access to only part of an area; see [Users and rights](USERS.md).

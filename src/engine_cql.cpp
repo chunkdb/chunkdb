@@ -1869,9 +1869,10 @@ std::string CommandEngine::ExecuteStatement(
             !std::holds_alternative<cql::Commit>(parsed.statement) && !std::holds_alternative<cql::Rollback>(parsed.statement)) {
             SessionTransaction::Tables tables;
             for (auto& captured : catalog_->CaptureTxnSnapshots(TxnRemaining(*txn), StatementStopToken())) {
-                auto& entry = tables[captured.table->name()];
+                auto& entry = tables[captured.name];
                 entry.table = std::move(captured.table);
                 entry.snapshot = std::move(captured.snapshot);
+                entry.unavailable = std::move(captured.unavailable);
             }
             CheckStatementCancellation();
             (void)TxnRemaining(*txn);
@@ -2262,7 +2263,6 @@ std::string CommandEngine::ExecuteStatement(
                         auto& txn = *session.transaction;
                         auto& table = TxnTable(txn, get.table);
                         const ChunkCoord coord = BlockCoord(store.geometry(), get.x, get.y, get.z);
-                        TxnRead(txn, table, std::span<const ChunkCoord>(&coord, 1));
                         const auto own = table.writes.find(coord);
                         if (own != table.writes.end()) values = get.dims == 3U
                             ? store.BlockInState3D(own->second, get.x, get.y, get.z)
@@ -2275,6 +2275,7 @@ std::string CommandEngine::ExecuteStatement(
                             version = read.version;
                         } else values = get.dims == 3U ? store.GetBlock3DAt(*table.snapshot, get.x, get.y, get.z)
                                                       : store.GetBlockAt(*table.snapshot, get.x, get.y);
+                        TxnRead(txn, table, std::span<const ChunkCoord>(&coord, 1));
                     } else if (get.with_version) {
                         auto read = get.dims == 3U ? store.GetBlockWithVersion3D(get.x, get.y, get.z)
                                                   : store.GetBlockWithVersion(get.x, get.y);
@@ -2400,12 +2401,12 @@ std::string CommandEngine::ExecuteStatement(
                     if (session.transaction != nullptr) {
                         auto& txn = *session.transaction;
                         auto& table = TxnTable(txn, get.table);
-                        TxnRead(txn, table, std::span<const ChunkCoord>(&coord, 1));
                         const auto own = table.writes.find(coord);
                         private_state = own != table.writes.end();
                         state = own != table.writes.end() ? own->second
                                                         : store.ReadChunkStateAt(*table.snapshot, coord);
                         state.version = store.ReportedVersion(state.version);
+                        TxnRead(txn, table, std::span<const ChunkCoord>(&coord, 1));
                     } else {
                         state = store.ReadChunkState(coord);
                     }
@@ -2978,8 +2979,10 @@ std::string CommandEngine::ExecuteStatement(
                     RequireRight(session, describe.table, Right::kRead);
                     if (session.transaction != nullptr) {
                         const auto lease = TxnLease(session, describe.table);
-                        const auto& table = TxnTable(*session.transaction, describe.table);
-                        return DescribeReply(table.table->Info(), &lease.store(), nullptr, true, table.snapshot.get());
+                        auto& table = TxnTable(*session.transaction, describe.table);
+                        auto reply = DescribeReply(table.table->Info(), &lease.store(), nullptr, true, table.snapshot.get());
+                        table.touched = true;
+                        return reply;
                     }
                     const auto fenced = [&]() -> std::optional<std::string> {
                         if (const auto fence = catalog_->Fence(describe.table); fence && fence->info)
@@ -3247,6 +3250,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("RESYNC_REQUIRED", "requested scan history is no longer retained",
                             {{"reason", "history_lost"}, {"floor", floor}, {"epoch", epoch}});
                     }
+                    if (session.transaction != nullptr) TxnTable(*session.transaction, scan.table).touched = true;
                     if (info != nullptr) info->chunks = page.entries.size();
                     ReplyParts reply;
                     // WHERE and BLOCKS add `after`, since a page can end
@@ -3579,6 +3583,7 @@ SessionTxnTable& CommandEngine::TxnTable(SessionTransaction& txn, const std::str
 }
 
 Table::Lease CommandEngine::LeaseTxnEntry(const SessionTransaction& txn, const SessionTxnTable& entry) {
+    if (entry.unavailable) std::rethrow_exception(entry.unavailable);
     const auto remaining = TxnRemaining(txn);
     return catalog_->AcquireTxnTable({entry.table, entry.snapshot.get()},
         std::chrono::steady_clock::now() + remaining, StatementStopToken());
@@ -3586,10 +3591,7 @@ Table::Lease CommandEngine::LeaseTxnEntry(const SessionTransaction& txn, const S
 
 Table::Lease CommandEngine::TxnLease(SessionState& session, const std::string& table) {
     auto& txn = *session.transaction;
-    auto& entry = TxnTable(txn, table);
-    auto lease = LeaseTxnEntry(txn, entry);
-    entry.touched = true;
-    return lease;
+    return LeaseTxnEntry(txn, TxnTable(txn, table));
 }
 
 Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table) {
@@ -3603,9 +3605,10 @@ Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string&
 }
 
 void CommandEngine::TxnRead(SessionTransaction& txn, SessionTxnTable& table, std::span<const ChunkCoord> coords) const {
-    // COMMIT of a READ ONLY transaction checks no chunk: no read set, no
-    // read limit.
-    if (txn.read_only) return;
+    if (txn.read_only) {
+        table.touched = true;
+        return;
+    }
     const auto limit = catalog_->query_limits().txn_max_read_chunks;
     const auto too_many = [&] {
         throw std::invalid_argument(
@@ -3620,6 +3623,7 @@ void CommandEngine::TxnRead(SessionTransaction& txn, SessionTxnTable& table, std
     }
     txn.read_chunks += additions.size();
     table.read_set.merge(additions);
+    table.touched = true;
 }
 
 namespace {
@@ -3732,6 +3736,7 @@ void CommandEngine::TxnWrite(
         }
         txn.bytes = txn.bytes - before + after;
         txn.writer = &table;
+        table.touched = true;
     } catch (...) {
         undo();
         throw;
@@ -3907,9 +3912,6 @@ std::string CommandEngine::BlockWriteWithExpressions(
     auto& entry = TxnTable(txn, table);
     const ChunkCoord coord = BlockCoord(geometry, x, y, z);
     RequireTxnMessageRoom(txn, message);
-    // What the statement reads of the transaction's view counts as a read of
-    // the chunk (E2, E3).
-    if (plan.reads_chunk) TxnRead(txn, entry, std::span<const ChunkCoord>(&coord, 1));
     // Decided against the transaction's own copy of the chunk, or the block
     // at the snapshot, before the chunk joins the transaction's writes: a
     // refused statement takes no write room and copies nothing.
@@ -3936,6 +3938,8 @@ std::string CommandEngine::BlockWriteWithExpressions(
     std::vector<ColumnAssignment> assignments;
     const BlockWriteView view{.values = block ? &*block : nullptr, .chunk_columns = chunk_columns, .version = version,
         .written = visible_version.has_value()};
+    // A condition still observes the chunk when it evaluates to false.
+    if (plan.reads_chunk) TxnRead(txn, entry, std::span<const ChunkCoord>(&coord, 1));
     if (!decide(view, assignments)) {
         if (rows) {
             session.refused_write = refused();
@@ -3970,8 +3974,6 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         if (table.touched) participants.push_back({table.table, table.snapshot.get()});
     if (participants.empty()) return NullReply();
     const auto leases = catalog_->AcquireTxnTables(participants, TxnRemaining(*txn), StatementStopToken());
-    // READ ONLY checks the touched table identities, without a chunk read set.
-    if (txn->read_only) return NullReply();
     if (txn->writer == nullptr) {
         for (const auto& held : leases)
             (void)held.lease.store().CommitTransaction(*TxnTable(*txn, held.table->name()).snapshot, {}, {});

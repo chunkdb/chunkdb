@@ -85,7 +85,7 @@ The expiry metrics have a `table` label and appear for each serving primary tabl
 Until a sweep completes, it counts from when expiry started on the table: the server start, the `expire_column` change, or the RENAME TO, SWAP TABLES, RESTORE TABLE or RECOVER TABLE that serves it.
 `chunkdb_expired_blocks_total` counts the blocks expiry deleted and `chunkdb_expiry_failed_passes_total` its passes that failed, which the log names; both start at zero then too.
 A read-only server runs no expiry and reports none of these metrics.
-A backup has one cut per table, rather than a shared cross-table snapshot.
+A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](TABLES.md) to put the restored table under the live name.
 CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored.

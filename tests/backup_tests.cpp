@@ -24,6 +24,7 @@
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/engine.hpp"
 #include "chunkdb/logging.hpp"
 #include "feed_test_utils.hpp"
 #include "feed_slot_records.hpp"
@@ -62,6 +63,12 @@ struct BackupTestAccess {
         std::unique_lock lock(table.mutex_);
         assert(table.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return table.backup_pin_waiters_ != 0U; }));
     }
+    static void WaitForAdmissionPause(Table& table) {
+        std::unique_lock lock(table.mutex_);
+        assert(table.cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+            return table.state_.load(std::memory_order_seq_cst) == Table::State::kBusy;
+        }));
+    }
     static void WaitForGateWaiter(ChunkStore& store) {
         auto& gate = store.backup_maintenance_mutex_;
         std::unique_lock lock(gate.mutex_);
@@ -90,9 +97,9 @@ template <typename F> std::string Error(F&& f) {
 }
 class Pause final : public BackupTestHook {
   public:
-    explicit Pause(Point point) : point_(point) {}
-    void Run(Point point, std::string_view, std::uint64_t revision) override {
-        if (point != point_) return;
+    explicit Pause(Point point, std::string_view table = {}) : point_(point), table_(table) {}
+    void Run(Point point, std::string_view table, std::uint64_t revision) override {
+        if (point != point_ || (!table_.empty() && table != table_)) return;
         std::unique_lock lock(mutex_);
         if (entered_) return;
         entered_ = true; revision_ = revision; cv_.notify_all();
@@ -106,6 +113,7 @@ class Pause final : public BackupTestHook {
     void Release() { std::lock_guard lock(mutex_); released_ = true; cv_.notify_all(); }
   private:
     Point point_;
+    std::string_view table_;
     std::mutex mutex_;
     std::condition_variable cv_;
     bool entered_ = false, released_ = false;
@@ -372,10 +380,11 @@ void AcknowledgedLoad(DurabilityMode mode) {
     for (std::size_t i = 0; i < writers.size(); ++i) {
         auto& writer = writers[i]; writer.name = names[i];
         writer.done = std::async(std::launch::async, [&writer, &catalog, &hook] {
-            auto lease = catalog.Find(writer.name)->Acquire(); auto& store = lease->store();
-            const auto note = [&](ChunkCoord coord) { writer.acknowledged.push_back({coord, store.ReadChunkState(coord.x, coord.y)}); };
+            const auto table = catalog.Find(writer.name);
             for (std::uint32_t value = 1; value <= 20; ++value) {
                 if (value == 6) { writer.started.set_value(); hook.AwaitCut(writer.name); }
+                auto lease = table->Acquire(); auto& store = lease->store();
+                const auto note = [&](ChunkCoord coord) { writer.acknowledged.push_back({coord, store.ReadChunkState(coord.x, coord.y)}); };
                 WriteCounter(store, {0, 0}, value); note({0, 0});
                 const auto column = store.geometry().layout().schema().columns[0].name;
                 const auto conditional = store.SetBlock(4, 0, {{column, BitsValue{CounterBits(value + 100)}}}, store.GetChunkVersion(1, 0));
@@ -394,6 +403,7 @@ void AcknowledgedLoad(DurabilityMode mode) {
                 store.UnsetBlock(12, 0); note({3, 0}); store.CheckpointForTests(3, 0);
                 if (value >= 6) { WriteCounter(store, {4, 0}, value + 400); note({4, 0}); }
             }
+            auto lease = table->Acquire(); auto& store = lease->store();
             assert(store.RuntimeStats().checkpoints > 0U);
             assert(store.RuntimeStats().empty_chunk_gcs > 0U);
         });
@@ -688,14 +698,15 @@ void PerTableDdlProgress() {
     (void)feed_test::CreateDefault(catalog);
     (void)catalog.Create("a", txn_test::Config({}).geometry, config.default_options);
     (void)catalog.Create("b", txn_test::Config({}).geometry, config.default_options);
-    Pause pause(BackupTestHook::Point::kAfterCut); catalog.SetBackupHookForTests(&pause);
+    // The backup linked a already. Its pin can drop while b's links are pending.
+    Pause pause(BackupTestHook::Point::kAfterCut, "b"); catalog.SetBackupHookForTests(&pause);
     auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
     pause.Wait();
     auto changed = config.default_options; changed.wal_group_commit_updates = 32;
-    auto pinned = std::async(std::launch::async, [&] { catalog.SetOptions("a", changed); });
+    auto pinned = std::async(std::launch::async, [&] { catalog.SetOptions("b", changed); });
     assert(pinned.wait_for(100ms) == std::future_status::timeout);
     auto other = std::async(std::launch::async, [&] {
-        catalog.SetOptions("b", changed);
+        catalog.SetOptions("a", changed);
         (void)catalog.Create("c", txn_test::Config({}).geometry, config.default_options);
     });
     assert(other.wait_for(10s) == std::future_status::ready); other.get();
@@ -703,6 +714,112 @@ void PerTableDdlProgress() {
     assert(catalog.Find("a")->Info().options.wal_group_commit_updates == 32);
     assert(catalog.Find("b")->Info().options.wal_group_commit_updates == 32);
     assert(catalog.Find("c") != nullptr);
+}
+
+void MultiTableCommonCut(DurabilityMode mode) {
+    ScopedTempDir temp("chunkdb-backup-common-cut");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto config = Config(root / "source", mode);
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    const auto a = catalog.Create("a", txn_test::Config({}).geometry, config.default_options);
+    const auto b = catalog.Find("default");
+    const auto write = [](const std::shared_ptr<Table>& table, std::uint32_t value) {
+        const auto lease = table->Acquire();
+        auto& store = lease->store();
+        WriteCounter(store, {0, 0}, value);
+        store.CheckpointForTests(0, 0);
+        return store.GetChunkVersion(0, 0);
+    };
+    const auto before_a = write(a, 1U);
+    const auto before_b = write(b, 1U);
+    Pause cut(BackupTestHook::Point::kAfterCut, "a");
+    catalog.SetBackupHookForTests(&cut);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    assert(cut.Wait() == before_a);
+    // These dependent writes are both after the common cut even though b's
+    // files have not been linked. Including only b would be an impossible state.
+    assert(write(a, 2U) > before_a);
+    assert(write(b, 2U) > before_b);
+    cut.Release();
+    const auto result = backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+    assert(result.tables.size() == 2U);
+    assert(result.tables[0].name == "a" && result.tables[0].revision == before_a);
+    assert(result.tables[1].name == "default" && result.tables[1].revision == before_b);
+    ValidateBackupInventory(root / "backup", ReadBackupRecord(root / "backup"));
+    RestoreBackup(root / "backup", root / "restored");
+    TableCatalog restored(Config(root / "restored", mode));
+    assert(ReadCounter(restored.Find("a")->Acquire()->store(), {0, 0}) == 1U);
+    assert(ReadCounter(restored.Find("default")->Acquire()->store(), {0, 0}) == 1U);
+}
+
+void CancelMultiTableCapture() {
+    ScopedTempDir temp("chunkdb-backup-cancel-common-cut");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto config = Config(root / "source");
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    auto a = catalog.Create("a", txn_test::Config({}).geometry, config.default_options);
+    auto b = catalog.Find("default");
+    if (b->store_id() < a->store_id()) std::swap(a, b);
+    auto held = b->Acquire();
+    std::stop_source cancel;
+    auto backup = std::async(std::launch::async, [&] {
+        return Error([&] { (void)catalog.BackupTo(root / "cancelled", {.cancelled = cancel.get_token()}); });
+    });
+    BackupTestAccess::WaitForAdmissionPause(*b);
+    assert(!a->TryAcquire());
+    auto competing = std::async(std::launch::async, [&] {
+        try { (void)catalog.BackupTo(root / "busy", {}); }
+        catch (const BackupBusyError&) { return true; }
+        return false;
+    });
+    assert(competing.wait_for(10s) == std::future_status::ready && competing.get());
+    assert(!std::filesystem::exists(root / "busy"));
+    cancel.request_stop();
+    assert(backup.wait_for(10s) == std::future_status::ready);
+    assert(backup.get().find("cancelled") != std::string::npos);
+    held.reset();
+    for (const auto& table : {a, b}) {
+        const auto lease = table->TryAcquire();
+        assert(lease && BackupTestAccess::TrySharedMaintenance(lease->store()));
+    }
+    assert(std::filesystem::exists(root / "cancelled" / kBackupIncompleteName));
+    assert(!std::filesystem::exists(root / "cancelled" / kBackupMarkerName));
+    assert(catalog.BackupTo(root / "next", {}).tables.size() == 2U);
+}
+
+void CommitDuringBackup(BackupTestHook::Point point) {
+    ScopedTempDir temp("chunkdb-backup-commit");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto catalog = std::make_shared<TableCatalog>(Config(root / "source"));
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with("%"));
+    assert(run("CREATE TABLE src (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE dst (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("GET BLOCK 0 0 FROM src") == "_\r\n");
+    assert(run("SET BLOCK 0 0 IN dst n = 1") == "_\r\n");
+    Pause paused(point);
+    catalog->SetBackupHookForTests(&paused);
+    auto backup = std::async(std::launch::async, [&] { return catalog->BackupTo(root / "backup", {}); });
+    paused.Wait();
+    auto commit = std::async(std::launch::async, [&] { return run("COMMIT"); });
+    const bool committed_while_paused = commit.wait_for(10s) == std::future_status::ready;
+    paused.Release();
+    assert(committed_while_paused);
+    const auto reply = commit.get();
+    assert(reply.starts_with(':'));
+    const auto committed = std::stoull(reply.substr(1U));
+    const auto result = backup.get();
+    assert(result.tables.size() == 2U && result.tables[0].name == "dst");
+    if (point == BackupTestHook::Point::kBeforeStagingCreate) assert(result.tables[0].revision == committed);
+    else assert(result.tables[0].revision < committed);
+    catalog->SetBackupHookForTests(nullptr);
+    assert(run("GET BLOCK 0 0 FROM dst") == "*1\r\n:1\r\n");
 }
 void ColdPinAndStagingAlias() {
     ScopedTempDir temp("chunkdb-backup-cold-pin");
@@ -1383,11 +1500,17 @@ int main(int argc, char** argv) {
     PerTableDdlProgress(); ColdPinAndStagingAlias(); ColdTailRepairPreservesPinnedInode();
     ConditionalRollbackPreservesPinnedPrefix(); CleanupWarningAndAliasRestart(); OrphanedStagingCleanup(); StagingOwnerValidation(); StagingCleanupAliasReplacement(); StagingCleanupRootReplacement();
     CrcChunks();
+    CancelMultiTableCapture();
+    CommitDuringBackup(BackupTestHook::Point::kBeforeStagingCreate);
+    CommitDuringBackup(BackupTestHook::Point::kAfterCut);
+    CommitDuringBackup(BackupTestHook::Point::kBeforeCopy);
     RetainedIdentityCutAndRestore();
     FailedIndexRefusesBackup();
     CancelBetweenBoundedWalReplayReads();
-    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) { CutAndProgress(mode); AcknowledgedLoad(mode); }
+    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) {
+        CutAndProgress(mode); AcknowledgedLoad(mode); MultiTableCommonCut(mode);
+    }
     CopyReleasesHoldsAndBusy(); TargetAndCancellation(); CompletionAndPoison(); CommitBeforeIntentRemoval(); FailedGenerationAndEmptyCatalog(); CancelCatalogWaitAndRestrictions();
     for (unsigned defect = 0; defect < 5U; ++defect) ColdRecovery(defect);
-    std::puts("backup core passed: 3 cut modes, 3 load modes x3 tables x155 acknowledgements, 5 cold cases, 18 focused groups");
+    std::puts("backup core passed: single-table and common cuts in 3 modes, concurrent load, cold recovery and focused regressions");
 }
