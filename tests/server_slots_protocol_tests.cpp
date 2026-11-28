@@ -25,6 +25,7 @@ struct SlotAckDeadlineTestAccess {
         watch.SentAt(revision, now);
     }
     static bool Expire(SlotWatch& watch, std::chrono::steady_clock::time_point now) { return watch.ExpireAckDeadline(now); }
+    static auto Deadline(const SlotWatch& watch) { return watch.AckDeadline(); }
     static std::size_t Count(const SlotWatch& watch) { std::lock_guard lock(watch.mutex_); return watch.receipts_.size(); }
     static std::size_t Charged(const SlotWatch& watch) { return watch.table_bytes_->load(std::memory_order_acquire); }
     static std::size_t Excess(const SlotWatch& watch) { return watch.pool_->bytes.load(std::memory_order_acquire); }
@@ -79,6 +80,7 @@ struct AckDeadlineIoTestAccess {
             assert(watch.excess_progress >= before);
         }
         const auto progress = watch.excess_progress;
+        assert(io.Deadline(watch) == progress + timeout);
         assert(!io.ExpireStalledWrite(watch, progress + timeout - std::chrono::milliseconds(1)) && !watch.dead);
         assert(!SlotAckDeadlineTestAccess::Publish(*waiter, entry)); // The pool is still held.
         // No progress for the whole timeout: the watch is closed once.
@@ -304,7 +306,9 @@ struct AckDeadlineIoTestAccess {
         closing.connection = std::make_shared<ServerConnection>();
         io.Queue(closing, excess, {}, false, true);
         const auto progress = closing.excess_progress;
+        assert(io.Deadline(closing) == progress + timeout);
         closing.closing = true;
+        assert(io.Deadline(closing) == std::chrono::steady_clock::time_point::max());
         assert(!io.ExpireStalledWrite(closing, progress + 2 * timeout) && !closing.dead);
         closing.closing = false; // The worker finished: the deadline applies again.
         assert(io.ExpireStalledWrite(closing, progress + timeout) && closing.dead);
@@ -315,6 +319,7 @@ struct AckDeadlineIoTestAccess {
         lost.connection->session.watch_right = std::make_shared<ReadRightCheck>(users, "reader", 0U, "t", users->Generation() + 1U);
         io.Queue(lost, excess, {}, false, true);
         assert(!io.Permitted(lost) && lost.close_immediate && lost.output.size() == 1U && lost.excess_frames == 0U);
+        assert(io.Deadline(lost) == std::chrono::steady_clock::time_point::max());
         // Only the reply remains, however long the worker takes to finish.
         assert(!io.ExpireStalledWrite(lost, lost.excess_progress + 2 * timeout) && !lost.dead);
     }
@@ -2498,6 +2503,7 @@ void AckDeadlineLedgerMode(bool tls, bool chunks) {
             state.Consumed(output->bytes->size() - 1U);
             if (partial) {
                 // The I/O pump calls Sent only after this remaining byte is written.
+                assert(!SlotAckDeadlineTestAccess::Deadline(state));
                 assert(!SlotAckDeadlineTestAccess::Expire(state, sent_at + 1h));
                 bool rejected = false;
                 try { (void)state.Ack(first); } catch (const std::invalid_argument&) { rejected = true; }
@@ -2512,6 +2518,7 @@ void AckDeadlineLedgerMode(bool tls, bool chunks) {
         assert(SlotAckDeadlineTestAccess::Publish(*state, first_entry));
         drain(*state, anchor, false);
         assert(SlotAckDeadlineTestAccess::Count(*state) == 0U && SlotAckDeadlineTestAccess::Charged(*state) == 0U);
+        assert(!SlotAckDeadlineTestAccess::Deadline(*state));
         assert(!SlotAckDeadlineTestAccess::Expire(*state, anchor + 1h));
         state->Cancel(); state->WorkStep();
     }
@@ -2522,18 +2529,23 @@ void AckDeadlineLedgerMode(bool tls, bool chunks) {
         assert(SlotAckDeadlineTestAccess::Count(*state) == 1U);
         assert(!SlotAckDeadlineTestAccess::Expire(*state, anchor + 1h)); // queued is not sent
         drain(*state, anchor, true);
+        assert(SlotAckDeadlineTestAccess::Deadline(*state) == anchor + 100ms);
         assert(SlotAckDeadlineTestAccess::Charged(*state) > 0U); // bounded receipt survives wire consumption
         assert(SlotAckDeadlineTestAccess::Publish(*state, second_entry));
         drain(*state, anchor + 40ms, false);
+        assert(SlotAckDeadlineTestAccess::Deadline(*state) == anchor + 100ms);
         assert(!SlotAckDeadlineTestAccess::Expire(*state, anchor + 99ms));
         // A covering ACK removes the first timestamp; the second retains its own original send time.
         assert(state->Ack(first) == SlotWatch::AckResult::kAccepted && SlotAckDeadlineTestAccess::Count(*state) == 1U);
+        assert(SlotAckDeadlineTestAccess::Deadline(*state) == anchor + 140ms);
         auto progress = std::make_shared<FeedEntry>(); progress->kind = FeedEntry::Kind::kProgress;
         progress->position = second_entry->position;
         assert(SlotAckDeadlineTestAccess::Publish(*state, progress)); drain(*state, anchor + 90ms, false);
         assert(SlotAckDeadlineTestAccess::Count(*state) == 1U);
+        assert(SlotAckDeadlineTestAccess::Deadline(*state) == anchor + 140ms);
         assert(!SlotAckDeadlineTestAccess::Expire(*state, anchor + 139ms));
         assert(SlotAckDeadlineTestAccess::Expire(*state, anchor + 140ms));
+        assert(!SlotAckDeadlineTestAccess::Deadline(*state));
         assert(state->Ack(second) == SlotWatch::AckResult::kTerminal);
         assert(SlotAckDeadlineTestAccess::Acked(*state) == first);
         state->Cancel(); state->WorkStep();
@@ -2569,6 +2581,7 @@ void AckDeadlineLedgerMode(bool tls, bool chunks) {
                 assert(before == SlotAckDeadlineTestAccess::Count(*state)); blocked = true; break;
             }
             drain(*state, anchor, false);
+            assert(!SlotAckDeadlineTestAccess::Deadline(*state));
             assert(SlotAckDeadlineTestAccess::Charged(*state) <= 1024U);
         }
         assert(blocked && !SlotAckDeadlineTestAccess::Expire(*state, anchor + 1h));

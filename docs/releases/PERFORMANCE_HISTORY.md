@@ -298,6 +298,8 @@ Single writer, `--chunks 5000`, 5 repeats (medians):
 | `relaxed` | 17358 | 0.056 | 1380 B |
 | `fsync-wal` | 650 | 1.501 | 2390 B |
 
+For #325, later repeats in the same process added about 922–969 B per warm chunk in `relaxed` and 1420–1461 B in `fsync-wal`. The benchmark samples current RSS before opening the store and after the warm-up writes, and keeps earlier stores alive by default. Both modes use the same resident chunk structure with a WAL batch, scratch storage, and a lazily allocated stream under the open-stream cap. Live heap profiles at the end of warm-up in separate processes are still needed to attribute the RSS difference.
+
 Writer scaling, `relaxed`, `--chunks 15000`, 5 repeats (median, range):
 
 | Writers | ops/s |
@@ -310,6 +312,8 @@ Writer scaling, `relaxed`, `--chunks 15000`, 5 repeats (median, range):
 | 64 | 31753 (24750–33125) |
 
 Throughput peaks at 16 writers on this 12-thread host; at 4 and 8 writers single repeats fell to a third of the median.
+
+For #326, all four-writer repeats recorded 16,424 evictions and WAL batch flushes. The eight-writer repeats recorded 16,456 or 16,457 of each. Neither group recorded checkpoints. The two slow eight-writer repeats also had slower single-writer warm-ups at 1.56 and 2.02 s against 0.18–0.19 s in the other repeats. The durable-sync probe for that invocation was 278 ms, against 1.1 ms for four and sixteen writers. The probe ran once per invocation. The rows establish that the slow runs performed similar amounts of eviction and flush work, and leave per-run CPU, off-CPU and I/O wait unmeasured.
 
 FLUSH WAL of 65536 dirty chunks (`--scenario flush --cache 65536 --threads 8`, 3 repeats): 11.6, 14.3 and 14.3 s; closing the store afterwards took 6.6–7.1 s.
 

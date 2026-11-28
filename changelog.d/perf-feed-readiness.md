@@ -1,0 +1,1 @@
+- WATCH sockets keep their readiness registration between waits, and deadline heaps schedule feed progress, slot ACK timeouts and stalled excess-output deadlines (#138)

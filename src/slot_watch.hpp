@@ -176,6 +176,7 @@ class SlotWatch {
     [[nodiscard]] bool Merging() const noexcept { return merged_ != nullptr || !merge_.empty(); }
     [[nodiscard]] bool Lagging() const { std::lock_guard lock(mutex_); return unsent_ != 0U; }
     void SentAt(std::uint64_t revision, std::chrono::steady_clock::time_point now);
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> AckDeadline() const;
     bool ExpireAckDeadline(std::chrono::steady_clock::time_point now);
     bool AckDeadlineExpiredLocked(std::chrono::steady_clock::time_point now);
     void ClearReceipts() noexcept;
@@ -248,5 +249,7 @@ class SlotWatch {
     std::shared_ptr<const FeedEntry> merged_;
     std::optional<Prepared> prepared_;
     std::chrono::steady_clock::time_point next_progress_;
+    // Set when the worker found progress otherwise ready to send.
+    std::optional<std::chrono::steady_clock::time_point> progress_wait_{};
 };
 }  // namespace chunkdb

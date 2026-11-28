@@ -121,6 +121,20 @@ bool SlotWatch::ExpireAckDeadline(std::chrono::steady_clock::time_point now) {
     if (cancelled_ || unwatch_) return false;
     return AckDeadlineExpiredLocked(now);
 }
+std::optional<std::chrono::steady_clock::time_point> SlotWatch::AckDeadline() const {
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::milliseconds;
+    if (!options_.ack_timeout_ms) return std::nullopt;
+    std::lock_guard lock(mutex_);
+    if (cancelled_ || unwatch_ || takeover_ || finished_ || ack_expired_ ||
+        receipts_.empty() || !receipts_.front().sent) return std::nullopt;
+    constexpr auto max_ms = std::chrono::duration_cast<Milliseconds>(Clock::duration::max()).count();
+    if (*options_.ack_timeout_ms > static_cast<std::uint64_t>(max_ms)) return std::nullopt;
+    const auto timeout = std::chrono::ceil<Clock::duration>(Milliseconds(static_cast<Milliseconds::rep>(*options_.ack_timeout_ms)));
+    const auto sent = *receipts_.front().sent;
+    if (sent >= Clock::time_point::max() - timeout) return std::nullopt;
+    return sent + timeout;
+}
 bool SlotWatch::AckDeadlineExpiredLocked(std::chrono::steady_clock::time_point now) {
     if (ack_expired_) return true;
     if (!options_.ack_timeout_ms || receipts_.empty() || !receipts_.front().sent) return false;
@@ -403,12 +417,12 @@ bool SlotWatch::Progress(const FeedSlot& slot) {
     // The cursor has passed the merged pushes; no progress before their frame.
     if (Merging()) return FlushMerge();
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_progress_) return false;
+    if (now < next_progress_) { progress_wait_ = next_progress_; return false; }
     next_progress_ = now + options_.progress_interval;
     auto position = cursor_;
     if (joined_ && live_) {
         const auto live_position = live_->Progress();
-        if (!live_position) return false;
+        if (!live_position) { progress_wait_ = next_progress_; return false; }
         position.revision = std::max(position.revision, live_position->revision);
     }
     position.revision = std::min(position.revision, slot.durable_watermark);
@@ -559,6 +573,7 @@ bool SlotWatch::FlushMerge() {
     return true;
 }
 bool SlotWatch::WorkStep() {
+    progress_wait_.reset();
     { std::lock_guard lock(mutex_); if (finished_ || (!active_ && !cancelled_)) return false; }
     const auto finish_failure = [&](std::string_view code, std::string_view message, const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer, "slot watch terminated", {{"error", error.what()}});

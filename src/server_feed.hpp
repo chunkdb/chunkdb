@@ -1,12 +1,15 @@
 #pragma once
 #include "chunkdb/server.hpp"
+#include "server_deadlines.hpp"
 #include "server_io.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 #include "statement_control.hpp"
 #include "slot_watch.hpp"
 #include <deque>
+#include <map>
 #include <type_traits>
+#include <utility>
 struct ssl_st;
 namespace chunkdb {
 struct ConnectionRecord {
@@ -99,6 +102,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
         bool close_immediate = false;
         bool closing = false; // Wait for the slot worker to release its claim before closing the socket.
         bool right_lost = false;
+        bool read_again = true, pull_again = false, write_blocked = false;
         std::size_t share = 0U, buffer_bytes = 0U;
         std::chrono::steady_clock::time_point next_progress{};
         // Queued frames charged to the slot excess pool, and when this queue
@@ -113,6 +117,11 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
         std::shared_ptr<const std::string> area_reply{};
     };
     void Run();
+    // Returns true while the I/O owner still owns this socket.
+    bool Serve(Watch& watch, std::uint64_t token, short ready);
+    short Interest(const Watch& watch) const;
+    server_detail::ConnectionDeadlines::TimePoint Deadline(const Watch& watch) const;
+    server_detail::ConnectionDeadlines::TimePoint OutputDeadline(const Watch& watch) const;
     void WakeCatchUp() noexcept;
     void CatchUp();
     void Pull(Watch& watch, std::size_t share);
@@ -132,7 +141,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     // while the users are unchanged. A lost right ends the watch once.
     bool Permitted(Watch& watch);
     ChunkServer& server_;
-    server_detail::SocketPoller poller_;
+    server_detail::ReadinessPoller poller_;
     std::mutex mutex_;
     std::vector<std::shared_ptr<ServerConnection>> incoming_;
     std::thread thread_;
@@ -143,7 +152,14 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     // need the catch-up worker, and one signal covers its whole next scan.
     std::atomic<std::size_t> slot_count_{0};
     std::atomic<bool> catchup_signaled_{false};
-    std::vector<std::shared_ptr<SlotWatch>> slots_;
+    struct SlotWork {
+        SlotWork(std::shared_ptr<SlotWatch> watch, std::uint64_t token)
+            : state(std::move(watch)), deadline(token) {}
+        std::shared_ptr<SlotWatch> state;
+        server_detail::ConnectionDeadlines::Entry deadline;
+    };
+    std::map<std::uint64_t, SlotWork> slots_;
+    std::uint64_t next_slot_token_ = 0U;
     std::thread catchup_thread_;
 };
 }
