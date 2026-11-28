@@ -485,8 +485,8 @@ void TestFailedTableOperationsDoNotHang() {
     assert(Contains(ErrorOf([&] { catalog.Drop("terrain"); }), "injected failure"));
     assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
 
-    // A table whose new store cannot open is taken out of service until
-    // restart; connections holding it get "gone" instead of waiting.
+    // A table whose new store cannot open is fenced until recovery.
+    // Connections holding the old handle stop waiting for it.
     const auto handle = catalog.Find("terrain");
 #ifdef _WIN32
     _putenv_s("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE", "1");
@@ -496,7 +496,16 @@ void TestFailedTableOperationsDoNotHang() {
     assert(Contains(ErrorOf([&] { catalog.SetOptions("terrain", update); }), "injected failure"));
     assert(!handle->Acquire().has_value());
     assert(catalog.Find("terrain") == nullptr);
-    catalog.WalBarrier();  // does not wait for the retired table
+    assert(catalog.Fence("terrain"));
+    try {
+        catalog.WalBarrier();
+        assert(false);
+    } catch (const chunkdb::TableFencedError& error) {
+        assert(Contains(error.what(), "RECOVER TABLE terrain"));
+    }
+    catalog.RecoverTable("terrain");
+    catalog.WalBarrier();
+    assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
 }
 
 // A failure to allocate the fallback of an option change comes before the
