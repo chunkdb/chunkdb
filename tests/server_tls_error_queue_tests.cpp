@@ -1,3 +1,4 @@
+#include "chunkdb/logging.hpp"
 #include "server_feed.hpp"
 #include "server_idle.hpp"
 #include "server_slots_test_utils.hpp"
@@ -6,8 +7,10 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 
+#include <array>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -16,12 +19,16 @@
 
 namespace chunkdb {
 struct IdleTransportTestAccess {
-    static void SetLoginLinePool(IdleIo& io, const std::shared_ptr<server_detail::ConnectionByteBudget>& pool) {
+    static void SetPools(IdleIo& io, const std::shared_ptr<server_detail::ConnectionByteBudget>& pool) {
         io.login_line_credit_ = pool;
+        io.line_credit_ = pool;
+        io.control_output_credit_ = pool;
     }
     static bool Progress(IdleIo& io, ServerConnection& connection) { return io.Progress(connection); }
     static bool Read(IdleIo& io, ServerConnection& connection) { return io.Read(connection); }
     static bool WriteBuffer(IdleIo& io, ServerConnection& connection) { return io.WriteBuffer(connection); }
+    static bool Write(IdleIo& io, ServerConnection& connection) { return io.Write(connection); }
+    static void Serve(IdleIo& io, std::shared_ptr<ServerConnection>& connection) { io.Serve(connection); }
 };
 }
 
@@ -30,6 +37,7 @@ using namespace chunkdb;
 using namespace chunkdb::server_detail;
 using chunkdb::test::tls_detail::Owned;
 using Phase = ServerConnection::Phase;
+using Clock = std::chrono::steady_clock;
 
 ServerConfig TlsConfig(const std::filesystem::path& directory) {
     const auto cert = directory / "test-cert.pem";
@@ -51,7 +59,7 @@ struct Transport {
     Owned<SSL_CTX, SSL_CTX_free> server_context{BuildTlsContext(config)};
     std::shared_ptr<ConnectionByteBudget> pool = std::make_shared<ConnectionByteBudget>(1048576U, [] {});
 
-    Transport() { IdleTransportTestAccess::SetLoginLinePool(io, pool); }
+    Transport() { IdleTransportTestAccess::SetPools(io, pool); }
 };
 
 // A bounded BIO pair drives real TLS operations one readiness step at a time.
@@ -60,6 +68,7 @@ struct TlsPair {
     explicit TlsPair(Transport& owner) : transport(owner) {
         assert(client_context);
         assert(SSL_CTX_set_max_proto_version(client_context.get(), TLS1_2_VERSION) == 1);
+        SSL_CTX_set_options(client_context.get(), SSL_OP_NO_COMPRESSION);
         client.reset(SSL_new(client_context.get()));
         assert(server && client);
         BIO* server_bio = nullptr;
@@ -92,7 +101,8 @@ struct TlsPair {
     Owned<SSL_CTX, SSL_CTX_free> client_context{SSL_CTX_new(TLS_client_method())};
     Owned<SSL, SSL_free> server{SSL_new(transport.server_context.get())};
     Owned<SSL, SSL_free> client;
-    ServerConnection connection;
+    std::shared_ptr<ServerConnection> owned = std::make_shared<ServerConnection>();
+    ServerConnection& connection = *owned;
 };
 
 void PriorThreadErrorDoesNotEndHandshake(Transport& transport) {
@@ -156,6 +166,75 @@ void PriorThreadErrorDoesNotEndWrite(Transport& transport) {
     assert(SSL_read_ex(pair.client.get(), reply.data(), reply.size(), &count) == 1);
     assert(count == reply.size() && reply == connection.response);
 }
+
+void ExpiredFrameRefusesReadableRemainder(Transport& transport) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    connection.session.greeted = true;
+    connection.request_line = "SET BLOCK 0 0 IN default data = $1\r\n";
+    connection.framing_started = true;
+    const std::array<std::size_t, 1> limits{3U};
+    connection.frames = std::make_unique<ParameterFrameDecoder>(
+        ParameterFrameRules{.frame_count = limits.size(), .limits = limits});
+    connection.pending.append("$3\r\nab", 6U);
+    assert(!connection.frames->Consume(connection.pending, 1024U) && connection.pending.empty());
+    connection.input_deadline = Clock::now() - std::chrono::milliseconds(1);
+    assert(SSL_write(pair.client.get(), "c\r\n", 3) == 3);
+    auto* input = SSL_get_rbio(pair.server.get());
+    const auto queued = BIO_ctrl_pending(input);
+    assert(queued != 0U);
+    connection.read_ready = true;
+
+    auto ready = pair.owned;
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    assert(ready && connection.phase == Phase::kReply && connection.session.close_after_reply);
+    assert(!connection.session.request_admitted);
+    assert(BIO_ctrl_pending(input) == queued);
+    const auto expected = Protocol::Error("PROTOCOL", "incomplete parameter frame");
+    assert(connection.response == expected);
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    assert(!ready);
+    std::string reply(expected.size(), '\0');
+    assert(SSL_read(pair.client.get(), reply.data(), static_cast<int>(reply.size())) == static_cast<int>(reply.size()));
+    assert(reply == expected);
+}
+
+void WriteTimeoutCountsCompletedTlsRecord(Transport& transport) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    connection.session.greeted = true;
+    connection.phase = Phase::kReply;
+    connection.response.assign(65536U, 'w');
+    connection.reply_credit = transport.pool->TryAcquire(connection.response.size());
+    assert(connection.reply_credit);
+    const auto start = Clock::now();
+    const auto interval = std::chrono::milliseconds(transport.config.client_io_timeout_ms);
+    connection.output_deadline = start + interval / 2;
+
+    // One record fits in the BIO pair, but two records plus their overhead do not.
+    assert(IdleTransportTestAccess::Write(transport.io, connection));
+    assert(connection.response_offset == 16384U);
+    assert(connection.output_deadline && *connection.output_deadline >= start + interval);
+    const auto extended = connection.output_deadline;
+    assert(IdleTransportTestAccess::Write(transport.io, connection));
+    assert(connection.response_offset == 16384U && connection.response_write_size == 16384);
+    assert(connection.io_wait == POLLOUT && connection.output_deadline == extended);
+
+    std::string log;
+    SetLogSinkForTests([&](const std::string& line) { log += line; });
+    connection.output_deadline = Clock::now() - std::chrono::milliseconds(1);
+    auto ready = pair.owned;
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    ResetLogSinkForTests();
+    assert(!ready);
+    assert(log.find("reply progress deadline exceeded after 16384 of 65536 bytes in the current reply buffer") !=
+        std::string::npos);
+    std::string record(16384U, '\0');
+    assert(SSL_read(pair.client.get(), record.data(), static_cast<int>(record.size())) == static_cast<int>(record.size()));
+    assert(record == std::string(record.size(), 'w'));
+}
 }
 
 int main(int argc, char** argv) {
@@ -171,5 +250,7 @@ int main(int argc, char** argv) {
     PriorThreadErrorDoesNotEndRead(transport, true);
     PriorThreadErrorDoesNotEndRead(transport, false);
     PriorThreadErrorDoesNotEndWrite(transport);
-    std::puts("TLS error queue passed: handshake, two reads and a write on the server transport");
+    ExpiredFrameRefusesReadableRemainder(transport);
+    WriteTimeoutCountsCompletedTlsRecord(transport);
+    std::puts("TLS transport passed: error queue, late frame refusal and record write progress");
 }

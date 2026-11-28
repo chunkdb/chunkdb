@@ -124,9 +124,9 @@ struct ParameterFrameRules {
 class ParameterFrameDecoder {
   public:
     explicit ParameterFrameDecoder(ParameterFrameRules rules);
-    // False needs more input, without blocking or consuming a later request.
-    // `charged`: the kept frame bytes the caller has charged; a kept frame's
-    // body is read only once every kept length a header gave is charged.
+    // False means more input or more credit is needed. If kept_bytes() exceeds
+    // charged, raise the charge to that total and try again with the same buffer.
+    // Otherwise wait for more input. Never blocks or consumes a later request.
     bool Consume(PendingLineBuffer& pending, std::size_t max_line_bytes,
         std::size_t charged = std::numeric_limits<std::size_t>::max());
     [[nodiscard]] bool complete() const noexcept { return frame_ == rules_.frame_count || total_exceeded_; }

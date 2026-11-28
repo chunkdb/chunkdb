@@ -1,1 +1,2 @@
 - Remove unused blocking server transport helpers and report progress in the current reply buffer when a write times out (#353)
+- Reject expired parameter frames before they can complete a request, count TLS reply progress in record-sized writes, and start backup write deadlines when each buffer is ready (#353)
