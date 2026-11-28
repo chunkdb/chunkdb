@@ -10,6 +10,7 @@
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "durability_io.hpp"
 #include "store_manifest.hpp"
 
@@ -248,6 +249,7 @@ void RecoverPendingTableSwap(const std::filesystem::path& root) {
 void RecoverFencedTableSwap(const std::filesystem::path& root, std::string_view name) {
     const auto guard = ReadGuard(root / kTableSwapPendingFileName);
     if (guard && (guard->names[0] == name || guard->names[1] == name)) {
+        CommitOwnerBootstrap::ValidateDirectoryScopes(root, AccessMode::kReadWrite);
         Recover(root, *guard);
     } else {
         // The record may already be gone when its removal or undo failed
@@ -256,10 +258,14 @@ void RecoverFencedTableSwap(const std::filesystem::path& root, std::string_view 
     }
 }
 
-bool ValidatePendingTableSwap(const std::filesystem::path& root) {
+bool ValidatePendingTableSwap(const std::filesystem::path& root, std::string* parked_table) {
+    if (parked_table) parked_table->clear();
     const auto guard = ReadGuard(root / kTableSwapPendingFileName);
     if (!guard) return false;
-    (void)NextStep(root, Paths(root, *guard), *guard);
+    const auto paths = Paths(root, *guard);
+    const auto step = NextStep(root, paths, *guard);
+    if (parked_table && (step == SwapStep::kMoveSecond || step == SwapStep::kMoveParked))
+        *parked_table = paths.parked.filename().string();
     return true;
 }
 

@@ -232,6 +232,22 @@ void SwapGuardAdmissionAndDamage(const std::string& executable) {
                .find(pending.filename().string()) != std::string::npos);
 
     const auto original = LoadFile(pending);
+    {
+        std::string parked;
+        assert(ValidatePendingTableSwap(source.data, &parked) && !parked.empty());
+        const auto parked_dir = source.data / "tables" / parked;
+        const auto parked_manifest = ReadStoreManifest(parked_dir);
+        assert(parked_manifest && parked_manifest->commit_owner);
+        auto wrong_scope = *parked_manifest;
+        wrong_scope.commit_owner->owner_id[0] ^= 1U;
+        AtomicWrite(StoreManifestPath(parked_dir), SerializeStoreManifest(wrong_scope), true, true);
+        assert(Throws([&] { TableCatalog refused(source.Config()); }).find("table scope or epoch changed") != std::string::npos);
+        assert(LoadFile(pending) == original && !std::filesystem::exists(source.data / "tables/t"));
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(source.data, findings).errors != 0U);
+        assert(findings.str().find("feature_ownership_invalid") != std::string::npos);
+        AtomicWrite(StoreManifestPath(parked_dir), SerializeStoreManifest(*parked_manifest), true, true);
+    }
     const auto reject = [&] {
         const auto before = LoadFile(pending);
         expect_pending(source.Config());

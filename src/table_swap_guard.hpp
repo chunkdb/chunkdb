@@ -27,6 +27,7 @@ void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
 // catalog table operations, and finishes only a swap that names its table.
 void RecoverPendingTableSwap(const std::filesystem::path& root);
 void RecoverFencedTableSwap(const std::filesystem::path& root, std::string_view name);
-[[nodiscard]] bool ValidatePendingTableSwap(const std::filesystem::path& root);
+// Fills parked_table with the checked parked entry's leaf name, when present.
+[[nodiscard]] bool ValidatePendingTableSwap(const std::filesystem::path& root, std::string* parked_table = nullptr);
 
 }  // namespace chunkdb
