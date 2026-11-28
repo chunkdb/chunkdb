@@ -30,7 +30,7 @@ constexpr std::size_t kDataDirOptionsOffset = 40U;
 
 [[nodiscard]] bool IsKnownTableOptionType(std::uint16_t type) noexcept {
     return (type >= kOptionDurabilityMode && type <= kOptionVarMaxChunkBytes) ||
-           type == kOptionFeedBufferBytes || type == kOptionSlotMaxBytes || type == kOptionExpireColumn;
+           type == kOptionFeedBufferBytes || type == kOptionSlotMaxBytes || type == kOptionExpireColumn || type == kOptionMaxDiskBytes;
 }
 
 // The value of the first well-formed expire_column entry, or 0.
@@ -514,6 +514,7 @@ std::vector<std::uint8_t> EncodeTableOptions(const TableOptions& options) {
         WriteLe16(out, 4U);
         WriteLe32(out, options.expire_column);
     }
+    if (options.max_disk_bytes) AppendOption(out, kOptionMaxDiskBytes, static_cast<std::uint64_t>(*options.max_disk_bytes));
     return out;
 }
 
@@ -613,6 +614,8 @@ TableOptions DecodeTableOptions(const std::vector<std::uint8_t>& options) {
             decoded.feed_buffer_bytes = size_value;
         } else if (type == kOptionSlotMaxBytes) {
             decoded.slot_max_bytes = size_value;
+        } else if (type == kOptionMaxDiskBytes) {
+            decoded.max_disk_bytes = size_value;
         } else {
             try {
                 RequireValidVarLimit(size_value);

@@ -270,6 +270,7 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | INVALID_ARGUMENT | `txn_tables` is present and is neither null nor a list naming only the follower selected by `epoch`. |
 | SCHEMA_MISMATCH | The push or a form has another schema version than the follower. |
 | PERMISSION_DENIED | You lack REPLICATION. |
+| DISK_FULL | The push would advance the follower while the server's free-space floor or the follower's file byte limit refuses writes. |
 
 A refused push changes nothing.
 Retry a commit after a confirmed rollback using the same push.

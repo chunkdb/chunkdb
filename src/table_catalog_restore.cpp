@@ -312,7 +312,14 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     RequireNoPendingTableSwap(config_.data_dir);
 #endif
     // Everything acknowledged becomes durable under the old names first.
-    for (auto& store : stores) store->WalBarrier();
+    // A failed barrier stops the swap before it publishes a name floor.
+    for (std::size_t i = 0U; i < stores.size(); ++i) {
+        try {
+            stores[i]->WalBarrier();
+        } catch (const WriteOutcomeUnknownError& error) {
+            throw WriteOutcomeUnknownError(error, {tables[i], &tables[i]->name()});
+        }
+    }
     // An ordinary table must not accept tokens from either old table: the
     // version floor rises above both clocks durably before the exchange.
     const auto floor = std::max({version_floor_, stores[0]->VersionClockCeilingForNameMove(),

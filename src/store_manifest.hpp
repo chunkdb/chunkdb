@@ -61,12 +61,12 @@ inline constexpr std::uint16_t kOptionSlotMaxBytes = 9;            // u64, > 0
 inline constexpr std::uint16_t kOptionParentEpoch = 10;            // 16-byte store id
 inline constexpr std::uint16_t kOptionForkRevision = 11;           // u64, including zero
 inline constexpr std::uint16_t kOptionCommitOwnerScope = 16;        // checked 40-byte immutable scope
-// Type 12 is reserved for max_disk_bytes.
 inline constexpr std::uint16_t kOptionFollower = 14;               // u64 base revision, including zero
 inline constexpr std::uint16_t kOptionExpireColumn = 13;           // u32 block column id, > 0
 // The name floor of an ordinary table that took its name by SWAP TABLES, RENAME TO or
 // RESTORE TABLE (ChunkStore::ReportedVersion); absent when zero.
 inline constexpr std::uint16_t kOptionNameFloor = 15;              // u64, > 0
+inline constexpr std::uint16_t kOptionMaxDiskBytes = 12;           // u64, > 0; absent for no limit
 
 struct StoreManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};

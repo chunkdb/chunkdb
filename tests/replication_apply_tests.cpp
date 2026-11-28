@@ -508,6 +508,11 @@ void TestApplyCommitTimeAndExpiry() {
     assert(describe.find("$7\r\noptions\r\n%10\r\n") != std::string::npos);
     assert(DescribeField(describe, "follower") == "#t");
     assert(DescribeField(describe, "expire_column") == "until");
+    assert(follower.Run("ALTER TABLE f SET max_disk_bytes = 1073741824") == "+OK\r\n");
+    const auto with_disk_limit = follower.Run("DESCRIBE f");
+    assert(with_disk_limit.find("$7\r\noptions\r\n%11\r\n") != std::string::npos);
+    assert(with_disk_limit.find("$8\r\nfollower\r\n#t\r\n$13\r\nexpire_column\r\n$5\r\nuntil\r\n"
+        "$14\r\nmax_disk_bytes\r\n:1073741824\r\n") != std::string::npos);
 
     // A stored zero can come from a block that predates DEFAULT COMMIT_TIME.
     const std::vector<std::optional<std::string>> after{U64Parameter(7), U64Parameter(0), U64Parameter(1)};
@@ -580,6 +585,40 @@ void TestProgressAndRestart() {
     pair.follower.Restart();
     pair.ExpectSameChunk(0, 0);
     pair.ExpectSameRevision();
+}
+
+void TestApplyDiskLimitAndFence() {
+    Pair pair;
+    auto& follower = pair.follower;
+    assert(follower.Run("ALTER TABLE f SET max_disk_bytes = 1") == "+OK\r\n");
+    follower.catalog->SampleDisk();
+    const auto describe = follower.Run("DESCRIBE f");
+    assert(describe.find("$7\r\noptions\r\n%10\r\n") != std::string::npos);
+    assert(describe.find("$8\r\nfollower\r\n#t\r\n$14\r\nmax_disk_bytes\r\n:1\r\n") != std::string::npos);
+
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    const auto revision = FormVersion(Form(pair.primary.Run("GET CHUNK 0 0 FROM t")));
+    const auto refused = "DISK_FULL reason=max_disk_bytes table=f ";
+    ExpectError(pair.ApplyForms({{0, 0}}), refused);
+    ExpectError(follower.Apply(ProgressPush(pair.epoch, revision)), refused);
+    assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":0");
+    assert(follower.Run("GET CHUNK 0 0 FROM f") == "_\r\n");
+    assert(follower.Apply(ProgressPush(pair.epoch, 0U)) == "+skipped\r\n");
+
+    assert(follower.Run("ALTER TABLE f SET max_disk_bytes = 0") == "+OK\r\n");
+    follower.catalog->SampleDisk();
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    pair.ExpectSameChunk(0, 0);
+    {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE", "1");
+        ExpectError(follower.Run("FLUSH WAL"), "OUTCOME_UNKNOWN stage=barrier_sync table=f ");
+    }
+    assert(follower.catalog->Fence("f"));
+    ExpectError(follower.Apply(ProgressPush(pair.epoch, revision + 1U)), "INTERNAL ");
+    const auto table = follower.catalog->Find("f");
+    assert(table);
+    const auto lease = table->Acquire();
+    assert(lease && lease->store().CompletedRevision() == revision);
 }
 
 void TestDecoder() {
@@ -919,6 +958,7 @@ int main(int argc, char** argv) {
     TestApplyCommitTimeAndExpiry();
     TestApplyRefusals();
     TestProgressAndRestart();
+    TestApplyDiskLimitAndFence();
     TestDdlRacingReopen();
     TestFollowerCheckpoint();
     TestApplyRollbackCanRetry();
