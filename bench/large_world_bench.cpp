@@ -56,6 +56,7 @@
 #include "bench_args.hpp"
 #include "bench_data_dir.hpp"
 #include "bench_statistics.hpp"
+#include "bench_workers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -519,11 +520,10 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
 
     const auto started = Clock::now();
     {
-        std::vector<std::thread> pool;
-        pool.reserve(args.threads);
+        chunkdb::bench::WorkerPool pool(args.threads);
         for (unsigned t = 0; t < args.threads; ++t) {
-            pool.emplace_back([&]() {
-                for (;;) {
+            pool.Start([&](std::stop_token stop) {
+                while (!stop.stop_requested()) {
                     const std::size_t i = next_index.fetch_add(1, std::memory_order_relaxed);
                     if (i >= end_index) {
                         return;
@@ -533,9 +533,7 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
                 }
             });
         }
-        for (auto& thread : pool) {
-            thread.join();
-        }
+        pool.Wait();
     }
     result.seconds = Secs(started, Clock::now());
 
@@ -622,12 +620,11 @@ double PopulateWorld(const Args& args, const chunkdb::StoreConfig& config) {
     const auto populate_started = Clock::now();
     std::atomic<std::size_t> next_index{0};
     {
-        std::vector<std::thread> pool;
         const unsigned writers = args.threads == 0 ? 1U : args.threads;
-        pool.reserve(writers);
+        chunkdb::bench::WorkerPool pool(writers);
         for (unsigned t = 0; t < writers; ++t) {
-            pool.emplace_back([&]() {
-                for (;;) {
+            pool.Start([&](std::stop_token stop) {
+                while (!stop.stop_requested()) {
                     const std::size_t i = next_index.fetch_add(1, std::memory_order_relaxed);
                     if (i >= args.chunks) {
                         return;
@@ -639,9 +636,7 @@ double PopulateWorld(const Args& args, const chunkdb::StoreConfig& config) {
                 }
             });
         }
-        for (auto& thread : pool) {
-            thread.join();
-        }
+        pool.Wait();
     }
     store.WalBarrier();
     return Secs(populate_started, Clock::now());
@@ -903,20 +898,20 @@ EvictLoadResult RunEvictLoadRepeat(const Args& args, std::size_t run_index) {
     std::vector<std::vector<double>> samples(args.threads);
     const auto started = Clock::now();
     {
-        std::vector<std::thread> pool;
-        pool.reserve(args.threads + 1U);
-        pool.emplace_back([&]() {
+        chunkdb::bench::WorkerPool pool(args.threads + 1U);
+        pool.Start([&](std::stop_token stop) {
             for (; next_victim < victims.size(); ++next_victim) {
-                while (loaded() > args.cache) {
+                while (!stop.stop_requested() && loaded() > args.cache) {
                     std::this_thread::sleep_for(kEvictLoadPause);
                 }
+                if (stop.stop_requested()) return;
                 (void)store.GetChunkVersion(victims[next_victim].first, victims[next_victim].second);
             }
             evictor_done.store(true, std::memory_order_release);
         });
         for (unsigned t = 0; t < args.threads; ++t) {
-            pool.emplace_back([&, t]() {
-                while (!evictor_done.load(std::memory_order_acquire)) {
+            pool.Start([&, t](std::stop_token stop) {
+                while (!stop.stop_requested() && !evictor_done.load(std::memory_order_acquire)) {
                     std::this_thread::sleep_for(kEvictLoadPause);
                     const auto count = loaded();
                     if (count <= args.cache || count >= load_bound) {
@@ -945,9 +940,7 @@ EvictLoadResult RunEvictLoadRepeat(const Args& args, std::size_t run_index) {
                 }
             });
         }
-        for (auto& thread : pool) {
-            thread.join();
-        }
+        pool.Wait();
     }
     result.seconds = Secs(started, Clock::now());
 
@@ -992,12 +985,11 @@ struct FlushRepeatResult {
 // batch, which is what a barrier or a close has to make durable.
 void DirtyChunks(chunkdb::ChunkStore& store, const Args& args, const std::string& bits) {
     std::atomic<std::size_t> next_index{0};
-    std::vector<std::thread> pool;
     const unsigned writers = args.threads == 0 ? 1U : args.threads;
-    pool.reserve(writers);
+    chunkdb::bench::WorkerPool pool(writers);
     for (unsigned t = 0; t < writers; ++t) {
-        pool.emplace_back([&]() {
-            for (;;) {
+        pool.Start([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
                 const std::size_t i = next_index.fetch_add(1, std::memory_order_relaxed);
                 if (i >= args.chunks) {
                     return;
@@ -1007,9 +999,7 @@ void DirtyChunks(chunkdb::ChunkStore& store, const Args& args, const std::string
             }
         });
     }
-    for (auto& thread : pool) {
-        thread.join();
-    }
+    pool.Wait();
 }
 
 FlushRepeatResult RunFlushRepeat(const Args& args, std::size_t run_index) {

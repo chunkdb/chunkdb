@@ -221,17 +221,19 @@ target_compile_definitions(
         CHUNKDB_BUILD_TYPE_STR="$<IF:$<BOOL:${CMAKE_BUILD_TYPE}>,${CMAKE_BUILD_TYPE},unknown>"
 )
 
+add_library(chunkdb_bench_data_dir STATIC bench/bench_data_dir.cpp)
+
 add_executable(chunkdb_bench
     bench/chunkdb_bench.cpp
 )
-target_link_libraries(chunkdb_bench PRIVATE chunkdb_core)
+target_link_libraries(chunkdb_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 
 add_executable(chunkdb_large_world_bench
     bench/large_world_bench.cpp
 )
 add_executable(chunkdb_maintenance_bench bench/maintenance_bench.cpp)
 target_link_libraries(chunkdb_maintenance_bench PRIVATE chunkdb_core)
-target_link_libraries(chunkdb_large_world_bench PRIVATE chunkdb_core)
+target_link_libraries(chunkdb_large_world_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 
 add_executable(chunkdb_compression_bench
     bench/compression_bench.cpp
@@ -282,7 +284,7 @@ add_library(chunkdb_server_bench_lib STATIC
     src/server_feed.cpp
     src/server_connection.cpp src/proxy_protocol.cpp
 )
-target_link_libraries(chunkdb_server_bench_lib PUBLIC chunkdb_core)
+target_link_libraries(chunkdb_server_bench_lib PUBLIC chunkdb_core PRIVATE chunkdb_bench_data_dir)
 target_include_directories(chunkdb_server_bench_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # Refresh source provenance at build time, including incremental builds after a commit.
 add_custom_target(chunkdb_bench_metadata
@@ -300,7 +302,7 @@ target_compile_definitions(chunkdb_server_bench_lib PRIVATE
 # Prices the chunk-level map lookups of point reads and writes
 # (docs/design/COLUMNS_DESIGN.md, "Positions instead of keys").
 add_executable(chunkdb_chunk_map_bench bench/chunk_map_bench.cpp)
-target_link_libraries(chunkdb_chunk_map_bench PRIVATE chunkdb_core)
+target_link_libraries(chunkdb_chunk_map_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 add_dependencies(chunkdb_chunk_map_bench chunkdb_bench_metadata)
 target_include_directories(chunkdb_chunk_map_bench PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(chunkdb_chunk_map_bench PRIVATE
@@ -1062,8 +1064,15 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME server_bench COMMAND chunkdb_server_bench_test)
 
     add_executable(chunkdb_chunk_map_bench_test tests/chunk_map_bench_tests.cpp)
+    target_link_libraries(chunkdb_chunk_map_bench_test PRIVATE chunkdb_bench_data_dir)
     target_include_directories(chunkdb_chunk_map_bench_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     add_test(NAME chunk_map_bench_args COMMAND chunkdb_chunk_map_bench_test)
+
+    add_executable(chunkdb_large_world_bench_test tests/large_world_bench_tests.cpp)
+    target_link_libraries(chunkdb_large_world_bench_test PRIVATE chunkdb_core chunkdb_bench_data_dir)
+    target_include_directories(chunkdb_large_world_bench_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
+    add_test(NAME large_world_bench_workers COMMAND chunkdb_large_world_bench_test)
+    set_tests_properties(large_world_bench_workers PROPERTIES TIMEOUT 60)
 
     add_test(NAME chunk_map_bench_smoke COMMAND chunkdb_chunk_map_bench --chunks 256 --ops 2048 --runs 2)
     add_test(NAME local_bench_cli
@@ -1397,6 +1406,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_server_slots_process_test
         chunkdb_server_bench_test
         chunkdb_chunk_map_bench_test
+        chunkdb_large_world_bench_test
         chunkdb_budget_compare_test
         chunkdb_durability_crash_hardening_test
         chunkdb_snapshot_generation_linger_test
@@ -1557,6 +1567,7 @@ if(CHUNKDB_BUILD_TESTS)
         server_bench
         chunk_map_bench_smoke
         chunk_map_bench_args
+        large_world_bench_workers
         local_bench_cli
         budget_compare
         txn_history

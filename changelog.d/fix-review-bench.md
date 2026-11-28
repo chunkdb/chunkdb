@@ -1,2 +1,3 @@
 - Isolate benchmark data in private workspaces so cleanup preserves existing data directories and neighboring stores. (#353)
 - Validate numeric benchmark flags and comparison build settings, accept CRLF password files, and report consistent latency percentiles and watch durations. (#353)
+- Check workspace and slot ownership during cleanup, join benchmark workers on failure, verify exporter permissions on the opened password file, and require explicit opt-in for mixed commit-time modes. (#353)

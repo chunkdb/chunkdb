@@ -79,6 +79,21 @@ void TestAnExistingRunDirectoryIsRefused() {
     assert(std::filesystem::exists(first.path() / "other.txt"));
 }
 
+void TestReplacementDirectoryIsPreserved() {
+    const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    const auto replaced = parent.path() / "workspace";
+    const auto original = parent.path() / "moved-workspace";
+    {
+        const bench::OwnedDataDir workspace(replaced);
+        WriteFile(workspace.path() / "original.txt");
+        std::filesystem::rename(workspace.path(), original);
+        std::filesystem::create_directory(replaced);
+        WriteFile(replaced / "user-data.txt");
+    }
+    assert(std::filesystem::exists(replaced / "user-data.txt"));
+    assert(std::filesystem::exists(original / "original.txt"));
+}
+
 void TestFailureRemovesOwnedDataAndKeepDataPreservesIt() {
     const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
     const auto created_parent = parent.path() / "nested";
@@ -140,6 +155,7 @@ void TestSizesMustBePositiveDigits() {
 int main() {
     TestWorkspacesKeepParentFilesAndEachOthersData();
     TestAnExistingRunDirectoryIsRefused();
+    TestReplacementDirectoryIsPreserved();
     TestFailureRemovesOwnedDataAndKeepDataPreservesIt();
     TestDefaultDataDirUsesTempParent();
     TestLatencyPercentilesInterpolateSmallSamples();

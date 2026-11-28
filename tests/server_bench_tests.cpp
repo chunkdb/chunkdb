@@ -1,3 +1,5 @@
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -29,6 +31,7 @@
 #include "server_bench_geometry.hpp"
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
+#include "server_bench_watch_clock.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -212,7 +215,8 @@ void TestSpawnGeometryFlagValidation() {
 
     for (const char* mode : {"external", "spawn"}) {
         const auto expect_range_error = [mode](const char* flag, const char* value, const char* maximum) {
-            const auto expected = std::string(flag) + " must be between 1 and " + maximum;
+            const auto expected = std::string("invalid ") + flag + " value: " + value +
+                " (expected 1 to " + maximum + ")";
             bool refused = false;
             try {
                 (void)ParseArgs({"bench", "--server-mode", mode, flag, value});
@@ -490,6 +494,39 @@ void TestNumericFlagsRejectSignsAndOverflow() {
     assert(ParseArgs({"bench", "--port", "65535"}).port == 65535U);
 }
 
+#ifndef _WIN32
+void TestPasswordPermissionsFollowOpenedFile() {
+    const auto path = TempDataDir("password-rotation");
+    const auto previous = path.string() + "-previous";
+    using std::filesystem::perms;
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "old-password\n";
+    }
+    std::filesystem::permissions(path, perms::owner_read | perms::owner_write | perms::group_read);
+    const auto close = [](std::FILE* file) { (void)std::fclose(file); };
+    const std::unique_ptr<std::FILE, decltype(close)> opened(std::fopen(path.c_str(), "rb"), close);
+    assert(opened);
+    std::filesystem::rename(path, previous);
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "new-password\n";
+    }
+    std::filesystem::permissions(path, perms::owner_read | perms::owner_write);
+
+    bool refused = false;
+    try {
+        (void)chunkdb::secret_detail::ReadOpenedSecret(*opened, "password file " + path.string(), true);
+    } catch (const std::invalid_argument& error) {
+        refused = std::string_view(error.what()).find("accessible by group or others") != std::string_view::npos;
+    }
+    assert(refused);
+    assert(chunkdb::ReadFirstLineSecret(path.string(), "password", true) == "new-password");
+    std::filesystem::remove(previous);
+    std::filesystem::remove(path);
+}
+#endif
+
 void TestParseArgsChunksUriRejected() {
     bool threw = false;
     std::string message;
@@ -591,6 +628,11 @@ void TestOutputContainsPercentilesAndJsonFields() {
     assert(json.find("\"active_clients\"") != std::string::npos);
     assert(json.find("\"io_timeout_ms\":5000") != std::string::npos);
     assert(json.find("\"failpoints\":true") != std::string::npos);
+#ifdef CHUNKDB_BENCH_CONSTANT_COMMIT_TIME
+    assert(json.find("\"commit_time_mode\":\"constant\"") != std::string::npos);
+#else
+    assert(json.find("\"commit_time_mode\":\"wall-clock\"") != std::string::npos);
+#endif
     assert(report.chunk_lock_mode == chunkdb::ChunkLockModeName());
     assert(json.find("\"results\"") != std::string::npos);
     assert(json.find("\"latency_ms\"") != std::string::npos);
@@ -1359,14 +1401,24 @@ void TestEnabledBenchmarkOptions() {
 
 // Synthetic wire peers exercise legacy/map start compatibility and negative
 // frames through the public benchmark path, without a production test branch.
+struct ScriptedWatchClock {
+    chunkdb::server_bench::detail::WatchClock now;
+    std::array<std::atomic<bool>, 2> replying{};
+    std::array<std::future<void>, 2> finished;
+};
+
 std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
                        const std::string& start, bool start_fails, bool run_fails,
                        bool takeover = false, const std::string& terminal = "",
                        const std::string& cleanup = "", const std::string& expected_error = "",
-                       const std::string& slow_phase = "", const std::string& delivery = "strict") {
+                       const std::string& slow_phase = "", const std::string& delivery = "strict",
+                       ScriptedWatchClock* clock = nullptr) {
     ScopedSocketPlatform platform;
     (void)platform;
-    struct Owner { SocketHandle fd; ~Owner() { CloseSocket(fd); } } listener{socket(AF_INET, SOCK_STREAM, 0)};
+    struct Owner {
+        SocketHandle fd = kInvalidSocket;
+        ~Owner() { if (fd != kInvalidSocket) CloseSocket(fd); }
+    } listener{socket(AF_INET, SOCK_STREAM, 0)};
     assert(listener.fd != kInvalidSocket);
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = 0;  // A free port the system picks.
@@ -1400,14 +1452,31 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
 #endif
         return fd;
     };
-    auto read = [](SocketHandle fd, std::string_view expected) {
+    const auto read_line = [](SocketHandle fd) {
         std::string line;
         for (;;) {
             char byte;
-            if (recv(fd, &byte, 1, 0) != 1) throw std::runtime_error("TestScriptedWatch: waited for " + std::string(expected));
-            line += byte; if (byte == '\n') break;
+            if (recv(fd, &byte, 1, 0) != 1) throw std::runtime_error("TestScriptedWatch: expected a command");
+            line += byte;
+            if (byte == '\n') return line;
         }
-        if (line != std::string(expected) + "\r\n") throw std::runtime_error("TestScriptedWatch: unexpected command " + line);
+    };
+    const auto read = [&](SocketHandle fd, std::string_view expected) {
+        const auto line = read_line(fd);
+        if (line != std::string(expected) + "\r\n")
+            throw std::runtime_error("TestScriptedWatch: unexpected command " + line);
+    };
+    const auto read_created_slot = [&](SocketHandle fd) {
+        const auto line = read_line(fd);
+        constexpr std::string_view prefix = "CREATE SLOT '";
+        const auto end = line.find('\'', prefix.size());
+        if (!line.starts_with(prefix) || end == std::string::npos || line.substr(end) != "' ON default\r\n")
+            throw std::runtime_error("TestScriptedWatch: expected exclusive slot creation");
+        return line.substr(prefix.size(), end - prefix.size());
+    };
+    const auto expect_closed = [](SocketHandle fd) {
+        char byte;
+        if (recv(fd, &byte, 1, 0) != 0) throw std::runtime_error("TestScriptedWatch: expected watch socket closed");
     };
     auto send_reply = [](SocketHandle fd, const std::string& bytes) {
         std::size_t offset = 0;
@@ -1421,10 +1490,10 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     // the complete-frame absolute deadline must still fail, not wait for EOF.
     auto slow_fragment = [&](SocketHandle fd, const std::string& epoch) {
         send_reply(fd, ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:");
-        std::mutex mutex; std::condition_variable clock;
+        std::mutex mutex; std::condition_variable fragment_timer;
         std::unique_lock lock(mutex); const auto start = std::chrono::steady_clock::now();
         for (std::size_t i = 1; i <= 20U; ++i) {
-            (void)clock.wait_until(lock, start + std::chrono::milliseconds(25 * i), [] { return false; });
+            (void)fragment_timer.wait_until(lock, start + std::chrono::milliseconds(25 * i), [] { return false; });
 #ifdef MSG_NOSIGNAL
             constexpr int flags = MSG_NOSIGNAL;
 #else
@@ -1443,8 +1512,16 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     const std::string hello = "%4\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n"
         "$16\r\nserver_signature\r\n_\r\n$7\r\nunknown\r\n*3\r\n*-1\r\n$-1\r\n(184467440737095516160000\r\n";
     const bool hold_ping_reply = slow_phase == "ping";
-    const bool check_slot_duration = slow_phase == "slot-drop";
-    std::chrono::duration<double> watch_upper_bound{};
+    const bool slot_case = slow_phase.starts_with("slot-");
+    const bool reject_create = slow_phase == "slot-create-rejected";
+    const bool reject_unwatch = slow_phase == "slot-unwatch-error";
+    const auto reply_unwatch = [&](SocketHandle fd, std::size_t index, const char* reply) {
+        read(fd, "UNWATCH");
+        if (clock) clock->replying.at(index).store(true);
+        send_reply(fd, reply);
+        if (clock && clock->finished.at(index).wait_for(std::chrono::seconds(3)) != std::future_status::ready)
+            throw std::runtime_error("TestScriptedWatch: watch reader did not record UNWATCH completion");
+    };
     auto peer = std::async(std::launch::async, [&] {
         { Owner metadata{accept_peer()}; read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
           read(metadata.fd, "DESCRIBE default"); send_reply(metadata.fd,
@@ -1463,15 +1540,7 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             const std::string epoch(32, 'a');
             const std::string initial = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
             Owner admin{accept_peer()}; read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
-            // The slot name is deliberately generated by the benchmark; parse
-            // only this owned CREATE so later command identities remain exact.
-            std::string create;
-            for (;;) { char byte; if (recv(admin.fd, &byte, 1, 0) != 1) throw std::runtime_error("TestTakeover: waited for CREATE SLOT");
-                create += byte; if (byte == '\n') break; }
-            const auto quote = create.find('\''); const auto end = create.find('\'', quote + 1U);
-            if (create.rfind("CREATE SLOT '", 0) != 0 || end == std::string::npos || create.substr(end) != "' ON default\r\n")
-                throw std::runtime_error("TestTakeover: invalid slot creation");
-            const auto slot = create.substr(quote + 1U, end - quote - 1U);
+            const auto slot = read_created_slot(admin.fd);
             send_reply(admin.fd, "+OK\r\n");
             Owner old{accept_peer()}; read(old.fd, "HELLO 3"); send_reply(old.fd, hello);
             read(old.fd, "WATCH default SLOT '" + slot + "'"); send_reply(old.fd, initial);
@@ -1491,43 +1560,56 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             read(admin.fd, "DROP SLOT '" + slot + "' ON default"); send_reply(admin.fd, "+OK\r\n");
             return;
         }
+        const auto drop = [&](const std::string& first, const std::string& second) {
+            Owner admin{accept_peer()};
+            read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
+            read(admin.fd, "DROP SLOT IF EXISTS '" + first + "' ON default"); send_reply(admin.fd, "+OK\r\n");
+            if (!second.empty()) {
+                read(admin.fd, "DROP SLOT IF EXISTS '" + second + "' ON default"); send_reply(admin.fd, "+OK\r\n");
+            }
+            // There must be no attempt to drop an unacknowledged slot.
+            expect_closed(admin.fd);
+        };
         Owner watch{accept_peer()}; read(watch.fd, "HELLO 3"); send_reply(watch.fd, hello);
-        if (check_slot_duration) {
-            read(watch.fd, "CREATE SLOT IF NOT EXISTS 'bench_watch_0' ON default");
+        std::string first_slot;
+        if (slot_case) {
+            first_slot = read_created_slot(watch.fd);
+            assert(first_slot != "bench_watch_0");
             send_reply(watch.fd, "+OK\r\n");
-            read(watch.fd, "WATCH default SLOT 'bench_watch_0'");
+            read(watch.fd, "WATCH default SLOT '" + first_slot + "'");
         } else {
             read(watch.fd, "WATCH default");
         }
-        const auto before_watch_start = std::chrono::steady_clock::now();
         send_reply(watch.fd, start);
         if (start_fails) return;
-        std::optional<Owner> second_watch;
-        if (check_slot_duration) {
-            second_watch.emplace(accept_peer());
-            read(second_watch->fd, "HELLO 3"); send_reply(second_watch->fd, hello);
-            read(second_watch->fd, "CREATE SLOT IF NOT EXISTS 'bench_watch_1' ON default");
-            send_reply(second_watch->fd, "+OK\r\n");
-            read(second_watch->fd, "WATCH default SLOT 'bench_watch_1'"); send_reply(second_watch->fd, start);
+        Owner second_watch;
+        std::string second_slot;
+        if (slot_case) {
+            second_watch.fd = accept_peer();
+            read(second_watch.fd, "HELLO 3"); send_reply(second_watch.fd, hello);
+            second_slot = read_created_slot(second_watch.fd);
+            assert(second_slot != first_slot && second_slot != "bench_watch_1");
+            if (reject_create) {
+                send_reply(second_watch.fd, "-ERR INVALID_ARGUMENT slot already exists\r\n");
+                expect_closed(watch.fd);
+                expect_closed(second_watch.fd);
+                drop(first_slot, "");
+                return;
+            }
+            send_reply(second_watch.fd, "+OK\r\n");
+            read(second_watch.fd, "WATCH default SLOT '" + second_slot + "'"); send_reply(second_watch.fd, start);
         }
         { Owner worker{accept_peer()}; read(worker.fd, "HELLO 3"); send_reply(worker.fd, hello);
           read(worker.fd, "PING"); send_reply(worker.fd, "+PONG\r\n"); }
-        read(watch.fd, "UNWATCH"); send_reply(watch.fd, "+OK\r\n");
-        if (second_watch) {
-            read(second_watch->fd, "UNWATCH"); send_reply(second_watch->fd, "+OK\r\n");
-            read(watch.fd, "DROP SLOT IF EXISTS 'bench_watch_0' ON default");
-            const auto drop_start = std::chrono::steady_clock::now();
-            watch_upper_bound = drop_start - before_watch_start;
-            // Make the first slot cleanup take longer than the entire watch
-            // window. Including any of that cleanup in the second watch fails.
-            std::mutex mutex;
-            std::condition_variable clock;
-            std::unique_lock lock(mutex);
-            (void)clock.wait_until(lock, drop_start + (drop_start - before_watch_start) +
-                                  std::chrono::milliseconds(25), [] { return false; });
-            send_reply(watch.fd, "+OK\r\n");
-            read(second_watch->fd, "DROP SLOT IF EXISTS 'bench_watch_1' ON default");
-            send_reply(second_watch->fd, "+OK\r\n");
+        reply_unwatch(watch.fd, 0, "+OK\r\n");
+        if (slot_case) {
+            // An already-unwatched connection can close before a slower
+            // watch finishes. Cleanup must still reach both slots.
+            CloseSocket(watch.fd);
+            watch.fd = kInvalidSocket;
+            reply_unwatch(second_watch.fd, 1, reject_unwatch ? "-ERR KILLED watch stopped\r\n" : "+OK\r\n");
+            expect_closed(second_watch.fd);
+            drop(first_slot, second_slot);
         }
     });
     auto args = chunkdb::server_bench::Args{};
@@ -1537,7 +1619,7 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     if (hold_ping_reply) {
         args.io_timeout_ms = 1000;
         args.system_stats = true;
-    } else if (check_slot_duration) {
+    } else if (slot_case) {
         args.watch_count = 2;
         args.watch_slots = true;
     } else if (!slow_phase.empty()) {
@@ -1546,15 +1628,12 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     args.watch_delivery = delivery;
     std::optional<chunkdb::server_bench::BenchmarkReport> result;
     bool failed = false; std::string failure;
-    try { const auto report = chunkdb::server_bench::Run(args); result = report; if (takeover) assert(report.results.front().ownership_cycles == 1U && report.results.front().completed_requests == 2U);
+    try { const auto report = clock ? chunkdb::server_bench::detail::RunWithWatchClock(args, clock->now)
+                                   : chunkdb::server_bench::Run(args);
+          result = report; if (takeover) assert(report.results.front().ownership_cycles == 1U && report.results.front().completed_requests == 2U);
           else assert(report.results.front().watch_bytes >= 5U); }
     catch (const std::runtime_error& error) { failed = true; failure = error.what(); }
     peer.get(); assert(failed == run_fails);
-    if (check_slot_duration) {
-        assert(result && result->results.front().watchers.size() == 2);
-        assert(result->results.front().watch_duration_s <= watch_upper_bound.count());
-        assert(!result->failpoints.has_value());
-    }
     if (!expected_error.empty()) assert(failure.find(expected_error) != std::string::npos);
     return result;
 }
@@ -1658,7 +1737,53 @@ void TestCompatibleWatchReplies() {
 void TestWatchDurationStopsBeforeSlotCleanup() {
     const std::string epoch(32, 'a');
     const std::string start = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
-    TestScriptedWatch(start, false, false, false, "", "", "", "slot-drop");
+    using Clock = std::chrono::steady_clock;
+    for (std::size_t longest = 0; longest < 2; ++longest) {
+        std::array<std::atomic<unsigned>, 2> calls{};
+        std::array<std::promise<void>, 2> measured;
+        ScriptedWatchClock clock;
+        for (std::size_t i = 0; i < measured.size(); ++i) clock.finished[i] = measured[i].get_future();
+        clock.now = [&](std::size_t index) {
+            const auto call = calls.at(index).fetch_add(1U);
+            const auto start_time = Clock::time_point{} + std::chrono::seconds(10U * index);
+            assert(call < 2U);
+            if (call == 0U) {
+                assert(!clock.replying.at(index).load());
+                return start_time;
+            }
+            assert(clock.replying.at(index).load());
+            measured.at(index).set_value();
+            return start_time + std::chrono::seconds(index == longest ? 5 : 2);
+        };
+        const auto report = TestScriptedWatch(start, false, false, false, "", "", "", "slot-drop", "strict", &clock);
+        assert(report && report->results.front().watchers.size() == 2U);
+        assert(report->results.front().watch_duration_s == 5.0);
+        assert(calls[0].load() == 2U && calls[1].load() == 2U);
+        assert(!report->failpoints.has_value());
+    }
+}
+
+void TestSlotCleanupOnWatchFailure() {
+    const std::string epoch(32, 'a');
+    const std::string start = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
+    TestScriptedWatch(start, false, true, false, "", "", "slot already exists", "slot-create-rejected");
+    TestScriptedWatch(start, false, true, false, "", "", "watch stopped", "slot-unwatch-error");
+}
+
+void TestExistingDetachedSlotSurvivesBenchmark() {
+    ExternalServerHarness harness("existing-slot");
+    const auto table = harness.catalog->Find("default");
+    assert(table);
+    const auto existing = table->CreateFeedSlot("bench_watch_0");
+
+    auto args = chunkdb::server_bench::ParseArgs({
+        "bench", "--port", std::to_string(harness.port), "--clients", "1",
+        "--requests", "1", "--tests", "ping", "--watch", "default:slots",
+    });
+    const auto report = chunkdb::server_bench::Run(args);
+    assert(report.results.front().watchers.size() == 1U);
+    const auto slots = table->ListFeedSlots();
+    assert(slots.size() == 1U && slots.front().name == existing.name && slots.front().position == existing.position);
 }
 
 int main(int argc, char** argv) {
@@ -1683,6 +1808,9 @@ int main(int argc, char** argv) {
     TestParseArgsUriPopulatesEndpointAndUser();
     TestParseArgsExplicitFlagsOverrideUri();
     TestNumericFlagsRejectSignsAndOverflow();
+#ifndef _WIN32
+    TestPasswordPermissionsFollowOpenedFile();
+#endif
     TestParseArgsChunksUriRejected();
     TestExternalModeDoesNotSpawn();
     TestExternalModeLogsIn();
@@ -1705,6 +1833,8 @@ int main(int argc, char** argv) {
     TestEnabledBenchmarkOptions();
     TestCompatibleWatchReplies();
     TestWatchDurationStopsBeforeSlotCleanup();
+    TestSlotCleanupOnWatchFailure();
+    TestExistingDetachedSlotSurvivesBenchmark();
     TestWatchCompletedWriteCut();
     TestWatchCountAndSlots();
     TestCpuCounterDeltas();

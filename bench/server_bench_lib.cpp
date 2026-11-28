@@ -5,6 +5,7 @@
 #include "bench_statistics.hpp"
 #include "server_bench_geometry.hpp"
 #include "server_bench_cpu.hpp"
+#include "server_bench_watch_clock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,6 +47,7 @@
 #include "secret_file.hpp"
 #include "user_registry.hpp"
 #include "sectioned_chunk_form.hpp"
+#include "store_manifest.hpp"
 #include "server_bench_system.hpp"
 
 #ifdef _WIN32
@@ -290,38 +292,20 @@ class ScopedSocketPlatform {
 }
 #endif
 
-void RemoveDataDirForBenchmark(const bench::OwnedDataDir& workspace) {
-    const auto& data_dir = workspace.path();
-    if (!std::filesystem::exists(data_dir)) {
-        return;
-    }
-
+void RemoveDataDirForBenchmark(bench::OwnedDataDir& workspace) {
 #ifdef _WIN32
     constexpr int kMaxRetries = 12;
     for (int attempt = 0; attempt < kMaxRetries; ++attempt) {
-        std::error_code ec;
-        std::filesystem::remove_all(data_dir, ec);
-        if (!std::filesystem::exists(data_dir)) {
+        try {
+            workspace.Remove();
             return;
-        }
-        if (!ec || !IsWindowsSharingViolation(ec)) {
-            break;
+        } catch (const std::filesystem::filesystem_error& error) {
+            if (!IsWindowsSharingViolation(error.code())) throw;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
     }
 #endif
-
-    std::error_code ec;
-    std::filesystem::remove_all(data_dir, ec);
-    if (!std::filesystem::exists(data_dir)) {
-        return;
-    }
-
-    std::string message = "cannot remove benchmark temp dir '" + data_dir.string() + "'";
-    if (ec) {
-        message += " (error " + std::to_string(ec.value()) + ": " + ec.message() + ")";
-    }
-    throw std::runtime_error(message);
+    workspace.Remove();
 }
 
 class PeerClosed : public std::runtime_error {
@@ -817,6 +801,32 @@ WatchPosition WatchStart(Client& client) {
     return position;
 }
 
+struct OwnedWatchSlot {
+    std::string name;
+    bool created = false;
+};
+
+void DropWatchSlots(const Args& args, const std::vector<OwnedWatchSlot>& slots) {
+    std::unique_ptr<Client> admin;
+    std::string failure;
+    for (const auto& slot : slots) {
+        if (!slot.created) continue;
+        try {
+            if (!admin) {
+                admin = std::make_unique<Client>(args.host, args.port, args.io_timeout_ms);
+                Hello(*admin, args);
+            }
+            admin->SendLine("DROP SLOT IF EXISTS '" + slot.name + "' ON " + args.watch_table);
+            const auto reply = ReadValue(*admin);
+            if (reply.type != '+' || reply.text != "OK") throw std::runtime_error("unexpected reply: " + reply.text);
+        } catch (const std::exception& error) {
+            if (failure.empty()) failure = "DROP SLOT '" + slot.name + "' failed: " + error.what();
+            admin.reset();
+        }
+    }
+    if (!failure.empty()) throw std::runtime_error(failure);
+}
+
 // Only the reader parses input; Unwatch sends UNWATCH and sets a bounded stop
 // deadline. Quiet readiness is allowed; EOF, malformed data and recv errors
 // remain failures. An ordinary watch sends no ACK. A slot watch acknowledges
@@ -824,18 +834,18 @@ WatchPosition WatchStart(Client& client) {
 // runs dry; sends share one lock with UNWATCH.
 class WatchingClient {
   public:
-    WatchingClient(const Args& args, std::size_t index) : client_(args.host, args.port, args.io_timeout_ms),
-        timeout_(args.io_timeout_ms), args_(args), index_(index), measure_(args.watch_delivery == "measure") {
+    WatchingClient(const Args& args, std::size_t index, OwnedWatchSlot* slot, const detail::WatchClock& watch_now)
+        : client_(args.host, args.port, args.io_timeout_ms), timeout_(args.io_timeout_ms), args_(args),
+          slot_(slot ? slot->name : std::string{}), index_(index), measure_(args.watch_delivery == "measure") {
         Hello(client_, args);
         std::string filters;
         if (args.watch_mode == "progress") filters = " AREA -1 -1 TO -1 -1";
         if (args.watch_mode == "filtered") filters = " AREA 0 0 TO 0 0 COLUMNS bits NO BEFORE";
         if (args.watch_mode == "chunks") filters = " CHUNKS";
         std::string command = "WATCH " + args.watch_table;
-        if (args.watch_slots) {
+        if (slot) {
             // The slot persists the mode's filters; WATCH inherits them.
-            slot_ = "bench_watch_" + std::to_string(index);
-            client_.SendLine("CREATE SLOT IF NOT EXISTS '" + slot_ + "' ON " + args.watch_table + filters);
+            client_.SendLine("CREATE SLOT '" + slot_ + "' ON " + args.watch_table + filters);
             const auto sent = Clock::now();
             if (measure_) {
                 // The first slot on a table checkpoints every chunk that has
@@ -849,6 +859,7 @@ class WatchingClient {
             const auto created = ReadValue(client_);
             slot_create_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - sent).count();
             if (created.type != '+' || created.text != "OK") throw std::runtime_error("CREATE SLOT failed: " + created.text);
+            slot->created = true;
             command += " SLOT '" + slot_ + "'";
         } else command += filters;
         client_.SendLine(command);
@@ -856,9 +867,9 @@ class WatchingClient {
         acknowledged_ = position_.revision;
         ackable_ = position_.revision;
         initial_bytes_ = client_.consumed_bytes();
-        start_ = Clock::now();
+        start_ = watch_now(index_);
         client_.SetStopDeadline(&stop_deadline_);
-        reader_ = std::thread([this] {
+        reader_ = std::thread([this, &watch_now] {
             try {
                 for (;;) {
                     const auto deadline = stop_deadline_.load(std::memory_order_acquire);
@@ -869,7 +880,7 @@ class WatchingClient {
                     if (value.type == '+' && value.text == "OK") {
                         if (stop_deadline_.load(std::memory_order_acquire) == 0)
                             throw std::runtime_error("unsolicited UNWATCH completion");
-                        end_ = Clock::now();
+                        end_ = watch_now(index_);
                         if (args_.report_cpu) cpu_s_ = ThreadCpuSeconds().value_or(0.0);
                         return;
                     }
@@ -941,11 +952,6 @@ class WatchingClient {
             watcher.catch_up_s = std::chrono::duration<double>(advanced_ - *writes_end_).count();
         watcher.slot_create_ms = slot_create_ms_;
         result->watchers.push_back(watcher);
-        if (slot_.empty()) return;
-        client_.SetStopDeadline(nullptr);
-        client_.SendLine("DROP SLOT IF EXISTS '" + slot_ + "' ON " + args_.watch_table);
-        const auto dropped = ReadValue(client_);
-        if (dropped.type != '+' || dropped.text != "OK") throw std::runtime_error("DROP SLOT failed: " + dropped.text);
     }
   private:
     // Strict delivery bounds the whole wait by the I/O timeout. Measurement
@@ -1664,11 +1670,13 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     for (const auto& [name, value] : stats) out << " " << name << "=" << value;
 }
 
-[[nodiscard]] ScenarioResult RunScenario(
+[[nodiscard]] ScenarioResult RunScenarioWithWatches(
     Scenario scenario,
     const Args& args,
     const GeometryInfo& geometry,
-    const SystemWindow::EngineStats& engine_stats) {
+    const SystemWindow::EngineStats& engine_stats,
+    std::vector<OwnedWatchSlot>& slots,
+    const detail::WatchClock& watch_now) {
     const auto payload = ScenarioPayloadInfo(scenario, geometry);
     const auto work_split = BuildWorkSplit(args.requests, args.clients);
     if (IsGridScenario(scenario)) {
@@ -1676,8 +1684,12 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     }
 
     std::vector<std::unique_ptr<WatchingClient>> watches;
-    if (!args.watch_table.empty())
-        for (std::size_t i = 0; i < args.watch_count; ++i) watches.push_back(std::make_unique<WatchingClient>(args, i));
+    if (!args.watch_table.empty()) {
+        watches.reserve(args.watch_count);
+        for (std::size_t i = 0; i < args.watch_count; ++i) {
+            watches.push_back(std::make_unique<WatchingClient>(args, i, slots.empty() ? nullptr : &slots[i], watch_now));
+        }
+    }
     // Logged in before the timed window and silent through it; closed after it.
     std::vector<std::unique_ptr<Client>> idle;
     idle.reserve(args.idle_connections);
@@ -1955,6 +1967,32 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     for (const auto& watch : watches) watch->Unwatch();
     for (const auto& watch : watches) watch->WaitForUnwatch();
     for (const auto& watch : watches) watch->Finish(&result);
+    return result;
+}
+
+[[nodiscard]] ScenarioResult RunScenario(
+    Scenario scenario, const Args& args, const GeometryInfo& geometry,
+    const SystemWindow::EngineStats& engine_stats, const detail::WatchClock& watch_now) {
+    std::vector<OwnedWatchSlot> slots;
+    if (args.watch_slots && !args.watch_table.empty()) {
+        const auto prefix = "bench_" + StoreIdHex(NewStoreId()) + "_";
+        slots.reserve(args.watch_count);
+        for (std::size_t i = 0; i < args.watch_count; ++i) slots.push_back({prefix + std::to_string(i)});
+    }
+    ScenarioResult result;
+    try {
+        result = RunScenarioWithWatches(scenario, args, geometry, engine_stats, slots, watch_now);
+    } catch (const std::exception& error) {
+        // The scenario has already closed its watch sockets and joined the
+        // readers. Use a fresh session even when WATCH or UNWATCH failed.
+        try {
+            DropWatchSlots(args, slots);
+        } catch (const std::exception& cleanup) {
+            throw std::runtime_error(std::string(error.what()) + "; slot cleanup failed: " + cleanup.what());
+        }
+        throw;
+    }
+    DropWatchSlots(args, slots);
     return result;
 }
 
@@ -2495,6 +2533,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
 }
 
 BenchmarkReport Run(const Args& requested) {
+    return detail::RunWithWatchClock(requested, [](std::size_t) { return Clock::now(); });
+}
+
+BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchClock& watch_now) {
     ValidateEnabledArgs(requested);
     const auto spawn_geometry = requested.server_mode == ServerMode::kSpawn ? SpawnGeometry(requested) : GeometryConfig{};
     // A spawned server on port 0 sets the port the clients use.
@@ -2554,7 +2596,7 @@ BenchmarkReport Run(const Args& requested) {
         report.results.reserve(args.tests.size());
         for (const Scenario scenario : args.tests) {
             report.results.push_back(scenario == Scenario::kTakeover
-                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats));
+                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now));
         }
     };
 
@@ -2565,7 +2607,7 @@ BenchmarkReport Run(const Args& requested) {
 
     // This path is owned before opening the store. The explicit cleanup below
     // handles Windows sharing violations after the spawned server stops.
-    const bench::OwnedDataDir workspace(bench::WorkspacePath({}, "chunkdb-server-bench"), true);
+    bench::OwnedDataDir workspace(bench::WorkspacePath({}, "chunkdb-server-bench"), true);
     const auto& data_dir = workspace.path();
 
     std::shared_ptr<TableCatalog> catalog;
@@ -2639,6 +2681,11 @@ BenchmarkReport Run(const Args& requested) {
 #else
         report.failpoints = false;
 #endif
+#ifdef CHUNKDB_BENCH_CONSTANT_COMMIT_TIME
+        report.commit_time_mode = "constant";
+#else
+        report.commit_time_mode = "wall-clock";
+#endif
         report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
         stats_catalog = catalog.get();
         run_against_endpoint();
@@ -2691,7 +2738,8 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     out << " spawned=" << (report.spawned_server ? "yes" : "no") << "\n";
     out << "endpoint=" << report.host << ":" << report.port
         << " chunk_lock_mode=" << report.chunk_lock_mode
-        << " failpoints=" << (report.failpoints ? (*report.failpoints ? "on" : "off") : "unknown") << "\n";
+        << " failpoints=" << (report.failpoints ? (*report.failpoints ? "on" : "off") : "unknown")
+        << " commit_time_mode=" << report.commit_time_mode << "\n";
     out << "requests=" << report.requests
         << " requested_clients=" << report.requested_clients
         << " active_clients=" << report.active_clients
@@ -2797,6 +2845,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"keepalive\":\"on\",";
     out << "\"chunk_lock_mode\":\"" << JsonEscape(report.chunk_lock_mode) << "\",";
     out << "\"failpoints\":" << (report.failpoints ? (*report.failpoints ? "true" : "false") : "null") << ",";
+    out << "\"commit_time_mode\":\"" << JsonEscape(report.commit_time_mode) << "\",";
     out << "\"source_commit\":\"" << JsonEscape(report.source_commit) << "\",";
     out << "\"source_state\":\"" << JsonEscape(report.source_state) << "\",";
     out << "\"benchmark_source_sha256\":\"" << JsonEscape(report.benchmark_source_sha256) << "\",";
