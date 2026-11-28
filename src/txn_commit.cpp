@@ -275,7 +275,7 @@ BlockReadMetadata ChunkStore::GetBlockWithVersionAt(
     const auto index = geometry_.LocalBlockIndex(local_x, local_y);
     BlockReadMetadata result;
     const auto capture = [&](const auto& chunk) {
-        result.version = chunk.written ? std::optional<std::uint64_t>(chunk.version) : std::nullopt;
+        result.version = chunk.written ? std::optional<std::uint64_t>(ReportedVersion(chunk.version)) : std::nullopt;
         result.values = BlockPresent(chunk.presence_bitmap, index) ?
             std::optional(DecodeBlockColumns(geometry_.layout(), chunk.payload, chunk.vars, index)) : std::nullopt;
     };
@@ -633,6 +633,22 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         bool append_started = false;
         TxnKeep keep{};
     };
+    // APPLY retains the primary's time and row bytes. A local transaction
+    // stamps its changed blocks under the locks before the checks read them.
+    const bool stamp_commit_time = replicated == nullptr && !geometry_.layout().commit_time_columns().empty();
+    std::uint64_t commit_time_ms = replicated != nullptr ? replicated->commit_time_ms : 0U;
+    if (stamp_commit_time) [[unlikely]] {
+        for (const auto& target : targets) {
+            if (target.write != kNoWrite) commit_time_ms = NextCommitTimeMs(*target.chunk);
+        }
+        for (const auto& target : targets) {
+            if (target.write == kNoWrite) continue;
+            auto& state = writes[target.write].state;
+            const auto& chunk = *target.chunk;
+            geometry_.layout().StampCommitTime(chunk.payload, chunk.presence_bitmap, state.presence_bitmap,
+                VarChangedBlocks(chunk.vars, state.vars, geometry_.layout().block_count()), commit_time_ms, &state.payload);
+        }
+    }
     std::vector<Change> changes;
     for (const auto& target : targets) {
         if (target.write == kNoWrite) {
@@ -694,22 +710,20 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         }
     }
 
-    // One version and one commit time for every chunk. Taken after the
-    // chunks are locked and flushed, so it is above every frame in their WALs.
+    // One version for every chunk. Taken after the chunks are locked and
+    // flushed, so it is above every frame in their WALs.
     // Optional so that its producer bound ends once the outcome is settled,
     // before the intent removal and the inline checkpoints below.
     std::optional<FeedWriteGuard> feed;
     feed.emplace(*this);
     const std::uint64_t version = replicated != nullptr ? replicated->revision : NextChunkVersion();
     feed->Version(version);
-    std::uint64_t commit_time_ms = 0;
-    if (replicated != nullptr) {
-        commit_time_ms = replicated->commit_time_ms;
-    } else {
+    if (replicated == nullptr && !stamp_commit_time) {
         for (const auto& change : changes) {
             commit_time_ms = NextCommitTimeMs(*change.target->chunk);
         }
     }
+    // Loaded after the version was taken, as a plain write does.
     // Replication keeps the clock at its old position until the commit point.
     // A snapshot can still open at that position, so reserve its history now.
     bool keep_states = replicated != nullptr || txn_history_->OpenCount() > 0U;

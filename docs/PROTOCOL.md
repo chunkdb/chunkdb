@@ -184,6 +184,8 @@ Transaction-private modified chunks have null versions until committed.
 A block's absent row can have a version when its containing chunk retains a committed version.
 Collection retains empty chunks' producing versions and times in checked tombstones.
 Never-written chunks and identities forgotten by tombstone compaction have null versions.
+For a written chunk in an ordinary table, GET BLOCK WITH VERSION, GET CHUNK, GET AREA, GET BLOCKS and SCAN CHUNKS return its producing revision or the table's name floor, whichever is higher.
+These statements return the primary's producing revision on a follower.
 Schema versions remain known for absent rows and empty areas; area consistency otherwise remains unchanged.
 Coordinate tuples contain exactly `dims` signed values: x and y, then z only in a three-dimensional table.
 SCAN CHUNKS returns a map with `chunks`, `more`, `epoch`, nullable completed `position`, and `retained_deletion_floor`.
@@ -191,7 +193,7 @@ With WHERE or BLOCKS, the map adds `after` after `more` with the last chunk coor
 With BLOCKS this cursor can lie outside the selected region because the limit also counts excluded candidates within its chunk x range.
 Its rows are `[coordinates..., chunk_version]`, with a form-or-null appended under WITH DATA.
 Rows ascend by cx, then cy, then cz.
-SINCE includes retained deletions and refuses a revision below the deletion floor with `RESYNC_REQUIRED reason=history_lost floor=... epoch=...`, adding `current` when known.
+SINCE compares stored producing revisions, includes retained deletions and refuses a revision below the deletion floor with `RESYNC_REQUIRED reason=history_lost floor=... epoch=...`, adding `current` when known.
 A SCAN CHUNKS with SINCE requires WITH DATA when it uses WHERE or BLOCKS.
 AGGREGATE returns a map from each function's lowercase name, such as `count(*)` or `sum(a)`, to its result, in statement order.
 With BY CHUNK it returns an array of rows `[coordinates..., results...]`, one per chunk with a present block that matches WHERE, in coordinate order.

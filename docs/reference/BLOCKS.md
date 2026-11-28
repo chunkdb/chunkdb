@@ -73,6 +73,7 @@ With RETURNING, `applied` is false when IF VERSION or the IF condition refuses t
 `version` is the chunk's version after the write, or its current version when refused, null for a never-written chunk; inside a transaction it is that of the transaction's view, null for a chunk the transaction wrote.
 Each row is `[x, y, values...]`, with `z` after `y` in a three-dimensional table.
 An OLD row exists only for a block present before the write; a NEW row holds the values a GET BLOCK reads after the write, including the defaults of a new block.
+A NEW row holds a [DEFAULT COMMIT_TIME](TABLES.md#commit-time) column as the write stamps it; inside a transaction, where that time is known only at COMMIT, RETURNING NEW of such a column is refused with INVALID_ARGUMENT.
 Other refusals, such as an unknown column or a value out of range, are errors as without RETURNING.
 
 ## Errors
@@ -101,7 +102,9 @@ A REQUIRED chunk column without a default must be initialized by a complete chun
 Absent blocks differ from present blocks whose values are zero or NULL.
 A rejected value changes nothing.
 
-A committed chunk version is its producing commit revision, never a timestamp.
+A chunk's version in an ordinary table is its producing commit revision or the table's name floor, whichever is higher.
+A follower reports the primary's producing revision.
+SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 Compare revisions only within the same table epoch, obtained from DESCRIBE.
 IF VERSION still compares for equality; another chunk's write does not change this chunk's version.
 An absent chunk supplies no token, and zero does not mean create-if-absent.

@@ -156,6 +156,7 @@ Refusals end when a successful sample shows sufficient free space or table use b
 ALTER TABLE ... SET max_disk_bytes requests a sample immediately.
 If free space cannot be queried, the last result stands and the server log reports it.
 An incomplete table scan keeps that table's last result.
+[Expiry sweeps](reference/TABLES.md#expiry) can still delete expired blocks while the configured disk limits refuse client writes.
 See [Durability](DURABILITY_CONTRACT.md#disk-full) for writes that meet a full disk.
 
 ## Read-only
