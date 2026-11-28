@@ -8,9 +8,14 @@
 #include "source_address.hpp"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <limits>
 #include <unordered_map>
+
+#ifdef CHUNKDB_WITH_OPENSSL
+#include <openssl/err.h>
+#endif
 
 namespace chunkdb {
 using namespace server_detail;
@@ -709,7 +714,7 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
     const auto interval = std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
     const auto check_deadline = [&] {
         if (std::chrono::steady_clock::now() >= *connection.output_deadline) {
-            LogConnectionTermination(MakePhaseDeadlineTermination("write", "reply progress deadline exceeded"));
+            LogConnectionTermination(MakeWriteDeadlineTermination(connection.response_offset, connection.response.size()));
             throw std::runtime_error("backup stream output deadline exceeded");
         }
     };
@@ -987,10 +992,12 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
         (connection->output_deadline && now >= *connection->output_deadline) ||
         (connection->phase == Phase::kInput && !connection->input_deadline &&
          now >= connection->idle_deadline))) {
+        const auto termination = connection->output_deadline
+            ? MakeWriteDeadlineTermination(connection->response_offset, connection->response.size())
+            : MakePhaseDeadlineTermination("read", connection->request_line.empty() ?
+                "request line deadline exceeded" : "payload deadline exceeded");
         LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
-            {"phase", connection->output_deadline ? "write" : "read"}, {"reason", "timeout"},
-            {"error", connection->output_deadline ? "reply progress deadline exceeded" :
-                connection->request_line.empty() ? "request line deadline exceeded" : "payload deadline exceeded"},
+            {"phase", termination.phase}, {"reason", termination.reason}, {"error", termination.error},
             {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
         });
         // A frame that stops arriving is told before the close;

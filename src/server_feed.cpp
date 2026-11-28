@@ -11,6 +11,9 @@
 #include <limits>
 #include <unordered_map>
 #include <utility>
+#ifdef CHUNKDB_WITH_OPENSSL
+#include <openssl/err.h>
+#endif
 #ifndef _WIN32
 #include <sys/uio.h>
 #endif

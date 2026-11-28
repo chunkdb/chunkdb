@@ -266,7 +266,8 @@ void StreamOutputDeadline() {
         DeadlineLog() {
             SetLogLevel(LogLevel::kWarn);
             SetLogSinkForTests([this](const std::string& line) {
-                if (line.find("reply progress deadline exceeded") != std::string::npos) seen.store(true);
+                if (line.find("reply progress deadline exceeded after ") != std::string::npos &&
+                    line.find("bytes in the current reply buffer") != std::string::npos) seen.store(true);
             });
         }
         ~DeadlineLog() { ResetLogSinkForTests(); SetLogLevel(previous); }

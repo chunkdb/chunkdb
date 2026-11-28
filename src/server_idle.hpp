@@ -57,6 +57,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
   private:
     friend class ChunkServer;
     friend struct FeedDeliveryTestAccess;
+    friend struct IdleTransportTestAccess;
     void Run();
     bool Initialize(ServerConnection& connection);
     bool Progress(ServerConnection& connection);

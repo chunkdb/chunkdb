@@ -205,7 +205,6 @@ add_executable(chunkdb_server
     src/main.cpp
     src/server.cpp
     src/server_socket.cpp
-    src/server_io.cpp
     src/server_tls.cpp
     src/server_poller.cpp
     src/server_idle.cpp
@@ -275,7 +274,6 @@ add_library(chunkdb_server_bench_lib STATIC
     bench/server_bench_system.cpp
     src/server.cpp
     src/server_socket.cpp
-    src/server_io.cpp
     src/server_tls.cpp
     src/server_poller.cpp
     src/server_idle.cpp
@@ -878,7 +876,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME server_poller COMMAND chunkdb_server_poller_test)
     set_tests_properties(server_poller PROPERTIES TIMEOUT 30 LABELS "smoke")
 
-    add_executable(chunkdb_server_socket_test tests/server_socket_tests.cpp src/server_socket.cpp src/server_io.cpp)
+    add_executable(chunkdb_server_socket_test tests/server_socket_tests.cpp src/server_socket.cpp)
     target_link_libraries(chunkdb_server_socket_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_server_socket_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME server_socket COMMAND chunkdb_server_socket_test)
@@ -906,7 +904,8 @@ if(CHUNKDB_BUILD_TESTS)
 
     if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
         add_executable(chunkdb_server_tls_error_queue_test tests/server_tls_error_queue_tests.cpp
-            src/server_socket.cpp src/server_io.cpp src/server_tls.cpp)
+            src/server.cpp src/server_socket.cpp src/server_tls.cpp src/server_poller.cpp
+            src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp)
         target_link_libraries(chunkdb_server_tls_error_queue_test PRIVATE chunkdb_core OpenSSL::SSL OpenSSL::Crypto)
         target_include_directories(chunkdb_server_tls_error_queue_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_definitions(chunkdb_server_tls_error_queue_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
@@ -918,7 +917,6 @@ if(CHUNKDB_BUILD_TESTS)
         tests/server_integration_tests.cpp
         src/server.cpp
         src/server_socket.cpp
-        src/server_io.cpp
         src/server_tls.cpp
         src/server_poller.cpp
         src/server_idle.cpp
@@ -949,7 +947,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_server_slots_protocol_test
         tests/server_slots_protocol_tests.cpp
-        src/server.cpp src/server_socket.cpp src/server_io.cpp src/server_tls.cpp
+        src/server.cpp src/server_socket.cpp src/server_tls.cpp
         src/server_poller.cpp
         src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
     )
@@ -971,7 +969,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_server_chunk_model_protocol_test
         tests/server_chunk_model_protocol_tests.cpp
-        src/server.cpp src/server_socket.cpp src/server_io.cpp src/server_tls.cpp
+        src/server.cpp src/server_socket.cpp src/server_tls.cpp
         src/server_poller.cpp
         src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
     )
@@ -989,7 +987,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_server_channel_binding_test
         tests/server_channel_binding_tests.cpp
-        src/server.cpp src/server_socket.cpp src/server_io.cpp src/server_tls.cpp
+        src/server.cpp src/server_socket.cpp src/server_tls.cpp
         src/server_poller.cpp
         src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
     )
@@ -1007,7 +1005,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_server_migrations_protocol_test
         tests/server_migrations_protocol_tests.cpp
-        src/server.cpp src/server_socket.cpp src/server_io.cpp src/server_tls.cpp
+        src/server.cpp src/server_socket.cpp src/server_tls.cpp
         src/server_poller.cpp
         src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
     )
@@ -1025,7 +1023,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_server_backup_protocol_test
         tests/server_backup_protocol_tests.cpp
-        src/server.cpp src/server_socket.cpp src/server_io.cpp src/server_tls.cpp
+        src/server.cpp src/server_socket.cpp src/server_tls.cpp
         src/server_poller.cpp
         src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
     )
