@@ -43,6 +43,7 @@ jobs:
           -DCHUNKDB_WITH_TLS=OFF
 
       # Only the binaries of the crash-labelled tests (CHUNKDB_CRASH_TESTS in CMakeLists.txt).
+      # chunkdb_migrations_crash_test serves migrations_crash and migrations_unit_boundaries_crash.
       - name: Build Crash Targets
         run: >
           cmake --build build --parallel "$(getconf _NPROCESSORS_ONLN)" --target
@@ -79,6 +80,7 @@ jobs:
         with:
           name: crash-windows
 
+      # chunkdb_migrations_crash_test serves migrations_crash and migrations_unit_boundaries_crash.
       - name: Configure/Build/Crash Tests
         shell: msys2 {0}
         run: |

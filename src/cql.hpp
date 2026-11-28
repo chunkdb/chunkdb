@@ -537,8 +537,10 @@ struct Parsed {
 // first token that does not fit, with its 1-based column.
 [[nodiscard]] Parsed Parse(std::string_view line);
 // The steps of a recorded MIGRATE statement: one statement, or several
-// separated by `;`. Throws ParseError as MIGRATE does.
-[[nodiscard]] std::vector<Statement> ParseMigrationSteps(std::string_view text);
+// separated by `;`. On success, step_texts receives the source text of each
+// step without its surrounding spaces and tabs. Throws ParseError as MIGRATE does.
+[[nodiscard]] std::vector<Statement> ParseMigrationSteps(std::string_view text,
+                                                         std::vector<std::string>* step_texts = nullptr);
 // How AGGREGATE names `function` in its reply and errors: `count(*)`,
 // `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
 [[nodiscard]] std::string AggregateFunctionName(const AggregateFunction& function);

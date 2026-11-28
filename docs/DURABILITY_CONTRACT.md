@@ -73,8 +73,9 @@ An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
 
-Named migrations use a durable decision containing their metadata change and completion record.
-After an unknown migration outcome, restart and retry the same name and text.
+Named migrations use one durable decision containing the metadata changes and completion record for the whole unit.
+A crash before the decision leaves no applied steps or listing for that unit. Writer recovery finishes a surviving decision before serving commands.
+SHOW MIGRATIONS takes the completed ledger under catalog serialization and fails if migration recovery is required. After an unknown migration outcome, restart the writer and retry the same name and text. The retry returns `skipped` if the unit was already recorded and preserves its `applied` history.
 Checkpoint or collection failures do not silently weaken synced durability.
 Malformed WAL headers and interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
 

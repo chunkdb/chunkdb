@@ -568,7 +568,9 @@ void UnparseableRecordNeedsEveryTable() {
     const auto refused = e.engine->Execute(owner, "MIGRATE 'hidden' ALTER TABLE own ADD COLUMN flag u8 NULL");
     Error(refused, "PERMISSION_DENIED");
     assert(refused.find("own_text") == std::string::npos);
-    assert(e.Run("SHOW MIGRATIONS").find("own_text") != std::string::npos);
+    const auto admin_listing = e.Run("SHOW MIGRATIONS");
+    assert(admin_listing.starts_with("*2\r\n") && admin_listing.find("own_text") != std::string::npos);
+    assert(admin_listing.ends_with("$7\r\noutcome\r\n$7\r\napplied\r\n$5\r\nsteps\r\n_\r\n"));
     Error(e.Run("MIGRATE 'hidden' ALTER TABLE own ADD COLUMN flag u8 NULL"), "MIGRATION_MISMATCH");
 }
 
@@ -843,6 +845,7 @@ void UnboundMetadataRefused() {
 
 void FailedDecisionAndRecovery() {
     test::ScopedTempDir dir("chunkdb-migrations-failure");
+    const std::string unit = "MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL; CREATE SLOT 'after' ON realm COLUMNS (extra)";
     {
         Engine e(dir.path(), true);
         Reply(e.Run(kCreate), "+OK\r\n");
@@ -851,7 +854,7 @@ void FailedDecisionAndRecovery() {
         pause.pause_at = MigrationTestHook::Point::kAfterDecision;
         e.catalog->SetMigrationTestHook(&pause);
         txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
-        auto migration = std::async(std::launch::async, [&] { return e.Run("MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL"); });
+        auto migration = std::async(std::launch::async, [&] { return e.Run(unit); });
         pause.WaitPrepared();
         auto blocked = std::async(std::launch::async, [&] { try { (void)table->Acquire(); } catch (const std::runtime_error&) { return true; } return false; });
         assert(blocked.wait_for(30ms) == std::future_status::timeout);
@@ -869,8 +872,12 @@ void FailedDecisionAndRecovery() {
     }
     Engine e(dir.path(), true);
     assert(!ReadMigrationJournal(dir.path()));
-    assert(e.catalog->Find("realm")->Info().schema.version == 2U);
-    Reply(e.Run("MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+skipped\r\n");
+    const auto table = e.catalog->Find("realm");
+    assert(table->Info().schema.version == 2U && table->ListFeedSlots().size() == 1U);
+    const auto listed = e.Run("SHOW MIGRATIONS");
+    assert(listed.starts_with("*1\r\n%6\r\n") && listed.find("$5\r\nsteps\r\n*2\r\n") != std::string::npos);
+    Reply(e.Run(unit), "+skipped\r\n");
+    Reply(e.Run("SHOW MIGRATIONS"), listed);
 }
 
 class LeaseDrainHook final : public MigrationTestHook {

@@ -413,15 +413,22 @@ Span ChangeTime(const std::string& text, std::size_t line) {
     return std::pair{begin, s.pos()};
 }
 
-// ^(\d+\) name = [a-z_][a-z0-9_]*, applied_ms = )\d+
 Span MigrationTime(const std::string& text, std::size_t line) {
     Scanner s(text, line);
-    if (!s.Digits() || !s.Literal(") name = ") || !s.Name(true) || !s.Literal(", applied_ms = ")) {
-        return std::nullopt;
-    }
+    if (!s.Digits() || !s.Literal(")")) return std::nullopt;
+    const bool multiline = s.Newline();
+    if (!s.Literal(multiline ? "  name = " : " name = ") || !s.Name(true)) return std::nullopt;
+    if (multiline && !s.Newline()) return std::nullopt;
+    if (!s.Literal(multiline ? "  applied_ms = " : ", applied_ms = ")) return std::nullopt;
     const std::size_t begin = s.pos();
     if (!s.Digits()) return std::nullopt;
-    return std::pair{begin, s.pos()};
+    const auto end = s.pos();
+    if (multiline && (!s.Newline() || !s.Literal("  user = ") || !s.RestOfLine() ||
+        !s.Newline() || !s.Literal("  statement = ") || !s.RestOfLine() ||
+        !s.Newline() || !s.Literal("  outcome = applied") || !s.Newline() || !s.Literal("  steps = ["))) {
+        return std::nullopt;
+    }
+    return std::pair{begin, end};
 }
 
 // ^(server_version = )[^\r\n]+
