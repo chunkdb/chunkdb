@@ -439,6 +439,30 @@ void TestFollowerRevisionCeiling() {
     assert(FormVersion(Form(follower.Run("GET CHUNK 0 0 FROM f"))) == UINT64_MAX - 1U);
 }
 
+void TestFollowerAfterNameMoves() {
+    Pair pair;
+    auto& follower = pair.follower;
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    const auto revision = DescribeField(follower.Run("DESCRIBE f"), "revision");
+    const auto chunk = follower.Run("GET CHUNK 0 0 FROM f");
+    assert(follower.Run(std::string("CREATE TABLE ordinary ") + kColumns) == "+OK\r\n");
+    assert(follower.Run("SET BLOCK 0 0 IN ordinary n = 9").front() == ':');
+    const auto local_token = FormVersion(Form(follower.Run("GET CHUNK 0 0 FROM ordinary")));
+    assert(follower.Run("SWAP TABLES f, ordinary") == "+OK\r\n");
+    assert(follower.Run("GET CHUNK 0 0 FROM ordinary") == chunk);
+    const auto floor = FormVersion(Form(follower.Run("GET CHUNK 0 0 FROM f")));
+    assert(floor > local_token && floor > FormVersion(Form(chunk)));
+    assert(follower.Run("ALTER TABLE ordinary RENAME TO moved") == "+OK\r\n");
+    follower.Restart();
+    assert(follower.Run("GET CHUNK 0 0 FROM moved") == chunk);
+    assert(DescribeField(follower.Run("DESCRIBE moved"), "revision") == revision);
+
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 2").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    assert(follower.Run("GET CHUNK 0 0 FROM moved") == pair.primary.Run("GET CHUNK 0 0 FROM t"));
+}
+
 void TestApplyRows() {
     Pair pair;
     // SET BLOCK: the full row, each value in its parameter encoding.
@@ -901,5 +925,6 @@ int main(int argc, char** argv) {
     TestAppliedAuthorSurvivesReopen();
     TestOutcomeUnknownResend();
     TestRestoreFollowerWritable();
+    TestFollowerAfterNameMoves();
     return 0;
 }

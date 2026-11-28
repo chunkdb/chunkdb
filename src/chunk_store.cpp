@@ -567,7 +567,13 @@ ChunkStore::ChunkStore(StoreConfig config)
         RecoverConditionalRollbackIntents();
         RecoverTransactionIntents();
         InitializeCoordinateIndex();
-        StartFollowerClock();
+        // Recover the primary's exact position on a follower. Ordinary tables
+        // raise their clocks to the local floors after recovering all revisions.
+        if (follower()) {
+            StartFollowerClock();
+        } else {
+            RaiseVersionClockToFloor();
+        }
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval);
     } catch (...) {
@@ -668,6 +674,7 @@ void ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
     store_id_ = manifest->store_id;
     lineage_ = manifest->lineage;
     follower_base_ = manifest->follower;
+    name_floor_ = follower() ? 0U : manifest->name_floor;
     features_ = manifest->features;
 }
 

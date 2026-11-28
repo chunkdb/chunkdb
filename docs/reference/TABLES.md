@@ -217,9 +217,16 @@ A consumer that watches the name again sees another epoch, so it resumes by [lin
 Each slot of either table is then reached by another name, so its next watch without AFTER starts with resync.
 On Windows, a writer restart finishes an interrupted swap recorded on disk before serving either name.
 If a swap fails and fences both names, RECOVER TABLE on either name finishes any pending swap and opens that name. Recover the other name separately or restart the writer.
+If only one name stays fenced after the exchange, run RECOVER TABLE for that name.
+Each ordinary table records the name floor, a version above every chunk version either name gave before; its chunks written before the swap report it as their version, and its later writes get higher versions.
+An IF VERSION write with a version read before the swap is therefore refused with VERSION_MISMATCH, even where a chunk of the other table had the same number; read the chunk again to get the floor, which IF VERSION accepts.
+Follower tables continue to report their primary's revisions.
 
 RENAME TO gives a table a new name in one atomic step; data, epoch, lineage and durable slots stay with the table, and the grants on its name move to the new name; prefix and `*` grants stay as they are.
 A user with grants on both names keeps the higher right; the old name keeps no grants and is free for a new table.
+An ordinary renamed table records the name floor as SWAP TABLES does, above every version a table dropped under the new name gave, and a new ordinary table of the old name starts above the renamed table's versions.
+An IF VERSION write with a version read from an earlier table of the name is refused; read the chunk again first.
+Revisions used as positions keep their stored values after SWAP TABLES, RENAME TO and RESTORE TABLE: SCAN CHUNKS SINCE, feed and slot positions, lineage fork revisions and the catalog revision.
 It waits for running statements and backups on the table and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout stops it only before the rename.
 Open transactions on the table answer CONFLICT, and watches end with INTERNAL `watched table was renamed; watch it again`.
@@ -229,6 +236,8 @@ A crash during RENAME TO leaves the table under one of the two names; the grants
 A failure to make the rename durable fences both names until RECOVER TABLE of each, and the grants may then name both too.
 A failure to open the renamed table fences the new name until RECOVER TABLE; the old name is free and keeps no grants.
 RENAME TO is not taken inside [MIGRATE](MIGRATIONS.md).
+
+SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 
 A failure that leaves a table out of service fences it, while other tables keep serving.
 Statements on that table return INTERNAL with the fenced message and its reason.

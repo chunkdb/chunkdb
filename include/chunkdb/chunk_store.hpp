@@ -344,10 +344,9 @@ struct StoreConfig {
     // False when the caller already holds the writer lock of the data
     // directory this store belongs to (a table of a data directory).
     bool acquire_process_lock = true;
-    // A new version clock starts at this token instead of 1; an existing
-    // clock ignores it. The table catalog sets it to the data directory's
-    // version floor, so a table dropped and created again under the same
-    // name never reuses a token of the earlier table.
+    // The durable lower bound for the first token an ordinary writer issues.
+    // The catalog uses the directory version floor to prevent token reuse
+    // when a table takes a name by CREATE, RESTORE TABLE, SWAP TABLES or RENAME TO.
     std::uint64_t initial_version_floor = 0;
     // The most bytes of chunk states the store keeps for open transactions
     // (docs/design/TRANSACTIONS_DESIGN.md); past it the oldest transactions are
@@ -740,6 +739,17 @@ class ChunkStore {
     [[nodiscard]] const std::optional<TableLineage>& lineage() const noexcept { return lineage_; }
     // A follower table changes only through APPLY (docs/design/REPLICATION_APPLY.md).
     [[nodiscard]] bool follower() const noexcept { return follower_base_.has_value(); }
+    // The chunk version clients see and conditional writes compare. A written
+    // chunk last changed before this table took its name by SWAP TABLES,
+    // RENAME TO or RESTORE TABLE shows the name floor recorded then: every
+    // version a table that held the name issued is below it, and this table's
+    // writes are above it, so a version read under the name before never
+    // matches. Stored revisions, which positions use, keep their values.
+    // Followers have no effective name floor and report primary revisions.
+    [[nodiscard]] std::uint64_t ReportedVersion(std::uint64_t stored) const noexcept {
+        return stored < name_floor_ && stored != 0U ? name_floor_ : stored;
+    }
+    [[nodiscard]] std::uint64_t name_floor() const noexcept { return name_floor_; }
     [[nodiscard]] const FeatureFlags& features() const noexcept { return features_; }
     [[nodiscard]] const std::filesystem::path& data_dir() const noexcept { return data_dir_; }
     [[nodiscard]] DurabilityMode durability_mode() const noexcept { return durability_mode_; }
@@ -949,9 +959,8 @@ class ChunkStore {
         std::int64_t cx, std::int64_t cy, std::int64_t cz,
         std::int64_t radius_chunks, bool with_vars = false, const TxnAreaRead& txn_read = {});
 
-    // The chunk's state read under one lock. A chunk without blocks has an
-    // empty presence bitmap and still a version, which a conditional write
-    // that creates it compares against.
+    // The chunk's state and conditional-write version read under one lock.
+    // A retained empty chunk has an empty presence bitmap and keeps a version.
     [[nodiscard]] ChunkState ReadChunkState(std::int64_t chunk_x, std::int64_t chunk_y);
     [[nodiscard]] ChunkState ReadChunkState(const ChunkCoord& chunk_coord);
     // Replaces the chunk's payload, presence and text and bytes values as
@@ -973,9 +982,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord, std::optional<std::uint64_t> expected_version,
         bool if_absent, const std::function<void(ChunkState&)>& transform);
 
-    // Committed chunk versions are producing commit revisions, ordered only
-    // within this store_id. Their reservation ceiling survives restart.
-    // GetChunkVersion returns zero for chunks without a producing commit.
+    // Returns the conditional-write version, or zero for a chunk without a
+    // producing commit. ScanChunkIdentities exposes stored revisions.
     [[nodiscard]] std::uint64_t GetChunkVersion(std::int64_t chunk_x, std::int64_t chunk_y);
     // Completed commit frontier, including terminal reservation gaps. A
     // read-only process cannot establish the writer's frontier and returns null.
@@ -1483,6 +1491,8 @@ class ChunkStore {
     std::optional<std::uint64_t> follower_base_;
     // Serializes APPLY on a follower.
     std::mutex replication_apply_mutex_;
+    // The effective name floor (ReportedVersion); 0 for followers or when absent.
+    std::uint64_t name_floor_ = 0;
     FeatureFlags features_{};
     std::uint64_t snapshot_generation_ = 0;
     // The generation record existed when the store opened (a writer never
@@ -1546,6 +1556,10 @@ class ChunkStore {
     // leave the clock unused and issue random epoch tokens instead.
     std::atomic<std::uint64_t> version_clock_{0};
     std::atomic<std::uint64_t> version_clock_ceiling_{0};
+    // This store opened with no changes in [opened_clock_, first_version_clock_).
+    // A fresh feed can use that interval while the clock is still untouched.
+    std::uint64_t opened_clock_ = 0U;
+    std::uint64_t first_version_clock_ = 0U;
     // Latest commit time this store instance issued (Unix ms).
     std::atomic<std::uint64_t> last_commit_time_ms_{0};
     // Guards the extension state below; no ceiling write happens under it.
@@ -1918,6 +1932,14 @@ class ChunkStore {
     };
     std::uint64_t CommitTransactionImpl(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
         std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated);
+    // Raises an ordinary writer's clock to its floors after recovery, durably
+    // before its first token, and records the opening interval for feeds.
+    void RaiseVersionClockToFloor();
+    [[nodiscard]] std::uint64_t FeedStartClock(std::uint64_t clock) const noexcept;
+    // Called with table leases drained, before checking a name move's floor.
+    [[nodiscard]] std::uint64_t VersionClockCeilingForNameMove();
+    // An ordinary table taking a name needs room for a reservation above its name floor.
+    static void RequireWritableNameFloor(std::uint64_t name_floor);
     void RecoverConditionalRollbackIntents(bool validate_only = false);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
