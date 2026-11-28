@@ -15,6 +15,7 @@
 #include "slot_watch.hpp"
 #include "user_registry.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "cql.hpp"
 #include "statement_control.hpp"
 
@@ -149,6 +150,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             }
             if (table) {
                 ddl = std::unique_lock(table->ddl_mutex_);
+                if (request.kind == MigrationRequest::Kind::kAlter || request.kind == MigrationRequest::Kind::kCreateSlot)
+                    table->RequireLocalDdl("MIGRATE");
                 if (request.kind == MigrationRequest::Kind::kCreateSlot) {
                     // Checked before any outcome is recorded, a conditional no-op included.
                     if (request.slot_owner) RequireValidFeedSlotOwner(*request.slot_owner);
@@ -287,6 +290,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir / relative), std::move(after)});
         };
         std::optional<Users> next_users;
+        std::shared_ptr<const CommitOwnerContext> creation_admission;
         if (no_op) {
             // Conditional DDL already holds: only the named ledger append is
             // journaled. Existing table identity is still validated on replay.
@@ -303,17 +307,20 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             journal.directory_action = MigrationDirectoryAction::kCreate;
             journal.operation_name = OperationName(request.table);
             journal.table_id = NewStoreId();
+            RequireUnusedEpoch(journal.table_id);
             staging = StagingDir() / journal.operation_name;
             EnsureDirectoryPathExists(StagingDir(), true);
             if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("migration stage already exists");
             staging_owned = true;
             StoreManifest manifest{.features = TableScopedFeatures(root->features), .geometry = definition.geometry, .store_id = journal.table_id,
                                    .options = EncodeTableOptions(definition.options), .schema = block_schema,
-                                   .chunk_schema = geometry.chunk_schema()};
+                                   .chunk_schema = geometry.chunk_schema(), .commit_owner = root->commit_owner};
             if (!ChunkCoordinateIndex::InitializeEmpty(staging, geometry, journal.table_id))
                 throw std::runtime_error("coordinate inventory appeared in migration staging");
             const auto bytes = SerializeStoreManifest(manifest);
             if (!PublishNewFile(StoreManifestPath(staging), bytes)) throw std::runtime_error("migration stage manifest already exists");
+            if (commit_owner_context_)
+                creation_admission = commit_owner_context_->ForStagedTable(journal.operation_name, journal.table_id);
             SyncDirectoryPath(StagingDir());
             journal.files.push_back({"tables/" + request.table + "/" + std::string(kStoreManifestFileName), std::nullopt, bytes});
             journal.files.push_back({"tables/" + request.table + "/" + std::string(kChunkIndexFileName),
@@ -468,7 +475,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
         version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
         if (user_lock.owns_lock()) user_lock.unlock();
         if (!no_op && request.kind == MigrationRequest::Kind::kCreate) {
-            auto opened = OpenStore(request.table, TablesDir() / request.table, definition.geometry, kAllGeometryFields, definition.options);
+            auto opened = OpenStore(request.table, TablesDir() / request.table, definition.geometry, kAllGeometryFields,
+                definition.options, std::move(creation_admission));
             auto geometry = opened->geometry();
             auto created = std::shared_ptr<Table>(new Table(request.table, TablesDir() / request.table, journal.table_id,
                 std::move(geometry), definition.options, std::move(opened), config_.feed_buffer_bytes, migration_health_, config_.feed_linger));
@@ -577,6 +585,9 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
     for (const auto& step : request.then) steps.push_back(&step);
     RequireMigrationUnit(steps);
     const bool grants_only = std::all_of(steps.begin(), steps.end(), [](const auto* step) { return step->kind == Kind::kGrant; });
+    const bool requires_local_ddl = std::any_of(steps.begin(), steps.end(), [](const auto* step) {
+        return step->kind == Kind::kAlter || step->kind == Kind::kCreateSlot;
+    });
     const bool creates = request.kind == Kind::kCreate;
     if (!feature_metadata_gate_.lock_shared(request.cancelled)) throw std::runtime_error("migration cancelled");
     std::shared_lock feature_metadata(feature_metadata_gate_, std::adopt_lock);
@@ -738,7 +749,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     prepared_create.table_id = NewStoreId();
                     staged_manifest = StoreManifest{.features = TableScopedFeatures(initial_root->features), .geometry = definition.geometry,
                         .store_id = prepared_create.table_id, .options = EncodeTableOptions(definition.options),
-                        .schema = block_schema, .chunk_schema = geometry.chunk_schema()};
+                        .schema = block_schema, .chunk_schema = geometry.chunk_schema(), .commit_owner = initial_root->commit_owner};
                     next_options = definition.options;
                     for (std::size_t i = 1U; i < steps.size(); ++i) {
                         const auto& step = *steps[i];
@@ -782,6 +793,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             if (table) {
                 if (operations.owns_lock()) operations.unlock();
                 ddl = std::unique_lock(table->ddl_mutex_);
+                if (requires_local_ddl) table->RequireLocalDdl("MIGRATE");
                 previous = table->Info().options;
                 next_options = previous;
                 if (request.kind == Kind::kAlter && request.add_check) {
@@ -860,6 +872,12 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
         const bool created = creates && !table;
         if (table_admitted && Find(request.table) != table)
             throw TableNotFoundError("table '" + request.table + "' was replaced during migration admission");
+        std::shared_ptr<const CommitOwnerContext> creation_admission;
+        if (created) {
+            RequireUnusedEpoch(prepared_create.table_id);
+            if (commit_owner_context_)
+                creation_admission = commit_owner_context_->ForStagedTable(prepared_create.operation_name, prepared_create.table_id);
+        }
         auto records = ReadMigrationRecords(config_.data_dir);
         auto root = ReadDataDirManifest(config_.data_dir);
         if (!root) throw std::runtime_error("data directory manifest disappeared");
@@ -1042,7 +1060,8 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
         version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
         if (user_lock.owns_lock()) user_lock.unlock();
         if (created) {
-            auto opened = OpenStore(request.table, TablesDir() / request.table, manifest.geometry, 0U, next_options);
+            auto opened = OpenStore(request.table, TablesDir() / request.table, manifest.geometry, 0U, next_options,
+                std::move(creation_admission));
             auto geometry = opened->geometry();
             auto table_created = std::shared_ptr<Table>(new Table(request.table, TablesDir() / request.table, journal.table_id,
                 std::move(geometry), next_options, std::move(opened), config_.feed_buffer_bytes, migration_health_, config_.feed_linger));

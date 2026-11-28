@@ -154,6 +154,8 @@ void Check(const std::filesystem::path& root, const Operation& operation, const 
             assert(info.schema.version == 2U && info.schema.columns.size() == 2U && info.schema.columns[1].name == "a");
             const auto image = ReadStoreManifest(root / "tables" / "realm");
             assert(image && image->store_id == table->store_id() && image->schema == info.schema);
+            const auto catalog = ReadDataDirManifest(root);
+            assert(catalog && catalog->commit_owner && image->commit_owner == catalog->commit_owner);
         }
         return;
     }
