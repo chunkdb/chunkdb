@@ -254,15 +254,17 @@ Unsigned values may exceed signed int64 and use big numbers; decode values and m
 
 ## WATCH and durable slots
 
-WATCH replies with a map containing `epoch` and `revision`, and starts after that position.
-Epoch is the 32-hex-digit table identity.
+WATCH replies with a map containing `epoch` and `revision` for its starting position.
+The 32-hex-digit epoch identifies the table for a table watch and the catalog for WATCH CATALOG.
 The following list notation describes push elements, rather than literal wire bytes:
 
 - `[change, epoch, revision, commit_time_ms, user, schema_version, blocks, tag, txn, chunk_changes]`, with each block `[x, y, before, after]` or `[x, y, z, before, after]`.
 - `[schema, {epoch, revision, schema_version, dims, columns, chunk_columns}]`, using DESCRIBE column maps.
 - `[resync, epoch, revision, parent_epoch, fork_revision]`, requesting consumer state reconstruction.
 - `[progress, epoch, revision]`, marking a sender-drained cut during idle or filtered periods.
-- `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, from WATCH CATALOG, with a catalog epoch and revision; each event is a map of `kind`, `action`, `name`, `table` and `data`, see [WATCH CATALOG](reference/FEED.md#watch-catalog).
+- `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, from WATCH CATALOG [AFTER epoch revision], with an event map of `kind`, `action`, `name`, `table` and `data` for each visible change.
+
+When no catalog change is pending for a watch, `progress` can advance it past one or more invisible revisions, as described in [WATCH CATALOG](reference/FEED.md#watch-catalog).
 
 Current change frames reserve `tag=null` and `txn=null`; a schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
 Resync lineage fields are null when no parent lineage is recorded.
@@ -277,6 +279,7 @@ Only UNWATCH, WATCH AREA, and ACK on a slot watch are accepted while streaming; 
 WATCH AREA replaces the areas of a table watch without SLOT and replies `{epoch, revision}` after the pushes sent with the old areas, including buffered CHUNKS pushes.
 Later pushes carry changes after that revision in the new areas, as described in [feed statements](reference/FEED.md#returns).
 If the watch needs to resync while draining the old areas, the reply precedes the resync.
+On a catalog or slot watch, WATCH AREA returns INVALID_ARGUMENT and leaves the stream open.
 Lines sent after WATCH before its reply are read by the stream the same way.
 UNWATCH replies OK after the last push, then ordinary statements resume. An ordinary subscription is removed and its configured linger policy takes effect before OK.
 ACK has no success reply and cannot exceed the last fully sent change, progress push or accepted start position.

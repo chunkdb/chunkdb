@@ -352,7 +352,7 @@ struct ReloadTls {};
 // Answers +PONG: for health checks.
 struct Ping {};
 struct Watch {
-    // WATCH CATALOG: the catalog, not a table; every other field is empty.
+    // WATCH CATALOG [AFTER epoch revision] sets `catalog` and optionally `after`.
     // WATCH AREA ...: `table` is empty and only `areas` is given; it replaces
     // the areas of the watch open on the connection.
     bool catalog = false;

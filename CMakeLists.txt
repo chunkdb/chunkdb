@@ -92,6 +92,7 @@ add_library(chunkdb_core STATIC
     src/feed_protocol.cpp
     src/change_feed.cpp
     src/catalog_feed.cpp
+    src/catalog_revision.cpp
     src/feed_slot_records.cpp
     src/feed_slots.cpp
     src/slot_watch.cpp
@@ -681,6 +682,11 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     add_test(NAME migrations_crash COMMAND chunkdb_migrations_crash_test)
     set_tests_properties(migrations_crash PROPERTIES TIMEOUT 600)
+
+    add_executable(chunkdb_catalog_revision_crash_test tests/catalog_revision_crash_tests.cpp)
+    target_link_libraries(chunkdb_catalog_revision_crash_test PRIVATE chunkdb_core)
+    add_test(NAME catalog_revision_crash COMMAND chunkdb_catalog_revision_crash_test)
+    set_tests_properties(catalog_revision_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_migrations_engine_test tests/migrations_engine_tests.cpp)
     target_link_libraries(chunkdb_migrations_engine_test PRIVATE chunkdb_core)
@@ -1385,6 +1391,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_concurrency_test
         chunkdb_docs_check_test
         chunkdb_replication_apply_test
+        chunkdb_catalog_revision_crash_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test)
@@ -1573,6 +1580,7 @@ if(CHUNKDB_BUILD_TESTS)
         version_clock_crash
         restore_table_crash
         replication_apply_crash
+        catalog_revision_crash
     )
 
     if(TARGET chunkdb_server_tls_error_queue_test)

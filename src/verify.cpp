@@ -23,6 +23,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "catalog_revision.hpp"
 #include "feature_flags.hpp"
 #include "feature_activation_records.hpp"
 #include "feed_archive.hpp"
@@ -1213,6 +1214,16 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
             name == chunkdb::kTableSwapPendingFileName ||
             name.rfind(".chunkdb.lock", 0) == 0) {
+            continue;
+        }
+        if (name == chunkdb::kCatalogRevisionFileName) {
+            ++counters->checked;
+            try {
+                (void)chunkdb::DecodeCatalogRevision(chunkdb::LoadFile(entry.path()));
+            } catch (const std::exception& error) {
+                // The next catalog statement or catalog watch replaces it with a new epoch.
+                Report(counters, false, "catalog_revision_invalid", entry.path(), error.what());
+            }
             continue;
         }
         if (name == chunkdb::kUsersFileName) {
