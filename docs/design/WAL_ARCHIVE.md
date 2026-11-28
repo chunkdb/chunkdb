@@ -1,8 +1,7 @@
-# WAL archive, streamed backup and point-in-time restore: design
+# WAL archive and point-in-time restore: design
 
-A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound (#149).
-`chunkdb_restore <backup> <target> --archive <path> --until-time ms | --until-revision n` restores a full backup and rolls it forward with the archive to a point in time.
-`BACKUP STREAM [TABLES a, b]` sends a backup over the connection instead of writing it under `--backup-dir`.
+This is a proposal for continuous WAL archiving and point-in-time restore (#149). The archiver, its flags and SHOW STATUS fields, and the restore options below are unimplemented.
+The server supports full-catalog streamed backups today. See [BACKUP STREAM](../PROTOCOL.md#backup-stream) for its command and wire reply.
 The [backup design](BACKUP_DESIGN.md) defines cuts, pins and publication; [Feed slots and archives](../STORAGE_FORMAT.md#feed-slots-and-archives) defines segments and base descriptors.
 
 ## Terms
@@ -75,15 +74,9 @@ A table dropped before n restores to its last seal point, and the output says so
 Rebinding then gives the table a new epoch with lineage (old epoch, n) and a clock above n, as a restore at cut n; the output lists each table's epoch and n.
 Once cross-table groups exist, a time cut lowers a table's n below any group member whose other members fall outside their tables' n, until no group is split.
 
-## BACKUP STREAM
+## Backup scope
 
-`BACKUP STREAM [TABLES a, b]` needs BACKUP, no `--backup-dir`, and the backup guard (BUSY while another backup runs); without TABLES it cuts every table.
-It pins and validates into `.chunkdb.backups/` as BACKUP TO does, then replies with a map of `tables` (name, epoch, revision), `files` and `bytes`.
-Pushes follow: per file `[backup_file, path, length]`, then `[backup_data, bytes]` of at most 1 MiB each, then `[backup_file_end, crc32]`; last `[backup_end, record]`, the `chunkdb.backup` bytes.
-A failure ends the stream with `[backup_failed, error]`; after either push ordinary statements resume.
-Any statement sent during the stream receives PROTOCOL and closes the connection, as during WATCH; a disconnect, CANCEL or shutdown stops the backup and removes its staging.
-The output deadline applies to each push; a slow receiver holds the pins, whose hard links keep replaced files on disk.
-The receiver writes the guard first, each file with its length and CRC checked, syncs them, writes `chunkdb.backup` last and removes the guard; the result verifies and restores like BACKUP TO's, and chunk-cli `chunk backup` receives it.
+BACKUP STREAM sends the complete catalog as a single backup stream container. Selecting a subset with a TABLES clause is a proposal. The shipped command and recovery workflow are documented in [Back up and restore data](../BACKUP.md).
 
 ## Crash points
 
@@ -95,12 +88,10 @@ The receiver writes the guard first, each file with its length and CRC checked, 
 - After the record, before staged removal: the next pass ships them again as equal and lists them again; a record may repeat a file.
 - During retention: the record is gone first; its files are removed by a later pass as unlisted segments.
 - During restore: only its guarded temporary directory exists, as today.
-- During BACKUP STREAM: the server removes its staging at the next start; the receiver's target keeps its guard.
 
 ## Checks
 
 Crash tests stop the archiver at each point above, including between shipping the record and replacing `chain`, and check that a restart ships again, the chain has no fork and the archive still restores.
 A restore test writes, backs up, then writes with ALTER, collection, transactions, CREATE and DROP TABLE, and compares a restore at each seal point and at chosen times with the acknowledged state.
 Damage tests remove a listed segment, break a chunk chain, restart without archiving, fork a chain, and start the archive after the backup.
-Stream tests cover rights, BUSY, TABLES, disconnect, CANCEL, a statement during the stream and a receiver that restores.
 The archive is off by default; a bench scenario with `--archive-dir` measures writes with archiving on.

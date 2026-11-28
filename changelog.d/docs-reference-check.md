@@ -1,1 +1,2 @@
 - Align the server guides and CQL references with the shipped grammar, limits, rights, replies, and recovery behavior. (#151)
+- Correct the runtime, storage design, and benchmark documentation. Clarify current catalog resume, multi-area slots, and Windows swaps, and identify the proposed index integration, replication sender, and WAL archiving. (#353)

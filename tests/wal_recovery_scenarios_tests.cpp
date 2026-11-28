@@ -78,13 +78,6 @@ std::string ReadBytes(const std::filesystem::path& path) {
     return out;
 }
 
-// ---- v4 frame builders -----------------------------------------------------
-//
-// The production writer only ever emits well-formed frames, so the format-v2
-// replay guards (frame header CRC, record CRC over byte_offset || data_size ||
-// body, frame trailer CRC, torn-frame handling, and the legacy record stream)
-// are exercised against hand-built byte streams.
-
 void SetEnvVar(const char* key, const char* value) {
 #ifdef _WIN32
     const int rc = _putenv_s(key, value);

@@ -537,8 +537,8 @@ class TableCatalog {
     friend struct CatalogTxnTestAccess;
     friend struct ExpiryTestAccess;
   public:
-    // Opens (a writer creates when new) the data directory and every table
-    // in it; a writer that finds no table creates `default`.
+    // Opens the data directory and its existing tables. A writer initializes
+    // a new directory with an empty catalog.
     explicit TableCatalog(CatalogConfig config);
     ~TableCatalog();
 
