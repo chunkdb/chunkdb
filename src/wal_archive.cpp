@@ -888,12 +888,9 @@ WalArchiver::CatalogCapture WalArchiver::CaptureCatalog(std::stop_token cancel) 
         for (const auto& [name, fence] : catalog_.fenced_) {
             auto& entry = capture.tables.emplace_back().entry;
             entry.name = name;
-            // A failed rename can fence both names. Attach the epoch to
-            // its old name when that name is still fenced and list the
-            // other fence with no known epoch or position.
-            if (fence.table && (name == fence.table->name() || !catalog_.fenced_.contains(fence.table->name())) &&
-                epochs.insert(fence.table->store_id()).second)
-                entry.epoch = fence.table->store_id();
+            // The catalog reserves the epoch under its fenced name, which
+            // can differ from the old Table object after a swap or rename.
+            if (fence.epoch && epochs.insert(*fence.epoch).second) entry.epoch = *fence.epoch;
             entry.state = WalArchiveTableState::kFenced;
             entry.reason = fence.reason;
         }

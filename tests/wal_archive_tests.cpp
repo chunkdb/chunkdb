@@ -538,6 +538,15 @@ void RestoreTableCreatedAfterBackupWithOwner() {
     const auto seal = Records(archive, manifest->data_dir_id).back();
     const auto* entry = Entry(seal, later->store_id());
     assert(entry && entry->state == WalArchiveTableState::kSealed);
+    const auto stream = root / "backup.ckstream";
+    AtomicWrite(stream, {'C', 'K', 'S', 'T'}, true, true);
+    try {
+        (void)RestoreArchiveSeal(stream, target, archive, seal.captured_ms);
+        assert(false);
+    } catch (const std::invalid_argument& error) {
+        assert(std::string_view(error.what()).find("directory backup from BACKUP TO") != std::string_view::npos);
+    }
+    assert(!std::filesystem::exists(target));
     assert(RestoreArchiveSeal(backup, target, archive, seal.captured_ms).empty());
 
     TableCatalog restored(Config(target));
@@ -701,6 +710,55 @@ void ArchiveShowStatus() {
         std::to_string(status->last_seal_ms) + "\r\n$5\r\nerror\r\n_\r\n$12\r\nstaged_bytes\r\n:0\r\n" +
         "$6\r\ntables\r\n*1\r\n%2\r\n$4\r\nname\r\n$7\r\ndefault\r\n$8\r\nrevision\r\n:" +
         std::to_string(Completed(*table)) + "\r\n"));
+}
+
+void ArchiveUsesCatalogFenceEpoch() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-rename");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive";
+    TableCatalog catalog(ArchiveConfig(data, archive));
+    AwaitFirstPass(catalog);
+    const auto table = CreateDefault(catalog);
+    Write(*table, 0, 0, 1U);
+    catalog.RunArchivePass();
+    const auto revision = Completed(*table);
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_RENAME_TABLE_SYNC_FAIL_ONCE", "1");
+        Throws([&] { catalog.RenameTable("default", "renamed", nullptr); });
+    }
+    assert(catalog.Fence("default") && catalog.Fence("renamed"));
+    catalog.RunArchivePass();
+    const auto seal = Records(archive, ReadDataDirManifest(data)->data_dir_id).back();
+    const auto* known = Entry(seal, table->store_id());
+    assert(known && known->name == "renamed" && known->state == WalArchiveTableState::kFenced &&
+        known->revision == revision && !known->manifest.empty());
+    const auto other = std::find_if(seal.tables.begin(), seal.tables.end(),
+        [](const auto& entry) { return entry.name == "default"; });
+    assert(other != seal.tables.end() && other->state == WalArchiveTableState::kFenced &&
+        other->epoch == StoreId{} && !other->revision);
+}
+
+void FollowerSealHasNoLocalTimeBound() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-follower");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive";
+    TableCatalog catalog(ArchiveConfig(data, archive));
+    AwaitFirstPass(catalog);
+    const auto local = CreateDefault(catalog);
+    const auto follower = catalog.Create("follower", [&] {
+        return TableDefinition{.geometry = local->geometry().config(), .options = catalog.default_options(),
+            .schema = std::nullopt, .follower_epoch = NewStoreId()};
+    });
+    {
+        const auto lease = follower->Acquire();
+        assert(lease && lease->store().ApplyReplicatedProgress(5U));
+    }
+    catalog.RunArchivePass();
+    const auto seal = Records(archive, ReadDataDirManifest(data)->data_dir_id).back();
+    const auto* entry = Entry(seal, follower->store_id());
+    const auto* ordinary = Entry(seal, local->store_id());
+    assert(entry && entry->state == WalArchiveTableState::kSealed && entry->revision == 5U && entry->time_bound_ms == 0U);
+    assert(ordinary && ordinary->state == WalArchiveTableState::kSealed && ordinary->time_bound_ms != 0U);
 }
 
 void PendingGrantStopsArchiveAndWrites() {
@@ -953,6 +1011,8 @@ int main() {
     BusyTableLeavesHealthySeals();
     FencedTableLeavesHealthySealsAndRetention();
     ArchiveShowStatus();
+    ArchiveUsesCatalogFenceEpoch();
+    FollowerSealHasNoLocalTimeBound();
     PendingGrantStopsArchiveAndWrites();
     ChainAndTimeBound();
     Retention();

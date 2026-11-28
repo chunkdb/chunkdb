@@ -519,6 +519,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         RecoverConditionalRollbackIntents();
         RecoverTransactionIntents();
         InitializeCoordinateIndex();
+        StartFollowerClock();
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
             config.wal_archive && access_mode_ == AccessMode::kReadWrite);
@@ -619,6 +620,7 @@ void ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
     }
     store_id_ = manifest->store_id;
     lineage_ = manifest->lineage;
+    follower_base_ = manifest->follower;
     features_ = manifest->features;
 }
 

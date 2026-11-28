@@ -1,6 +1,7 @@
 #include "chunkdb/server_bench.hpp"
 #include "chunkdb/bench_build.hpp"
 #include "server_bench_geometry.hpp"
+#include "server_bench_cpu.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +43,7 @@
 #include "scram.hpp"
 #include "user_registry.hpp"
 #include "sectioned_chunk_form.hpp"
+#include "server_bench_system.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -53,6 +55,8 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/time.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <poll.h>
 #include <unistd.h>
 #endif
@@ -71,6 +75,47 @@ constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 using SocketHandle = int;
 constexpr SocketHandle kInvalidSocket = -1;
 #endif
+
+#ifdef _WIN32
+double FileTimeSeconds(const FILETIME& value) {
+    return static_cast<double>((static_cast<std::uint64_t>(value.dwHighDateTime) << 32U) | value.dwLowDateTime) / 1e7;
+}
+#endif
+// CPU seconds the calling thread has used, if the counter is available.
+std::optional<double> ThreadCpuSeconds() {
+#ifdef _WIN32
+    FILETIME creation{}, exited{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &creation, &exited, &kernel, &user)) return std::nullopt;
+    return FileTimeSeconds(kernel) + FileTimeSeconds(user);
+#else
+    timespec now{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) return std::nullopt;
+    return static_cast<double>(now.tv_sec) + static_cast<double>(now.tv_nsec) / 1e9;
+#endif
+}
+// CPU seconds and context switches of this process so far; switches stay 0 on Windows.
+struct ProcessUsage {
+    std::optional<double> cpu_s{};
+    std::optional<std::uint64_t> switches{};
+};
+ProcessUsage SampleProcessUsage() {
+#ifdef _WIN32
+    FILETIME creation{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exited, &kernel, &user)) return {};
+    return {.cpu_s = FileTimeSeconds(kernel) + FileTimeSeconds(user)};
+#else
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) != 0) return {};
+    const auto seconds = [](const timeval& value) { return static_cast<double>(value.tv_sec) + static_cast<double>(value.tv_usec) / 1e6; };
+    return {seconds(usage.ru_utime) + seconds(usage.ru_stime),
+        static_cast<std::uint64_t>(usage.ru_nvcsw) + static_cast<std::uint64_t>(usage.ru_nivcsw)};
+#endif
+}
+
+void RecordProcessUsage(ScenarioResult& result, const ProcessUsage& start, const ProcessUsage& end) {
+    result.cpu_s = detail::CpuCounterDelta(start.cpu_s, end.cpu_s);
+    result.context_switches = detail::CpuCounterDelta(start.switches, end.switches);
+}
 
 constexpr std::array<double, 8> kPercentiles{
     50.0,
@@ -853,6 +898,7 @@ class WatchingClient {
                     if (value.type == '+' && value.text == "OK") {
                         if (stop_deadline_.load(std::memory_order_acquire) == 0)
                             throw std::runtime_error("unsolicited UNWATCH completion");
+                        if (args_.report_cpu) cpu_s_ = ThreadCpuSeconds().value_or(0.0);
                         return;
                     }
                     std::uint64_t read;
@@ -906,6 +952,7 @@ class WatchingClient {
     void Finish(ScenarioResult* result) {
         reader_.join();
         if (error_) std::rethrow_exception(error_);
+        if (args_.report_cpu) result->watch_cpu_s += cpu_s_;
         result->watch_bytes += client_.consumed_bytes() - initial_bytes_;
         result->watch_changes += changes_; result->watch_progress += progress_; result->watch_chunks += chunks_; result->watch_other += other_;
         result->watch_duration_s = std::max(result->watch_duration_s, std::chrono::duration<double>(Clock::now() - start_).count());
@@ -1030,6 +1077,7 @@ class WatchingClient {
     Clock::time_point advanced_{};
     Clock::time_point last_push_{};
     double slot_create_ms_ = 0.0;
+    double cpu_s_ = 0.0;
     // Only the reader writes the acknowledged revision; send_mutex_ orders ACK with UNWATCH.
     std::uint64_t acknowledged_ = 0;
     std::mutex send_mutex_;
@@ -1655,10 +1703,16 @@ struct ThreadWork {
     return active;
 }
 
+void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string, std::string>>& stats) {
+    out << "System:";
+    for (const auto& [name, value] : stats) out << " " << name << "=" << value;
+}
+
 [[nodiscard]] ScenarioResult RunScenario(
     Scenario scenario,
     const Args& args,
-    const GeometryInfo& geometry) {
+    const GeometryInfo& geometry,
+    const SystemWindow::EngineStats& engine_stats) {
     const auto payload = ScenarioPayloadInfo(scenario, geometry);
     const auto work_split = BuildWorkSplit(args.requests, args.clients);
     if (IsGridScenario(scenario)) {
@@ -1698,7 +1752,11 @@ struct ThreadWork {
     std::size_t logged_in = 0;
     bool measured_done = false;
     std::atomic<std::size_t> failed_logins{0};
+    double client_cpu_s = 0.0;
 
+    std::optional<SystemWindow> system_window;
+    if (args.system_stats) system_window.emplace(engine_stats);
+    const auto usage_start = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
     const auto start = Clock::now();
     std::vector<std::thread> workers;
     workers.reserve(work_split.size());
@@ -1708,6 +1766,7 @@ struct ThreadWork {
             continue;
         }
         workers.emplace_back([&, work]() {
+            const auto cpu_start = args.report_cpu ? ThreadCpuSeconds() : std::nullopt;
             try {
                 Client client(args.host, args.port, args.io_timeout_ms);
                 Hello(client, args);
@@ -1794,6 +1853,7 @@ struct ThreadWork {
                 while (!pending.empty()) {
                     consume_one();
                 }
+                const double cpu_s = args.report_cpu ? detail::CpuCounterDelta(cpu_start, ThreadCpuSeconds()) : 0.0;
 
                 {
                     std::lock_guard lock(latencies_mutex);
@@ -1801,6 +1861,7 @@ struct ThreadWork {
                     returned_area_chunks += local_area_chunks;
                     response_bytes += local_response_bytes;
                     metadata_envelopes += local_metadata_envelopes;
+                    if (args.report_cpu) client_cpu_s += cpu_s;
                     if (local_write_frontier) write_frontier = std::max(write_frontier.value_or(0U), *local_write_frontier);
                     for (std::size_t i = 0; i < request_mix.size(); ++i) request_mix[i] += local_mix[i];
                     latencies_ms.insert(
@@ -1856,19 +1917,27 @@ struct ThreadWork {
         }
     }
     const auto end = Clock::now();
-    for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
+    const auto usage_end = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
     {
         std::lock_guard lock(login_mutex);
         measured_done = true;
     }
     login_changed.notify_all();
+    auto system_stats = system_window ? system_window->Finish() : std::vector<std::pair<std::string, std::string>>{};
+    for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
     for (auto& client : failing) client.join();
     if (!failing.empty() && !failed.load(std::memory_order_acquire)) AwaitLoginAfterBan(args);
 
     if (failed.load(std::memory_order_acquire)) {
-        throw std::runtime_error(
-            "scenario=" + std::string(ScenarioName(scenario)) +
-            " failed: " + (first_error.empty() ? std::string("unknown error") : first_error));
+        auto message = "scenario=" + std::string(ScenarioName(scenario)) +
+            " failed: " + (first_error.empty() ? std::string("unknown error") : first_error);
+        if (!system_stats.empty()) {
+            std::ostringstream details;
+            details << '\n';
+            WriteSystemStats(details, system_stats);
+            message += details.str();
+        }
+        throw std::runtime_error(message);
     }
     if (latencies_ms.size() != args.requests) {
         throw std::runtime_error(
@@ -1887,6 +1956,10 @@ struct ThreadWork {
     result.response_bytes = response_bytes;
     result.metadata_envelopes = metadata_envelopes;
     result.failed_logins = failed_logins.load();
+    if (args.report_cpu) {
+        RecordProcessUsage(result, usage_start, usage_end);
+        result.client_cpu_s = client_cpu_s;
+    }
     result.blocks_per_request = static_cast<double>(completed_blocks) / result.completed_requests;
     for (std::size_t i = 0; i < request_mix.size(); ++i) result.request_mix.emplace_back(kRequestNames[i], request_mix[i]);
     result.duration_s = std::chrono::duration<double>(end - start).count();
@@ -1908,6 +1981,15 @@ struct ThreadWork {
     result.percentiles_ms.reserve(kPercentiles.size());
     for (const double p : kPercentiles) {
         result.percentiles_ms.push_back({p, PercentileFromSorted(latencies_ms, p)});
+    }
+    if (system_window) {
+        // Requests of 100 ms or more and their total time.
+        const auto slow = std::lower_bound(latencies_ms.begin(), latencies_ms.end(), 100.0);
+        system_stats.emplace_back("requests_over_100ms", std::to_string(latencies_ms.end() - slow));
+        std::ostringstream slow_s;
+        slow_s << std::fixed << std::setprecision(6) << std::accumulate(slow, latencies_ms.end(), 0.0) / 1000.0;
+        system_stats.emplace_back("requests_over_100ms_s", slow_s.str());
+        result.system_stats = std::move(system_stats);
     }
     result.payload_bytes = payload.bytes;
     result.payload_label = payload.label;
@@ -1982,6 +2064,8 @@ bool TakeoverTerminal(std::string_view line) {
     latencies.reserve(args.requests);
     ScenarioResult result; result.name = "takeover"; result.max_in_flight = 1;
     result.payload_label = "ownership_cycles (connect+HELLO+WATCH TAKEOVER+old closure), ACKs=0";
+    const auto usage_start = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
+    const auto cpu_start = args.report_cpu ? ThreadCpuSeconds() : std::nullopt;
     const auto start = Clock::now();
     for (std::size_t i = 0; i < args.requests; ++i) {
         const auto cycle_start = Clock::now();
@@ -2022,6 +2106,11 @@ bool TakeoverTerminal(std::string_view line) {
         latencies.push_back(std::chrono::duration<double, std::milli>(Clock::now() - cycle_start).count());
     }
     const auto end = Clock::now();
+    if (args.report_cpu) {
+        const auto cpu_end = ThreadCpuSeconds();
+        RecordProcessUsage(result, usage_start, SampleProcessUsage());
+        result.client_cpu_s = detail::CpuCounterDelta(cpu_start, cpu_end);
+    }
     owner->SendLine("UNWATCH");
     const auto cleanup_deadline = Clock::now() + std::chrono::milliseconds(args.io_timeout_ms);
     const std::atomic<Clock::duration::rep> cleanup_read_deadline{cleanup_deadline.time_since_epoch().count()};
@@ -2212,6 +2301,9 @@ std::string UsageText() {
         << "                                   Combined chunk payload must fit in 64 MiB.\n"
         << "  --failed-logins <N>              report-only: N clients log in with a wrong password\n"
         << "                                   beside the measured clients; requires --user\n"
+        << "  --system-stats                   report-only: process and machine counters of each window\n"
+        << "                                   except takeover, plus engine counters and close time in spawn mode\n"
+        << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
         << "                                   idle until it ends; an external server's\n"
         << "                                   --idle-connection-timeout-ms must outlast the run\n"
@@ -2380,6 +2472,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.failed_logins = ParsePositiveSize(require_value("--failed-logins"), "--failed-logins");
             continue;
         }
+        if (arg == "--system-stats") {
+            args.system_stats = true;
+            continue;
+        }
         if (arg == "--idle-connections") {
             args.idle_connections = ParsePositiveSize(require_value("--idle-connections"), "--idle-connections");
             continue;
@@ -2414,6 +2510,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--log-level") {
             args.log_level = ParseLogLevel(require_value("--log-level"));
+            continue;
+        }
+        if (arg == "--report-cpu") {
+            args.report_cpu = true;
             continue;
         }
         if (arg == "--output") {
@@ -2496,6 +2596,7 @@ BenchmarkReport Run(const Args& requested) {
     report.watch_delivery = args.watch_delivery;
     report.watch_table = args.watch_table;
     report.failed_login_clients = args.failed_logins;
+    report.report_cpu = args.report_cpu;
     report.idle_connections = args.idle_connections;
     if (!args.watch_table.empty()) {
         report.watch = args.watch_table;
@@ -2503,6 +2604,16 @@ BenchmarkReport Run(const Args& requested) {
         if (args.watch_slots) report.watch += ":slots";
     }
 
+    // The spawned server's table, for the engine counters of --system-stats.
+    TableCatalog* stats_catalog = nullptr;
+    const SystemWindow::EngineStats engine_stats = [&]() -> std::optional<StoreRuntimeStats> {
+        if (stats_catalog == nullptr) return std::nullopt;
+        const auto table = stats_catalog->Find("default");
+        if (!table) return std::nullopt;
+        const auto lease = table->Acquire();
+        if (!lease) return std::nullopt;
+        return lease->store().RuntimeStats();
+    };
     auto run_against_endpoint = [&]() {
         const GeometryInfo geometry = LoadGeometryInfo(args);
         report.chunk_width_blocks = geometry.chunk_width_blocks;
@@ -2512,7 +2623,7 @@ BenchmarkReport Run(const Args& requested) {
         report.results.reserve(args.tests.size());
         for (const Scenario scenario : args.tests) {
             report.results.push_back(scenario == Scenario::kTakeover
-                ? RunTakeover(args) : RunScenario(scenario, args, geometry));
+                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats));
         }
     };
 
@@ -2597,9 +2708,12 @@ BenchmarkReport Run(const Args& requested) {
         report.spawned_server = true;
         report.chunk_lock_mode = chunkdb::ChunkLockModeName();
         report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
+        stats_catalog = catalog.get();
         report.archive_dir = args.archive_dir;
         run_against_endpoint();
 
+        stats_catalog = nullptr;
+        const auto close_started = Clock::now();
         server->Stop();
         if (server_thread.joinable()) {
             server_thread.join();
@@ -2607,6 +2721,7 @@ BenchmarkReport Run(const Args& requested) {
         server.reset();
         engine.reset();
         catalog.reset();
+        if (args.system_stats) report.server_close_s = std::chrono::duration<double>(Clock::now() - close_started).count();
         RemoveDataDirForBenchmark(data_dir);
         return report;
     } catch (...) {
@@ -2669,6 +2784,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                          << " watch_mode=" << report.watch_mode
                          << (report.watch_delivery == "measure" ? " watch_delivery=measure" : "") << "\n";
     if (report.failed_login_clients != 0U) out << "report_only failed_login_clients=" << report.failed_login_clients << "\n";
+    if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
 
     for (const auto& result : report.results) {
@@ -2700,6 +2816,13 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                     << result.ownership_cycles / result.duration_s << " latency_unit=ownership_cycle ACKs=0\n";
         }
         if (report.failed_login_clients != 0U) out << "Failed logins: " << result.failed_logins << "\n";
+        if (!result.system_stats.empty()) {
+            WriteSystemStats(out, result.system_stats);
+            out << "\n";
+        }
+        if (report.report_cpu)
+            out << "CPU: process_s=" << result.cpu_s << " clients_s=" << result.client_cpu_s << " watchers_s=" << result.watch_cpu_s
+                << " context_switches=" << result.context_switches << "\n";
         out << "Throughput (req/s): " << std::fixed << std::setprecision(2) << result.throughput_req_s << "\n";
         out << "Blocks: " << result.completed_blocks << "  Blocks/request: " << result.blocks_per_request
             << "  Blocks/s: " << result.throughput_blocks_s << "  Mix:";
@@ -2754,6 +2877,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         << JsonEscape(report.watch_mode) << "\""
         << (report.watch_delivery == "measure" ? ",\"watch_delivery\":\"measure\"" : "") << "},";
     if (report.failed_login_clients != 0U) out << "\"failed_login_clients\":" << report.failed_login_clients << ",";
+    if (report.server_close_s) out << "\"server_close_s\":" << std::fixed << std::setprecision(6) << *report.server_close_s << ",";
     if (report.idle_connections != 0U) out << "\"idle_connections\":" << report.idle_connections << ",";
     out << "\"results\":[";
     for (std::size_t i = 0; i < report.results.size(); ++i) {
@@ -2771,6 +2895,15 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         out << "\"throughput_blocks_s\":" << r.throughput_blocks_s << ",";
         out << "\"returned_area_chunks\":" << r.returned_area_chunks << ",";
         if (report.failed_login_clients != 0U) out << "\"failed_logins\":" << r.failed_logins << ",";
+        if (!r.system_stats.empty()) {
+            out << "\"system\":{";
+            for (std::size_t k = 0; k < r.system_stats.size(); ++k)
+                out << (k ? "," : "") << "\"" << JsonEscape(r.system_stats[k].first) << "\":" << r.system_stats[k].second;
+            out << "},";
+        }
+        if (report.report_cpu)
+            out << "\"cpu_s\":" << r.cpu_s << ",\"client_cpu_s\":" << r.client_cpu_s << ",\"watch_cpu_s\":" << r.watch_cpu_s
+                << ",\"context_switches\":" << r.context_switches << ",";
         if (descriptive || r.ownership_cycles != 0U) {
             out << "\"response_bytes\":" << r.response_bytes << ",\"metadata_envelopes\":" << r.metadata_envelopes
                 << ",\"watch_bytes\":" << r.watch_bytes << ",\"watch_changes\":" << r.watch_changes

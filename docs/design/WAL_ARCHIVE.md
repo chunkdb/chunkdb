@@ -1,8 +1,8 @@
 # WAL archive, streamed backup and point-in-time restore: design
 
 A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound (#149).
-`chunkdb_restore <backup> <target> --archive <path> --seal-ms <capture-ms>` rolls a full backup forward to a chosen seal.
-The design also describes future selection by arbitrary time or revision and streamed backup.
+`chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal.
+The design also describes future selection by arbitrary time or revision.
 The [backup design](BACKUP_DESIGN.md) defines cuts, pins and publication; [Feed slots and archives](../STORAGE_FORMAT.md#feed-slots-and-archives) defines segments and base descriptors.
 
 ## Terms
@@ -22,7 +22,7 @@ A table needs the `feed_slots` feature, which new tables have; a writer refuses 
 
 One archiver thread serves the server and runs a pass at start, every `--archive-interval-ms` (60000) and at clean shutdown. Per table, under a shared catalog lease:
 
-1. Issue B from the table's commit-time counter, which never decreases.
+1. Issue B from the table's commit-time counter, which never decreases. Set B to zero on a follower because APPLY takes the commit time from the primary.
 2. Sample S as backup does: next revision minus one, then wait until every in-flight producer bound at or below S clears. Every revision above S is reserved after the sample; a write that takes its commit time after its reservation takes one at or above B. A conditional or expression write takes its time first, for NOW() and its condition, so one in flight across the sample can carry a revision above S with a time below B.
 3. Flush and sync the staged WAL batches up to S, as a slot synchronization does.
 4. Checkpoint every chunk whose live WAL holds a frame at or below S; each such frame is now in a sealed segment.
@@ -68,7 +68,7 @@ A backup created after k's capture time rolls forward; an older one cannot, and 
 ## Point-in-time restore
 
 The restore reads the archive from a local path; with `--archive-command`, fetch the destination first.
-`chunkdb_restore <backup> <target> --archive <path> --seal-ms <capture-ms>` restores each sealed table to its revision in the selected seal.
+`chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` restores each sealed table to its revision in the selected seal.
 Restore reports and omits a busy, fenced or otherwise unsealed table because the selected seal cannot certify its state at that cut; the message gives its last position when known and the fence reason when present.
 Healthy tables still restore normally, and `chunkdb_verify --archive <path>` checks the stored records and referenced file inventory.
 Selection by an arbitrary time or revision is separate from restoring to an exact seal and is described below for future work.
@@ -89,13 +89,9 @@ Once cross-table groups exist, a time cut lowers a table's n below any group mem
 
 ## BACKUP STREAM
 
-`BACKUP STREAM [TABLES a, b]` needs BACKUP, no `--backup-dir`, and the backup guard (BUSY while another backup runs); without TABLES it cuts every table.
-It pins and validates into `.chunkdb.backups/` as BACKUP TO does, then replies with a map of `tables` (name, epoch, revision), `files` and `bytes`.
-Pushes follow: per file `[backup_file, path, length]`, then `[backup_data, bytes]` of at most 1 MiB each, then `[backup_file_end, crc32]`; last `[backup_end, record]`, the `chunkdb.backup` bytes.
-A failure ends the stream with `[backup_failed, error]`; after either push ordinary statements resume.
-Any statement sent during the stream receives PROTOCOL and closes the connection, as during WATCH; a disconnect, CANCEL or shutdown stops the backup and removes its staging.
-The output deadline applies to each push; a slow receiver holds the pins, whose hard links keep replaced files on disk.
-The receiver writes the guard first, each file with its length and CRC checked, syncs them, writes `chunkdb.backup` last and removes the guard; the result verifies and restores like BACKUP TO's, and chunk-cli `chunk backup` receives it.
+BACKUP STREAM sends a full backup as a container, which ordinary offline restore accepts.
+See the [backup stream protocol](../PROTOCOL.md#backup-stream) and [backup instructions](../BACKUP.md#download-a-backup).
+Archive roll-forward takes a BACKUP TO directory.
 
 ## Crash points
 
@@ -107,7 +103,6 @@ The receiver writes the guard first, each file with its length and CRC checked, 
 - After the record, before staged removal: the next pass ships them again as equal and lists them again; a record may repeat a file.
 - During retention: the record is gone first; its remaining files are listed by no record and never read.
 - During restore: only its guarded temporary directory exists, as today.
-- During BACKUP STREAM: the server removes its staging at the next start; the receiver's target keeps its guard.
 
 ## Checks
 

@@ -3,7 +3,9 @@
 #include "backup.hpp"
 
 int main(int argc, char** argv) {
-    const auto usage = "Usage: chunkdb_restore <backup> <data-dir> [--archive <path> --seal-ms <capture-ms>]\n";
+    const auto usage =
+        "Usage: chunkdb_restore <backup-directory-or-stream> <data-dir>\n"
+        "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>\n";
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << usage;
         return 0;

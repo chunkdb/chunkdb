@@ -131,7 +131,9 @@ CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `
 | `var_max_chunk_bytes` | Encoded text and bytes per chunk; default 1048576 bytes. |
 | `feed_buffer_bytes` | Live feed history and output; default 67108864 bytes. |
 | `slot_max_bytes` | Retained history per durable slot; default 1073741824 bytes. |
+| `follower` | CREATE TABLE only. Takes the primary table's epoch as 32 hex digits and requires REPLICATION and the `feed_slots` table feature. The table takes writes through [APPLY](FEED.md#apply). |
 
+On a directory where the feature is disabled, an administrator can run `ENABLE FEATURE 'feed_slots'` before creating a follower.
 Feed and slot limits must be positive.
 Unset limits inherit server defaults each time the table opens; explicit table values persist across restarts.
 DESCRIBE reports effective limits; changing another option preserves whether a limit inherits.
@@ -144,7 +146,7 @@ See [Server flags](../SERVER_FLAGS.md#persisted-table-options) for option defaul
 - SWAP TABLES: `OK` once each name serves the other table.
 - RENAME TO: `OK` once the new name serves the table.
 - SHOW TABLES: accessible table names, fenced tables included.
-- DESCRIBE: schema version, column definitions, geometry, options, table epoch, completed revision, dimensions, and chunk columns; a table with checks adds `checks`, a list of maps with `name` and `expression`; a fenced table adds `fenced` with its reason.
+- DESCRIBE: schema version, column definitions, geometry, options, table epoch, completed revision, dimensions, and chunk columns; a table with checks adds `checks`, a list of maps with `name` and `expression`; a fenced table adds `fenced` with its reason; a follower table adds `follower: true` to `options`.
 - SHOW STATUS: `version`, the `server_version` HELLO reports, `uptime_ms` since the server started, `read_only`, `directory` features, `tables`, `fenced`, and `activation_pending`; each `tables` entry has `name`, `state`, `reason`, `enabled`, `compat`, `ro_compat`, and `incompat`, and each `fenced` entry has `name` and `reason`. With `--archive-dir` or `--archive-command` it also has `archive`: `mode` (`dir` or `command`), `last_seal_ms`, the capture time of the last seal record, `error`, null after a pass that succeeded, `staged_bytes`, the bytes waiting in the data directory to be shipped, and `tables`, each with `name` and `revision`, its seal point in the last record.
 
 The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.
@@ -172,8 +174,13 @@ The `chunk_columns` list uses the same column-description maps as `columns`.
 | CHECK_FAILED | A write leaves a block for which a check is false, or ADD CHECK finds a stored one: `block (x, y) fails CHECK name (condition)`, with `check=name`. | Change the values, or drop the check. |
 | INVALID_ARGUMENT | A check names an unknown column, is not a condition, or uses parameters, chunk columns, NOW() or EXISTS; DROP COLUMN or ALTER COLUMN TYPE ... USING names a column a check reads. | Correct the condition, or drop the check first. |
 | TABLE_EXISTS | RENAME TO names a table that exists, or a directory under `tables/` that no table of this server uses. | Use another name, or DROP TABLE that table first. |
-| INTERNAL | SWAP TABLES on Windows or a file system without an atomic directory exchange; both tables keep their names. | Swap on Linux or macOS, or restore under the live name after DROP TABLE. |
+| INVALID_ARGUMENT | SWAP TABLES on Windows without the exclusive writer lock. | Open the catalog as a single writer. |
+| INTERNAL | The file system on Linux or macOS refuses an atomic directory exchange. | Run the swap on a file system that supports directory exchange. |
+| INTERNAL | A Windows swap could not finish and both names are fenced. | Run RECOVER TABLE for both names, or restart the writer. |
 | CONFLICT | An active transaction sees a schema change. | Retry from BEGIN. |
+| INVALID_ARGUMENT `reason=follower` | A write, a column or check change, COMPACT TOMBSTONES, CREATE SLOT, or a migration that alters the follower or creates a slot on it. | Change the primary and apply its data changes through [APPLY](FEED.md#apply). |
+| INVALID_ARGUMENT `reason=epoch_in_use` | CREATE TABLE ... WITH follower names the epoch of a table of this server. | Create the follower on another server. |
+| INVALID_ARGUMENT `reason=feature_disabled feature=feed_slots` | CREATE TABLE ... WITH follower requires the `feed_slots` table feature. | Run `ENABLE FEATURE 'feed_slots'`. |
 
 ## Notes
 
@@ -197,13 +204,14 @@ DROP TABLE deletes its data, durable slots, and table-specific grants.
 It waits for a running backup to pin its tables and save their grants, so a backup holds the table with its grants or neither.
 Use [Migrations](MIGRATIONS.md) to record repeatable schema changes.
 
-SWAP TABLES exchanges two tables' names in one atomic step; data, epochs, lineage and durable slots stay with their tables, and grants stay with the names.
+SWAP TABLES exchanges two tables' names. Data, epochs, lineage and durable slots stay with their tables, and grants stay with the names.
 It waits for running statements and backups on both tables and makes their acknowledged writes durable first.
-CANCEL, KILL CONNECTION or a statement timeout stops it only before the exchange, and both tables then keep their names.
+CANCEL, KILL CONNECTION or a statement timeout can stop it before it commits to the exchange, and both tables then keep their names.
 Open transactions on either table answer CONFLICT, and watches of either table end with INTERNAL `watched table was swapped; watch it again`.
 A consumer that watches the name again sees another epoch, so it resumes by [lineage](../CHANGE_FEED.md) or rebuilds.
 Each slot of either table is then reached by another name, so its next watch without AFTER starts with resync.
-A failure after the exchange fences the names it leaves unserved until RECOVER TABLE.
+On Windows, a writer restart finishes an interrupted swap recorded on disk before serving either name.
+If a swap fails and fences both names, RECOVER TABLE on either name finishes any pending swap and opens that name. Recover the other name separately or restart the writer.
 
 RENAME TO gives a table a new name in one atomic step; data, epoch, lineage and durable slots stay with the table, and the grants on its name move to the new name; prefix and `*` grants stay as they are.
 A user with grants on both names keeps the higher right; the old name keeps no grants and is free for a new table.
@@ -278,7 +286,8 @@ A `frozen` table is fenced and has a slot that is not lost: its store failed clo
 Its protected snapshot refuses unhealthy serving state instead of guessing whether activation completed.
 `ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
 
-New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, and `commit_groups`.
+New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, and `messages`.
+`catalog_revision` keeps the [catalog revision](FEED.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits; only ENABLE FEATURE adds one, and it refuses any other feature while the directory lacks `feature_activation`.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.

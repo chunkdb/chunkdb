@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -11,10 +12,10 @@
 #include <sstream>
 #include <system_error>
 
+#include "archive_base_format.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunk_file_header.hpp"
-#include "feed_archive.hpp"
 #include "file_permissions.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "feature_flags.hpp"
@@ -64,9 +65,14 @@ ChunkCoord Coordinate(const std::filesystem::path& path, const Geometry& geometr
         throw std::runtime_error("invalid restored chunk name");
     return coord;
 }
-std::vector<std::uint8_t> RecoverWal(const std::filesystem::path& path, const Geometry& geometry,
+struct RecoveredWal {
+    std::uint64_t bytes = 0U;
+    std::uint64_t latest = 0U;
+};
+
+RecoveredWal RecoverWal(const std::filesystem::path& path, const Geometry& geometry,
     ChunkCoord coord, const StoreId& epoch, FeatureFlags features, const ChunkCoordinateIndex& retained,
-    std::uint64_t* latest = nullptr) {
+    const std::function<void()>& check_cancelled, bool allow_missing = false) {
     std::vector<std::uint8_t> payload(geometry.ChunkPayloadBytes(), 0U), presence(ChunkPresenceBitmapBytes(geometry), 0U);
     ChunkVars vars; std::uint64_t revision = 0U, schema = 0U, time = 0U;
     std::shared_ptr<const ChunkColumnState> chunk_columns;
@@ -82,20 +88,31 @@ std::vector<std::uint8_t> RecoverWal(const std::filesystem::path& path, const Ge
     if (boundary)
         (void)ApplyRetainedEmptyBase(geometry, *boundary, revision, time, schema,
             payload, presence, vars, chunk_columns);
-    if (latest) {
-        *latest = revision;
-        if (!std::filesystem::exists(path)) return {};
-    }
-    auto bytes = LoadFile(path);
-    const auto replay = ReplayWal(bytes, geometry, coord, epoch, features, revision, schema,
-        &payload, &presence, &vars, nullptr, &chunk_columns, time,
+    if (allow_missing && !std::filesystem::exists(path)) return {.bytes = 0U, .latest = revision};
+    SharedFileInput input(path);
+    if (!input) throw std::runtime_error("cannot open restored WAL");
+    const auto size = std::filesystem::file_size(path);
+    const auto replay = ReplayWalStream(input, size, geometry, coord, epoch, features, revision, schema,
+        &payload, &presence, &vars, nullptr, &chunk_columns, check_cancelled, time,
         boundary ? std::optional{WalKnownIdentity{boundary->revision, boundary->commit_time_ms}} : std::nullopt);
-    if (replay.torn_creation) return {};
+    if (replay.torn_creation) return {.bytes = 0U, .latest = revision};
     if (!replay.replayable || (replay.tail_truncated_or_corrupt && !replay.stopped_at_crash_tail) || !replay.vars_problem.empty())
         throw std::runtime_error("restored WAL is damaged: " + path.string());
-    if (latest) *latest = std::max(revision, replay.revision);
-    if (replay.tail_truncated_or_corrupt) bytes.resize(replay.valid_end);
-    return bytes;
+    return {.bytes = replay.tail_truncated_or_corrupt ? replay.valid_end : size,
+        .latest = std::max(revision, replay.revision)};
+}
+
+void CopyWalPrefix(std::istream& input, std::uint64_t remaining, const AtomicFileSink& sink,
+    const std::function<void()>& check_cancelled = {}) {
+    std::array<std::uint8_t, 65536U> block{};
+    while (remaining != 0U) {
+        if (check_cancelled) check_cancelled();
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, block.size()));
+        input.read(reinterpret_cast<char*>(block.data()), static_cast<std::streamsize>(count));
+        if (!input) throw std::runtime_error("restored WAL shortened during copy");
+        sink(std::span(block).first(count));
+        remaining -= count;
+    }
 }
 
 class SinkBuffer final : public std::streambuf {
@@ -186,15 +203,23 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
         if (!chunk_file(relative) || relative.extension() != ".wal") continue;
         const auto path = directory / relative;
         const auto coord = Coordinate(relative, geometry);
-        auto bytes = RecoverWal(path, geometry, coord, old_epoch, manifest.features, retained);
-        if (bytes.empty()) {
+        const auto size = RecoverWal(path, geometry, coord, old_epoch, manifest.features, retained, check_cancelled).bytes;
+        if (size == 0U) {
             std::filesystem::remove(path);
             if (backup_detail::DirectoryEntries(path.parent_path()) == backup_detail::DirectoryEntries{})
                 std::filesystem::remove(path.parent_path());
         } else {
-            bytes = RewriteWalStoreId(std::move(bytes), coord, old_epoch, new_epoch,
-                manifest.features, geometry.dims());
-            AtomicWrite(path, bytes, true, true);
+            AtomicWriteStream(path, [&](const AtomicFileSink& sink) {
+                SharedFileInput input(path);
+                if (!input) throw std::runtime_error("cannot reopen restored WAL");
+                std::vector<std::uint8_t> header(ChunkWalHeaderBytes(geometry.dims()));
+                if (size < header.size()) throw std::runtime_error("restored WAL is shorter than its header");
+                input.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+                if (!input) throw std::runtime_error("cannot read restored WAL header");
+                const auto remaining = size - header.size();
+                sink(RewriteWalStoreId(std::move(header), coord, old_epoch, new_epoch, manifest.features, geometry.dims()));
+                CopyWalPrefix(input, remaining, sink, check_cancelled);
+            }, true, true);
         }
     }
     for (const auto& relative : files) {
@@ -202,7 +227,9 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
         if (!chunk_file(relative)) continue;
         const auto path = directory / relative;
         if (relative.extension() == ".chk") {
-            auto bytes = RewriteChunkImageStoreId(LoadFile(path), geometry, Coordinate(relative, geometry), old_epoch, new_epoch, manifest.features);
+            const auto coord = Coordinate(relative, geometry);
+            auto bytes = RewriteChunkImageStoreId(LoadChunkImageFile(path, geometry, coord, old_epoch, manifest.features),
+                geometry, coord, old_epoch, new_epoch, manifest.features);
             AtomicWrite(path, bytes, true, true);
         }
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_FILE_ONCE");
@@ -231,6 +258,8 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     if (owner) manifest.features.incompat |= kFeatureCommitGroups;
     else manifest.features.incompat &= ~kFeatureCommitGroups;
     manifest.lineage = TableLineage{old_epoch, cut.revision};
+    // A new epoch is no copy of a primary: the restored table takes writes.
+    manifest.follower.reset();
     AtomicWrite(StoreManifestPath(directory), SerializeStoreManifest(manifest), true, true);
     Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE");
     return new_epoch;
@@ -339,6 +368,8 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
     const bool new_table = !std::filesystem::exists(copy);
     if (new_table) {
         if (manifest.lineage) throw std::runtime_error("archive table '" + table.name + "' needs a backup of its restored epoch");
+        if (manifest.follower.value_or(0U) != 0U)
+            throw std::runtime_error("archive follower '" + table.name + "' needs a backup of its base revision");
         EnsureDirectoryPathExists(copy, true);
         if (!ChunkCoordinateIndex::InitializeEmpty(copy, geometry, table.epoch))
             throw std::runtime_error("restore table coordinate inventory already exists");
@@ -368,11 +399,16 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
     for (auto& [coord, segments] : chunks) {
         std::sort(segments.begin(), segments.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
         const auto wal = ChunkWalPath(copy, geometry, coord);
-        std::uint64_t latest = 0U;
-        const auto base = RecoverWal(wal, geometry, coord, table.epoch, manifest.features, retained, &latest);
+        const auto base = RecoverWal(wal, geometry, coord, table.epoch, manifest.features, retained, {}, /*allow_missing=*/true);
+        auto latest = base.latest;
         AtomicWriteStream(wal, [&](const AtomicFileSink& sink) {
-            if (base.empty()) sink(BuildWalHeader(coord, table.epoch, manifest.features, geometry.dims()));
-            else sink(base);
+            if (base.bytes == 0U) {
+                sink(BuildWalHeader(coord, table.epoch, manifest.features, geometry.dims()));
+            } else {
+                SharedFileInput input(wal);
+                if (!input) throw std::runtime_error("cannot reopen restored WAL");
+                CopyWalPrefix(input, base.bytes, sink);
+            }
             bool first_segment = true;
             for (const auto& segment : segments) {
                 const auto descriptor_name = ArchiveBaseFileName(coord, geometry.dims(), segment.first);
@@ -419,6 +455,11 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
 std::vector<std::string> RestoreBackupImpl(const std::filesystem::path& source, const std::filesystem::path& destination,
     const std::filesystem::path& archive, std::uint64_t captured_ms) {
     RequireBackupTarget(source, destination);
+    if (std::filesystem::is_regular_file(source)) {
+        if (!archive.empty()) throw std::invalid_argument("archive restore requires a directory backup from BACKUP TO");
+        RestoreBackupStream(source, destination);
+        return {};
+    }
 #ifdef _WIN32
     const auto backup = CanonicalBackupPath(source);
 #else

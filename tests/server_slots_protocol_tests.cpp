@@ -738,6 +738,21 @@ void Lifecycle(bool tls) {
     assert(writer->Command("SHOW SLOTS ON t").items.empty());
 }
 
+// A DROP SLOT step of a migration of several steps ends the claim of a
+// watch that holds the slot, so the name can be created and watched again.
+void UnitDropsClaimedSlot(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    const auto table = harness.catalog->Find("t");
+    auto old = SlotWatch::Create(table, "consumer", {}); old->Activate();
+    const auto applied = writer->Command("MIGRATE 'drop_unit' ALTER TABLE t ADD COLUMN extra u8 NULL; DROP SLOT 'consumer' ON t");
+    assert(applied.type == '+' && applied.value == "applied");
+    assert(writer->Command("SHOW SLOTS ON t").items.empty() && harness.catalog->Find("t") == table);
+    writer->Ok("CREATE SLOT 'consumer' ON t");
+    auto fresh = SlotWatch::Create(table, "consumer", {}); fresh->Activate();
+    fresh->Unwatch();
+}
+
 void ConditionalObjects(bool tls) {
     Harness harness(tls, true);
     auto admin = harness.Connect();
@@ -3116,6 +3131,7 @@ int main(int argc, char** argv) {
         run("many-subscribers", ManySubscribers);
         run("WATCH-AREA-buffered-CHUNKS", WatchAreaAfterBufferedChunks);
         run("WATCH-AREA-reply-resync", WatchAreaReplySurvivesResync);
+        run("migration-unit-drop-slot", UnitDropsClaimedSlot);
         std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " slot protocol groups passed\n";
     }
     if (total == 0U) { std::cerr << "no matching test group\n"; return 2; }

@@ -134,8 +134,10 @@ std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive() {
     // The bound is issued from the counter writes take their commit times
     // from, before the cut is sampled: a write that reserves its revision
     // after the sample and then takes its time takes one at or above it.
-    std::uint64_t time_bound = UnixMillisNow();
-    {
+    // APPLY supplies the primary's commit time, so a follower has no local bound.
+    std::uint64_t time_bound = 0U;
+    if (!follower()) {
+        time_bound = UnixMillisNow();
         std::uint64_t last = last_commit_time_ms_.load(std::memory_order_relaxed);
         while (!last_commit_time_ms_.compare_exchange_weak(
             last, std::max(time_bound, last), std::memory_order_seq_cst, std::memory_order_relaxed)) {
@@ -175,6 +177,11 @@ std::size_t ChunkStore::StageForArchive(const std::filesystem::path& directory) 
 std::optional<std::string_view> ChunkStore::SlotWriteUser() const noexcept {
     if (!feed_slots_active_.load(std::memory_order_acquire)) return std::nullopt;
     return CurrentWriteUser();
+}
+const FeedMessage* ChunkStore::WriteMessage() const {
+    const auto* message = CurrentWriteMessage();
+    if (message != nullptr) RequireFeature(features_, *FindFeature("messages"));
+    return message;
 }
 
 FeedArchiveReader FeedSlotTestAccess::CompletedPrefix(Table& table, std::string_view name, FeedPosition after) {

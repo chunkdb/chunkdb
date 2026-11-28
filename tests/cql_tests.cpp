@@ -163,6 +163,11 @@ void TestChunkModelScan() {
     assert(compact.table == "t" && compact.before == std::numeric_limits<std::uint64_t>::max());
     assert(Get<cql::CompactTombstones>("COMPACT TOMBSTONES t BEFORE 0").before == 0U);
     assert(Get<cql::ShowTableStats>("SHOW TABLE STATS t").table == "t");
+    assert(Get<cql::Apply>("APPLY $1", 1U).push.index == 1U);
+    assert(cql::Parse("apply $1").parameters == 1U);
+    ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
+    ExpectError("APPLY $1 $2", "expected the end of the statement");
+    ExpectError("MIGRATE 'apply' APPLY $1", "one schema statement");
     ExpectError("COMPACT TOMBSTONES t BEFORE -1", "a revision must be between 0");
     ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1", "one schema statement");
 }
@@ -648,6 +653,10 @@ void TestWatch() {
     assert(catalog.catalog && catalog.table.empty() && !catalog.slot && catalog.areas.empty());
     assert(Get<cql::Watch>("watch catalog").catalog && !Get<cql::Watch>("WATCH world").catalog);
     ExpectError("WATCH CATALOG SLOT 's'", "expected the end of the statement");
+    const auto resume = Get<cql::Watch>("WATCH CATALOG AFTER 1234567890abcdefABCDEF0123456789 7");
+    assert(resume.catalog && resume.after->epoch[0] == 0x12 && resume.after->revision == 7U);
+    ExpectError("WATCH CATALOG AFTER abc 1", "32 hex digits");
+    ExpectError("WATCH CATALOG AFTER 00000000000000000000000000000000 1 SLOT 's'", "expected the end of the statement");
     assert(Get<cql::Watch>("WATCH world ACK TIMEOUT 18446744073709551615 SLOT 's'").ack_timeout_ms == UINT64_MAX);
     assert(Get<cql::Watch>("WATCH world TAKEOVER SLOT 's'").takeover);
     assert(Get<cql::Watch>("WATCH world SLOT 's' TAKEOVER ACK TIMEOUT 10").takeover);
@@ -949,6 +958,38 @@ void TestBlockReturning() {
     ExpectError("SET BLOCK 0 0 IN t a = 1 RETURNING * IF a > 1", "expected the end of the statement, got 'IF'");
 }
 
+// PUBLISH 'channel' payload ends SET BLOCK, DELETE BLOCK and SET CHUNK
+// (docs/design/MESSAGES.md); a write without it parses as before.
+void TestPublish() {
+    assert(!Get<cql::SetBlock>("SET BLOCK 0 0 IN t a = 1").publish);
+    const auto plain = Get<cql::SetBlock>("SET BLOCK 0 0 IN t a = 1 PUBLISH 'orders.paid' 'order 7'");
+    assert(!plain.expressions && plain.values.size() == 1U && plain.publish->channel == "orders.paid");
+    assert(std::get<cql::Text>(plain.publish->payload).value == "order 7");
+    const auto computed = Get<cql::SetBlock>("SET BLOCK 0 0 IN t a = a + 1 IF a > 0 RETURNING NEW a publish '_q' $1", 1);
+    assert(computed.expressions->condition && computed.returning && computed.publish->channel == "_q");
+    assert(std::get<cql::Parameter>(computed.publish->payload).index == 1U);
+    const auto removed = Get<cql::DeleteBlock>("DELETE BLOCK 0 0 FROM t IF VERSION 2 PUBLISH 'gone' x'00ff'");
+    assert(removed.if_version == 2U);
+    assert((std::get<cql::Bytes>(removed.publish->payload).value == std::vector<std::uint8_t>{0x00U, 0xffU}));
+    const auto chunk = Get<cql::SetChunk>("SET CHUNK 0 0 IN t $1 IF ABSENT PUBLISH 'chunks' $2", 2);
+    assert(chunk.if_absent && chunk.state.index == 1U && std::get<cql::Parameter>(chunk.publish->payload).index == 2U);
+    const auto meta = Get<cql::SetChunk>("SET CHUNK 0 0 IN t META status = 3 PUBLISH 'chunks' ''");
+    assert(meta.metadata && std::get<cql::Text>(meta.publish->payload).value.empty());
+    // A message as long as the bound parses.
+    assert(Get<cql::SetBlock>("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c' '" + std::string(chunkdb::kMaxFeedMessageBytes, 'm') + "'").publish);
+
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH orders 'x'", "expected a quoted channel name");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'Orders' 'x'", "channel names must match");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH '1st' 'x'", "channel names must match");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH '" + std::string(64, 'c') + "' 'x'", "channel names must match");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c' 1", "a message is text, bytes or a parameter");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c' NULL", "a message is text, bytes or a parameter");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c'", "expected a value");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c' '" + std::string(chunkdb::kMaxFeedMessageBytes + 1U, 'm') + "'", "a message has at most 16384 bytes");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c' 'x' RETURNING *", "expected the end of the statement, got 'RETURNING'");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c' 'x' PUBLISH 'd' 'y'", "expected the end of the statement, got 'PUBLISH'");
+}
+
 }  // namespace
 
 void TestHelloOptions() {
@@ -963,6 +1004,39 @@ void TestHelloOptions() {
         try { (void)ParseHello(line); } catch (const ParseError&) { rejected = true; }
         assert(rejected);
     }
+}
+
+void TestMigrationSteps() {
+    // Steps separated by `;` are one migration; the text keeps every step.
+    const std::string text = "ALTER TABLE t ADD COLUMN a u8 NULL;ALTER TABLE t ADD CHECK (a < 9) ;  CREATE SLOT 's' ON t COLUMNS (a)";
+    const auto migration = Get<cql::Migrate>("MIGRATE 'steps' " + text + "  ");
+    assert(migration.text == text && migration.then.size() == 2U);
+    assert(std::get<cql::AlterTable>(migration.statement).table == "t");
+    assert(std::holds_alternative<cql::AddCheck>(std::get<cql::AlterTable>(migration.then[0]).change));
+    assert(std::get<cql::CreateSlot>(migration.then[1]).name == "s");
+    assert(Get<cql::Migrate>("MIGRATE 'one' DROP TABLE t").then.empty());
+    const auto steps = cql::ParseMigrationSteps(text);
+    assert(steps.size() == 3U && std::holds_alternative<cql::CreateSlot>(steps[2]));
+    assert(cql::ParseMigrationSteps("DROP TABLE t").size() == 1U);
+    ExpectError("MIGRATE 's' DROP TABLE t;", "a MIGRATE step is empty");
+    ExpectError("MIGRATE 's' DROP TABLE t; ; DROP TABLE u", "column 27: a MIGRATE step is empty");
+    ExpectError("MIGRATE 's' DROP TABLE t; MIGRATE 'u' DROP TABLE u", "column 27: MIGRATE cannot contain another MIGRATE");
+    ExpectError("MIGRATE 's' DROP TABLE t; SET BLOCK 0 0 IN t a=1", "each MIGRATE step is one schema statement");
+    ExpectError("MIGRATE 's' DROP TABLE t; ALTER TABLE t RENAME TO u", "MIGRATE cannot rename a table");
+    ExpectError("MIGRATE 's' DROP TABLE t DROP TABLE u; DROP TABLE v", "expected the end of the statement");
+    // A `;` inside a quoted value or a CHECK condition belongs to its step.
+    const auto quoted = Get<cql::Migrate>(
+        "MIGRATE 'quoted' ALTER TABLE t ADD COLUMN s text(8) DEFAULT 'a;b'; ALTER TABLE t ADD CHECK (s <> 'x;y')");
+    assert(quoted.then.size() == 1U);
+    const auto& added = std::get<cql::AddColumn>(std::get<cql::AlterTable>(quoted.statement).change);
+    assert(added.column.default_value == cql::Literal(cql::Text{.value = "a;b"}));
+    assert(std::get<cql::AddCheck>(std::get<cql::AlterTable>(quoted.then[0]).change).check.expression == "s <> 'x;y'");
+    // `;` separates steps of MIGRATE only.
+    ExpectError("DROP TABLE t; DROP TABLE u", "column 13: unexpected ';'");
+    std::string many = "MIGRATE 'many' DROP TABLE t0";
+    for (std::size_t i = 1U; i < cql::kMaxMigrationSteps; ++i) many += "; DROP TABLE t" + std::to_string(i);
+    assert(Get<cql::Migrate>(many).then.size() == cql::kMaxMigrationSteps - 1U);
+    ExpectError(many + "; DROP TABLE extra", "a migration has at most 64 steps");
 }
 
 int main() {
@@ -1002,5 +1076,7 @@ int main() {
     TestBackup();
     TestChecks();
     TestErrors();
+    TestMigrationSteps();
+    TestPublish();
     return 0;
 }
