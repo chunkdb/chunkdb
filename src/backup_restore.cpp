@@ -12,6 +12,7 @@
 #include <system_error>
 
 #include "checkpoint.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunk_file_header.hpp"
 #include "feed_archive.hpp"
 #include "file_permissions.hpp"
@@ -19,6 +20,7 @@
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "verify.hpp"
 #include "migrations_records.hpp"
 #include "wal_replay.hpp"
@@ -162,7 +164,8 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
 }
 } // namespace
 StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
-    const std::vector<std::filesystem::path>& files, const BackupCancel& cancelled) {
+    const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
+    const BackupCancel& cancelled) {
     const auto check_cancelled = [&] { if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled"); };
     auto manifest = *ReadStoreManifest(directory);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
@@ -222,6 +225,11 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     // belongs to the backed-up table, not to this one.
     manifest.schema = WithoutPendingNarrowing(manifest.schema);
     manifest.store_id = new_epoch;
+    // The table joins the destination directory's owner. Only INACTIVE
+    // owners exist in this build, so no grouped artifact refers to the old one.
+    manifest.commit_owner = owner;
+    if (owner) manifest.features.incompat |= kFeatureCommitGroups;
+    else manifest.features.incompat &= ~kFeatureCommitGroups;
     manifest.lineage = TableLineage{old_epoch, cut.revision};
     AtomicWrite(StoreManifestPath(directory), SerializeStoreManifest(manifest), true, true);
     Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE");
@@ -324,8 +332,12 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
     if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
         throw std::runtime_error("archive restore requires table_lineage for '" + table.name + "'");
+    const auto cut = *table.revision;
+    if (cut == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("restore fork revision has no successor");
     Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
-    if (!std::filesystem::exists(copy)) {
+    const bool new_table = !std::filesystem::exists(copy);
+    if (new_table) {
         if (manifest.lineage) throw std::runtime_error("archive table '" + table.name + "' needs a backup of its restored epoch");
         EnsureDirectoryPathExists(copy, true);
         if (!ChunkCoordinateIndex::InitializeEmpty(copy, geometry, table.epoch))
@@ -350,7 +362,7 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
         }
         const auto segment = ParseWalArchiveSegmentName(name, geometry.dims());
         if (!segment) throw std::runtime_error("invalid archived WAL name " + name);
-        if (segment->last > base_cut && segment->first <= *table.revision)
+        if (segment->last > base_cut && segment->first <= cut)
             chunks[segment->coord].push_back({&file, segment->first, segment->last});
     }
     for (auto& [coord, segments] : chunks) {
@@ -383,7 +395,7 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
                     [&](const FeedFrameInfo& frame, std::span<const std::uint8_t> raw) {
                         if (frame.revision <= base_cut && frame.revision > latest)
                             throw std::runtime_error("backup is missing a frame at its cut: " + segment.file->name);
-                        if (frame.revision <= base_cut || frame.revision > *table.revision) return;
+                        if (frame.revision <= base_cut || frame.revision > cut) return;
                         if (frame.revision <= latest) throw std::runtime_error("overlapping WAL archive segments: " + segment.file->name);
                         sink(raw);
                         latest = frame.revision;
@@ -394,6 +406,14 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
             }
         }, true, true);
     }
+    // Owner restore validates this staged inventory before rebinding epochs.
+    // It needs a checked ceiling above the rolled-forward cut.
+    const auto clock = copy / "chunkdb.version";
+    std::uint64_t ceiling = 0U;
+    if (!new_table && !TryParseVersionClockRecord(LoadFile(clock), &ceiling))
+        throw std::runtime_error("invalid backed-up revision clock for '" + table.name + "'");
+    if (ceiling <= cut)
+        AtomicWrite(clock, SerializeVersionClockRecord(cut + 1U), true, true);
 }
 
 std::vector<std::string> RestoreBackupImpl(const std::filesystem::path& source, const std::filesystem::path& destination,
@@ -489,7 +509,9 @@ std::vector<std::string> RestoreBackupImpl(const std::filesystem::path& source, 
             });
         }
         const auto migrations = ReadMigrationRecords(temporary);
-        directory_manifest.data_dir_id = NewStoreId();
+        if (directory_manifest.commit_owner)
+            directory_manifest = CommitOwnerBootstrap::RewriteInactiveRestore(temporary, record);
+        else directory_manifest.data_dir_id = NewStoreId();
         if (directory_manifest.data_dir_id == old_directory_id) throw std::runtime_error("restore generated an existing data-directory id");
         AtomicWrite(DataDirManifestPath(temporary), SerializeDataDirManifest(directory_manifest), true, true);
         if (std::filesystem::exists(temporary / kMigrationsFileName))
@@ -501,7 +523,7 @@ std::vector<std::string> RestoreBackupImpl(const std::filesystem::path& source, 
                 auto relative = file.relative_path.lexically_relative(prefix);
                 if (!relative.empty() && relative.begin()->string() != "..") files.push_back(std::move(relative));
             }
-            cut.epoch = RebindRestoredTable(temporary / prefix, cut, files);
+            cut.epoch = RebindRestoredTable(temporary / prefix, cut, files, directory_manifest.commit_owner);
         }
         std::erase_if(record.files, [&](const auto& file) { return !std::filesystem::exists(temporary / file.relative_path); });
         for (auto& file : record.files) file = InspectBackupFile(temporary, file.relative_path);
@@ -520,6 +542,17 @@ std::vector<std::string> RestoreBackupImpl(const std::filesystem::path& source, 
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE");
         CompleteBackupGuard(target, kRestoreIncompleteName, "RESTORE");
         // No cleanup or fallible callback follows the completion point.
+    } catch (const CommitOwnerRestoreOwnershipError&) {
+        // The detected replacement is not our private tree to clean up.
+        // Retain the guard/name and preserve the original ownership failure.
+        try {
+            LogMessage(LogLevel::kWarn, LogComponent::kStore,
+                "restore kept its private copy because the copy no longer admits its name",
+                {{"path", temporary.string()}});
+        } catch (const std::exception&) {
+            // The log line is best effort; the ownership failure is reported.
+        }
+        throw;
     } catch (const std::exception& failure) {
         if (!moved) {
             const auto error = RemoveBackupTemporaryTree(temporary);

@@ -518,6 +518,36 @@ void CheckRestoredHealthy(const std::filesystem::path& target, std::uint32_t val
     assert(lease && lease->store().GetBlockBits(0, 0) == Bits(value));
 }
 
+void RestoreTableCreatedAfterBackupWithOwner() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-restore-new-table");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive", backup = root / "backup", target = root / "restored";
+    TableCatalog catalog(ArchiveConfig(data, archive));
+    AwaitFirstPass(catalog);
+    const auto table = CreateDefault(catalog);
+    catalog.RunArchivePass();
+    const auto manifest = ReadDataDirManifest(data);
+    assert(manifest && manifest->commit_owner);
+    (void)catalog.BackupTo(backup, {});
+
+    const auto later = catalog.Create("later", table->geometry().config(), catalog.default_options());
+    Write(*later, 0, 0, 5U);
+    catalog.RunArchivePass();
+    const auto seal = Records(archive, manifest->data_dir_id).back();
+    const auto* entry = Entry(seal, later->store_id());
+    assert(entry && entry->state == WalArchiveTableState::kSealed);
+    assert(RestoreArchiveSeal(backup, target, archive, seal.captured_ms).empty());
+
+    TableCatalog restored(Config(target));
+    const auto restored_manifest = ReadDataDirManifest(target);
+    assert(restored_manifest && restored_manifest->commit_owner &&
+        restored_manifest->commit_owner->owner_id != manifest->commit_owner->owner_id);
+    const auto restored_later = restored.Find("later");
+    assert(restored_later && restored_later->store_id() != later->store_id());
+    const auto lease = restored_later->Acquire();
+    assert(lease && lease->store().GetBlockBits(0, 0) == Bits(5U));
+}
+
 void BusyTableLeavesHealthySeals() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-busy-table");
     const auto root = std::filesystem::canonical(temporary.path());
@@ -917,6 +947,7 @@ int main() {
     ChangedMetadata();
     ExistingArchiveFileMustMatch();
     RetrySyncsExistingArchiveFiles();
+    RestoreTableCreatedAfterBackupWithOwner();
     BusyTableLeavesHealthySeals();
     FencedTableLeavesHealthySealsAndRetention();
     ArchiveShowStatus();
