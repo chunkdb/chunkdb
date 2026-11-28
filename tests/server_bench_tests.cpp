@@ -24,6 +24,7 @@
 #include "chunkdb/server_bench.hpp"
 #include "listener_port_test_utils.hpp"
 #include "login_helpers.hpp"
+#include "secret_file.hpp"
 #include "sectioned_chunk_form.hpp"
 #include "server_bench_geometry.hpp"
 #include "server_bench_system.hpp"
@@ -415,8 +416,8 @@ void TestParseArgsUriPopulatesEndpointAndUser() {
 void TestParseArgsExplicitFlagsOverrideUri() {
     const auto password_file = TempDataDir("password");
     {
-        std::ofstream out(password_file);
-        out << "flag-password\n";
+        std::ofstream out(password_file, std::ios::binary);
+        out << "flag-password\r\nignored\r\n";
     }
     const auto args = chunkdb::server_bench::ParseArgs({
         "chunkdb_server_bench",
@@ -426,12 +427,38 @@ void TestParseArgsExplicitFlagsOverrideUri() {
         "--user", "flag_user",
         "--password-file", password_file.string(),
     });
-    std::filesystem::remove(password_file);
-
     assert(args.host == "127.0.0.1");
     assert(args.port == 4242);
     assert(args.user == "flag_user");
     assert(args.password == "flag-password");
+
+#ifndef _WIN32
+    using std::filesystem::perms;
+    std::filesystem::permissions(password_file, perms::owner_read | perms::owner_write | perms::group_read);
+    assert(chunkdb::ReadFirstLineSecret(password_file.string(), "password") == "flag-password");
+    bool refused_group_read = false;
+    try {
+        (void)chunkdb::ReadFirstLineSecret(password_file.string(), "password", true);
+    } catch (const std::invalid_argument& error) {
+        refused_group_read = std::string(error.what()).find("accessible by group or others") != std::string::npos;
+    }
+    assert(refused_group_read);
+    std::filesystem::permissions(password_file, perms::owner_read | perms::owner_write);
+    assert(chunkdb::ReadFirstLineSecret(password_file.string(), "password", true) == "flag-password");
+#endif
+
+    {
+        std::ofstream out(password_file, std::ios::binary);
+        out << "\r\nignored\r\n";
+    }
+    bool refused_empty = false;
+    try {
+        (void)chunkdb::server_bench::ParseArgs({"bench", "--password-file", password_file.string()});
+    } catch (const std::invalid_argument&) {
+        refused_empty = true;
+    }
+    assert(refused_empty);
+    std::filesystem::remove(password_file);
 
     // A password file that cannot be read is refused.
     bool threw = false;
@@ -444,6 +471,23 @@ void TestParseArgsExplicitFlagsOverrideUri() {
         threw = true;
     }
     assert(threw);
+}
+
+void TestNumericFlagsRejectSignsAndOverflow() {
+    using chunkdb::server_bench::ParseArgs;
+    for (const std::string flag : {"--keyspace", "--port", "--clients", "--seed"}) {
+        for (const std::string value : {"-1", "+1", " 1", "1x", "18446744073709551616"}) {
+            bool rejected = false;
+            try {
+                (void)ParseArgs({"bench", flag, value});
+            } catch (const std::invalid_argument& error) {
+                rejected = std::string(error.what()).find(flag) != std::string::npos;
+            }
+            assert(rejected);
+        }
+    }
+    assert(ParseArgs({"bench", "--seed", "0"}).seed == 0U);
+    assert(ParseArgs({"bench", "--port", "65535"}).port == 65535U);
 }
 
 void TestParseArgsChunksUriRejected() {
@@ -537,6 +581,7 @@ void TestOutputContainsPercentilesAndJsonFields() {
     assert(human.find("requested_clients=") != std::string::npos);
     assert(human.find("active_clients=") != std::string::npos);
     assert(human.find("io_timeout_ms=5000") != std::string::npos);
+    assert(human.find("failpoints=on") != std::string::npos);
 
     const std::string json = chunkdb::server_bench::RenderJsonReport(report);
     assert(!json.empty());
@@ -545,6 +590,8 @@ void TestOutputContainsPercentilesAndJsonFields() {
     assert(json.find("\"requested_clients\"") != std::string::npos);
     assert(json.find("\"active_clients\"") != std::string::npos);
     assert(json.find("\"io_timeout_ms\":5000") != std::string::npos);
+    assert(json.find("\"failpoints\":true") != std::string::npos);
+    assert(report.chunk_lock_mode == chunkdb::ChunkLockModeName());
     assert(json.find("\"results\"") != std::string::npos);
     assert(json.find("\"latency_ms\"") != std::string::npos);
     assert(json.find("\"percentiles_ms\"") != std::string::npos);
@@ -1396,6 +1443,8 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     const std::string hello = "%4\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n"
         "$16\r\nserver_signature\r\n_\r\n$7\r\nunknown\r\n*3\r\n*-1\r\n$-1\r\n(184467440737095516160000\r\n";
     const bool hold_ping_reply = slow_phase == "ping";
+    const bool check_slot_duration = slow_phase == "slot-drop";
+    std::chrono::duration<double> watch_upper_bound{};
     auto peer = std::async(std::launch::async, [&] {
         { Owner metadata{accept_peer()}; read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
           read(metadata.fd, "DESCRIBE default"); send_reply(metadata.fd,
@@ -1443,11 +1492,43 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             return;
         }
         Owner watch{accept_peer()}; read(watch.fd, "HELLO 3"); send_reply(watch.fd, hello);
-        read(watch.fd, "WATCH default"); send_reply(watch.fd, start);
+        if (check_slot_duration) {
+            read(watch.fd, "CREATE SLOT IF NOT EXISTS 'bench_watch_0' ON default");
+            send_reply(watch.fd, "+OK\r\n");
+            read(watch.fd, "WATCH default SLOT 'bench_watch_0'");
+        } else {
+            read(watch.fd, "WATCH default");
+        }
+        const auto before_watch_start = std::chrono::steady_clock::now();
+        send_reply(watch.fd, start);
         if (start_fails) return;
+        std::optional<Owner> second_watch;
+        if (check_slot_duration) {
+            second_watch.emplace(accept_peer());
+            read(second_watch->fd, "HELLO 3"); send_reply(second_watch->fd, hello);
+            read(second_watch->fd, "CREATE SLOT IF NOT EXISTS 'bench_watch_1' ON default");
+            send_reply(second_watch->fd, "+OK\r\n");
+            read(second_watch->fd, "WATCH default SLOT 'bench_watch_1'"); send_reply(second_watch->fd, start);
+        }
         { Owner worker{accept_peer()}; read(worker.fd, "HELLO 3"); send_reply(worker.fd, hello);
           read(worker.fd, "PING"); send_reply(worker.fd, "+PONG\r\n"); }
         read(watch.fd, "UNWATCH"); send_reply(watch.fd, "+OK\r\n");
+        if (second_watch) {
+            read(second_watch->fd, "UNWATCH"); send_reply(second_watch->fd, "+OK\r\n");
+            read(watch.fd, "DROP SLOT IF EXISTS 'bench_watch_0' ON default");
+            const auto drop_start = std::chrono::steady_clock::now();
+            watch_upper_bound = drop_start - before_watch_start;
+            // Make the first slot cleanup take longer than the entire watch
+            // window. Including any of that cleanup in the second watch fails.
+            std::mutex mutex;
+            std::condition_variable clock;
+            std::unique_lock lock(mutex);
+            (void)clock.wait_until(lock, drop_start + (drop_start - before_watch_start) +
+                                  std::chrono::milliseconds(25), [] { return false; });
+            send_reply(watch.fd, "+OK\r\n");
+            read(second_watch->fd, "DROP SLOT IF EXISTS 'bench_watch_1' ON default");
+            send_reply(second_watch->fd, "+OK\r\n");
+        }
     });
     auto args = chunkdb::server_bench::Args{};
     args.port = port; args.clients = 1; args.requests = 1; args.tests = {chunkdb::server_bench::Scenario::kPing};
@@ -1456,6 +1537,9 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     if (hold_ping_reply) {
         args.io_timeout_ms = 1000;
         args.system_stats = true;
+    } else if (check_slot_duration) {
+        args.watch_count = 2;
+        args.watch_slots = true;
     } else if (!slow_phase.empty()) {
         args.io_timeout_ms = 150;
     }
@@ -1466,6 +1550,11 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
           else assert(report.results.front().watch_bytes >= 5U); }
     catch (const std::runtime_error& error) { failed = true; failure = error.what(); }
     peer.get(); assert(failed == run_fails);
+    if (check_slot_duration) {
+        assert(result && result->results.front().watchers.size() == 2);
+        assert(result->results.front().watch_duration_s <= watch_upper_bound.count());
+        assert(!result->failpoints.has_value());
+    }
     if (!expected_error.empty()) assert(failure.find(expected_error) != std::string::npos);
     return result;
 }
@@ -1566,6 +1655,12 @@ void TestCompatibleWatchReplies() {
     TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:-1\r\n", false, true);
 }
 
+void TestWatchDurationStopsBeforeSlotCleanup() {
+    const std::string epoch(32, 'a');
+    const std::string start = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
+    TestScriptedWatch(start, false, false, false, "", "", "", "slot-drop");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--chunk-model-forms") {
         TestGridScenariosAgainstPaddedGeometry();
@@ -1587,6 +1682,7 @@ int main(int argc, char** argv) {
     TestParseArgsInvalidCombination();
     TestParseArgsUriPopulatesEndpointAndUser();
     TestParseArgsExplicitFlagsOverrideUri();
+    TestNumericFlagsRejectSignsAndOverflow();
     TestParseArgsChunksUriRejected();
     TestExternalModeDoesNotSpawn();
     TestExternalModeLogsIn();
@@ -1608,6 +1704,7 @@ int main(int argc, char** argv) {
     TestEveryScenario();
     TestEnabledBenchmarkOptions();
     TestCompatibleWatchReplies();
+    TestWatchDurationStopsBeforeSlotCleanup();
     TestWatchCompletedWriteCut();
     TestWatchCountAndSlots();
     TestCpuCounterDeltas();

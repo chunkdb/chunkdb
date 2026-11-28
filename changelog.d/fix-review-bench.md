@@ -1,0 +1,2 @@
+- Isolate benchmark data in private workspaces so cleanup preserves existing data directories and neighboring stores. (#353)
+- Validate numeric benchmark flags and comparison build settings, accept CRLF password files, and report consistent latency percentiles and watch durations. (#353)

@@ -128,7 +128,9 @@ not an aggregate deadline for a complete reply or DNS/connect.
 
 Build both benchmarks with the reporting changes before comparing them. The
 tool records each binary's build-stamped source commit, clean/modified state,
-Release/Debug configuration and benchmark-source fingerprint. The JSON includes
+Release/Debug configuration, benchmark-source fingerprint, chunk lock mode and
+whether test failure injection was compiled in. Both builds must report matching
+geometry, build type, chunk lock mode and failpoint settings. The JSON includes
 raw samples, exact commands and binary hashes; save it with the Markdown.
 Each benchmark process's stdout, stderr, exit status and UTC start/end are
 saved before parsing, in `FILE.runs/` next to `--json FILE` (otherwise in a new

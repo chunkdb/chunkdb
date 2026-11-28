@@ -1,7 +1,8 @@
 # Protocol benchmark
 
 `chunkdb_server_bench --help` lists workload, connection and reporting options.
-Default workloads and JSON fields stay unchanged when these additions are unused.
+Spawned-server reports include `chunk_lock_mode` and a boolean `failpoints` for compiled-in test failure injection. For an external server, the report gives `"unknown"` and `null`, respectively.
+`--password-file` reads a password from the first line, accepting LF or CRLF endings and requiring a nonempty value.
 
 - With `--server-mode spawn`, `--chunk-blocks N` (1–1024, default 16) sets both chunk dimensions of `default`, and `--block-bits M` (1–65535, default 16) sets the width of its single `bits(M)` column.
 - The fixed chunk payload, `ceil(N * N * M / 8)` bytes, must fit in 64 MiB.
@@ -22,7 +23,7 @@ Default workloads and JSON fields stay unchanged when these additions are unused
 
 Ordinary throughput includes worker creation, connection and HELLO, but excludes fill, watch setup and final draining.
 Ordinary latency starts after sending a request and ends after validating its reply; takeover latency covers a whole ownership cycle.
-`watch_duration_s` starts after the accepted WATCH start and ends after UNWATCH completion, excluding setup; `watch_bytes` excludes negotiation/start replies and includes UNWATCH completion.
+`watch_duration_s` starts after WATCH acceptance and ends when the watch reader validates the UNWATCH reply. Slot cleanup follows the measured watch window. `watch_bytes` covers the same interval including the UNWATCH reply.
 
 Report-only results add `response_bytes`, `metadata_envelopes`, `watch_bytes`, `watch_changes`, `watch_progress`, `watch_chunks`, `watch_other` and `watch_duration_s`.
 `metadata_envelopes` counts wrapped reads, while watch event counters count fully consumed push frames; watch counters and `watch_bytes` add up all watches, and `watch_duration_s` is the longest watch's.
@@ -55,6 +56,14 @@ The process total includes benchmark overhead and any failed-login client work d
 When both flags are enabled, the CPU fields stay at the result's top level, and process CPU includes the `--system-stats` sampler's work during that window.
 
 See [artifact formats](artifacts/README.md) for stored results.
+
+## Local benchmarks
+
+`chunkdb_bench`, `chunkdb_large_world_bench` and `chunkdb_chunk_map_bench` create a private workspace under `--data-dir PATH`, which defaults to the system temporary directory. They remove their workspaces after the run. Pass `--keep-data` to retain the workspace at the reported path. `chunkdb_bench` places the raw and typed stores inside that workspace.
+
+Large-world repeats close their stores before cleanup, after the measured work. In `sparse-writes`, `--close-store` includes the close time in the report.
+
+Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
 
 ## Shared maintenance
 

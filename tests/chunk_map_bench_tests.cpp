@@ -1,23 +1,22 @@
 // chunkdb_chunk_map_bench options and data directories; these do not run the
 // benchmark.
 #include <cassert>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "bench_data_dir.hpp"
+#include "bench_statistics.hpp"
 #include "chunk_map_bench_args.hpp"
 
 namespace {
 
 namespace cmb = chunkdb::chunk_map_bench;
 
-std::filesystem::path TempDir(const std::string& name) {
-    const auto dir = std::filesystem::temp_directory_path() / ("chunkdb-chunk-map-bench-test-" + name);
-    std::filesystem::remove_all(dir);
-    return dir;
-}
+namespace bench = chunkdb::bench;
 
 void WriteFile(const std::filesystem::path& path) {
     std::ofstream out(path);
@@ -43,98 +42,80 @@ bool Rejected(const std::vector<std::string>& words) {
     return false;
 }
 
-// A directory given with --data-dir keeps everything the benchmark did not
-// make; only the run directories go.
-void TestGivenDataDirKeepsOtherFiles() {
-    const auto parent = TempDir("given");
-    std::filesystem::create_directories(parent);
-    WriteFile(parent / "other.txt");
+void TestWorkspacesKeepParentFilesAndEachOthersData() {
+    const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    WriteFile(parent.path() / "other.txt");
+    const bench::OwnedDataDir first(bench::WorkspacePath(parent.path(), "chunkdb-bench"));
+    WriteFile(first.path() / "chunk.wal");
+    std::filesystem::path removed;
     {
-        const cmb::DataDirs dirs(parent, false);
-        for (std::size_t run = 0; run < 2; ++run) {
-            const cmb::RunDir dir(dirs, run);
-            std::filesystem::create_directories(dir.path() / "large");
-            WriteFile(dir.path() / "large" / "chunk.wal");
-        }
-        assert(!std::filesystem::exists(parent / "run-0"));
-        assert(!std::filesystem::exists(parent / "run-1"));
+        const bench::OwnedDataDir second(bench::WorkspacePath(parent.path(), "chunkdb-bench"));
+        assert(second.path() != first.path());
+        assert(second.path().parent_path() == parent.path());
+        removed = second.path();
+        WriteFile(second.path() / "chunk.wal");
     }
-    assert(std::filesystem::exists(parent / "other.txt"));
-    std::filesystem::remove_all(parent);
+    assert(!std::filesystem::exists(removed));
+    assert(std::filesystem::exists(first.path() / "chunk.wal"));
+    assert(std::filesystem::exists(parent.path() / "other.txt"));
 }
 
-// A directory the benchmark made is removed when it is empty at the end, and
-// kept when something else was put in it.
-void TestMadeDataDirIsRemovedOnlyWhenEmpty() {
-    const auto parent = TempDir("made");
-    {
-        const cmb::DataDirs dirs(parent / "nested", false);
-        const cmb::RunDir dir(dirs, 0);
-        std::filesystem::create_directories(dir.path());
-    }
-    assert(!std::filesystem::exists(parent / "nested"));
-    {
-        const cmb::DataDirs dirs(parent / "nested", false);
-        WriteFile(parent / "nested" / "other.txt");
-    }
-    assert(std::filesystem::exists(parent / "nested" / "other.txt"));
-    std::filesystem::remove_all(parent);
-}
-
-// A run directory that exists already stops the run and stays as it was.
-void TestExistingRunDirIsNotReplaced() {
-    const auto parent = TempDir("existing");
-    std::filesystem::create_directories(parent / "run-0");
-    WriteFile(parent / "run-0" / "other.txt");
-    {
-        const cmb::DataDirs dirs(parent, false);
-        bool threw = false;
+void TestAnExistingRunDirectoryIsRefused() {
+    const bench::OwnedDataDir workspace(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    const bench::OwnedDataDir first(workspace.path() / "run-0");
+    // Ownership is established in the constructor, before a store opens.
+    assert(std::filesystem::is_directory(first.path()));
+    for (const bool nonempty : {false, true}) {
+        if (nonempty) WriteFile(first.path() / "other.txt");
+        bool refused = false;
         try {
-            const cmb::RunDir dir(dirs, 0);
+            const bench::OwnedDataDir collision(first.path());
         } catch (const std::runtime_error&) {
-            threw = true;
+            refused = true;
         }
-        assert(threw);
+        assert(refused);
+        assert(std::filesystem::is_directory(first.path()));
     }
-    assert(std::filesystem::exists(parent / "run-0" / "other.txt"));
-    std::filesystem::remove_all(parent);
+    assert(std::filesystem::exists(first.path() / "other.txt"));
 }
 
-// A failed run deletes its directory too.
-void TestFailedRunRemovesItsDir() {
-    const auto parent = TempDir("failed");
+void TestFailureRemovesOwnedDataAndKeepDataPreservesIt() {
+    const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    const auto created_parent = parent.path() / "nested";
+    const auto failed = bench::WorkspacePath(created_parent, "chunkdb-bench");
+    try {
+        const bench::OwnedDataDir workspace(failed);
+        WriteFile(workspace.path() / "chunk.wal");
+        throw std::runtime_error("run failed");
+    } catch (const std::runtime_error&) {
+    }
+    assert(!std::filesystem::exists(failed));
+    assert(std::filesystem::is_directory(created_parent));
+
+    const auto kept = bench::WorkspacePath(created_parent, "chunkdb-bench");
     {
-        const cmb::DataDirs dirs(parent, false);
-        try {
-            const cmb::RunDir dir(dirs, 0);
-            std::filesystem::create_directories(dir.path());
-            WriteFile(dir.path() / "chunk.wal");
-            throw std::runtime_error("run failed");
-        } catch (const std::runtime_error&) {
-        }
-        assert(!std::filesystem::exists(parent / "run-0"));
+        const bench::OwnedDataDir workspace(kept, true);
+        WriteFile(workspace.path() / "chunk.wal");
     }
-    assert(!std::filesystem::exists(parent));
+    assert(std::filesystem::exists(kept / "chunk.wal"));
 }
 
-void TestKeepDataKeepsEverything() {
-    const auto parent = TempDir("keep");
-    {
-        const cmb::DataDirs dirs(parent, true);
-        const cmb::RunDir dir(dirs, 0);
-        std::filesystem::create_directories(dir.path());
-        WriteFile(dir.path() / "chunk.wal");
-    }
-    assert(std::filesystem::exists(parent / "run-0" / "chunk.wal"));
-    std::filesystem::remove_all(parent);
+void TestDefaultDataDirUsesTempParent() {
+    const auto args = Parse({});
+    assert(args.data_dir.empty());
+    const auto workspace = bench::WorkspacePath(args.data_dir, "chunkdb-bench-test");
+    assert(workspace.parent_path() == std::filesystem::temp_directory_path());
+    assert(!args.help && args.runs == 15 && args.ops == 204800 && args.chunks == 16384);
 }
 
-void TestDefaultDataDirsAreDistinct() {
-    const auto first = Parse({});
-    const auto second = Parse({});
-    assert(first.data_dir != second.data_dir);
-    assert(first.data_dir == std::filesystem::temp_directory_path() / first.data_dir.filename());
-    assert(!first.help && first.runs == 15 && first.ops == 204800 && first.chunks == 16384);
+void TestLatencyPercentilesInterpolateSmallSamples() {
+    const std::vector<double> sorted{0.0, 50.0, 100.0};
+    assert(bench::PercentileFromSorted(sorted, 0.0) == 0.0);
+    assert(std::abs(bench::PercentileFromSorted(sorted, 99.0) - 99.0) < 1e-12);
+    assert(bench::PercentileFromSorted(sorted, 100.0) == 100.0);
+    assert(bench::PercentileFromSorted({}, 99.0) == 0.0);
+    const std::vector<double> even{10.0, 30.0};
+    assert(bench::PercentileFromSorted(even, 50.0) == 20.0);
 }
 
 void TestSizesMustBePositiveDigits() {
@@ -157,12 +138,11 @@ void TestSizesMustBePositiveDigits() {
 }  // namespace
 
 int main() {
-    TestGivenDataDirKeepsOtherFiles();
-    TestMadeDataDirIsRemovedOnlyWhenEmpty();
-    TestExistingRunDirIsNotReplaced();
-    TestFailedRunRemovesItsDir();
-    TestKeepDataKeepsEverything();
-    TestDefaultDataDirsAreDistinct();
+    TestWorkspacesKeepParentFilesAndEachOthersData();
+    TestAnExistingRunDirectoryIsRefused();
+    TestFailureRemovesOwnedDataAndKeepDataPreservesIt();
+    TestDefaultDataDirUsesTempParent();
+    TestLatencyPercentilesInterpolateSmallSamples();
     TestSizesMustBePositiveDigits();
     return 0;
 }

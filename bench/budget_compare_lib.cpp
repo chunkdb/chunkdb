@@ -21,9 +21,13 @@ namespace {
 constexpr std::string_view kScenarios = "world,canvas,simulation";
 constexpr std::array<std::string_view, 3> kScenarioNames = {"world", "canvas", "simulation"};
 constexpr std::array<std::string_view, 6> kKinds = {"ping", "set_block", "get_block", "set_chunk", "get_chunk", "get_area"};
-constexpr std::array<std::string_view, 6> kBuildFields = {"source_commit", "source_state", "build_type",
-                                                         "benchmark_source_sha256", "chunk_width_blocks",
-                                                         "chunk_height_blocks"};
+constexpr std::array<std::string_view, 8> kBuildFields = {
+    "source_commit", "source_state", "build_type", "benchmark_source_sha256",
+    "chunk_width_blocks", "chunk_height_blocks", "chunk_lock_mode", "failpoints",
+};
+constexpr std::array<std::string_view, 5> kMatchingBuildFields = {
+    "chunk_width_blocks", "chunk_height_blocks", "build_type", "chunk_lock_mode", "failpoints",
+};
 constexpr int kResamples = 100000;
 constexpr std::uint64_t kBootstrapSeed = 20261011;
 
@@ -459,6 +463,13 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
                                         "; rebuild both benchmarks with reporting support");
         }
     }
+    if (!GetItem(report, "failpoints").IsBool()) {
+        Fail(ErrorKind::kValue, "Invalid benchmark failpoints metadata (expected a boolean)");
+    }
+    const Value& lock_mode = GetItem(report, "chunk_lock_mode");
+    if (!PyEqual(lock_mode, S("serial-mutex")) && !PyEqual(lock_mode, S("shared-mutex"))) {
+        Fail(ErrorKind::kValue, "Invalid benchmark chunk_lock_mode metadata");
+    }
     if (!IsHexDigest(GetItem(report, "benchmark_source_sha256"))) {
         Fail(ErrorKind::kValue, "Invalid benchmark source SHA256");
     }
@@ -840,9 +851,9 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
         }
         builds.Set(member.key, std::move(build));
     }
-    for (const std::string_view field : {"chunk_width_blocks", "chunk_height_blocks", "build_type"}) {
+    for (const std::string_view field : kMatchingBuildFields) {
         if (!PyEqual(GetItem(GetItem(builds, "before"), field), GetItem(GetItem(builds, "after"), field))) {
-            Fail(ErrorKind::kValue, "Compared builds must use the same geometry and build type");
+            Fail(ErrorKind::kValue, "Compared builds must use the same " + std::string(field));
         }
     }
     Value results = Value::Array();
@@ -1173,7 +1184,9 @@ std::string RenderMarkdown(const Value& report) {
             lines.push_back(Capitalize(member.key) + ": `" + PyStr(GetItem(build, "source_commit")) + "` (" +
                             PyStr(GetItem(build, "source_state")) + "), " + PyStr(GetItem(build, "build_type")) +
                             "; chunk " + PyStr(GetItem(build, "chunk_width_blocks")) + "x" +
-                            PyStr(GetItem(build, "chunk_height_blocks")) + "; binary SHA256 `" +
+                            PyStr(GetItem(build, "chunk_height_blocks")) + "; locks " +
+                            PyStr(GetItem(build, "chunk_lock_mode")) + "; failpoints " +
+                            (GetItem(build, "failpoints").AsBool() ? "on" : "off") + "; binary SHA256 `" +
                             PyStr(GetItem(build, "binary_sha256")) + "`; benchmark source SHA256 `" +
                             PyStr(GetItem(build, "benchmark_source_sha256")) + "`.");
         }

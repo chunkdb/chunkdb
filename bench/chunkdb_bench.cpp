@@ -13,6 +13,9 @@
 #include <string_view>
 #include <vector>
 
+#include "bench_args.hpp"
+#include "bench_data_dir.hpp"
+#include "bench_statistics.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/schema.hpp"
 
@@ -29,24 +32,6 @@ struct BenchResult {
     double p95_us = 0.0;
     double p99_us = 0.0;
 };
-
-double Percentile(std::vector<double> values, double p) {
-    if (values.empty()) {
-        return 0.0;
-    }
-    std::sort(values.begin(), values.end());
-    if (p <= 0.0) {
-        return values.front();
-    }
-    if (p >= 100.0) {
-        return values.back();
-    }
-    const double rank = (p / 100.0) * static_cast<double>(values.size() - 1);
-    const std::size_t lower = static_cast<std::size_t>(rank);
-    const std::size_t upper = std::min<std::size_t>(lower + 1, values.size() - 1);
-    const double fraction = rank - static_cast<double>(lower);
-    return values[lower] + (values[upper] - values[lower]) * fraction;
-}
 
 BenchResult Measure(
     std::string name,
@@ -72,9 +57,10 @@ BenchResult Measure(
     result.ops = ops;
     result.seconds = seconds;
     result.ops_per_sec = seconds == 0.0 ? 0.0 : (static_cast<double>(ops) / seconds);
-    result.p50_us = Percentile(latencies_us, 50.0);
-    result.p95_us = Percentile(latencies_us, 95.0);
-    result.p99_us = Percentile(latencies_us, 99.0);
+    std::sort(latencies_us.begin(), latencies_us.end());
+    result.p50_us = chunkdb::bench::PercentileFromSorted(latencies_us, 50.0);
+    result.p95_us = chunkdb::bench::PercentileFromSorted(latencies_us, 95.0);
+    result.p99_us = chunkdb::bench::PercentileFromSorted(latencies_us, 99.0);
     return result;
 }
 
@@ -86,11 +72,6 @@ struct Args {
 
 Args ParseArgs(int argc, char** argv) {
     Args args;
-    const auto default_dir = std::filesystem::temp_directory_path() /
-                             ("chunkdb-bench-" +
-                              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    args.data_dir = default_dir;
-
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         auto require_value = [&](const char* name) {
@@ -102,18 +83,16 @@ Args ParseArgs(int argc, char** argv) {
         };
 
         if (arg == "--ops") {
-            const auto value = require_value("--ops");
-            std::size_t consumed = 0;
-            args.ops = std::stoull(value, &consumed, 10);
-            if (consumed != value.size() || args.ops == 0) {
-                throw std::invalid_argument("invalid --ops value: " + value);
-            }
+            args.ops = chunkdb::bench::ParseSize(require_value("--ops"), "--ops");
         } else if (arg == "--data-dir") {
             args.data_dir = require_value("--data-dir");
+            if (args.data_dir.empty()) throw std::invalid_argument("--data-dir must not be empty");
         } else if (arg == "--keep-data") {
             args.keep_data = true;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: chunkdb_bench [--ops N] [--data-dir PATH] [--keep-data]\n";
+            std::cout << "Usage: chunkdb_bench [--ops N] [--data-dir PATH] [--keep-data]\n"
+                         "  --data-dir PATH  parent of a new benchmark workspace (default: temp dir)\n"
+                         "  --keep-data      keep the benchmark workspace\n";
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
@@ -215,9 +194,10 @@ int main(int argc, char** argv) {
     try {
         const Args args = ParseArgs(argc, argv);
 
-        if (std::filesystem::exists(args.data_dir)) {
-            std::filesystem::remove_all(args.data_dir);
-        }
+        const chunkdb::bench::OwnedDataDir workspace(
+            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-bench"), args.keep_data);
+        const auto raw_dir = workspace.path() / "raw";
+        const auto typed_dir = workspace.path() / "typed";
 
         std::mt19937_64 rng(1337);
         std::uniform_int_distribution<int> dense_dist(0, 511);
@@ -226,7 +206,7 @@ int main(int argc, char** argv) {
         const std::string bits_a = "0000000000000000";
         const std::string bits_b = "1111000011110000";
 
-        auto store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(args.data_dir));
+        auto store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(raw_dir));
 
         std::vector<BenchResult> results;
         results.reserve(13);
@@ -295,7 +275,7 @@ int main(int argc, char** argv) {
         store.reset();
 
         {
-            auto cold_store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(args.data_dir));
+            auto cold_store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(raw_dir));
             results.push_back(Measure("cold_start_reads", probe_coords.size(), [&](std::size_t i) {
                 (void)cold_store->GetBlockBits(probe_coords[i].first, probe_coords[i].second);
             }));
@@ -307,8 +287,6 @@ int main(int argc, char** argv) {
 
         // The same access patterns on a table with columns, once the other
         // stores have closed: each store budgets its own WAL streams.
-        const std::filesystem::path typed_dir = args.data_dir.string() + "-typed";
-        std::filesystem::remove_all(typed_dir);
         {
             chunkdb::ChunkStore typed(BuildTypedStoreConfig(typed_dir));
             const std::vector<chunkdb::ColumnAssignment> create_a = {
@@ -341,22 +319,14 @@ int main(int argc, char** argv) {
                 typed.SetBlock(x, y, (i % 2 == 0) ? update_b : update_a);
             }));
         }
-        if (!args.keep_data) {
-            std::filesystem::remove_all(typed_dir);
-        }
-
 
         std::cout << "chunkdb benchmark scenarios\n";
-        std::cout << "data_dir=" << args.data_dir << " ops=" << args.ops << "\n\n";
+        std::cout << "data_dir=" << workspace.path() << " ops=" << args.ops << "\n\n";
         std::cout << "chunk_lock_mode=" << chunkdb::ChunkLockModeName() << "\n\n";
         for (const auto& result : results) {
             Print(result);
         }
         PrintSparseMetrics(sparse_stats_delta, args.ops);
-
-        if (!args.keep_data) {
-            std::filesystem::remove_all(args.data_dir);
-        }
 
         return 0;
     } catch (const std::exception& e) {

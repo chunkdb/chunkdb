@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "bench_args.hpp"
+#include "bench_statistics.hpp"
 #include "chunkdb/zrle.hpp"
 
 namespace {
@@ -34,11 +36,8 @@ LatencyStats Percentiles(std::vector<double>* samples_us, double total_seconds) 
     std::sort(samples_us->begin(), samples_us->end());
     LatencyStats stats;
     stats.total_seconds = total_seconds;
-    if (!samples_us->empty()) {
-        stats.p50_us = (*samples_us)[samples_us->size() / 2];
-        stats.p99_us = (*samples_us)[std::min(
-            samples_us->size() - 1, (samples_us->size() * 99) / 100)];
-    }
+    stats.p50_us = chunkdb::bench::PercentileFromSorted(*samples_us, 50.0);
+    stats.p99_us = chunkdb::bench::PercentileFromSorted(*samples_us, 99.0);
     return stats;
 }
 
@@ -48,16 +47,23 @@ int main(int argc, char** argv) {
     std::size_t iterations = 20000;
     std::size_t state_bytes = 544;  // default geometry: 512B payload + 32B presence
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--iterations" && i + 1 < argc) {
-            iterations = static_cast<std::size_t>(std::stoull(argv[++i]));
-        } else if (arg == "--state-bytes" && i + 1 < argc) {
-            state_bytes = static_cast<std::size_t>(std::stoull(argv[++i]));
-        } else {
-            std::cerr << "usage: chunkdb_compression_bench [--iterations n] [--state-bytes n]\n";
-            return 2;
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                std::cout << "Usage: chunkdb_compression_bench [--iterations N] [--state-bytes N]\n";
+                return 0;
+            }
+            if (arg != "--iterations" && arg != "--state-bytes") {
+                throw std::invalid_argument("unknown argument: " + arg);
+            }
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + arg);
+            auto& value = arg == "--iterations" ? iterations : state_bytes;
+            value = chunkdb::bench::ParseSize(argv[++i], arg.c_str());
         }
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "compression benchmark failed: " << error.what() << '\n';
+        return 2;
     }
 
     std::mt19937_64 rng(42);  // fixed seed for reproducibility

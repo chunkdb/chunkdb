@@ -115,6 +115,8 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                         {"source_commit", S(build)},
                         {"source_state", S("clean")},
                         {"build_type", S("Release")},
+                        {"chunk_lock_mode", S("shared-mutex")},
+                        {"failpoints", Value::Bool(false)},
                         {"benchmark_source_sha256", S(Hex64('a'))},
                         {"chunk_width_blocks", I(3)},
                         {"chunk_height_blocks", I(3)},
@@ -304,6 +306,10 @@ void TestMissingMetricsAndInvalidValuesAreRejected() {
     const std::vector<std::function<void(Value&)>> changes = {
         [](Value& r) { r.Set("io_timeout_ms", I(30000)); },
         [](Value& r) { r.Erase("benchmark_source_sha256"); },
+        [](Value& r) { r.Erase("chunk_lock_mode"); },
+        [](Value& r) { r.Set("chunk_lock_mode", S("unknown")); },
+        [](Value& r) { r.Erase("failpoints"); },
+        [](Value& r) { r.Set("failpoints", I(0)); },
         [](Value& r) { r.Set("benchmark_source_sha256", S("wrong")); },
         [](Value& r) { Row(r, 0).Set("throughput_req_s", F(std::nan(""))); },
         [](Value& r) { Row(r, 0).Set("throughput_blocks_s", I(200)); },
@@ -370,13 +376,19 @@ void TestMedianRangePercentilesAndLoad() {
     assert(At(paired, "decision").AsString() == "regression criterion not met");
 }
 
-void TestGeometryBuildTypeAndBinaryMutationAreRejected() {
-    for (const auto& [field, value] : std::vector<std::pair<std::string, Value>>{{"chunk_width_blocks", I(4)},
-                                                                                 {"build_type", S("Debug")}}) {
+void TestBuildMismatchAndBinaryMutationAreRejected() {
+    for (const auto& [field, value] : std::vector<std::pair<std::string, Value>>{
+             {"chunk_width_blocks", I(4)}, {"build_type", S("Debug")},
+             {"chunk_lock_mode", S("serial-mutex")}, {"failpoints", Value::Bool(true)}}) {
         Value after = Sample("after");
         At(after, "report").Set(field, value);
         const Value samples = Samples({Sample()}, {after});
-        assert(Contains(Throws([&] { (void)Summarize(samples); }).what(), "same geometry and build type"));
+        assert(Contains(Throws([&] { (void)Summarize(samples); }).what(), "same " + field));
+
+        Value changed = Sample("before", "relaxed", 100, 2, 64, 1338);
+        At(changed, "report").Set(field, value);
+        const Value drift = Samples({Sample(), changed}, {Sample("after"), Sample("after", "relaxed", 100, 2, 64, 1338)});
+        assert(Contains(Throws([&] { (void)Summarize(drift); }).what(), "changed between runs"));
     }
     Value changed = Sample();
     changed.Set("binary_sha256", S(Hex64('c')));
@@ -873,7 +885,7 @@ int main() {
     TestMissingMetricsAndInvalidValuesAreRejected();
     TestSerializedDurationAndRateRoundingAreValid();
     TestMedianRangePercentilesAndLoad();
-    TestGeometryBuildTypeAndBinaryMutationAreRejected();
+    TestBuildMismatchAndBinaryMutationAreRejected();
     TestReportOnlyExitZeroAndRelaxedDropExitOne();
     TestDefaultFifteenAlternatingPairsAndWatch();
     TestSubscriberBudgetUsesMatchedWatchesAndControl();

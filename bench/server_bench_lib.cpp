@@ -1,5 +1,8 @@
 #include "chunkdb/server_bench.hpp"
 #include "chunkdb/bench_build.hpp"
+#include "bench_args.hpp"
+#include "bench_data_dir.hpp"
+#include "bench_statistics.hpp"
 #include "server_bench_geometry.hpp"
 #include "server_bench_cpu.hpp"
 
@@ -16,7 +19,6 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -41,6 +43,7 @@
 #include "chunkdb/uri.hpp"
 #include "crypto.hpp"
 #include "scram.hpp"
+#include "secret_file.hpp"
 #include "user_registry.hpp"
 #include "sectioned_chunk_form.hpp"
 #include "server_bench_system.hpp"
@@ -62,6 +65,10 @@
 #endif
 
 namespace chunkdb::server_bench {
+
+using bench::ParseSize;
+using bench::PercentileFromSorted;
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -225,46 +232,9 @@ constexpr std::array<double, 8> kPercentiles{
     throw std::invalid_argument("invalid --tests entry: " + std::string(token));
 }
 
-[[nodiscard]] std::size_t ParsePositiveSize(std::string_view text, const char* arg_name) {
-    std::size_t consumed = 0;
-    const auto value = std::stoull(std::string(text), &consumed, 10);
-    if (consumed != text.size() || value == 0) {
-        throw std::invalid_argument("invalid value for " + std::string(arg_name) + ": " + std::string(text));
-    }
-    return static_cast<std::size_t>(value);
-}
-
 void RequireGeometrySize(std::size_t value, const char* flag, std::size_t maximum) {
     if (value == 0U || value > maximum)
         throw std::invalid_argument(std::string(flag) + " must be between 1 and " + std::to_string(maximum));
-}
-
-[[nodiscard]] std::size_t ParseGeometrySize(std::string_view text, const char* flag, std::size_t maximum) {
-    std::size_t value = 0U;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) value = 0U;
-    RequireGeometrySize(value, flag, maximum);
-    return value;
-}
-
-[[nodiscard]] std::uint32_t ParseU32(std::string_view text, const char* arg_name) {
-    std::size_t consumed = 0;
-    const auto value = std::stoull(std::string(text), &consumed, 10);
-    if (consumed != text.size() || value > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::invalid_argument("invalid value for " + std::string(arg_name) + ": " + std::string(text));
-    }
-    return static_cast<std::uint32_t>(value);
-}
-
-[[nodiscard]] std::uint16_t ParsePort(std::string_view text) {
-    std::size_t consumed = 0;
-    const auto value = std::stoul(std::string(text), &consumed, 10);
-    // 0 lets a spawned server listen on a free port; ValidateEnabledArgs
-    // refuses it for an external server.
-    if (consumed != text.size() || value > 65535) {
-        throw std::invalid_argument("invalid --port value: " + std::string(text));
-    }
-    return static_cast<std::uint16_t>(value);
 }
 
 [[nodiscard]] ServerMode ParseServerMode(std::string_view text) {
@@ -320,7 +290,8 @@ class ScopedSocketPlatform {
 }
 #endif
 
-void RemoveDataDirForBenchmark(const std::filesystem::path& data_dir) {
+void RemoveDataDirForBenchmark(const bench::OwnedDataDir& workspace) {
+    const auto& data_dir = workspace.path();
     if (!std::filesystem::exists(data_dir)) {
         return;
     }
@@ -898,6 +869,7 @@ class WatchingClient {
                     if (value.type == '+' && value.text == "OK") {
                         if (stop_deadline_.load(std::memory_order_acquire) == 0)
                             throw std::runtime_error("unsolicited UNWATCH completion");
+                        end_ = Clock::now();
                         if (args_.report_cpu) cpu_s_ = ThreadCpuSeconds().value_or(0.0);
                         return;
                     }
@@ -948,14 +920,16 @@ class WatchingClient {
                              std::memory_order_release);
         client_.SendLine("UNWATCH");
     }
+    void WaitForUnwatch() {
+        reader_.join();
+    }
     // Adds this watch's counts to the result; the duration is the longest watch's.
     void Finish(ScenarioResult* result) {
-        reader_.join();
         if (error_) std::rethrow_exception(error_);
         if (args_.report_cpu) result->watch_cpu_s += cpu_s_;
         result->watch_bytes += client_.consumed_bytes() - initial_bytes_;
         result->watch_changes += changes_; result->watch_progress += progress_; result->watch_chunks += chunks_; result->watch_other += other_;
-        result->watch_duration_s = std::max(result->watch_duration_s, std::chrono::duration<double>(Clock::now() - start_).count());
+        result->watch_duration_s = std::max(result->watch_duration_s, std::chrono::duration<double>(end_ - start_).count());
         WatcherResult watcher;
         watcher.index = index_; watcher.slot = !slot_.empty();
         watcher.changes = changes_; watcher.chunks = chunks_; watcher.progress = progress_; watcher.other = other_;
@@ -1064,6 +1038,7 @@ class WatchingClient {
     std::condition_variable event_cv_;
     WatchPosition position_;
     Clock::time_point start_;
+    Clock::time_point end_{};  // Set by the reader before WaitForUnwatch joins it.
     std::atomic<Clock::duration::rep> stop_deadline_{0};
     std::size_t index_;
     bool measure_;
@@ -1606,25 +1581,6 @@ void FillRegion(const Args& args, const GeometryInfo& geometry) {
     }
 }
 
-[[nodiscard]] double PercentileFromSorted(
-    const std::vector<double>& sorted_ms,
-    double p) {
-    if (sorted_ms.empty()) {
-        return 0.0;
-    }
-    if (p <= 0.0) {
-        return sorted_ms.front();
-    }
-    if (p >= 100.0) {
-        return sorted_ms.back();
-    }
-    const double rank = (p / 100.0) * static_cast<double>(sorted_ms.size() - 1);
-    const std::size_t lower = static_cast<std::size_t>(rank);
-    const std::size_t upper = std::min<std::size_t>(lower + 1, sorted_ms.size() - 1);
-    const double fraction = rank - static_cast<double>(lower);
-    return sorted_ms[lower] + (sorted_ms[upper] - sorted_ms[lower]) * fraction;
-}
-
 // One login as the bench user with a wrong password; returns the refusal, a
 // failed login or, once the address is banned, the ban.
 std::string FailedLogin(const Args& args) {
@@ -1997,6 +1953,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     for (const auto& watch : watches) watch->Unwatch();
+    for (const auto& watch : watches) watch->WaitForUnwatch();
     for (const auto& watch : watches) watch->Finish(&result);
     return result;
 }
@@ -2145,6 +2102,8 @@ bool TakeoverTerminal(std::string_view line) {
 void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false) {
     if (args.port == 0 && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--port 0 requires --server-mode spawn");
+    if (args.keyspace == 0 || args.keyspace > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("--keyspace must be between 1 and " + std::to_string(std::numeric_limits<int>::max()));
     if (args.server_mode != ServerMode::kSpawn && (geometry_flags_supplied || args.chunk_blocks != 16U || args.block_bits != 16U))
         throw std::invalid_argument("--chunk-blocks and --block-bits require --server-mode spawn");
     if (args.with_metadata != "none" && args.with_metadata != "version" &&
@@ -2361,21 +2320,22 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--port") {
-            args.port = ParsePort(require_value("--port"));
+            // 0 asks the spawned server for a free port. External mode rejects it.
+            args.port = ParseSize<std::uint16_t>(require_value("--port"), "--port", 0);
             port_overridden = true;
             continue;
         }
         if (arg == "--clients") {
-            args.clients = ParsePositiveSize(require_value("--clients"), "--clients");
+            args.clients = ParseSize(require_value("--clients"), "--clients");
             continue;
         }
         if (arg == "--pipeline") {
-            args.pipeline = ParsePositiveSize(require_value("--pipeline"), "--pipeline");
+            args.pipeline = ParseSize(require_value("--pipeline"), "--pipeline");
             continue;
         }
         if (arg == "--requests" || arg == "--ops") {
             const std::string value = require_value(arg.c_str());
-            args.requests = ParsePositiveSize(value, arg.c_str());
+            args.requests = ParseSize(value, arg.c_str());
             continue;
         }
         if (arg == "--tests") {
@@ -2392,11 +2352,11 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--keyspace") {
-            args.keyspace = ParsePositiveSize(require_value("--keyspace"), "--keyspace");
+            args.keyspace = ParseSize(require_value("--keyspace"), "--keyspace");
             continue;
         }
         if (arg == "--seed") {
-            args.seed = ParseU32(require_value("--seed"), "--seed");
+            args.seed = ParseSize<std::uint32_t>(require_value("--seed"), "--seed", 0);
             continue;
         }
         if (arg == "--watch") {
@@ -2406,7 +2366,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
                 args.watch_table.resize(args.watch_table.size() - 6U);
             }
             if (const auto colon = args.watch_table.find(':'); colon != std::string::npos) {
-                args.watch_count = ParsePositiveSize(std::string_view(args.watch_table).substr(colon + 1U), "--watch");
+                args.watch_count = ParseSize(std::string_view(args.watch_table).substr(colon + 1U), "--watch");
                 args.watch_table.resize(colon);
             }
             if (args.watch_table.empty() || args.watch_table.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos ||
@@ -2435,37 +2395,29 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--slot-create-timeout-ms") {
-            const auto value = require_value("--slot-create-timeout-ms");
-            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), args.slot_create_timeout_ms);
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
-                args.slot_create_timeout_ms == 0 || args.slot_create_timeout_ms > 86400000) {
-                throw std::invalid_argument("--slot-create-timeout-ms must be between 1 and 86400000");
-            }
+            args.slot_create_timeout_ms = ParseSize<std::size_t>(
+                require_value("--slot-create-timeout-ms"), "--slot-create-timeout-ms", 1, 86400000);
             continue;
         }
         if (arg == "--io-timeout-ms") {
-            const auto value = require_value("--io-timeout-ms");
-            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), args.io_timeout_ms);
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
-                args.io_timeout_ms == 0 || args.io_timeout_ms > 86400000) {
-                throw std::invalid_argument("--io-timeout-ms must be between 1 and 86400000");
-            }
+            args.io_timeout_ms = ParseSize<std::size_t>(require_value("--io-timeout-ms"), "--io-timeout-ms", 1, 86400000);
             continue;
         }
         if (arg == "--server-workers") {
-            args.server_workers = ParsePositiveSize(require_value("--server-workers"), "--server-workers");
+            args.server_workers = ParseSize(require_value("--server-workers"), "--server-workers");
             continue;
         }
         if (arg == "--chunk-blocks" || arg == "--block-bits") {
             const bool chunk_blocks = arg == "--chunk-blocks";
             const auto value = require_value(arg.c_str());
             auto& width = chunk_blocks ? args.chunk_blocks : args.block_bits;
-            width = ParseGeometrySize(value, arg.c_str(), chunk_blocks ? kMaxSquareChunkSide : kMaxFixedBitsPerBlock);
+            width = ParseSize<std::size_t>(value, arg.c_str(), 1,
+                                           chunk_blocks ? kMaxSquareChunkSide : kMaxFixedBitsPerBlock);
             geometry_flags_supplied = true;
             continue;
         }
         if (arg == "--failed-logins") {
-            args.failed_logins = ParsePositiveSize(require_value("--failed-logins"), "--failed-logins");
+            args.failed_logins = ParseSize(require_value("--failed-logins"), "--failed-logins");
             continue;
         }
         if (arg == "--system-stats") {
@@ -2473,7 +2425,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--idle-connections") {
-            args.idle_connections = ParsePositiveSize(require_value("--idle-connections"), "--idle-connections");
+            args.idle_connections = ParseSize(require_value("--idle-connections"), "--idle-connections");
             continue;
         }
         if (arg == "--durability-mode") {
@@ -2487,10 +2439,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--password-file") {
-            std::ifstream file(require_value("--password-file"));
-            if (!std::getline(file, args.password)) {
-                throw std::invalid_argument("cannot read --password-file");
-            }
+            args.password = ReadFirstLineSecret(require_value("--password-file"), "--password-file");
             continue;
         }
         if (arg == "--log-level") {
@@ -2539,9 +2488,6 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     }
     if (args.tests.empty()) {
         throw std::invalid_argument("--tests must not be empty");
-    }
-    if (args.keyspace == 0) {
-        throw std::invalid_argument("--keyspace must be > 0");
     }
     ValidateEnabledArgs(args, geometry_flags_supplied);
     if (args.server_mode == ServerMode::kSpawn) (void)SpawnGeometry(args);
@@ -2617,9 +2563,10 @@ BenchmarkReport Run(const Args& requested) {
         return report;
     }
 
-    const auto data_dir = std::filesystem::temp_directory_path() /
-                          ("chunkdb-server-bench-" +
-                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    // This path is owned before opening the store. The explicit cleanup below
+    // handles Windows sharing violations after the spawned server stops.
+    const bench::OwnedDataDir workspace(bench::WorkspacePath({}, "chunkdb-server-bench"), true);
+    const auto& data_dir = workspace.path();
 
     std::shared_ptr<TableCatalog> catalog;
     std::shared_ptr<CommandEngine> engine;
@@ -2687,6 +2634,11 @@ BenchmarkReport Run(const Args& requested) {
 
         report.spawned_server = true;
         report.chunk_lock_mode = chunkdb::ChunkLockModeName();
+#ifdef CHUNKDB_FAILPOINTS
+        report.failpoints = true;
+#else
+        report.failpoints = false;
+#endif
         report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
         stats_catalog = catalog.get();
         run_against_endpoint();
@@ -2701,7 +2653,7 @@ BenchmarkReport Run(const Args& requested) {
         engine.reset();
         catalog.reset();
         if (args.system_stats) report.server_close_s = std::chrono::duration<double>(Clock::now() - close_started).count();
-        RemoveDataDirForBenchmark(data_dir);
+        RemoveDataDirForBenchmark(workspace);
         return report;
     } catch (...) {
         if (server != nullptr) {
@@ -2715,7 +2667,7 @@ BenchmarkReport Run(const Args& requested) {
         catalog.reset();
         std::error_code cleanup_ec;
         try {
-            RemoveDataDirForBenchmark(data_dir);
+            RemoveDataDirForBenchmark(workspace);
         } catch (...) {
             cleanup_ec = std::make_error_code(std::errc::io_error);
         }
@@ -2738,7 +2690,8 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     }
     out << " spawned=" << (report.spawned_server ? "yes" : "no") << "\n";
     out << "endpoint=" << report.host << ":" << report.port
-        << " chunk_lock_mode=" << report.chunk_lock_mode << "\n";
+        << " chunk_lock_mode=" << report.chunk_lock_mode
+        << " failpoints=" << (report.failpoints ? (*report.failpoints ? "on" : "off") : "unknown") << "\n";
     out << "requests=" << report.requests
         << " requested_clients=" << report.requested_clients
         << " active_clients=" << report.active_clients
@@ -2843,6 +2796,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"watch\":\"" << JsonEscape(report.watch) << "\",";
     out << "\"keepalive\":\"on\",";
     out << "\"chunk_lock_mode\":\"" << JsonEscape(report.chunk_lock_mode) << "\",";
+    out << "\"failpoints\":" << (report.failpoints ? (*report.failpoints ? "true" : "false") : "null") << ",";
     out << "\"source_commit\":\"" << JsonEscape(report.source_commit) << "\",";
     out << "\"source_state\":\"" << JsonEscape(report.source_state) << "\",";
     out << "\"benchmark_source_sha256\":\"" << JsonEscape(report.benchmark_source_sha256) << "\",";
