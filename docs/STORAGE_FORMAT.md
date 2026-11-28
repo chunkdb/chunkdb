@@ -595,7 +595,11 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 4. CRC32 over all preceding bytes.
 
 Before mutation, writers establish a durable baseline and publish the rollback intent.
-After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
+Atomic synced replacement with a committed intent commits the operation.
+Transactions and conditional chunk writes in synced modes sync the new WAL frames before that replacement.
+A relaxed conditional chunk write may still hold the new frame in the WAL batch.
+`SET CHUNK ... BLOCKS` uses this conditional intent path for a standalone write, even without IF.
+A changing block batch writes one existing-format WAL frame with the resulting payload and presence spans, plus a variable-value replacement record when those values change.
 Every changed transaction chunk uses the same revision and commit time.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.

@@ -3,6 +3,23 @@
 This note covers the network side of the request path for #138: how connections are polled, read, dispatched and answered, what that costs, and the order of the changes that reduce it.
 The connection model itself (ownership, admission, cancellation, deadlines) is in [connections](CONNECTIONS.md); every change here keeps its rules.
 
+## Sparse block batches
+
+Rectangular reads already use GET AREA or GET BLOCKS with TO, and AGGREGATE reduces the selection on the server.
+GET BLOCKS with a point list reads arbitrary points using one table lease and resolves the projection once.
+It decodes one point at a time with the existing point-read paths and retains a bounded encoded reply.
+The store still takes its ordinary read lock for each point. A shared snapshot requires a transaction.
+
+SET CHUNK BLOCKS edits a private copy of one chunk under that chunk's exclusive lock.
+It reuses the checked state transformation and rollback decision of SET CHUNK META.
+The WAL frame contains full fixed payload and presence spans, so a sparse edit list avoids a chunk-form round trip at the cost of copying and logging the chunk's fixed state and establishing the conditional rollback boundary.
+The plain point paths gain no storage locks, allocations, system calls or clock reads.
+
+The server integration test counts four sequential point statements and their actual RESP3 reply bytes against each batch form.
+For four u8 rows with WITH SCHEMA, the test expects four statements and 64 reply bytes to become one statement and 44 reply bytes.
+For four individual writes with one-digit version replies, it expects four statements and 16 reply bytes to become one statement and 4 reply bytes.
+The counts exclude setup and transport overhead. A pipeline can already remove the sequential client waits while still sending the separate statements and replies.
+
 ## Current path
 
 One I/O thread (`IdleIo`) owns connections that are between statements, logging in, or writing a control reply.

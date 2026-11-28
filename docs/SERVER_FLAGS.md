@@ -191,7 +191,7 @@ With `--auth scram` the directory must already have users, because `--read-only`
 |---|---|---|
 | `--txn-max-duration-ms` | `5000` | Transaction lifetime from BEGIN, also for BEGIN READ ONLY; expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
 | `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, area page or AGGREGATE, including empty cells. |
-| `--max-area-response-bytes` | `67108864` | Complete encoded GET AREA or AGGREGATE reply, including page headers and cursor. |
+| `--max-area-response-bytes` | `67108864` | Complete encoded reply for GET AREA, GET BLOCKS or AGGREGATE, including any metadata, page headers and cursor. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
 | `--txn-max-read-chunks` | `8192` | Distinct chunks read by one transaction; a BEGIN READ ONLY transaction keeps no read set and has no such limit. |
 | `--txn-max-bytes` | `16777216` | Private written-chunk bytes for one transaction. |

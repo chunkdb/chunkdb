@@ -72,6 +72,7 @@ struct Bits {
 };
 // The most parameters one statement takes.
 inline constexpr std::size_t kMaxParameters = 65535;
+inline constexpr std::size_t kMaxBlockBatchPoints = 1024;
 
 // `$n`: the n-th value sent after the statement, 1-based.
 struct Parameter {
@@ -95,6 +96,14 @@ struct GetBlock {
     bool with_version = false;
     bool with_schema = false;
     std::int64_t z = 0;
+    std::uint8_t dims = 2;
+};
+struct GetBlockPoints {
+    std::vector<ChunkCoord> points{};
+    std::string table{};
+    std::vector<std::string> columns{};
+    bool with_version = false;
+    bool with_schema = false;
     std::uint8_t dims = 2;
 };
 // RETURNING [OLD | NEW] (* | column, ...) of a block write (docs/DESIGN-2.0.md
@@ -149,6 +158,11 @@ struct GetChunk {
     std::int64_t chunk_z = 0;
     std::uint8_t dims = 2;
 };
+struct ChunkBlockEdit {
+    ChunkCoord point{};
+    // Empty for DELETE. SET always names at least one column.
+    std::vector<Assignment> values{};
+};
 struct SetChunk {
     std::int64_t chunk_x = 0;
     std::int64_t chunk_y = 0;
@@ -162,6 +176,7 @@ struct SetChunk {
     bool if_absent = false;
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
+    std::vector<ChunkBlockEdit> blocks{};
 };
 // A chunk range or ball, or with `blocks` a range of block coordinates
 // (BLOCKS); dims selects whether z0 and z1 participate.
@@ -476,6 +491,7 @@ struct Apply { Parameter push; };
 
 using Statement = std::variant<
     GetBlock,
+    GetBlockPoints,
     SetBlock,
     DeleteBlock,
     GetChunk,

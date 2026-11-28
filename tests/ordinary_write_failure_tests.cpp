@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -10,11 +11,12 @@
 #include "chunkdb/table_catalog.hpp"
 #include "txn_test_utils.hpp"
 #include "typed_chunk_form.hpp"
+#include "wal_replay.hpp"
 
 namespace {
 using namespace chunkdb;
 using Parameters = std::vector<std::optional<std::string>>;
-enum class Write { kSetBlock, kDeleteBlock, kSetChunk };
+enum class Write { kSetBlock, kDeleteBlock, kSetChunk, kBlockBatch };
 
 struct Fixture {
     test::ScopedTempDir directory{"chunkdb-ordinary-write-failure"};
@@ -60,6 +62,7 @@ struct Fixture {
     std::string Apply(Write kind) {
         if (kind == Write::kSetBlock) return Run("SET BLOCK 0 0 IN t n=3");
         if (kind == Write::kDeleteBlock) return Run("DELETE BLOCK 0 0 FROM t");
+        if (kind == Write::kBlockBatch) return Run("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=3), (DELETE 1 1)");
         auto next = State();
         {
             auto lease = catalog->Require("t")->Acquire();
@@ -106,6 +109,28 @@ void RefusedWrite(Write kind, DurabilityMode mode, bool seeded, const char* fail
     assert(fixture.Run("SET BLOCK 0 0 IN t n=11").starts_with(":"));
     assert(fixture.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:11\r\n");
 }
+
+void BatchUsesOneFrame(DurabilityMode mode) {
+    Fixture fixture(mode);
+    const auto reply = fixture.Run("SET CHUNK 0 0 IN t BLOCKS (SET 0 1 n=3), (SET 1 0 n=4)");
+    assert(reply.starts_with(":"));
+    const auto version = std::stoull(reply.substr(1U));
+    {
+        auto lease = fixture.catalog->Require("t")->Acquire();
+        auto& store = lease->store();
+        const ChunkCoord coord{};
+        const auto path = ChunkWalPath(store.data_dir(), store.geometry(), coord);
+        std::ifstream file(path, std::ios::binary);
+        assert(file.is_open());
+        const auto frames = InspectWalStream(file, std::filesystem::file_size(path),
+            store.geometry(), coord, store.store_id(), store.features());
+        // Frame revisions strictly increase, and this is a fresh WAL.
+        assert(frames.first == version && frames.last == version);
+    }
+    fixture.Reopen();
+    assert(fixture.Run("GET BLOCKS (0 1), (1 0) FROM t WITH VERSION") ==
+        "*2\r\n*2\r\n" + reply + "*1\r\n:3\r\n*2\r\n" + reply + "*1\r\n:4\r\n");
+}
 }
 
 int main() {
@@ -116,5 +141,7 @@ int main() {
             RefusedWrite(kind, mode, false, "CHUNKDB_FAILPOINT_VERSION_RESERVE_FAIL_ONCE");
         for (const auto kind : {Write::kDeleteBlock, Write::kSetChunk})
             RefusedWrite(kind, mode, true, "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
+        RefusedWrite(Write::kBlockBatch, mode, true, "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE");
+        BatchUsesOneFrame(mode);
     }
 }

@@ -958,6 +958,39 @@ void TestBlockReturning() {
     ExpectError("SET BLOCK 0 0 IN t a = 1 RETURNING * IF a > 1", "expected the end of the statement, got 'IF'");
 }
 
+void TestBlockBatches() {
+    const auto get = Get<cql::GetBlockPoints>(
+        "GET BLOCKS (-9223372036854775808 2 0), (3 -4 0) FROM t WITH SCHEMA COLUMNS b, a WITH VERSION");
+    assert(get.table == "t" && get.dims == 3U && get.with_schema && get.with_version);
+    assert((get.columns == std::vector<std::string>{"b", "a"}));
+    assert((get.points == std::vector<chunkdb::ChunkCoord>{{INT64_MIN, 2, 0}, {3, -4, 0}}));
+    ExpectError("GET BLOCKS () FROM t", "expected x");
+    ExpectError("GET BLOCKS (0 0), (1 2 0) FROM t", "points have different dimensions");
+    ExpectError("GET BLOCKS (0 0) FROM t WITH SCHEMA WITH SCHEMA", "WITH SCHEMA is given twice");
+    ExpectError("GET BLOCKS (0 0) FROM t WHERE a = 1", "expected the end");
+
+    const auto set = Get<cql::SetChunk>(
+        "SET CHUNK -1 0 0 IN t BLOCKS (SET -2 0 0 a=$2, b=$1), (DELETE -1 1 0) IF VERSION 12", 2);
+    assert(set.chunk_x == -1 && set.dims == 3U && set.if_version == 12U && set.blocks.size() == 2U);
+    assert((set.blocks.front().point == chunkdb::ChunkCoord{-2, 0, 0}));
+    assert(std::get<cql::Parameter>(set.blocks.front().values.at(0).value).index == 2U);
+    assert(std::get<cql::Parameter>(set.blocks.front().values.at(1).value).index == 1U);
+    assert(set.blocks.back().values.empty());
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS ()", "expected SET");
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS (DELETE 0 0 0)", "must have the chunk's dimensions");
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 a=$1), (SET 1 1 a=$1)", "is used twice");
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 a=a+1)", "expected a value");
+
+    std::string points = "GET BLOCKS (0 0)";
+    for (std::size_t i = 1U; i < cql::kMaxBlockBatchPoints; ++i) points += ", (0 0)";
+    assert(Get<cql::GetBlockPoints>(points + " FROM t").points.size() == cql::kMaxBlockBatchPoints);
+    ExpectError(points + ", (0 0) FROM t", "takes at most 1024 points");
+    std::string edits = "SET CHUNK 0 0 IN t BLOCKS (DELETE 0 0)";
+    for (std::size_t i = 1U; i < 1024U; ++i) edits += ", (DELETE 0 0)";
+    assert(Get<cql::SetChunk>(edits).blocks.size() == 1024U);
+    ExpectError(edits + ", (DELETE 0 0)", "takes at most 1024 edits");
+}
+
 // PUBLISH 'channel' payload ends SET BLOCK, DELETE BLOCK and SET CHUNK
 // (docs/design/MESSAGES.md); a write without it parses as before.
 void TestPublish() {
@@ -1077,6 +1110,7 @@ int main() {
     TestChecks();
     TestErrors();
     TestMigrationSteps();
+    TestBlockBatches();
     TestPublish();
     return 0;
 }

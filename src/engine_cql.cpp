@@ -997,7 +997,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
         std::holds_alternative<cql::SetChunk>(statement))
         return !read_only;
     if (std::holds_alternative<cql::ScanChunks>(statement)) return read_only;
-    return std::holds_alternative<cql::GetBlock>(statement) || std::holds_alternative<cql::GetChunk>(statement) ||
+    return std::holds_alternative<cql::GetBlock>(statement) || std::holds_alternative<cql::GetBlockPoints>(statement) ||
+           std::holds_alternative<cql::GetChunk>(statement) ||
            std::holds_alternative<cql::GetArea>(statement) || std::holds_alternative<cql::Aggregate>(statement) ||
            std::holds_alternative<cql::Describe>(statement) || std::holds_alternative<cql::Ping>(statement) ||
            std::holds_alternative<cql::Begin>(statement) ||
@@ -1009,7 +1010,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 // slots, or needs a writer (WATCH, BEGIN, FLUSH WAL, BACKUP).
 [[nodiscard]] bool AvailableReadOnly(const cql::Statement& statement) {
     if (SessionControl(statement)) return true;
-    return std::holds_alternative<cql::GetBlock>(statement) || std::holds_alternative<cql::GetChunk>(statement) ||
+    return std::holds_alternative<cql::GetBlock>(statement) || std::holds_alternative<cql::GetBlockPoints>(statement) ||
+           std::holds_alternative<cql::GetChunk>(statement) ||
            std::holds_alternative<cql::GetArea>(statement) || std::holds_alternative<cql::ScanChunks>(statement) ||
            std::holds_alternative<cql::Aggregate>(statement) ||
            std::holds_alternative<cql::ShowTableStats>(statement) ||
@@ -1229,6 +1231,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
     std::visit(
         Overloaded{
             [&](const cql::GetBlock& get) { info.verb = "GET BLOCK"; info.table = get.table; info.chunks = 1U; },
+            [&](const cql::GetBlockPoints& get) { info.verb = "GET BLOCKS"; info.table = get.table; },
             [&](const cql::SetBlock& set) { info.verb = "SET BLOCK"; info.table = set.table; info.chunks = 1U; },
             [&](const cql::DeleteBlock& del) { info.verb = "DELETE BLOCK"; info.table = del.table; info.chunks = 1U; },
             [&](const cql::GetChunk& get) { info.verb = "GET CHUNK"; info.table = get.table; info.chunks = 1U; },
@@ -1664,9 +1667,9 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         if (table == nullptr) {
             return missing(chunk->table);
         }
-        const auto info = table->Info();
+        request.parameter_limits.assign(parsed.parameters, 0U);
         if (chunk->metadata) {
-            request.parameter_limits.assign(parsed.parameters, 0U);
+            const auto info = table->Info();
             for (const auto& assignment : *chunk->metadata) {
                 const auto* parameter = std::get_if<cql::Parameter>(&assignment.value);
                 if (parameter == nullptr) continue;
@@ -1677,8 +1680,21 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
                 request.parameter_limits[parameter->index - 1U] = ParameterBytes(at->type);
             }
             request.parameter_bytes_limit = kMaxStatementParameterBytes;
+        } else if (!chunk->blocks.empty()) {
+            const auto geometry = table->geometry();
+            const auto& layout = geometry.layout();
+            for (const auto& edit : chunk->blocks) {
+                for (const auto& assignment : edit.values) {
+                    const auto* parameter = std::get_if<cql::Parameter>(&assignment.value);
+                    if (parameter == nullptr) continue;
+                    const auto index = layout.FindColumn(assignment.column);
+                    if (index == std::string_view::npos)
+                        return reject(Protocol::Error("INVALID_ARGUMENT", "the table has no column " + assignment.column));
+                    request.parameter_limits[parameter->index - 1U] = ParameterBytes(layout.schema().columns[index].type);
+                }
+            }
+            request.parameter_bytes_limit = kMaxStatementParameterBytes;
         } else {
-            request.parameter_limits.assign(parsed.parameters, 0U);
             request.parameter_limits[chunk->state.index - 1U] = ChunkFormBytes(table->geometry(), !chunk->columns.empty());
         }
         AllowMessageParameter(request, chunk->publish.get());
@@ -2257,6 +2273,87 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     return reply;
                 },
+                [&](const cql::GetBlockPoints& get) {
+                    command_class = MetricsRegistry::CommandClass::kRange;
+                    RequireRight(session, get.table, Right::kRead);
+                    auto* txn = session.transaction.get();
+                    const auto lease = txn != nullptr ? TxnLease(session, get.table) : AcquireNamedTable(session, get.table);
+                    auto& store = lease.store();
+                    const auto& geometry = store.geometry();
+                    const auto& layout = geometry.layout();
+                    RequireDimensions(geometry, get.dims);
+                    const bool three_axes = get.dims == 3U;
+                    auto columns = ColumnsOf(layout, get.columns);
+                    if (columns.empty()) {
+                        columns.resize(layout.schema().columns.size());
+                        for (std::size_t index = 0U; index < columns.size(); ++index) columns[index] = index;
+                    }
+                    const auto budget = store.query_limits().max_area_response_bytes;
+                    const auto too_large = [] {
+                        return Protocol::Error("OUT_OF_RANGE",
+                            "GET BLOCKS response exceeds the response byte limit. Request fewer points or columns",
+                            {{"reason", "response_limit"}});
+                    };
+                    std::string reply;
+                    if (get.with_schema) {
+                        Protocol::AppendArrayHeader(reply, 2U);
+                        Protocol::AppendInteger(reply, layout.schema().version);
+                    }
+                    Protocol::AppendArrayHeader(reply, get.points.size());
+                    if (reply.size() > budget) return too_large();
+                    if (reserve_reply) (*reserve_reply)(BlockBatchReplyCaptureBound(layout, columns, get.points.size(), budget));
+                    std::vector<ChunkCoord> covered;
+                    if (txn != nullptr && !txn->read_only) covered.reserve(get.points.size());
+                    std::string prefix;
+                    for (const auto& [x, y, z] : get.points) {
+                        CheckStatementCancellation();
+                        BlockReadMetadata read;
+                        if (txn != nullptr) {
+                            const auto coord = BlockCoord(geometry, x, y, z);
+                            if (!txn->read_only) covered.push_back(coord);
+                            const auto own = txn->writes.find(coord);
+                            if (own != txn->writes.end()) {
+                                read.values = three_axes ? store.BlockInState3D(own->second, x, y, z)
+                                                         : store.BlockInState(own->second, x, y);
+                            } else if (get.with_version) {
+                                read = three_axes ? store.GetBlockWithVersion3DAt(*txn->snapshot, x, y, z)
+                                                  : store.GetBlockWithVersionAt(*txn->snapshot, x, y);
+                            } else {
+                                read.values = three_axes ? store.GetBlock3DAt(*txn->snapshot, x, y, z)
+                                                         : store.GetBlockAt(*txn->snapshot, x, y);
+                            }
+                        } else if (get.with_version) {
+                            read = three_axes ? store.GetBlockWithVersion3D(x, y, z) : store.GetBlockWithVersion(x, y);
+                        } else {
+                            read.values = three_axes ? store.GetBlock3D(x, y, z) : store.GetBlock(x, y);
+                        }
+                        prefix.clear();
+                        if (get.with_version) {
+                            Protocol::AppendArrayHeader(prefix, 2U);
+                            if (read.version) Protocol::AppendInteger(prefix, *read.version);
+                            else Protocol::AppendNull(prefix);
+                        }
+                        if (read.values) Protocol::AppendArrayHeader(prefix, columns.size());
+                        else Protocol::AppendNull(prefix);
+                        auto remaining = budget - reply.size();
+                        if (prefix.size() > remaining) return too_large();
+                        remaining -= prefix.size();
+                        if (read.values) {
+                            for (const auto index : columns) {
+                                CheckStatementCancellation();
+                                const auto bytes = ValueReplyBytes((*read.values)[index]);
+                                if (bytes > remaining) return too_large();
+                                remaining -= bytes;
+                            }
+                        }
+                        reply += prefix;
+                        if (read.values)
+                            for (const auto index : columns) AppendValue(reply, layout.schema().columns[index], (*read.values)[index]);
+                    }
+                    CheckStatementCancellation();
+                    if (txn != nullptr) TxnRead(*txn, covered);
+                    return reply;
+                },
                 [&](const cql::SetBlock& set) {
                     if (set.expressions || set.returning)
                         return BlockWriteWithExpressions(session, &set, nullptr, parameters, command_class, continuation, reserve_reply);
@@ -2406,6 +2503,43 @@ std::string CommandEngine::ExecuteStatement(
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     };
+                    if (!set.blocks.empty()) {
+                        const auto& layout = geometry.layout();
+                        std::set<ChunkCoord, ChunkCoordLess> points;
+                        std::vector<std::vector<ColumnAssignment>> values;
+                        values.reserve(set.blocks.size());
+                        for (const auto& edit : set.blocks) {
+                            CheckStatementCancellation();
+                            const auto& [x, y, z] = edit.point;
+                            if (BlockCoord(geometry, x, y, z) != coord)
+                                throw std::invalid_argument("every block edit must be in the named chunk");
+                            if (!points.insert(edit.point).second)
+                                throw std::invalid_argument("a block appears twice in SET CHUNK BLOCKS");
+                            auto& assignments = values.emplace_back();
+                            assignments.reserve(edit.values.size());
+                            for (const auto& assignment : edit.values) {
+                                const auto& column = layout.schema().columns[RequireColumn(layout, assignment.column)];
+                                const auto* parameter = std::get_if<cql::Parameter>(&assignment.value);
+                                assignments.push_back(ColumnAssignment{.column = assignment.column,
+                                    .value = parameter != nullptr
+                                        ? ParameterValue(column, parameter->index, parameters[parameter->index - 1U])
+                                        : LiteralValue(column, assignment.value)});
+                            }
+                        }
+                        return change([&](ChunkState& state) {
+                            for (std::size_t i = 0U; i < set.blocks.size(); ++i) {
+                                CheckStatementCancellation();
+                                const auto& [x, y, z] = set.blocks[i].point;
+                                if (values[i].empty()) {
+                                    if (set.dims == 3U) store.UnsetBlockInState3D(state, x, y, z);
+                                    else store.UnsetBlockInState(state, x, y);
+                                } else {
+                                    if (set.dims == 3U) store.SetBlockInState3D(state, x, y, z, values[i]);
+                                    else store.SetBlockInState(state, x, y, values[i]);
+                                }
+                            }
+                        });
+                    }
                     // Metadata statements have no state parameter. Handle them
                     // before inspecting the form's one-based parameter index.
                     if (set.metadata) {

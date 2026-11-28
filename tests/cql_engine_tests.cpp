@@ -235,6 +235,10 @@ void TestDescribeRevisionAndReadOnlyUnknown() {
     assert(Contains(reply, "$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n"));
     assert(Contains(engine.Execute(session, "GET BLOCK 0 0 FROM world COLUMNS id WITH VERSION\r\n"),
                     "*2\r\n:" + std::to_string(committed) + "\r\n*1\r\n:1\r\n"));
+    ExpectReply(engine.Execute(session, "GET BLOCKS (0 0), (1 0) FROM world COLUMNS id\r\n"),
+        "*2\r\n*1\r\n:1\r\n_\r\n");
+    ExpectError(engine.Execute(session, "SET CHUNK 0 0 IN world BLOCKS (SET 0 0 id=2)\r\n"),
+        "INVALID_ARGUMENT opened its data directory read-only");
 }
 
 void TestHello() {
@@ -313,12 +317,12 @@ void TestHello() {
     assert(session.greeted);
     assert(Contains(hello, "$14\r\nmax_scan_limit\r\n:1024\r\n"));
     assert(Contains(hello, "$16\r\nserver_signature\r\n$"));
-    assert(Contains(hello, "$8\r\nfeatures\r\n*21\r\n$19\r\nprotocol_foundation\r\n"));
+    assert(Contains(hello, "$8\r\nfeatures\r\n*22\r\n$19\r\nprotocol_foundation\r\n"));
     assert(Contains(hello, "$12\r\nslot_filters\r\n$13\r\nslot_takeover\r\n$7\r\nlineage\r\n"));
     assert(Contains(hello, "$19\r\nconnection_controls\r\n$17\r\nstatement_timeout\r\n$15\r\nchannel_binding\r\n"
         "$11\r\narea_paging\r\n$10\r\narea_scale\r\n$22\r\nread_only_transactions\r\n$9\r\nreturning\r\n"
         "$13\r\nwatch_catalog\r\n$10\r\nslot_areas\r\n$9\r\nscan_area\r\n$18\r\nwatch_area_replace\r\n"
-        "$15\r\nblock_selection\r\n$17\r\nreplication_apply\r\n$8\r\nmessages\r\n"));
+        "$15\r\nblock_selection\r\n$17\r\nreplication_apply\r\n$8\r\nmessages\r\n$13\r\nblock_batches\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
     assert(Contains(hello, "$17\r\nmax_message_bytes\r\n:16384\r\n"));
     ExpectError(engine.Execute(session, "HELLO 3\r\n"), "PROTOCOL HELLO was already sent");
@@ -699,6 +703,44 @@ void TestNonAsciiLiteral() {
     const std::string text = "Қазақ 🌍";
     assert(VersionOf(f.Run("SET BLOCK 0 0 IN world id = 1, name = '" + text + "'")) > 0);
     ExpectReply(f.Run("GET BLOCK 0 0 FROM world COLUMNS name"), "*1\r\n$" + std::to_string(text.size()) + "\r\n" + text + "\r\n");
+}
+
+void TestSetChunkBlockEdits() {
+    Fixture f;
+    ExpectReply(f.Run("CREATE TABLE p (n u8 REQUIRED, name text(8) NULL) CHUNK 2 x 2 x 2 "
+        "CHUNK COLUMNS (owner u8 REQUIRED)"), "+OK\r\n");
+    const std::string batch = "SET CHUNK -1 0 -1 IN p BLOCKS ";
+    const std::string points = "GET BLOCKS (-2 0 -2), (-1 1 -1), (-2 1 -1) FROM p";
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1)"), "INVALID_ARGUMENT REQUIRED chunk columns");
+    (void)VersionOf(f.Run("SET CHUNK -1 0 -1 IN p META owner=5"));
+    (void)VersionOf(f.Run("SET BLOCK -1 1 -1 IN p n=8"));
+    const auto previous = VersionOf(f.Run("SET BLOCK -2 0 -2 IN p n=9, name='keep'"));
+    const auto old = f.Run(points + " WITH VERSION");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1), (SET -2 1 -1 name='bad')"), "INVALID_ARGUMENT");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1), (DELETE -2 0 -2)"), "INVALID_ARGUMENT appears twice");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1), (DELETE 0 0 -2)"), "INVALID_ARGUMENT named chunk");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1) IF ABSENT"), "VERSION_MISMATCH");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1) IF VERSION " + std::to_string(previous - 1U)), "VERSION_MISMATCH");
+    ExpectReply(f.Run(points + " WITH VERSION"), old);
+
+    const auto changed = VersionOf(f.Run(batch + "(SET -2 0 -2 n=$2), (DELETE -1 1 -1), "
+        "(SET -2 1 -1 n=3, name=$1) IF VERSION " + std::to_string(previous), {"new", LittleEndian(1U, 8U)}));
+    assert(changed > previous);
+    const auto applied = "*3\r\n*2\r\n:1\r\n$4\r\nkeep\r\n_\r\n*2\r\n:3\r\n$3\r\nnew\r\n";
+    ExpectReply(f.Run(points), applied);
+    assert(VersionOf(f.Run(batch + "(SET -2 0 -2 n=1)")) == changed);
+
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(batch + "(SET -2 0 -2 n=4), (DELETE -2 1 -1)"), "_\r\n");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=5), (SET -2 1 -1 name='bad')"), "INVALID_ARGUMENT");
+    ExpectReply(f.Run(points + " COLUMNS n WITH VERSION"), "*3\r\n*2\r\n_\r\n*1\r\n:4\r\n*2\r\n_\r\n_\r\n*2\r\n_\r\n_\r\n");
+    ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
+    ExpectReply(f.Run(points), applied);
+
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(batch + "(SET -2 0 -2 n=4), (DELETE -2 1 -1)"), "_\r\n");
+    assert(VersionOf(f.Run("COMMIT")) > changed);
+    ExpectReply(f.Run(points + " COLUMNS n"), "*3\r\n*1\r\n:4\r\n_\r\n_\r\n");
 }
 
 void TestAreaStatements() {
@@ -1333,6 +1375,7 @@ int main(int argc, char** argv) {
     TestPlanParametersBoundsTheirTotal();
     TestDistinctLargeMaximumParameters();
     TestChunkStatements();
+    TestSetChunkBlockEdits();
     TestAreaStatements();
     TestPagedAreaInTransactionAfterEmptyingWrite();
     TestAreaFromFiles();
