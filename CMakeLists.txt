@@ -424,7 +424,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME coordinate_hash_seed_failure COMMAND chunkdb_coordinate_hash_seed_test --failure)
     set_tests_properties(coordinate_hash_seed_failure PROPERTIES TIMEOUT 60 LABELS "smoke")
 
-    foreach(format IN ITEMS area_cursor sectioned_chunk_form txn_intent_format populated_index_format archive_base_format commit_group_identity commit_group_format commit_group_journal commit_group_coordinator commit_group_owner_format commit_owner_value_format commit_owner_artifact_io commit_owner_bootstrap commit_request_fingerprint wal_group_frame catalog_txn_snapshot ordinary_write_failure chunk_file_header chunk_identity chunk_schema chunk_storage_format chunk_columns chunk_metadata_runtime typed_chunk_form atomic_stream block_coordinates wal_prefix wal_stream_replay shared_file_input wal_durability_pin chunk_coordinate_index table_chunk_columns world_coordinates_3d feed_archive_base feed_alias_recovery chunk_mutation_model chunk_identity_scan rollback_preflight table_tombstones cql_chunk_model feed_chunk_model feed_chunk_protocol wal_barrier_memory chunk_column_expressions read_only_index_refresh secondary_index byte_budgets)
+    foreach(format IN ITEMS area_cursor sectioned_chunk_form txn_intent_format populated_index_format archive_base_format commit_group_identity commit_group_format commit_group_journal commit_group_coordinator commit_group_owner_format commit_owner_value_format commit_owner_artifact_io commit_owner_bootstrap commit_request_fingerprint wal_group_frame catalog_txn_snapshot ordinary_write_failure chunk_file_header chunk_identity chunk_schema chunk_storage_format chunk_columns chunk_metadata_runtime typed_chunk_form atomic_stream block_coordinates wal_prefix wal_stream_replay commit_group_wal shared_file_input wal_durability_pin chunk_coordinate_index table_chunk_columns world_coordinates_3d feed_archive_base feed_alias_recovery chunk_mutation_model chunk_identity_scan rollback_preflight table_tombstones cql_chunk_model feed_chunk_model feed_chunk_protocol wal_barrier_memory chunk_column_expressions read_only_index_refresh secondary_index byte_budgets)
         add_executable(chunkdb_${format}_test tests/${format}_tests.cpp)
         target_link_libraries(chunkdb_${format}_test PRIVATE chunkdb_core)
         target_include_directories(chunkdb_${format}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -441,7 +441,8 @@ if(CHUNKDB_BUILD_TESTS)
     endif()
     # The crash children of the owner artifacts and the coordinator run in the crash label.
     add_test(NAME commit_owner_artifact_io_crash COMMAND chunkdb_commit_owner_artifact_io_test --case crash)
-    set_tests_properties(commit_owner_artifact_io_crash PROPERTIES TIMEOUT 300)
+    add_test(NAME commit_group_journal_append_crash COMMAND chunkdb_commit_owner_artifact_io_test --case journal-append-crash)
+    set_tests_properties(commit_owner_artifact_io_crash commit_group_journal_append_crash PROPERTIES TIMEOUT 300)
     add_test(NAME commit_group_coordinator_crash COMMAND chunkdb_commit_group_coordinator_test --case crash)
     set_tests_properties(commit_group_coordinator_crash PROPERTIES TIMEOUT 300)
 
@@ -1274,6 +1275,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_catalog_txn_snapshot_test
         chunkdb_ordinary_write_failure_test
         chunkdb_commit_group_journal_test
+        chunkdb_commit_group_wal_test
         chunkdb_commit_group_coordinator_test
         chunkdb_commit_group_verify_test
         chunkdb_commit_group_owner_format_test
@@ -1594,6 +1596,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunk_coordinate_index_crash
         table_tombstones_crash
         commit_owner_artifact_io_crash
+        commit_group_journal_append_crash
         commit_group_coordinator_crash
         recover_table
         version_clock_crash

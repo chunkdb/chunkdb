@@ -803,9 +803,11 @@ std::wstring Quote(const std::wstring& input) {
     result.append(slashes * 2U, L'\\'); return result + L'"';
 }
 #endif
-int CrashChild(const std::filesystem::path& executable, const std::filesystem::path& root, unsigned point) {
+int CrashChild(const std::filesystem::path& executable, const std::filesystem::path& root, unsigned point,
+    const char* mode = "--crash") {
 #ifdef _WIN32
-    auto command = Quote(executable.wstring()) + L" --crash " + Quote(root.wstring()) + L" " + std::to_wstring(point);
+    auto command = Quote(executable.wstring()) + L" " + std::filesystem::path(mode).wstring() +
+        L" " + Quote(root.wstring()) + L" " + std::to_wstring(point);
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
     assert(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0U, nullptr, nullptr,
         &startup, &process) != 0);
@@ -819,7 +821,7 @@ int CrashChild(const std::filesystem::path& executable, const std::filesystem::p
 #else
     const auto number = std::to_string(point);
     const auto pid = ::fork(); assert(pid >= 0);
-    if (pid == 0) { ::execl(executable.c_str(), executable.c_str(), "--crash", root.c_str(), number.c_str(), nullptr); std::_Exit(127); }
+    if (pid == 0) { ::execl(executable.c_str(), executable.c_str(), mode, root.c_str(), number.c_str(), nullptr); std::_Exit(127); }
     int status = 0; assert(::waitpid(pid, &status, 0) == pid && WIFEXITED(status)); return WEXITSTATUS(status);
 #endif
 }
@@ -889,6 +891,118 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         assert(LoadFile(root / "sentinel") == Bytes{'s'});
     }
 }
+
+enum class JournalCrashPoint : unsigned {
+    kDecisionAppend, kDecisionSync, kReceiptAppend, kReceiptSync, kInventoryTemporarySync, kInventoryFileSync,
+    kInventoryDirectorySync,
+};
+
+struct JournalCrashRecords {
+    CommitGroupId group{0xA1U};
+    Bytes decision = Decision(group);
+    std::array<std::uint8_t, kCommitReceiptBytes> receipt =
+        SerializeCommitGroupReceipt({kScope.directory_id, group, crypto::Sha256Of(decision)});
+
+    Bytes Prefix(bool with_receipt) const {
+        auto bytes = JournalHeader();
+        bytes.insert(bytes.end(), decision.begin(), decision.end());
+        if (with_receipt) bytes.insert(bytes.end(), receipt.begin(), receipt.end());
+        return bytes;
+    }
+
+    CommitJournalInventory Inventory() const {
+        const auto bytes = Prefix(true);
+        return {kJournal, 2U, {bytes.size(), group, CommitRecordKind::kReceipt, crypto::Sha256Of(bytes)}};
+    }
+};
+
+[[noreturn]] void CrashJournalAppend(JournalCrashPoint point, const std::filesystem::path& root) {
+    ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+    CommitOwnerArtifactIo writer(root, kScope, lock, false);
+    auto journal = writer.OpenJournal(kJournal);
+    (void)journal.Scan(EmptyInventory());
+    const JournalCrashRecords records;
+    (void)journal.Append(records.decision);
+    if (point == JournalCrashPoint::kDecisionAppend) ExitAbruptly(86);
+    journal.Sync();
+    if (point == JournalCrashPoint::kDecisionSync) ExitAbruptly(86);
+    (void)journal.Append(records.receipt);
+    if (point == JournalCrashPoint::kReceiptAppend) ExitAbruptly(86);
+    journal.Sync();
+    if (point == JournalCrashPoint::kReceiptSync) ExitAbruptly(86);
+
+    const auto inventory = records.Inventory();
+    const auto leaf = root / kObjects / Hex(crypto::Sha256Of(SerializeCommitJournalInventory(inventory)));
+    bool inventory_synced = false;
+    SetFileSyncObserverForTests([&](const auto& path) {
+        if (point == JournalCrashPoint::kInventoryTemporarySync && path.filename().string().starts_with(".owner-stage-"))
+            ExitAbruptly(86);
+        if (path == leaf) {
+            if (point == JournalCrashPoint::kInventoryFileSync) ExitAbruptly(86);
+            inventory_synced = true;
+        }
+    });
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (point == JournalCrashPoint::kInventoryDirectorySync && inventory_synced && path == root / kObjects)
+            ExitAbruptly(86);
+    });
+    (void)writer.StageJournalInventory(inventory);
+    ExitAbruptly(87);
+}
+
+void JournalAppendCrashBoundaries(const std::filesystem::path& executable) {
+    constexpr std::array points{JournalCrashPoint::kDecisionAppend, JournalCrashPoint::kDecisionSync,
+        JournalCrashPoint::kReceiptAppend, JournalCrashPoint::kReceiptSync, JournalCrashPoint::kInventoryTemporarySync,
+        JournalCrashPoint::kInventoryFileSync, JournalCrashPoint::kInventoryDirectorySync};
+    const JournalCrashRecords records;
+    const auto old_inventory = EmptyInventory();
+    const auto new_inventory = records.Inventory();
+    const auto new_bytes = SerializeCommitJournalInventory(new_inventory);
+    const CommitOwnerObjectRef new_ref{CommitOwnerObjectKind::kJournalInventory, new_bytes.size(), crypto::Sha256Of(new_bytes)};
+    for (const auto point : points) {
+        test::ScopedTempDir temporary("chunkdb-journal-append-crash");
+        const auto root = std::filesystem::canonical(temporary.path());
+        const auto inactive = SerializeCommitOwnerRoot(Inactive());
+        CommitOwnerObjectRef old_ref;
+        {
+            ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+            CommitOwnerArtifactIo writer(root, kScope, lock, false);
+            (void)writer.InstallCanonicalInactive();
+            (void)writer.CreateJournal(kJournal);
+            old_ref = writer.StageJournalInventory(old_inventory).reference;
+        }
+        Save(root / "sentinel", Bytes{'s'});
+        const auto status = CrashChild(executable, root, static_cast<unsigned>(point), "--journal-append-crash");
+        if (status != 86) std::fprintf(stderr, "journal append crash point %u exited %d\n", static_cast<unsigned>(point), status);
+        assert(status == 86);
+
+        const bool with_receipt = point >= JournalCrashPoint::kReceiptAppend;
+        const auto expected = records.Prefix(with_receipt);
+        assert(LoadFile(JournalLeaf(root)) == expected);
+        assert(LoadFile(root / kRoot) == Bytes(inactive.begin(), inactive.end()));
+        assert(LoadFile(root / "sentinel") == Bytes{'s'});
+        CommitOwnerArtifactIo reader(root, kScope);
+        auto journal = reader.OpenJournal(kJournal);
+        const auto scan = journal.Scan(reader.ReadJournalInventory(old_ref).value);
+        assert(scan.certified.cut == old_inventory.certified);
+        assert(scan.complete_bytes == expected.size() && scan.measured_bytes == expected.size());
+        assert(scan.uncertified.size() == (with_receipt ? 2U : 1U));
+        assert(scan.uncertified.front().kind == CommitRecordKind::kDecision && scan.uncertified.front().group == records.group);
+        if (with_receipt)
+            assert(scan.uncertified.back().kind == CommitRecordKind::kReceipt && scan.uncertified.back().group == records.group);
+
+        const auto inventory_path = root / kObjects / Hex(new_ref.sha256);
+        if (point < JournalCrashPoint::kInventoryFileSync) {
+            assert(!std::filesystem::exists(inventory_path));
+        } else {
+            const auto staged = reader.ReadJournalInventory(new_ref);
+            assert(staged.value == new_inventory);
+            const auto staged_scan = journal.Scan(staged.value);
+            assert(staged_scan.certified.cut == new_inventory.certified && staged_scan.uncertified.empty());
+        }
+    }
+}
+
 // Only a lock that pinned its root may stage, and the pin refuses a symlinked
 // root before the lock directory is created.
 // Every lock pins its root, following a link at the root itself once: a writer
@@ -922,6 +1036,8 @@ void ExplicitRootPin() {
 int main(int argc, char** argv) {
     owner_artifact_allocation::CalibrateAligned();
     if (argc == 4 && std::string(argv[1]) == "--crash") { Crash(static_cast<unsigned>(std::stoul(argv[3])), argv[2]); return 2; }
+    if (argc == 4 && std::string_view(argv[1]) == "--journal-append-crash")
+        CrashJournalAppend(static_cast<JournalCrashPoint>(std::stoul(argv[3])), argv[2]);
     using Case = std::pair<std::string_view, void(*)()>;
     const std::array cases{
         Case{"identity", CompleteNativeIdentity},
@@ -937,6 +1053,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
         if (std::string_view(argv[2]) == "crash") { CrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
+        if (std::string_view(argv[2]) == "journal-append-crash") {
+            JournalAppendCrashBoundaries(std::filesystem::absolute(argv[0]));
+            return 0;
+        }
         return 2;
     }
     if (argc != 1) return 2;

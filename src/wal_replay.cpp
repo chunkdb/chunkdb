@@ -597,6 +597,73 @@ FeedFrameInfo InspectFeedFrame(
         FrameMessage(bytes, frame)};
 }
 
+CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source, const Geometry& geometry,
+    const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
+    const std::function<void(const CommitGroupWalFrame&)>& visit) {
+    const auto& header = source.Header();
+    const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
+    if (header.size() >= 10U && ReadLe16(header, 8U) == 1U)
+        throw EarlierDevelopmentFormatError();
+    try {
+        ValidateWalHeader(header, coord, table_id, features, geometry.dims());
+    } catch (const std::runtime_error&) {
+        // A complete checked header with invalid context is damage, even if
+        // its remaining bytes look like an interrupted first append.
+        const auto crc_at = header_bytes - 4U;
+        if ((header.size() == header_bytes && Crc32(header.data(), crc_at) == ReadLe32(header, crc_at)) ||
+            !IsInterruptedCreation(header, coord, table_id, geometry.dims()) || !source.AllZeroAfterHeader()) throw;
+        return {CommitGroupWalEnd::kInterruptedCreation, 0U};
+    }
+
+    const FeatureFlags file_features{
+        .incompat = ReadLe32(header, 16U),
+        .ro_compat = ReadLe32(header, 20U),
+        .compat = ReadLe32(header, 24U),
+    };
+    const bool may_skip_unknown = MaySkipUnknownTypes(UnionFeatures(file_features, features));
+    auto offset = header_bytes;
+    std::uint64_t previous_revision = 0U;
+    ParsedFrame frame;
+    while (offset < source.Size()) {
+        const auto window = source.Frame(offset);
+        std::string reason;
+        bool reaches_end = false;
+        bool intact = false;
+        if (!ParseFrame(window.bytes, window.offset, geometry, may_skip_unknown,
+                (features.incompat & kFeatureFeedSlots) != 0U, (features.incompat & kFeatureCommitGroups) != 0U,
+                (features.incompat & kFeatureMessages) != 0U, &frame, &reason, &reaches_end, &intact, source.Size() - offset)) {
+            if (!intact && (reaches_end || !source.HasLaterFrameHeader(offset)))
+                return {CommitGroupWalEnd::kCrashTail, offset};
+            throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": " + reason);
+        }
+        if (frame.revision <= previous_revision)
+            throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": frame_revision_order");
+        previous_revision = frame.revision;
+        if (frame.group) {
+            const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
+            visit({.table_epoch = table_id, .coord = coord, .dims = geometry.dims(), .group = *frame.group,
+                .revision = frame.revision, .commit_time_ms = frame.commit_time_ms, .schema_version = frame.schema_version,
+                .offset = offset, .bytes = frame.size, .sha256 = crypto::Sha256Of(raw)});
+        }
+        offset += frame.size;
+    }
+    return {CommitGroupWalEnd::kComplete, offset};
+}
+
+void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const CommitGroupWalFrame& frame) {
+    if (frame.group.id != decision.id || frame.group.member_count != decision.members.size() ||
+        frame.group.member_ordinal >= decision.members.size())
+        throw std::runtime_error("commit group WAL reference differs from decision");
+    const auto& member = decision.members[static_cast<std::size_t>(frame.group.member_ordinal)];
+    if (member.kind != CommitGroupMemberKind::kChanged || frame.table_epoch != member.table_epoch ||
+        frame.dims != member.dims || frame.coord != member.coord)
+        throw std::runtime_error("commit group WAL member context differs from decision");
+    if (frame.revision != member.revision || frame.commit_time_ms != member.commit_time_ms ||
+        frame.schema_version != member.schema_version || frame.offset != member.frame_offset ||
+        frame.bytes != member.frame_bytes || frame.sha256 != member.frame_sha256)
+        throw std::runtime_error("commit group WAL member identity or exact frame differs from decision");
+}
+
 WalReplayResult wal_detail::ReplayFromSource(
     ReplaySource& source,
     const Geometry& geometry,

@@ -425,7 +425,7 @@ TLVs fill their declared area exactly; each known type appears at most once:
 | 1 TAG | nonempty opaque bytes |
 | 2 SCHEMA | schema version `u64`; absent means version 1 |
 | 3 USER | nonempty writer-identity bytes, requiring the feed-slots feature; absent for anonymous writes |
-| 4 GROUP | reserved for commit groups: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal; this build refuses a frame that carries it, also in a table with `commit_groups` |
+| 4 GROUP | reserved for commit groups: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal. Serving replay refuses GROUP frames, including in a table with `commit_groups`. |
 | 5 MESSAGE | channel length `u8` (1–63), the channel (`[a-z_][a-z0-9_.]*`), then 0–16384 message bytes, requiring the `messages` feature; never in a collection frame |
 
 All TLVs including their four-byte headers must fit the 65535-byte area; TAG's usable size therefore depends on other metadata in the frame.
@@ -621,6 +621,7 @@ That rule shares the live-WAL limit: a crash that loses an earlier unsynced reco
 A checksum-valid record with an invalid structure, a seal record, conflicting decisions and a receipt without its matching decision are damage.
 No path truncates a journal tail in this build.
 The internal coordinator can stage a generation-two ACTIVE root object that names an empty journal generation, but it never replaces the canonical INACTIVE root.
+The internal discovery reader streams complete GROUP frames from a measured live WAL. A companion check binds each discovered frame to its exact changed member in a checked decision. Ordinary WAL replay still refuses those frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
 Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 ## Feed slots and archives

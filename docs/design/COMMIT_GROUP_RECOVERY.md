@@ -84,6 +84,13 @@ A declared member count is only a consistency claim; allocation and plan cardina
 Private checked pages and a bounded cache hold the recovery catalogue, so the scan does not require a whole-WAL buffer or an unbounded in-memory member map.
 A plan-storage failure refuses recovery before changing original files.
 
+The per-WAL discovery reader is implemented for a pinned, measured live WAL supplied with its admitted table context.
+It uses the ordinary WAL parser and streams each complete GROUP frame to a private visitor with its epoch, dimensions, coordinate, producing identity, group reference, offset, length and raw SHA-256.
+It distinguishes an interrupted creation from a header-only WAL and reports the last complete boundary above a valid header.
+It classifies crash-shaped tails with the live-WAL rules and refuses checksum-valid frames that fail semantic checks.
+A decision check binds those facts to its exact changed member, including the ordinal and claimed count.
+Those facts are inputs to directory recovery. Namespace enumeration, anchor and prefix replay, and whole-group decisions still precede any authorization to replay or trim.
+
 A group with no checked decision is discovered from its surviving frames even when some logical members never reached disk.
 Its first frame on every discovered coordinate is a rollback boundary, and the complete preceding prefix is admitted over that coordinate's checked durable image or retained-empty state.
 A valid header with no preceding producing frame is an unwritten base; retaining that header after rollback does not invent a producing identity.

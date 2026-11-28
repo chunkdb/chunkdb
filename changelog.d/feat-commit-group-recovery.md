@@ -1,0 +1,1 @@
+- Add internal WAL discovery and exact decision-member validation for commit group recovery (#136)
