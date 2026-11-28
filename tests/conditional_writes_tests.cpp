@@ -520,12 +520,17 @@ void TestNameFloorVersions() {
     assert(VersionOf(f.Run("SET CHUNK 5 0 IN bank META status = 1 IF VERSION " + s(floor))) > floor);
     // A GET AREA row's form carries the floor.
     assert(FormVersion(FirstForm(f.Run("GET AREA 6 0 TO 6 0 FROM bank"))) == floor);
+    assert(FormVersion(FirstForm(f.Run("GET BLOCKS 24 0 TO 24 0 FROM bank"))) == floor);
     // SCAN CHUNKS rows and their WITH DATA forms carry the floor.
     assert(Contains(f.Run("SCAN CHUNKS FROM bank AFTER 6 0 LIMIT 1"), "*3\r\n:7\r\n:0\r\n:" + s(floor) + "\r\n"));
     const auto scan = f.Run("SCAN CHUNKS FROM bank AFTER 6 0 LIMIT 1 WITH DATA");
     const auto row = "*4\r\n:7\r\n:0\r\n:" + s(floor) + "\r\n";
     assert(scan.find(row) != std::string::npos);
     assert(FormVersion(FirstForm(scan.substr(scan.find(row) + row.size()))) == floor);
+    const auto selected_scan = f.Run("SCAN CHUNKS FROM bank BLOCKS 28 0 TO 28 0 WITH DATA");
+    const auto selected_row = selected_scan.find(row);
+    assert(selected_row != std::string::npos);
+    assert(FormVersion(FirstForm(selected_scan.substr(selected_row + row.size()))) == floor);
     // Inside a transaction: GET BLOCK ... WITH VERSION at the snapshot, and the
     // version a refused condition answers.
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");

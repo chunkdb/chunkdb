@@ -1,13 +1,25 @@
 // RESTORE TABLE into a running catalog, SWAP TABLES and ALTER TABLE ... RENAME
 // TO (docs/design/RESTORE_TABLE.md).
+#include <algorithm>
 #include <limits>
 #include <stop_token>
 
 #include "chunk_store_internal.hpp"
 #include "feed_slots.hpp"
+#include "feature_flags.hpp"
 #include "restore_table_test_utils.hpp"
 #include "statement_control.hpp"
 #include "txn_test_utils.hpp"
+
+namespace chunkdb {
+struct BackupTestAccess {
+    static bool CanActivateFeature(TableCatalog& catalog) {
+        if (!catalog.feature_metadata_gate_.try_lock()) return false;
+        catalog.feature_metadata_gate_.unlock();
+        return true;
+    }
+};
+}
 
 namespace {
 using namespace chunkdb;
@@ -197,6 +209,42 @@ void RenameOntoDroppedRefusesExistingStaleVersion() {
     RefusesExistingStaleVersion(catalog, "t", stale);
 }
 
+void RestoreKeepsOwnerStableDuringRewrite() {
+    Source source;
+    auto config = source.Config();
+    config.data_dir = source.root / "destination";
+    { TableCatalog initialized(config); }
+    auto directory = *ReadDataDirManifest(config.data_dir);
+    directory.features.incompat &= ~kFeatureCommitGroups;
+    directory.commit_owner.reset();
+    AtomicWrite(DataDirManifestPath(config.data_dir), SerializeDataDirManifest(directory), true, true);
+    assert(std::filesystem::remove(config.data_dir / "chunkdb.groups.owner"));
+    TableCatalog catalog(config);
+
+    bool rewrite_checked = false;
+    struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path.parent_path().filename() != ".chunkdb.staging") return;
+        const auto manifest = ReadStoreManifest(path);
+        if (manifest && manifest->store_id != source.epoch) {
+            assert(!BackupTestAccess::CanActivateFeature(catalog));
+            rewrite_checked = true;
+        }
+    });
+    auto request = source.Request();
+    request.progress = [&](std::uint64_t files, std::uint64_t, std::uint64_t, std::uint64_t) {
+        if (files == 0U) assert(catalog.EnableFeature("commit_groups"));
+    };
+    const auto restored = catalog.RestoreTable(request);
+    assert(rewrite_checked);
+    const auto scope = ReadDataDirManifest(config.data_dir)->commit_owner;
+    assert(scope && scope != ReadDataDirManifest(source.backup)->commit_owner);
+    assert(ReadStoreManifest(config.data_dir / "tables" / request.name)->commit_owner == scope);
+    const auto table = catalog.Require(request.name);
+    assert(table->store_id() == restored.epoch);
+    assert(table->Acquire()->store().GetBlockBits(8, 0) == "00000011");
+}
+
 void LeavesNothingAfterRefusal(const Source& source, TableCatalog& catalog) {
     assert(Entries(source.data / ".chunkdb.staging") == 0U);
     assert(Entries(source.data / "tables") == 1U && catalog.TableCount() == 1U);
@@ -291,6 +339,41 @@ void DamagedBackups() {
         std::filesystem::create_symlink(moved, wal);
     }, "unsafe backup entry");
 #endif
+}
+
+void RefusesDamagedBackupOwner() {
+    RefusesDamagedBackup([](const auto& copy) {
+        auto record = ReadBackupRecord(copy);
+        const auto entry = std::find_if(record.files.begin(), record.files.end(),
+            [](const auto& file) { return file.relative_path == kDataDirManifestFileName; });
+        assert(entry != record.files.end());
+        entry->crc32 ^= 1U;
+        AtomicWrite(copy / kBackupMarkerName, SerializeBackupRecord(record), true, true);
+    }, "backup inventory checksum mismatch: chunkdb.manifest");
+    RefusesDamagedBackup([](const auto& copy) {
+        assert(std::filesystem::remove(copy / "chunkdb.groups.owner"));
+    }, "claimed owner is not initial INACTIVE generation one");
+    RefusesDamagedBackup([](const auto& copy) {
+        auto record = ReadBackupRecord(copy);
+        assert(std::erase_if(record.files, [](const auto& file) { return file.relative_path == "chunkdb.groups.owner"; }) == 1U);
+        AtomicWrite(copy / kBackupMarkerName, SerializeBackupRecord(record), true, true);
+    }, "backup inventory is missing the canonical commit owner");
+    RefusesDamagedBackup([](const auto& copy) {
+        auto record = ReadBackupRecord(copy);
+        const auto owner = std::find_if(record.files.begin(), record.files.end(),
+            [](const auto& file) { return file.relative_path == "chunkdb.groups.owner"; });
+        assert(owner != record.files.end());
+        owner->crc32 ^= 1U;
+        AtomicWrite(copy / kBackupMarkerName, SerializeBackupRecord(record), true, true);
+    }, "backup inventory checksum or length mismatch: chunkdb.groups.owner");
+    RefusesDamagedBackup([](const auto& copy) {
+        auto directory = *ReadDataDirManifest(copy);
+        CommitOwnerRoot owner;
+        owner.scope = *directory.commit_owner;
+        owner.generation = 2U;
+        const auto bytes = SerializeCommitOwnerRoot(owner);
+        AtomicWrite(copy / "chunkdb.groups.owner", {bytes.begin(), bytes.end()}, true, true);
+    }, "claimed owner is not initial INACTIVE generation one");
 }
 
 void InjectedFailures() {
@@ -563,6 +646,37 @@ void ExhaustedNameFloor() {
     assert(Throws<std::overflow_error>([&] { store.SetBlockBits(8, 0, "00100000"); })
                .find("version clock exhausted") != std::string::npos);
     assert(store.GetBlockBits(8, 0) == "11111111");
+}
+
+void RefusesNameMoveAfterEarlyExtension() {
+    Source source;
+    constexpr std::uint64_t range = 65536U;
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto first = max - 2U * range - 1U;
+    constexpr auto ceiling = first + range;
+    constexpr auto extension_trigger = ceiling - range / 2U;
+    const auto record = source.data / "tables/t/chunkdb.version";
+    AtomicWrite(record, SerializeVersionClockRecord(first), true, true);
+    TableCatalog catalog(source.Config());
+    const auto table = catalog.Require("t");
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+    for (std::uint64_t token = first; token < extension_trigger; ++token) {
+        assert(store.ReserveChunkVersionForTests() == token);
+    }
+    store.ArmVersionClockExtensionPauseForTests();
+    assert(store.ReserveChunkVersionForTests() == extension_trigger);
+    assert(store.WaitForVersionClockExtensionPauseForTests());
+    // Replace the record without publishing the new ceiling to live writers.
+    txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_VERSION_EXTENSION_AFTER_REPLACE_BEFORE_DIR_SYNC_ONCE", "1");
+    store.ResumeVersionClockExtensionForTests(/*fail=*/false);
+    lease.reset();
+    assert(Throws<std::overflow_error>([&] { catalog.RenameTable("t", "other", nullptr); })
+               .find("version clock exhausted") != std::string::npos);
+    assert(catalog.Find("t") == table && catalog.Find("other") == nullptr && catalog.Fences().empty());
+    std::uint64_t recorded = 0U;
+    assert(TryParseVersionClockRecord(LoadFile(record), &recorded) && recorded == max - 1U);
+    assert(table->Acquire()->store().VersionClockCeilingForTests() == ceiling);
 }
 
 void SwapRefusals() {
@@ -905,8 +1019,10 @@ void RenameStatementStops() {
 int main() {
     RestoresIntoNewName();
     KeepsTheBackedUpName();
+    RestoreKeepsOwnerStableDuringRewrite();
     Refusals();
     DamagedBackups();
+    RefusesDamagedBackupOwner();
     InjectedFailures();
     FailedRestoreNameFloor();
     RecoverLeavesRunningRestore();
@@ -918,6 +1034,7 @@ int main() {
     RenameStatementStops();
     RenameRefusesStaleVersions();
     ExhaustedNameFloor();
+    RefusesNameMoveAfterEarlyExtension();
     if (kAtomicExchange) {
         SwapRefusesStaleVersions();
         SwapsNames();

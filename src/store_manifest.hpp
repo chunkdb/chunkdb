@@ -14,6 +14,7 @@
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/schema.hpp"
 #include "feature_flags.hpp"
+#include "commit_group_owner_format.hpp"
 
 namespace chunkdb {
 
@@ -59,6 +60,7 @@ inline constexpr std::uint16_t kOptionFeedBufferBytes = 8;         // u64, > 0
 inline constexpr std::uint16_t kOptionSlotMaxBytes = 9;            // u64, > 0
 inline constexpr std::uint16_t kOptionParentEpoch = 10;            // 16-byte store id
 inline constexpr std::uint16_t kOptionForkRevision = 11;           // u64, including zero
+inline constexpr std::uint16_t kOptionCommitOwnerScope = 16;        // checked 40-byte immutable scope
 // The name floor of a table that took its name by SWAP TABLES, RENAME TO or
 // RESTORE TABLE (ChunkStore::ReportedVersion); absent when zero.
 inline constexpr std::uint16_t kOptionNameFloor = 15;              // u64, > 0
@@ -75,11 +77,12 @@ struct StoreManifest {
     // Owned metadata is separate from mutable options, so option replacements
     // cannot erase the restore relationship. Both TLVs are absent or present.
     std::optional<TableLineage> lineage{};
-    // Owned like the lineage: option replacements keep it. 0 when absent.
-    std::uint64_t name_floor = 0;
     // Omitted only by block-only construction APIs; the encoded envelope
     // always contains its complete companion domain and shared history.
     std::optional<TableSchema> chunk_schema{};
+    std::optional<CommitOwnerScope> commit_owner{};
+    // Owned like the lineage: option replacements keep it. 0 when absent.
+    std::uint64_t name_floor = 0;
 };
 
 // Options area holding every option of `options`.
@@ -142,6 +145,7 @@ struct DataDirManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
     StoreId data_dir_id{};
     std::vector<std::uint8_t> options;
+    std::optional<CommitOwnerScope> commit_owner{};
 };
 
 // Every version token a table that gave up its name issued is below the
@@ -150,6 +154,7 @@ struct DataDirManifest {
 // it, so a table that takes a name never reuses a token of a table that
 // held it. 0 when the option is absent.
 inline constexpr std::uint16_t kDataDirOptionVersionFloor = 1;
+inline constexpr std::uint16_t kDataDirOptionCommitOwnerScope = 2;
 [[nodiscard]] std::uint64_t DataDirVersionFloor(const DataDirManifest& manifest);
 void SetDataDirVersionFloor(DataDirManifest* manifest, std::uint64_t floor);
 
