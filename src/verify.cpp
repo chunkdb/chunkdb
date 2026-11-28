@@ -180,6 +180,7 @@ struct CheckedIndex {
     chunkdb::IndexInventoryHeader inventory;
     std::map<chunkdb::ChunkCoord, chunkdb::ChunkIndexRecord> retained;
     std::map<chunkdb::ChunkCoord, chunkdb::ChunkIndexRecord> unpublished;
+    std::map<chunkdb::ChunkCoord, chunkdb::ChunkIndexRecord> counted;
     std::map<chunkdb::ChunkCoord, Artifact> artifacts;
     std::map<chunkdb::ChunkCoord, std::uint64_t> wal_cuts;
 };
@@ -254,9 +255,9 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
             Report(counters, false, "index_log_unpublished_suffix", log_path,
                 "published_bytes=" + std::to_string(checked.valid_bytes));
         for (const auto& [coord, record] : checked.latest) {
-            (void)coord;
             (void)geometry.LayoutAt(record.schema_version);
             ObserveRevision(counters, record.revision);
+            if (listed && record.present_blocks) result.counted.emplace(coord, record);
         }
         for (const auto& [coord, boundary] : checked.empty_boundaries) {
             ObserveRevision(counters, boundary.revision);
@@ -359,6 +360,17 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
     chunkdb::ChunkVars vars;
     std::shared_ptr<const chunkdb::ChunkColumnState> columns;
     std::uint64_t revision = 0U, time = 0U, schema = 0U;
+    const auto check_count = [&](const std::filesystem::path& artifact) {
+        if (!index) return;
+        const auto record = index->counted.find(coord);
+        if (record == index->counted.end() || record->second.revision != revision) return;
+        const auto count = chunkdb::PresentBlockCount(presence);
+        if (record->second.commit_time_ms != time || *record->second.present_blocks != count)
+            Report(counters, true, "index_present_blocks_mismatch", artifact,
+                "revision=" + std::to_string(revision) + " index=" + std::to_string(*record->second.present_blocks) +
+                " chunk=" + std::to_string(count) + " index_time=" + std::to_string(record->second.commit_time_ms) +
+                " chunk_time=" + std::to_string(time));
+    };
     if (std::filesystem::exists(image_path)) {
         ++counters->checked;
         try {
@@ -369,12 +381,14 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
             vars = std::move(image.vars); columns = std::move(image.chunk_columns);
             revision = image.revision; time = image.commit_time_ms; schema = image.schema_version;
             ObserveRevision(counters, revision);
+            check_count(image_path);
         } catch (const std::exception& error) {
             Report(counters, true, "chunk_image_invalid", image_path, error.what());
             return; // An invalid image grants no empty replay base.
         }
     }
     if (index == nullptr) return; // Retained-base admission failed independently.
+    const auto image_revision = revision;
     try {
         if (const auto boundary = index->retained.find(coord); boundary != index->retained.end())
             ApplyBoundary(geometry, boundary->second, revision, time, schema, payload, presence, vars, columns);
@@ -415,6 +429,7 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
                 if (revision != 0U) schema = geometry.layout().schema().version;
             }
         }
+        if (revision != image_revision) check_count(wal_path);
         chunkdb::BringChunkColumnsToSchema(geometry, schema, geometry.chunk_schema().version, &columns);
         if (index->unpublished.contains(coord)) index->artifacts.emplace(coord, CheckedIndex::Artifact{
             revision, time, chunkdb::ChunkPopulated(geometry, presence, columns.get())});

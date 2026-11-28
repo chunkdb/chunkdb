@@ -69,6 +69,7 @@ void Equal(ChunkStore& reader, ChunkStore& writer, std::uint64_t after = 0U) {
             if (a.data) assert(a.data->payload == b.data->payload && a.data->presence_bitmap == b.data->presence_bitmap);
         }
     }
+    assert(reader.CoordinateStats().present_blocks == writer.CoordinateStats().present_blocks);
 }
 void ChangedArtifactsOnly(std::uint8_t dims) {
     test::ScopedTempDir directory("chunkdb-read-only-index-delta");

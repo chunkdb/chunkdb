@@ -74,13 +74,15 @@ struct Fixture {
         return LargeChunkDirectory(root, geometry.ChunkToLarge(coord), geometry.dims()) / kChunkIndexFileName;
     }
     Bytes LogBytes(ChunkCoord coord, ChunkIndexKind kind = ChunkIndexKind::kDeleted,
-        std::uint64_t revision = 10U, std::uint64_t schema = 1U) const {
+        std::uint64_t revision = 10U, std::uint64_t schema = 1U,
+        std::optional<std::uint32_t> present_blocks = std::nullopt) const {
         auto bytes = SerializeChunkIndexHeader({manifest.store_id, geometry.dims(), geometry.ChunkToLarge(coord)});
         if (kind == ChunkIndexKind::kForget) {
             const auto deleted = SerializeChunkIndexRecord({ChunkIndexKind::kDeleted, coord, revision, revision * 10U, schema}, geometry, geometry.ChunkToLarge(coord));
             bytes.insert(bytes.end(), deleted.begin(), deleted.end());
         }
-        const auto record = SerializeChunkIndexRecord({kind, coord, revision, revision * 10U, schema}, geometry, geometry.ChunkToLarge(coord));
+        const auto record = SerializeChunkIndexRecord({kind, coord, revision, revision * 10U, schema, present_blocks},
+            geometry, geometry.ChunkToLarge(coord));
         bytes.insert(bytes.end(), record.begin(), record.end());
         return bytes;
     }
@@ -331,6 +333,25 @@ void CompactionDecisions() {
     fixture.Check(true, "coordinate_index_invalid");
 }
 
+void PresentBlockCountMatchesArtifact() {
+    for (const auto dims : {std::uint8_t{2}, std::uint8_t{3}}) {
+        Fixture fixture(dims);
+        const auto coord = fixture.Coord();
+        const auto count = [&](std::uint64_t revision, std::uint32_t blocks) {
+            const auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, revision, 1U, blocks);
+            Save(fixture.Log(coord), bytes);
+            fixture.Inventory({{.coord = fixture.geometry.ChunkToLarge(coord), .committed_bytes = bytes.size()}});
+        };
+        fixture.Image(coord, 10U, true);
+        fixture.Wal(coord, 11U, false);
+        count(10U, 1U); fixture.Check();
+        count(10U, 2U); fixture.Check(true, "index_present_blocks_mismatch");
+        count(11U, 0U); fixture.Check();
+        count(11U, 1U); fixture.Check(true, "index_present_blocks_mismatch");
+        count(9U, 1U); fixture.Check();
+    }
+}
+
 void CheckedBindings() {
     Fixture fixture(3U);
     const auto coord = fixture.Coord();
@@ -459,6 +480,7 @@ int main(int argc, char** argv) {
     run("header-only", HeaderOnlyWalMetadata);
     run("retained", RetainedOverlapAndResurrection); run("unlisted", UnlistedAndForgetBindings);
     run("compaction", CompactionDecisions); run("bindings", CheckedBindings); run("archive", ArchiveDescriptors);
+    run("present-blocks", PresentBlockCountMatchesArtifact);
     run("rollback", RollbackVisibility);
     run("aliases", ManagedAliases);
     run("identity-cuts", ImageBaseTimeAndConflictingVisibilityCuts);

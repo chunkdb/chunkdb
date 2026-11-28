@@ -955,8 +955,9 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         chunk.version = version;
         chunk.written = true;
         chunk.commit_time_ms = commit_time_ms;
-        chunk.present_blocks = PresentBlockCount(chunk.presence_bitmap);
-        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()), version);
+        const auto before_count = std::exchange(chunk.present_blocks, PresentBlockCount(chunk.presence_bitmap));
+        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()),
+            version, before_count, chunk.present_blocks);
         chunk.pending_updates += 1;
         chunk.wal_bytes += change.bytes.size();
         if (keep_states) {

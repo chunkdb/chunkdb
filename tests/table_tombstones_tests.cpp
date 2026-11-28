@@ -87,6 +87,7 @@ void CompactionReopensAndReportsHistoryFloor() {
         auto& store = lease->store();
         assert(!store.ReadChunkState(0, 0).written);
         assert(store.GetBlockBits(2, 0) == "01000000");
+        assert(store.CoordinateStats().present_blocks == 1U);
         assert(store.RetainedTombstoneCount() == 0U && store.RetainedDeletionFloor() == deleted);
         bool refused = false;
         try { (void)store.ScanChunkIdentities(false, {}, 10U, 0U, true); }
@@ -314,9 +315,8 @@ CatalogConfig CollectionConfig(const std::filesystem::path& root, std::string_vi
     config.default_options.durability_mode = mode == "relaxed" ? DurabilityMode::kRelaxed : DurabilityMode::kFsyncWal;
     return config;
 }
-// Chunk (0,0) is emptied after a checkpoint gave it an image with data. With
-// `append`, chunk (1,0) of the same large chunk already has a tombstone, so
-// the target's record appends to an existing log instead of creating one.
+// With `append`, both an older image for (0,0) and a tombstone for (1,0)
+// survive. Without it, (0,0) is WAL-only, so collection creates its shard log.
 void PrepareCollection(const std::filesystem::path& root, std::string_view mode, bool append, const char* point) {
     TableCatalog catalog(CollectionConfig(root, mode));
     GeometryConfig geometry; geometry.large_chunk_width_chunks = 2U; geometry.large_chunk_height_chunks = 2U;
@@ -331,8 +331,9 @@ void PrepareCollection(const std::filesystem::path& root, std::string_view mode,
         prior = store.GetChunkVersion(1, 0); store.CheckpointForTests(1, 0);
         assert(store.RetainedTombstoneCount() == 1U);
     }
-    store.SetBlockBits(0, 0, "10000000"); store.CheckpointForTests(0, 0);
-    assert(std::filesystem::exists(ChunkDataPath(store.data_dir(), store.geometry(), {0, 0})));
+    store.SetBlockBits(0, 0, "10000000");
+    if (append) store.CheckpointForTests(0, 0);
+    assert(std::filesystem::exists(ChunkDataPath(store.data_dir(), store.geometry(), {0, 0})) == append);
     store.UnsetBlock(0, 0);
     const auto deleted = store.GetChunkVersion(0, 0);
     // Relaxed acknowledgements become durable at a barrier.
@@ -348,6 +349,7 @@ void PrepareCollection(const std::filesystem::path& root, std::string_view mode,
 void RequireCollectionState(TableCatalog& catalog, std::uint64_t live, std::uint64_t deleted, std::uint64_t prior) {
     auto lease = catalog.Require("t")->Acquire();
     auto& store = lease->store();
+    assert(store.CoordinateStats().present_blocks == 1U);
     assert(store.GetBlockBits(8, 0) == "00000011" && store.GetChunkVersion(4, 0) == live);
     const auto emptied = store.ReadChunkState(0, 0);
     assert(emptied.written && emptied.version == deleted && emptied.commit_time_ms != 0U);
@@ -402,6 +404,98 @@ void CrashCollection(const char* executable) {
         assert(verified.errors == 0U);
         TableCatalog reopened(config);
         RequireCollectionState(reopened, live, deleted, prior);
+    }
+}
+
+ChunkIndexRecord PublishedCountRecord(ChunkStore& store, const ChunkCoord& coord) {
+    const auto large = store.geometry().ChunkToLarge(coord);
+    const auto inventory_path = store.data_dir() / kChunkIndexFileName;
+    const auto log_path = LargeChunkDirectory(store.data_dir(), large, store.geometry().dims()) / kChunkIndexFileName;
+    std::ifstream inventory(inventory_path, std::ios::binary);
+    std::uint64_t committed_bytes = 0U;
+    (void)ReadIndexInventory(inventory, std::filesystem::file_size(inventory_path), store.geometry(), store.store_id(),
+        [&](const auto& entry) { if (entry.coord == large) committed_bytes = entry.committed_bytes; });
+    assert(committed_bytes != 0U);
+    std::ifstream log(log_path, std::ios::binary);
+    return ReadChunkIndexLog(log, std::filesystem::file_size(log_path), store.geometry(), store.store_id(),
+        large, committed_bytes).latest.at(coord);
+}
+
+void LegacyLiveCountIsRebuilt() {
+    test::ScopedTempDir directory("chunkdb-legacy-live-count");
+    const auto config = CollectionConfig(directory.path(), "fsync");
+    {
+        TableCatalog catalog(config);
+        auto lease = catalog.Create("t", {2U, 2U, 2U, 2U, 8U}, catalog.default_options())->Acquire();
+        auto& store = lease->store();
+        store.SetBlockBits(0, 0, "00000000");
+        store.CheckpointForTests(0, 0);
+        auto record = PublishedCountRecord(store, {});
+        assert(record.present_blocks == 1U);
+        record.present_blocks.reset();
+        const auto path = LargeChunkDirectory(store.data_dir(), {}, store.geometry().dims()) / kChunkIndexFileName;
+        auto bytes = SerializeChunkIndexHeader({store.store_id(), store.geometry().dims(), {}});
+        const auto legacy = SerializeChunkIndexRecord(record, store.geometry(), {});
+        bytes.insert(bytes.end(), legacy.begin(), legacy.end());
+        AtomicWrite(path, bytes, true, true);
+    }
+    TableCatalog reopened(config);
+    auto lease = reopened.Require("t")->Acquire();
+    auto& store = lease->store();
+    assert(!PublishedCountRecord(store, {}).present_blocks);
+    assert(store.CoordinateStats().present_blocks == 1U && store.ApproxLoadedChunkCount() == 0U);
+}
+
+int CrashDuringCountCheckpoint(const std::filesystem::path& root, const char* point) {
+    TableCatalog catalog(CollectionConfig(root, "fsync"));
+    auto lease = catalog.Require("t")->Acquire();
+    auto& store = lease->store();
+    store.SetBlockBits(1, 0, "00000010");
+    if (std::string_view(point) == "wal-only") ExitAbruptly(86);
+#ifdef _WIN32
+    assert(_putenv_s(point, "1") == 0);
+#else
+    assert(setenv(point, "1", 1) == 0);
+#endif
+    store.CheckpointForTests(0, 0);
+    return 1;
+}
+
+void CrashCheckpointCount(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    for (const auto* point : {"wal-only", kCollectionPoints[0], kCollectionPoints[1]}) {
+        test::ScopedTempDir directory("chunkdb-count-checkpoint-crash");
+        const auto root = std::filesystem::canonical(directory.path());
+        const auto config = CollectionConfig(root, "fsync");
+        {
+            TableCatalog catalog(config);
+            auto lease = catalog.Create("t", {2U, 2U, 2U, 2U, 8U}, catalog.default_options())->Acquire();
+            auto& store = lease->store();
+            store.SetBlockBits(0, 0, "00000001");
+            store.CheckpointForTests(0, 0);
+            assert(PublishedCountRecord(store, {}).present_blocks == 1U);
+        }
+        const auto command = Quote(std::filesystem::absolute(executable).string()) + " --count-crash " +
+            Quote(root.string()) + " " + Quote(point);
+#ifdef _WIN32
+        assert(std::system(('"' + command + '"').c_str()) == 86);
+#else
+        const auto result = std::system(command.c_str());
+        assert(result != -1 && WIFEXITED(result) && WEXITSTATUS(result) == 86);
+#endif
+        TableCatalog reopened(config);
+        auto lease = reopened.Require("t")->Acquire();
+        auto& store = lease->store();
+        assert(store.CoordinateStats().present_blocks == 2U && store.ApproxLoadedChunkCount() == 0U);
+        const bool published = std::string_view(point) == kCollectionPoints[1];
+        assert(PublishedCountRecord(store, {}).present_blocks == (published ? 2U : 1U));
+        store.CheckpointForTests(0, 0);
+        assert(PublishedCountRecord(store, {}).present_blocks == 2U);
+        const auto log_path = LargeChunkDirectory(store.data_dir(), {}, store.geometry().dims()) / kChunkIndexFileName;
+        const auto counted_log = LoadFile(log_path);
+        store.SetBlockBits(1, 0, "00000100");
+        store.CheckpointForTests(0, 0);
+        assert(LoadFile(log_path) == counted_log);
     }
 }
 }
@@ -480,8 +574,9 @@ int main(int argc, char** argv) {
         PrepareCollection(argv[2], argv[4], std::string_view(argv[5]) == "append", argv[3]);
         return 1;
     }
+    if (argc == 4 && std::string_view(argv[1]) == "--count-crash") return CrashDuringCountCheckpoint(argv[2], argv[3]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash-children") {
-        CrashRequiredResurrection(argv[0]); CrashCollection(argv[0]); return 0;
+        CrashRequiredResurrection(argv[0]); CrashCollection(argv[0]); CrashCheckpointCount(argv[0]); return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--required-replay") { RequiredResurrectionSurvivesCompaction(); return 0; }
     if (argc == 1) { CompactionReopensAndReportsHistoryFloor(); CompactionFailureFencesUntilRecovery(); }
@@ -489,4 +584,5 @@ int main(int argc, char** argv) {
     if (argc == 1) RequiredResurrectionSurvivesCompaction();
     if (argc == 1) RepeatedCompactionRetainsCurrentState();
     if (argc == 1) CompactionWaitsForBackgroundCheckpointFiles();
+    if (argc == 1) LegacyLiveCountIsRebuilt();
 }

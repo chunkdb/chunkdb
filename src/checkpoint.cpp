@@ -350,6 +350,21 @@ bool ChunkStore::CheckpointChunk(
                 store_id_,
                 &chunk->vars,
                 chunk->chunk_columns.get());
+            if (!chunk->coordinate_node && chunk->written) {
+                chunk->coordinate_node = coordinate_index_->Find(chunk_coord);
+                if (!chunk->coordinate_node) throw std::logic_error("written chunk is missing from the coordinate index");
+            }
+            auto* const coordinate = chunk->coordinate_node;
+            std::optional<ChunkIndexRecord> count_record;
+            if (coordinate && chunk->version > coordinate->checkpoint_count_revision &&
+                chunk->present_blocks != coordinate->checkpoint_blocks) {
+                count_record.emplace(ChunkIndexRecord{.kind = ChunkIndexKind::kLive, .coord = chunk_coord,
+                    .revision = chunk->version, .commit_time_ms = chunk->commit_time_ms,
+                    .schema_version = geometry_.chunk_schema().version,
+                    .present_blocks = static_cast<std::uint32_t>(chunk->present_blocks)});
+            }
+            // A durable hint must have a durable image even in relaxed mode.
+            const bool sync_image = strict || count_record.has_value();
             if (ConsumeFailpointEnv(
                     "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE")) {
                 throw std::runtime_error(
@@ -369,20 +384,21 @@ bool ChunkStore::CheckpointChunk(
                 files.active = true;
                 release->unlock();
             }
-            if (strict) {
+            if (sync_image) {
                 EnsureImageDirectoryPrepared(data_path.parent_path());
             }
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE")) {
                 throw std::system_error(ENOSPC, std::generic_category(),
                     "injected ENOSPC while writing checkpoint image " + data_path.string());
             }
-            AtomicWrite(data_path, image, strict, strict, &image_committed);
+            AtomicWrite(data_path, image, sync_image, sync_image, &image_committed);
             if (checkpoint_compression_ == CheckpointCompression::kZrle) {
                 stats_compressed_checkpoint_images_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (!strict) {
+            if (!sync_image) {
                 NoteUnsyncedFile(data_path);
             }
+            if (count_record) coordinate_index_->PublishCheckpointCount(*coordinate, *count_record);
         }
 
         if (ConsumeFailpointEnv(

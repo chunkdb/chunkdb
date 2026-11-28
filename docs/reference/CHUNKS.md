@@ -137,7 +137,7 @@ selection:
 - On a server started with `--read-only`, `position` is null.
 - Pass the first page's `epoch` and `position` to WATCH AFTER to follow later changes; see [Resume a consumer](../FEED_RESUME.md).
 - COMPACT TOMBSTONES: the retained-deletion floor after completion.
-- SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, and `feed_bytes`.
+- SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, `present_blocks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, and `feed_bytes`.
 
 ## Errors
 
@@ -176,6 +176,7 @@ Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one ta
 
 SHOW TABLE STATS needs READ on the table, or MONITOR.
 `chunks` counts populated chunks, the ones SCAN CHUNKS lists; `loaded_chunks` counts the table's chunks held in the chunk cache.
+`present_blocks` counts occupied block positions, including blocks with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. The server sums the counts in its coordinate index without loading chunk data for the sum. A read-only server refreshes the index from committed storage as it does for scans.
 `cache_bytes` estimates the memory of loaded chunk objects and their retained payload, presence, text and bytes values and offsets, chunk columns, WAL batch, and write scratch buffers.
 Shared chunk-column state is counted for each loaded chunk that references it.
 The server's cache byte limit uses this estimate at each load and checkpoint, while SHOW TABLE STATS measures the current buffers.

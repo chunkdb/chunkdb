@@ -685,6 +685,7 @@ void TestFollowerCheckpoint() {
     assert(pair.follower.Run("ALTER TABLE f SET checkpoint_updates = 1") == "+OK\r\n");
     assert(pair.primary.Run("SET BLOCK 2 0 IN t n = 3").front() == ':');
     assert(pair.ApplyForms({{1, 0}}) == "+applied\r\n");
+    assert(pair.follower.Run("SHOW TABLE STATS f").find("$14\r\npresent_blocks\r\n:1\r\n") != std::string::npos);
     assert(pair.primary.Run("DELETE BLOCK 2 0 FROM t").front() == ':');
     assert(pair.ApplyForms({{1, 0}}) == "+applied\r\n");
     pair.ExpectSameChunk(1, 0);
@@ -693,6 +694,7 @@ void TestFollowerCheckpoint() {
     pair.ExpectSameChunk(1, 0);
     pair.ExpectSameRevision();
     assert(pair.follower.Run("SHOW TABLE STATS f").find("$10\r\ntombstones\r\n:0\r\n") != std::string::npos);
+    assert(pair.follower.Run("SHOW TABLE STATS f").find("$14\r\npresent_blocks\r\n:0\r\n") != std::string::npos);
 }
 
 // The primary's commit of two chunks, as one push.
@@ -884,6 +886,7 @@ void TestRestoreFollowerWritable() {
     assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 6").front() == ':');
     assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
     auto& follower = pair.follower;
+    follower.catalog->Require("f")->Acquire()->store().CheckpointForTests(0, 0);
     assert(follower.Run("BACKUP TO 'b1'").front() == '%');
     assert(follower.Run("RESTORE TABLE f FROM 'b1' AS g").front() == '%');
     const auto describe = follower.Run("DESCRIBE g");
@@ -891,6 +894,7 @@ void TestRestoreFollowerWritable() {
     assert(DescribeField(describe, "epoch") != pair.epoch);
     const auto cut = std::stoull(DescribeField(describe, "revision").substr(1U));
     assert(follower.Run("GET CHUNK 0 0 FROM g") == pair.primary.Run("GET CHUNK 0 0 FROM t"));
+    assert(follower.Run("SHOW TABLE STATS g").find("$14\r\npresent_blocks\r\n:1\r\n") != std::string::npos);
     const auto written = follower.Run("SET BLOCK 1 1 IN g n = 7");
     assert(written.front() == ':' && std::stoull(written.substr(1U)) > cut);
     // The follower itself stays a follower.

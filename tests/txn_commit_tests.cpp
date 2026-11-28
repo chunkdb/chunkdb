@@ -571,10 +571,9 @@ void TestCommitRecordNotDurable() {
     assert(!HasTxnIntent(dir.path()));
 }
 
-// Relaxed mode before any FLUSH WAL: a checkpoint writes the image without a
-// sync and removes the WAL without one. A rollback boundary (a transaction
-// or a conditional write) makes the image, the WAL and their directories
-// durable first, so the frame never lands on an image a power loss can lose.
+// Relaxed mode before any FLUSH WAL: a checkpoint with the same block count
+// replaces the image and removes the WAL without a sync. A rollback boundary
+// makes the image, WAL and directories durable before appending a frame.
 void TestRelaxedBoundaryMakesImageDurable() {
     ScopedTempDir dir("chunkdb-txn-commit-relaxed-image");
     auto config = Config(dir.path(), chunkdb::DurabilityMode::kRelaxed);
@@ -583,6 +582,8 @@ void TestRelaxedBoundaryMakesImageDurable() {
     config.wal_group_commit_updates = 1;
     {
         ChunkStore store(config);
+        WriteCounter(store, kA, 7);
+        store.CheckpointForTests(kA.x, kA.y);  // publish the live count
         WriteCounter(store, kA, 1);
         store.CheckpointForTests(kA.x, kA.y);  // unsynced image, WAL removed
         WriteCounter(store, kA, 2);            // a new WAL, unsynced
@@ -598,6 +599,8 @@ void TestRelaxedBoundaryMakesImageDurable() {
     conditional_config.data_dir = conditional_dir.path();
     {
         ChunkStore store(conditional_config);
+        WriteCounter(store, kB, 7);
+        store.CheckpointForTests(kB.x, kB.y);
         WriteCounter(store, kB, 1);
         store.CheckpointForTests(kB.x, kB.y);
         WriteCounter(store, kB, 2);

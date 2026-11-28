@@ -1,0 +1,1 @@
+- SHOW TABLE STATS reports `present_blocks` from the table’s coordinate index, including blocks with zero or NULL values (#149)

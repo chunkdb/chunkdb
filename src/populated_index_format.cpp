@@ -11,6 +11,12 @@
 namespace chunkdb {
 namespace {
 
+// The 2.0 geometry limit is 1,048,576 blocks. The record's former three
+// reserved bytes can carry a 21-bit count and a 3-bit version tag.
+constexpr unsigned kCountBits = 21U;
+constexpr std::uint64_t kCountMask = (1ULL << kCountBits) - 1U;
+constexpr std::uint64_t kCountRecordVersion = 2U;
+
 std::uint64_t ReadLe(const std::uint8_t* at, unsigned width) noexcept {
     std::uint64_t value = 0;
     for (unsigned i = 0; i < width; ++i) value |= static_cast<std::uint64_t>(at[i]) << (8U * i);
@@ -60,6 +66,9 @@ void RequireRecord(const ChunkIndexRecord& record, const Geometry& geometry, con
         throw std::invalid_argument("index record belongs to another large chunk");
     if (record.revision == 0 || record.schema_version == 0)
         throw std::invalid_argument("index record revision and schema version must be nonzero");
+    if (record.present_blocks && (record.kind != ChunkIndexKind::kLive ||
+        *record.present_blocks > kCountMask || *record.present_blocks > geometry.ChunkBlockCount()))
+        throw std::invalid_argument("invalid index present-block count");
 }
 
 void RequireInventory(const IndexInventoryHeader& header) {
@@ -129,11 +138,16 @@ void AddRecord(CheckedChunkIndexLog* log, const ChunkIndexRecord& record) {
     if (record.revision < old.revision || record.schema_version < old.schema_version)
         throw std::invalid_argument("index record producing identity moves backwards");
     if (record.revision == old.revision) {
-        if (record.commit_time_ms != old.commit_time_ms || record.schema_version != old.schema_version)
-            throw std::invalid_argument("index record conflicts with producing identity");
         const bool same = record.kind == old.kind;
         const bool collection = old.kind == ChunkIndexKind::kLive && record.kind == ChunkIndexKind::kDeleted;
         const bool forget = old.kind == ChunkIndexKind::kDeleted && record.kind == ChunkIndexKind::kForget;
+        // Metadata can become default after a schema change without a write.
+        const bool migrated_empty = collection && old.present_blocks == 0U;
+        if (record.commit_time_ms != old.commit_time_ms ||
+            (record.schema_version != old.schema_version && !migrated_empty) ||
+            (same && old.present_blocks && old.present_blocks != record.present_blocks) ||
+            (collection && old.present_blocks.value_or(0U) != 0U))
+            throw std::invalid_argument("index record conflicts with producing identity");
         if (!same && !collection && !forget)
             throw std::invalid_argument("index record has an invalid equal-version transition");
     } else if (record.kind == ChunkIndexKind::kForget) {
@@ -184,7 +198,7 @@ std::vector<std::uint8_t> SerializeChunkIndexRecord(
     bytes.reserve(36U + 8U * geometry.dims());
     WriteLe(&bytes, 36U + 8U * geometry.dims(), 4);
     bytes.push_back(static_cast<std::uint8_t>(record.kind));
-    bytes.insert(bytes.end(), 3, 0);
+    WriteLe(&bytes, record.present_blocks ? (kCountRecordVersion << kCountBits) | *record.present_blocks : 0U, 3);
     WriteCoord(&bytes, {record.coord.x, record.coord.y, record.coord.z}, geometry.dims());
     WriteLe(&bytes, record.revision, 8);
     WriteLe(&bytes, record.commit_time_ms, 8);
@@ -197,8 +211,9 @@ ChunkIndexRecord ParseChunkIndexRecord(
     std::span<const std::uint8_t> bytes, const Geometry& geometry, const LargeChunkCoord& large_coord) {
     if (bytes.size() != 36U + 8U * geometry.dims() || ReadLe(bytes.data(), 4) != bytes.size())
         throw std::invalid_argument("index record has wrong length");
-    if (bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0)
-        throw std::invalid_argument("index record reserved field is nonzero");
+    const auto count_field = ReadLe(bytes.data() + 5, 3);
+    if (count_field != 0U && (count_field >> kCountBits) != kCountRecordVersion)
+        throw std::invalid_argument("index record reserved count field or version is invalid");
     RequireChecksum(bytes);
     const auto coord = ReadCoord(bytes.data() + 8, geometry.dims());
     const auto fields = 8U + 8U * geometry.dims();
@@ -208,6 +223,7 @@ ChunkIndexRecord ParseChunkIndexRecord(
         .commit_time_ms = ReadLe(bytes.data() + fields + 8U, 8),
         .schema_version = ReadLe(bytes.data() + fields + 16U, 8),
     };
+    if (count_field != 0U) record.present_blocks = static_cast<std::uint32_t>(count_field & kCountMask);
     RequireRecord(record, geometry, large_coord);
     return record;
 }

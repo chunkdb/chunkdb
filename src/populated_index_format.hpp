@@ -29,6 +29,8 @@ struct ChunkIndexRecord {
     std::uint64_t revision = 0;
     std::uint64_t commit_time_ms = 0;
     std::uint64_t schema_version = 0;
+    // Legacy live records omit the count. Deleted and forget records imply zero.
+    std::optional<std::uint32_t> present_blocks = std::nullopt;
 };
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeChunkIndexHeader(const ChunkIndexHeader& header);

@@ -541,10 +541,14 @@ A final CRC32 covers the header and all entries; entry count and total length ar
 Replacement fields are nonzero only for a pending compaction decision.
 
 Each listed `L_<coordinates>/chunkdb.index` starts with `CKIX`, format tag `1:u16`, dimensions `u8`, zero `u8`, table identity, active large coordinates, and CRC32.
-Records contain total length `u32`, kind `u8` (1 live, 2 deleted, 3 forget), three zero bytes, active chunk coordinates, producing revision `u64`, time `u64`, schema revision `u64`, and CRC32.
+Records contain total length `u32`, kind `u8` (1 live, 2 deleted, 3 forget), a three-byte little-endian count field, active chunk coordinates, producing revision `u64`, time `u64`, schema revision `u64`, and CRC32.
+The version 1 record has a zero count field. A version 2 live record stores `2` in bits 21–23 and the present-block count in bits 0–20, bounded by the table's blocks per chunk.
+The versions can share a log and have the same length. Deleted and forget records retain their version 1 encoding and imply zero present blocks.
+Older builds reject logs containing version 2 records.
 The inventory's committed boundary must cover a complete valid header and whole records; a shorter log or any invalid record inside that boundary is damage.
 Only unpublished bytes beyond an admitted boundary may be removed during recovery.
-Live hints do not fabricate data or suppress newer committed images or WAL frames.
+If a checkpoint writes an image whose present-block count differs from the latest stored count for that chunk, it syncs the image and its directory first, then syncs a live record and advances the inventory boundary before removing or archiving the WAL. A coordinate with no recorded count starts with a saved count of zero for this comparison.
+Live records are hints tied to a producing revision and time. Startup rebuilds the live counts from the presence bitmaps it already loads from committed images and WAL, including when reading version 1 logs. It checks a counted live hint when its revision matches the recovered state. `chunkdb_verify` checks the latest published live count and its time against a matching-revision image or final replayed state when available.
 
 Collection syncs a deleted record and publishes its committed inventory boundary before removing an empty chunk's image or WAL.
 The tombstone retains its producing version, time, and schema without allocating a user revision.

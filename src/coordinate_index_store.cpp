@@ -193,6 +193,10 @@ std::uint64_t ChunkStore::PopulatedChunkCount() {
     return CoordinateIndexForScan()->populated_count();
 }
 
+StoreCoordinateStats ChunkStore::CoordinateStats() {
+    return CoordinateIndexForScan()->stats();
+}
+
 std::uint64_t ChunkStore::RetainedTombstoneCount() {
     return CoordinateIndexForScan()->tombstone_count();
 }
@@ -248,8 +252,9 @@ std::shared_ptr<ChunkCoordinateIndex> ChunkStore::CoordinateIndexForScan() {
         auto loaded = LoadChunkPayload(coord, false, candidate);
         BringChunkColumnsToSchema(geometry_, loaded.schema_version, geometry_.chunk_schema().version, &loaded.chunk_columns);
         BringToCurrentSchema(geometry_, loaded.schema_version, loaded.presence_bitmap, &loaded.payload, &loaded.vars);
+        const auto count = static_cast<std::uint32_t>(PresentBlockCount(loaded.presence_bitmap));
         updates.push_back({coord, loaded.revision,
-            ChunkPopulated(geometry_, loaded.presence_bitmap, loaded.chunk_columns.get())});
+            count != 0U || ChunkColumnsPopulated(geometry_, loaded.chunk_columns.get()), count});
     }
     std::vector<std::pair<ChunkCoord, std::shared_ptr<RegularChunk>>> cached;
     {
@@ -267,7 +272,8 @@ std::shared_ptr<ChunkCoordinateIndex> ChunkStore::CoordinateIndexForScan() {
         if (chunk->written != (chunk->version != 0U))
             throw std::logic_error("cached coordinate has an inconsistent producing identity");
         updates.push_back({coord, chunk->version,
-            ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())});
+            chunk->present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk->chunk_columns.get()),
+            static_cast<std::uint32_t>(chunk->present_blocks)});
     }
     const auto validate = [&] {
         const auto after = ReadSnapshotGenerationForScan(snapshot_generation_path_, snapshot_generation_record_seen_);
@@ -277,7 +283,7 @@ std::shared_ptr<ChunkCoordinateIndex> ChunkStore::CoordinateIndexForScan() {
     if (incremental) coordinate_index_->RefreshReadOnly(updates, *candidate, validate);
     else {
         for (const auto& update : updates)
-            candidate->ObserveRecoveredIdentity(update.coord, update.revision, update.populated);
+            candidate->ObserveRecoveredIdentity(update);
         validate();
         coordinate_index_ = candidate;
     }
