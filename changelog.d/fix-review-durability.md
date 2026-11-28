@@ -1,2 +1,4 @@
 - Fence transaction chunks before releasing their locks when the visible commit record cannot be made durable. (#353)
 - Report a definite rejection when WAL repair for earlier writes fails before a new conditional write can start. (#353)
+- Check temporary WAL stream close errors during eviction before completing the batch flush. (#353)
+- Fence waiting writers and barriers after conditional rollback failures, report definite rejection when a rollback intent covers the failed append, and refuse APPLY retries on fenced followers. (#353)

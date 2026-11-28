@@ -957,6 +957,7 @@ void ChunkStore::WalBarrier() {
             throw SyncFailedError(std::system_error(EIO, std::generic_category(), "injected barrier fsync failure"));
         }
         (void)SyncUnsynced(drained);
+        ThrowIfDurabilityPoisoned();
         if (drained.overflow) stats_wal_barrier_full_syncs_.fetch_add(1, std::memory_order_relaxed);
     } catch (const SyncFailedError& error) {
         fail_sync(error, &drained);

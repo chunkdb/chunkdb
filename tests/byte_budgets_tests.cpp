@@ -336,7 +336,36 @@ void EvictionOpenStreamRepairFailureIsInternal() {
     Expect(f.Run("SET BLOCK 4 0 IN t n=4"), "-ERR INTERNAL ");
 }
 
-void ConditionalWriteWithFailedBoundaryIsUnapplied() {
+void EvictionTemporaryStreamAppendFailure(const char* failpoint, std::string_view reply, bool repair_fails = false) {
+    Fixture f;
+    f.config.max_loaded_chunks = 1U;
+    f.config.default_options.wal_group_commit_updates = 8U;
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4") == "+OK\r\n");
+    Expect(f.Run("SET BLOCK 0 0 IN t n=1"), ":");
+    assert(f.catalog->resources()->OpenWalStreamCount() == 0U);
+    {
+        txn_test::ScopedEnv append(failpoint, "1");
+        std::optional<txn_test::ScopedEnv> repair;
+        if (repair_fails) repair.emplace("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE", "1");
+        Expect(f.Run("SET BLOCK 4 0 IN t n=2"), reply);
+    }
+    assert(f.catalog->resources()->OpenWalStreamCount() == 0U);
+    assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:1\r\n");
+    assert(f.catalog->Fence("t").has_value() == repair_fails);
+    if (repair_fails) {
+        Expect(f.Run("SET BLOCK 0 0 IN t n=3"), "-ERR INTERNAL ");
+        return;
+    }
+    assert(f.Run("FLUSH WAL") == "+OK\r\n");
+    f.Reopen();
+    assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:1\r\n");
+    assert(f.Run("GET BLOCK 4 0 FROM t") == "_\r\n");
+}
+
+enum class BoundaryFault { kAppendRepair, kSync };
+
+void WriteWithFailedBoundaryIsUnapplied(bool transaction, BoundaryFault fault) {
     Fixture f;
     f.config.default_options.wal_group_commit_updates = 8U;
     f.Open();
@@ -346,15 +375,55 @@ void ConditionalWriteWithFailedBoundaryIsUnapplied() {
     const auto version = original_write.substr(1U, original_write.size() - 3U);
     const auto original_chunk = f.Run("GET CHUNK 0 0 FROM t");
     Expect(original_chunk, "$");
+    const auto write = "SET CHUNK 0 0 IN t META owner = 7";
+    if (transaction) {
+        assert(f.Run("BEGIN") == "+OK\r\n");
+        assert(f.Run(write) == "_\r\n");
+    }
+    assert(f.catalog->resources()->OpenWalStreamCount() == 0U);
     {
         // The first on-disk WAL contains only the earlier acknowledgement.
-        txn_test::ScopedEnv append("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
-        txn_test::ScopedEnv repair("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE", "1");
-        Expect(f.Run("SET CHUNK 0 0 IN t META owner = 7 IF VERSION " + version), "-ERR INTERNAL ");
+        const char* failpoint = fault == BoundaryFault::kSync
+            ? "CHUNKDB_FAILPOINT_WAL_BOUNDARY_FSYNC_EIO_ONCE"
+            : "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE";
+        txn_test::ScopedEnv failure(failpoint, "1");
+        std::optional<txn_test::ScopedEnv> repair;
+        if (fault == BoundaryFault::kAppendRepair) repair.emplace("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE", "1");
+        Expect(f.Run(transaction ? "COMMIT" : std::string(write) + " IF VERSION " + version), "-ERR INTERNAL ");
+        const char* remaining = std::getenv(failpoint);
+        assert(remaining == nullptr || remaining[0] == '\0');
     }
+    const auto wal_opens = f.catalog->Require("t")->Acquire()->store().WalOpenCountForTests();
+    assert(wal_opens == (transaction ? 0U : 1U));
     assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
     Expect(f.Run("SET BLOCK 4 0 IN t n=2"), "-ERR INTERNAL ");
     Expect(f.Run("FLUSH WAL"), "-ERR INTERNAL ");
+    assert(f.Run("RECOVER TABLE t") == "+OK\r\n");
+    assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:1\r\n");
+    assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
+    assert(f.Run("GET BLOCK 4 0 FROM t") == "_\r\n");
+}
+
+void ConditionalWalRepairIsDefinite() {
+    Fixture f(DurabilityMode::kFsyncWal);
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4 CHUNK COLUMNS (owner u8 DEFAULT 0)") == "+OK\r\n");
+    const auto original_write = f.Run("SET BLOCK 0 0 IN t n=1");
+    Expect(original_write, ":");
+    const auto version = original_write.substr(1U, original_write.size() - 3U);
+    const auto original_chunk = f.Run("GET CHUNK 0 0 FROM t");
+    Expect(original_chunk, "$");
+    {
+        constexpr const char* repair_failpoint = "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE";
+        txn_test::ScopedEnv append("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv repair(repair_failpoint, "1");
+        Expect(f.Run("SET CHUNK 0 0 IN t META owner = 7 IF VERSION " + version), "-ERR INTERNAL ");
+        const char* remaining = std::getenv(repair_failpoint);
+        assert(remaining == nullptr || remaining[0] == '\0');
+    }
+    assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
+    assert(f.Run("RECOVER TABLE t") == "+OK\r\n");
+    assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
 }
 
 // Past the server-wide history total, a write that must keep a state ends
@@ -662,9 +731,9 @@ void CheckpointNoSpace(DurabilityMode mode) {
     assert(f.Run("GET BLOCK 1 0 FROM t") == "*1\r\n:2\r\n");
 }
 
-// ENOSPC writing or closing a transaction frame: COMMIT answers DISK_FULL,
-// nothing commits, and the table keeps serving.
-void TxnCommitNoSpace(DurabilityMode mode, const char* failpoint) {
+// An append failure before COMMIT's decision leaves both chunks unchanged
+// and permits another write after the rollback completes.
+void TxnCommitAppendFailure(DurabilityMode mode, const char* failpoint, std::string_view reply) {
     Fixture f(mode);
     f.Open();
     assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4") == "+OK\r\n");
@@ -673,8 +742,8 @@ void TxnCommitNoSpace(DurabilityMode mode, const char* failpoint) {
     Expect(f.Run("SET BLOCK 0 0 IN t n=2"), "_");
     Expect(f.Run("SET BLOCK 4 0 IN t n=3"), "_");
     {
-        txn_test::ScopedEnv full(failpoint, "1");
-        Expect(f.Run("COMMIT"), "-ERR DISK_FULL reason=disk_full ");
+        txn_test::ScopedEnv failure(failpoint, "1");
+        Expect(f.Run("COMMIT"), reply);
     }
     assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:1\r\n");
     assert(f.Run("GET BLOCK 4 0 FROM t") == "_\r\n");
@@ -699,7 +768,16 @@ int main() {
     MultiTableBarrierFailures("SWAP TABLES alpha, beta", false);
     MultiTableBarrierFailures("SWAP TABLES alpha, beta", true);
     EvictionOpenStreamRepairFailureIsInternal();
-    ConditionalWriteWithFailedBoundaryIsUnapplied();
+    EvictionTemporaryStreamAppendFailure("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE", "-ERR INTERNAL ");
+    EvictionTemporaryStreamAppendFailure("CHUNKDB_FAILPOINT_WAL_HEADER_WRITE_FAIL_ONCE", "-ERR INTERNAL ");
+    EvictionTemporaryStreamAppendFailure("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE", "-ERR DISK_FULL reason=disk_full ");
+    EvictionTemporaryStreamAppendFailure("CHUNKDB_FAILPOINT_WAL_APPEND_CLOSE_ENOSPC_ONCE", "-ERR DISK_FULL reason=disk_full ");
+    EvictionTemporaryStreamAppendFailure("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "-ERR INTERNAL ", true);
+    for (const bool transaction : {false, true}) {
+        WriteWithFailedBoundaryIsUnapplied(transaction, BoundaryFault::kAppendRepair);
+        WriteWithFailedBoundaryIsUnapplied(transaction, BoundaryFault::kSync);
+    }
+    ConditionalWalRepairIsDefinite();
     TxnHistoryTotal();
     FeedTotal();
     DiskFloor();
@@ -708,8 +786,12 @@ int main() {
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) {
         WalAppendNoSpace(mode);
         CheckpointNoSpace(mode);
-        TxnCommitNoSpace(mode, "CHUNKDB_FAILPOINT_TXN_APPEND_ENOSPC_ONCE");
-        TxnCommitNoSpace(mode, "CHUNKDB_FAILPOINT_TXN_APPEND_CLOSE_ENOSPC_ONCE");
+        TxnCommitAppendFailure(mode, "CHUNKDB_FAILPOINT_TXN_APPEND_ENOSPC_ONCE", "-ERR DISK_FULL reason=disk_full ");
+        TxnCommitAppendFailure(mode, "CHUNKDB_FAILPOINT_TXN_APPEND_CLOSE_ENOSPC_ONCE", "-ERR DISK_FULL reason=disk_full ");
     }
+    TxnCommitAppendFailure(DurabilityMode::kFsyncWal, "CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE", "-ERR INTERNAL ");
+    TxnCommitAppendFailure(DurabilityMode::kFsyncWal, "CHUNKDB_FAILPOINT_WAL_HEADER_WRITE_FAIL_ONCE", "-ERR INTERNAL ");
+    TxnCommitAppendFailure(DurabilityMode::kFsyncWal,
+        "CHUNKDB_FAILPOINT_WAL_AFTER_FILE_SYNC_BEFORE_DIR_SYNC_ONCE", "-ERR INTERNAL ");
     std::cout << "byte budget tests passed\n";
 }

@@ -173,7 +173,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // the WAL whether the committed marker or its later unlink survives.
         commit_record_durable = PublishConditionalCommitIntent(
             rollback_intent_path, committed_wal_size);
-    } catch (...) {
+    } catch (const std::exception& error) {
         // CKRB still owns the prior boundary, so fully roll back memory and
         // the WAL tail. If local repair cannot finish, startup repeats the
         // repair before replay and the live store is poisoned.
@@ -226,6 +226,14 @@ bool ChunkStore::ApplyFullChunkStateLocked(
             }
         }
         snapshot_write.Finish();
+        if (const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error);
+            outcome != nullptr && outcome->stage() == "wal_append_repair") {
+            // Local repair removed the tail, or the durable rollback intent
+            // still owns it. Either way recovery cannot apply this write.
+            throw std::runtime_error(
+                "the conditional write was rejected after WAL append repair failed; "
+                "reopen the store with RECOVER TABLE or a restart");
+        }
         throw;
     }
 

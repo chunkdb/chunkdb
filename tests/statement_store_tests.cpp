@@ -1,5 +1,7 @@
 #include "statement_control.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "chunk_store_internal.hpp"
 #include "user_registry.hpp"
 #include "test_utils.hpp"
 #include "catalog_test_utils.hpp"
@@ -196,6 +198,59 @@ void TransactionSyncFailureRejectsWaitingWriter() {
     assert(!recovered.BlockExists(1, 0));
     assert(!txn_test::HasTxnIntent(dir.path()));
 }
+
+void RollbackIntentCleanupFailureRejectsWaitingWriter() {
+    test::ScopedTempDir dir("chunkdb-fenced-conditional-writer");
+    const auto config = Config(dir.path(), DurabilityMode::kFsyncWal);
+    const Geometry geometry(config.geometry);
+    const auto wal = ChunkWalPath(dir.path(), geometry, {0, 0});
+    const auto intent = ConditionalIntentPathForWal(dir.path(), wal);
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, "1000");
+        const auto boundary = std::filesystem::file_size(wal);
+        assert(boundary > ChunkWalHeaderBytes(geometry.dims()));
+        auto next = store.ReadChunkState(0, 0);
+        const auto version = next.version;
+        next.payload[0] = 2U;
+        const auto resident = FeatureActivationTestAccess::Resident(store);
+        store.ArmConditionalMutationPauseForTests(ConditionalMutationPausePoint::kBeforeRollbackIntentPublish);
+        txn_test::ScopedEnv publish_fault("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+        txn_test::ScopedEnv cleanup_fault("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_CLEANUP_UNLINK_FAIL_ONCE", "1");
+        auto conditional = std::async(std::launch::async, [&] {
+            try {
+                (void)store.WriteChunkState(0, 0, std::move(next), version);
+            } catch (const WriteOutcomeUnknownError&) {
+                return false;
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).find("after replace before directory sync") != std::string_view::npos;
+            }
+            return false;
+        });
+        assert(store.WaitForConditionalMutationPauseForTests());
+        auto writer = std::async(std::launch::async, [&] {
+            try {
+                store.SetBlockBits(1, 0, "0010");
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).find("its WAL could not be repaired") != std::string_view::npos;
+            }
+            return false;
+        });
+        StatementChunkLockTestAccess::WaitWriter(resident->mutex);
+        store.ResumeConditionalMutationForTests();
+        assert(conditional.get());
+        assert(writer.get());
+        assert(std::filesystem::exists(intent));
+        assert(std::filesystem::file_size(wal) == boundary);
+        assert(store.GetBlockBits(0, 0) == "1000");
+        assert(!store.BlockExists(1, 0));
+    }
+    ChunkStore recovered(config);
+    assert(!std::filesystem::exists(intent));
+    assert(recovered.GetBlockBits(0, 0) == "1000");
+    assert(!recovered.BlockExists(1, 0));
+}
+
 void UserReplacementCancellationIsNotPublished() {
     test::ScopedTempDir dir("chunkdb-cancel-user-replacement");
     const auto verifier = scram::MakeVerifier("secret", std::vector<std::uint8_t>(16U, 7U), scram::kMinIterations);
@@ -757,6 +812,7 @@ int main(int argc, char** argv) {
     ConditionalDecisionArbitrates();
     TransactionCancellationRollsBack();
     TransactionSyncFailureRejectsWaitingWriter();
+    RollbackIntentCleanupFailureRejectsWaitingWriter();
     UserReplacementCancellationIsNotPublished();
     CancellationInterruptsDdlAdmission();
     CancellationInterruptsCatalogAdmission();

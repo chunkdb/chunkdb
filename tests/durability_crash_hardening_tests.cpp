@@ -365,6 +365,10 @@ void TestCrashPointAfterRenameBeforeDirSync() {
 void TestAcknowledgedWritesSurviveRepeatedCheckpointSyncFailures() {
     const auto data_dir = TempDataDir("checkpoint-sync-failures-repeated");
     const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncCheckpoint);
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto coord = geometry.BlockToChunk(0, 0);
+    const auto image = chunkdb::ChunkDataPath(data_dir, geometry, coord);
+    const auto wal = chunkdb::ChunkWalPath(data_dir, geometry, coord);
     std::string expected = "00000000";
     constexpr const char* failpoint = "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE";
 
@@ -375,19 +379,37 @@ void TestAcknowledgedWritesSurviveRepeatedCheckpointSyncFailures() {
 
     for (int i = 0; i < 8; ++i) {
         const std::string next = (i % 2 == 0) ? "11110000" : "00001111";
+        const auto previous_image = ReadBytes(image);
         {
             chunkdb::ChunkStore store(config);
             assert(store.GetBlockBits(0, 0) == expected);
             ScopedEnv fp(failpoint, "1");
             // Post-replace boundary failures are post-commit successes.
+            bool wal_synced = false;
+            chunkdb::SetFileSyncObserverForTests([&](const std::filesystem::path& path) {
+                if (path == wal) wal_synced = true;
+            });
             store.SetBlockBits(0, 0, next);
+            chunkdb::SetFileSyncObserverForTests({});
             const char* remaining = std::getenv(failpoint);
             assert(remaining == nullptr || remaining[0] == '\0');
+            assert(wal_synced);
+            assert(std::filesystem::file_size(wal) > chunkdb::ChunkWalHeaderBytes(geometry.dims()));
+        }
+        // Model loss of the image rename by restoring the prior durable image.
+        // Only the retained WAL can provide the newly acknowledged value.
+        {
+            std::ofstream out(image, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(previous_image.data()),
+                static_cast<std::streamsize>(previous_image.size()));
+            out.close();
+            assert(out.good());
         }
 
         {
             chunkdb::ChunkStore recovered(config);
             assert(recovered.GetBlockBits(0, 0) == next);
+            recovered.CheckpointForTests(coord.x, coord.y);
         }
         expected = next;
     }

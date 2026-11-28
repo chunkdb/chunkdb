@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -174,6 +175,8 @@ void TestCrashAtEveryFailpoint(const std::string& executable) {
         {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false},
         {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "2", false},
         {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "3", false},
+        {"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_TORN_WRITE_ONCE", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_BEFORE_SYNC_ONCE", "1", false},
         {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", "1", false},
         {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
         {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true},
@@ -206,6 +209,36 @@ void TestCrashAtEveryFailpoint(const std::string& executable) {
             std::string(item.failpoint) == "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE") {
             run(DurabilityMode::kRelaxed, item, true);
         }
+    }
+}
+
+int RunEvictionWalChild(const std::filesystem::path& dir, const char* failpoint) {
+    auto config = CrashConfig(dir, DurabilityMode::kRelaxed);
+    config.max_loaded_chunks = 1U;
+    config.wal_group_commit_updates = 8U;
+    ChunkStore store(config);
+    WriteCounter(store, kA, 11U);
+    assert(store.OpenWalStreamCountForTests() == 0U);
+    chunkdb::txn_test::ScopedEnv armed(failpoint, "1");
+    // Loading C evicts A and appends A's pending batch using a temporary stream.
+    WriteCounter(store, kC, 22U);
+    return 3;
+}
+
+void TestEvictionWalCrash(const std::string& executable) {
+    constexpr auto mode = DurabilityMode::kRelaxed;
+    for (const auto& [failpoint, expected] : {
+             std::pair{"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_TORN_WRITE_ONCE", 1U},
+             std::pair{"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_BEFORE_SYNC_ONCE", 11U}}) {
+        ScopedTempDir dir("chunkdb-eviction-wal-crash");
+        Seed(dir.path(), mode);
+        assert(RunChild(executable, {"--eviction-wal-child", dir.path().string(), failpoint}) == kCrashExit);
+        ExpectReadOnlyFailsClosed(dir.path(), mode);
+        ChunkStore recovered(CrashConfig(dir.path(), mode));
+        assert(ReadCounter(recovered, kA) == expected);
+        assert(ReadCounter(recovered, kB) == 2U);
+        assert(ReadCounter(recovered, kC) == 0U);
+        assert(!HasTxnIntent(dir.path()));
     }
 }
 
@@ -476,7 +509,11 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--recovery-crash-child") {
         return RunRecoveryChild(argv[2], ParseMode(argv[3]));
     }
+    if (argc == 4 && std::string(argv[1]) == "--eviction-wal-child") {
+        return RunEvictionWalChild(argv[2], argv[3]);
+    }
     TestCrashAtEveryFailpoint(argv[0]);
+    TestEvictionWalCrash(argv[0]);
     TestCrashDuringRecovery(argv[0]);
     TestDimensionalMetadataCrash(argv[0]);
     TestDimensionalAutocommitMetadataCrash(argv[0]);

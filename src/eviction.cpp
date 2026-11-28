@@ -279,8 +279,8 @@ bool ChunkStore::TryEvictCandidate(
         }
         const bool had_pending_wal = !regular_chunk->wal_batch.empty();
         try {
-            FlushWalBatchForEviction(candidate.chunk_coord, regular_chunk,
-                durability_mode_ != DurabilityMode::kRelaxed);
+            FlushWalBatch(candidate.chunk_coord, regular_chunk,
+                durability_mode_ != DurabilityMode::kRelaxed, /*allow_pool=*/false);
         } catch (const WriteOutcomeUnknownError& error) {
             if (error.stage() != "wal_append_repair") throw;
             // The batch belongs to earlier writes. The statement that

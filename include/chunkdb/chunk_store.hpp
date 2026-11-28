@@ -1133,6 +1133,7 @@ class ChunkStore {
     // `commit_time_ms`, also an unchanged one, whole or not at all, and is
     // durable when this returns, as CommitTransaction. Both return false,
     // changing nothing, when `revision` is not above CompletedRevision().
+    // Apply admission rejects fenced stores before checking that revision.
     [[nodiscard]] std::unique_lock<std::mutex> LockReplicationApply();
     [[nodiscard]] bool ApplyReplicatedCommit(
         std::uint64_t revision, std::uint64_t commit_time_ms, std::vector<TxnChunkWrite> writes);
@@ -2068,7 +2069,8 @@ class ChunkStore {
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        bool force_sync);
+        bool force_sync,
+        bool allow_pool = true);
     // Before a conditional write or a transaction names the WAL's size as a
     // rollback boundary: writes the chunk's batch with a sync and, unless
     // this process already made them durable (wal_boundary_durable), syncs
@@ -2089,8 +2091,8 @@ class ChunkStore {
         const std::vector<std::filesystem::path>& files,
         const std::vector<std::filesystem::path>& dirs);
     // Ends the caller's own sync of `forgotten`: they are no longer in
-    // flight and, unless `synced`, are tracked again.
-    void FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool synced);
+    // flight and, if `restore` is set, are tracked again.
+    void FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool restore);
     // Adds `artifacts` to the unsynced set. Requires unsynced_mutex_.
     void InsertUnsyncedLocked(const UnsyncedArtifacts& artifacts);
     [[nodiscard]] std::uint64_t CurrentWalFileSize(
@@ -2123,15 +2125,30 @@ class ChunkStore {
     void PauseReadOnlySnapshotForTests(
         std::size_t collection,
         ReadOnlySnapshotArtifact artifact);
-    void FlushWalBatchForEviction(
+    enum class WalAppendKind { kPooledBatch, kTemporaryBatch, kTransaction };
+    // The parent is prepared by the caller before reserving a pooled slot.
+    void OpenWalAppendFile(
         const ChunkCoord& chunk_coord,
-        const std::shared_ptr<RegularChunk>& chunk,
-        bool force_sync);
+        WalAppendStream& stream,
+        const std::filesystem::path& path,
+        bool first_create,
+        WalAppendKind kind,
+        bool& artifact_touched,
+        std::span<const std::uint8_t> inline_header = {});
+    void AppendWalRecords(
+        WalAppendStream& stream,
+        const std::filesystem::path& path,
+        std::span<const std::uint8_t> bytes,
+        WalAppendKind kind);
+    static void SyncWalAppend(
+        const std::filesystem::path& path,
+        const std::filesystem::path* new_wal_parent);
     void EnsureWalAppendStream(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        bool* first_create,
-        bool* artifact_touched);
+        bool& first_create,
+        std::filesystem::path& wal_parent,
+        bool& artifact_touched);
     void EnsureWalParentDirectoryCached(
         const std::filesystem::path& wal_parent_path,
         bool force_refresh,
@@ -2314,7 +2331,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         const std::vector<std::uint8_t>& bytes,
-        bool new_wal);
+        bool new_wal,
+        bool& artifact_touched);
 
     void MaybeCheckpointChunk(
         const ChunkCoord& chunk_coord,

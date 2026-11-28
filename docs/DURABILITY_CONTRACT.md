@@ -74,6 +74,9 @@ Run RECOVER TABLE on that table, or restart the writer, for recovery before retr
 A failed rollback also requires that recovery before durability-changing operations resume.
 If a visible transaction commit record cannot be made durable, COMMIT reports an unknown outcome and fences the table before releasing its chunk locks.
 Writers already waiting on any changed chunk are refused before they can append behind its rollback boundary.
+When a conditional rollback intent may survive failed publication and cleanup, the chunk rejects waiting writers before releasing its lock.
+A failed sync of an earlier WAL boundary fences the table and rejects the pending conditional write or COMMIT before it appends.
+An APPLY retry against a fenced follower returns INTERNAL until recovery resolves the follower's state.
 
 Named migrations use a durable decision containing their metadata change and completion record.
 After an unknown migration outcome, restart and retry the same name and text.
@@ -103,6 +106,7 @@ If its failed append reached the WAL, the WAL is cut back to its prior length be
 | fsync-wal, fsync-checkpoint | Already durable. |
 
 If writing or closing a COMMIT WAL frame reports ENOSPC and rollback succeeds, COMMIT answers `DISK_FULL reason=disk_full` in every mode and leaves the transaction unapplied.
+If writing or closing a temporary eviction WAL stream reports ENOSPC and the WAL is cut back successfully, the triggering request returns DISK_FULL and leaves the earlier writes in their batch.
 A checkpoint image that cannot be written leaves the chunk's image and WAL as they were; the write that started the checkpoint stays acknowledged, in fsync-checkpoint mode too, the server log reports the failure, and a later write or eviction tries again.
 The WAL grows until a checkpoint succeeds.
 A recoverable ENOSPC during WAL append or checkpoint image creation leaves the table serving.
@@ -110,6 +114,7 @@ A WAL that a backup on the same file system hard-links is cut back by writing a 
 When a WAL cannot be cut back, the table refuses changes until RECOVER TABLE or a restart.
 An ordinary write whose records may remain answers OUTCOME_UNKNOWN.
 A COMMIT answers INTERNAL and is unapplied because recovery removes its records.
+A conditional write rejected after WAL append repair fails under a rollback intent answers INTERNAL. Local repair or recovery removes its records.
 A statement whose eviction of a chunk from its own table could not cut back the WAL answers INTERNAL and is also unapplied.
 When repair of an earlier WAL batch fails while preparing a conditional write or COMMIT, the current command answers INTERNAL and is unapplied.
 A failed file or directory sync during FLUSH WAL leaves the table refusing changes until RECOVER TABLE or a restart, since a retried sync can succeed after the system dropped the unwritten data.

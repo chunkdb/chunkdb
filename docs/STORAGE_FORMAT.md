@@ -402,6 +402,7 @@ A WAL begins with a `48 + 8 * dims` byte header.
 It contains `CHKWALOG` (8 bytes), format tag `2:u16`, reserved zero `u16`, dimensions `u8`, three zero bytes, and three feature sets (`u32` each).
 Then come table StoreId (16 bytes), each active chunk coordinate (`i64`), and CRC32 over all preceding header bytes.
 The writer creates the header in one append; the body consists of mutation frames.
+An eviction that flushes a batch through a temporary stream checks the close before completing the flush. If the write or close fails, the writer retains the batch and attempts to restore the previous WAL extent.
 
 One frame represents a block mutation, a whole-chunk mutation, or one written chunk of a transaction.
 
@@ -595,7 +596,8 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 4. CRC32 over all preceding bytes.
 
 Before mutation, writers establish a durable baseline and publish the rollback intent.
-If repair of an earlier WAL batch fails while establishing that baseline, the command writes no new intent or frames and the table stays fenced until recovery.
+If repair or a required sync of an earlier WAL batch fails while establishing that baseline, the command writes no new intent or frames and the table stays fenced until recovery.
+If publication of a conditional rollback intent fails and durable cleanup cannot be confirmed, the writer fences the chunk under its lock. Recovery may still truncate the WAL to the intent's boundary.
 After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
 If a transaction's committed intent is visible but its directory sync remains unconfirmed, the writer retains the intent and fences its changed chunks before giving up their locks. Recovery may still see the prior rollback intent.
 Every changed transaction chunk uses the same revision and commit time.

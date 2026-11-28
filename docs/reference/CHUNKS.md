@@ -147,7 +147,8 @@ selection:
 | PERMISSION_DENIED | You lack READ or WRITE. | Request access. |
 | SCHEMA_MISMATCH | Your chunk uses another schema version. | Read DESCRIBE and encode again. |
 | VERSION_MISMATCH | The destination changed. | Read it again and recompute. |
-| INTERNAL | A conditional write is rejected if WAL repair for earlier writes fails while preparing its rollback boundary. | If SHOW STATUS reports a fence, run RECOVER TABLE or restart the writer before retrying. |
+| DISK_FULL reason=disk_full | The filesystem ran out of space during the request, including a WAL write or close during eviction that could be rolled back. | Free space before retrying. |
+| INTERNAL | A conditional write is rejected if a boundary sync or WAL repair fails. | If SHOW STATUS reports a fence, run RECOVER TABLE or restart the writer before retrying. |
 | INVALID_ARGUMENT | The geometry, values, or arguments are invalid. | Check the table and syntax. |
 | INVALID_ARGUMENT | You run SET CHUNK on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | SYNTAX | SCAN CHUNKS uses SINCE with WHERE or BLOCKS and omits WITH DATA, or has a condition that does not parse. | Add WITH DATA and check the [condition rules](../CQL.md#conditions). |
