@@ -280,6 +280,11 @@ void TestFollowerTable() {
     ExpectError(follower.Run("COMPACT TOMBSTONES f BEFORE 1"), "INVALID_ARGUMENT reason=follower ");
     ExpectError(follower.Run("CREATE SLOT 's' ON f"), "INVALID_ARGUMENT reason=follower ");
     ExpectError(follower.Run("MIGRATE 'm1' ALTER TABLE f ADD COLUMN extra u8 NULL"), "INVALID_ARGUMENT reason=follower ");
+    ExpectError(follower.Run("MIGRATE 'unit_alter' DROP SLOT IF EXISTS 'absent' ON f; ALTER TABLE f ADD COLUMN extra u8 NULL"),
+        "INVALID_ARGUMENT reason=follower ");
+    ExpectError(follower.Run("MIGRATE 'unit_slot' DROP SLOT IF EXISTS 'absent' ON f; CREATE SLOT 's' ON f"),
+        "INVALID_ARGUMENT reason=follower ");
+    assert(follower.Run("SHOW MIGRATIONS") == "*0\r\n");
     // Local options and reads stay.
     assert(follower.Run("ALTER TABLE f SET checkpoint_updates = 100") == "+OK\r\n");
     assert(follower.Run("GET CHUNK 0 0 FROM f") == "_\r\n");
