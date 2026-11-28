@@ -595,7 +595,9 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 4. CRC32 over all preceding bytes.
 
 Before mutation, writers establish a durable baseline and publish the rollback intent.
+If repair of an earlier WAL batch fails while establishing that baseline, the command writes no new intent or frames and the table stays fenced until recovery.
 After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
+If a transaction's committed intent is visible but its directory sync remains unconfirmed, the writer retains the intent and fences its changed chunks before giving up their locks. Recovery may still see the prior rollback intent.
 Every changed transaction chunk uses the same revision and commit time.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.

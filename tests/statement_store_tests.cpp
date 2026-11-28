@@ -5,6 +5,7 @@
 #include "catalog_test_utils.hpp"
 #include "backup.hpp"
 #include "chunk_vars_storage.hpp"
+#include "txn_test_utils.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -135,6 +136,65 @@ void TransactionCancellationRollsBack() {
     }
     ChunkStore reopened(config);
     assert(reopened.GetBlockBits(0, 0) == "1000");
+}
+void TransactionSyncFailureRejectsWaitingWriter() {
+    test::ScopedTempDir dir("chunkdb-fenced-transaction-writer");
+    auto config = Config(dir.path(), DurabilityMode::kRelaxed);
+    // The waiting write would normally be acknowledged from the in-memory batch.
+    config.wal_group_commit_updates = 8U;
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, "1000");
+        auto snapshot = store.BeginTxnSnapshot(30s);
+        auto next = store.ReadChunkStateAt(*snapshot, 0, 0);
+        next.payload[0] = 2U;
+        const auto resident = FeatureActivationTestAccess::Resident(store);
+        constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
+        store.ArmTxnPauseForTests(point);
+        txn_test::ScopedEnv publish_fault("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+        txn_test::ScopedEnv sync_fault("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE", "1");
+        std::promise<void> before_replace;
+        std::promise<void> allow_replace;
+        auto may_replace = allow_replace.get_future();
+        auto commit = std::async(std::launch::async, [&] {
+            bool entered = false;
+            ScopedDecisionHook hold([&] {
+                before_replace.set_value();
+                may_replace.get();
+            }, entered);
+            try {
+                (void)store.CommitTransaction(*snapshot, {}, {{{0, 0}, std::move(next)}});
+            } catch (const WriteOutcomeUnknownError& error) {
+                return error.stage() == "transaction_commit_sync";
+            }
+            return false;
+        });
+        assert(before_replace.get_future().wait_for(5s) == std::future_status::ready);
+        auto writer = std::async(std::launch::async, [&] {
+            try {
+                store.SetBlockBits(1, 0, "0010");
+            } catch (const WriteOutcomeUnknownError&) {
+                return false;
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
+            }
+            return false;
+        });
+        StatementChunkLockTestAccess::WaitWriter(resident->mutex);
+        allow_replace.set_value();
+        assert(store.WaitForTxnPauseForTests(point));
+        const bool writer_finished = writer.wait_for(5s) == std::future_status::ready;
+        store.ResumeTxnForTests(point);
+        assert(commit.get());
+        assert(writer_finished && writer.get());
+        assert(txn_test::HasTxnIntent(dir.path()));
+        assert(store.GetBlockBits(0, 0) == "0100");
+        assert(!store.BlockExists(1, 0));
+    }
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == "0100");
+    assert(!recovered.BlockExists(1, 0));
+    assert(!txn_test::HasTxnIntent(dir.path()));
 }
 void UserReplacementCancellationIsNotPublished() {
     test::ScopedTempDir dir("chunkdb-cancel-user-replacement");
@@ -696,6 +756,7 @@ int main(int argc, char** argv) {
     OrdinaryCancellationRollsBack();
     ConditionalDecisionArbitrates();
     TransactionCancellationRollsBack();
+    TransactionSyncFailureRejectsWaitingWriter();
     UserReplacementCancellationIsNotPublished();
     CancellationInterruptsDdlAdmission();
     CancellationInterruptsCatalogAdmission();

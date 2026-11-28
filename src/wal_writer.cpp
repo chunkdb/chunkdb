@@ -757,10 +757,17 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     // snapshot-generation bracket, so read-only readers do not wait out an
     // fsync while the generation is odd.
     const bool synced_mode = durability_mode_ != DurabilityMode::kRelaxed;
-    if (own_stream) {
-        FlushWalBatchForEviction(chunk_coord, chunk, synced_mode);
-    } else {
-        FlushWalBatch(chunk_coord, chunk, synced_mode);
+    try {
+        if (own_stream) {
+            FlushWalBatchForEviction(chunk_coord, chunk, synced_mode);
+        } else {
+            FlushWalBatch(chunk_coord, chunk, synced_mode);
+        }
+    } catch (const WriteOutcomeUnknownError& error) {
+        // The flush has already fenced the store. Its uncertainty concerns
+        // earlier acknowledgements. This write has yet to append anything.
+        throw std::runtime_error(
+            "the write was not applied: could not establish a durable WAL boundary: " + std::string(error.what()));
     }
     if (chunk->wal_boundary_durable) {
         if (!synced_mode) {

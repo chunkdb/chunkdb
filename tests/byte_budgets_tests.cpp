@@ -336,6 +336,27 @@ void EvictionOpenStreamRepairFailureIsInternal() {
     Expect(f.Run("SET BLOCK 4 0 IN t n=4"), "-ERR INTERNAL ");
 }
 
+void ConditionalWriteWithFailedBoundaryIsUnapplied() {
+    Fixture f;
+    f.config.default_options.wal_group_commit_updates = 8U;
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4 CHUNK COLUMNS (owner u8 DEFAULT 0)") == "+OK\r\n");
+    const auto original_write = f.Run("SET BLOCK 0 0 IN t n=1");
+    Expect(original_write, ":");
+    const auto version = original_write.substr(1U, original_write.size() - 3U);
+    const auto original_chunk = f.Run("GET CHUNK 0 0 FROM t");
+    Expect(original_chunk, "$");
+    {
+        // The first on-disk WAL contains only the earlier acknowledgement.
+        txn_test::ScopedEnv append("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv repair("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE", "1");
+        Expect(f.Run("SET CHUNK 0 0 IN t META owner = 7 IF VERSION " + version), "-ERR INTERNAL ");
+    }
+    assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
+    Expect(f.Run("SET BLOCK 4 0 IN t n=2"), "-ERR INTERNAL ");
+    Expect(f.Run("FLUSH WAL"), "-ERR INTERNAL ");
+}
+
 // Past the server-wide history total, a write that must keep a state ends
 // the oldest transactions of its own table; another table's transactions
 // keep their snapshots.
@@ -678,6 +699,7 @@ int main() {
     MultiTableBarrierFailures("SWAP TABLES alpha, beta", false);
     MultiTableBarrierFailures("SWAP TABLES alpha, beta", true);
     EvictionOpenStreamRepairFailureIsInternal();
+    ConditionalWriteWithFailedBoundaryIsUnapplied();
     TxnHistoryTotal();
     FeedTotal();
     DiskFloor();

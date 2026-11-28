@@ -72,6 +72,8 @@ An ordinary rejected mutation changes nothing, except when its error explicitly 
 An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
+If a visible transaction commit record cannot be made durable, COMMIT reports an unknown outcome and fences the table before releasing its chunk locks.
+Writers already waiting on any changed chunk are refused before they can append behind its rollback boundary.
 
 Named migrations use a durable decision containing their metadata change and completion record.
 After an unknown migration outcome, restart and retry the same name and text.
@@ -109,6 +111,7 @@ When a WAL cannot be cut back, the table refuses changes until RECOVER TABLE or 
 An ordinary write whose records may remain answers OUTCOME_UNKNOWN.
 A COMMIT answers INTERNAL and is unapplied because recovery removes its records.
 A statement whose eviction of a chunk from its own table could not cut back the WAL answers INTERNAL and is also unapplied.
+When repair of an earlier WAL batch fails while preparing a conditional write or COMMIT, the current command answers INTERNAL and is unapplied.
 A failed file or directory sync during FLUSH WAL leaves the table refusing changes until RECOVER TABLE or a restart, since a retried sync can succeed after the system dropped the unwritten data.
 The table's error is `OUTCOME_UNKNOWN stage=barrier_sync`, or `OUTCOME_UNKNOWN stage=wal_append_repair` if the WAL cutback also fails.
 FLUSH WAL waits for barriers on all serving tables, even after a failure, and reports an unknown outcome with its `table` name before any definite error.

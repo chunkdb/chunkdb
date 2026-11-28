@@ -1,0 +1,2 @@
+- Fence transaction chunks before releasing their locks when the visible commit record cannot be made durable. (#353)
+- Report a definite rejection when WAL repair for earlier writes fails before a new conditional write can start. (#353)

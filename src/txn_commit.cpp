@@ -691,15 +691,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     for (std::size_t i = 0; i < changes.size(); ++i) {
         auto& change = changes[i];
         const auto& chunk = change.target->chunk;
-        try {
-            // Without a stream from the shared pool, which may be full of
-            // streams of chunks this commit holds.
-            MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
-        } catch (const WriteOutcomeUnknownError& error) {
-            // About the batch's own writes; the transaction has not touched
-            // the WAL yet.
-            throw std::runtime_error(std::string("the transaction was not applied: ") + error.what());
-        }
+        // The shared pool may be full of streams of chunks this commit holds.
+        MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
         // The commit appends through a stream of its own, and the pool gets
         // the slot back.
         CloseWalAppendStream(chunk);
@@ -964,6 +957,12 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             txn_history_->Publish(change.keep.node);
         }
     }
+    if (!commit_durable) {
+        // A writer waiting on one of these chunks may have passed the table
+        // check. Recovery may still cut its WAL back to the rollback intent.
+        for (const auto& change : changes) change.target->chunk->wal_repair_failed = true;
+        durability_poisoned_.store(true, std::memory_order_release);
+    }
     feed->Commit();
     locks.Release();
     txn_history_->PauseForTests(TxnPausePoint::kBeforePostCommitOutcome);
@@ -982,10 +981,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     };
 
     if (!commit_durable) {
-        // The commit form is visible but its directory entry may not be
-        // durable: a crash may keep or drop the transaction. Fail closed
-        // first, with a reason that cannot fail to build, then name it.
-        PoisonDurability(std::string());
+        // The fence is already in force. Record the reason and report the
+        // uncertain outcome of the visible commit record.
         try {
             PoisonDurability(
                 "transaction commit record " + intent_path.string() +

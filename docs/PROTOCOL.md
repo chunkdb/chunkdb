@@ -385,6 +385,7 @@ An unknown barrier outcome from FLUSH WAL or SWAP TABLES also includes the affec
 FLUSH WAL waits for all serving tables' barriers and reports an unknown outcome if any occurred, otherwise it reports the first definite error.
 SWAP TABLES stops at its first failed barrier.
 INTERNAL reports other operational failures without exposing internal diagnostics.
+If WAL repair for earlier acknowledgements fails while establishing a rollback boundary, the pending conditional write or COMMIT reports INTERNAL and applies nothing. The table requires recovery.
 
 ```text
 -ERR SCHEMA_MISMATCH current=2 actual=1 table=world reason=schema_mismatch the chunk was encoded for schema version 1
