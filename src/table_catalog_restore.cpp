@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdlib>
 #include <sstream>
+#include <utility>
 
 #include "backup.hpp"
 #include "checkpoint.hpp"
@@ -15,6 +16,7 @@
 #include "file_permissions.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "table_swap_guard.hpp"
 #include "user_registry.hpp"
 #include "verify.hpp"
 
@@ -84,12 +86,13 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     {
         std::lock_guard operations(operations_mutex_);
         require_name();
-        restore_staging_.insert(operation);
+        if (!active_staging_.insert(operation).second)
+            throw std::runtime_error("restore stage already registered");
     }
     // Runs last, after the operations lock taken below is released.
     ScopeExit registration([&] {
         std::lock_guard operations(operations_mutex_);
-        restore_staging_.erase(operation);
+        active_staging_.erase(operation);
     });
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "table restore started",
         {{"table", request.name}, {"backup", request.backup.string()}, {"backed_up_table", request.table}});
@@ -103,6 +106,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     StoreManifest manifest;
     std::shared_lock<BackupMaintenanceGate> metadata;
     std::unique_lock operations(operations_mutex_, std::defer_lock);
+    TableOptions options;
+    FenceNode undo_fence;
+    ServedNode entry;
     try {
         RestoreProgressLog progress(request);
         const auto copy = CopyBackupTable(request.backup, request.table, staging, request.cancelled, std::ref(progress));
@@ -126,7 +132,8 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         if (restored.incompat != served.incompat)
             throw std::invalid_argument("the backed-up table has features " + DescribeFeatures(TableScopedFeatures(manifest.features)) +
                 " but this data directory gives its tables " + DescribeFeatures(served));
-        RequireValidTableOptions(DecodeTableOptions(manifest.options));
+        options = DecodeTableOptions(manifest.options);
+        RequireValidTableOptions(options);
         RequireRecoverableOptions(request.name, manifest);
         result.parent_epoch = copy.cut.epoch;
         result.fork_revision = copy.cut.revision;
@@ -140,6 +147,7 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;
         else manifest.features.incompat &= ~kFeatureCommitGroups;
         manifest.lineage = TableLineage{result.parent_epoch, result.fork_revision};
+        manifest.follower.reset();
         std::ostringstream findings;
         if (VerifyTableDirectory(staging, findings).errors != 0U)
             throw std::runtime_error("restored table failed verification: " + findings.str());
@@ -148,6 +156,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_BEFORE_PUBLISH_ONCE");
         operations.lock();
         require_name();
+        RequireUnusedEpoch(result.epoch);
+        undo_fence = PrepareFence(nullptr, request.name, kFenceRestore, result.epoch);
+        entry = PrepareServed(request.name);
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RESTORE_TABLE_PUBLISH_FAIL_ONCE"))
             throw std::runtime_error("injected failure before publishing a restored table");
         // A stop accepted until here leaves nothing restored; after it the
@@ -171,7 +182,6 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     // From here the table is in tables/. If it cannot be made durable or
     // opened, take it back out, as Create does, so the name is not left with
     // a table this server does not serve.
-    const auto options = DecodeTableOptions(manifest.options);
     std::shared_ptr<ChunkStore> store;
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RESTORE_TABLE_OPEN_FAIL_ONCE"))
@@ -179,28 +189,31 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         SyncDirectoryPath(TablesDir());
         SyncDirectoryPath(StagingDir());
         store = OpenStore(request.name, target, manifest.geometry, 0U, options);
+        Geometry geometry = store->geometry();
+        entry.mapped() = std::shared_ptr<Table>(new Table(request.name, target, result.epoch, std::move(geometry), options,
+            std::move(store), config_.feed_buffer_bytes, migration_health_, config_.feed_linger));
     } catch (const std::exception& e) {
-        LogMessage(LogLevel::kError, LogComponent::kStore, "restored table cannot be made durable or opened; removing it",
-            {{"table", request.name}, {"error", e.what()}});
+        store.reset();
         try {
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RESTORE_TABLE_UNDO_FAIL_ONCE"))
                 throw std::runtime_error("injected failure removing a restored table");
             MoveToDropped(target, request.name);
         } catch (const std::exception& undo_error) {
+            {
+                std::unique_lock lock(tables_mutex_);
+                fenced_.insert(std::move(undo_fence));
+            }
             LogMessage(LogLevel::kError, LogComponent::kStore,
                 "restored table could not be removed again; it is fenced until RECOVER TABLE or a restart opens it",
                 {{"table", request.name}, {"error", undo_error.what()}});
-            std::unique_lock lock(tables_mutex_);
-            fenced_.insert(PrepareFence(nullptr, request.name, kFenceRestore));
         }
+        LogMessage(LogLevel::kError, LogComponent::kStore, "restored table could not be made durable or opened",
+            {{"table", request.name}, {"error", e.what()}});
         throw;
     }
-    Geometry geometry = store->geometry();
-    auto table = std::shared_ptr<Table>(new Table(request.name, target, result.epoch, std::move(geometry), options,
-        std::move(store), config_.feed_buffer_bytes, migration_health_, config_.feed_linger));
     {
         std::unique_lock lock(tables_mutex_);
-        tables_.emplace(request.name, std::move(table));
+        tables_.insert(std::move(entry));
     }
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "table restored",
         {{"table", request.name}, {"store_id", StoreIdHex(result.epoch)}, {"parent_epoch", StoreIdHex(result.parent_epoch)},
@@ -253,8 +266,8 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     RequireValidTableName(second);
     if (first == second) throw std::invalid_argument("SWAP TABLES needs two different tables");
 #ifdef _WIN32
-    // Windows has no atomic directory exchange: refuse before closing anything.
-    throw std::runtime_error("SWAP TABLES needs an atomic directory exchange, which Windows does not have");
+    if (config_.allow_multiple_processes)
+        throw std::invalid_argument("SWAP TABLES on Windows requires the exclusive writer lock");
 #endif
     // As RecoverTable: feature activation and backup metadata capture and
     // pinning exclude a swap, so a backup copies both names before or after.
@@ -296,6 +309,9 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
         }
     }
     const std::array<std::filesystem::path, 2U> dirs{tables[0]->dir_, tables[1]->dir_};
+#ifdef _WIN32
+    RequireNoPendingTableSwap(config_.data_dir);
+#endif
     // Made now, so that fencing does not allocate.
     std::array<FenceNode, 2U> fences{PrepareFence(tables[0], names[0], kFenceSwapUnknown),
         PrepareFence(tables[1], names[1], kFenceSwapUnknown)};
@@ -335,17 +351,40 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     std::array<std::optional<FeedSlotRecords>, 2U> slot_records;
     std::error_code exchanged;
     std::exception_ptr failure;
+#ifdef _WIN32
+    bool swap_recovery_required = false;
+#endif
     try {
         for (std::size_t i = 0; i < dirs.size(); ++i)
             slot_records[i] = RequireSlotResync(dirs[i], tables[i]->store_id(), tables[i]->geometry().dims());
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_SLOT_MARK_FAIL_ONCE"))
             throw std::runtime_error("injected failure marking swapped slots");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_BEFORE_EXCHANGE_ONCE");
+#ifdef _WIN32
+        SwapTableDirectoriesGuarded(config_.data_dir, names, {tables[0]->store_id(), tables[1]->store_id()},
+            swap_recovery_required);
+#else
         exchanged = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_EXCHANGE_UNSUPPORTED_ONCE")
             ? std::make_error_code(std::errc::function_not_supported) : ExchangeDirectories(dirs[0], dirs[1]);
+#endif
     } catch (const std::exception&) {
         failure = std::current_exception();
     }
+#ifdef _WIN32
+    if (failure && swap_recovery_required) {
+        for (std::size_t i = 0; i < stores.size(); ++i) {
+            fences[i].mapped().reason = kFenceSwapPending;
+            FenceTable(*tables[i], options[i], std::move(fences[i]));
+        }
+        try {
+            std::rethrow_exception(failure);
+        } catch (const std::exception& error) {
+            LogMessage(LogLevel::kError, LogComponent::kStore, kFenceSwapPending,
+                {{"tables", names[0] + "," + names[1]}, {"error", error.what()}});
+        }
+        throw TableFencedError(kFenceSwapPending);
+    }
+#endif
     if (exchanged || failure) {
         // Nothing moved: both tables serve again as they were.
         for (std::size_t i = 0; i < stores.size(); ++i) {
@@ -373,6 +412,9 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
         if (failure) std::rethrow_exception(failure);
         throw std::runtime_error("SWAP TABLES needs an atomic directory exchange, which was refused: " + exchanged.message());
     }
+    // Each fence reserves the epoch now on disk under its name.
+    std::swap(fences[0].mapped().epoch, fences[1].mapped().epoch);
+#ifndef _WIN32
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_EXCHANGE_ONCE");
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_SYNC_FAIL_ONCE"))
@@ -391,6 +433,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
         throw;
     }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_SYNC_ONCE");
+#endif
     std::array<std::shared_ptr<Table>, 2U> swapped;
     for (std::size_t i = 0; i < swapped.size(); ++i) {
         try {
@@ -418,6 +461,9 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
     }
+#ifdef _WIN32
+    if (swapped[0] && swapped[1]) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_REOPEN_ONCE");
+#endif
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "tables swapped",
         {{"tables", names[0] + "," + names[1]}, {"store_ids", StoreIdHex(tables[1]->store_id()) + "," + StoreIdHex(tables[0]->store_id())}});
     if (!swapped[0] || !swapped[1]) throw std::runtime_error("swapped tables could not all be opened under their new names");
@@ -536,6 +582,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
             {{"table", from}, {"name", to}, {"error", error.what()}});
         table->ended_.store(kWatchRenamed, std::memory_order_release);
         old_fence.mapped().reason = kFenceRenameUnknown;
+        old_fence.mapped().epoch.reset();
         {
             std::unique_lock lock(tables_mutex_);
             // A node insert does not allocate.

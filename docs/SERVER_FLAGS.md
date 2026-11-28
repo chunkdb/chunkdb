@@ -91,7 +91,7 @@ These events are recorded:
 | `login` | A login succeeds or fails. |
 | `create_table`, `alter_table`, `drop_table`, `recover_table` | Schema statements and RECOVER TABLE; ALTER TABLE ... RENAME TO names both tables as `a,b`. |
 | `create_user`, `alter_user`, `drop_user`, `grant`, `revoke` | User and right statements. |
-| `backup` | BACKUP. |
+| `backup` | BACKUP. BACKUP STREAM records `change="stream"`. |
 | `restore_table`, `swap_tables` | RESTORE TABLE, with the new table, and SWAP TABLES, with both tables as `a,b`. |
 | `reload_tls` | RELOAD TLS. |
 | `enable_feature` | ENABLE FEATURE. |
@@ -121,7 +121,7 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--data-dir` | `data` | Directory containing manifests, users and `tables/`; a fresh directory starts with no tables. |
-| `--backup-dir` | unset | Enables BACKUP and RESTORE TABLE; nonempty directory path, with safe relative destinations and sources below its resolved root. |
+| `--backup-dir` | unset | Enables BACKUP TO and RESTORE TABLE. Supply a directory path with safe relative destinations and sources below its resolved root. |
 | `--read-only` | off | Boolean switch serving the data directory, or a completed backup, without writing to it; see [Read-only](#read-only). |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
@@ -147,9 +147,9 @@ Chunks in use and chunks with an unrepaired WAL are skipped during eviction.
 
 ## Disk space
 
-`--min-free-disk-bytes` keeps the disk from filling: while the file system of `--data-dir` has fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, RESTORE TABLE and MIGRATE answer `DISK_FULL reason=min_free_disk` and change nothing.
+`--min-free-disk-bytes` keeps the disk from filling: while the file system of `--data-dir` has fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower answer `DISK_FULL reason=min_free_disk` and change nothing.
 Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transaction before its COMMIT still run.
-The table option `max_disk_bytes` does the same for one table: once its files take at least that many bytes, its SET BLOCK, DELETE BLOCK, SET CHUNK and COMMIT answer `DISK_FULL reason=max_disk_bytes`; see [Tables](reference/TABLES.md#options).
+The table option `max_disk_bytes` does the same for one table: once its files take at least that many bytes, its SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes and APPLY that advances the table answer `DISK_FULL reason=max_disk_bytes`; see [Tables](reference/TABLES.md#options).
 Writes check the result of the last sample, taken at startup and every `--disk-check-ms` by one background thread, so writes between two samples can pass the floor or the limit.
 A sample lists the files of each table with `max_disk_bytes`, so it reads more with more files; raise `--disk-check-ms` for tables with many chunks.
 Refusals end when a successful sample shows sufficient free space or table use below its limit.
@@ -175,11 +175,12 @@ To find a table's chunks after the writer changed it, they read only the chunks 
 Each change the writer makes to a table makes the next read of every chunk of that table load it again.
 That load waits for a moment when the writer is not updating the table's files, for at most about 250 ms, and returns an error if there is none; a writer that changes a table without pause can make its reads fail.
 The tables, columns and users are the ones that exist at startup.
-Restart the read-only server after the writer creates, alters or drops a table or changes users.
+Restart the read-only server after the writer creates, alters, drops or swaps a table or changes users.
 Until then, a table the writer dropped returns an error, and in a table it altered, chunks written after the change return an error while the others are returned with the columns the read-only server started with.
 
 A directory whose last writer stopped without closing it needs recovery, which only a writer runs.
 `--read-only` refuses such a directory with a message saying so; start the server once without `--read-only` to recover it.
+It also refuses a directory with a pending Windows swap until a writer finishes it.
 The same refusal appears while a writer is recovering a table or finishing a migration; try again once it has.
 With `--auth scram` the directory must already have users, because `--read-only` does not create the first administrator.
 

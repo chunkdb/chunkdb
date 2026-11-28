@@ -82,8 +82,8 @@ The metadata write populates the chunk before any block exists.
 
 ```text
 GET CHUNK cx cy [cz] FROM table [COLUMNS column, ...]
-SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT]
-SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT]
+SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
+SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
     [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition]
 SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
@@ -119,6 +119,7 @@ selection:
 - `WHERE`: keep only blocks for which a [condition](../CQL.md#conditions) is true; see [Filter a scan](#filter-a-scan).
 - With WHERE or BLOCKS, each form holds only the matching blocks, and GET and scans without SINCE omit chunks with no matching blocks.
 - `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
+- `PUBLISH`: publish a message in the write's commit, as for [blocks](BLOCKS.md#publish); a message parameter follows the chunk form, as `$2`.
 
 ## Returns
 

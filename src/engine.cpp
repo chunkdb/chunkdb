@@ -23,6 +23,7 @@
 #include "chunkdb/protocol.hpp"
 #include "cql.hpp"
 #include "feature_flags.hpp"
+#include "store_manifest.hpp"
 #include "scram.hpp"
 #include "user_registry.hpp"
 #include "statement_control.hpp"
@@ -239,8 +240,16 @@ CommandEngine::CommandEngine(
     if (config_.max_auth_failures == 0) {
         throw std::invalid_argument("max_auth_failures must be > 0");
     }
+    // The catalog revision is durable when the directory has catalog_revision
+    // and this process changes it alone (docs/design/CATALOG_REVISION.md).
+    const auto root = ReadDataDirManifest(catalog_->data_dir());
+    const bool durable = root && (root->features.incompat & kFeatureCatalogRevision) != 0U &&
+        catalog_->access_mode() == AccessMode::kReadWrite;
+    const auto mode = !durable ? CatalogClock::Mode::kMemory
+        : catalog_->allow_multiple_processes() ? CatalogClock::Mode::kShared : CatalogClock::Mode::kDurable;
     catalog_feed_ = std::make_shared<CatalogFeed>(
-        [this](const CatalogScope& scope) { return ReadCatalog(scope); }, catalog_->feed_buffer_bytes());
+        [this](const CatalogScope& scope) { return ReadCatalog(scope); }, catalog_->feed_buffer_bytes(),
+        std::make_unique<CatalogClock>(catalog_->data_dir(), mode, [this] { return CatalogDigest(); }));
 }
 
 // The longest SCRAM message HELLO and AUTH take as a parameter frame.
@@ -319,7 +328,8 @@ std::string CommandEngine::Execute(
     std::string_view line,
     std::span<const std::optional<std::string>> parameters,
     std::unique_ptr<ReplyContinuation>* continuation,
-    const std::function<void(std::size_t)>* reserve_reply) {
+    const std::function<void(std::size_t)>* reserve_reply,
+    BackupStreamTransport* backup_stream) {
     if (continuation) continuation->reset();
     if (!std::exchange(session.request_admitted, false))
         if (auto refused = AdmitUserStatement(session, line)) return std::move(*refused);
@@ -409,7 +419,7 @@ std::string CommandEngine::Execute(
             ~TxnStatement() { engine.TxnStatementDone(session, started); }
         } txn_statement{*this, session, TxnStatementStart(session)};
         response = ExecuteStatement(session, line, parameters, command_class, logged ? &info : nullptr,
-            continuation, reserve_reply);
+            continuation, reserve_reply, backup_stream);
     }
     ObserveReply(command_class, started, response, std::exchange(session.refused_write, std::string_view{}));
     if (logged && info.verb != nullptr) {
@@ -888,6 +898,8 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     if (const auto* failed = dynamic_cast<const CheckFailedError*>(&error); failed != nullptr) {
         return Protocol::Error("CHECK_FAILED", error.what(), {{"check", failed->check()}});
     }
+    if (const auto* table = dynamic_cast<const TableArgumentError*>(&error); table != nullptr)
+        return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", table->reason()}});
     if (dynamic_cast<const std::invalid_argument*>(&error) != nullptr) {
         if (std::string_view(error.what()).starts_with("the table has no column "))
             return Protocol::Error("INVALID_ARGUMENT", std::string(error.what()) + "; use DESCRIBE <table> to check column names");
@@ -1103,7 +1115,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     }
     entry("connection_id", session.connection_id);
     Protocol::AppendBulk(reply, "features");
-    Protocol::AppendArrayHeader(reply, 19);
+    Protocol::AppendArrayHeader(reply, 21);
     Protocol::AppendBulk(reply, "protocol_foundation");
     Protocol::AppendBulk(reply, "ordered_versions");
     Protocol::AppendBulk(reply, "read_metadata");
@@ -1123,6 +1135,8 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     Protocol::AppendBulk(reply, "scan_area");
     Protocol::AppendBulk(reply, "watch_area_replace");
     Protocol::AppendBulk(reply, "block_selection");
+    Protocol::AppendBulk(reply, "replication_apply");
+    Protocol::AppendBulk(reply, "messages");
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, session.hello_options.client_name ? 2U : 1U);
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));
@@ -1143,7 +1157,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     for (const auto& name : session.hello_options.unknown_options) deferred(name, "unknown_option");
     entry("idle_timeout_ms", session.idle_timeout_ms);
     Protocol::AppendBulk(reply, "limits");
-    Protocol::AppendMapHeader(reply, 7);
+    Protocol::AppendMapHeader(reply, 8);
     entry("max_area_chunks", limits.max_area_chunks);
     entry("max_area_response_bytes", limits.max_area_response_bytes);
     entry("txn_max_written_chunks", limits.txn_max_written_chunks);
@@ -1151,6 +1165,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     entry("max_watches", session.max_watches);
     entry("max_returning_rows", kMaxReturningRows);
     entry("max_expression_nodes", 256U);
+    entry("max_message_bytes", kMaxFeedMessageBytes);
     return reply;
 }
 

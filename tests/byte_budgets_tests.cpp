@@ -675,10 +675,8 @@ int main() {
     BarrierBatchSyncFailureFailsClosed();
     MultiTableBarrierFailures("FLUSH WAL", false);
     MultiTableBarrierFailures("FLUSH WAL", true);
-#ifndef _WIN32
     MultiTableBarrierFailures("SWAP TABLES alpha, beta", false);
     MultiTableBarrierFailures("SWAP TABLES alpha, beta", true);
-#endif
     EvictionOpenStreamRepairFailureIsInternal();
     TxnHistoryTotal();
     FeedTotal();
