@@ -3,6 +3,7 @@
 #include "backup.hpp"
 #include "catalog_feed.hpp"
 #include "chunk_store_internal.hpp"
+#include "durability_io.hpp"
 #include "source_address.hpp"
 
 #include <algorithm>
@@ -942,8 +943,9 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
             return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}, {"table", outcome->table()}});
         return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}});
     }
+    const auto* sync = dynamic_cast<const SyncFailedError*>(&error);
     if (const auto* io = dynamic_cast<const std::system_error*>(&error);
-        io != nullptr && io->code() == std::errc::no_space_on_device)
+        io != nullptr && io->code() == std::errc::no_space_on_device && (!sync || !sync->fenced_table()))
         return Protocol::Error("DISK_FULL", "storage has no free space; free space before retrying", {{"reason", "disk_full"}});
     LogMessage(
         LogLevel::kError,

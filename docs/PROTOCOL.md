@@ -381,9 +381,11 @@ Both flags are booleans.
 VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH include `current`, the chunk or schema version; schema rejection also includes `actual` and `table`.
 RATE_LIMITED authentication bans include remaining `retry_after_ms`.
 OUTCOME_UNKNOWN includes `stage` and requires writer recovery before retrying ([durability](DURABILITY_CONTRACT.md)).
-An unknown barrier outcome from FLUSH WAL or SWAP TABLES also includes the affected `table`.
+An unknown barrier outcome during FLUSH WAL, SWAP TABLES or ALTER TABLE ... RENAME TO includes the affected `table`.
+A failed barrier sync reports `stage=barrier_sync`. A failed WAL append repair reports `stage=wal_append_repair`.
 FLUSH WAL waits for all serving tables' barriers and reports an unknown outcome if any occurred, otherwise it reports the first definite error.
 SWAP TABLES stops at its first failed barrier.
+SHOW STATUS and DESCRIBE expose the fence, and RECOVER TABLE or a writer restart runs recovery before another barrier can succeed.
 INTERNAL reports other operational failures without exposing internal diagnostics.
 
 ```text

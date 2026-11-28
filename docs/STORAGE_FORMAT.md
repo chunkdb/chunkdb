@@ -79,6 +79,7 @@ The rename commits the drop; deletion can finish at startup.
 Writer startup recovers decided migrations and then a pending swap before interrupted-table cleanup and table opening.
 RECOVER TABLE finishes a pending swap that names the table, removes that table's interrupted entries in `.chunkdb.staging/` and `.chunkdb.dropped/`, then opens `tables/<name>/` when it exists.
 It never completes a decided migration; a pending decision fences the catalog until writer startup.
+A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
 
 Chunks load lazily; opening the catalog does not load every chunk.
@@ -101,7 +102,7 @@ All identities are nonzero, and the two table identities differ.
 Publication syncs the temporary file, moves it to the pending name without replacement, and syncs the data directory.
 Windows moves the first table to `tables/.chunkdb.swap.<suffix>/`, the second to the first name, and the parked table to the second name. Each move refuses an existing destination.
 After syncing `tables/`, it removes the guard and syncs the data directory again.
-Writer recovery validates the directory identity and both table manifests, determines the next move from the identities found at the three paths, and finishes the remaining steps.
+Writer recovery validates the directory identity and both table manifests, determines the next move from the identities found at the three paths, writes a fresh copy of the guard, and finishes the remaining steps.
 The parked table is part of the catalog's owner scope and epoch checks before recovery.
 If the guard is absent on exclusive writer startup, recovery syncs the data directory before a later operation can reuse either name.
 An invalid record or layout refuses writer startup and leaves the record in place.
@@ -482,7 +483,8 @@ Persisted revisions survive eviction and restart; a missing chunk artifact gets 
 The store clock reserves ranges of 65536 tokens durably before issuing tokens and advances past any recovered revision at or above its ceiling.
 When half a range is left below the ceiling, a separate thread writes the next ceiling with the same syncs; writers below the ceiling do not wait for it, and no token of the new range is issued before its write completes.
 A writer that reaches the ceiling waits until a durable range has a token it can use.
-If an extension fails, a writer at the ceiling tries the synced write itself and rejects its mutation before changing data if that write fails.
+If an extension stops before publishing a durable ceiling, a writer at the ceiling can write a fresh record while the store is still writable.
+A failed sync of the live directory leaves the old in-memory ceiling in force and fences the table until recovery.
 A crash during an extension leaves the previous or the new ceiling, both above every issued token, so a restart skips at most one and a half ranges.
 When no further range fits below 2^64, every later write is refused with `chunk version clock exhausted` and the clock never wraps.
 
