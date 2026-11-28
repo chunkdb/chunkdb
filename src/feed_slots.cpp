@@ -195,6 +195,13 @@ void FeedSlotTestAccess::Sync(Table& table) {
     auto& store = lease->store();
     store.feed_slots_->Sync(store.feed_.load(std::memory_order_seq_cst)->CompletedWatermark());
 }
+std::size_t FeedSlotTestAccess::PrefixEntries(Table& table) {
+    const auto lease = table.Acquire();
+    if (!lease) throw TableNotFoundError("table was dropped");
+    const auto& index = lease->store().feed_slots_->prefix_index();
+    std::lock_guard lock(index.mutex_);
+    return index.entries_.size();
+}
 void FeedSlotTestAccess::Retain(Table& table) {
     auto lease = table.Acquire();
     if (!lease) throw TableNotFoundError("table was dropped");
@@ -672,6 +679,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     };
     const auto began = now();
     std::unique_lock barrier_lock(store_.wal_barrier_mutex_);
+    store_.ThrowIfDurabilityPoisoned();
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforeFlush, completed);
     std::vector<std::shared_ptr<ChunkStore::LargeChunk>> large_chunks;
     {

@@ -68,6 +68,7 @@ struct WalArchiveRecord {
     std::string users;
     std::string ledger;
     std::vector<WalArchiveTableEntry> tables;
+    StoreId chain{};
     friend bool operator==(const WalArchiveRecord&, const WalArchiveRecord&) = default;
 };
 
@@ -131,6 +132,8 @@ class WalArchiver {
     // backup metadata gate.
     void RunPass(std::stop_token cancel = {});
     [[nodiscard]] WalArchiveStatus Status() const;
+    [[nodiscard]] std::uint64_t BackupSeal() const;
+    [[nodiscard]] const StoreId& ChainId() const noexcept { return chain_id_; }
 
   private:
     friend struct WalArchiveTestAccess;
@@ -167,6 +170,7 @@ class WalArchiver {
     };
     [[nodiscard]] RetentionPlan PlanRetention(WalArchiveRecord& record) const;
     void ApplyRetention(const RetentionPlan& plan) const;
+    void ResumeRetention() const;
     [[nodiscard]] std::uint64_t StagedBytes() const;
     // Ships the local file `source` as `<relative_dir>/<name>`.
     [[nodiscard]] WalArchiveFile Ship(const std::filesystem::path& source, const std::string& relative_dir,
@@ -176,8 +180,14 @@ class WalArchiver {
     const WalArchiveConfig config_;
     const StoreId directory_id_;
     const std::filesystem::path staging_;
+    std::filesystem::path destination_;
+    std::uint32_t destination_parent_syncs_ = 0U;
+    StoreId chain_id_{};
     // Serializes passes of the worker, RunPass and Stop.
     std::mutex pass_mutex_;
+    std::stop_token command_stop_;
+    std::chrono::steady_clock::time_point command_deadline_ = std::chrono::steady_clock::time_point::max();
+    bool destination_parents_synced_ = false;
     // The capture time of the chain's last published record; zero before
     // the first of a new chain. Under pass_mutex_.
     std::uint64_t predecessor_ms_ = 0U;

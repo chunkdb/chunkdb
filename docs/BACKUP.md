@@ -78,7 +78,9 @@ Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table
 ### Restore to a WAL archive seal
 
 Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
-The archive must retain a chain back to a seal captured by the time the backup started.
+Take the backup after the first successful seal with archiving enabled.
+The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
+Starting a new chain requires a new backup for roll-forward.
 
 ```sh
 chunkdb_verify --archive /backups/archive
@@ -121,6 +123,8 @@ Its other table features must match the destination except for `commit_groups`, 
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
 SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE removes the replaced data now under the other name.
 A consumer of `world` then sees the restored epoch and resumes by its [lineage](CHANGE_FEED.md) or receives resync.
+After the swap, `world` reports each unchanged chunk at a version above every version it gave before, so an IF VERSION write with a version read before the swap is refused; read the chunk again first.
+SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 See [Tables](reference/TABLES.md) for SWAP TABLES.
 
 ## Contents and space

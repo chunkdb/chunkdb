@@ -15,6 +15,8 @@
 #endif
 
 #include "chunkdb/crc32.hpp"
+#include "backup.hpp"
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
 #include "store_manifest.hpp"
@@ -102,7 +104,9 @@ int RunChild(const std::filesystem::path& root, const std::string& point) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    (void)catalog.BackupTo(root / "backup", {});
     Write(*table, 0, 0, 33U);
+    AtomicWrite(root / "expected", SerializeVersionClockRecord(Version(*table, 0, 0)), true, true);
     txn_test::ScopedEnv crash(point.c_str(), "1");
     catalog.RunArchivePass();
     return 2;
@@ -117,17 +121,51 @@ void CrashCase(const char* executable, const char* step) {
     const auto directory = ReadDataDirManifest(root / "data")->data_dir_id;
     StoreId epoch{};
     std::uint64_t first = 0U, second = 0U;
+    if (std::string_view(step) == "AFTER_RECORD_STAGE") {
+        auto wrong = ArchiveConfig(root, false);
+        wrong.wal_archive.directory = root / "other";
+        try {
+            TableCatalog unexpected(wrong);
+            assert(false);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).find("destination changed") != std::string_view::npos);
+        }
+        assert(!std::filesystem::exists(wrong.wal_archive.directory));
+        const auto pending_dir = root / "data" / kWalArchiveStagingName / WalArchiveDirectoryDirName(directory);
+        const auto pending = Records(root / "data" / kWalArchiveStagingName, directory);
+        assert(std::filesystem::is_directory(pending_dir) && pending.size() == 1U);
+        bool removed = false;
+        for (const auto& table : pending.front().tables) {
+            for (const auto& file : table.files) {
+                if (!file.name.ends_with(".wal")) continue;
+                assert(std::filesystem::exists(root / "data" / kWalArchiveStagingName /
+                    WalArchiveTableDirName(table.epoch) / file.name));
+                assert(std::filesystem::remove(root / "archive" / WalArchiveTableDirName(table.epoch) / file.name));
+                removed = true;
+            }
+        }
+        assert(removed);
+    }
     {
-        TableCatalog catalog(ArchiveConfig(root, retention));
+        TableCatalog catalog(ArchiveConfig(root, false));
         AwaitFirstPass(catalog);
         const auto table = catalog.Find("default");
         assert(table);
         epoch = table->store_id();
-        Write(*table, 0, 0, 44U);
         catalog.RunArchivePass();
         first = Version(*table, 0, 0);
         second = Version(*table, 1, 0);
+        std::uint64_t expected = 0;
+        assert(TryParseVersionClockRecord(LoadFile(root / "expected"), &expected) && first == expected);
         assert(!catalog.ArchiveStatus()->error);
+        const auto restored_dir = root / "restored";
+        assert(RestoreArchiveSeal(root / "backup", restored_dir, root / "archive",
+            catalog.ArchiveStatus()->last_seal_ms).empty());
+        TableCatalog restored(feed_test::Config(restored_dir));
+        const auto recovered = restored.Find("default");
+        assert(recovered);
+        const auto lease = recovered->Acquire();
+        assert(lease && lease->store().GetBlockBits(0, 0) == feed_test::Bits(33U));
     }
     // The start finished any staged record; none is left behind.
     const auto staged_root = root / "data" / std::string(kWalArchiveStagingName) / WalArchiveDirectoryDirName(directory);
@@ -159,6 +197,10 @@ void CrashCase(const char* executable, const char* step) {
     }
     // Retention removes the only segment of chunk (1, 0) once a later record seals past it.
     assert(last_00 == first && (retention || last_10 == second));
+    if (retention) {
+        for (const auto& entry : std::filesystem::directory_iterator(files))
+            assert(!entry.path().filename().string().starts_with("C_1_0."));
+    }
     const auto* newest = &records.back().tables.front();
     for (const auto& table : records.back().tables) if (table.epoch == epoch) newest = &table;
     assert(newest->epoch == epoch && newest->revision && *newest->revision >= first);

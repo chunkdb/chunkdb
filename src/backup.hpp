@@ -41,6 +41,12 @@ struct BackupRecord {
     std::uint64_t created_at_ms = 0;
     std::vector<BackupTableCut> tables;
     std::vector<BackupFileRecord> files;
+    // The published seal observed before any table cut, if archiving is active.
+    struct ArchiveAnchor {
+        StoreId chain{};
+        std::uint64_t seal = 0U;
+    };
+    std::optional<ArchiveAnchor> archive_anchor{};
 };
 struct BackupResult {
     std::vector<BackupTableCut> tables;

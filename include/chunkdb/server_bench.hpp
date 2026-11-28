@@ -177,6 +177,7 @@ struct BenchmarkReport {
     std::string durability_mode;
     // The spawned server's archive directory; empty without archiving.
     std::string archive_dir;
+    std::uint64_t archive_interval_ms = 0U;
     // The chunk locks of the spawned server (this build); "unknown" against
     // an external one.
     std::string chunk_lock_mode = "unknown";

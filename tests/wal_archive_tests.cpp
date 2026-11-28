@@ -18,10 +18,13 @@
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
+#include "feature_flags.hpp"
+#include "archive_base_format.hpp"
 #include "login_helpers.hpp"
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
 #include "feed_slot_records.hpp"
+#include "feed_slots.hpp"
 #include "users.hpp"
 #include "verify.hpp"
 #include "wal_archive.hpp"
@@ -36,6 +39,7 @@ struct WalArchiveTestAccess {
         std::lock_guard lock(archiver.pass_mutex_);
         archiver.last_attempt_ms_ += static_cast<std::uint64_t>(age.count());
     }
+    static void Stop(TableCatalog& catalog) { catalog.archiver_->Stop(false); }
 };
 }  // namespace chunkdb
 
@@ -103,6 +107,7 @@ std::uint64_t Completed(Table& table) {
 
 void RecordFormat() {
     WalArchiveRecord record{{1U, 2U}, 42U, 41U, WalArchiveContentName("users", {1U}), "", {}};
+    record.chain = StoreId{9U};
     const auto manifest = WalArchiveContentName("table.2", {2U}) + ".manifest";
     record.tables.push_back({"world", {3U}, 9U, 40U, 2U, manifest,
         {{"C_0_0.5-9.wal", 100U, 7U}, {"C_0_0.5.base", 80U, 8U}, {manifest, 10U, 9U}},
@@ -115,7 +120,7 @@ void RecordFormat() {
     const auto bytes = SerializeWalArchiveRecord(record);
     assert(ParseWalArchiveRecord(bytes) == record);
     auto unknown_state = bytes;
-    const auto first_state = 40U + 1U + record.users.size() + 1U + record.ledger.size() + 4U;
+    const auto first_state = 56U + 1U + record.users.size() + 1U + record.ledger.size() + 4U;
     unknown_state.at(first_state) = 255U;
     unknown_state.resize(unknown_state.size() - 4U);
     WriteLe32(unknown_state, Crc32(unknown_state));
@@ -273,7 +278,7 @@ void RejectMalformedArchiveSources() {
         ReplaceSealField(bytes, descriptor->name, "C_00" + descriptor->name.substr(3U), 2U);
     });
     reject_record("table count exceeds remaining record bytes", [&](auto& bytes) {
-        bytes.at(40U + 1U + seal.users.size() + 1U + seal.ledger.size()) = 255U;
+        bytes.at(56U + 1U + seal.users.size() + 1U + seal.ledger.size()) = 255U;
     });
     reject_record("file count exceeds remaining record bytes", [&](auto& bytes) {
         const auto offset = FindSealField(bytes, table.name, 1U) + 1U + table.name.size() + 16U + 24U
@@ -287,6 +292,21 @@ void RejectMalformedArchiveSources() {
     AtomicWrite(users_path, EncodeUsers(users), true, true);
     reject("WAL archive metadata digest does not match");
     AtomicWrite(users_path, encoded, true, true);
+
+    const auto descriptor_path = archive / WalArchiveTableDirName(table.epoch) / descriptor->name;
+    const auto saved_descriptor = LoadFile(descriptor_path);
+    ChunkCoord coord{};
+    std::uint64_t first = 0U;
+    assert(ParseArchiveBaseFileName(descriptor->name, 2U, &coord, &first));
+    auto swapped = ParseArchiveBaseDescriptor(saved_descriptor, 2U, table.epoch, coord, first, kMaxChunkImageFileBytes);
+    swapped.epoch = NewStoreId();
+    const auto replacement = SerializeArchiveBaseDescriptor(swapped, kMaxChunkImageFileBytes);
+    assert(Crc32(replacement) == Crc32(saved_descriptor));
+    AtomicWrite(descriptor_path, replacement, true, true);
+    std::ostringstream swapped_findings;
+    assert(VerifyWalArchive(archive, swapped_findings).errors != 0U);
+    assert(swapped_findings.str().find("wal_archive_file_invalid") != std::string::npos);
+    AtomicWrite(descriptor_path, saved_descriptor, true, true);
 
 #ifndef _WIN32
     const auto moved_users = outside / "users";
@@ -419,6 +439,27 @@ void DirectoryArchive() {
     assert(Records(archive, directory).size() > before);
 }
 
+void EmptyReadsDoNotAllocateWalPrefixes() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-empty-read");
+    const auto root = std::filesystem::canonical(temporary.path());
+    auto config = ArchiveConfig(root / "data", root / "archive");
+    config.max_loaded_chunks = 4U;
+    TableCatalog catalog(config);
+    AwaitFirstPass(catalog);
+    const auto table = CreateDefault(catalog);
+    {
+        const auto lease = table->Acquire();
+        assert(lease);
+        for (std::int64_t x = 0; x < 64; x += 4)
+            (void)lease->store().GetBlockBits(x, 0);
+    }
+    assert(FeedSlotTestAccess::PrefixEntries(*table) == 0U);
+    Write(*table, 0, 0, 1U);
+    catalog.RunArchivePass();
+    assert(!catalog.ArchiveStatus()->error);
+    assert(Files(root / "archive" / WalArchiveTableDirName(table->store_id()), ".wal").size() == 1U);
+}
+
 void ChangedMetadata() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-metadata");
     const auto root = std::filesystem::canonical(temporary.path());
@@ -488,13 +529,19 @@ void RetrySyncsExistingArchiveFiles() {
     TableCatalog catalog(ArchiveConfig(data, archive));
     AwaitFirstPass(catalog);
     const auto table = CreateDefault(catalog);
-    catalog.RunArchivePass();
     const auto last = catalog.ArchiveStatus()->last_seal_ms;
     const auto target = archive / WalArchiveTableDirName(table->store_id());
     Write(*table, 0, 0, 1U);
+    bool parent_failed = false;
+    bool parent_resynced = false;
     bool interrupted = false;
     bool resynced = false;
     SetDirectorySyncObserverForTests([&](const auto& directory) {
+        if (!parent_failed && directory == archive && std::filesystem::exists(target)) {
+            parent_failed = true;
+            throw std::runtime_error("interrupt archive table directory publication");
+        }
+        if (parent_failed && directory == archive) parent_resynced = true;
         if (directory != target || Files(target, ".wal").empty() || Files(target, ".base").empty()) return;
         if (!interrupted) {
             interrupted = true;
@@ -503,7 +550,10 @@ void RetrySyncsExistingArchiveFiles() {
         resynced = true;
     });
     Throws([&] { catalog.RunArchivePass(); });
+    assert(parent_failed && catalog.ArchiveStatus()->last_seal_ms == last);
+    Throws([&] { catalog.RunArchivePass(); });
     assert(interrupted && catalog.ArchiveStatus()->last_seal_ms == last);
+    assert(parent_resynced);
     assert(catalog.ArchiveStatus()->staged_bytes > 0U);
     catalog.RunArchivePass();
     SetDirectorySyncObserverForTests({});
@@ -661,7 +711,12 @@ void FencedTableLeavesHealthySealsAndRetention() {
     assert(fenced && fenced->state == WalArchiveTableState::kFenced && !fenced->reason.empty());
     assert(fenced->revision == prior->revision && fenced->time_bound_ms == prior->time_bound_ms &&
         fenced->manifest == prior->manifest);
+    const auto withheld = root / "withheld.wal";
+    std::filesystem::rename(old_blocked, withheld);
+    std::ostringstream incomplete;
+    assert(VerifyWalArchive(archive, incomplete).errors != 0U);
     const auto skipped = RestoreArchiveSeal(backup, target, archive, seal.captured_ms);
+    std::filesystem::rename(withheld, old_blocked);
     assert(skipped.size() == 1U && skipped.front().starts_with("skipped table 'default': fenced") &&
         skipped.front().ends_with(std::to_string(*prior->revision)));
     CheckRestoredHealthy(target, 3U);
@@ -871,6 +926,55 @@ void ChainAndTimeBound() {
     CheckChain(records, 2U);
 }
 
+void BackupCannotCrossNewChain() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-break");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive", backup = root / "backup";
+    StoreId directory{};
+    std::uint64_t old_capture = 0U;
+    {
+        TableCatalog catalog(ArchiveConfig(data, archive));
+        AwaitFirstPass(catalog);
+        (void)CreateDefault(catalog);
+        catalog.RunArchivePass();
+        const auto manifest = ReadDataDirManifest(data);
+        directory = manifest->data_dir_id;
+        // An older writer's known mask cannot admit this manifest.
+        assert((manifest->features.incompat & ~kDefaultFeatures.incompat) == kFeatureWalArchive);
+        (void)catalog.BackupTo(backup, {});
+        old_capture = ReadBackupRecord(backup).created_at_ms;
+        assert(ReadBackupRecord(backup).archive_anchor);
+    }
+    {
+        TableCatalog catalog(Config(data));
+        const auto table = catalog.Find("default");
+        Write(*table, 0, 0, 9U);
+        const auto lease = table->Acquire();
+        assert(lease);
+        lease->store().CheckpointForTests(0, 0);
+        assert(!std::filesystem::exists(ChunkWalPath(lease->store().data_dir(), lease->store().geometry(), {0, 0})));
+    }
+#ifdef CHUNKDB_FAILPOINTS
+    SetUnixMillisClockForTests(+[] { return std::uint64_t{1U}; });
+#endif
+    TableCatalog catalog(ArchiveConfig(data, archive));
+    AwaitFirstPass(catalog);
+#ifdef CHUNKDB_FAILPOINTS
+    assert(catalog.ArchiveStatus()->last_seal_ms < old_capture);
+    SetUnixMillisClockForTests(nullptr);
+#endif
+    catalog.RunArchivePass();
+    const auto capture = catalog.ArchiveStatus()->last_seal_ms;
+    const auto records = Records(archive, directory);
+    assert(capture >= old_capture);
+    const auto selected = std::find_if(records.begin(), records.end(),
+        [&](const auto& record) { return record.captured_ms == capture; });
+    assert(selected != records.end() && selected->chain != ReadBackupRecord(backup).archive_anchor->chain);
+    const auto target = root / "restored";
+    Throws([&] { (void)RestoreArchiveSeal(backup, target, archive, capture); });
+    assert(!std::filesystem::exists(target));
+}
+
 void Retention() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-retention");
     const auto root = std::filesystem::canonical(temporary.path());
@@ -905,12 +1009,18 @@ void RetentionPreservesRepeatedFiles() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-repeated-files");
     const auto root = std::filesystem::canonical(temporary.path());
     const auto data = root / "data", archive = root / "archive";
-    StoreId epoch{}, directory{};
+    StoreId epoch{}, directory{}, chain{};
     {
-        TableCatalog catalog(Config(data));
+        TableCatalog catalog(ArchiveConfig(data, archive));
+        AwaitFirstPass(catalog);
         epoch = CreateDefault(catalog)->store_id();
         directory = ReadDataDirManifest(data)->data_dir_id;
     }
+    auto chain_path = archive / WalArchiveDirectoryDirName(directory);
+    const auto old_records = Records(archive, directory);
+    chain = old_records.back().chain;
+    for (const auto& record : old_records)
+        std::filesystem::remove(chain_path / WalArchiveRecordName(record.captured_ms));
     const auto records_dir = archive / WalArchiveDirectoryDirName(directory);
     const auto table_dir = archive / WalArchiveTableDirName(epoch);
     const std::vector<std::uint8_t> bytes{1U};
@@ -922,12 +1032,13 @@ void RetentionPreservesRepeatedFiles() {
     // segment and descriptor, as staging can do after a restart.
     const auto manifest = WalArchiveContentName("table.1", bytes) + ".manifest";
     const WalArchiveRecord first{directory, 1U, 0U, "", "",
-        {{"default", epoch, 2U, 1U, 1U, manifest, {duplicate, descriptor, obsolete}, WalArchiveTableState::kSealed}}};
+        {{"default", epoch, 2U, 1U, 1U, manifest, {duplicate, descriptor, obsolete}, WalArchiveTableState::kSealed}}, chain};
     const WalArchiveRecord kept{directory, 2U, 1U, "", "",
-        {{"default", epoch, 2U, 2U, 1U, manifest, {duplicate, descriptor}, WalArchiveTableState::kSealed}}};
+        {{"default", epoch, 2U, 2U, 1U, manifest, {duplicate, descriptor}, WalArchiveTableState::kSealed}}, chain};
     for (const auto& record : {first, kept})
         AtomicWrite(records_dir / WalArchiveRecordName(record.captured_ms), SerializeWalArchiveRecord(record), true, true);
     AtomicWrite(data / kWalArchiveStagingName / kWalArchiveChainName, SerializeWalArchiveChain(directory, kept.captured_ms), true, true);
+    std::filesystem::remove(data / kWalArchiveStagingName / "last");
     auto config = ArchiveConfig(data, archive);
     config.wal_archive.retention = std::chrono::hours(1);
     TableCatalog catalog(config);
@@ -957,13 +1068,36 @@ void SlotsKeepTheirSegments() {
 }
 
 #ifndef _WIN32
+void CancelStalledArchiveCommand() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-cancel");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto started = root / "started", ready = root / "ready";
+    auto config = Config(root / "data");
+    config.wal_archive.command = "test -f \"" + ready.string() + "\" && exit 1; touch \"" +
+        started.string() + "\"; sleep 10 # %p";
+    config.wal_archive.interval = std::chrono::hours(24);
+    TableCatalog catalog(config);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!std::filesystem::exists(started)) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    const auto stopping = std::chrono::steady_clock::now();
+    WalArchiveTestAccess::Stop(catalog);
+    assert(std::chrono::steady_clock::now() - stopping < std::chrono::seconds(5));
+    assert(catalog.ArchiveStatus()->error && catalog.ArchiveStatus()->staged_bytes > 0U);
+    AtomicWrite(ready, {1U}, true, true);
+}
+
 void CommandArchive() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-command");
     const auto root = std::filesystem::canonical(temporary.path());
     const auto data = root / "data with spaces", copies = root / "copies";
     auto config = Config(data);
     config.wal_archive.interval = std::chrono::hours(24);
-    config.wal_archive.command = "exit 7 # %p";
+    const auto ready = root / "ready";
+    config.wal_archive.command = "test -f \"" + ready.string() + "\" && mkdir -p \"" +
+        copies.string() + "/$(dirname '%f')\" && cp \"%p\" \"" + copies.string() + "/%f\"";
     StoreId epoch{};
     {
         TableCatalog catalog(config);
@@ -977,8 +1111,7 @@ void CommandArchive() {
         assert(Files(data / std::string(kWalArchiveStagingName) / WalArchiveTableDirName(epoch), ".wal").size() == 1U);
         assert(Files(data / "tables/default" / kFeedArchiveDirName, ".wal").empty());
     }
-    config.wal_archive.command = "mkdir -p \"" + copies.string() + "/$(dirname '%f')\" && cp \"%p\" \"" +
-        copies.string() + "/%f\"";
+    AtomicWrite(ready, {1U}, true, true);
     {
         TableCatalog catalog(config);
         catalog.RunArchivePass();
@@ -1004,6 +1137,7 @@ int main() {
     RejectMalformedArchiveSources();
     Configuration();
     DirectoryArchive();
+    EmptyReadsDoNotAllocateWalPrefixes();
     ChangedMetadata();
     ExistingArchiveFileMustMatch();
     RetrySyncsExistingArchiveFiles();
@@ -1015,11 +1149,13 @@ int main() {
     FollowerSealHasNoLocalTimeBound();
     PendingGrantStopsArchiveAndWrites();
     ChainAndTimeBound();
+    BackupCannotCrossNewChain();
     Retention();
     RetentionPreservesRepeatedFiles();
     SlotsKeepTheirSegments();
 #ifndef _WIN32
     CommandArchive();
+    CancelStalledArchiveCommand();
 #endif
     std::cout << "wal archive tests passed\n";
     return 0;

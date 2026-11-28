@@ -276,7 +276,8 @@ struct ArchiveRestorePlan {
 
 ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const StoreId& directory,
     std::uint64_t captured_ms, const BackupRecord& backup) {
-    if (captured_ms < backup.created_at_ms) throw std::runtime_error("the archive seal predates the backup");
+    if (!backup.archive_anchor) throw std::runtime_error("backup has no WAL archive chain anchor");
+    const auto& anchor = *backup.archive_anchor;
     ArchiveRestorePlan plan;
     const auto root = archive / WalArchiveDirectoryDirName(directory);
     std::set<std::uint64_t> seals;
@@ -287,32 +288,40 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
         const auto record = ReadWalArchiveRecord(root / name);
         if (record.directory != directory || record.captured_ms != *stamp)
             throw std::runtime_error("WAL archive seal does not match its path");
+        if (record.chain != anchor.chain) continue;
         seals.insert(*stamp);
         if (record.predecessor_ms != 0U && !predecessors.insert(record.predecessor_ms).second)
             throw std::runtime_error("WAL archive seal chain has a fork");
     }
     auto next = captured_ms;
+    if (!seals.contains(next)) throw std::runtime_error("selected seal is outside the backup's WAL archive chain");
+    plan.seal = ReadWalArchiveRecord(root / WalArchiveRecordName(next));
+    if (plan.seal.directory != directory || plan.seal.chain != anchor.chain || plan.seal.captured_ms != next)
+        throw std::runtime_error("WAL archive seal does not match its path");
+    std::set<StoreId> selected_epochs;
+    for (const auto& table : plan.seal.tables)
+        if (table.state == WalArchiveTableState::kSealed) selected_epochs.insert(table.epoch);
     std::set<StoreId> boundary_epochs;
     while (next != 0U) {
         const auto path = root / WalArchiveRecordName(next);
-        if (!seals.contains(next)) throw std::runtime_error("WAL archive chain is missing " + path.string());
+        if (!seals.contains(next)) throw std::runtime_error("WAL archive seal is missing from the backup's chain: " + path.string());
         auto record = ReadWalArchiveRecord(path);
-        if (record.directory != directory || record.captured_ms != next)
+        if (record.directory != directory || record.chain != anchor.chain || record.captured_ms != next)
             throw std::runtime_error("WAL archive seal does not match its path");
         for (const auto& table : record.tables) {
+            if (!selected_epochs.contains(table.epoch)) continue;
             for (const auto& file : table.files) {
                 const auto [it, inserted] = plan.files[table.epoch].try_emplace(file.name, file);
                 if (!inserted && it->second != file) throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
             }
         }
-        if (record.captured_ms <= backup.created_at_ms) {
+        if (record.captured_ms == anchor.seal) {
             for (const auto& table : record.tables)
                 if (table.state != WalArchiveTableState::kDetached) boundary_epochs.insert(table.epoch);
             next = 0U;
         } else next = record.predecessor_ms;
-        if (next == 0U && record.captured_ms > backup.created_at_ms)
-            throw std::runtime_error("the WAL archive chain starts after this backup");
-        if (record.captured_ms == captured_ms) plan.seal = std::move(record);
+        if (next == 0U && record.captured_ms != anchor.seal)
+            throw std::runtime_error("WAL archive chain does not reach the backup anchor");
     }
     if (!plan.seal.users.empty())
         plan.users = ReadWalArchiveMetadata(root, plan.seal.users, "users", "", kMaxUsersFileBytes);
@@ -337,10 +346,6 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
         } else if (boundary_epochs.contains(entry.epoch))
             throw std::runtime_error("the backup does not contain the existing epoch of '" + entry.name + "'");
         (void)OpenBackupSourceFile(archive / WalArchiveTableDirName(entry.epoch) / entry.manifest);
-    }
-    for (const auto& [epoch, files] : plan.files) {
-        const auto table_dir = archive / WalArchiveTableDirName(epoch);
-        for (const auto& [name, _] : files) (void)OpenBackupSourceFile(table_dir / name);
     }
     return plan;
 }

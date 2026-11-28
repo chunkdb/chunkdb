@@ -174,6 +174,9 @@ SHOW SLOTS `revision` is the durable revision recorded for the table's slots, wh
 `peer` is the `[address]:port` of that watch's client, as SHOW CONNECTIONS names it, and `last_ack_ms` the milliseconds since that watch's last accepted ACK; both are null without a watch, and `last_ack_ms` also before the watch's first ACK.
 `peer` is shown to the watch's user and to ADMIN on `*` or MONITOR, as SHOW CONNECTIONS shows connections, and is null to others.
 
+Expiry deletions ([Expiry](TABLES.md#expiry)) are change events of user `@expire`, one per chunk, with the deleted blocks' before rows and no after rows; slots carry them like any other delete.
+No user name starts with `@`, so `@expire` never names a client.
+
 Conditional removal still checks rights and requires an existing table.
 Change events contain complete before and after metadata rows when chunk columns change.
 A null metadata before row means the chunk had never been written.
@@ -267,6 +270,7 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | INVALID_ARGUMENT | `txn_tables` is present and is neither null nor a list naming only the follower selected by `epoch`. |
 | SCHEMA_MISMATCH | The push or a form has another schema version than the follower. |
 | PERMISSION_DENIED | You lack REPLICATION. |
+| DISK_FULL | The push would advance the follower while the server's free-space floor or the follower's file byte limit refuses writes. |
 
 A refused push changes nothing.
 Retry a commit after a confirmed rollback using the same push.

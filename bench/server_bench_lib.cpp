@@ -2710,6 +2710,7 @@ BenchmarkReport Run(const Args& requested) {
         report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
         stats_catalog = catalog.get();
         report.archive_dir = args.archive_dir;
+        if (!args.archive_dir.empty()) report.archive_interval_ms = args.archive_interval_ms;
         run_against_endpoint();
 
         stats_catalog = nullptr;
@@ -2871,6 +2872,8 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"build_type\":\"" << JsonEscape(report.build_type) << "\",";
     out << "\"chunk_width_blocks\":" << report.chunk_width_blocks << ",";
     out << "\"chunk_height_blocks\":" << report.chunk_height_blocks << ",";
+    if (!report.archive_dir.empty())
+        out << "\"archive_enabled\":true,\"archive_interval_ms\":" << report.archive_interval_ms << ",";
     const bool descriptive = report.with_metadata != "none" || !report.watch_table.empty();
     if (descriptive) out << "\"enabled_config\":{\"report_only\":true,\"with\":\"" << JsonEscape(report.with_metadata)
         << "\",\"watch\":\"" << JsonEscape(report.watch) << "\",\"watch_mode\":\""

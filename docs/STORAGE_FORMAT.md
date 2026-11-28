@@ -144,8 +144,11 @@ A `compat` extension can be discarded by a writer that does not understand it.
 | 5 | CRC32 of all preceding bytes (`u32`) |
 
 Options are consecutive `type:u16, length:u16, value:length` entries filling the declared area.
-Type 1 is `version_floor:u64`, the lower bound for a newly initialized table clock.
-DROP raises it to at least the dropped table’s reserved ceiling, preventing token reuse after recreation.
+Type 1 is `version_floor:u64`, the lower bound for ordinary table clocks: a new clock starts at or above it, and an existing clock below it is raised to it and synced before its first token.
+DROP TABLE raises it to at least the dropped table’s reserved ceiling sampled after draining writers, ALTER TABLE ... RENAME TO to at least the renamed table’s ceiling and SWAP TABLES to at least both tables’ ceilings.
+The floor is synced before the name changes so an ordinary table that takes a name never reissues a token of a table that held it.
+RENAME and SWAP wait for an in-flight clock extension and include the ceiling that reopening would read from its record.
+An exhausted directory floor can still be persisted as an ordinary table's clock ceiling, so the table remains readable and writes that require new local revisions fail with clock exhaustion.
 Missing floor is zero; new clocks start at least at 1, and duplicate floor entries or a wrong length are invalid.
 Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_groups` is set.
 It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
@@ -217,23 +220,35 @@ Options use the same TLV layout as the root manifest:
 | 11 | completed fork revision `u64`, including zero | absent |
 | 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
 | 14 | follower base revision `u64`, including zero | absent |
+| 13 | `expire_column`: block column ID `u32`, nonzero, of an unsigned 64-bit column | absent: no expiry |
+| 15 | name floor `u64`, positive | absent |
+| 12 | table file byte limit `u64`, positive | absent (no limit) |
 
 Catalog tables repeat their directory's exact scope and require its admitted directory context when opened.
 A standalone table uses role 1 with its own `store_id` as the scope's directory identity; opening an isolated catalog table does not infer standalone ownership.
-Scope is separate from mutable options and survives schema, option and lineage replacements.
+Scope is separate from mutable options and survives schema, option, lineage and name-floor replacements.
 
-Each known option appears at most once; absent options take defaults, and incorrect lengths or values are invalid. Types 8 and 9 are written only for explicit table overrides; leaving them absent preserves inheritance across restart and unrelated option changes. Type 7 is not a known option.
+Each known option appears at most once; absent options take defaults, and incorrect lengths or values are invalid.
+Types 8 and 9 are written only for explicit table overrides; leaving them absent preserves inheritance across restart and unrelated option changes.
+Type 7 is not a known option.
+Type 13 is written only while the table has an `expire_column`; a manifest whose type 13 names no unsigned 64-bit block column, or one a pending narrowing changes, is refused, and so is any change that would write one.
+Type 12 is written only while the table sets a limit; a build without it refuses to open such a table until `ALTER TABLE ... SET max_disk_bytes = 0` removes it.
 
+Type 15 is the name floor: SWAP TABLES, ALTER TABLE ... RENAME TO and RESTORE TABLE write the directory version floor there for an ordinary table, synced before the name changes, when it is higher than the table's name floor.
+A written chunk whose stored revision is below it reports the name floor as its version to clients and to IF VERSION; its stored revision keeps its value, and the table's clock opens strictly above the name floor.
+A build that does not know type 15 refuses the manifest.
+SWAP TABLES, ALTER TABLE ... RENAME TO and online RESTORE TABLE refuse an effective name floor that leaves too little space for a reservation above it before publishing an ordinary table under the new name.
 Types 10 and 11 belong to incompatibility feature `table_lineage` (`0x4`) and must appear together.
 The parent epoch differs from the table's current epoch; the fork revision preserves its exact unsigned value.
 New tables omit both fields.
-Schema and option replacements preserve lineage and unknown compatible option entries.
-Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields.
+Schema and option replacements preserve lineage, the follower marker, the name floor and unknown compatible option entries.
+Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields, and the restored table opens at least at the directory version floor and above its name floor.
 Committed image and WAL revisions retain their numeric values; reserved tokens belonging to the parent epoch do not set the restored frontier.
 
 Type 14 marks a follower table, which changes only through APPLY; its store id is the primary's epoch.
 A build that does not know type 14 refuses to open the table.
 At a start the follower's completed revision is the higher of the base revision and the highest revision its coordinate index recovers; its version clock starts above it, below the persisted ceiling when that is higher.
+A follower reports the primary's versions and opens its clock independently of the directory version floor and the table name floor.
 
 ### Feature activation decision
 
@@ -280,10 +295,11 @@ Each column is encoded in this order:
 | column ID | `u32`, unique, positive, below `next_column_id` |
 | kind | `u8`: 1 unsigned, 2 signed, 3 bool, 4 f32, 5 f64, 6 bits, 7 text, 8 bytes |
 | size | `u32`: unsigned width 1–64; signed width 2–64; bool 1; floats 32/64; bits width 1–65535; text/bytes maximum 1–16777216 bytes |
-| flags | `u8`: bit 0 nullable, bit 1 REQUIRED, bit 2 default present; nullable and REQUIRED cannot both be set |
+| flags | `u8`: bit 0 nullable, bit 1 REQUIRED, bit 2 default present, bit 3 DEFAULT COMMIT_TIME; nullable and REQUIRED cannot both be set |
 | name | length `u8`, then 1–63 bytes matching `[a-z_][a-z0-9_]*`, unique in the schema |
 | default, only with bit 2 | length `u32`, then bytes: fixed value takes `ceil(width/8)` with unused bits zero; text is UTF-8; variable defaults fit the declared maximum |
 
+Bit 3 is valid only on a block column of kind unsigned, size 64, not nullable, with bit 2 and an 8-byte zero default; writes replace that zero with the commit time.
 At least one column is fixed-width; the sum of fixed widths per block is at most 65535 bits.
 Columns keep their IDs through renames and type changes; dropped IDs are not reused.
 After the columns are exactly `schema_version - 1` history steps, oldest first; step `k` produced schema version `k + 1`.
@@ -657,7 +673,7 @@ A start also removes staged entries it does not recognize and names starting wit
 
 A seal record:
 
-1. `CKAS`, format `2:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time).
+1. `CKAS`, format `3:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
 2. Users file name and ledger file name, each length `u8` and name, empty when absent; table count `u32`.
 3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`.
 4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`.
@@ -670,6 +686,9 @@ A missing manifest has schema version zero and no position; a sealed table alway
 A sealed table's revision S means every frame at or below it is in a segment listed by this record or an earlier one of its chain; retention can also re-list an older segment in a later record, and the time bound was issued before S was sampled.
 A follower's time bound is zero because its WAL frames carry commit times from the primary.
 `chain` is exactly 36 bytes: `CKAC`, format `1:u16`, zero `u16`, data-directory id, the last published record's capture time `u64` (nonzero), CRC32 over the first 32 bytes.
+`session` binds the chain ID (16 bytes) to the ASCII `destination.<SHA-256>` name of the canonical destination path or exact shell command with its mode, followed by the number of destination parent directory syncs as `u32` and a CRC32 over the preceding bytes.
+`retention` is a local CKBP version 1 record whose paths name seals and segments or descriptors awaiting removal in the bound destination, with no tables and zero lengths and checksums.
+Directory incompatibility bit `0x800` (`wal_archive`) is enabled by starting with archiving and remains set when the current chain ends.
 `last` is a local seal record with the file lists and detached entries omitted; startup uses it to carry forward published manifests and positions even with a command destination.
 
 Retention takes k, the newest record captured before now minus `--archive-retention-ms`, and considers older records oldest first.
@@ -755,10 +774,11 @@ Malformed, foreign, or inconsistent journal state refuses opening without partia
 
 Completed copies use the same metadata/image/WAL formats and add `chunkdb.backup`:
 
-1. `CKBP`, version `1:u16`, reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`.
+1. `CKBP`, version `u16` (1 without an archive anchor or 2 with one), reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`.
 2. Each table: name length `u32` and name, epoch (16 bytes), completed revision cut `u64`.
 3. File count `u32`; each file: relative-path length `u32` and path, length `u64`, CRC32 `u32`.
-4. CRC32 over all preceding bytes.
+4. In version 2, the nonzero archive chain ID (16 bytes) and nonzero anchor seal capture time `u64`.
+5. CRC32 over all preceding bytes.
 
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
 

@@ -34,8 +34,13 @@
 
 #ifdef _WIN32
 #include "backup_windows_path.hpp"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
 #include <cerrno>
+#include <csignal>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -47,9 +52,11 @@ namespace chunkdb {
 namespace {
 
 constexpr std::array<std::uint8_t, 4> kRecordMagic{'C', 'K', 'A', 'S'};
-constexpr std::uint16_t kRecordFormat = 2U;
+constexpr std::uint16_t kRecordFormat = 3U;
 constexpr std::uint8_t kEntryHasPosition = 0x1U;
 constexpr std::string_view kLastRecordName = "last";
+constexpr std::string_view kSessionName = "session";
+constexpr std::string_view kRetentionName = "retention";
 constexpr std::uint64_t kMaxSealBytes = std::uint64_t{1} << 30U;
 // A record names at most this many tables and files per table.
 constexpr std::uint32_t kMaxRecordTables = 1U << 20U;
@@ -168,11 +175,6 @@ void RequireInventoryName(const std::string& name) {
     throw std::runtime_error("unknown or noncanonical WAL archive inventory name: " + name);
 }
 
-std::uint64_t UnixMs() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
-}
-
 class ArchiveConflictError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -236,21 +238,74 @@ WalArchiveFile CopySynced(const std::filesystem::path& source, const std::filesy
 // Runs `line` through the system shell and returns its wait status. Outside
 // Windows the shell is spawned and waited for directly: std::system would
 // ignore SIGINT and SIGQUIT for the whole server while the command runs.
-int RunShellCommand(const std::string& line) {
+int RunShellCommand(const std::string& line, std::stop_token stop,
+    std::chrono::steady_clock::time_point pass_deadline) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = std::min(pass_deadline, Clock::now() + std::chrono::seconds(30));
+    const auto expired = [&] { return stop.stop_requested() || Clock::now() >= deadline; };
+    if (expired()) throw std::runtime_error("archive command stopped or timed out");
 #ifdef _WIN32
-    return std::system(line.c_str());
+    struct Handle {
+        HANDLE value = nullptr;
+        ~Handle() { if (value) CloseHandle(value); }
+    } job{CreateJobObjectW(nullptr, nullptr)};
+    if (!job.value) throw std::runtime_error("cannot create archive command job");
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+        throw std::runtime_error("cannot configure archive command job");
+    const auto* shell = _wgetenv(L"COMSPEC");
+    const std::wstring executable = shell ? shell : L"cmd.exe";
+    const auto width = MultiByteToWideChar(CP_ACP, 0, line.c_str(), -1, nullptr, 0);
+    if (width <= 0) throw std::runtime_error("cannot encode archive command");
+    std::wstring command(static_cast<std::size_t>(width), L'\0');
+    if (!MultiByteToWideChar(CP_ACP, 0, line.c_str(), -1, command.data(), width))
+        throw std::runtime_error("cannot encode archive command");
+    command = L"\"" + executable + L"\" /D /S /C \"" + std::wstring(command.c_str()) + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(shell, command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &startup, &child))
+        throw std::runtime_error("cannot start --archive-command");
+    Handle process{child.hProcess}, thread{child.hThread};
+    if (!AssignProcessToJobObject(job.value, process.value) || ResumeThread(thread.value) == static_cast<DWORD>(-1)) {
+        (void)TerminateProcess(process.value, 1U);
+        (void)WaitForSingleObject(process.value, INFINITE);
+        throw std::runtime_error("cannot supervise --archive-command");
+    }
+    while (!expired()) {
+        const auto waited = WaitForSingleObject(process.value, 10U);
+        if (waited == WAIT_TIMEOUT) continue;
+        DWORD status = 0U;
+        if (waited == WAIT_OBJECT_0 && GetExitCodeProcess(process.value, &status)) return status == 0U ? 0 : 1;
+        break;
+    }
+    (void)TerminateJobObject(job.value, 1U);
+    (void)WaitForSingleObject(process.value, INFINITE);
 #else
     std::string shell = "sh", option = "-c", text = line;
     char* argv[] = {shell.data(), option.data(), text.data(), nullptr};
     pid_t pid = 0;
-    const int started = ::posix_spawn(&pid, "/bin/sh", nullptr, nullptr, argv, environ);
+    posix_spawnattr_t attrs;
+    const auto initialized = ::posix_spawnattr_init(&attrs);
+    if (initialized != 0) throw std::system_error(initialized, std::generic_category(), "cannot initialize archive command");
+    int started = ::posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+    if (started == 0) started = ::posix_spawnattr_setpgroup(&attrs, 0);
+    if (started == 0) started = ::posix_spawn(&pid, "/bin/sh", nullptr, &attrs, argv, environ);
+    (void)::posix_spawnattr_destroy(&attrs);
     if (started != 0) throw std::system_error(started, std::generic_category(), "cannot start --archive-command");
     int status = 0;
-    while (::waitpid(pid, &status, 0) == -1) {
-        if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "cannot wait for --archive-command");
+    while (!expired()) {
+        const auto waited = ::waitpid(pid, &status, WNOHANG);
+        if (waited == pid) return status;
+        if (waited < 0 && errno != EINTR)
+            throw std::system_error(errno, std::generic_category(), "cannot wait for --archive-command");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    return status;
+    (void)::kill(-pid, SIGKILL);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 #endif
+    throw std::runtime_error("archive command stopped or timed out");
 }
 
 bool CommandSucceeded(int status) {
@@ -409,6 +464,7 @@ std::string_view WalArchiveStateName(WalArchiveTableState state) noexcept {
 
 std::vector<std::uint8_t> SerializeWalArchiveRecord(const WalArchiveRecord& record) {
     if (record.tables.size() > kMaxRecordTables) throw std::length_error("too many tables in a WAL archive seal record");
+    if (record.chain == StoreId{}) throw std::invalid_argument("WAL archive seal record has no chain identity");
     if (record.predecessor_ms >= record.captured_ms)
         throw std::invalid_argument("a WAL archive seal record follows its predecessor");
     std::vector<std::uint8_t> bytes(kRecordMagic.begin(), kRecordMagic.end());
@@ -417,6 +473,7 @@ std::vector<std::uint8_t> SerializeWalArchiveRecord(const WalArchiveRecord& reco
     AppendId(bytes, record.directory);
     WriteLe64(bytes, record.captured_ms);
     WriteLe64(bytes, record.predecessor_ms);
+    AppendId(bytes, record.chain);
     if (!record.users.empty()) RequireMetadataName(record.users, "users", "");
     if (!record.ledger.empty()) RequireMetadataName(record.ledger, "migrations", "");
     AppendShortName(bytes, record.users, true);
@@ -471,6 +528,8 @@ WalArchiveRecord ParseWalArchiveRecord(const std::vector<std::uint8_t>& bytes) {
     record.directory = reader.Id();
     record.captured_ms = reader.Le(8U);
     record.predecessor_ms = reader.Le(8U);
+    record.chain = reader.Id();
+    if (record.chain == StoreId{}) throw std::runtime_error("WAL archive seal record has no chain identity");
     if (record.predecessor_ms >= record.captured_ms)
         throw std::runtime_error("WAL archive seal record does not follow its predecessor");
     record.users = ReadShortName(reader, true);
@@ -687,13 +746,44 @@ WalArchiver::~WalArchiver() { Stop(/*final_pass=*/false); }
 
 void WalArchiver::Start() {
     (void)EnsureDirectoryPathExists(staging_, true);
+    if (!config_.directory.empty()) destination_ = CanonicalBackupPath(config_.directory);
+    const auto endpoint = destination_.empty() ? "command:" + config_.command : "dir:" + destination_.generic_string();
+    const auto fingerprint = WalArchiveContentName("destination", {endpoint.begin(), endpoint.end()});
+    const auto session = staging_ / kSessionName;
+    if (std::filesystem::exists(session)) {
+        const auto bytes = LoadFile(session);
+        if (bytes.size() != chain_id_.size() + fingerprint.size() + 8U ||
+            ReadLe32(bytes, bytes.size() - 4U) != Crc32(bytes.data(), bytes.size() - 4U))
+            throw std::runtime_error("invalid WAL archive session");
+        if (!std::equal(fingerprint.begin(), fingerprint.end(), bytes.begin() + static_cast<std::ptrdiff_t>(chain_id_.size())))
+            throw std::runtime_error("WAL archive destination changed; restore the original destination or explicitly end the chain");
+        std::copy_n(bytes.begin(), chain_id_.size(), chain_id_.begin());
+        destination_parent_syncs_ = ReadLe32(bytes, bytes.size() - 8U);
+        if (chain_id_ == StoreId{} || (destination_parent_syncs_ == 0U) != destination_.empty())
+            throw std::runtime_error("invalid WAL archive session identity or destination");
+    } else {
+        chain_id_ = NewStoreId();
+        std::vector<std::uint8_t> bytes(chain_id_.begin(), chain_id_.end());
+        bytes.insert(bytes.end(), fingerprint.begin(), fingerprint.end());
+        if (!destination_.empty()) {
+            auto ancestor = destination_.parent_path();
+            destination_parent_syncs_ = 1U;
+            while (!std::filesystem::exists(ancestor) && ancestor != ancestor.parent_path()) {
+                ++destination_parent_syncs_;
+                ancestor = ancestor.parent_path();
+            }
+        }
+        WriteLe32(bytes, destination_parent_syncs_);
+        WriteLe32(bytes, Crc32(bytes));
+        AtomicWrite(session, bytes, true, true);
+    }
     const auto own = WalArchiveDirectoryDirName(directory_id_);
     // An interrupted pass leaves temporary files. Staged table, users and
     // ledger files and a staged seal record stay: the next pass ships them.
     for (const auto& entry : SortedEntries(staging_)) {
         const auto name = entry.filename().string();
         const bool directory = std::filesystem::is_directory(std::filesystem::symlink_status(entry));
-        if ((name == kWalArchiveChainName || name == kLastRecordName) &&
+        if ((name == kWalArchiveChainName || name == kLastRecordName || name == kSessionName || name == kRetentionName) &&
             std::filesystem::is_regular_file(std::filesystem::symlink_status(entry))) continue;
         if (!directory || (name != own && !ParseWalArchiveTableDirName(name))) {
             std::filesystem::remove_all(entry);
@@ -712,20 +802,12 @@ void WalArchiver::Start() {
     }
     const auto chain = staging_ / std::string(kWalArchiveChainName);
     if (std::filesystem::exists(chain)) {
-        try {
-            predecessor_ms_ = ParseWalArchiveChain(LoadFile(chain), directory_id_);
-        } catch (const std::exception& error) {
-            // Without a trusted predecessor the next record starts a new chain.
-            LogMessage(LogLevel::kWarn, LogComponent::kStore, "WAL archive chain file is unreadable; a new chain starts",
-                {{"error", error.what()}});
-            std::filesystem::remove(chain);
-            predecessor_ms_ = 0U;
-        }
+        predecessor_ms_ = ParseWalArchiveChain(LoadFile(chain), directory_id_);
     }
     const auto last = staging_ / kLastRecordName;
     if (predecessor_ms_ != 0U && std::filesystem::exists(last)) {
         const auto record = ReadWalArchiveRecord(last);
-        if (record.directory != directory_id_ || record.captured_ms > predecessor_ms_)
+        if (record.directory != directory_id_ || record.chain != chain_id_ || record.captured_ms > predecessor_ms_)
             throw std::runtime_error("WAL archive catalog snapshot does not belong to this chain");
         for (const auto& table : record.tables)
             if (!table.manifest.empty()) last_captured_.try_emplace(table.epoch, table);
@@ -740,7 +822,10 @@ void WalArchiver::Stop(bool final_pass) noexcept {
         wait_cv_.notify_all();
         worker_.join();
     }
-    if (final_pass) RunPassLogged({});
+    if (final_pass) {
+        command_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        RunPassLogged({});
+    }
 }
 
 void WalArchiver::Run(std::stop_token stop) {
@@ -782,13 +867,31 @@ WalArchiveStatus WalArchiver::Status() const {
     return status_;
 }
 
+std::uint64_t WalArchiver::BackupSeal() const {
+    const auto chain = staging_ / kWalArchiveChainName;
+    if (!std::filesystem::exists(chain)) return 0U;
+    return ParseWalArchiveChain(LoadFile(chain), directory_id_);
+}
+
 void WalArchiver::Pass(std::stop_token cancel) {
+    command_stop_ = cancel;
+    destination_parents_synced_ = false;
     auto capture = CaptureCatalog(cancel);
     // Recover the preceding publication before reusing any of its positions.
     // A destination failure still lets this pass seal and stage its WALs.
     std::exception_ptr pending_failure;
-    try { FinishStagedRecords(); }
+    try {
+        if (predecessor_ms_ != 0U && !destination_.empty()) {
+            const auto previous = ReadWalArchiveRecord(destination_ / WalArchiveDirectoryDirName(directory_id_) /
+                WalArchiveRecordName(predecessor_ms_));
+            if (previous.directory != directory_id_ || previous.chain != chain_id_ || previous.captured_ms != predecessor_ms_)
+                throw std::runtime_error("WAL archive destination does not hold its chain predecessor");
+        }
+        FinishStagedRecords();
+        ResumeRetention();
+    }
     catch (const std::exception&) { pending_failure = std::current_exception(); }
+    if (cancel.stop_requested()) throw std::runtime_error("WAL archive pass stopped");
     std::optional<std::string> failure;
     for (auto& table : capture.tables) {
         if (!table.manifest_error) {
@@ -801,13 +904,14 @@ void WalArchiver::Pass(std::stop_token cancel) {
     Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_STAGE_ONCE");
     if (pending_failure) std::rethrow_exception(pending_failure);
     catalog_.migration_health_->Check();
-    const auto captured = std::max({UnixMs(), predecessor_ms_ + 1U, last_attempt_ms_ + 1U});
+    const auto captured = std::max({UnixMillisNow(), predecessor_ms_ + 1U, last_attempt_ms_ + 1U});
     last_attempt_ms_ = captured;
     // Everything staged, of these tables and of tables gone since.
     std::map<StoreId, WalArchiveTableEntry> entries;
     ShipStaged(entries, capture);
     Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_SHIP_ONCE");
     WalArchiveRecord record{directory_id_, captured, predecessor_ms_, capture.users, capture.ledger, {}};
+    record.chain = chain_id_;
     for (auto& item : capture.tables) {
         if (auto shipped = entries.extract(item.entry.epoch); !shipped.empty())
             item.entry.files = std::move(shipped.mapped().files);
@@ -839,11 +943,41 @@ void WalArchiver::FinishStagedRecords() {
         const auto name = path.filename().string();
         if (!ParseWalArchiveRecordName(name)) continue;
         const auto record = ReadWalArchiveRecord(path);
-        if (record.directory != directory_id_ || WalArchiveRecordName(record.captured_ms) != name)
+        if (record.directory != directory_id_ || record.chain != chain_id_ || WalArchiveRecordName(record.captured_ms) != name ||
+            (record.captured_ms != predecessor_ms_ && record.predecessor_ms != predecessor_ms_))
             throw std::runtime_error("staged WAL archive seal record has the wrong identity");
         // An earlier attempt may have published the intent's name before
         // its directory sync failed. Make it durable before shipping it.
         SyncDirectoryPath(path.parent_path());
+        const auto dependency = [&](const std::string& relative, const std::string& filename) {
+            const auto local = staging_ / relative / filename;
+            if (std::filesystem::exists(local)) (void)Ship(local, relative, filename);
+            else if (!destination_.empty()) (void)OpenBackupSourceFile(destination_ / relative / filename);
+        };
+        if (!record.users.empty()) {
+            dependency(directory_name, record.users);
+            if (!destination_.empty())
+                (void)ReadWalArchiveMetadata(destination_ / directory_name, record.users, "users", "", kMaxUsersFileBytes);
+        }
+        if (!record.ledger.empty()) {
+            dependency(directory_name, record.ledger);
+            if (!destination_.empty())
+                (void)ReadWalArchiveMetadata(destination_ / directory_name, record.ledger, "migrations", "", kMaxMigrationRecordsBytes);
+        }
+        for (const auto& table : record.tables) {
+            if (table.manifest.empty() && table.files.empty()) continue;
+            const auto relative = WalArchiveTableDirName(table.epoch);
+            if (!table.manifest.empty()) {
+                dependency(relative, table.manifest);
+                if (!destination_.empty())
+                    (void)ReadWalArchiveMetadata(destination_ / relative, table.manifest,
+                        "table." + std::to_string(table.schema_version), ".manifest", kStoreManifestMaxSize);
+            }
+            for (const auto& file : table.files) {
+                dependency(relative, file.name);
+                if (!destination_.empty()) (void)OpenWalArchiveInventoryFile(destination_ / relative, file);
+            }
+        }
         // Equal bytes count as shipped, so a record shipped before a crash
         // ships again unchanged. A different record under its name, of an
         // older chain, means this one was never published: it is dropped,
@@ -1020,15 +1154,25 @@ WalArchiveFile WalArchiver::Ship(const std::filesystem::path& source, const std:
         auto file = Inspect(source);
         file.name = name;
         const auto line = ExpandWalArchiveCommand(config_.command, source.string(), relative_dir + "/" + name);
-        const int status = RunShellCommand(line);
+        const int status = RunShellCommand(line, command_stop_, command_deadline_);
         if (!CommandSucceeded(status))
             throw std::runtime_error("--archive-command failed for " + relative_dir + "/" + name + " (status " +
                 std::to_string(status) + ")");
         return file;
     }
-    const auto parent = config_.directory / relative_dir;
+    const auto parent = destination_ / relative_dir;
     const auto target = parent / name;
     (void)EnsureDirectoryPathExists(parent, true);
+    // A failed creation sync can leave any ancestor visible on retry.
+    if (!destination_parents_synced_) {
+        auto directory_to_sync = destination_;
+        for (std::uint32_t level = 0; level <= destination_parent_syncs_; ++level) {
+            SyncDirectoryPath(directory_to_sync);
+            if (directory_to_sync == directory_to_sync.parent_path()) break;
+            directory_to_sync = directory_to_sync.parent_path();
+        }
+        destination_parents_synced_ = true;
+    }
     const auto finish_existing = [&] {
         auto shipped = Inspect(source, &target);
         // A previous publication may have made the name visible before its
@@ -1079,6 +1223,7 @@ void WalArchiver::PublishRecord(const WalArchiveRecord& record) {
 
 void WalArchiver::RememberRecord(const WalArchiveRecord& record) {
     WalArchiveRecord snapshot{record.directory, record.captured_ms, record.predecessor_ms, record.users, record.ledger, {}};
+    snapshot.chain = record.chain;
     for (const auto& table : record.tables) {
         if (table.state == WalArchiveTableState::kDetached) continue;
         snapshot.tables.push_back({table.name, table.epoch, table.revision, table.time_bound_ms, table.schema_version,
@@ -1134,12 +1279,18 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
     const auto retention = static_cast<std::uint64_t>(config_.retention.count());
     if (record.captured_ms <= retention) return plan;
     const auto bound = record.captured_ms - retention;
-    const auto archive = CanonicalBackupPath(config_.directory);
+    const auto& archive = destination_;
     const auto records_dir = archive / WalArchiveDirectoryDirName(directory_id_);
     if (std::filesystem::symlink_status(records_dir).type() == std::filesystem::file_type::not_found) return plan;
     std::vector<std::pair<std::uint64_t, std::filesystem::path>> records;
-    for (const auto& name : ListBackupSourceDirectory(records_dir))
-        if (const auto captured = ParseWalArchiveRecordName(name.string())) records.emplace_back(*captured, records_dir / name);
+    std::vector<std::filesystem::path> other_chains;
+    for (const auto& name : ListBackupSourceDirectory(records_dir)) {
+        const auto captured = ParseWalArchiveRecordName(name.string());
+        if (!captured) continue;
+        const auto seal = ReadWalArchiveRecord(records_dir / name);
+        if (seal.chain == chain_id_) records.emplace_back(*captured, records_dir / name);
+        else other_chains.push_back(records_dir / name);
+    }
     std::sort(records.begin(), records.end());
     std::size_t boundary = 0U;
     while (boundary + 1U < records.size() && records[boundary + 1U].first < bound) ++boundary;
@@ -1213,6 +1364,14 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
     };
     for (std::size_t j = first_kept; j < records.size() && (!plan.files.empty() || !carried.empty()); ++j)
         keep_files(ReadWalArchiveRecord(records[j].second));
+    for (const auto& other : other_chains) {
+        // Other chains keep their own references, but cannot replace a
+        // reference this chain needs to carry into its next seal.
+        if (plan.files.empty()) break;
+        for (const auto& table : ReadWalArchiveRecord(other).tables)
+            for (const auto& file : table.files)
+                plan.files.erase(archive / WalArchiveTableDirName(table.epoch) / file.name);
+    }
     keep_files(record);
 
     // Transfer coverage before deleting the old records, so a fenced table
@@ -1236,13 +1395,41 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
 }
 
 void WalArchiver::ApplyRetention(const RetentionPlan& plan) const {
-    for (const auto& path : plan.records) {
-        RemoveBackupSourceFiles(path.parent_path(), {path.filename()});
+    if (plan.records.empty()) return;
+    BackupRecord intent;
+    for (const auto& path : plan.records) intent.files.push_back({path.lexically_relative(destination_), 0U, 0U});
+    for (const auto& path : plan.files) intent.files.push_back({path.lexically_relative(destination_), 0U, 0U});
+    AtomicWrite(staging_ / kRetentionName, SerializeBackupRecord(intent), true, true);
+    ResumeRetention();
+}
+
+void WalArchiver::ResumeRetention() const {
+    const auto path = staging_ / kRetentionName;
+    if (!std::filesystem::exists(path)) return;
+    if (destination_.empty()) throw std::runtime_error("archive retention requires its directory destination");
+    if (std::filesystem::file_size(path) > kMaxBackupRecordBytes)
+        throw std::runtime_error("WAL archive retention intent is oversized");
+    const auto intent = ParseBackupRecord(LoadFile(path));
+    std::vector<std::filesystem::path> records;
+    std::map<std::filesystem::path, std::vector<std::filesystem::path>> files;
+    for (const auto& file : intent.files) {
+        const auto& relative = file.relative_path;
+        const auto parent = relative.parent_path().string();
+        const auto name = relative.filename().string();
+        if (parent == WalArchiveDirectoryDirName(directory_id_) && ParseWalArchiveRecordName(name))
+            records.push_back(destination_ / relative);
+        else if (ParseWalArchiveTableDirName(parent) && (name.ends_with(".wal") || name.ends_with(".base"))) {
+            RequireInventoryName(name);
+            files[destination_ / relative.parent_path()].push_back(relative.filename());
+        } else throw std::runtime_error("invalid WAL archive retention intent");
+    }
+    for (const auto& record : records) {
+        RemoveBackupSourceFiles(record.parent_path(), {record.filename()});
         Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_RETENTION_AFTER_RECORD_ONCE");
     }
-    std::map<std::filesystem::path, std::vector<std::filesystem::path>> files;
-    for (const auto& path : plan.files) files[path.parent_path()].push_back(path.filename());
     for (const auto& [directory, names] : files) RemoveBackupSourceFiles(directory, names);
+    std::filesystem::remove(path);
+    SyncDirectoryPath(staging_);
 }
 
 }  // namespace chunkdb

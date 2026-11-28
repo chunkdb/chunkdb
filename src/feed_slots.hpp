@@ -23,6 +23,7 @@ struct FeedSlotTestHook {
 };
 struct FeedSlotTestAccess {
     static void Sync(Table& table);
+    static std::size_t PrefixEntries(Table& table);
     static FeedArchiveReader CompletedPrefix(Table& table, std::string_view name, FeedPosition after);
     static void EnableChunkForms(FeedArchiveReader& reader, std::size_t budget);
     static void SetEntryBudget(FeedArchiveReader& reader, std::size_t budget);

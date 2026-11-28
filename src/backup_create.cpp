@@ -1,4 +1,5 @@
 #include "backup.hpp"
+#include "wal_archive.hpp"
 #include "backup_directory.hpp"
 #include "backup_windows_path.hpp"
 
@@ -131,6 +132,10 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         auto metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
         migration_health_->Check();
         if (ReadMigrationJournal(config_.data_dir)) throw MigrationRecoveryRequiredError("backup requires completed migrations");
+        if (!stream && archiver_) {
+            const auto seal = archiver_->BackupSeal();
+            if (seal != 0U) record.archive_anchor = BackupRecord::ArchiveAnchor{archiver_->ChainId(), seal};
+        }
         std::vector<std::shared_ptr<Table>> tables;
         std::string fenced;
         {

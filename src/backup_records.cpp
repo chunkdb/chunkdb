@@ -1167,11 +1167,15 @@ std::vector<std::uint8_t> SerializeBackupRecord(const BackupRecord& record) {
     ValidateRecord(record);
     if (record.tables.size() > std::numeric_limits<std::uint32_t>::max() || record.files.size() > std::numeric_limits<std::uint32_t>::max())
         throw std::length_error("too many backup inventory records");
-    std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end()); WriteLe16(bytes, 1U); WriteLe16(bytes, 0U);
+    std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end()); WriteLe16(bytes, record.archive_anchor ? 2U : 1U); WriteLe16(bytes, 0U);
     WriteLe64(bytes, record.created_at_ms); WriteLe32(bytes, static_cast<std::uint32_t>(record.tables.size()));
     for (const auto& table : record.tables) { PutString(bytes, table.name); bytes.insert(bytes.end(), table.epoch.begin(), table.epoch.end()); WriteLe64(bytes, table.revision); }
     WriteLe32(bytes, static_cast<std::uint32_t>(record.files.size()));
     for (const auto& file : record.files) { PutString(bytes, file.relative_path.generic_string()); WriteLe64(bytes, file.size); WriteLe32(bytes, file.crc32); }
+    if (record.archive_anchor) {
+        bytes.insert(bytes.end(), record.archive_anchor->chain.begin(), record.archive_anchor->chain.end());
+        WriteLe64(bytes, record.archive_anchor->seal);
+    }
     WriteLe32(bytes, Crc32(bytes));
     if (bytes.size() > kMaxBackupRecordBytes)
         throw std::length_error("the backup record would take " + std::to_string(bytes.size()) + " bytes, more than " +
@@ -1183,12 +1187,19 @@ BackupRecord ParseBackupRecord(const std::vector<std::uint8_t>& bytes) {
         throw std::runtime_error("backup marker is larger than " + std::to_string(kMaxBackupRecordBytes) + " bytes");
     if (bytes.size() < 28U || !std::equal(kMagic.begin(), kMagic.end(), bytes.begin()) ||
         ReadLe32(bytes, bytes.size() - 4U) != Crc32(bytes.data(), bytes.size() - 4U)) throw std::runtime_error("invalid backup marker or checksum");
-    Reader reader(bytes, bytes.size() - 4U); if (reader.U16() != 1U || reader.U16() != 0U) throw std::runtime_error("unsupported backup marker version");
+    Reader reader(bytes, bytes.size() - 4U);
+    const auto version = reader.U16();
+    if ((version != 1U && version != 2U) || reader.U16() != 0U) throw std::runtime_error("unsupported backup marker version");
     BackupRecord record; record.created_at_ms = reader.U64(); auto tables = reader.U32();
     if (tables > reader.left() / 28U) throw std::runtime_error("truncated backup tables");
     for (std::uint32_t i = 0; i < tables; ++i) { BackupTableCut cut; cut.name = reader.String(); cut.epoch = reader.Id(); cut.revision = reader.U64(); record.tables.push_back(std::move(cut)); }
     auto files = reader.U32(); if (files > reader.left() / 16U) throw std::runtime_error("truncated backup inventory");
     for (std::uint32_t i = 0; i < files; ++i) { BackupFileRecord file; file.relative_path = ParseInventoryPath(reader.String()); file.size = reader.U64(); file.crc32 = reader.U32(); record.files.push_back(std::move(file)); }
+    if (version == 2U) {
+        record.archive_anchor = BackupRecord::ArchiveAnchor{reader.Id(), reader.U64()};
+        if (record.archive_anchor->chain == StoreId{} || record.archive_anchor->seal == 0U)
+            throw std::runtime_error("invalid backup archive anchor");
+    }
     if (reader.left() != 0U) throw std::runtime_error("backup marker has trailing bytes");
     ValidateRecord(record);
     return record;

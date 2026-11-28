@@ -13,6 +13,8 @@ A pass is one run of the archiver over all tables; it ends with one seal record.
 A table's seal point S in a record means: every frame of the table at or below S is in a segment listed by this record or an earlier one of its chain.
 A table's time bound B in a record means: every frame above S that took its commit time after its revision has a commit time at or above B.
 A chain is the run of seal records of one data directory written while archiving stayed on; each record names its predecessor.
+A random chain ID is persisted with the local session before its first seal.
+Starting with archiving durably enables the directory incompatibility feature `wal_archive` before the catalog can serve writes.
 
 ## Sealing
 
@@ -43,6 +45,8 @@ The lease is released before shipping, so a slow archive never delays DDL; stage
 The pass ships every staged file, then publishes its seal record, then removes the staged files the record lists.
 Publication has four steps: write the record to `.chunkdb.archive/directory.<id>/` and sync it, ship it, atomically replace `.chunkdb.archive/chain` with its name and sync, then remove the staged record and the files it lists.
 The staged record is the intent: a writer start that finds one ships the same bytes again (equal bytes count as shipped), points `chain` at it and removes it before its first pass, so a record published before a crash stays the predecessor of the next one.
+Recovery validates the bound destination and the intent's dependencies before shipping the seal.
+For `--archive-command` the exact command and its success acknowledgements bind the destination; the operator must keep that command pointed at the same archive for the lifetime of the chain.
 `--archive-dir` copies to a `.`-prefixed temporary name, syncs it, renames it without replacing and syncs the directory; an existing file is compared byte for byte and synced along with its directory before it counts as shipped.
 `--archive-command` runs through the system shell with `%p` the local path, `%f` the archive-relative name and `%%` a `%`; exit status 0 means shipped, and the command must accept a file it already shipped with equal bytes.
 A failed pass is retried every interval; staged files stay in the data directory meanwhile, and SHOW STATUS shows `archive` with the error and the staged bytes.
@@ -63,7 +67,8 @@ A busy, fenced or otherwise unsealed table keeps the history carried by its last
 Retention of other tables continues at their own seal positions.
 A segment listed only by removed records has its last revision at or below k's seal point of its table, so no state at or after k needs it.
 Files of tables absent from k go with the last record listing them; manifests, users and ledger files are small and stay, since a later record can name one again.
-A backup created after k's capture time rolls forward; an older one cannot, and restore says so.
+Restore requires the backup's recorded anchor to be present in its chain.
+The archiver persists a deletion intent before pruning a seal, so a later pass can resume removal after a crash.
 
 ## Point-in-time restore
 
@@ -78,7 +83,8 @@ It checks the backup as today, then chooses the target per table:
 - `--until-time ms`: the state is a revision prefix. For each table it needs a record r with time bound above ms and a later record N; n is the largest revision at or below N's seal point such that every frame at or below n committed at or before ms. Frames up to N's seal point include such a conditional write once it reserved its revision before N's sample.
 - R, the catalog record: the newest record captured at or before ms, or for a revision the first that seals the table at or above n. Tables, users and ledger come from R.
 
-The chain from R back must be unbroken to a record captured before the backup was created, so every segment sealed after the backup was staged.
+The chain from R back must reach the exact seal the directory backup recorded before taking its table cuts.
+A seal timestamp selects a record, and the chain ID and predecessor links establish continuity even if the wall clock moves.
 Each table of R is rebuilt from the backup when its epoch is there, or from empty when its epoch first appears after the backup with a manifest without lineage; a table restored by RESTORE TABLE after the backup cannot be rebuilt, and restore refuses and names it (restore the others with `--table`).
 Per chunk, the segments with last above the chunk's backup revision must exist with their listed length and CRC and chain: the first one's base is the backup image (or never written, or retained empty), each later base is the previous last.
 Frames above the chunk's backup revision and at or below n are appended to the copied WAL, or to a new WAL for a chunk the backup lacks; the writer's first open replays them and finds new chunks by their files.
