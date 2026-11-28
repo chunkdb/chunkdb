@@ -61,6 +61,9 @@ inline constexpr std::uint16_t kOptionSlotMaxBytes = 9;            // u64, > 0
 inline constexpr std::uint16_t kOptionParentEpoch = 10;            // 16-byte store id
 inline constexpr std::uint16_t kOptionForkRevision = 11;           // u64, including zero
 inline constexpr std::uint16_t kOptionCommitOwnerScope = 16;        // checked 40-byte immutable scope
+// Type 12 is reserved for max_disk_bytes.
+inline constexpr std::uint16_t kOptionFollower = 14;               // u64 base revision, including zero
+inline constexpr std::uint16_t kOptionExpireColumn = 13;           // u32 block column id, > 0
 
 struct StoreManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
@@ -74,6 +77,10 @@ struct StoreManifest {
     // Owned metadata is separate from mutable options, so option replacements
     // cannot erase the restore relationship. Both TLVs are absent or present.
     std::optional<TableLineage> lineage{};
+    // A follower table (docs/design/REPLICATION_APPLY.md): changed only by
+    // APPLY, with its store id the primary's epoch. The value is the base
+    // revision, below which the follower holds the primary's state.
+    std::optional<std::uint64_t> follower{};
     // Omitted only by block-only construction APIs; the encoded envelope
     // always contains its complete companion domain and shared history.
     std::optional<TableSchema> chunk_schema{};
@@ -89,6 +96,9 @@ void ReplaceTableOptions(StoreManifest* manifest, const TableOptions& options);
 // ParseStoreManifest has already checked that the manifest's features allow
 // them.
 [[nodiscard]] TableOptions DecodeTableOptions(const std::vector<std::uint8_t>& options);
+// Throws std::invalid_argument unless the expire_column of `options`, when
+// set, is a u64 block column of `schema` that no narrowing changes.
+void RequireValidExpireColumn(const TableOptions& options, const TableSchema& schema);
 
 [[nodiscard]] std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir);
 [[nodiscard]] std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest);

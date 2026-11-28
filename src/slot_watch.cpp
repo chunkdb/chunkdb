@@ -264,10 +264,10 @@ void SlotWatch::Build(Prepared& prepared) const {
         columns = table_->geometry().LayoutAt(original->schema_version).schema().columns;
     if (prepared.filtered && mutation) {
         // The archive reader or CHUNKS projection already selected the items.
-        const bool kept = !original->blocks.empty() || !original->chunk_changes.empty() || !original->chunk_forms.empty();
+        const bool kept = FeedEntryKept(*original, !options_.areas.empty(), !original->messages.empty());
         prepared.entry = kept ? original : nullptr;
     } else {
-        const auto selected = mutation ? PartitionFeedEntry(original, partition_floors_) : original;
+        const auto selected = mutation ? PartitionFeedEntry(original, partition_floors_, options_.chunks) : original;
         if (!selected) prepared.entry.reset();
         else if (options_.chunks && mutation)
             prepared.entry = ChunkFeedEntry(selected, table_->geometry(), options_.areas, options_.column_ids);

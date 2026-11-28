@@ -41,10 +41,11 @@ namespace chunkdb {
     std::uint64_t revision) noexcept;
 
 // Keeps of a change or chunks entry the blocks, chunk changes and chunk forms
-// of the chunks whose partition floor is below the entry's revision; nullptr
-// when none is kept. Other entries pass unchanged.
+// of the chunks whose partition floor is below the entry's revision. A
+// message can also follow its publishing chunk when no data is kept.
+// `chunks` selects the data visible to a CHUNKS watch. Other entries pass unchanged.
 [[nodiscard]] std::shared_ptr<const FeedEntry> PartitionFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
-    const std::vector<std::uint64_t>& floors);
+    const std::vector<std::uint64_t>& floors, bool chunks = false);
 
 // Record updates that keep `written` the lowest partition position and
 // `resync` set exactly when a partition has it.

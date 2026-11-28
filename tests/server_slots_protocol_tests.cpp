@@ -739,6 +739,42 @@ void Lifecycle(bool tls) {
     assert(writer->Command("SHOW SLOTS ON t").items.empty());
 }
 
+// A DROP SLOT step of a migration of several steps ends the claim of a
+// watch that holds the slot, so the name can be created and watched again.
+void UnitDropsClaimedSlot(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    const auto table = harness.catalog->Find("t");
+    auto old = SlotWatch::Create(table, "consumer", {}); old->Activate();
+    const auto applied = writer->Command("MIGRATE 'drop_unit' ALTER TABLE t ADD COLUMN extra u8 NULL; DROP SLOT 'consumer' ON t");
+    assert(applied.type == '+' && applied.value == "applied");
+    assert(writer->Command("SHOW SLOTS ON t").items.empty() && harness.catalog->Find("t") == table);
+    writer->Ok("CREATE SLOT 'consumer' ON t");
+    auto fresh = SlotWatch::Create(table, "consumer", {}); fresh->Activate();
+    fresh->Unwatch();
+}
+
+void UnitDropsPartitionedSlot(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer, " PARTITIONS 2");
+    auto zero = harness.Connect(); (void)Start(zero->Command("WATCH t SLOT 'consumer' PARTITION 0"));
+    auto one = harness.Connect(); (void)Start(one->Command("WATCH t SLOT 'consumer' PARTITION 1"));
+    const auto unmatched = writer->Command(
+        "MIGRATE 'mismatch' ALTER TABLE t ADD COLUMN extra u8 NULL; CREATE SLOT IF NOT EXISTS 'consumer' ON t");
+    Error(unmatched, "INVALID_ARGUMENT");
+    assert(unmatched.value.find("reason=slot_filters") != std::string::npos);
+    Error(writer->Command(
+        "MIGRATE 'partitioned' ALTER TABLE t ADD COLUMN extra u8 NULL; CREATE SLOT 'next' ON t PARTITIONS 2"),
+        "INVALID_ARGUMENT");
+    const auto applied = writer->Command(
+        "MIGRATE 'drop_unit' ALTER TABLE t ADD COLUMN extra u8 NULL; DROP SLOT 'consumer' ON t");
+    assert(applied.type == '+' && applied.value == "applied");
+    Error(zero->Read(), "SLOT_LOST"); Closed(*zero);
+    Error(one->Read(), "SLOT_LOST"); Closed(*one);
+    writer->Ok("CREATE SLOT 'consumer' ON t PARTITIONS 2");
+    (void)Start(writer->Command("WATCH t SLOT 'consumer'")); Unwatch(*writer);
+}
+
 void ConditionalObjects(bool tls) {
     Harness harness(tls, true);
     auto admin = harness.Connect();
@@ -1970,6 +2006,49 @@ void PartitionDimensional(bool tls) {
     assert(Number(at_z2.items[2]) == high && at_z2.items[6].items.size() == 1U && at_z2.items[6].items[0].items[2].value == "2");
     assert(!zero->Ready(100ms) && !one->Ready(100ms));
     Unwatch(*zero); Unwatch(*one);
+}
+
+void PartitionMessages(bool tls) {
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+    (void)Set(*writer, 1U); // The next SET at block 0 can publish without changing data.
+    writer->Ok("CREATE SLOT 'workers' ON t PARTITIONS 2");
+    writer->Ok("CREATE SLOT 'areas' ON t AREA 0 0 TO 0 0, AREA 7 0 TO 7 0 PARTITIONS 2");
+    const auto table = harness.catalog->Find("t");
+    auto zero = harness.Connect(); (void)Start(zero->Command("WATCH t SLOT 'workers' PARTITION 0"));
+    auto one = harness.Connect(); (void)Start(one->Command("WATCH t SLOT 'workers' PARTITION 1"));
+    auto area = harness.Connect(); (void)Start(area->Command("WATCH t SLOT 'areas' PARTITION 1"));
+    const auto message_only = Number(writer->Command("SET BLOCK 0 0 IN t n=1 PUBLISH 'audit' 'same'"));
+    writer->Ok("BEGIN");
+    assert(writer->Command("SET BLOCK 0 0 IN t n=2 PUBLISH 'audit' 'both'").type == '_');
+    assert(writer->Command("SET BLOCK 28 0 IN t n=2").type == '_');
+    const auto mixed = Number(writer->Command("COMMIT"));
+    FeedSlotTestAccess::Sync(*table);
+    // Chunk (0,0) hashes to partition 1 and (7,0) to partition 0.
+    const auto next = [](Client& client, std::uint64_t revision, std::size_t blocks, std::string_view payload) {
+        auto reply = client.Read();
+        if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
+        assert(reply.type == '>' && reply.items.size() == 11U && reply.items[0].value == "change");
+        assert(Number(reply.items[2]) == revision && reply.items[6].items.size() == blocks);
+        const auto& messages = reply.items[10].items;
+        assert(messages.size() == 1U && messages[0].items.size() == 2U);
+        assert(messages[0].items[0].value == "audit" && messages[0].items[1].value == payload);
+        return reply;
+    };
+    const auto same = next(*one, message_only, 0U, "same");
+    const auto left = next(*one, mixed, 1U, "both");
+    const auto right = next(*zero, mixed, 1U, "both");
+    assert(Number(left.items[6].items[0].items[0]) == 0U && Number(right.items[6].items[0].items[0]) == 28U);
+    assert(next(*area, mixed, 1U, "both") == left);
+    // Resume each watch without an ACK. Replay must make the same choices.
+    Unwatch(*one); Unwatch(*zero); Unwatch(*area);
+    (void)Start(one->Command("WATCH t SLOT 'workers' PARTITION 1"));
+    (void)Start(zero->Command("WATCH t SLOT 'workers' PARTITION 0"));
+    (void)Start(area->Command("WATCH t SLOT 'areas' PARTITION 1"));
+    assert(next(*one, message_only, 0U, "same") == same && next(*one, mixed, 1U, "both") == left);
+    assert(next(*zero, mixed, 1U, "both") == right && next(*area, mixed, 1U, "both") == left);
+    Unwatch(*one); Unwatch(*zero); Unwatch(*area);
 }
 
 void HistoricalSchemas(bool tls) {
@@ -3403,12 +3482,12 @@ int main(int argc, char** argv) {
             run("share-independent-delivery", ShareIndependentDelivery); run("share-metadata-delivery", ShareMetadataDelivery); run("table-budget-terminates", TableBudgetStillTerminates);
             run("filtered-archive-area", FilteredArchiveArea); run("filtered-archive-columns", FilteredArchiveColumns);
             run("filtered-archive-chunks", FilteredArchiveChunks);
-            run("filtered-archive-partitions", FilteredArchivePartitions);
             run("excess-pool-bound", ExcessPoolBound); run("excess-pool-receipts", ExcessPoolReceipts);
             run("excess-stalled-holder", ExcessStalledHolder); run("TLS-write-cap", TlsWriteCap);
             run("closing-output-deadline", ClosingOutputDeadline);
             run("excess-pool-FIFO", ExcessPoolFifo); run("excess-pool-control", ExcessPoolControlFrames);
             run("excess-pool-leave", ExcessPoolLeave);
+            run("filtered-archive-partitions", FilteredArchivePartitions);
         }
         if (shares_only) {
             std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " feed share groups passed\n";
@@ -3448,11 +3527,14 @@ int main(int argc, char** argv) {
         run("many-subscribers", ManySubscribers);
         run("WATCH-AREA-buffered-CHUNKS", WatchAreaAfterBufferedChunks);
         run("WATCH-AREA-reply-resync", WatchAreaReplySurvivesResync);
+        run("migration-unit-drop-slot", UnitDropsClaimedSlot);
         run("slot-partitions", SlotPartitions); run("partition-takeover", PartitionTakeover);
         run("partitioned-several-areas", PartitionedSeveralAreas);
         run("partition-filters", PartitionFilters); run("partition-dimensional", PartitionDimensional);
         run("takeover-reserves-free-partition", TakeoverReservesFreePartition);
         run("partition-holder-details", PartitionHolderDetails);
+        run("migration-unit-drop-partitioned-slot", UnitDropsPartitionedSlot);
+        run("partition-messages", PartitionMessages);
         std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " slot protocol groups passed\n";
     }
     if (total == 0U) { std::cerr << "no matching test group\n"; return 2; }

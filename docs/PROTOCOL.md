@@ -2,6 +2,7 @@
 
 A connection sends one CQL statement per line and receives one reply per statement, in request order even when requests are pipelined.
 WATCH changes that connection into a push stream.
+BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 [CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
 
 ## Transport and greeting
@@ -61,7 +62,7 @@ A second HELLO receives PROTOCOL.
 | `options` | Map of applied options and effective values. |
 | `not_applied` | Map of requested option names to maps containing `reason`. |
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
-| `limits` | Map of area, transaction, watch, returning and expression ceilings. |
+| `limits` | Map of area, transaction, watch, returning, expression and message ceilings. |
 
 An idle authenticated connection keeps its session and open transaction until its next request or until it closes.
 
@@ -73,7 +74,7 @@ Before authentication HELLO takes at most 12 parameters; a HELLO with more recei
 
 `client_name` and `statement_timeout_ms` apply; `default_tag` is stored with `reason=implementation_pending`.
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
-The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, and `slot_partitions`.
+The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, `replication_apply`, `messages`, and `slot_partitions`.
 Options become visible only after authentication succeeds.
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -84,6 +85,8 @@ The `slot_areas` feature permits several areas in CREATE SLOT and adds `areas` t
 The `scan_area` feature permits SCAN CHUNKS with AREA or AREA AROUND.
 The `watch_area_replace` feature permits WATCH AREA on a streaming table watch without SLOT.
 The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS.
+The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply).
+The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 The `slot_partitions` feature advertises CREATE SLOT PARTITIONS, WATCH SLOT PARTITION, and the SHOW SLOTS `partitions` array.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
@@ -102,19 +105,31 @@ See [session negotiation](design/PROTOCOL_FOUNDATION.md#handshake-and-session-ow
 
 `SHOW CONNECTIONS` returns an array of maps containing `id`, `user`, `peer`, `state`, `statement`, and `progress`.
 An unauthenticated user or an idle statement is represented by NULL in its field.
-`progress` is NULL unless the running statement reports progress; a running `RESTORE TABLE` reports a map of integers `files_done`, `files_total`, `bytes_done`, and `bytes_total` for its copy of the backup.
-The map appears when the copy starts; `progress` is NULL while the restore checks the backup before the copy and once the statement completes, including while its reply is written.
+`progress` is NULL unless the active statement reports progress. RESTORE TABLE and BACKUP STREAM report integers `files_done`, `files_total`, `bytes_done`, and `bytes_total`.
+RESTORE TABLE reports files and bytes copied while the statement runs. BACKUP STREAM reports file contents sent to the transport, including while its state is `writing` and excluding headers, checksums and framing.
+Progress appears when copying or streaming begins and clears when the statement completes.
 The reply includes every authorized connection or fails with `OUT_OF_RANGE reason=response_limit`; it never truncates the listing.
 When the server's output reserve for listings is held by unread listings, it receives `BUSY reason=reply_budget`; logins and other replies do not draw from that reserve.
 Users control sessions belonging to their current user incarnation; ADMIN on `*` may control every session, and MONITOR may list every session.
 
 `CANCEL id` returns `{cancelled: bool}` and accepts cancellation only before the target statement enters its irreversible decision.
 Missing, idle, decision-entered and self targets return false.
-An accepted cancellation ends that statement with `CANCELLED applied=false` and leaves the connection available for its next request.
+An accepted cancellation normally ends that statement with `CANCELLED applied=false` and leaves the connection available for its next request. During a started BACKUP STREAM reply it closes the connection.
 `KILL CONNECTION id` returns `{killed: bool}` and closes the target after any decision-entered statement completes.
 Self-KILL sends its reply before closing.
 KILL closes a pending read-only reply immediately and releases its retained state.
 WATCH has completed its initiating statement, so CANCEL returns false and KILL releases its subscription and slot ownership.
+
+## Backup stream
+
+Send `BACKUP STREAM\r\n` on an authenticated session (or after HELLO 3 with auth none) and wait for the complete reply before sending another request.
+Admission and preparation failures use an ordinary error reply.
+A success starts with `+BACKUP STREAM\r\n`. One or more nonempty bulk frames follow, each encoded as `$<decimal length>\r\n<payload>\r\n` with at most 65408 payload bytes.
+The sequence ends with an empty bulk frame, `$0\r\n\r\n`. The nonempty payloads concatenate in order to form one [backup stream file](STORAGE_FORMAT.md#backup-stream-file).
+The client must receive the terminator and validate the container before treating it as complete. Once it receives the terminator it may send the next request.
+
+The statement timeout includes preparation and transfer up to admission of the terminal frame. CANCEL and statement timeout after the start line close the connection without a terminator. KILL, peer close and unexpected input can also stop the stream. A stalled transfer closes at the output progress deadline even after the terminal frame is admitted.
+Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.
 
 ## Parameters
 
@@ -135,9 +150,10 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | SET CHUNK | Chunk form defined by [Chunk form](#chunk-form). |
 | Expression | The type of the column operand it meets ([Conditions](CQL.md#conditions)). |
 | IF VERSION $n | 8-byte little-endian u64. |
+| PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK and DELETE BLOCK, it also bounds the sum of actual declared frame lengths at 67117056 bytes. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. SET CHUNK retains its separate chunk-form bound.
+For SET BLOCK and DELETE BLOCK, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. SET CHUNK retains its separate chunk-form bound.
 An oversized typed frame or aggregate closes the connection after its error.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
@@ -194,6 +210,13 @@ A reply holds at most `limits.max_returning_rows` rows in at most `max_response_
 The rows are read under the write's lock and the reply is written after that lock is released, row by row under the reply progress deadline.
 A connection that closes after the commit point and before the whole reply arrives leaves the outcome unknown to the client: the write may be applied.
 A write has no idempotency key yet, so resending it is not safe; read the block again to learn its state.
+
+## Messages
+
+`PUBLISH 'channel' message` at the end of SET BLOCK, DELETE BLOCK or SET CHUNK publishes a message in the write's commit; see [Blocks](reference/BLOCKS.md#publish).
+The reply is the write's usual reply; a write that publishes always commits, even when its data are unchanged.
+Inside a transaction the write stages the message and COMMIT publishes it; a transaction publishes at most one.
+The change of that commit carries the message, see [WATCH](#watch-and-durable-slots), and a slot replays it from retained history.
 
 ## Chunk form
 
@@ -254,22 +277,27 @@ Unsigned values may exceed signed int64 and use big numbers; decode values and m
 
 ## WATCH and durable slots
 
-WATCH replies with a map containing `epoch` and `revision`, and starts after that position.
-Epoch is the 32-hex-digit table identity.
+WATCH replies with a map containing `epoch` and `revision` for its starting position.
+The 32-hex-digit epoch identifies the table for a table watch and the catalog for WATCH CATALOG.
 The following list notation describes push elements, rather than literal wire bytes:
 
 - `[change, epoch, revision, commit_time_ms, user, schema_version, blocks, tag, txn, chunk_changes]`, with each block `[x, y, before, after]` or `[x, y, z, before, after]`.
+- `[change, ..., chunk_changes, messages]` when the commit published a message: `messages` is an array of `[channel, message]` bulk pairs.
 - `[schema, {epoch, revision, schema_version, dims, columns, chunk_columns}]`, using DESCRIBE column maps.
 - `[resync, epoch, revision, parent_epoch, fork_revision]`, requesting consumer state reconstruction.
 - `[progress, epoch, revision]`, marking a sender-drained cut during idle or filtered periods.
-- `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, from WATCH CATALOG, with a catalog epoch and revision; each event is a map of `kind`, `action`, `name`, `table` and `data`, see [WATCH CATALOG](reference/FEED.md#watch-catalog).
+- `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, from WATCH CATALOG [AFTER epoch revision], with an event map of `kind`, `action`, `name`, `table` and `data` for each visible change.
+
+When no catalog change is pending for a watch, `progress` can advance it past one or more invisible revisions, as described in [WATCH CATALOG](reference/FEED.md#watch-catalog).
 
 Current change frames reserve `tag=null` and `txn=null`; a schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
 Resync lineage fields are null when no parent lineage is recorded.
 
 Rows are in schema order and use the reply types above; null denotes absent rows or NULL values and an anonymous user.
 Coordinates beyond int64 absolute range are represented as `[chunk_coordinate, local_block_offset]` on that axis.
-One transaction forms one change. AREA keeps chunks inside any listed area, and a partitioned watch keeps only chunks of the partitions it holds.
+One transaction forms one change. AREA keeps chunks inside any listed area, and a partitioned watch keeps chunks of the partitions it holds above their saved positions.
+AREA drops a change that keeps no matching data, along with its message. Without AREA, COLUMNS, NO BEFORE and CHUNKS preserve messages even when there are no blocks.
+Each partition watch that keeps data from a commit also receives its message. Without AREA, the watch that owns the chunk of the publishing WAL frame can receive the message even when it keeps no data.
 Revisions have gaps and define order; timestamps do not.
 AFTER can resume at a progress revision within the retained prefix, including a gap without a change frame.
 
@@ -277,6 +305,7 @@ Only UNWATCH, WATCH AREA, and ACK on a slot watch are accepted while streaming; 
 WATCH AREA replaces the areas of a table watch without SLOT and replies `{epoch, revision}` after the pushes sent with the old areas, including buffered CHUNKS pushes.
 Later pushes carry changes after that revision in the new areas, as described in [feed statements](reference/FEED.md#returns).
 If the watch needs to resync while draining the old areas, the reply precedes the resync.
+On a catalog or slot watch, WATCH AREA returns INVALID_ARGUMENT and leaves the stream open.
 Lines sent after WATCH before its reply are read by the stream the same way.
 UNWATCH replies OK after the last push, then ordinary statements resume. An ordinary subscription is removed and its configured linger policy takes effect before OK.
 ACK has no success reply and cannot exceed the last fully sent change, progress push or accepted start position.
@@ -291,6 +320,7 @@ Each partition's `peer` and `last_ack_ms` describe its current watch and are nul
 The slot's `acked` is the lowest partition position.
 See [SHOW SLOTS](reference/FEED.md#returns) and its [notes](reference/FEED.md#notes) for when `peer`, `last_ack_ms` and `filters.areas` are null.
 CHUNKS pushes use `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`.
+A CHUNKS push of a commit that published a message appends `messages` after `txn`.
 Each chunk is `[cx,cy,version,form_or_null]` or `[cx,cy,cz,version,form_or_null]`; a null form represents deletion.
 Forms match GET CHUNK for that exact commit and projection; later writes cannot change queued bytes.
 Every nonnull form retains that chunk's producing version and time, which can precede the enclosing feed entry.
@@ -306,6 +336,7 @@ A slot belongs to its owner; another user needs ADMIN on `*` to watch it, see [f
 
 DROP TABLE ends watches with NO_TABLE; a fenced or recovered table ends them with INTERNAL, and a new WATCH resumes; watches have no idle timeout.
 SWAP TABLES and RENAME TO end watches with INTERNAL `watched table was swapped; watch it again` or `watched table was renamed; watch it again`; watch the table by its name from the saved position.
+On Windows, SWAP TABLES requires the exclusive writer lock and returns `OK` when both names serve the swapped tables durably. An interrupted swap can return INTERNAL and fence both names until RECOVER TABLE or a writer restart.
 Losing READ on the table ends a watch with a best-effort NO_TABLE, as losing ADMIN on `*` ends a watch of a slot its user does not own, and a dropped user with a best-effort `AUTH_REQUIRED reason=user_dropped`; the connection closes either way; see [users](USERS.md#rights).
 See [change feed](CHANGE_FEED.md) for catch-up, resync, retention and consumer recovery.
 

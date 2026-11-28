@@ -88,24 +88,27 @@ bool FeedSlotPartitionIncludes(std::span<const std::uint64_t> floors, const Chun
 }
 
 std::shared_ptr<const FeedEntry> PartitionFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
-    const std::vector<std::uint64_t>& floors) {
+    const std::vector<std::uint64_t>& floors, bool chunks) {
     if (floors.empty() || !entry) return entry;
     if (entry->kind != FeedEntry::Kind::kChange && entry->kind != FeedEntry::Kind::kChunks) return entry;
     const auto revision = entry->position.revision;
     const auto keep = [&](const ChunkCoord& chunk) { return FeedSlotPartitionIncludes(floors, chunk, revision); };
+    const bool owns_message = !entry->messages.empty() && entry->message_chunk && keep(*entry->message_chunk);
+    const auto has_data = [&](const FeedEntry& selected) {
+        if (chunks || selected.kind == FeedEntry::Kind::kChunks) return !selected.chunk_forms.empty();
+        return !selected.blocks.empty() || !selected.chunk_changes.empty();
+    };
     const bool all = std::all_of(entry->blocks.begin(), entry->blocks.end(), [&](const auto& block) { return keep(block.chunk); }) &&
         std::all_of(entry->chunk_changes.begin(), entry->chunk_changes.end(), [&](const auto& change) { return keep(change.chunk); }) &&
         std::all_of(entry->chunk_forms.begin(), entry->chunk_forms.end(), [&](const auto& form) { return keep(form.chunk); });
-    const bool empty = entry->blocks.empty() && entry->chunk_changes.empty() && entry->chunk_forms.empty();
-    // A change without chunks belongs to no partition, as to no AREA.
-    if (all) return empty ? nullptr : entry;
+    if (all) return has_data(*entry) || owns_message ? entry : nullptr;
     auto kept = std::make_shared<FeedEntry>(*entry);
     kept->protocol_frame.reset();
     std::erase_if(kept->blocks, [&](const auto& block) { return !keep(block.chunk); });
     std::erase_if(kept->chunk_changes, [&](const auto& change) { return !keep(change.chunk); });
     std::erase_if(kept->chunk_forms, [&](const auto& form) { return !keep(form.chunk); });
-    if (kept->blocks.empty() && kept->chunk_changes.empty() && kept->chunk_forms.empty()) return nullptr;
-    return kept;
+    if (has_data(*kept) || owns_message) return kept;
+    return nullptr;
 }
 
 void SetFeedSlotRecordPosition(FeedSlotRecord& slot, std::uint64_t revision) {

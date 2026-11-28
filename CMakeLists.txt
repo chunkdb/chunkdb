@@ -92,6 +92,7 @@ add_library(chunkdb_core STATIC
     src/feed_protocol.cpp
     src/change_feed.cpp
     src/catalog_feed.cpp
+    src/catalog_revision.cpp
     src/feed_slot_partitions.cpp
     src/feed_slot_records.cpp
     src/feed_slots.cpp
@@ -119,6 +120,7 @@ add_library(chunkdb_core STATIC
     src/engine_cql.cpp
     src/engine_sessions.cpp
     src/eviction.cpp
+    src/expiry.cpp
     src/chunk_vars.cpp
     src/feature_flags.cpp
     src/feature_activation_records.cpp
@@ -133,6 +135,7 @@ add_library(chunkdb_core STATIC
     src/protocol.cpp
     src/request_framing.cpp
     src/reply_stream.cpp
+    src/replication_push.cpp
     src/returning.cpp
     src/snapshot_generation.cpp
     src/shared_file_input.cpp
@@ -146,11 +149,13 @@ add_library(chunkdb_core STATIC
     src/schema.cpp
     src/store_resources.cpp
     src/table_catalog.cpp
+    src/table_expiry.cpp
     src/catalog_txn_snapshot.cpp
     src/table_chunk_columns.cpp
     src/table_tombstones.cpp
     src/table_catalog_migrations.cpp
     src/table_catalog_restore.cpp
+    src/table_swap_guard.cpp
     src/migrations_records.cpp
     src/migrations_apply.cpp
     src/uri.cpp
@@ -174,6 +179,7 @@ add_library(chunkdb_core STATIC
     src/world_read.cpp
     src/world_read_3d.cpp
     src/zrle.cpp
+    src/secondary_index.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -266,6 +272,7 @@ target_include_directories(chunkdb_exporter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 
 add_library(chunkdb_server_bench_lib STATIC
     bench/server_bench_lib.cpp
+    bench/server_bench_system.cpp
     src/server.cpp
     src/server_socket.cpp
     src/server_io.cpp
@@ -400,7 +407,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_restore_table_crash_test tests/restore_table_crash_tests.cpp)
     target_link_libraries(chunkdb_restore_table_crash_test PRIVATE chunkdb_tools)
     add_test(NAME restore_table_crash COMMAND chunkdb_restore_table_crash_test)
-    set_tests_properties(restore_table_crash PROPERTIES TIMEOUT 300 LABELS "crash")
+    set_tests_properties(restore_table_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_geometry_bit_test tests/geometry_bit_tests.cpp)
     target_link_libraries(chunkdb_geometry_bit_test PRIVATE chunkdb_core)
@@ -417,7 +424,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME coordinate_hash_seed_failure COMMAND chunkdb_coordinate_hash_seed_test --failure)
     set_tests_properties(coordinate_hash_seed_failure PROPERTIES TIMEOUT 60 LABELS "smoke")
 
-    foreach(format IN ITEMS area_cursor sectioned_chunk_form txn_intent_format populated_index_format archive_base_format commit_group_identity commit_group_format commit_group_journal commit_group_coordinator commit_group_owner_format commit_owner_value_format commit_owner_artifact_io commit_owner_bootstrap commit_request_fingerprint wal_group_frame catalog_txn_snapshot ordinary_write_failure chunk_file_header chunk_identity chunk_schema chunk_storage_format chunk_columns chunk_metadata_runtime typed_chunk_form atomic_stream block_coordinates wal_prefix wal_stream_replay shared_file_input wal_durability_pin chunk_coordinate_index table_chunk_columns world_coordinates_3d feed_archive_base feed_alias_recovery chunk_mutation_model chunk_identity_scan rollback_preflight table_tombstones cql_chunk_model feed_chunk_model feed_chunk_protocol wal_barrier_memory chunk_column_expressions read_only_index_refresh)
+    foreach(format IN ITEMS area_cursor sectioned_chunk_form txn_intent_format populated_index_format archive_base_format commit_group_identity commit_group_format commit_group_journal commit_group_coordinator commit_group_owner_format commit_owner_value_format commit_owner_artifact_io commit_owner_bootstrap commit_request_fingerprint wal_group_frame catalog_txn_snapshot ordinary_write_failure chunk_file_header chunk_identity chunk_schema chunk_storage_format chunk_columns chunk_metadata_runtime typed_chunk_form atomic_stream block_coordinates wal_prefix wal_stream_replay shared_file_input wal_durability_pin chunk_coordinate_index table_chunk_columns world_coordinates_3d feed_archive_base feed_alias_recovery chunk_mutation_model chunk_identity_scan rollback_preflight table_tombstones cql_chunk_model feed_chunk_model feed_chunk_protocol wal_barrier_memory chunk_column_expressions read_only_index_refresh secondary_index)
         add_executable(chunkdb_${format}_test tests/${format}_tests.cpp)
         target_link_libraries(chunkdb_${format}_test PRIVATE chunkdb_core)
         target_include_directories(chunkdb_${format}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -476,7 +483,8 @@ if(CHUNKDB_BUILD_TESTS)
     # Crash children of the coordinate index and tombstone compaction run in the crash label.
     add_test(NAME chunk_coordinate_index_crash COMMAND chunkdb_chunk_coordinate_index_test --crash-boundaries)
     add_test(NAME table_tombstones_crash COMMAND chunkdb_table_tombstones_test --crash-children)
-    set_tests_properties(chunk_coordinate_index_crash table_tombstones_crash PROPERTIES TIMEOUT 300)
+    add_test(NAME secondary_index_crash COMMAND chunkdb_secondary_index_test --crash-boundaries)
+    set_tests_properties(chunk_coordinate_index_crash table_tombstones_crash secondary_index_crash PROPERTIES TIMEOUT 300)
 
     add_test(NAME cql_chunk_model_3d COMMAND chunkdb_cql_chunk_model_test --3d)
     add_test(NAME feed_chunk_model_3d COMMAND chunkdb_feed_chunk_model_test --3d)
@@ -605,6 +613,15 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_alter_column_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME alter_column COMMAND chunkdb_alter_column_test)
 
+    add_executable(chunkdb_expiry_test tests/expiry_tests.cpp)
+    target_link_libraries(chunkdb_expiry_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_expiry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME expiry COMMAND chunkdb_expiry_test)
+    if(NOT WIN32)
+        add_test(NAME expiry_crash COMMAND chunkdb_expiry_test --crash)
+        set_tests_properties(expiry_crash PROPERTIES TIMEOUT 60)
+    endif()
+    set_tests_properties(expiry PROPERTIES TIMEOUT 60)
     add_executable(chunkdb_check_constraint_test tests/check_constraint_tests.cpp)
     target_link_libraries(chunkdb_check_constraint_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_check_constraint_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -679,6 +696,11 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     add_test(NAME migrations_crash COMMAND chunkdb_migrations_crash_test)
     set_tests_properties(migrations_crash PROPERTIES TIMEOUT 600)
+
+    add_executable(chunkdb_catalog_revision_crash_test tests/catalog_revision_crash_tests.cpp)
+    target_link_libraries(chunkdb_catalog_revision_crash_test PRIVATE chunkdb_core)
+    add_test(NAME catalog_revision_crash COMMAND chunkdb_catalog_revision_crash_test)
+    set_tests_properties(catalog_revision_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_migrations_engine_test tests/migrations_engine_tests.cpp)
     target_link_libraries(chunkdb_migrations_engine_test PRIVATE chunkdb_core)
@@ -1200,6 +1222,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_table_feed_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME table_feed_limits COMMAND chunkdb_table_feed_limits_test)
 
+    add_executable(chunkdb_replication_apply_test tests/replication_apply_tests.cpp)
+    target_link_libraries(chunkdb_replication_apply_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_apply_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_apply COMMAND chunkdb_replication_apply_test)
+    add_test(NAME replication_apply_crash COMMAND chunkdb_replication_apply_test --crash)
+
     # Documentation checks (scripts/test/docker-quickstart.sh and the CI docs job).
     add_library(chunkdb_docs_check_lib STATIC tests/docs_check.cpp)
     target_include_directories(chunkdb_docs_check_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -1376,6 +1404,10 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_kill_test
         chunkdb_txn_concurrency_test
         chunkdb_docs_check_test
+        chunkdb_replication_apply_test
+        chunkdb_catalog_revision_crash_test
+        chunkdb_secondary_index_test
+        chunkdb_expiry_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test)
@@ -1534,6 +1566,9 @@ if(CHUNKDB_BUILD_TESTS)
         user_admission
         maintenance_pool
         admin_rebuild_version_clock
+        replication_apply
+        secondary_index
+        expiry
     )
     if(WIN32)
         add_test(
@@ -1561,7 +1596,14 @@ if(CHUNKDB_BUILD_TESTS)
         commit_group_coordinator_crash
         recover_table
         version_clock_crash
+        restore_table_crash
+        replication_apply_crash
+        catalog_revision_crash
+        secondary_index_crash
     )
+    if(NOT WIN32)
+        list(APPEND CHUNKDB_CRASH_TESTS expiry_crash)
+    endif()
 
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_SMOKE_TESTS server_tls_error_queue)

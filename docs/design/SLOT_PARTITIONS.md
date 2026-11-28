@@ -14,7 +14,7 @@ A partition's position is the revision through which its consumer acknowledged e
 The count never changes: to partition an existing consumer differently, create another slot.
 A chunk's partition is `SplitMix64` of its coordinates modulo n (exact steps in STORAGE_FORMAT.md), the same in every build and every process.
 One change can touch chunks of several partitions; each watch receives the part of the change for its partitions, with the change's revision, time, user, tag and txn.
-A watch receives a change only if it keeps a block, chunk change or chunk form. When the slot specifies areas, each kept chunk must also fall inside at least one area. A partitioned CHUNKS watch sends every kept change under its own revision.
+A watch receives a change if it keeps a block, chunk change or chunk form. When the slot specifies areas, each kept chunk must also fall inside at least one area. Every kept fragment carries the commit message, if present. A watch on a slot without areas can also receive a message with no data when it holds the partition of the chunk whose WAL frame carries the message. A partitioned CHUNKS watch sends every kept change under its own revision.
 Schema, progress and resync pushes go to every watch of the slot.
 
 ## Watches
