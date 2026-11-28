@@ -325,7 +325,10 @@ void AreaReplayBudgetsOnlyDeliveredMessages() {
     FeedSlotTestAccess::Sync(*table);
 
     auto reader = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
-    FeedSlotTestAccess::Filter(reader, {.area = FeedArea{.first = {1, 0}, .last = {1, 0}, .dims = 2U}});
+    FeedSlotTestAccess::Filter(reader, {.areas = {
+        FeedArea{.first = {1, 0}, .last = {1, 0}, .dims = 2U},
+        FeedArea{.first = {2, 0}, .last = {2, 0}, .dims = 2U},
+    }});
     FeedSlotTestAccess::SetEntryBudget(reader, budget);
     const auto skipped = reader.Next();
     assert(skipped && skipped->position.revision == outside_revision && skipped->blocks.empty());
@@ -733,7 +736,7 @@ void PersistentFilters() {
         catalog.ChangeColumns("default", [](const auto& schema) {
             return AddColumn(schema, Column{.name = "extra", .type = {ColumnKind::kUnsigned, 8}, .default_value = {}});
         });
-        filters = {.area = FeedArea{{-5, -4}, {8, 9}}, .column_ids = std::vector<std::uint32_t>{1U}, .no_before = true};
+        filters = {.areas = {FeedArea{{-5, -4}, {8, 9}}}, .column_ids = std::vector<std::uint32_t>{1U}, .no_before = true};
         const auto slot = table->CreateFeedSlot("filtered", false, filters);
         assert(slot.filters == filters && !slot.lost);
         assert((ReadStoreManifest(root)->features.incompat & kFeatureSlotFilters) != 0U);

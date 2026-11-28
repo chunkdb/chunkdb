@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <filesystem>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -23,6 +25,9 @@
 #include "listener_port_test_utils.hpp"
 #include "login_helpers.hpp"
 #include "sectioned_chunk_form.hpp"
+#include "server_bench_geometry.hpp"
+#include "server_bench_system.hpp"
+#include "server_bench_cpu.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -194,6 +199,68 @@ void TestParseArgsNewFlags() {
     assert(args.tests[0] == chunkdb::server_bench::Scenario::kPing);
     assert(args.tests[1] == chunkdb::server_bench::Scenario::kSet);
     assert(args.tests[2] == chunkdb::server_bench::Scenario::kGet);
+}
+
+void TestSpawnGeometryFlagValidation() {
+    using chunkdb::server_bench::ParseArgs;
+    using chunkdb::server_bench::SpawnGeometry;
+    const auto geometry = SpawnGeometry(ParseArgs({"bench", "--server-mode", "spawn"}));
+    assert(geometry.large_chunk_width_chunks == 8U && geometry.large_chunk_height_chunks == 8U);
+    assert(geometry.chunk_width_blocks == 16U && geometry.chunk_height_blocks == 16U && geometry.block_bits == 16U);
+    assert(geometry.dims == 2U && geometry.chunk_depth_blocks == 1U && geometry.large_chunk_depth_chunks == 1U);
+
+    for (const char* mode : {"external", "spawn"}) {
+        const auto expect_range_error = [mode](const char* flag, const char* value, const char* maximum) {
+            const auto expected = std::string(flag) + " must be between 1 and " + maximum;
+            bool refused = false;
+            try {
+                (void)ParseArgs({"bench", "--server-mode", mode, flag, value});
+            } catch (const std::invalid_argument& error) {
+                refused = std::string_view(error.what()) == expected;
+            }
+            assert(refused);
+        };
+        expect_range_error("--block-bits", "0", "65535");
+        expect_range_error("--block-bits", "abc", "65535");
+        expect_range_error("--block-bits", "70000", "65535");
+        expect_range_error("--chunk-blocks", "2000", "1024");
+    }
+
+    for (const char* flag : {"--chunk-blocks", "--block-bits"}) {
+        bool refused = false;
+        try {
+            (void)ParseArgs({"bench", flag, "16", "--server-mode", "external"});
+        } catch (const std::invalid_argument& error) {
+            refused = std::string_view(error.what()).find("require --server-mode spawn") != std::string_view::npos;
+        }
+        assert(refused);
+    }
+
+    const auto boundary = ParseArgs({"bench", "--server-mode", "spawn", "--chunk-blocks", "1024", "--block-bits", "512"});
+    assert(boundary.chunk_blocks == 1024U && boundary.block_bits == 512U);
+    bool refused = false;
+    try {
+        (void)ParseArgs({"bench", "--server-mode", "spawn", "--chunk-blocks", "1024", "--block-bits", "513"});
+    } catch (const std::invalid_argument& error) {
+        refused = std::string_view(error.what()).starts_with("chunk payload must be <= ");
+    }
+    assert(refused);
+}
+
+void TestSpawnGeometryWithWideBlockWrites() {
+    using chunkdb::server_bench::ParseArgs;
+    using chunkdb::server_bench::Run;
+    const auto args = ParseArgs({"bench", "--chunk-blocks", "3", "--block-bits", "65535", "--server-mode", "spawn",
+        "--port", "0", "--tests", "set,simulation", "--clients", "1", "--pipeline", "2", "--requests", "4", "--keyspace", "3",
+        "--log-level", "warn"});
+    assert(args.chunk_blocks == 3U && args.block_bits == 65535U);
+    const auto report = Run(args);
+    assert(report.spawned_server && report.chunk_width_blocks == 3U && report.chunk_height_blocks == 3U);
+    assert(report.results.size() == 2U);
+    assert(report.results[0].name == "set" && report.results[0].completed_requests == 4U);
+    assert(report.results[1].name == "simulation" && report.results[1].completed_requests == 4U);
+    assert(report.results[1].completed_blocks == 36U);
+    assert(report.results[1].payload_bytes == (9U * 65535U + 7U) / 8U + 2U);
 }
 
 void TestIoTimeoutValidation() {
@@ -409,6 +476,7 @@ void TestExternalModeDoesNotSpawn() {
         .seed = 7,
         .output_mode = chunkdb::server_bench::OutputMode::kHuman,
         .log_level = chunkdb::LogLevel::kWarn,
+        .system_stats = true,
     });
 
     assert(!report.spawned_server);
@@ -417,6 +485,11 @@ void TestExternalModeDoesNotSpawn() {
     assert(report.results.size() == 1);
     assert(report.results.front().name == "ping");
     assert(report.results.front().completed_requests == 120);
+    assert(!report.server_close_s);
+    const auto json = chunkdb::server_bench::RenderJsonReport(report);
+    assert(json.find("\"system\":{\"window_s\":") != std::string::npos);
+    assert(json.find("\"engine_") == std::string::npos);
+    assert(json.find("\"server_close_s\":") == std::string::npos);
 }
 
 void TestSpawnModeStartsAndStops() {
@@ -864,6 +937,95 @@ void TestSpawnModeReportsDurability() {
            std::string::npos);
 }
 
+void TestSystemSamplerGaps() {
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::milliseconds;
+    const Clock::time_point started{};
+    chunkdb::server_bench::SystemSamplerGaps gaps(started);
+    gaps.Observe(started + milliseconds(120));  // Late first wake-up.
+    assert(gaps.max_gap_ms() == 120.0 && gaps.gaps_over_100ms() == 1U);
+    gaps.Observe(started + milliseconds(220));  // Exactly 100 ms.
+    assert(gaps.max_gap_ms() == 120.0 && gaps.gaps_over_100ms() == 1U);
+    gaps.Observe(started + milliseconds(470));  // Stop before the sampler wakes again.
+    assert(gaps.max_gap_ms() == 250.0 && gaps.gaps_over_100ms() == 2U);
+}
+
+void TestSystemStatsMatchThreadLifetimes() {
+    chunkdb::server_bench::SystemSample start;
+    chunkdb::server_bench::SystemSample end;
+    end.at = start.at + std::chrono::seconds(2);
+    start.threads = {
+        {"41", {.cpu_s = 4.0, .runqueue_s = 2.0, .blkio_s = 1.0, .start_ticks = 100U}},
+        {"42", {.cpu_s = 2.0, .runqueue_s = 1.0, .blkio_s = 1.0, .start_ticks = 110U}},
+    };
+    end.threads = {
+        {"41", {.cpu_s = 0.1, .start_ticks = 200U}},
+        {"42", {.cpu_s = 2.5, .runqueue_s = 1.25, .blkio_s = 1.25, .start_ticks = 110U}},
+        {"43", {.cpu_s = 0.1, .start_ticks = 200U}},
+    };
+    const auto stats = chunkdb::server_bench::SystemStatsBetween(start, end);
+    const std::vector<std::pair<std::string, std::string>> expected{
+        {"window_s", "2.000000"}, {"threads_measured", "1"}, {"threads_cpu_s", "0.500000"},
+        {"threads_runqueue_s", "0.250000"}, {"threads_off_cpu_s", "1.250000"}, {"threads_blkio_s", "0.250000"},
+    };
+    assert(stats == expected);
+}
+
+// --system-stats adds window counters and server close time alongside the
+// per-scenario --report-cpu fields when both flags are enabled.
+void TestSystemStats() {
+    assert(!chunkdb::server_bench::ParseArgs({"bench"}).system_stats);
+    assert(chunkdb::server_bench::ParseArgs({"bench", "--system-stats"}).system_stats);
+    chunkdb::server_bench::Args args{
+        .server_mode = chunkdb::server_bench::ServerMode::kSpawn,
+        .host = "127.0.0.1",
+        .port = 0,
+        .clients = 2,
+        .pipeline = 1,
+        .requests = 200,
+        .tests = {chunkdb::server_bench::Scenario::kWorld},
+        .keyspace = 64,
+        .seed = 3,
+        .output_mode = chunkdb::server_bench::OutputMode::kJson,
+        .log_level = chunkdb::LogLevel::kWarn,
+    };
+    args.system_stats = true;
+    args.report_cpu = true;
+    const auto report = chunkdb::server_bench::Run(args);
+    assert(report.results.size() == 1U && report.server_close_s && *report.server_close_s >= 0.0);
+    const auto& stats = report.results[0].system_stats;
+    auto value = [&](const std::string& name) -> std::optional<std::string> {
+        for (const auto& [key, number] : stats)
+            if (key == name) return number;
+        return std::nullopt;
+    };
+    for (const char* name : {"window_s", "engine_checkpoints", "engine_version_clock_extensions",
+                             "engine_version_clock_wait_s", "sampler_max_gap_ms", "requests_over_100ms",
+                             "requests_over_100ms_s"})
+        assert(value(name));
+#ifndef _WIN32
+    assert(value("process_cpu_user_s") && value("process_voluntary_switches") && value("process_max_rss_kib_end"));
+#endif
+#ifdef __linux__
+    assert(value("machine_cpu_iowait_s") && value("threads_cpu_s") && value("threads_off_cpu_s"));
+#endif
+    for (const auto& [key, number] : stats) assert(!key.empty() && !number.empty() && number.find_first_not_of("-0123456789.") == std::string::npos);
+    const auto json = chunkdb::server_bench::RenderJsonReport(report);
+    assert(json.find("\"system\":{\"window_s\":") != std::string::npos);
+    assert(json.find("\"server_close_s\":") != std::string::npos);
+    assert(json.find("},\"cpu_s\":") != std::string::npos);
+    const auto human = chunkdb::server_bench::RenderHumanReport(report);
+    assert(human.find("System: window_s=") != std::string::npos);
+    assert(human.find("report_only server_close_s=") != std::string::npos);
+    assert(human.find("CPU: process_s=") != std::string::npos);
+
+    args.system_stats = false;
+    args.report_cpu = false;
+    const auto plain = chunkdb::server_bench::Run(args);
+    assert(!plain.server_close_s && plain.results[0].system_stats.empty());
+    assert(chunkdb::server_bench::RenderJsonReport(plain).find("\"system\"") == std::string::npos);
+}
+
 }  // namespace
 
 // Every scenario runs against a spawned server; the retired protocol 2
@@ -927,6 +1089,21 @@ void TestWatchCountAndSlots() {
     }
 }
 
+void TestCpuCounterDeltas() {
+    using chunkdb::server_bench::detail::CpuCounterDelta;
+    const std::optional<double> cpu_start{2.0}, cpu_end{2.5};
+    const std::optional<std::uint64_t> switches_start{20U}, switches_end{25U};
+    assert(CpuCounterDelta(cpu_start, cpu_end) == 0.5);
+    assert(CpuCounterDelta(std::optional<double>{0.0}, cpu_end) == 2.5);
+    assert(CpuCounterDelta(std::optional<double>{}, cpu_end) == 0.0);
+    assert(CpuCounterDelta(cpu_start, std::optional<double>{}) == 0.0);
+    assert(CpuCounterDelta(cpu_end, cpu_start) == 0.0);
+    assert(CpuCounterDelta(switches_start, switches_end) == 5U);
+    assert(CpuCounterDelta(std::optional<std::uint64_t>{}, switches_end) == 0U);
+    assert(CpuCounterDelta(switches_start, std::optional<std::uint64_t>{}) == 0U);
+    assert(CpuCounterDelta(switches_end, switches_start) == 0U);
+}
+
 // --watch-delivery measure reports each watch; strict stays the default and
 // keeps the report unchanged.
 void TestWatchDeliveryMeasure() {
@@ -948,7 +1125,8 @@ void TestWatchDeliveryMeasure() {
 
     for (const bool slots : {false, true}) {
         auto args = chunkdb::server_bench::ParseArgs({"bench", "--watch", slots ? "default:2:slots" : "default:3",
-            "--watch-delivery", "measure"});
+            "--watch-delivery", "measure", "--report-cpu"});
+        assert(args.report_cpu);
         args.server_mode = chunkdb::server_bench::ServerMode::kSpawn;
         args.port = 0; args.clients = 2; args.requests = 200; args.keyspace = 64;
         args.tests = {chunkdb::server_bench::Scenario::kCanvas, chunkdb::server_bench::Scenario::kSimulation};
@@ -972,6 +1150,20 @@ void TestWatchDeliveryMeasure() {
         assert(json.find("\"watch_delivery\":\"measure\"") != std::string::npos);
         assert(json.find("\"watchers\":[{\"index\":0,\"slot\":" + std::string(slots ? "true" : "false")) != std::string::npos);
         assert(json.find("\"lag_revisions_at_end\":") != std::string::npos);
+        for (const auto& result : report.results) {
+            assert(result.cpu_s >= 0.0 && result.client_cpu_s >= 0.0 && result.watch_cpu_s >= 0.0);
+#ifdef __linux__
+            assert(result.cpu_s > 0.0 && result.client_cpu_s > 0.0 && result.watch_cpu_s > 0.0);
+#endif
+#ifdef _WIN32
+            assert(result.context_switches == 0U);
+#endif
+        }
+        for (const auto* field : {",\"cpu_s\":", ",\"client_cpu_s\":", ",\"watch_cpu_s\":", ",\"context_switches\":"}) {
+            const auto first = json.find(field);
+            assert(first != std::string::npos && json.find(field, first + 1U) != std::string::npos);
+        }
+        assert(chunkdb::server_bench::RenderHumanReport(report).find("CPU: process_s=") != std::string::npos);
         assert(chunkdb::server_bench::RenderHumanReport(report).find(slots ? "Watcher 1 slot: events=" : "Watcher 2: events=") !=
                std::string::npos);
     }
@@ -982,8 +1174,12 @@ void TestWatchDeliveryMeasure() {
     plain.tests = {chunkdb::server_bench::Scenario::kSimulation};
     plain.log_level = chunkdb::LogLevel::kWarn;
     const auto report = chunkdb::server_bench::Run(plain);
+    const auto& result = report.results.front();
+    assert(result.cpu_s == 0.0 && result.client_cpu_s == 0.0 && result.watch_cpu_s == 0.0 && result.context_switches == 0U);
     const auto json = chunkdb::server_bench::RenderJsonReport(report);
     assert(json.find("watchers") == std::string::npos && json.find("watch_delivery") == std::string::npos);
+    assert(json.find("cpu_s") == std::string::npos && json.find("context_switches") == std::string::npos);
+    assert(chunkdb::server_bench::RenderHumanReport(report).find("CPU:") == std::string::npos);
     assert(chunkdb::server_bench::RenderHumanReport(report).find("Watcher") == std::string::npos);
 }
 
@@ -1077,16 +1273,26 @@ void TestEnabledBenchmarkOptions() {
         else if (std::string(mode) == "chunks") assert(result.watch_chunks > 0U);
         else assert(result.watch_changes > 0U);
     }
-    auto args = chunkdb::server_bench::ParseArgs({"bench", "--clients", "1", "--tests", "takeover"});
+    auto args = chunkdb::server_bench::ParseArgs(
+        {"bench", "--clients", "1", "--tests", "takeover", "--system-stats", "--report-cpu"});
     args.server_mode = chunkdb::server_bench::ServerMode::kSpawn;
     args.port = 0; args.requests = 3; args.log_level = chunkdb::LogLevel::kWarn;
     const auto report = chunkdb::server_bench::Run(args);
     const auto& result = report.results.front();
     assert(result.ownership_cycles == 3U && result.completed_requests == 6U);
     assert(result.completed_blocks == 0U && result.response_bytes > 0U);
+    assert(result.system_stats.empty() && report.server_close_s);
+    assert(result.cpu_s >= 0.0 && result.client_cpu_s >= 0.0 && result.watch_cpu_s == 0.0);
+#ifdef __linux__
+    assert(result.cpu_s > 0.0 && result.client_cpu_s > 0.0);
+#endif
     assert(result.request_mix == (std::vector<std::pair<std::string, std::size_t>>{{"hello", 3}, {"watch_takeover", 3}}));
-    assert(chunkdb::server_bench::RenderJsonReport(report).find("ownership_cycles_s") != std::string::npos);
+    const auto takeover_json = chunkdb::server_bench::RenderJsonReport(report);
+    assert(takeover_json.find("ownership_cycles_s") != std::string::npos);
+    assert(takeover_json.find("\"system\"") == std::string::npos);
+    assert(takeover_json.find("\"cpu_s\":") != std::string::npos);
     args.user = "bench"; args.password = "test-password"; args.port = 0; args.requests = 1;
+    args.system_stats = false;
     const auto authenticated = chunkdb::server_bench::Run(args);
     assert(authenticated.results.front().ownership_cycles == 1U && authenticated.results.front().completed_requests == 3U);
     assert(authenticated.results.front().request_mix.back() == (std::pair<std::string, std::size_t>{"auth", 1U}));
@@ -1189,11 +1395,21 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     };
     const std::string hello = "%4\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n"
         "$16\r\nserver_signature\r\n_\r\n$7\r\nunknown\r\n*3\r\n*-1\r\n$-1\r\n(184467440737095516160000\r\n";
+    const bool hold_ping_reply = slow_phase == "ping";
     auto peer = std::async(std::launch::async, [&] {
         { Owner metadata{accept_peer()}; read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
           read(metadata.fd, "DESCRIBE default"); send_reply(metadata.fd,
             "%3\r\n$7\r\nversion\r\n:1\r\n$5\r\nchunk\r\n*2\r\n:1\r\n:1\r\n$7\r\ncolumns\r\n*1\r\n"
             "%3\r\n$2\r\nid\r\n:1\r\n$4\r\nname\r\n$4\r\nbits\r\n$4\r\ntype\r\n$7\r\nbits(8)\r\n"); }
+        if (hold_ping_reply) {
+            Owner worker{accept_peer()};
+            read(worker.fd, "HELLO 3");
+            send_reply(worker.fd, hello);
+            read(worker.fd, "PING");
+            char byte;
+            if (recv(worker.fd, &byte, 1, 0) != 0) throw std::runtime_error("expected benchmark to close after PING timeout");
+            return;
+        }
         if (takeover) {
             const std::string epoch(32, 'a');
             const std::string initial = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
@@ -1235,9 +1451,14 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     });
     auto args = chunkdb::server_bench::Args{};
     args.port = port; args.clients = 1; args.requests = 1; args.tests = {chunkdb::server_bench::Scenario::kPing};
-    args.watch_table = takeover ? "" : "default"; args.log_level = chunkdb::LogLevel::kWarn;
+    args.watch_table = takeover || hold_ping_reply ? "" : "default"; args.log_level = chunkdb::LogLevel::kWarn;
     if (takeover) args.tests = {chunkdb::server_bench::Scenario::kTakeover};
-    if (!slow_phase.empty()) args.io_timeout_ms = 150;
+    if (hold_ping_reply) {
+        args.io_timeout_ms = 1000;
+        args.system_stats = true;
+    } else if (!slow_phase.empty()) {
+        args.io_timeout_ms = 150;
+    }
     args.watch_delivery = delivery;
     std::optional<chunkdb::server_bench::BenchmarkReport> result;
     bool failed = false; std::string failure;
@@ -1248,6 +1469,13 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     if (!expected_error.empty()) assert(failure.find(expected_error) != std::string::npos);
     return result;
 }
+
+void TestSystemStatsOnTimeout() {
+    // Complete metadata discovery and the worker's HELLO, then withhold its PING reply.
+    TestScriptedWatch("", false, true, false, "", "",
+        "scenario=ping failed: recv while reading line timed out\nSystem: window_s=", "ping");
+}
+
 void TestWatchCompletedWriteCut() {
     ExternalServerHarness harness("write-cut");
     auto args = chunkdb::server_bench::Args{};
@@ -1351,8 +1579,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     TestParseArgsNewFlags();
+    TestSpawnGeometryFlagValidation();
+    TestSpawnGeometryWithWideBlockWrites();
     TestIoTimeoutValidation();
     TestBenchmarkReceiveTimeout();
+    TestSystemStatsOnTimeout();
     TestParseArgsInvalidCombination();
     TestParseArgsUriPopulatesEndpointAndUser();
     TestParseArgsExplicitFlagsOverrideUri();
@@ -1370,12 +1601,16 @@ int main(int argc, char** argv) {
     TestChunkFormsRetainDescribedStableColumnId();
     TestChunkReadsCoverNullAndForms();
     TestSpawnModeReportsDurability();
+    TestSystemSamplerGaps();
+    TestSystemStatsMatchThreadLifetimes();
+    TestSystemStats();
     TestShortGridMixAndClippedAreas();
     TestEveryScenario();
     TestEnabledBenchmarkOptions();
     TestCompatibleWatchReplies();
     TestWatchCompletedWriteCut();
     TestWatchCountAndSlots();
+    TestCpuCounterDeltas();
     TestWatchDeliveryMeasure();
 #ifndef _WIN32
     TestWatchAboveFdSetSize();

@@ -60,9 +60,9 @@ enum class ServerRight : std::uint8_t;
 
 // Deterministic command interleavings, following the feed hooks.
 struct CommandEngineTestHook {
-    enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kBeforeTxnBudgetReclaim,
+    enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
-        kBeforeCatalogRefresh };
+        kBeforeCatalogRefresh, kAfterCatalogMark };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -85,7 +85,7 @@ struct EngineConfig {
     // (--auth none, for local development), HELLO 3 logs in without a user,
     // with every right.
     bool require_auth = true;
-    // BACKUP destinations are relative to this directory; empty disables BACKUP.
+    // BACKUP TO destinations are relative to this directory; empty disables BACKUP TO.
     std::filesystem::path backup_dir{};
     std::shared_ptr<UserRegistry> users{};
     // Failed logins that close a connection; failed logins from one source
@@ -137,6 +137,7 @@ struct ChunkCoordLess {
 };
 
 struct SessionTransaction;
+class BackupStreamTransport;
 
 // An engine's open transactions and the bytes of their private copies.
 struct TxnBudget {
@@ -362,7 +363,8 @@ class CommandEngine {
         std::string_view line,
         std::span<const std::optional<std::string>> parameters = {},
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
-        const std::function<void(std::size_t)>* reserve_reply = nullptr);
+        const std::function<void(std::size_t)>* reserve_reply = nullptr,
+        BackupStreamTransport* backup_stream = nullptr);
     [[nodiscard]] std::string RejectPayload(SessionState& session, std::string_view line, std::string response);
     // The error that ends a watch whose user lost READ on `table`: NO_TABLE,
     // as a statement on a table the user cannot see gets, or AUTH_REQUIRED
@@ -372,6 +374,10 @@ class CommandEngine {
     // `*`, or MANAGES USERS when the watch shows users: PERMISSION_DENIED, or
     // AUTH_REQUIRED once the user was dropped.
     [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped);
+    // WATCH AREA ... on a connection that watches: the open watch without
+    // SLOT keeps a chunk inside any of `areas` from its next push on. The
+    // reply is `{epoch, revision}`, the last position read with the old areas.
+    [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);
     [[nodiscard]] const std::shared_ptr<MetricsRegistry>& metrics() const noexcept {
         return metrics_;
     }
@@ -404,6 +410,9 @@ class CommandEngine {
 
     EngineConfig config_;
     std::shared_ptr<TableCatalog> catalog_;
+    // APPLY's tables by epoch, checked against the catalog on each use.
+    mutable std::mutex epoch_tables_mutex_;
+    mutable std::map<StoreId, std::weak_ptr<Table>> epoch_tables_;
     std::shared_ptr<MetricsRegistry> metrics_;
     // SHOW STATUS reports the time since.
     const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
@@ -418,6 +427,8 @@ class CommandEngine {
     std::shared_ptr<CatalogFeed> catalog_feed_;
     // The records of the catalog feed (engine_cql.cpp).
     [[nodiscard]] CatalogState ReadCatalog(const CatalogScope& scope) const;
+    // Digest of the catalog inputs that can change at startup (engine_cql.cpp).
+    [[nodiscard]] std::array<std::uint8_t, 16> CatalogDigest() const;
 
     // The error reply for an exception a command threw.
     [[nodiscard]] static std::string ErrorReply(const std::exception& error);
@@ -430,7 +441,8 @@ class CommandEngine {
         MetricsRegistry::CommandClass& command_class,
         StatementLogInfo* info,
         std::unique_ptr<ReplyContinuation>* continuation,
-        const std::function<void(std::size_t)>* reserve_reply);
+        const std::function<void(std::size_t)>* reserve_reply,
+        BackupStreamTransport* backup_stream);
     // Writes the audit and slow-statement lines of a finished statement.
     void LogStatement(
         const SessionState& session,
@@ -493,6 +505,9 @@ class CommandEngine {
     // Whether the session's user holds `right`; every right without auth.
     [[nodiscard]] bool HasServerRight(SessionState& session, ServerRight right) const;
     // MONITOR, or ADMIN on `*`, which includes what MONITOR allows.
+    void RequireReplication(SessionState& session) const;
+    // The table APPLY writes into: the one whose epoch the push names.
+    [[nodiscard]] std::shared_ptr<Table> TableOfEpoch(const StoreId& epoch) const;
     void RequireMonitor(SessionState& session) const;
     // CREATE TABLE: ADMIN on the name, on a prefix of it, or on `*`.
     void RequireCreateRight(SessionState& session, const std::string& table) const;

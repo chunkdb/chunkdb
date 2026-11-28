@@ -1,4 +1,5 @@
 #include "admin.hpp"
+#include "catalog_revision.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -12,6 +13,7 @@
 #include "process_lock.hpp"
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
+#include "table_swap_guard.hpp"
 #include "user_registry.hpp"
 #include "verify.hpp"
 
@@ -44,6 +46,9 @@ void ResetPassword(const std::filesystem::path& data_dir, const std::string& use
     if (!ReadUsersFile(data_dir).has_value()) {
         throw no_users();
     }
+    // The user's catalog record changes offline: the next start moves past the
+    // catalog revision a consumer may hold.
+    MarkCatalogRevision(data_dir);
     UserRegistry registry(data_dir, std::nullopt, {});
     registry.SetVerifier(user, scram::MakeVerifier(password, crypto::RandomBytes(16), scram::kMinIterations));
 }
@@ -77,6 +82,8 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
         throw std::invalid_argument("the directory " + data_dir.string() + " is not a chunkdb data directory");
     }
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
+    // The revision survey would miss a table parked by a pending swap.
+    RequireNoPendingTableSwap(data_dir);
     const auto survey = SurveyRevisions(data_dir, findings);
     if (survey.damage != 0U) {
         throw std::runtime_error("the checks found " + std::to_string(survey.damage) +

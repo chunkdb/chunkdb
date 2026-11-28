@@ -670,7 +670,7 @@ struct FeedArchiveReader::Impl {
             const auto dims = geometry.dims();
             // A filtered watch receives nothing of a chunk outside its area,
             // and only the projected columns of its blocks.
-            const bool kept = !filter || FeedAreaHolds(FeedAreas(filter->area), dims, cursor.coord);
+            const bool kept = !filter || FeedAreaHolds(filter->areas, dims, cursor.coord);
             const bool no_before = filter && filter->no_before;
             std::vector<std::size_t> selected;
             if (filter && filter->column_ids) selected = FeedProjectionIndexes(layout.schema().columns, *filter->column_ids);
@@ -760,7 +760,7 @@ struct FeedArchiveReader::Impl {
             }
             if (filter && chunk_forms) entry->kind = FeedEntry::Kind::kChunks;
             // A filtered watch sends nothing of a change that keeps nothing.
-            const bool sent = !filter || FeedEntryKept(*entry, filter->area.has_value(), message.has_value());
+            const bool sent = !filter || FeedEntryKept(*entry, !filter->areas.empty(), message.has_value());
             if (sent && message) {
                 // AREA applies to the whole revision: a different chunk can
                 // keep a change whose MESSAGE was on an excluded chunk.
