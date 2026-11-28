@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <filesystem>
@@ -26,6 +27,7 @@
 #include "sectioned_chunk_form.hpp"
 #include "server_bench_geometry.hpp"
 #include "server_bench_system.hpp"
+#include "server_bench_cpu.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -969,8 +971,8 @@ void TestSystemStatsMatchThreadLifetimes() {
     assert(stats == expected);
 }
 
-// --system-stats adds each window's counters and the spawned server's close
-// time; without it the report has neither.
+// --system-stats adds window counters and server close time alongside the
+// per-scenario --report-cpu fields when both flags are enabled.
 void TestSystemStats() {
     assert(!chunkdb::server_bench::ParseArgs({"bench"}).system_stats);
     assert(chunkdb::server_bench::ParseArgs({"bench", "--system-stats"}).system_stats);
@@ -988,6 +990,7 @@ void TestSystemStats() {
         .log_level = chunkdb::LogLevel::kWarn,
     };
     args.system_stats = true;
+    args.report_cpu = true;
     const auto report = chunkdb::server_bench::Run(args);
     assert(report.results.size() == 1U && report.server_close_s && *report.server_close_s >= 0.0);
     const auto& stats = report.results[0].system_stats;
@@ -1010,11 +1013,14 @@ void TestSystemStats() {
     const auto json = chunkdb::server_bench::RenderJsonReport(report);
     assert(json.find("\"system\":{\"window_s\":") != std::string::npos);
     assert(json.find("\"server_close_s\":") != std::string::npos);
+    assert(json.find("},\"cpu_s\":") != std::string::npos);
     const auto human = chunkdb::server_bench::RenderHumanReport(report);
     assert(human.find("System: window_s=") != std::string::npos);
     assert(human.find("report_only server_close_s=") != std::string::npos);
+    assert(human.find("CPU: process_s=") != std::string::npos);
 
     args.system_stats = false;
+    args.report_cpu = false;
     const auto plain = chunkdb::server_bench::Run(args);
     assert(!plain.server_close_s && plain.results[0].system_stats.empty());
     assert(chunkdb::server_bench::RenderJsonReport(plain).find("\"system\"") == std::string::npos);
@@ -1083,6 +1089,21 @@ void TestWatchCountAndSlots() {
     }
 }
 
+void TestCpuCounterDeltas() {
+    using chunkdb::server_bench::detail::CpuCounterDelta;
+    const std::optional<double> cpu_start{2.0}, cpu_end{2.5};
+    const std::optional<std::uint64_t> switches_start{20U}, switches_end{25U};
+    assert(CpuCounterDelta(cpu_start, cpu_end) == 0.5);
+    assert(CpuCounterDelta(std::optional<double>{0.0}, cpu_end) == 2.5);
+    assert(CpuCounterDelta(std::optional<double>{}, cpu_end) == 0.0);
+    assert(CpuCounterDelta(cpu_start, std::optional<double>{}) == 0.0);
+    assert(CpuCounterDelta(cpu_end, cpu_start) == 0.0);
+    assert(CpuCounterDelta(switches_start, switches_end) == 5U);
+    assert(CpuCounterDelta(std::optional<std::uint64_t>{}, switches_end) == 0U);
+    assert(CpuCounterDelta(switches_start, std::optional<std::uint64_t>{}) == 0U);
+    assert(CpuCounterDelta(switches_end, switches_start) == 0U);
+}
+
 // --watch-delivery measure reports each watch; strict stays the default and
 // keeps the report unchanged.
 void TestWatchDeliveryMeasure() {
@@ -1104,7 +1125,8 @@ void TestWatchDeliveryMeasure() {
 
     for (const bool slots : {false, true}) {
         auto args = chunkdb::server_bench::ParseArgs({"bench", "--watch", slots ? "default:2:slots" : "default:3",
-            "--watch-delivery", "measure"});
+            "--watch-delivery", "measure", "--report-cpu"});
+        assert(args.report_cpu);
         args.server_mode = chunkdb::server_bench::ServerMode::kSpawn;
         args.port = 0; args.clients = 2; args.requests = 200; args.keyspace = 64;
         args.tests = {chunkdb::server_bench::Scenario::kCanvas, chunkdb::server_bench::Scenario::kSimulation};
@@ -1128,6 +1150,20 @@ void TestWatchDeliveryMeasure() {
         assert(json.find("\"watch_delivery\":\"measure\"") != std::string::npos);
         assert(json.find("\"watchers\":[{\"index\":0,\"slot\":" + std::string(slots ? "true" : "false")) != std::string::npos);
         assert(json.find("\"lag_revisions_at_end\":") != std::string::npos);
+        for (const auto& result : report.results) {
+            assert(result.cpu_s >= 0.0 && result.client_cpu_s >= 0.0 && result.watch_cpu_s >= 0.0);
+#ifdef __linux__
+            assert(result.cpu_s > 0.0 && result.client_cpu_s > 0.0 && result.watch_cpu_s > 0.0);
+#endif
+#ifdef _WIN32
+            assert(result.context_switches == 0U);
+#endif
+        }
+        for (const auto* field : {",\"cpu_s\":", ",\"client_cpu_s\":", ",\"watch_cpu_s\":", ",\"context_switches\":"}) {
+            const auto first = json.find(field);
+            assert(first != std::string::npos && json.find(field, first + 1U) != std::string::npos);
+        }
+        assert(chunkdb::server_bench::RenderHumanReport(report).find("CPU: process_s=") != std::string::npos);
         assert(chunkdb::server_bench::RenderHumanReport(report).find(slots ? "Watcher 1 slot: events=" : "Watcher 2: events=") !=
                std::string::npos);
     }
@@ -1138,8 +1174,12 @@ void TestWatchDeliveryMeasure() {
     plain.tests = {chunkdb::server_bench::Scenario::kSimulation};
     plain.log_level = chunkdb::LogLevel::kWarn;
     const auto report = chunkdb::server_bench::Run(plain);
+    const auto& result = report.results.front();
+    assert(result.cpu_s == 0.0 && result.client_cpu_s == 0.0 && result.watch_cpu_s == 0.0 && result.context_switches == 0U);
     const auto json = chunkdb::server_bench::RenderJsonReport(report);
     assert(json.find("watchers") == std::string::npos && json.find("watch_delivery") == std::string::npos);
+    assert(json.find("cpu_s") == std::string::npos && json.find("context_switches") == std::string::npos);
+    assert(chunkdb::server_bench::RenderHumanReport(report).find("CPU:") == std::string::npos);
     assert(chunkdb::server_bench::RenderHumanReport(report).find("Watcher") == std::string::npos);
 }
 
@@ -1233,7 +1273,8 @@ void TestEnabledBenchmarkOptions() {
         else if (std::string(mode) == "chunks") assert(result.watch_chunks > 0U);
         else assert(result.watch_changes > 0U);
     }
-    auto args = chunkdb::server_bench::ParseArgs({"bench", "--clients", "1", "--tests", "takeover", "--system-stats"});
+    auto args = chunkdb::server_bench::ParseArgs(
+        {"bench", "--clients", "1", "--tests", "takeover", "--system-stats", "--report-cpu"});
     args.server_mode = chunkdb::server_bench::ServerMode::kSpawn;
     args.port = 0; args.requests = 3; args.log_level = chunkdb::LogLevel::kWarn;
     const auto report = chunkdb::server_bench::Run(args);
@@ -1241,10 +1282,15 @@ void TestEnabledBenchmarkOptions() {
     assert(result.ownership_cycles == 3U && result.completed_requests == 6U);
     assert(result.completed_blocks == 0U && result.response_bytes > 0U);
     assert(result.system_stats.empty() && report.server_close_s);
+    assert(result.cpu_s >= 0.0 && result.client_cpu_s >= 0.0 && result.watch_cpu_s == 0.0);
+#ifdef __linux__
+    assert(result.cpu_s > 0.0 && result.client_cpu_s > 0.0);
+#endif
     assert(result.request_mix == (std::vector<std::pair<std::string, std::size_t>>{{"hello", 3}, {"watch_takeover", 3}}));
     const auto takeover_json = chunkdb::server_bench::RenderJsonReport(report);
     assert(takeover_json.find("ownership_cycles_s") != std::string::npos);
     assert(takeover_json.find("\"system\"") == std::string::npos);
+    assert(takeover_json.find("\"cpu_s\":") != std::string::npos);
     args.user = "bench"; args.password = "test-password"; args.port = 0; args.requests = 1;
     args.system_stats = false;
     const auto authenticated = chunkdb::server_bench::Run(args);
@@ -1564,6 +1610,7 @@ int main(int argc, char** argv) {
     TestCompatibleWatchReplies();
     TestWatchCompletedWriteCut();
     TestWatchCountAndSlots();
+    TestCpuCounterDeltas();
     TestWatchDeliveryMeasure();
 #ifndef _WIN32
     TestWatchAboveFdSetSize();

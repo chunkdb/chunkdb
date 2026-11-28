@@ -46,6 +46,14 @@ On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover 
 `requests_over_100ms` counts requests of 100 ms or more, and `requests_over_100ms_s` sums their latencies.
 `sampler_max_gap_ms` is the longest interval between wakes of a 10 ms timer thread, including the intervals from the initial snapshot to its first wake and from its last wake to the end of sampling.
 
+`--report-cpu` adds `cpu_s` and `context_switches` for the benchmark process during each timed scenario, including the spawned server in spawn mode.
+The process window covers measured worker launch through join, or the timed ownership cycles in takeover.
+`client_cpu_s` covers measured workers through validation of their final replies, or the benchmark thread during takeover cycles.
+`watch_cpu_s` covers watch-reader threads from their start after WATCH acceptance through UNWATCH completion, including any drain after the timed scenario.
+Unavailable counter samples contribute zero, including `context_switches` on Windows.
+The process total includes benchmark overhead and any failed-login client work during the timed window.
+When both flags are enabled, the CPU fields stay at the result's top level, and process CPU includes the `--system-stats` sampler's work during that window.
+
 See [artifact formats](artifacts/README.md) for stored results.
 
 ## Shared maintenance

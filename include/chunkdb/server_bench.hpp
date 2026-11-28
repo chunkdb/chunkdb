@@ -82,6 +82,8 @@ struct Args {
     // Report-only: process, machine and engine counters of each measured
     // window (except takeover) and the spawned server's close time.
     bool system_stats = false;
+    // Report-only: process, client and watch CPU time of each timed run.
+    bool report_cpu = false;
     // Connections that log in before each scenario and send nothing until it
     // ends: the open connections the server carries beside the measured ones.
     std::size_t idle_connections = 0;
@@ -133,6 +135,15 @@ struct ScenarioResult {
     std::vector<std::pair<std::string, std::size_t>> request_mix;
     // --system-stats counters of the measured window, as name and number.
     std::vector<std::pair<std::string, std::string>> system_stats;
+    // --report-cpu: process CPU seconds and context switches during the timed
+    // scenario, from worker launch through join or during takeover cycles.
+    // Client CPU covers the measured workers or the takeover driver.
+    // Watch CPU covers each reader through UNWATCH completion.
+    // Unavailable counters report zero.
+    double cpu_s = 0.0;
+    double client_cpu_s = 0.0;
+    double watch_cpu_s = 0.0;
+    std::uint64_t context_switches = 0;
     double latency_avg_ms = 0.0;
     double latency_min_ms = 0.0;
     double latency_p50_ms = 0.0;
@@ -179,6 +190,7 @@ struct BenchmarkReport {
     std::size_t failed_login_clients = 0;
     // --system-stats in spawn mode: seconds from Stop until the store closed.
     std::optional<double> server_close_s;
+    bool report_cpu = false;
     // The --idle-connections value.
     std::size_t idle_connections = 0;
     std::vector<ScenarioResult> results;
