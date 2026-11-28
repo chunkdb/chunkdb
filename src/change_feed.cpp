@@ -183,7 +183,6 @@ ChangeFeed::Producer& FeedProducerRegistry::ThreadProducer() {
     while (!head_.compare_exchange_weak(producer->next, producer.get(), std::memory_order_seq_cst)) {}
     return *producer.release();
 }
-ChangeFeed::Producer& ChangeFeed::ThreadProducer() { return producers_->ThreadProducer(); }
 bool FeedProducerRegistry::Completed(std::atomic<std::uint64_t>& clock, std::uint64_t through) const {
     // Clock before registry/slots pairs with each guard's bound before its
     // version reservation. A missed newly registered writer issues > through.
@@ -1061,10 +1060,8 @@ FeedWriteGuard::~FeedWriteGuard() {
 }
 
 void FeedWriteGuard::Start(ChangeFeed& feed, std::atomic<std::uint64_t>& clock) {
-    auto& producer = feed.ThreadProducer();
-    if (producer.context.active || producer.bound.load(std::memory_order_seq_cst) != 0U) {
-        throw std::logic_error("nested write to a feed on one thread");
-    }
+    // ResumeImpl installs the store's registry before publishing the feed.
+    auto& producer = *producer_;
     // Take can allocate. Publish the slot only after it succeeds: a throwing
     // constructor has no destructor to clear a slot.
     auto* write = producer.Take(feed);

@@ -335,6 +335,17 @@ std::string CommandEngine::Execute(
     std::unique_ptr<ReplyContinuation>* continuation,
     const std::function<void(std::size_t)>* reserve_reply,
     BackupStreamTransport* backup_stream) {
+    return ExecutePlanned(session, line, parameters, continuation, reserve_reply, backup_stream, nullptr);
+}
+
+std::string CommandEngine::ExecutePlanned(
+    SessionState& session,
+    std::string_view line,
+    std::span<const std::optional<std::string>> parameters,
+    std::unique_ptr<ReplyContinuation>* continuation,
+    const std::function<void(std::size_t)>* reserve_reply,
+    BackupStreamTransport* backup_stream,
+    const cql::Parsed* planned) {
     if (continuation) continuation->reset();
     if (!std::exchange(session.request_admitted, false))
         if (auto refused = AdmitUserStatement(session, line)) return std::move(*refused);
@@ -424,7 +435,7 @@ std::string CommandEngine::Execute(
             ~TxnStatement() { engine.TxnStatementDone(session, started); }
         } txn_statement{*this, session, TxnStatementStart(session)};
         response = ExecuteStatement(session, line, parameters, command_class, logged ? &info : nullptr,
-            continuation, reserve_reply, backup_stream);
+            continuation, reserve_reply, backup_stream, planned);
     }
     ObserveReply(command_class, started, response, std::exchange(session.refused_write, std::string_view{}));
     if (logged && info.verb != nullptr) {
@@ -758,6 +769,13 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
 CommandEngine::PayloadRequest CommandEngine::PlanPayload(
     SessionState& session,
     std::string_view line) const {
+    return PlanPayloadWithSyntaxCache(session, line, {});
+}
+
+CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
+    SessionState& session,
+    std::string_view line,
+    const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const {
     const auto name = ExtractCommandName(line);
     if (Protocol::CommandEquals(name, "HELLO") && cql::MayHaveParameters(line)) {
         const auto count = cql::CountParameterTokens(line);
@@ -817,7 +835,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayload(
                 .reject_response = Protocol::Error("PROTOCOL", "expected HELLO 3"), .frame_count = 0U};
         return PayloadRequest{};
     }
-    return PlanParameters(session, line);
+    return PlanParameters(session, line, block_syntax_budget);
 }
 
 std::string CommandEngine::ErrorReply(const std::exception& error) {

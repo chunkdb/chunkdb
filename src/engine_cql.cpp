@@ -21,6 +21,7 @@
 #include <variant>
 #include <vector>
 
+#include "chunkdb/byte_budget.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/protocol.hpp"
@@ -1604,7 +1605,61 @@ Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, std::string
     return std::move(*lease);
 }
 
-CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& session, std::string_view line) const {
+namespace {
+
+struct BlockSyntaxCredit {
+    BlockSyntaxCredit(const std::shared_ptr<ServerByteBudget>& pool, std::size_t bytes) noexcept
+        : pool(pool), bytes(bytes) {}
+    BlockSyntaxCredit(const BlockSyntaxCredit&) = delete;
+    BlockSyntaxCredit& operator=(const BlockSyntaxCredit&) = delete;
+    BlockSyntaxCredit(BlockSyntaxCredit&&) noexcept = default;
+    ~BlockSyntaxCredit() { if (pool) pool->Release(bytes); }
+
+    std::shared_ptr<ServerByteBudget> pool{};
+    std::size_t bytes = 0U;
+};
+
+struct CachedBlockSyntax {
+    CachedBlockSyntax(BlockSyntaxCredit&& credit, cql::Parsed&& parsed)
+        : credit(std::move(credit)), parsed(std::move(parsed)) {}
+
+    // The parse is destroyed before its reservation is returned.
+    BlockSyntaxCredit credit;
+    cql::Parsed parsed{};
+};
+
+std::size_t LiteralCapacity(const cql::Literal& literal) {
+    if (const auto* text = std::get_if<cql::Text>(&literal)) return text->value.capacity() + 1U;
+    if (const auto* bits = std::get_if<cql::Bits>(&literal)) return bits->digits.capacity() + 1U;
+    if (const auto* bytes = std::get_if<cql::Bytes>(&literal)) return bytes->value.capacity();
+    return 0U;
+}
+
+std::optional<std::size_t> BlockSyntaxBytes(const cql::SetBlock& set, std::size_t limit) {
+    // Charge allocated capacities, including space for string terminators.
+    // Counting short strings this way also covers the inline storage.
+    constexpr std::size_t shared_owner_bytes = 4U * sizeof(void*); // Control block allowance.
+    std::size_t bytes = sizeof(CachedBlockSyntax) + shared_owner_bytes;
+    const auto add = [&](std::size_t size) {
+        if (size > limit - bytes) return false;
+        bytes += size;
+        return true;
+    };
+    if (bytes > limit || !add(set.table.capacity() + 1U) ||
+        !add(set.values.capacity() * sizeof(cql::Assignment))) return std::nullopt;
+    for (const auto& assignment : set.values)
+        if (!add(assignment.column.capacity() + 1U) || !add(LiteralCapacity(assignment.value)))
+            return std::nullopt;
+    if (set.publish && (!add(sizeof(cql::Publish) + shared_owner_bytes) ||
+        !add(set.publish->channel.capacity() + 1U) || !add(LiteralCapacity(set.publish->payload))))
+        return std::nullopt;
+    return bytes;
+}
+
+}  // namespace
+
+CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& session, std::string_view line,
+    const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const {
     PayloadRequest request;
     request.frame_count = cql::CountParameterTokens(line);
     if (request.frame_count == 0U) {
@@ -1765,6 +1820,15 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     request.parameter_bytes_limit = kMaxStatementParameterBytes;
     AllowMessageParameter(request, set != nullptr ? set->publish.get() : del->publish.get());
     request.plan = PayloadPlan::kParameters;
+    if (block_syntax_budget && set != nullptr && !set->expressions && !set->returning) {
+        const auto bytes = BlockSyntaxBytes(*set, block_syntax_budget->limit());
+        if (bytes && block_syntax_budget->TryReserve(*bytes)) {
+            auto cached = std::make_shared<CachedBlockSyntax>(
+                BlockSyntaxCredit{block_syntax_budget, *bytes}, std::move(parsed));
+            const auto* statement = &cached->parsed;
+            request.parsed_block = std::shared_ptr<const cql::Parsed>(std::move(cached), statement);
+        }
+    }
     return request;
 }
 
@@ -1776,17 +1840,22 @@ std::string CommandEngine::ExecuteStatement(
     StatementLogInfo* info,
     std::unique_ptr<ReplyContinuation>* continuation,
     const std::function<void(std::size_t)>* reserve_reply,
-    BackupStreamTransport* backup_stream) {
+    BackupStreamTransport* backup_stream,
+    const cql::Parsed* planned) {
     try {
         CheckStatementCancellation();
-        cql::Parsed parsed;
-        try {
-            parsed = cql::Parse(StatementOf(line));
-        } catch (const cql::UnknownCommandError& e) {
-            return Protocol::Error("UNKNOWN_COMMAND", e.what());
-        } catch (const cql::ParseError& e) {
-            return Protocol::Error("SYNTAX", e.what());
+        std::optional<cql::Parsed> parsed_line;
+        if (planned == nullptr) {
+            try {
+                parsed_line.emplace(cql::Parse(StatementOf(line)));
+            } catch (const cql::UnknownCommandError& e) {
+                return Protocol::Error("UNKNOWN_COMMAND", e.what());
+            } catch (const cql::ParseError& e) {
+                return Protocol::Error("SYNTAX", e.what());
+            }
+            planned = &*parsed_line;
         }
+        const auto& parsed = *planned;
         // Described before the health check, so a statement refused because
         // migrations need recovery is still audited.
         if (info != nullptr) {
@@ -2269,13 +2338,14 @@ std::string CommandEngine::ExecuteStatement(
                     RequireLocalWrites(store, set.table, "SET BLOCK");
                     RequireDimensions(store.geometry(), set.dims);
                     const auto& layout = store.geometry().layout();
-                    std::vector<ColumnAssignment> values;
+                    std::vector<ChunkStore::BlockColumnValue> values;
                     values.reserve(set.values.size());
                     for (const auto& assignment : set.values) {
-                        const Column& column = layout.schema().columns[RequireColumn(layout, assignment.column)];
+                        const auto index = RequireColumn(layout, assignment.column);
+                        const Column& column = layout.schema().columns[index];
                         const auto* parameter = std::get_if<cql::Parameter>(&assignment.value);
-                        values.push_back(ColumnAssignment{
-                            .column = assignment.column,
+                        values.push_back(ChunkStore::BlockColumnValue{
+                            .index = index,
                             .value = parameter != nullptr
                                          ? ParameterValue(column, parameter->index, parameters[parameter->index - 1U])
                                          : LiteralValue(column, assignment.value),
@@ -2287,16 +2357,14 @@ std::string CommandEngine::ExecuteStatement(
                         TxnWrite(
                             *session.transaction, store, BlockCoord(store.geometry(), set.x, set.y, set.z),
                             [&](ChunkState& state) {
-                                if (set.dims == 3U) store.SetBlockInState3D(state, set.x, set.y, set.z, values);
-                                else store.SetBlockInState(state, set.x, set.y, values);
+                                store.SetBlockInStateByIndex(state, set.x, set.y, set.z, values);
                             });
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
                     std::optional<ScopedWriteMessage> publishing;
                     if (message) publishing.emplace(&*message);
-                    return VersionReply(set.dims == 3U ? store.SetBlock3D(set.x, set.y, set.z, values, set.if_version)
-                                                       : store.SetBlock(set.x, set.y, values, set.if_version));
+                    return VersionReply(store.SetBlockByIndex(set.x, set.y, set.z, values, set.if_version));
                 },
                 [&](const cql::DeleteBlock& del) {
                     if (del.expressions || del.returning)

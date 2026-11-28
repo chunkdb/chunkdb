@@ -30,9 +30,13 @@
 
 namespace chunkdb {
 
+class IdleIo;
+class ServerByteBudget;
+
 namespace cql {
 struct SetBlock;
 struct DeleteBlock;
+struct Parsed;
 }  // namespace cql
 
 // The wire protocol this engine speaks: CQL statements with typed replies
@@ -353,6 +357,8 @@ class CommandEngine {
         // SET BLOCK bounds actual frame lengths together. Other forms keep
         // their existing per-frame bound (a chunk may hold many blocks).
         std::size_t parameter_bytes_limit = std::numeric_limits<std::size_t>::max();
+        // Syntax only. Execution still resolves rights and the current schema.
+        std::shared_ptr<const cql::Parsed> parsed_block{};
     };
     [[nodiscard]] PayloadRequest PlanPayload(SessionState& session, std::string_view line) const;
 
@@ -399,6 +405,21 @@ class CommandEngine {
     }
 
   private:
+    friend class ChunkServer;
+    friend class IdleIo;
+
+    [[nodiscard]] PayloadRequest PlanPayloadWithSyntaxCache(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
+
+    [[nodiscard]] std::string ExecutePlanned(
+        SessionState& session,
+        std::string_view line,
+        std::span<const std::optional<std::string>> parameters,
+        std::unique_ptr<ReplyContinuation>* continuation,
+        const std::function<void(std::size_t)>* reserve_reply,
+        BackupStreamTransport* backup_stream,
+        const cql::Parsed* planned);
+
     struct IpAuthFailureState {
         std::size_t failures = 0;
         // The part of `failures` per attempted user name; a login clears only
@@ -442,7 +463,8 @@ class CommandEngine {
         StatementLogInfo* info,
         std::unique_ptr<ReplyContinuation>* continuation,
         const std::function<void(std::size_t)>* reserve_reply,
-        BackupStreamTransport* backup_stream);
+        BackupStreamTransport* backup_stream,
+        const cql::Parsed* planned);
     // Writes the audit and slow-statement lines of a finished statement.
     void LogStatement(
         const SessionState& session,
@@ -452,7 +474,8 @@ class CommandEngine {
     // Writes the audit line of a login attempt that ended with `response`.
     void AuditLogin(const SessionState& session, std::string_view user, bool known_user, bool unbound_refused,
                     bool succeeded, const std::string& response) const;
-    [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line) const;
+    [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
     // AUTH_REQUIRED for a session whose user was dropped, closing it after
     // the reply; empty while the user exists.
     [[nodiscard]] std::string LostUserReply(SessionState& session) const;

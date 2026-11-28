@@ -400,7 +400,7 @@ class Parser {
   private:
     // Tokens are read as the parser reaches them, so the first error in the
     // line is the one reported. A deque keeps earlier tokens in place.
-    [[nodiscard]] const Token& Peek() {
+    [[nodiscard]] Token& Peek() {
         if (next_ == tokens_.size()) {
             tokens_.push_back(Next());
         }
@@ -429,8 +429,8 @@ class Parser {
         }
         return tokens_[next_ + 1U];
     }
-    const Token& Take() {
-        const Token& token = Peek();
+    Token& Take() {
+        Token& token = Peek();
         if (token.kind != TokenKind::kEnd) {
             ++next_;
         }
@@ -438,7 +438,10 @@ class Parser {
     }
 
     [[nodiscard]] bool IsKeyword(const Token& token, std::string_view keyword) const {
-        return token.kind == TokenKind::kWord && Lower(token.text) == keyword;
+        return token.kind == TokenKind::kWord &&
+            std::equal(token.text.begin(), token.text.end(), keyword.begin(), keyword.end(), [](char actual, char lower) {
+                return (actual >= 'A' && actual <= 'Z' ? static_cast<char>(actual - 'A' + 'a') : actual) == lower;
+            });
     }
     // NULL, TRUE, FALSE, INF and NAN, which Value reads as values.
     [[nodiscard]] static bool IsLiteralWord(const Token& token) {
@@ -481,10 +484,10 @@ class Parser {
         if (token.kind != TokenKind::kWord) {
             Fail(token.column, std::string("expected ") + what + ", got " + Quote(token));
         }
-        if (token.text != Lower(token.text)) {
+        if (std::any_of(token.text.begin(), token.text.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) {
             Fail(token.column, "names are lowercase: " + Quote(token));
         }
-        return Take().text;
+        return std::move(Take().text);
     }
 
     // The `epoch revision` after AFTER: 32 hex digits, read as text so that a
@@ -561,11 +564,11 @@ class Parser {
                 return value;
             }
             case TokenKind::kText:
-                return Text{.value = Take().text};
+                return Text{.value = std::move(Take().text)};
             case TokenKind::kBytes:
                 return BytesOf(Take());
             case TokenKind::kBits:
-                return Bits{.digits = Take().text};
+                return Bits{.digits = std::move(Take().text)};
             case TokenKind::kParameter: {
                 const std::size_t column = token.column;
                 if (!parameter_allowed) {
