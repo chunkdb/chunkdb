@@ -168,6 +168,10 @@ void CheckpointGrowthQueuesEviction(bool fence_before_eviction) {
     f.Open();
     assert(f.Run("CREATE TABLE t (n u8, note text(32768)) CHUNK 4 x 4") == "+OK\r\n");
     Expect(f.Run("SET BLOCK 0 0 IN t n=1, note='small'"), ":");
+    // An update interval of two triggers at three mutations with hysteresis.
+    Expect(f.Run("SET BLOCK 0 0 IN t n=2"), ":");
+    const auto table = f.catalog->Require("t");
+    assert(table->Acquire()->store().RuntimeStats().checkpoints == 0U);
     const auto& resources = *f.catalog->resources();
     assert(resources.CacheBytes() < resources.max_cache_bytes());
 
@@ -178,11 +182,10 @@ void CheckpointGrowthQueuesEviction(bool fence_before_eviction) {
     assert(f.Run("FLUSH WAL") == "+OK\r\n");
     assert(worker_parked.wait_for(5s) == std::future_status::ready);
     Expect(f.Run("SET BLOCK 0 0 IN t note='" + std::string(16384U, 'x') + "'"), ":");
-    assert(resources.CacheBytes() > resources.max_cache_bytes());
-    const auto table = f.catalog->Require("t");
     {
         const auto lease = table->Acquire();
         assert(lease->store().RuntimeStats().checkpoints == 1U);
+        assert(resources.CacheBytes() > resources.max_cache_bytes());
         assert(lease->store().LoadedChunkBytes() == resources.CacheBytes());
     }
     if (fence_before_eviction) {
