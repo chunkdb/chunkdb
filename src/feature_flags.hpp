@@ -37,6 +37,8 @@ inline constexpr std::uint32_t kFeatureCatalogRevision = 128U;
 // in its commit (docs/design/MESSAGES.md). Older writers must refuse: they
 // would read the TLV as damage.
 inline constexpr std::uint32_t kFeatureMessages = 512U;
+// Partitioned slot records and their per-partition positions.
+inline constexpr std::uint32_t kFeatureSlotPartitions = 256U;
 // Directory-only. Explicit archive opt-in prevents older writers from
 // checkpointing through a live archive chain.
 inline constexpr std::uint32_t kFeatureWalArchive = 0x800U;
@@ -47,7 +49,7 @@ struct FeatureDefinition {
     bool table_scoped;
     std::string_view ownership;
 };
-inline constexpr std::array<FeatureDefinition, 10> kFeatureRegistry{{
+inline constexpr std::array<FeatureDefinition, 11> kFeatureRegistry{{
     {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
     {"migrations", kFeatureMigrations, false, "migration ledger and redo decisions"},
     {"table_lineage", kFeatureTableLineage, true, "table parent-epoch and fork-revision TLVs"},
@@ -57,11 +59,12 @@ inline constexpr std::array<FeatureDefinition, 10> kFeatureRegistry{{
     {"commit_groups", kFeatureCommitGroups, true, "directory commit decisions and grouped table artifacts"},
     {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
     {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
+    {"slot_partitions", kFeatureSlotPartitions, true, "partitioned slot records and per-partition positions"},
     {"wal_archive", kFeatureWalArchive, false, "continuous WAL archive chains"},
 }};
 inline constexpr FeatureFlags kDefaultFeatures{.incompat = kFeatureFeedSlots | kFeatureMigrations |
     kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel | kFeatureCommitGroups |
-    kFeatureCatalogRevision | kFeatureMessages};
+    kFeatureCatalogRevision | kFeatureMessages | kFeatureSlotPartitions};
 inline constexpr FeatureFlags kKnownFeatures{.incompat = kDefaultFeatures.incompat | kFeatureWalArchive};
 [[nodiscard]] constexpr FeatureFlags RegisteredTableFeatures() noexcept {
     FeatureFlags flags;

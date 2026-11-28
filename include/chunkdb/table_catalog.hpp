@@ -232,6 +232,10 @@ struct TableRestoreRequest {
     // Called before the first and after each copied file: files and bytes
     // copied, and their totals.
     std::function<void(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)> progress{};
+    // Only the chunks this area selects (chunkdb_restore --area).
+    std::optional<ChunkAreaSelector> area{};
+    // Restore an area that splits commits (SelectRestoredArea).
+    bool allow_split = false;
 };
 struct TableRestoreResult {
     std::string name;
@@ -241,6 +245,9 @@ struct TableRestoreResult {
     std::uint64_t fork_revision = 0;
     std::uint64_t files = 0;
     std::uint64_t bytes = 0;
+    // With an area: its chunks, and the revisions of the commits it splits.
+    std::uint64_t chunks = 0;
+    std::vector<std::uint64_t> split_revisions{};
 };
 
 // One table of a catalog. A connection keeps a shared_ptr<Table> for the
@@ -301,11 +308,14 @@ class Table : public std::enable_shared_from_this<Table> {
     // access; callers must not hold a Lease. Listing may hold a Lease.
     // Positions are persisted atomically and synced.
     // `owner` is recorded with a new slot. With `owner_given`, an existing
-    // slot that IF NOT EXISTS keeps must have that owner too.
+    // slot that IF NOT EXISTS keeps must have that owner too. `partitions`
+    // is 1 for a slot without partitions, or 2 to 256; an existing slot that
+    // IF NOT EXISTS keeps must have as many.
     [[nodiscard]] FeedSlot CreateFeedSlot(std::string_view name, bool if_not_exists = false, const FeedSlotFilters& filters = {},
-        std::optional<std::string> owner = std::nullopt, bool owner_given = false);
+        std::optional<std::string> owner = std::nullopt, bool owner_given = false, std::uint32_t partitions = 1U);
     void DropFeedSlot(std::string_view name, bool if_exists = false);
-    [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(bool include_lost = false);
+    [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(bool include_lost = false, std::string_view prefix = {},
+        const std::function<void(std::size_t)>& reserve = {});
     // ListFeedSlots on a TryAcquire lease: std::nullopt when TryAcquire gives none.
     [[nodiscard]] std::optional<std::vector<FeedSlot>> TryListFeedSlots(bool include_lost = false);
     struct FeedCounts {
@@ -355,9 +365,11 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
         bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
     [[nodiscard]] FeedSlot ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
-    [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(const Lease& lease, bool include_lost);
-    // Records `owner` for the claimed slot when it has none.
-    void BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim, const std::string& owner);
+    [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(const Lease& lease, bool include_lost, std::string_view prefix = {},
+        const std::function<void(std::size_t)>& reserve = {});
+    // Binds an unowned slot or authorizes the claim against its recorded owner.
+    [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
+        const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
@@ -496,7 +508,8 @@ class Table : public std::enable_shared_from_this<Table> {
     std::size_t slot_max_bytes_ = kDefaultSlotMaxBytes;
     std::shared_ptr<ChangeFeed> feed_;
     std::size_t feed_subscriptions_ = 0;
-    std::map<std::string, std::weak_ptr<FeedSlotClaim>> slot_claims_;
+    // Per slot, the claims of its watches: one, or one per set of partitions.
+    std::map<std::string, std::vector<std::weak_ptr<FeedSlotClaim>>> slot_claims_;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;

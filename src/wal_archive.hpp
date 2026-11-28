@@ -110,9 +110,9 @@ void RequireWalArchiveOutside(const WalArchiveConfig& config, const std::filesys
 // The command line for one file: %p is `local`, %f is `relative`, %% is %.
 [[nodiscard]] std::string ExpandWalArchiveCommand(std::string_view command, std::string_view local,
     std::string_view relative);
-// A writer started without archiving ends the chain: it removes the staging
-// directory, chain file and staged record included, before tables open.
-void RemoveWalArchiveStaging(const std::filesystem::path& data_dir);
+// Ends the chain before writes that would bypass the archive.
+// An offline mutation also syncs an absent name in case removal was retried.
+void RemoveWalArchiveStaging(const std::filesystem::path& data_dir, bool sync_if_missing = false);
 
 // The server's archiver: every interval it seals each table, stages its
 // sealed segments, ships everything staged and publishes one seal record.

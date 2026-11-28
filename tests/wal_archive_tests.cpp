@@ -609,6 +609,33 @@ void RestoreTableCreatedAfterBackupWithOwner() {
     assert(lease && lease->store().GetBlockBits(0, 0) == Bits(5U));
 }
 
+void ArchiveRestoreRefusesIncompleteBaseline() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-incomplete-baseline");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive", backup = root / "backup", target = root / "restored";
+    TableCatalog catalog(ArchiveConfig(data, archive));
+    AwaitFirstPass(catalog);
+    const auto table = CreateDefault(catalog);
+    Write(*table, 0, 0, 7U);
+    catalog.RunArchivePass();
+    const auto capture = catalog.ArchiveStatus()->last_seal_ms;
+    const auto image = ChunkDataPath(data / "tables/default", table->geometry(), {0, 0});
+    auto damaged = LoadFile(image);
+    damaged.at(0U) ^= 1U;
+    AtomicWrite(image, damaged, true, true);
+    const auto result = catalog.BackupTo(backup, {.skip_damaged = true});
+    assert(result.skipped.size() == 1U && result.skipped.front().table == "default");
+    const auto record = ReadBackupRecord(backup);
+    assert(record.archive_anchor && record.archive_anchor->seal == capture);
+    try {
+        (void)RestoreArchiveSeal(backup, target, archive, capture);
+        assert(false && "expected archive restore to refuse the incomplete baseline");
+    } catch (const std::runtime_error& error) {
+        assert(std::string_view(error.what()).find("requires a complete backup of table 'default'") != std::string_view::npos);
+    }
+    assert(!std::filesystem::exists(target));
+}
+
 void BusyTableLeavesHealthySeals() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-busy-table");
     const auto root = std::filesystem::canonical(temporary.path());
@@ -1142,6 +1169,7 @@ int main() {
     ExistingArchiveFileMustMatch();
     RetrySyncsExistingArchiveFiles();
     RestoreTableCreatedAfterBackupWithOwner();
+    ArchiveRestoreRefusesIncompleteBaseline();
     BusyTableLeavesHealthySeals();
     FencedTableLeavesHealthySealsAndRetention();
     ArchiveShowStatus();

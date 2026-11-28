@@ -1,5 +1,6 @@
 #include "cql.hpp"
 #include "cql_lexer.hpp"
+#include "chunkdb/feed_slots.hpp"
 #include "expr.hpp"
 
 #include <algorithm>
@@ -317,10 +318,10 @@ std::string StatementSuggestion(std::string_view word) {
     const auto lower = Lower(word);
     if (lower == "select") return "; read with GET BLOCK, GET AREA or GET CHUNK";
     if (lower == "insert" || lower == "update" || lower == "upsert") return "; write with SET BLOCK or SET CHUNK";
-    const std::array<std::string_view, 27U> keywords{
+    const std::array<std::string_view, 28U> keywords{
         "get", "set", "delete", "create", "alter", "drop", "show", "describe", "grant", "revoke",
         "begin", "commit", "rollback", "ping", "flush", "watch", "unwatch", "ack", "backup", "migrate",
-        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate"};
+        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check"};
     std::string_view closest;
     std::size_t best = word.size() < 4U ? 2U : 3U;
     bool tied = false;
@@ -804,6 +805,30 @@ class Parser {
             Fail(1, blocks ? "BLOCKS endpoints have different dimensions" : "AREA endpoints have different dimensions");
     }
 
+    // CHUNK c | AREA a TO b | AREA AROUND c RADIUS r, or nothing.
+    [[nodiscard]] std::optional<ChunkAreaSelector> OptionalChunkSelector() {
+        ChunkAreaSelector selector;
+        if (Accept("chunk")) {
+            selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
+            selector.last = selector.first;
+        } else if (Accept("area")) {
+            if (Accept("around")) {
+                selector.around = true;
+                selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
+                Expect("radius");
+                selector.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
+            } else {
+                selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
+                Expect("to");
+                if (Point(selector.last.x, selector.last.y, selector.last.z, true) != selector.dims)
+                    Fail(1, "AREA endpoints have different dimensions");
+            }
+        } else {
+            return std::nullopt;
+        }
+        return selector;
+    }
+
     // After AGGREGATE: CHUNK c | AREA a TO b | AREA AROUND c RADIUS r |
     // BLOCKS a TO b, then FROM t, the functions, WHERE and BY CHUNK.
     [[nodiscard]] Aggregate AggregateStatement() {
@@ -1063,7 +1088,12 @@ class Parser {
             const auto& path = Peek();
             if (path.kind != TokenKind::kText)
                 Fail(path.column, "expected a quoted backup path, got " + Quote(path));
-            return Backup{Take().text};
+            Backup backup{.path = Take().text};
+            if (Accept("skip")) {
+                Expect("damaged");
+                backup.skip_damaged = true;
+            }
+            return backup;
         }
         if (Accept("migrate")) {
             Migrate migration;
@@ -1258,6 +1288,11 @@ class Parser {
                     if (Accept("owner")) {
                         if (create.owner) Fail(column, "OWNER is given twice");
                         create.owner = Name("a user name");
+                    } else if (Accept("partitions")) {
+                        if (create.partitions) Fail(column, "PARTITIONS is given twice");
+                        const auto count_column = Peek().column;
+                        create.partitions = static_cast<std::uint32_t>(Unsigned("a partition count", kMaxFeedSlotPartitions));
+                        if (*create.partitions == 0U) Fail(count_column, "a partition count must be between 1 and 256");
                     } else if (!FeedFilter(create)) break;
                 }
                 return create;
@@ -1530,6 +1565,12 @@ class Parser {
             Expect("table");
             return RecoverTable{.table = Name("a table name")};
         }
+        if (Accept("check")) {
+            Expect("table");
+            CheckTable check{.table = Name("a table name"), .area = {}};
+            check.area = OptionalChunkSelector();
+            return check;
+        }
         if (Accept("restore")) {
             Expect("table");
             RestoreTable restore{.table = Name("a table name"), .path = {}, .name = {}};
@@ -1612,6 +1653,15 @@ class Parser {
                 } else if (Accept("takeover")) {
                     if (watch.takeover) Fail(column, "TAKEOVER is given twice");
                     watch.takeover = true;
+                } else if (Accept("partition")) {
+                    if (!watch.partitions.empty()) Fail(column, "PARTITION is given twice");
+                    do {
+                        const auto at = Peek().column;
+                        const auto partition = static_cast<std::uint16_t>(Unsigned("a partition", kMaxFeedSlotPartitions - 1U));
+                        if (std::find(watch.partitions.begin(), watch.partitions.end(), partition) != watch.partitions.end())
+                            Fail(at, "partition " + std::to_string(partition) + " is given twice");
+                        watch.partitions.push_back(partition);
+                    } while (AcceptToken(TokenKind::kComma));
                 } else if (Accept("ack")) {
                     if (watch.ack_timeout_ms) Fail(column, "ACK TIMEOUT is given twice");
                     Expect("timeout");
@@ -1624,6 +1674,7 @@ class Parser {
             }
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
             if (watch.takeover && !watch.slot) Fail(1, "TAKEOVER requires SLOT");
+            if (!watch.partitions.empty() && !watch.slot) Fail(1, "PARTITION requires SLOT");
             return watch;
         }
         if (Accept("scan")) {

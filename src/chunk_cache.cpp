@@ -1,6 +1,7 @@
 #include "chunkdb/chunk_store.hpp"
 
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunk_vars_storage.hpp"
 #include "statement_control.hpp"
@@ -185,7 +186,8 @@ std::shared_ptr<const void> ChunkStore::TakeChunkFromCacheForTests(std::int64_t 
     return chunk;
 }
 
-std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(const ChunkCoord& chunk_coord) {
+std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
+    const std::function<void()>& read_checkpoint) {
     const LargeChunkCoord large_coord = geometry_.ChunkToLarge(chunk_coord);
 
     bool inserted = false;
@@ -224,7 +226,8 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
                 read_only_load = LoadChunkPayload(chunk_coord, true);
                 continue;
             }
-            auto loaded = read_only_load.has_value() ? std::move(*read_only_load) : LoadChunkPayload(chunk_coord, true);
+            auto loaded = read_only_load.has_value() ? std::move(*read_only_load)
+                : LoadChunkPayload(chunk_coord, true, {}, read_checkpoint);
             // An image without a WAL may be of an earlier schema version.
             BringChunkColumnsToSchema(geometry_, loaded.schema_version, geometry_.chunk_schema().version, &loaded.chunk_columns);
             BringToCurrentSchema(geometry_, loaded.schema_version, loaded.presence_bitmap, &loaded.payload, &loaded.vars);
@@ -368,7 +371,7 @@ std::vector<std::uint8_t> ChunkStore::EmptyPresenceBitmap() const {
 }
 
 ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& chunk_coord, bool authoritative_prefix,
-    const std::shared_ptr<ChunkCoordinateIndex>& recovery_index) {
+    const std::shared_ptr<ChunkCoordinateIndex>& recovery_index, const std::function<void()>& read_checkpoint) {
     std::vector<WalFrameBoundary> boundaries;
     // A read-only store archives nothing, so it keeps no WAL prefixes.
     const bool track_prefix =
@@ -645,7 +648,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
             &loaded.presence_bitmap,
             &loaded.vars,
             track_prefix ? &boundaries : nullptr,
-            &loaded.chunk_columns, {}, loaded.commit_time_ms, retained_boundary ?
+            &loaded.chunk_columns, read_checkpoint, loaded.commit_time_ms, retained_boundary ?
                 std::optional{WalKnownIdentity{retained_boundary->revision, retained_boundary->commit_time_ms}} : std::nullopt);
         wal_input.close();
         if (loaded.revision != 0U || replay.applied_frames != 0U)
@@ -660,7 +663,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
                     {"chunk_y", std::to_string(chunk_coord.y)},
                     {"bytes", std::to_string(wal_bytes)},
                 });
-            if (writable) {
+            if (writable && !durability_poisoned_.load(std::memory_order_acquire)) {
                 TrimWalForAppend(chunk_coord, wal_path, 0U);
             }
             finish();
@@ -711,7 +714,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
             loaded.commit_time_ms = replay.commit_time_ms;
         }
         if (writable) {
-            if (replay.tail_truncated_or_corrupt) {
+            if (replay.tail_truncated_or_corrupt && !durability_poisoned_.load(std::memory_order_acquire)) {
                 // Publish the fully validated prefix before trim invalidates
                 // a concurrent cold seed. Catch-up must not see an unknown
                 // entry between repair and this load's return.
@@ -731,6 +734,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
 }
 
 void ChunkStore::TrimWalForAppend(const ChunkCoord& chunk_coord, const std::filesystem::path& wal_path, std::size_t keep_bytes) {
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);
     std::lock_guard publish_lock(checkpoint_publish_mutex_);
     const bool strict =

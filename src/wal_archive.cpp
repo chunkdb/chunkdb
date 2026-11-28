@@ -721,15 +721,18 @@ std::string WalArchiveContentName(std::string_view prefix, const std::vector<std
     return name;
 }
 
-void RemoveWalArchiveStaging(const std::filesystem::path& data_dir) {
+void RemoveWalArchiveStaging(const std::filesystem::path& data_dir, bool sync_if_missing) {
     const auto staging = data_dir / std::string(kWalArchiveStagingName);
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(staging, ec);
-    if (ec == std::errc::no_such_file_or_directory || status.type() == std::filesystem::file_type::not_found) return;
+    if (ec == std::errc::no_such_file_or_directory || status.type() == std::filesystem::file_type::not_found) {
+        if (sync_if_missing) SyncDirectoryPath(data_dir);
+        return;
+    }
     if (ec) throw std::filesystem::filesystem_error("cannot inspect WAL archive staging", staging, ec);
     std::filesystem::remove_all(staging);
     SyncDirectoryPath(data_dir);
-    LogMessage(LogLevel::kInfo, LogComponent::kStore, "WAL archiving is off; the archive chain ends here",
+    LogMessage(LogLevel::kInfo, LogComponent::kStore, "WAL archive chain ended",
         {{"data_dir", data_dir.string()}});
 }
 
