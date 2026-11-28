@@ -4425,7 +4425,7 @@ void CheckHelloNegotiation(std::uint16_t port) {
         client.SendBytes("HELLO 3 WITH future=$1,CLIENT_NAME=$2,statement_timeout_ms=0,default_tag=x'00'\r\n$8\r\nPING\r\nxx\r\n$3\r\napp\r\nPING\r\n");
         const auto hello = ReadHelloReply(client);
         assert(hello.at("protocol") == "3" && std::stoull(hello.at("connection_id")) != 0U);
-        assert(hello.at("options") == "%2" && hello.at("not_applied") == "%2");
+        assert(hello.at("options") == "%3" && hello.at("not_applied") == "%1");
         assert(hello.at("idle_timeout_ms") == "1234");
         assert(client.ReadLine() == "+PONG\r\n");
     }

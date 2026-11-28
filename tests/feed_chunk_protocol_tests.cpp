@@ -218,6 +218,17 @@ void ChunksMerge() {
     const auto later = Chunks(21U, std::nullopt, {{{1, 0, 0}, 21U, c}});
     assert(merge.Add(third, 1U << 20U) && !merge.Add(published, 1U << 20U) && merge.Take() == third);
     assert(merge.Add(published, 1U << 20U) && !merge.Add(later, 1U << 20U) && merge.Take() == published);
+
+    for (const std::string& tag : {std::string{}, std::string(kMaxWriteTagBytes, 't')}) {
+        auto tagged = std::make_shared<FeedEntry>(*second);
+        tagged->tag = tag;
+        tagged->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*tagged));
+        const auto bytes = tagged->protocol_frame->size();
+        assert(FeedChunksEncodedBytes(*tagged) == bytes);
+        assert(!merge.Add(tagged, bytes - 1U) && merge.empty());
+        assert(merge.Add(first, 1U << 20U) && !merge.Add(tagged, 1U << 20U) && merge.Take() == first);
+        assert(merge.Add(tagged, bytes) && !merge.Add(third, 1U << 20U) && merge.Take() == tagged);
+    }
 }
 
 void EmptyMetadataProjection() {

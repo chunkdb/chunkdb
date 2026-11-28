@@ -97,6 +97,7 @@ struct FeedMessage {
 };
 inline constexpr std::size_t kMaxFeedChannelBytes = 63U;
 inline constexpr std::size_t kMaxFeedMessageBytes = 16384U;
+inline constexpr std::size_t kMaxWriteTagBytes = 256U;
 // Whether `channel` is a valid channel name.
 [[nodiscard]] bool IsValidFeedChannel(std::string_view channel) noexcept;
 
@@ -120,6 +121,8 @@ struct FeedEntry {
     // The messages the commit published, in kChange and kChunks entries; at
     // most one today.
     std::vector<FeedMessage> messages;
+    // The commit's binary tag. Empty bytes and absence are distinct.
+    std::optional<std::string> tag{};
 };
 
 // A subscription has one reader. Different subscriptions are independent.

@@ -508,17 +508,24 @@ inline std::pair<std::string, std::uint64_t> Start(const Reply& reply) {
     return {epoch.value, Number(Field(reply, "revision"))};
 }
 
-inline std::uint64_t Change(const Reply& reply, std::size_t blocks = 1U) {
+inline void CheckTag(const Reply& reply, std::optional<std::string_view> tag) {
+    assert(reply.items[8].type == '_');
+    if (tag) assert(reply.items[7].type == '$' && reply.items[7].value == *tag);
+    else assert(reply.items[7].type == '_');
+}
+
+inline std::uint64_t Change(const Reply& reply, std::size_t blocks = 1U,
+    std::optional<std::string_view> tag = std::nullopt) {
     if (reply.type != '>' || reply.items.size() != 10U || reply.items[0].value != "change")
         throw std::runtime_error(std::string("expected change, got type=") + reply.type + " value=" + reply.value +
                                  " items=" + std::to_string(reply.items.size()) +
                                  " kind=" + (reply.items.empty() ? "" : reply.items[0].value));
     assert(reply.items[6].type == '*' && reply.items[6].items.size() == blocks);
-    assert(reply.items[7].type == '_' && reply.items[8].type == '_');
+    CheckTag(reply, tag);
     assert(reply.items[9].type == '*' && reply.items[9].items.empty());
     return Number(reply.items[2]);
 }
-inline Reply ChangeFrom(Client& client, Reply reply) {
+inline Reply ChangeFrom(Client& client, Reply reply, std::optional<std::string_view> tag = std::nullopt) {
     if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") {
         assert(reply.items.size() == 2U && reply.items[1].type == '%');
         const auto& metadata = reply.items[1];
@@ -529,10 +536,12 @@ inline Reply ChangeFrom(Client& client, Reply reply) {
         reply = client.Read();
         assert(reply.type == '>' && reply.items.size() == 10U && Number(reply.items[5]) == version);
     }
-    (void)Change(reply, reply.items.size() == 10U ? reply.items[6].items.size() : 0U);
+    (void)Change(reply, reply.items.size() == 10U ? reply.items[6].items.size() : 0U, tag);
     return reply;
 }
-inline Reply NextChange(Client& client) { return ChangeFrom(client, client.Read()); }
+inline Reply NextChange(Client& client, std::optional<std::string_view> tag = std::nullopt) {
+    return ChangeFrom(client, client.Read(), tag);
+}
 // A watch that idles for its progress interval receives a progress push, so a
 // fixture with a short interval can read progress before a change on a slow host.
 inline Reply NextChangeAfterProgress(Client& client) {

@@ -79,6 +79,7 @@ struct ParsedFrame {
     std::optional<WalGroupRef> group;
     // The MESSAGE TLV's value: its offset and size in the parsed bytes.
     std::optional<std::pair<std::size_t, std::size_t>> message;
+    std::optional<std::pair<std::size_t, std::size_t>> write_tag{};
     bool gc = false;
     std::size_t size = 0;
     std::vector<PendingSpan> spans;
@@ -160,6 +161,7 @@ struct FrameShape {
     bool slots_enabled,
     bool groups_enabled,
     bool messages_enabled,
+    bool write_tags_enabled,
     ParsedFrame* frame,
     std::string* stop_reason,
     bool* reaches_end,
@@ -237,6 +239,7 @@ struct FrameShape {
     frame->user.reset();
     frame->group.reset();
     frame->message.reset();
+    frame->write_tag.reset();
     frame->gc = (frame_flags & kWalFrameGc) != 0U;
     frame->schema_version = 1;
     for (std::size_t at = cursor + kWalFrameFixedHeaderSize; at < crc_at;) {
@@ -294,6 +297,13 @@ struct FrameShape {
                 return false;
             }
             frame->message.emplace(body, length);
+        } else if (type == kWalTlvWriteTag) {
+            if (!write_tags_enabled || frame->write_tag || frame->gc || length > kMaxWriteTagBytes) {
+                *stop_reason = !write_tags_enabled ? "tlv_write_tag_without_feature" :
+                    (frame->write_tag ? "tlv_duplicate_write_tag" : "tlv_write_tag_invalid");
+                return false;
+            }
+            frame->write_tag.emplace(at + kWalTlvHeaderSize, length);
         } else if (!may_skip_unknown) {
             *stop_reason = "tlv_unknown_type";
             return false;
@@ -515,6 +525,12 @@ void ApplyFrameVars(
     return FeedMessage{.channel = std::string(text, channel), .payload = std::string(text + channel, length - 1U - channel)};
 }
 
+std::optional<std::string> FrameWriteTag(const std::vector<std::uint8_t>& bytes, const ParsedFrame& frame) {
+    if (!frame.write_tag) return std::nullopt;
+    const auto [offset, length] = *frame.write_tag;
+    return std::string(reinterpret_cast<const char*>(bytes.data() + offset), length);
+}
+
 }  // namespace
 
 bool IsInterruptedWalCreation(const std::vector<std::uint8_t>& bytes,
@@ -532,7 +548,8 @@ FeedFrameInfo ReplayFeedFrame(
     if (!ParseFrame(bytes, 0U, geometry, MaySkipUnknownTypes(features),
                     (features.incompat & kFeatureFeedSlots) != 0U,
                     (features.incompat & kFeatureCommitGroups) != 0U,
-                    (features.incompat & kFeatureMessages) != 0U, &frame, &reason, &reaches_end, &intact) ||
+                    (features.incompat & kFeatureMessages) != 0U,
+                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
         frame.size != bytes.size()) {
         throw std::runtime_error("invalid captured feed frame: " + reason);
     }
@@ -576,7 +593,7 @@ FeedFrameInfo ReplayFeedFrame(
     state->commit_time_ms = frame.commit_time_ms;
     state->written = true;
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
-        FrameMessage(bytes, frame)};
+        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
 }
 
 FeedFrameInfo InspectFeedFrame(
@@ -588,13 +605,14 @@ FeedFrameInfo InspectFeedFrame(
     if (!ParseFrame(bytes, 0U, geometry, MaySkipUnknownTypes(features),
                     (features.incompat & kFeatureFeedSlots) != 0U,
                     (features.incompat & kFeatureCommitGroups) != 0U,
-                    (features.incompat & kFeatureMessages) != 0U, &frame, &reason, &reaches_end, &intact) ||
+                    (features.incompat & kFeatureMessages) != 0U,
+                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
         frame.size != bytes.size()) {
         throw std::runtime_error("invalid feed archive frame: " + reason);
     }
     if (frame.group) throw std::runtime_error("WAL group frame requires directory admission");
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
-        FrameMessage(bytes, frame)};
+        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
 }
 
 WalReplayResult wal_detail::ReplayFromSource(
@@ -763,6 +781,7 @@ WalReplayResult wal_detail::ReplayFromSource(
                        (store_features.incompat & kFeatureFeedSlots) != 0U,
                        (store_features.incompat & kFeatureCommitGroups) != 0U,
                        (store_features.incompat & kFeatureMessages) != 0U,
+                       (store_features.incompat & kFeatureWriteTags) != 0U,
                        &frame, &stop_reason, &reaches_end, &intact, source.Size() - cursor);
         if (parsed && frame.group) {
             parsed = false;

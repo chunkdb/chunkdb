@@ -45,7 +45,7 @@ Invalid known values are `INVALID_ARGUMENT reason=option_value option=<name>`, n
 Unknown options are lexically parsed, accepted and reported as not applied; they never increment authentication-failure counters.
 Parameters in WITH follow the same framing rules as all other parameters, independently of SCRAM's authentication parameter.
 Before authentication HELLO carries at most 12 parameters, enough for `$1` of USER, every known option and eight unknown ones; more receive `PROTOCOL` and close without their frames being read.
-Unset options use server defaults; explicit per-statement TAG overrides `default_tag`, including an empty tag.
+Unset options use server defaults. An explicit TAG on a standalone write or BEGIN overrides `default_tag`, including an empty tag. Inside a transaction, a statement tag must match the tag chosen by BEGIN.
 
 | Limit key | Value and ownership |
 | --- | --- |
@@ -61,9 +61,8 @@ Unavailable capabilities do not become supported merely because their numeric ce
 The initial capability names are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, and `lineage`.
 `statement_timeout`, `write_tags`, `returning`, `expressions`, `watch_catalog`, and `feed_coalescing` appear only when their actual implementation is available.
 Task 51 stores negotiated session options in a session structure that task 54 can move off the worker stack.
-Applying a timeout requires task 54's cancellation-before-commit rules; applying a default tag requires task 53's durable commit-group path.
-The connection model applies the statement timeout and reports its effective value in `options`.
-Stored tag values remain in `not_applied` with `reason=implementation_pending`.
+The connection model reports the effective statement timeout and any supplied default tag in `options`.
+The current write path stores tags in [WAL frame metadata](../STORAGE_FORMAT.md#frames-and-records).
 
 ## Grammar-independent framing (A3)
 
@@ -172,7 +171,7 @@ Catalog events are extensible maps with `kind`, `action`, `name`, `table`, and `
 WATCH CATALOG emits this envelope; [the feed reference](../reference/FEED.md#watch-catalog) defines each event's data map and authorization.
 `txn` is a nullable unsigned u64 directory counter, encoded as an integer or big number under the boundary rule above.
 It has the same type in change, chunks, catalog, repeated-ID and SHOW COMMIT replies.
-Current change pushes send `tag=null`, `txn=null`, and `chunk_changes=[]`; later owners fill these fields without moving them.
+Change and chunks pushes send the commit's bulk-byte tag or null in `tag`. Current pushes use null in `txn`.
 Task 53's repeated-ID reply is `{repeated:true,txn,versions}`, and SHOW COMMIT is `{txn,versions,durable}` or null: canonical D5 includes txn.
 
 ## Progress and durable consumer ownership (A8)
@@ -307,10 +306,8 @@ Rollback to a build lacking an enabled incompatibility feature requires an expli
 
 ## Session and lineage handoffs
 
-1. **A2 applied keys.** Session negotiation applies client_name and statement_timeout_ms and reports default_tag in `not_applied` with `reason=implementation_pending`.
-   Timeout cancellation activates `statement_timeout_ms`; durable commit groups activate `default_tag`.
-   Each activation moves the key into `options` and adds its capability to `features`, preserving the HELLO reply shape.
-   A retained value never appears as applied before real semantics exist; activation does not require another handshake.
+1. **A2 applied keys.** Session negotiation reports client_name when given, the effective statement_timeout_ms and any supplied default_tag in `options`.
+   HELLO lists `statement_timeout` and `write_tags` in `features`. A table must enable the `write_tags` storage feature before it accepts a tagged write.
 2. **A9 continuation.** A parent position at/below the fork continues only when its required replay prefix survives, or it is exactly at the fork.
    Otherwise the consumer receives the lineage-bearing resync and rebuilds; a compatible ancestor does not justify skipping missing changes.
    Backups retain the state cut without catch-up history.

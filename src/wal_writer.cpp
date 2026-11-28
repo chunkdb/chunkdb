@@ -88,7 +88,8 @@ WalFrameBuilder::WalFrameBuilder(
     const std::vector<std::uint8_t>& tag,
     std::optional<std::string_view> user,
     bool gc,
-    const FeedMessage* message)
+    const FeedMessage* message,
+    const std::string* write_tag)
     : batch_(batch), header_index_(batch == nullptr ? 0 : batch->size()), records_begin_(0),
       frame_flags_(gc ? kWalFrameGc : 0U) {
     if (batch_ == nullptr) {
@@ -107,10 +108,13 @@ WalFrameBuilder::WalFrameBuilder(
         throw std::invalid_argument("WAL frame message is invalid");
     }
     const std::size_t message_size = message == nullptr ? 0U : 1U + message->channel.size() + message->payload.size();
+    if (write_tag != nullptr && (gc || write_tag->size() > kMaxWriteTagBytes))
+        throw std::invalid_argument("WAL frame write tag is invalid");
     const std::size_t tlv_bytes = (tag.empty() ? 0U : kWalTlvHeaderSize + tag.size()) +
         (schema_version > 1U ? kWalTlvHeaderSize + 8U : 0U) +
         (user_size == 0U ? 0U : kWalTlvHeaderSize + user_size) +
-        (message == nullptr ? 0U : kWalTlvHeaderSize + message_size);
+        (message == nullptr ? 0U : kWalTlvHeaderSize + message_size) +
+        (write_tag == nullptr ? 0U : kWalTlvHeaderSize + write_tag->size());
     if (tlv_bytes > std::numeric_limits<std::uint16_t>::max()) {
         throw std::invalid_argument("WAL frame TLV area is too long");
     }
@@ -141,6 +145,12 @@ WalFrameBuilder::WalFrameBuilder(
         batch_->insert(batch_->end(), message->channel.begin(), message->channel.end());
         batch_->insert(batch_->end(), message->payload.begin(), message->payload.end());
         tlv_size_ = static_cast<std::uint16_t>(tlv_size_ + kWalTlvHeaderSize + message_size);
+    }
+    if (write_tag != nullptr) {
+        WriteLe16(*batch_, kWalTlvWriteTag);
+        WriteLe16(*batch_, static_cast<std::uint16_t>(write_tag->size()));
+        batch_->insert(batch_->end(), write_tag->begin(), write_tag->end());
+        tlv_size_ = static_cast<std::uint16_t>(tlv_size_ + kWalTlvHeaderSize + write_tag->size());
     }
     // The header CRC slot follows the TLV area.
     batch_->resize(batch_->size() + kWalFrameHeaderCrcSize, 0U);

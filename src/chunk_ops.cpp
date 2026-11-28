@@ -132,7 +132,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // guard stays strict even when a large state splits into several
         // records. The frame keeps the whole replace atomic.
         WalFrameBuilder frame(&chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, CurrentWriteTag());
         // Sized once, so a large state is not copied again as the batch grows.
         frame.Reserve(
             WalFrameBuilder::SpanRecordBytes(chunk->payload.size()) +

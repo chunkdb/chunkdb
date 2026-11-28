@@ -1,0 +1,1 @@
+- Accept binary write tags on data writes and BEGIN, apply the HELLO default tag, and deliver tags in live change pushes and durable slot replay (#136)

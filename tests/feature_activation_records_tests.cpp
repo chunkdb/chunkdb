@@ -244,6 +244,30 @@ void RuntimePublishedFailure() {
     assert((catalog.FeatureStatus().directory.incompat & kFeatureSlotFilters) != 0U);
 }
 
+void WriteTagsActivation() {
+    test::ScopedTempDir dir("chunkdb-write-tags-activation");
+    (void)Seed(dir.path());
+    CatalogConfig config; config.data_dir = dir.path();
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState tagged, plain;
+    assert(engine.Execute(tagged, "HELLO 3 WITH default_tag=x'00'\r\n").starts_with("%"));
+    assert(engine.Execute(plain, "HELLO 3\r\n").starts_with("%"));
+    const auto write = "SET BLOCK 0 0 IN alpha bits=b'00000001'\r\n";
+    const auto refused = engine.Execute(tagged, write);
+    assert(refused.starts_with("-ERR INVALID_ARGUMENT") &&
+        refused.find("reason=feature_disabled") != std::string::npos &&
+        refused.find("feature=write_tags") != std::string::npos);
+    assert(engine.Execute(plain, "GET BLOCK 0 0 FROM alpha\r\n") == "_\r\n");
+    assert(engine.Execute(plain, "SET BLOCK 1 0 IN alpha bits=b'00000010'\r\n").starts_with(":"));
+    const auto table = catalog->Find("alpha");
+    auto feed = table->SubscribeFeed();
+    assert(engine.Execute(plain, "ENABLE FEATURE 'write_tags'\r\n") == "+OK\r\n");
+    assert(engine.Execute(tagged, write).starts_with(":"));
+    const auto change = feed->Next(std::chrono::seconds(10));
+    assert(change && change->kind == FeedEntry::Kind::kChange && change->tag == std::string(1U, '\0'));
+}
+
 void MetadataAdmission() {
     test::ScopedTempDir dir("chunkdb-feature-admission-lock"); (void)Seed(dir.path());
     CatalogConfig config; config.data_dir = dir.path(); TableCatalog catalog(config);
@@ -537,5 +561,5 @@ int main(int argc, char** argv) {
         return 3;
     }
     assert(argc == 1);
-    RuntimeActivation(); CommitGroupOwnership(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
+    RuntimeActivation(); CommitGroupOwnership(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); WriteTagsActivation(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
 }

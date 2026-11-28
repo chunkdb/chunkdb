@@ -38,7 +38,7 @@ Bits use literals such as `b'1010'`, with the first digit representing the lowes
 Trailing keyword options can appear in any order, each at most once.
 A repeated option is refused with SYNTAX.
 `IF` starts `IF [NOT] EXISTS` only when NOT or EXISTS follows it, so a table, column, user or check named `if` can be named where that clause may appear, as in `DROP TABLE if`.
-Client APIs supply binary `$n` parameters in these places: SET BLOCK values, expressions and conditions, DELETE BLOCK conditions, values in the WHERE of GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS, the SET CHUNK form or META values, `VERIFIER $1` in CREATE USER and ALTER USER (also `ADD VERIFIER $1`), HELLO WITH option values, and the SCRAM messages of `HELLO 3 USER <name> $1` and `AUTH $1`.
+Client APIs supply binary `$n` parameters in these places: SET BLOCK values, expressions and conditions, DELETE BLOCK conditions, values in the WHERE of GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS, the SET CHUNK form or META values, `TAG $n` on writes and BEGIN, `VERIFIER $1` in CREATE USER and ALTER USER (also `ADD VERIFIER $1`), HELLO WITH option values, and the SCRAM messages of `HELLO 3 USER <name> $1` and `AUTH $1`.
 See [Protocol](PROTOCOL.md#parameters) for encoding.
 
 Committed chunk versions are producing commit revisions, ordered only within the table epoch returned by DESCRIBE.
@@ -47,6 +47,7 @@ Use IF VERSION for equality checks against the containing chunk, including chang
 Use IF with a [condition](#conditions) to test the block's own values in the same step as the write.
 Add RETURNING to SET BLOCK or DELETE BLOCK to receive the block before or after the write in the same reply; see [Blocks](reference/BLOCKS.md#returns).
 Add PUBLISH to a write to deliver an application message in its commit's change; see [Blocks](reference/BLOCKS.md#publish).
+Add [TAG](PROTOCOL.md#write-tags) to a write or BEGIN to label its commit in the change feed.
 
 ## Conditions
 

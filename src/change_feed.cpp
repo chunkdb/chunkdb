@@ -20,6 +20,7 @@ namespace {
 std::atomic<std::uint64_t> g_feed_id{0};
 thread_local std::string_view g_write_user;
 thread_local const FeedMessage* g_write_message = nullptr;
+thread_local const std::string* g_write_tag = nullptr;
 
 template <typename Change>
 std::size_t BlockValuesBytes(const Change& block) {
@@ -47,6 +48,11 @@ ScopedWriteMessage::ScopedWriteMessage(const FeedMessage* message) noexcept : pr
 }
 ScopedWriteMessage::~ScopedWriteMessage() { g_write_message = previous_; }
 const FeedMessage* CurrentWriteMessage() noexcept { return g_write_message; }
+ScopedWriteTag::ScopedWriteTag(const std::string& tag) noexcept : previous_(g_write_tag) {
+    g_write_tag = &tag;
+}
+ScopedWriteTag::~ScopedWriteTag() { g_write_tag = previous_; }
+const std::string* CurrentWriteTag() noexcept { return g_write_tag; }
 bool IsValidFeedChannel(std::string_view channel) noexcept {
     if (channel.empty() || channel.size() > kMaxFeedChannelBytes) return false;
     for (std::size_t i = 0; i < channel.size(); ++i) {
@@ -504,6 +510,12 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Decode(const RawWrite& write) const
             entry->messages.push_back(std::move(*frame.message));
             value_bytes += entry->messages.capacity() * sizeof(FeedMessage) +
                 entry->messages.back().channel.capacity() + entry->messages.back().payload.capacity();
+            if (EntryBytes(*entry) > budget_) return nullptr;
+        }
+        if (frame.tag) {
+            if (entry->tag) throw std::logic_error("a feed change carries more than one write tag");
+            entry->tag = std::move(frame.tag);
+            value_bytes += entry->tag->capacity();
             if (EntryBytes(*entry) > budget_) return nullptr;
         }
         entry->schema_version = frame.schema_version;

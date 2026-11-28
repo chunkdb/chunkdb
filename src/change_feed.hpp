@@ -21,6 +21,18 @@ namespace chunkdb {
 [[nodiscard]] std::string_view CurrentWriteUser() noexcept;
 // The current write scope's message (ScopedWriteMessage); null for none.
 [[nodiscard]] const FeedMessage* CurrentWriteMessage() noexcept;
+// The tag of the current data write, borrowed from its statement or COMMIT.
+class ScopedWriteTag {
+  public:
+    explicit ScopedWriteTag(const std::string& tag) noexcept;
+    ~ScopedWriteTag();
+    ScopedWriteTag(const ScopedWriteTag&) = delete;
+    ScopedWriteTag& operator=(const ScopedWriteTag&) = delete;
+
+  private:
+    const std::string* previous_ = nullptr;
+};
+[[nodiscard]] const std::string* CurrentWriteTag() noexcept;
 
 // Isolated deterministic hook, like the transaction pause points. Tests must
 // install it before starting writers and retain it until the feed stops.

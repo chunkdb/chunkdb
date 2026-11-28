@@ -204,6 +204,7 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
     result->dims = entry->dims;
     result->chunk_columns = entry->chunk_columns;
     result->messages = entry->messages;
+    result->tag = entry->tag;
     const auto& layout = geometry.LayoutAt(entry->schema_version);
     std::vector<std::size_t> selected;
     if (ids) selected = FeedProjectionIndexes(layout.schema().columns, *ids);
@@ -332,7 +333,8 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
             Number(out, ':', chunk.version);
             if (chunk.form) Protocol::AppendBulk(out, *chunk.form); else Protocol::AppendNull(out);
         }
-        out += "_\r\n_\r\n";
+        if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
+        Protocol::AppendNull(out);  // Reserved transaction id.
         AppendMessages(out, entry.messages);
         return out;
     }
@@ -358,7 +360,8 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         before.Append(out, block.before);
         after.Append(out, block.after);
     }
-    out += "_\r\n_\r\n";  // Reserved tag and transaction id.
+    if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
+    Protocol::AppendNull(out);  // Reserved transaction id.
     Number(out, '*', entry.chunk_changes.size());
     for (const auto& change : entry.chunk_changes) {
         ValidateCoord(change.chunk, entry.dims);
@@ -458,6 +461,7 @@ std::size_t FeedEntryRetainedBytes(const FeedEntry& entry) {
     bytes.Add(sizeof(FeedEntry)); bytes.Add(2U * sizeof(void*));
     if (entry.protocol_frame) { bytes.Add(entry.protocol_frame->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     if (entry.user) bytes.Add(entry.user->capacity());
+    if (entry.tag) bytes.Add(entry.tag->capacity());
     bytes.Storage(entry.blocks.capacity(), sizeof(FeedBlockChange));
     for (const auto& block : entry.blocks) { bytes.Add(FeedRowRetainedBytes(block.before)); bytes.Add(FeedRowRetainedBytes(block.after)); }
     bytes.Storage(entry.chunk_changes.capacity(), sizeof(FeedChunkChange));
@@ -500,7 +504,8 @@ std::size_t ChunksHeaderBytes(const FeedEntry& entry, std::size_t count) {
     return (entry.messages.empty() ? 4U : 5U) + BulkBytes(6U) + BulkBytes(StoreIdHex(entry.position.epoch).size()) +
         NumberBytes(entry.position.revision) +
         NumberBytes(entry.commit_time_ms) + (entry.user ? BulkBytes(entry.user->size()) : 3U) +
-        NumberBytes(entry.schema_version) + NumberBytes(count) + 6U + MessagesBytes(entry.messages);
+        NumberBytes(entry.schema_version) + NumberBytes(count) + (entry.tag ? BulkBytes(entry.tag->size()) : 3U) +
+        3U + MessagesBytes(entry.messages);
 }
 }
 std::size_t FeedChunksEncodedBytes(const FeedEntry& entry) {
@@ -527,8 +532,8 @@ bool FeedChunksMerge::Add(const std::shared_ptr<const FeedEntry>& entry, std::si
     if (entry->position.epoch != newest_->position.epoch || entry->position.revision <= newest_->position.revision ||
         entry->dims != newest_->dims) throw std::logic_error("merged chunks pushes are out of order");
     if (entry->schema_version != newest_->schema_version) return false;
-    // A message belongs to its own commit, so a push that carries one is never merged.
-    if (!entry->messages.empty() || !newest_->messages.empty()) return false;
+    // Messages and tags belong to their own commits.
+    if (!entry->messages.empty() || !newest_->messages.empty() || entry->tag || newest_->tag) return false;
     // A push names each chunk once, so each replaced chunk is counted once.
     auto bytes = item_bytes_;
     auto count = items_.size();

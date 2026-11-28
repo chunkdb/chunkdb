@@ -192,10 +192,11 @@ The inventory and pending reservations obey the byte bound even when old seals r
 Inventory replacement keeps the old checked generation until the new generation and its publication are durable.
 Every separately named new inventory object and its parent directory are synced before publishing a reference to that generation.
 
-A tag is at most 256 bytes and an explicit tag overrides the HELLO default.
-BEGIN captures the session default, and explicit tags on BEGIN or successful transactional writes must agree byte-for-byte for the entire group.
-The first explicit tag can replace the captured default; a conflicting explicit tag refuses that statement without changing private data or the chosen group tag.
-The checked group decision owns the tag and catch-up obtains it from the retained group seal.
+A tag is at most 256 bytes. An explicit tag on a standalone write or BEGIN overrides the HELLO default.
+BEGIN fixes the transaction's tag. An explicit tag on a later write must match the chosen tag byte-for-byte, including whether a tag is present.
+A conflicting explicit tag refuses the statement without changing private data or the chosen group tag.
+The grouped-write design puts the tag in the checked group decision and catch-up obtains it from the retained group seal.
+The current ungrouped write and single-table intent paths store tags in the [WRITE_TAG WAL TLV](../STORAGE_FORMAT.md#frames-and-records).
 Admission, rollback, uncertain outcomes, crash recovery and split restore receive independent failure tests.
 
 ## Failure and acceptance checks

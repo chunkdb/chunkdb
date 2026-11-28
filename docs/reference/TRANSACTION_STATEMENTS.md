@@ -54,7 +54,7 @@ retained_deletion_floor = 0
 ## Syntax
 
 ```text
-BEGIN [READ ONLY]
+BEGIN [READ ONLY | TAG $n]
 COMMIT
 ROLLBACK
 ```
@@ -62,6 +62,7 @@ ROLLBACK
 ## Arguments
 
 - `READ ONLY`: the transaction only reads, keeps no read set and may run SCAN CHUNKS.
+- `TAG $n` sets the transaction's [write tag](../PROTOCOL.md#write-tags) to a parameter of 0 to 256 bytes. Plain BEGIN uses the HELLO default if supplied.
 
 The first table statement after BEGIN chooses the table and snapshot.
 A snapshot is the table's state at that moment.
@@ -94,6 +95,7 @@ Its SCAN CHUNKS pages, with or without WHERE and WITH DATA, list the chunks popu
 Its SCAN CHUNKS first waits for the writes its snapshot includes to finish; CANCEL, a statement timeout or the duration limit ends that wait.
 Its reads are not checked again: COMMIT and ROLLBACK only end it, and `--txn-max-read-chunks` does not apply.
 Ordinary statement errors leave the transaction open without applying the failed statement.
+A write with an explicit tag must match the tag chosen by BEGIN. A mismatch, including supplying an empty tag when BEGIN chose no tag, receives INVALID_ARGUMENT.
 CANCEL and a statement timeout stop the running statement; the transaction stays open.
 An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING read the transaction's view and count as a read of the chunk; CONDITION_FAILED also leaves the transaction open ([Expressions](EXPRESSIONS.md#in-writes)).
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.

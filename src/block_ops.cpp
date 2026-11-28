@@ -359,7 +359,7 @@ void ChunkStore::WriteBlockBitsLocked(
         else commit_time_ms = (pinned_commit_time_ms, ...);
         // One mutation is one WAL frame, applied all-or-nothing on replay.
         WalFrameBuilder frame(&regular_chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, CurrentWriteTag());
         if (payload_changed) {
             frame.AppendSpan(
                 static_cast<std::uint32_t>(begin_byte),
@@ -1188,7 +1188,7 @@ void ChunkStore::WriteBlockColumnsLocked(
         else commit_time_ms = (pinned_commit_time_ms, ...);
         // One mutation is one WAL frame, applied all-or-nothing on replay.
         WalFrameBuilder frame(&chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, CurrentWriteTag());
         for (const auto& range : ranges) {
             if (changed(range)) {
                 frame.AppendSpan(
@@ -1617,7 +1617,7 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
         // A full-chunk replace can span several records; the frame makes the
         // whole replace atomic across crash recovery.
         WalFrameBuilder frame(&regular_chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, CurrentWriteTag());
         const bool log_payload = payload_changed || first_write;
         // An unchanged state keeps its presence as the frame's record.
         const bool log_presence = presence_changed || first_write || unchanged;

@@ -183,6 +183,8 @@ struct SessionTransaction {
     // The message a write's PUBLISH gave, which COMMIT publishes; at most
     // kMaxFeedMessageBytes, outside `bytes`.
     std::optional<FeedMessage> message{};
+    // The effective tag captured by BEGIN, including a possible empty tag.
+    std::optional<std::string> tag{};
     // Set when a statement got CONFLICT: the snapshot, writes and message are
     // gone, and every statement but COMMIT and ROLLBACK answers this reply,
     // so a statement sent after the conflict never runs outside the
@@ -523,7 +525,7 @@ class CommandEngine {
     [[nodiscard]] std::string HandleMetrics() const;
 
     // Transactions (engine_cql.cpp, docs/design/TRANSACTIONS_DESIGN.md).
-    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only);
+    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only, const std::string* tag);
     [[nodiscard]] std::string TxnCommit(SessionState& session);
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;

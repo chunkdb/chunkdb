@@ -740,9 +740,10 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         }
         feed->Before(change.target->coord, chunk.payload, chunk.presence_bitmap, chunk.vars, chunk.chunk_columns.get(), chunk.written);
         const auto user = replicated != nullptr ? std::optional{CurrentWriteUser()} : SlotWriteUser();
-        // The first frame carries the commit's message.
+        // The first frame carries the commit's message and tag.
+        const bool first_frame = &change == &changes.front();
         WalFrameBuilder frame(&change.bytes, geometry_.layout().schema().version, {}, user, false,
-            &change == &changes.front() ? message : nullptr);
+            first_frame ? message : nullptr, first_frame && replicated == nullptr ? CurrentWriteTag() : nullptr);
         AppendDiffSpans(&frame, 0U, chunk.payload, state.payload);
         AppendDiffSpans(&frame, geometry_.ChunkPayloadBytes(), chunk.presence_bitmap, state.presence_bitmap);
         AppendVarDiff(&frame, chunk.vars, state.vars);

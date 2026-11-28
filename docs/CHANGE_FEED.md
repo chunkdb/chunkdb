@@ -53,6 +53,7 @@ It marks a sender-drained revision; slot progress also stays within the durable 
 
 - One committed transaction produces one change containing all its affected blocks.
 - A write or transaction that [publishes a message](reference/BLOCKS.md#publish) delivers it in its change, never in another one.
+- A [write tag](PROTOCOL.md#write-tags) travels with its commit in live and replayed changes, including after a server restart for a slot with retained history.
 - Chunk metadata changes carry complete before and after rows, including changes with no affected blocks.
 - Every coordinate has exactly the table's active axes, and block-column projections preserve chunk metadata.
 - Schema descriptions precede changes that need their columns.
@@ -121,7 +122,7 @@ Omitting this option disables the mutation deadline.
 CHUNKS delivers exact post-commit whole-chunk forms, including unchanged blocks; a null form denotes deletion.
 COLUMNS projects each form in its declared column order, matching GET CHUNK with the same projection.
 Queued forms retain their commit's values even when later writes change the chunk.
-A CHUNKS watch that lags merges its next pushes, so each chunk arrives with its newest form; see [Feed statements](reference/FEED.md#notes).
+A CHUNKS watch that lags can merge successive pushes, so each chunk arrives with its newest form. Tagged commits and commits with messages each receive a separate push. See [Feed statements](reference/FEED.md#notes).
 An ordinary resume over earlier row-only history requires resync; a slot can use its retained archive prefix.
 
 `WATCH table SLOT 'consumer' TAKEOVER` replaces the slot's watching connection.

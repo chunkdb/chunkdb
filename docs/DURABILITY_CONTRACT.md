@@ -29,6 +29,9 @@ The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
+A [write tag](PROTOCOL.md#write-tags) is covered by the WAL frame's header checksum and has the durability of the write or COMMIT it accompanies.
+For a single-table transaction, the first frame carries the tag and the transaction intent governs recovery of every frame. Recovery keeps the tag with the commit or removes it with the rolled-back frames.
+Durable slots replay tags from their retained live and archived WALs across restart. Chunk images omit tags, and a backup preserves tags only in the WAL frames included in its state cut.
 
 ## Make earlier writes durable
 

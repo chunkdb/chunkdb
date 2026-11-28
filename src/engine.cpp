@@ -172,7 +172,7 @@ SessionHelloOptions ParseHelloOptions(
                     reinterpret_cast<const std::uint8_t*>(value.data()), value.size()))) invalid();
             result.client_name = std::move(value);
         } else {
-            if (value.size() > 256U) invalid();
+            if (value.size() > kMaxWriteTagBytes) invalid();
             result.default_tag = std::move(value);
         }
     }
@@ -785,7 +785,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayload(
                 if (parameter == nullptr) continue;
                 std::size_t limit = 0U;
                 if (option.name == "client_name") limit = std::min(config_.max_line_bytes, kMaxLoginLineBytes);
-                else if (option.name == "default_tag") limit = 256U;
+                else if (option.name == "default_tag") limit = kMaxWriteTagBytes;
                 else if (option.name == "statement_timeout_ms") limit = 8U;
                 else continue;
                 request.parameter_limits[parameter->index - 1U] = limit;
@@ -1119,7 +1119,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     }
     entry("connection_id", session.connection_id);
     Protocol::AppendBulk(reply, "features");
-    Protocol::AppendArrayHeader(reply, 21);
+    Protocol::AppendArrayHeader(reply, 22);
     Protocol::AppendBulk(reply, "protocol_foundation");
     Protocol::AppendBulk(reply, "ordered_versions");
     Protocol::AppendBulk(reply, "read_metadata");
@@ -1141,23 +1141,27 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     Protocol::AppendBulk(reply, "block_selection");
     Protocol::AppendBulk(reply, "replication_apply");
     Protocol::AppendBulk(reply, "messages");
+    Protocol::AppendBulk(reply, "write_tags");
     Protocol::AppendBulk(reply, "options");
-    Protocol::AppendMapHeader(reply, session.hello_options.client_name ? 2U : 1U);
+    Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
+        (session.hello_options.default_tag ? 1U : 0U));
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));
     if (session.hello_options.client_name) {
         Protocol::AppendBulk(reply, "client_name");
         Protocol::AppendBulk(reply, *session.hello_options.client_name);
     }
+    if (session.hello_options.default_tag) {
+        Protocol::AppendBulk(reply, "default_tag");
+        Protocol::AppendBulk(reply, *session.hello_options.default_tag);
+    }
     Protocol::AppendBulk(reply, "not_applied");
-    Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size() +
-        (session.hello_options.default_tag ? 1U : 0U));
+    Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size());
     const auto deferred = [&reply](std::string_view name, std::string_view reason) {
         Protocol::AppendBulk(reply, name);
         Protocol::AppendMapHeader(reply, 1);
         Protocol::AppendBulk(reply, "reason");
         Protocol::AppendBulk(reply, reason);
     };
-    if (session.hello_options.default_tag) deferred("default_tag", "implementation_pending");
     for (const auto& name : session.hello_options.unknown_options) deferred(name, "unknown_option");
     entry("idle_timeout_ms", session.idle_timeout_ms);
     Protocol::AppendBulk(reply, "limits");
