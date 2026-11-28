@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
+#include "commit_group_owner_format.hpp"
 #include "users.hpp"
 
 namespace chunkdb {
@@ -167,7 +168,8 @@ struct BackupTableCopy {
     std::uint64_t bytes = 0;
 };
 // Copies table `table` of the completed backup `backup` into the existing
-// empty `directory`. The backup's table directory must hold exactly its
+// empty `directory`. The source manifest and any claimed INACTIVE owner
+// must match the inventory. The table directory must hold exactly its
 // inventory files, all regular; every copied length and CRC must match the
 // inventory, and the copy must pass the inventory check of its cut. Calls
 // `progress` before the first file and after each copied file. Throws
@@ -177,9 +179,10 @@ struct BackupTableCopy {
 // Gives a copied table directory a new epoch whose lineage is `cut`: WAL
 // crash tails are normalized, every image, WAL, coordinate log and slot is
 // rebound, the clock restarts at the cut's successor, and the manifest is
-// written last. `files` are the table's inventory files relative to it.
-// Returns the new epoch.
+// written last with the destination directory's owner scope `owner`.
+// `files` are the table's inventory files relative to it. Returns the new epoch.
 [[nodiscard]] StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
-    const std::vector<std::filesystem::path>& files, const BackupCancel& cancelled = {});
+    const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
+    const BackupCancel& cancelled = {});
 
 } // namespace chunkdb

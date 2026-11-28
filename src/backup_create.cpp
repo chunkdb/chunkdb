@@ -22,6 +22,7 @@
 #include "migrations_records.hpp"
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "wal_replay.hpp"
 #include "shared_file_input.hpp"
 
@@ -89,6 +90,10 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     }
     const auto source_manifest = ReadDataDirManifest(config_.data_dir);
     if (!source_manifest) throw std::runtime_error("backup source catalog manifest disappeared");
+    if (!source_manifest->commit_owner && std::filesystem::symlink_status(config_.data_dir / "chunkdb.groups.owner").type() !=
+            std::filesystem::file_type::not_found) throw std::runtime_error("unclaimed canonical commit owner exists");
+    const auto owner_bytes = source_manifest->commit_owner ?
+        CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *source_manifest->commit_owner) : std::vector<std::uint8_t>{};
     // The writer lock and backup guard exclude every other backup of this
     // catalog, so staging left by earlier ones is removed before this one stages.
     RemoveOrphanedBackupStaging(config_.data_dir, source_manifest->data_dir_id);
@@ -280,6 +285,11 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         }
         migration_health_->Check();
         save("chunkdb.manifest", LoadFile(DataDirManifestPath(config_.data_dir)));
+        if (!owner_bytes.empty()) {
+            if (CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *source_manifest->commit_owner) != owner_bytes)
+                throw std::runtime_error("backup owner changed during table capture");
+            save("chunkdb.groups.owner", owner_bytes);
+        }
         (void)ReadMigrationRecords(config_.data_dir);
         if (std::filesystem::exists(config_.data_dir / kMigrationsFileName))
             save(std::string(kMigrationsFileName), LoadFile(config_.data_dir / kMigrationsFileName));
@@ -359,6 +369,8 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         result.bytes += file.size;
     }
     hook(BackupTestHook::Point::kBeforePublish);
+    if (!owner_bytes.empty() && CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *source_manifest->commit_owner) != owner_bytes)
+        throw std::runtime_error("backup owner changed before completion");
     if (stream) {
         feature_metadata.unlock();
         RemoveBackupStaging(capture);
