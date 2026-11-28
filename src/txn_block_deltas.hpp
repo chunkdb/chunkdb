@@ -76,6 +76,9 @@ class TxnBlockDeltas {
     [[nodiscard]] Promotion PreparePromotion(ChunkCoord coord, std::uint64_t snapshot_version);
     void Publish(Promotion promotion);
     [[nodiscard]] const TxnBlockRow* Read(TxnBlockKey key) const noexcept;
+    // Whole-chunk dependencies are also tracked by the session's read/write
+    // sets. Remove sparse entries only after the whole state is admitted.
+    void ForgetRows(ChunkCoord coord) noexcept;
     [[nodiscard]] const Rows& rows() const noexcept { return rows_; }
     [[nodiscard]] const Promotions& promotions() const noexcept { return promotions_; }
     [[nodiscard]] const StoreId& table_id() const noexcept { return table_id_; }

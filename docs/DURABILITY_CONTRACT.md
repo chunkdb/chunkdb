@@ -29,6 +29,8 @@ The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
+COMMIT validates and prepares rebased block edits under the chunk locks before publishing the rollback intent.
+It writes the rebased frames using the same rollback boundaries and installs the prepared edits in memory after the committed intent is published.
 
 ## Make earlier writes durable
 

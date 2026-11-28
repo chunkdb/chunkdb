@@ -1,10 +1,13 @@
 #include "txn_block_rows.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
+
+#include "chunk_store_internal.hpp"
 
 namespace chunkdb {
 namespace {
@@ -83,6 +86,9 @@ TxnBlockSnapshot& TxnBlockSnapshot::operator=(TxnBlockSnapshot&& other) {
     if (this == &other) return *this;
     row = std::move(other.row);
     version = other.version; commit_time_ms = other.commit_time_ms; written = other.written;
+    block_variable_bytes = other.block_variable_bytes;
+    chunk_variable_bytes = other.chunk_variable_bytes;
+    chunk_metadata_bytes = other.chunk_metadata_bytes;
     return *this;
 }
 
@@ -157,9 +163,6 @@ TxnBlockRow AssignTxnBlockRow(const ChunkLayout& layout, const TxnBlockRow& curr
         if (index == std::string_view::npos || given[index] != 0U)
             throw std::invalid_argument("unknown or duplicate transaction row column");
         const auto& column = layout.schema().columns[index];
-        if (layout.schema().pending && layout.schema().pending->column_id == column.id &&
-            !ValueFits(layout.schema().pending->type, assignment.value))
-            throw std::invalid_argument("transaction value does not fit the pending column type");
         SetCell(column, assignment.value, next.cells[index]); given[index] = 1U;
     }
     if (!current.present) {
@@ -168,7 +171,73 @@ TxnBlockRow AssignTxnBlockRow(const ChunkLayout& layout, const TxnBlockRow& curr
                 throw std::invalid_argument("a new transaction row must supply its REQUIRED columns");
     }
     ValidateTxnBlockRow(layout, next);
+    RequireTxnBlockPendingFits(layout, next);
     return next;
+}
+
+ColumnValue DecodeTxnBlockCell(const Column& column, const TxnBlockCell& cell) {
+    if (cell.null) return std::monostate{};
+    return IsFixedWidth(column.type.kind) ? DecodeColumnValue(column, cell.bytes.data())
+                                         : DecodeVarValue(column, cell.bytes);
+}
+
+std::optional<std::vector<ColumnValue>> DecodeTxnBlockRow(const ChunkLayout& layout, const TxnBlockRow& row) {
+    if (!row.present) return std::nullopt;
+    std::vector<ColumnValue> values;
+    values.reserve(row.cells.size());
+    for (std::size_t i = 0U; i < row.cells.size(); ++i)
+        values.push_back(DecodeTxnBlockCell(layout.schema().columns[i], row.cells[i]));
+    return values;
+}
+
+std::size_t TxnBlockVariableBytes(const ChunkLayout& layout, const TxnBlockRow& row) noexcept {
+    std::size_t bytes = 0U;
+    for (std::size_t i = 0U; i < row.cells.size(); ++i)
+        bytes += TxnBlockCellVariableBytes(layout.schema().columns[i], row, i);
+    return bytes;
+}
+
+std::size_t TxnBlockCellVariableBytes(const Column& column, const TxnBlockRow& row, std::size_t index) noexcept {
+    if (!row.present || IsFixedWidth(column.type.kind)) return 0U;
+    const auto& cell = row.cells[index];
+    return !cell.null && (column.nullable || !cell.bytes.empty()) ? kVarEntryHeaderBytes + cell.bytes.size() : 0U;
+}
+
+void RequireTxnBlockPendingFits(const ChunkLayout& layout, const TxnBlockRow& row) {
+    const auto& pending = layout.schema().pending;
+    if (!row.present || !pending || pending->check) return;
+    const auto index = layout.IndexOfId(pending->column_id);
+    const auto& column = layout.schema().columns[index];
+    const auto& cell = row.cells[index];
+    if (cell.null ? pending->not_null : !ValueFits(pending->type, DecodeTxnBlockCell(column, cell)))
+        throw std::invalid_argument(pending->not_null
+            ? "column " + column.name + " cannot be NULL while DROP NULL checks its values"
+            : "column " + column.name + " is being narrowed to " + ColumnTypeName(pending->type) +
+                ", which does not hold this value");
+}
+
+void OverlayTxnBlockRow(const ChunkLayout& layout, ChunkState& state, std::size_t index, const TxnBlockRow& row) {
+    static constexpr std::array<std::uint8_t, (kMaxFixedBitsPerBlock + 7U) / 8U> zero{};
+    SetBlockPresent(&state.presence_bitmap, index, row.present);
+    state.written = state.written || row.present;
+    for (std::size_t i = 0U; i < layout.schema().columns.size(); ++i) {
+        const auto& column = layout.schema().columns[i];
+        const auto* cell = row.present ? &row.cells[i] : nullptr;
+        const bool valid = cell != nullptr && !cell->null;
+        if (const auto* fixed = layout.FixedColumnAt(i)) {
+            WriteValueBits(state.payload.data(), fixed->values * 8U + index * fixed->width,
+                valid ? cell->bytes.data() : zero.data(), fixed->width);
+            if (fixed->validity != ChunkLayout::kNoValidity) {
+                auto& byte = state.payload[fixed->validity + index / 8U];
+                const auto mask = static_cast<std::uint8_t>(1U << (index % 8U));
+                byte = static_cast<std::uint8_t>(valid ? byte | mask : byte & ~mask);
+            }
+        } else {
+            const VarKey key{column.id, static_cast<std::uint32_t>(index)};
+            if (valid && (column.nullable || !cell->bytes.empty())) state.vars.Assign(key, cell->bytes);
+            else state.vars.Remove(key);
+        }
+    }
 }
 
 bool MatchesTxnBlockRow(const ChunkLayout& layout, std::span<const std::uint8_t> payload,

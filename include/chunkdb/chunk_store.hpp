@@ -677,6 +677,9 @@ class TransactionConflictError : public std::runtime_error {
 };
 
 class TxnHistory;
+class TxnBlockDeltas;
+class TxnBlockMemoryResource;
+class CommandEngine;
 struct TxnKeep;
 
 // A transaction's snapshot of one store: reads through it see the store as
@@ -1987,8 +1990,10 @@ class ChunkStore {
         std::uint64_t revision = 0U;
         std::uint64_t commit_time_ms = 0U;
     };
+    friend class CommandEngine;
     std::uint64_t CommitTransactionImpl(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
-        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated);
+        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
+        const TxnBlockDeltas* deltas = nullptr, TxnBlockMemoryResource* block_memory = nullptr);
     // Raises an ordinary writer's clock to its floors after recovery, durably
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();

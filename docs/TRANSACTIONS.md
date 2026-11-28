@@ -27,13 +27,18 @@ OK
 - Your first table statement chooses the snapshot and the transaction's single table.
 - Reads see that snapshot and your own pending writes.
 - Other connections see none of your changes before COMMIT.
-- COMMIT checks every chunk you read or wrote for intervening changes, except in a read-only transaction.
+- Block statements can commit changes to different blocks of the same chunk. COMMIT checks that each block you read or wrote still has the same presence and stored values as at the snapshot.
+- Chunk and area statements, and block expressions that read chunk columns, require the snapshot's producing revision for the affected chunks.
 - A successful COMMIT survives a crash in every durability mode.
 - A conflict applies none of your transaction's writes; retry the complete operation.
 
 Plain GET AREA reads chunks separately and can see a partially observed multi-chunk commit.
 Use a transaction when those chunks must share one consistent view.
 A transaction that only reads can commit while its snapshot remains valid.
+
+Block comparison uses exact stored bytes, including NaN payloads and signed zero.
+Changing a block and then restoring its exact snapshot state permits COMMIT, even after a delete and re-create.
+A whole-chunk dependency conflicts on any newer producing revision.
 
 ## Read-only transactions
 
@@ -42,7 +47,7 @@ It keeps no read set, so `--txn-max-read-chunks` does not bound it and COMMIT, l
 `--txn-max-duration-ms` and `--txn-history-bytes` bound it as any transaction.
 
 While a snapshot is open, a write copies the state of the chunk it changes and keeps the copy while an older open snapshot needs it.
-Without an open snapshot writes copy nothing.
+Without an older open snapshot writes need no history copy.
 `chunkdb_txn_history_copies_total` and `chunkdb_txn_history_copied_bytes_total` in SHOW METRICS count these copies and their bytes, bookkeeping included, and `chunkdb_txn_history_bytes` is what is kept now, each per table with a `table` label.
 A long scan beside heavy writes therefore costs memory up to `--txn-history-bytes` per table, after which the oldest transaction ends with CONFLICT reason=history_limit.
 
@@ -53,12 +58,14 @@ A long scan beside heavy writes therefore costs memory up to `--txn-history-byte
 | Duration from BEGIN | 5000 ms, `--txn-max-duration-ms` |
 | Written chunks | 1024, `--txn-max-written-chunks` |
 | Read chunks, except READ ONLY | 8192, `--txn-max-read-chunks` |
-| Private written chunks per transaction | 16777216 bytes, `--txn-max-bytes` |
-| Private written chunks across transactions | 268435456 bytes, `--txn-total-bytes` |
+| Private transaction state and block commit staging per transaction | 16777216 bytes, `--txn-max-bytes` |
+| Private transaction state and block commit staging across transactions | 268435456 bytes, `--txn-total-bytes` |
 | Earlier chunk states per table | 67108864 bytes, `--txn-history-bytes` |
 | Earlier chunk states across tables | no limit, `--txn-history-total-bytes` |
 
-Exceeding a chunk-count, area-response or write-memory limit rejects the statement and leaves the transaction open without adding its reads or writes.
+Chunk-count, area-response and transaction memory limits can refuse a statement while leaving the transaction open.
+The memory limits cover sparse block observations and edits, private whole-chunk copies, and prepared block edits and history copies during COMMIT.
+Exceeding a memory limit at COMMIT ends the transaction without applying its writes.
 SET CHUNK is checked against the written-chunk and write-memory limits before the form is decoded, by the smallest size the chunk state it writes can take.
 A form over a limit receives INVALID_ARGUMENT for that limit, even when it is also malformed.
 History pressure ends the oldest transactions with CONFLICT; past `--txn-history-total-bytes`, those of the table whose write needs room.

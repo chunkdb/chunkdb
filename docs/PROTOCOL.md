@@ -351,6 +351,9 @@ Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII by
 Every error includes `reason`; additional keys identify versions, options, publication stages, or retry delays.
 Clients classify errors by code, never diagnostic text, and preserve unknown keys.
 
+COMMIT returns `CONFLICT reason=chunk_changed` for a different stored block value or presence, or a changed producing revision for a whole-chunk dependency.
+Disjoint block changes in one chunk can commit with separate revisions. [Transaction statements](reference/TRANSACTION_STATEMENTS.md)
+
 | Retry class | Codes | Action |
 | --- | --- | --- |
 | reread | VERSION_MISMATCH, CONDITION_FAILED, SCHEMA_MISMATCH | Refresh the version or schema before retrying. |

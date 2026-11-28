@@ -1,0 +1,1 @@
+- Allow transactions to commit independent block edits in the same chunk while keeping revision checks for chunk and area operations. (#136)

@@ -20,6 +20,8 @@
 
 #include "chunkdb/chunk_columns.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/engine.hpp"
+#include "chunkdb/table_catalog.hpp"
 #include "chunk_store_internal.hpp"
 #include "txn_test_utils.hpp"
 
@@ -88,6 +90,78 @@ int RunChild(const std::string& executable, const std::vector<std::string>& args
     command = "\"" + command + "\"";
 #endif
     return ExitCodeOf(std::system(command.c_str()));
+}
+
+std::shared_ptr<chunkdb::TableCatalog> OpenSparseCatalog(const std::filesystem::path& dir, DurabilityMode mode) {
+    chunkdb::CatalogConfig config;
+    config.data_dir = dir;
+    config.default_options.durability_mode = mode;
+    config.default_options.checkpoint_update_interval = 1000U;
+    return std::make_shared<chunkdb::TableCatalog>(config);
+}
+
+int RunSparseCommitChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint, const char* value) {
+    const auto catalog = OpenSparseCatalog(dir, mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState txn;
+    chunkdb::SessionState other;
+    assert(engine.Execute(txn, "HELLO 3\r\n").starts_with("%"));
+    assert(engine.Execute(other, "HELLO 3\r\n").starts_with("%"));
+    assert(engine.Execute(other, "CREATE TABLE world (n u8, note text(16) NULL) CHUNK 4 x 4\r\n") == "+OK\r\n");
+    assert(engine.Execute(other, "SET BLOCK 0 0 IN world n = 1, note = 'old'\r\n").starts_with(":"));
+    assert(engine.Execute(txn, "BEGIN\r\n") == "+OK\r\n");
+    assert(engine.Execute(txn, "SET BLOCK 0 0 IN world n = 10, note = 'new'\r\n") == "_\r\n");
+    assert(engine.Execute(txn, "GET CHUNK 1 0 FROM world\r\n") == "_\r\n");
+    assert(engine.Execute(txn, "SET BLOCK 4 0 IN world n = 20\r\n") == "_\r\n");
+    assert(engine.Execute(other, "SET BLOCK 1 0 IN world n = 7, note = 'neighbor'\r\n").starts_with(":"));
+    {
+        const auto lease = catalog->Find("world")->Acquire();
+        lease->store().WalBarrier();
+    }
+    chunkdb::txn_test::ScopedEnv armed(failpoint, value);
+    (void)engine.Execute(txn, "COMMIT\r\n");
+    return 3;
+}
+
+void TestSparseCommitCrash(const std::string& executable) {
+    struct Case {
+        const char* failpoint;
+        const char* value;
+        bool committed;
+    };
+    const Case cases[] = {
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
+    };
+    for (const auto mode : kModes) {
+        for (const auto& item : cases) {
+            ScopedTempDir dir("chunkdb-txn-sparse-crash");
+            const auto code = RunChild(executable, {"--sparse-commit-crash-child", dir.path().string(),
+                ModeArg(mode), item.failpoint, item.value});
+            if (code != kCrashExit) {
+                std::fprintf(stderr, "sparse COMMIT child for %s exited with %d\n", item.failpoint, code);
+                assert(false);
+            }
+            const auto catalog = OpenSparseCatalog(dir.path(), mode);
+            const auto lease = catalog->Find("world")->Acquire();
+            auto& store = lease->store();
+            assert(!HasTxnIntent(store.data_dir()));
+            const auto row = store.GetBlock(0, 0);
+            const auto other = store.GetBlock(1, 0);
+            const auto whole = store.GetBlock(4, 0);
+            assert(row && std::get<std::uint64_t>((*row)[0]) == (item.committed ? 10U : 1U));
+            assert(std::get<std::string>((*row)[1]) == (item.committed ? "new" : "old"));
+            assert(other && std::get<std::uint64_t>((*other)[0]) == 7U);
+            assert(std::get<std::string>((*other)[1]) == "neighbor");
+            if (item.committed) {
+                assert(whole && std::get<std::uint64_t>((*whole)[0]) == 20U);
+                assert(store.GetChunkVersion(0, 0) == store.GetChunkVersion(1, 0));
+            } else {
+                assert(!whole);
+            }
+        }
+    }
 }
 
 // Commits A=10, B=20, C=30 with the failpoint armed; the commit never
@@ -461,6 +535,9 @@ void TestUnconditionalWholeStateCrash(const std::string& executable) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 6 && std::string(argv[1]) == "--sparse-commit-crash-child") {
+        return RunSparseCommitChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
+    }
     if (argc == 7 && std::string(argv[1]) == "--commit-crash-child") {
         return RunCommitChild(argv[2], ParseMode(argv[3]), argv[4], argv[5], std::string(argv[6]) == "staged");
     }
@@ -477,6 +554,7 @@ int main(int argc, char** argv) {
         return RunRecoveryChild(argv[2], ParseMode(argv[3]));
     }
     TestCrashAtEveryFailpoint(argv[0]);
+    TestSparseCommitCrash(argv[0]);
     TestCrashDuringRecovery(argv[0]);
     TestDimensionalMetadataCrash(argv[0]);
     TestDimensionalAutocommitMetadataCrash(argv[0]);

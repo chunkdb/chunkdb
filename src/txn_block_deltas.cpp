@@ -22,6 +22,9 @@ void CopySnapshot(TxnBlockSnapshot& destination, const TxnBlockSnapshot& source)
     destination.version = source.version;
     destination.commit_time_ms = source.commit_time_ms;
     destination.written = source.written;
+    destination.block_variable_bytes = source.block_variable_bytes;
+    destination.chunk_variable_bytes = source.chunk_variable_bytes;
+    destination.chunk_metadata_bytes = source.chunk_metadata_bytes;
 }
 const TxnBlockCurrentChunk& FindCurrent(std::span<const TxnBlockCurrentChunk> current, ChunkCoord coord) {
     const auto found = std::lower_bound(current.begin(), current.end(), coord,
@@ -164,6 +167,15 @@ const TxnBlockRow* TxnBlockDeltas::Read(TxnBlockKey key) const noexcept {
     return found->second.action == TxnBlockAction::kObserve ? &found->second.before.row : &found->second.after;
 }
 
+void TxnBlockDeltas::ForgetRows(ChunkCoord coord) noexcept {
+    auto it = rows_.lower_bound({coord, 0U});
+    if (it == rows_.end() || it->first.chunk != coord) return;
+    do {
+        it = rows_.erase(it);
+    } while (it != rows_.end() && it->first.chunk == coord);
+    if (generation_ != std::numeric_limits<std::uint64_t>::max()) ++generation_;
+}
+
 TxnBlockRebasePlan PlanTxnBlockRebase(const TxnBlockDeltas& deltas,
     const StoreId& current_table_id, const Geometry& geometry,
     std::span<const TxnBlockCurrentChunk> current, std::size_t variable_limit,
@@ -180,7 +192,8 @@ TxnBlockRebasePlan PlanTxnBlockRebase(const TxnBlockDeltas& deltas,
     for (const auto& [key, entry] : deltas.rows()) {
         const auto& chunk = FindCurrent(current, key.chunk);
         if (!MatchesTxnBlockRow(deltas.layout(), chunk.payload, chunk.presence, *chunk.vars, key.index, entry.before.row))
-            throw TransactionConflictError(TxnConflictReason::kChunkChanged, "transaction block preimage conflict");
+            throw TransactionConflictError(TxnConflictReason::kChunkChanged,
+                "a block the transaction read or wrote differs from its snapshot");
     }
     for (const auto& [coord, revision] : deltas.promotions())
         if (FindCurrent(current, coord).version != revision)

@@ -77,7 +77,7 @@ A snapshot is the table's state at that moment.
 
 | Error | When | What to do |
 | --- | --- | --- |
-| CONFLICT reason=chunk_changed | Another write changes a chunk you read or wrote. | ROLLBACK, then retry from BEGIN. |
+| CONFLICT reason=chunk_changed | A block dependency differs from the snapshot, or a whole-chunk dependency has a newer revision. | ROLLBACK, then retry from BEGIN. |
 | CONFLICT reason=table_changed | The table is altered or dropped. | ROLLBACK, refresh schema, and retry. |
 | CONFLICT reason=duration | Duration exceeds the configured limit. After the first table statement, the next statement the server runs past the limit answers it, PING and DESCRIBE too; HELLO and statements refused before they run do not. SHOW CONNECTIONS, CANCEL and KILL CONNECTION end it but return their own reply; the statement after them gets the conflict. | ROLLBACK and shorten the transaction. |
 | CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | ROLLBACK and retry promptly. |
@@ -95,7 +95,10 @@ Its SCAN CHUNKS first waits for the writes its snapshot includes to finish; CANC
 Its reads are not checked again: COMMIT and ROLLBACK only end it, and `--txn-max-read-chunks` does not apply.
 Ordinary statement errors leave the transaction open without applying the failed statement.
 CANCEL and a statement timeout stop the running statement; the transaction stays open.
-An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING read the transaction's view and count as a read of the chunk; CONDITION_FAILED also leaves the transaction open ([Expressions](EXPRESSIONS.md#in-writes)).
+An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING observe the block in the transaction's view. CONDITION_FAILED leaves the transaction open. [Expressions](EXPRESSIONS.md#in-writes)
+Block reads and writes depend on the block's original presence and exact stored values. Disjoint edits in one chunk can both commit.
+Changing a block and restoring its original presence and values, including floating-point bit patterns, passes that check.
+GET CHUNK, SET CHUNK, GET AREA, AGGREGATE, and expressions that read chunk columns make the affected chunks depend on their snapshot producing revisions. Pending block edits in those chunks remain visible to the transaction.
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](BLOCKS.md#publish) stages its message, and COMMIT publishes it in the transaction's change; a second PUBLISH is refused and leaves the transaction open, and a transaction that publishes commits even when it changes nothing.
 A conflict ends its work and writes nothing.

@@ -3,7 +3,7 @@
 This design specifies prepared physical block staging for [#136](https://github.com/chunkdb/chunkdb/issues/136).
 The implementation includes allocation-aware variable storage, prepared physical block stages and charged retained history.
 It follows [block observations and deltas](TRANSACTION_BLOCK_DELTAS.md).
-It does not allocate revisions, append WAL, publish groups or activate session block deltas.
+The single-table [COMMIT coordinator](TRANSACTIONS_DESIGN.md) supplies the producing revision and applies the prepared stage after the durable decision.
 
 ## Existing storage constraint
 
@@ -197,17 +197,17 @@ When a chunk has no variable changes but history is required, an identical charg
 The history metadata copy is charged by its real request and has no borrowed standard-vector capacity or hidden control-block estimate.
 The block stage preserves the live immutable metadata owner except for the existing first-write default initialization rule.
 
-The eventual runtime coordinator instead performs sparse validation, reserves the producing revision and then reads `OpenCount` in the existing sequentially consistent order before any in-place edit.
+The runtime coordinator performs sparse validation and reserves the producing revision before calling the stage's commit preparation.
+Commit preparation then reads `OpenCount` in the existing sequentially consistent order before any in-place edit.
 If that count is nonzero, it prepares the complete charged before-state and node while all original chunk locks are still held.
 If it is zero, snapshots that registered before the revision reservation would have been visible, and snapshots registering afterward have a snapshot revision at or above the reserved tag.
 Their completed-publication fence and the held chunk locks prevent reading half an applied group.
-Only that real revision/open-count protocol may authorize the no-history state; there is no caller-supplied boolean that bypasses history preparation.
-The coordinator exposes an internal admission token tied to the reserved tag and original locked owners, rather than a generic optional callback or skip flag.
+The stage takes the reserved revision and the locked owners through its private COMMIT entry point and samples the count itself.
 Snapshot-free fixed-row commits then need no whole fixed or variable before-state copies, while variable growth still receives complete charged staging.
 If that admission fails, no physical edit or group publication has occurred.
 The stage cannot report readiness merely because a snapshot count sampled before revision allocation was zero.
 
-The future coordinator supplies the reserved producing tag after preparation and rechecks the established snapshot registration ordering before application.
+The stage binds the reserved producing tag to the prepared edits and checks that their locked owners still match.
 History reservation and account ownership remain available through every failure that can require the before-state.
 Successful history publication transfers the retained owner and its charge without allocation.
 Expiration or eviction destroys that retained owner and returns its charge exactly once.
@@ -232,5 +232,5 @@ The representation is allocator-aware mutable `ChunkVars`, a const-reference all
 The exact old `Encode()` type cannot be kept safely, so the C++ API consequence is reported to core PR review without a misleading compatibility cache.
 New primary storage leaves transaction accounting only after irreversible publication establishes its existing regular-storage owner.
 Retained history transfers continuously to the existing table history-byte policy and releases its transaction counter references.
-Unconditional full history preparation is limited to the standalone foundation; runtime activation requires the revision-aware admission protocol described above.
-The allocator milestone does not expose physical application or authorize a runtime grouped writer.
+Standalone staging prepares history unconditionally for callers exercising apply and undo.
+Runtime COMMIT applies its prepared sparse edits only after the existing transaction intent reaches its commit point.

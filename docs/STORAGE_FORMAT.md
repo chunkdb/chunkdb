@@ -597,6 +597,7 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 Before mutation, writers establish a durable baseline and publish the rollback intent.
 After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
 Every changed transaction chunk uses the same revision and commit time.
+For rebased block writes, existing SPAN, VAR_PUT and VAR_DEL records describe the changes from the locked current chunk. First-write chunk columns use the existing chunk-column record.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.
 Overlapping rollback decisions for one coordinate must agree on the committed cut; conflicting cuts refuse recovery before mutation.
