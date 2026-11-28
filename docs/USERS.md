@@ -62,7 +62,7 @@ GRANT and REVOKE wait for a running DROP TABLE or RENAME TO, so each applies bef
 MONITOR, BACKUP and REPLICATION are server rights, granted with `ON *`, for example `GRANT MONITOR ON * TO metrics`.
 They give no table rights and no user management.
 MONITOR reads server status: SHOW METRICS, SHOW STATUS, SHOW CONNECTIONS of every user, SHOW TABLE STATS and SHOW SLOTS on every table, and WATCH CATALOG.
-BACKUP runs BACKUP TO, and RESTORE TABLE under a name the user has ADMIN on; the backup may hold any table, and the restored table falls under the grants that match its new name.
+BACKUP permits BACKUP TO and BACKUP STREAM. It also permits RESTORE TABLE under a name the user has ADMIN on. A backup may hold any table, and the restored table falls under the grants that match its new name.
 REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and creates follower tables with CREATE TABLE ... WITH follower, together with the right CREATE TABLE needs.
 
 | Statement | Required right |
@@ -88,7 +88,7 @@ REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and 
 | ACK | An open slot watch |
 | PING | None |
 | User management, SHOW USERS, GRANT, REVOKE | MANAGES USERS |
-| BACKUP TO | BACKUP, or MANAGES USERS |
+| BACKUP TO, BACKUP STREAM | BACKUP, or MANAGES USERS |
 | RESTORE TABLE | MANAGES USERS, ADMIN on all tables, or BACKUP and ADMIN on the new name |
 | MIGRATE | The inner statement's rights |
 
