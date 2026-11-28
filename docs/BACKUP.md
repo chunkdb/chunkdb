@@ -106,6 +106,8 @@ Its other table features must match the destination except for `commit_groups`, 
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
 SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE removes the replaced data now under the other name.
 A consumer of `world` then sees the restored epoch and resumes by its [lineage](CHANGE_FEED.md) or receives resync.
+After the swap, `world` reports each unchanged chunk at a version above every version it gave before, so an IF VERSION write with a version read before the swap is refused; read the chunk again first.
+SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 See [Tables](reference/TABLES.md) for SWAP TABLES.
 
 ## 5. Restore one table offline
@@ -124,6 +126,7 @@ After a crash before publication, the destination has no restored table, and you
 After a crash during or after publication, the destination may contain the complete restored table.
 Users, grants and migration records of the backup are not restored; the table falls under the grants that match its name.
 Opening the data directory opens each of its tables, so a table that does not open, such as one with a damaged chunk, stops the restore; quarantine that chunk first.
+Primary tables with `expire_column` start expiry sweeps when the writer server starts after the offline restore.
 
 `--area cx0 cy0 TO cx1 cy1` restores only the chunks in that range, with a third coordinate on each side for a three-dimensional table.
 The restored table has no data, tombstones or other chunk identities outside the area.

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <iterator>
 #include <set>
 #include <fstream>
@@ -432,6 +433,8 @@ TableRestoreResult RestoreTableOffline(const std::filesystem::path& data_dir, co
     const bool absent = status.type() == std::filesystem::file_type::not_found;
     const bool empty = std::filesystem::is_directory(status) && std::filesystem::is_empty(data_dir);
     CatalogConfig config;
+    // Offline restore must not expire blocks while it has the catalog open.
+    config.expiry_interval = std::chrono::milliseconds::zero();
     if (!absent && !empty) {
         config.data_dir = data_dir;
         TableCatalog catalog(config);

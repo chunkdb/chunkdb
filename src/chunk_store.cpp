@@ -4,7 +4,6 @@
 
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
-#include "chunk_vars_storage.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "eviction.hpp"
 #include "process_lock.hpp"
@@ -13,6 +12,7 @@
 #include "store_manifest.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "backup.hpp"
+#include "durability_io.hpp"
 #include "txn_history.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
@@ -37,7 +38,6 @@
 #include <vector>
 
 #include "chunkdb/bit_codec.hpp"
-#include "chunkdb/chunk_columns.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
@@ -230,10 +230,57 @@ std::uint64_t CurrentProcessIdValue() {
 #endif
 }
 
+#ifdef CHUNKDB_FAILPOINTS
+namespace {
+std::atomic<std::uint64_t (*)()> unix_millis_clock_for_tests{nullptr};
+}  // namespace
+
+void SetUnixMillisClockForTests(std::uint64_t (*clock)()) noexcept {
+    unix_millis_clock_for_tests.store(clock, std::memory_order_release);
+}
+#endif
+
 std::uint64_t UnixMillisNow() {
+#ifdef CHUNKDB_FAILPOINTS
+    if (auto* clock = unix_millis_clock_for_tests.load(std::memory_order_acquire)) return clock();
+#endif
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+std::vector<bool> VarChangedBlocks(const ChunkVars& before, const VarUpdate& update, std::size_t blocks) {
+    if (update.replace) return VarChangedBlocks(before, *update.replace, blocks);
+    std::vector<bool> changed(blocks, false);
+    for (const auto& change : update.changes) {
+        const auto current = before.Find(change.key);
+        const bool same = change.value ? current && std::equal(current->begin(), current->end(),
+                                                               change.value->begin(), change.value->end())
+                                       : !current;
+        if (!same && change.key.block_index < blocks) changed[change.key.block_index] = true;
+    }
+    return changed;
+}
+
+std::vector<bool> VarChangedBlocks(const ChunkVars& before, const ChunkVars& after, std::size_t blocks) {
+    std::vector<bool> changed(blocks, false);
+    const auto mark = [&](const VarKey& key) {
+        if (key.block_index < blocks) changed[key.block_index] = true;
+    };
+    auto left = before.begin();
+    auto right = after.begin();
+    while (left != before.end() || right != after.end()) {
+        if (right == after.end() || (left != before.end() && (*left).key < (*right).key)) {
+            mark((*left++).key);
+        } else if (left == before.end() || (*right).key < (*left).key) {
+            mark((*right++).key);
+        } else {
+            const auto a = *left++;
+            const auto b = *right++;
+            if (!std::equal(a.value.begin(), a.value.end(), b.value.begin(), b.value.end())) mark(a.key);
+        }
+    }
+    return changed;
 }
 
 std::int64_t FloorDiv(std::int64_t value, std::int64_t divisor) {
@@ -385,12 +432,15 @@ ChunkStore::ChunkStore(StoreConfig config)
           config.resources != nullptr
               ? std::move(config.resources)
               : std::make_shared<StoreResources>(
-                    config.max_loaded_chunks, config.max_open_wal_streams, config.maintenance_workers)),
+                    config.max_loaded_chunks, config.max_open_wal_streams, config.maintenance_workers,
+                    config.byte_limits)),
       acquire_process_lock_(config.acquire_process_lock),
       initial_version_floor_(config.initial_version_floor),
       background_maintenance_(config.background_maintenance),
       background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit) {
     RequireValidQueryLimits(query_limits_);
+    if (access_mode_ == AccessMode::kReadWrite)
+        durability_sync_state_ = std::make_unique<DurabilitySyncState>(durability_poisoned_);
     write_producers_ = std::make_shared<FeedProducerRegistry>();
     if (data_dir_.empty()) {
         throw std::invalid_argument("data_dir must not be empty");
@@ -413,7 +463,8 @@ ChunkStore::ChunkStore(StoreConfig config)
     if (config.txn_history_bytes == 0) {
         throw std::invalid_argument("txn_history_bytes must be > 0");
     }
-    txn_history_ = std::make_shared<TxnHistory>(config.txn_history_bytes);
+    txn_history_ = std::make_shared<TxnHistory>(config.txn_history_bytes, resources_->txn_history_budget());
+    live_chunk_instances_->cache_bytes = resources_->cache_bytes_;
 
 
     const auto recovery_start = std::chrono::steady_clock::now();
@@ -519,7 +570,13 @@ ChunkStore::ChunkStore(StoreConfig config)
         RecoverConditionalRollbackIntents();
         RecoverTransactionIntents();
         InitializeCoordinateIndex();
-        StartFollowerClock();
+        // Recover the primary's exact position on a follower. Ordinary tables
+        // raise their clocks to the local floors after recovering all revisions.
+        if (follower()) {
+            StartFollowerClock();
+        } else {
+            RaiseVersionClockToFloor();
+        }
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval);
     } catch (...) {
@@ -562,7 +619,7 @@ ChunkStore::ChunkStore(StoreConfig config)
 
     owner_admission_.reset();
     resources_->RegisterStore(this);
-    if (background_maintenance_ && access_mode_ != AccessMode::kReadOnly) {
+    if ((background_maintenance_ || resources_->max_cache_bytes() != 0U) && access_mode_ != AccessMode::kReadOnly) {
         try {
             StartMaintenanceThread();
         } catch (...) {
@@ -620,6 +677,7 @@ void ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
     store_id_ = manifest->store_id;
     lineage_ = manifest->lineage;
     follower_base_ = manifest->follower;
+    name_floor_ = follower() ? 0U : manifest->name_floor;
     features_ = manifest->features;
 }
 
@@ -666,6 +724,7 @@ void ChunkStore::RequireStoreStillOnDisk() const {
 }
 
 ChunkStore::~ChunkStore() {
+    maintenance_stop_.store(true, std::memory_order_release);
     if (feed_slots_) feed_slots_->Stop();
     // First, so no eviction pass of another store works on this one while it
     // shuts down. Its chunks leave the shared cache with it.
@@ -678,6 +737,7 @@ ChunkStore::~ChunkStore() {
     // instead of when the chunks are destroyed.
     CloseAllWalStreams();
     resources_->ForgetWalStreams(this);
+    CloseSnapshotGeneration();
     {
         std::lock_guard lock(unsynced_mutex_);
         if (unsynced_handover_ != nullptr) {
@@ -685,9 +745,9 @@ ChunkStore::~ChunkStore() {
             unsynced_handover_->dirs = std::move(unsynced_dirs_);
             unsynced_handover_->swept_dirs = std::move(unsynced_swept_dirs_);
             unsynced_handover_->overflow = unsynced_overflow_;
+            unsynced_handover_->durability_failed_on_close = durability_poisoned_.load(std::memory_order_acquire);
         }
     }
-    CloseSnapshotGeneration();
     snapshot_generation_mapping_.reset();
     ReleaseProcessLock();
 }
@@ -730,11 +790,7 @@ std::uint64_t ChunkStore::LoadedChunkBytes() const {
                 chunk = it->second;
             }
             auto lock = LockStatementChunkShared(chunk->mutex);
-            bytes += sizeof(RegularChunk) + chunk->payload.capacity() + chunk->presence_bitmap.capacity() +
-                detail::ChunkVarsStorageAccess::BufferAllocationBytes(chunk->vars) +
-                chunk->wal_batch.capacity() + chunk->scratch_before.capacity();
-            if (chunk->chunk_columns)
-                bytes += sizeof(ChunkColumnState) + chunk->chunk_columns->bytes.capacity();
+            bytes += ChunkCacheAllocationBytes(*chunk);
         }
     }
     return bytes;

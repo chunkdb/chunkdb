@@ -14,6 +14,7 @@
 #include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "chunkdb/bit_codec.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
@@ -44,6 +45,12 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         var_update.empty() && !metadata_changed && (!force_write || chunk->written) && message == nullptr) {
         return false;
     }
+    std::optional<std::uint64_t> stamped_time;
+    if (!geometry_.layout().commit_time_columns().empty()) [[unlikely]] {
+        stamped_time = NextCommitTimeMs(*chunk);
+        geometry_.layout().StampCommitTime(chunk->payload, chunk->presence_bitmap, new_presence,
+            VarChangedBlocks(chunk->vars, var_update, geometry_.layout().block_count()), *stamped_time, &new_payload);
+    }
     RequireVarWrite(chunk->vars, var_update, chunk_columns ? chunk_columns->variable_bytes : 0U,
         chunk->written && chunk->chunk_columns ? chunk->chunk_columns->variable_bytes : 0U);
     RequirePendingFits(new_payload, new_presence);
@@ -68,6 +75,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // WAL can be gone after a power loss, leaving an intent that cannot be
     // applied. A relaxed write, or a process that crashed, may also have
     // left the image this frame's value records apply over without a sync.
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false);
 
     // Reserve the version token before anything about this mutation can become
@@ -80,7 +88,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     feed.Before(chunk_coord, chunk->payload, chunk->presence_bitmap, chunk->vars, chunk->chunk_columns.get(), chunk->written);
     const std::uint64_t reserved_version = NextChunkVersion();
     feed.Version(reserved_version);
-    const std::uint64_t commit_time_ms = NextCommitTimeMs(*chunk);
+    const std::uint64_t commit_time_ms = stamped_time ? *stamped_time : NextCommitTimeMs(*chunk);
     // The state this write replaces, while a transaction is open.
     TxnKeep keep =
         PrepareTxnKeepLocked(chunk_coord, *chunk, reserved_version, supplied_chunk_columns, /*whole_chunk=*/true);
@@ -94,6 +102,10 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     const auto saved_pending_updates = chunk->pending_updates;
     const auto saved_wal_bytes = chunk->wal_bytes;
     const auto saved_pending_wal_flush_updates = chunk->pending_wal_flush_updates;
+    const WriteOutcomeUnknownError unknown_outcome(
+        "the conditional write may or may not be applied: its commit record could not be made durable"
+        "; the store is fail-closed until RECOVER TABLE or a restart",
+        WriteOutcomeUnknownError::Stage::kConditionalCommitSync);
     SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);
     std::filesystem::path rollback_intent_path;
     try {
@@ -180,6 +192,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         chunk->wal_bytes = saved_wal_bytes;
         chunk->pending_wal_flush_updates = saved_pending_wal_flush_updates;
         try {
+            ThrowIfDurabilityPoisoned();
             // Synced in every mode before the intent goes: once it is gone,
             // nothing else would cut the rejected frame off after a crash.
             TruncateWalTail(chunk_coord, chunk, committed_wal_size, /*force_sync=*/true);
@@ -240,6 +253,9 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     std::vector<std::uint8_t>().swap(previous_payload);
     std::vector<std::uint8_t>().swap(previous_presence);
     feed.Commit();
+    if (!commit_record_durable) {
+        throw unknown_outcome;
+    }
     // Past the commit point a failed warning must not turn the committed
     // mutation into a command error. Called inside a handler: names the
     // exception being handled.
@@ -261,42 +277,11 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     try {
         ClearCommittedConditionalIntent(rollback_intent_path);
     } catch (...) {
-        if (!commit_record_durable) {
-            // The CKRC replace was visible but its first directory sync did
-            // not complete. A successful sync now makes either the retained
-            // CKRC or its already-visible unlink durable; both recover as
-            // committed. Never enter the rollback path after CKRC is visible.
-            try {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CONDITIONAL_COMMIT_RETRY_SYNC_FAIL_ONCE")) {
-                    throw std::runtime_error("injected commit intent retry sync failure");
-                }
-                SyncDirectoryPath(rollback_intent_path.parent_path());
-                commit_record_durable = true;
-            } catch (const std::exception& completion_error) {
-                const std::string reason =
-                    "visible commit intent could not be made durable after "
-                    "cleanup failure on chunk (" +
-                    std::to_string(chunk_coord.x) + "," +
-                    std::to_string(chunk_coord.y) + "): " +
-                    completion_error.what();
-                PoisonDurability(reason);
-                // Past the commit point: the write is applied in memory and
-                // a restart may keep it or not, so the error must not read
-                // as "not applied".
-                throw WriteOutcomeUnknownError(
-                    "the conditional write on chunk (" + std::to_string(chunk_coord.x) + "," +
-                    std::to_string(chunk_coord.y) +
-                    ") may or may not be applied: its commit record could not be made durable (" +
-                    completion_error.what() + "); the store is fail-closed until RECOVER TABLE or a restart",
-                    WriteOutcomeUnknownError::Stage::kConditionalCommitSync);
-            }
-        }
         // The mutation is committed. CKRC is safe if retained: startup removes
         // it without truncating any WAL bytes. If the unlink survives, normal
         // replay reaches the same committed state.
         log_committed("conditional mutation committed but intent cleanup was incomplete");
     }
-    (void)commit_record_durable;
 
     try {
         MaybeCheckpointChunk(chunk_coord, chunk);
@@ -372,8 +357,8 @@ ChunkMutationResult ChunkStore::CasChunkStateBytes(
     auto lock = LockStatementChunk(regular_chunk->mutex);
     AwaitStatementChunkFilesLocked(lock, *regular_chunk);
 
-    if (regular_chunk->version != expected_version) {
-        return ChunkMutationResult{.ok = false, .version = regular_chunk->version};
+    if (ReportedVersion(regular_chunk->version) != expected_version) {
+        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
     }
     RequirePendingNotNullKept(regular_chunk->vars, new_presence);
     auto var_update = VarUpdateForState(regular_chunk->vars, new_presence);
@@ -384,7 +369,7 @@ ChunkMutationResult ChunkStore::CasChunkStateBytes(
         std::move(new_payload),
         std::move(new_presence),
         std::move(var_update));
-    return ChunkMutationResult{.ok = true, .version = regular_chunk->version};
+    return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
 }
 
 ChunkMutationResult ChunkStore::ApplyChunkBatch(
@@ -427,8 +412,8 @@ ChunkMutationResult ChunkStore::ApplyChunkBatch(
     auto lock = LockStatementChunk(regular_chunk->mutex);
     AwaitStatementChunkFilesLocked(lock, *regular_chunk);
 
-    if (has_expected_version && regular_chunk->version != expected_version) {
-        return ChunkMutationResult{.ok = false, .version = regular_chunk->version};
+    if (has_expected_version && ReportedVersion(regular_chunk->version) != expected_version) {
+        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
     }
 
     auto new_payload = regular_chunk->payload;
@@ -444,7 +429,7 @@ ChunkMutationResult ChunkStore::ApplyChunkBatch(
     // A table of bit strings has no text or bytes columns.
     (void)ApplyFullChunkStateLocked(
         chunk_coord, regular_chunk, std::move(new_payload), std::move(new_presence), VarUpdate{});
-    return ChunkMutationResult{.ok = true, .version = regular_chunk->version};
+    return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
 }
 
 ChunkState ChunkStore::ReadChunkState(std::int64_t chunk_x, std::int64_t chunk_y) {
@@ -456,7 +441,7 @@ ChunkState ChunkStore::ReadChunkState(const ChunkCoord& chunk_coord) {
     const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
     auto lock = LockStatementChunkShared(regular_chunk->mutex);
     return ChunkState{
-        .version = regular_chunk->version,
+        .version = ReportedVersion(regular_chunk->version),
         .payload = regular_chunk->payload,
         .presence_bitmap = regular_chunk->presence_bitmap,
         .vars = regular_chunk->vars,
@@ -504,11 +489,11 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
     const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
     auto lock = LockStatementChunk(regular_chunk->mutex);
     AwaitStatementChunkFilesLocked(lock, *regular_chunk);
-    if (expected_version.has_value() && regular_chunk->version != *expected_version) {
-        return ChunkMutationResult{.ok = false, .version = regular_chunk->version};
+    if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
+        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
     }
     if (if_absent && ChunkPopulated(geometry_, regular_chunk->presence_bitmap, regular_chunk->chunk_columns.get()))
-        return ChunkMutationResult{.ok = false, .version = regular_chunk->version};
+        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
     if (!state.chunk_columns && !regular_chunk->written && geometry_.chunk_columns_require_initialization())
         throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
     if (!state.chunk_columns) state.chunk_columns = geometry_.default_chunk_columns();
@@ -528,7 +513,7 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
             std::move(state.payload),
             std::move(state.presence_bitmap),
             std::move(var_update), std::move(state.chunk_columns), true);
-        return ChunkMutationResult{.ok = true, .version = regular_chunk->version};
+        return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
     }
     const std::uint64_t version = ApplyChunkStateLocked(
         chunk_coord,
@@ -536,7 +521,7 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
         std::move(state.payload),
         std::move(state.presence_bitmap),
         std::move(var_update), std::move(state.chunk_columns), /*force_write=*/true);
-    return ChunkMutationResult{.ok = true, .version = version};
+    return ChunkMutationResult{.ok = true, .version = ReportedVersion(version)};
 }
 
 ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
@@ -549,10 +534,10 @@ ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
     auto lock = LockStatementChunk(chunk->mutex);
     // The conditional path syncs the WAL and publishes an intent naming it.
     AwaitStatementChunkFilesLocked(lock, *chunk);
-    if (expected_version && chunk->version != *expected_version)
-        return {.ok = false, .version = chunk->version};
+    if (expected_version && ReportedVersion(chunk->version) != *expected_version)
+        return {.ok = false, .version = ReportedVersion(chunk->version)};
     if (if_absent && ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
-        return {.ok = false, .version = chunk->version};
+        return {.ok = false, .version = ReportedVersion(chunk->version)};
     ChunkState next{.version = chunk->version, .payload = chunk->payload,
         .presence_bitmap = chunk->presence_bitmap, .vars = chunk->vars, .written = chunk->written,
         .commit_time_ms = chunk->commit_time_ms, .chunk_columns = chunk->chunk_columns};
@@ -564,7 +549,7 @@ ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
     if (next.vars.Encode() != chunk->vars.Encode()) variables.replace = std::move(next.vars);
     (void)ApplyFullChunkStateLocked(coord, chunk, std::move(next.payload), std::move(next.presence_bitmap),
         std::move(variables), std::move(next.chunk_columns), true);
-    return {.ok = true, .version = chunk->version};
+    return {.ok = true, .version = ReportedVersion(chunk->version)};
 }
 
 }  // namespace chunkdb

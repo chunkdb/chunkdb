@@ -111,7 +111,8 @@ std::optional<ChunkStore::ChunkFileDamage> ChunkStore::CheckChunkFiles(const Chu
     loaded.reset();
     std::size_t removed = 0U;
     std::vector<LargeChunkCoord> maybe_empty;
-    (void)TryEvictCandidate({geometry_.ChunkToLarge(coord), coord, 0U}, false, &removed, &maybe_empty);
+    (void)TryEvictCandidate({geometry_.ChunkToLarge(coord), coord, 0U},
+        /*respect_recency=*/false, /*background=*/false, &removed, &maybe_empty);
     FinishEvictedChunks(removed, std::move(maybe_empty));
     if (stopped) std::rethrow_exception(stopped);
     return found;

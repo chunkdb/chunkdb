@@ -118,6 +118,17 @@ struct CatalogConfig {
     std::size_t feed_buffer_bytes = kDefaultFeedBufferBytes;
     std::chrono::milliseconds feed_linger{30000};
     QueryLimits query_limits{};
+    // How often primary tables with an expire_column start an expiry sweep; zero
+    // starts none (tests run them through ExpiryTestAccess).
+    std::chrono::milliseconds expiry_interval{1000};
+    // Shared by all tables (StoreResources); zero turns a limit off.
+    ServerByteLimits byte_limits{};
+    // A writer refuses data writes with DISK_FULL while the file system of
+    // the data directory has fewer bytes available; zero turns it off.
+    std::uint64_t min_free_disk_bytes = 0U;
+    // How often a writer samples the free space and the files of tables
+    // with a max_disk_bytes option.
+    std::chrono::milliseconds disk_check_interval{1000};
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -137,10 +148,18 @@ struct TableOptionsUpdate {
     std::optional<std::size_t> var_max_chunk_bytes;
     std::optional<std::size_t> feed_buffer_bytes;
     std::optional<std::size_t> slot_max_bytes;
+    // The expire_column by id (0 for none), or by name (empty for none),
+    // which ApplyTo looks up in its schema.
+    std::optional<std::uint32_t> expire_column;
+    std::optional<std::string> expire_column_name;
+    // Zero removes the limit.
+    std::optional<std::size_t> max_disk_bytes{};
 
     // Every field set from `options`.
     [[nodiscard]] static TableOptionsUpdate From(const TableOptions& options);
-    [[nodiscard]] TableOptions ApplyTo(TableOptions options) const;
+    // Throws std::invalid_argument for an expire_column name that is not a
+    // u64 column of `schema`, or with no schema.
+    [[nodiscard]] TableOptions ApplyTo(TableOptions options, const TableSchema* schema = nullptr) const;
     [[nodiscard]] bool empty() const noexcept;
 };
 
@@ -224,17 +243,6 @@ struct TableRestoreResult {
     // With an area: its chunks, and the revisions of the commits it splits.
     std::uint64_t chunks = 0;
     std::vector<std::uint64_t> split_revisions{};
-};
-
-// A table that refuses its commands until TableCatalog::RecoverTable or a
-// restart recovers it: after a failure that left it out of service, or while
-// its store is fail-closed after a durability failure or its feed cleanup
-// failed.
-struct TableFence {
-    std::string table;
-    std::string reason;
-    // What it served last; std::nullopt when it never served.
-    std::optional<TableInfo> info;
 };
 
 // One table of a catalog. A connection keeps a shared_ptr<Table> for the
@@ -322,7 +330,18 @@ class Table : public std::enable_shared_from_this<Table> {
     void AdvanceFeedSlot(std::string_view name, FeedPosition position);
     [[nodiscard]] FeedArchiveReader ReadFeedArchive(FeedPosition after);
 
+    // Local expiry status for a primary table with an expire_column.
+    struct ExpiryStatus {
+        // Time since the start of the last completed sweep, or since expiry
+        // started on the table before one completed.
+        std::uint64_t lag_ms = 0U;
+        std::uint64_t expired_blocks = 0U;
+        std::uint64_t failed_passes = 0U;
+    };
+    [[nodiscard]] std::optional<ExpiryStatus> Expiry(std::uint64_t now_ms) const;
+
   private:
+    friend struct ExpiryTestAccess;
     friend class SlotWatch;
     friend class TableCatalog;
     friend struct FeedSlotTestAccess;
@@ -404,6 +423,16 @@ class Table : public std::enable_shared_from_this<Table> {
     void StopFeedLingerTimer();
     void StartFeedLingerTimer();
     [[nodiscard]] bool ExpireFeedLinger(std::stop_token cancelled);
+    // Expiry passes run on `pool` (table_expiry.cpp). RequestExpiry starts a
+    // sweep unless one runs or, without `now`, the last one ended less than
+    // `interval` ago. Only a primary table with an expire_column can start a
+    // sweep; StopExpiry returns once no pass runs or can run.
+    struct ExpiryJob;
+    [[nodiscard]] bool ExpiryEnabled() const;
+    void RequestExpiry(const std::shared_ptr<MaintenancePool>& pool, std::chrono::milliseconds interval, bool now = false);
+    void StopExpiry() noexcept;
+    // Publishes the reopened table's options under mutex_ after leases drain.
+    void SetOptionsLocked(const TableOptions& options);
     void QuarantineFeedLinger(const std::exception& error, std::shared_ptr<ChunkStore> store, bool admitted) noexcept;
     // Why a table in its catalog refuses commands; nullptr when it does not.
     [[nodiscard]] const char* FenceReason() const;
@@ -427,6 +456,12 @@ class Table : public std::enable_shared_from_this<Table> {
     std::optional<std::chrono::steady_clock::time_point> feed_linger_deadline_;
     std::jthread feed_linger_timer_;
     std::atomic<bool> feed_timer_finished_{true};
+    // Guards the expiry members; never held while a pass runs.
+    std::mutex expiry_mutex_;
+    bool expiry_stopped_ = false;
+    std::shared_ptr<ExpiryJob> expiry_;
+    std::shared_ptr<MaintenancePool> expiry_pool_;
+    std::shared_ptr<MaintenanceTask> expiry_task_;
     std::atomic<bool> feed_cleanup_failed_{false};
     // Why watches of a table that left service end, when not dropped: a static
     // text, set before the exclusive section that ends them.
@@ -451,6 +486,12 @@ class Table : public std::enable_shared_from_this<Table> {
     // Written only while state_ is kBusy and no lease is active.
     std::shared_ptr<ChunkStore> store_;
     TableOptions options_;
+    // Changes to expire_column reset these under mutex_ with no leases active.
+    // A sweep updates its counters and frontier while holding a lease.
+    std::uint64_t expiry_generation_ = 0U;
+    std::atomic<std::uint64_t> expiry_frontier_ms_{0U};
+    std::atomic<std::uint64_t> expired_blocks_{0U};
+    std::atomic<std::uint64_t> expiry_failed_passes_{0U};
     // Protected with options_ by mutex_.
     std::size_t slot_max_bytes_ = kDefaultSlotMaxBytes;
     std::shared_ptr<ChangeFeed> feed_;
@@ -459,6 +500,24 @@ class Table : public std::enable_shared_from_this<Table> {
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;
+    // What the catalog's last disk sample found for the max_disk_bytes
+    // option (TableCatalog::SampleDisk).
+    std::atomic<bool> disk_limit_reached_{false};
+    std::atomic<std::uint64_t> disk_used_bytes_{0U};
+    std::atomic<std::uint64_t> disk_limit_bytes_{0U};
+};
+
+// A table that refuses its commands until TableCatalog::RecoverTable or a
+// restart recovers it: after a failure that left it out of service, or while
+// its store is fail-closed after a durability failure or its feed cleanup
+// failed.
+struct TableFence {
+    std::string table;
+    std::string reason;
+    // What it served last; std::nullopt when it never served.
+    std::optional<TableInfo> info;
+    // Requested only by metrics, for a table outside the serving catalog.
+    std::optional<Table::ExpiryStatus> expiry{};
 };
 
 struct CatalogTxnSnapshot {
@@ -483,6 +542,7 @@ struct CatalogTxnLease {
 // all of them.
 class TableCatalog {
     friend struct CatalogTxnTestAccess;
+    friend struct ExpiryTestAccess;
   public:
     // Opens (a writer creates when new) the data directory and every table
     // in it; a writer that finds no table creates `default`.
@@ -530,8 +590,9 @@ class TableCatalog {
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
     // Fenced tables, sorted by name: those out of service, which Find does
-    // not return, and those it returns that refuse changes.
-    [[nodiscard]] std::vector<TableFence> Fences() const;
+    // not return, and those it returns that refuse changes. With a time,
+    // include expiry status for tables out of service that had expiry.
+    [[nodiscard]] std::vector<TableFence> Fences(std::optional<std::uint64_t> expiry_now_ms = std::nullopt) const;
     [[nodiscard]] std::optional<TableFence> Fence(std::string_view name) const;
     // Runs for one fenced table what opening the catalog runs for each table,
     // while other tables keep serving: waits for the commands running on it
@@ -660,7 +721,27 @@ class TableCatalog {
     void SwapTables(std::string_view first, std::string_view second, std::stop_token cancelled = {});
     void SetBackupHookForTests(BackupTestHook* hook) noexcept { backup_hook_.store(hook, std::memory_order_release); }
 
+    // Throws DiskFullError while the data directory's file system has fewer
+    // than min_free_disk_bytes available, or while `table`, when given, has
+    // reached its max_disk_bytes option, as the last disk sample found. A
+    // single atomic load while neither holds for any table.
+    void RequireDiskRoom(const Table* table = nullptr) const {
+        if (disk_refusals_.load(std::memory_order_relaxed) != 0U) [[unlikely]] RefuseDiskWrite(table);
+    }
+    // Samples free space and the files of tables with max_disk_bytes now; a
+    // writer also does so every disk_check_interval.
+    void SampleDisk();
+    // Replaces the free-space query of later samples; std::nullopt reads as
+    // a failed query.
+    void SetDiskSpaceProbeForTests(
+        std::function<std::optional<std::uint64_t>(const std::filesystem::path&)> probe);
+
   private:
+    // RequireDiskRoom once some refusal holds.
+    void RefuseDiskWrite(const Table* table) const;
+    // Asks the sampler for a sample now, after a change of max_disk_bytes.
+    void WakeDiskSampler();
+    void RunDiskSampler(std::stop_token stop);
     [[nodiscard]] std::filesystem::path TablesDir() const;
     [[nodiscard]] BackupResult CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
         const BackupStreamRequest* stream);
@@ -671,6 +752,11 @@ class TableCatalog {
     void OpenDataDirManifest();
     // Raises the data directory's version floor (chunkdb.manifest) durably.
     void RaiseVersionFloor(std::uint64_t floor);
+    // Records the version floor as the name floor of the ordinary table in `dir`
+    // (ChunkStore::ReportedVersion) durably, when it is higher, before the
+    // table takes a name another table may have held. On failure, uncertain
+    // records whether the replacement became visible without a confirmed sync.
+    void RecordNameFloor(const std::filesystem::path& dir, bool* uncertain = nullptr);
     // Cleans interrupted operations, optionally for one table, and preserves
     // staging directories registered by running restores and migrations.
     void RemoveInterruptedOperations(std::string_view table = {});
@@ -785,6 +871,29 @@ class TableCatalog {
     // Out of service until RecoverTable; disjoint from tables_, which
     // tables_mutex_ guards with it.
     std::map<std::string, Fenced, std::less<>> fenced_;
+
+    // Every expiry_interval, requests an expiry sweep of each served table
+    // (table_expiry.cpp).
+    void StartExpiryTicker();
+    void StopExpiryTicker() noexcept;
+    std::mutex expiry_ticker_mutex_;
+    std::condition_variable_any expiry_ticker_cv_;
+    std::jthread expiry_ticker_;
+
+    // The free-disk floor and max_disk_bytes, as SampleDisk last found them.
+    // disk_refusals_ counts what refuses writes: the floor and each table at
+    // its limit. Written by SampleDisk under disk_sample_mutex_.
+    std::atomic<std::uint32_t> disk_refusals_{0U};
+    std::atomic<bool> disk_floor_reached_{false};
+    std::atomic<std::uint64_t> disk_available_bytes_{0U};
+    std::mutex disk_sample_mutex_;
+    std::function<std::optional<std::uint64_t>(const std::filesystem::path&)> disk_space_probe_;
+    bool disk_probe_failure_logged_ = false;
+    std::mutex disk_sampler_mutex_;
+    std::condition_variable_any disk_sampler_cv_;
+    bool disk_sample_requested_ = false;
+    // Started last and stopped first by the destructor.
+    std::jthread disk_sampler_;
 };
 
 }  // namespace chunkdb

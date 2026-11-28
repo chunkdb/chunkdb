@@ -470,6 +470,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
             store->HandOverUnsyncedOnClose(unsynced);
             store.reset();
+            if (unsynced->durability_failed_on_close)
+                throw std::runtime_error("a participating table failed a durability step while closing for migration");
         }
         CompleteMigrationJournal(config_.data_dir, journal);
         version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
@@ -518,7 +520,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 try {
                     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_MIGRATION_RESUME_FAIL_ONCE"))
                         throw std::runtime_error("injected migration preparation resume failure");
-                    if (maintenance_stopped && store->background_maintenance_) store->StartMaintenanceThread();
+                    if (maintenance_stopped) store->StartMaintenanceThread();
                     table->EndExclusive(std::move(store), previous);
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
@@ -1054,6 +1056,8 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
             store->HandOverUnsyncedOnClose(unsynced);
             store.reset();
+            if (unsynced->durability_failed_on_close)
+                throw std::runtime_error("a participating table failed a durability step while closing for migration");
         }
         CompleteMigrationJournal(config_.data_dir, journal);
         forget_staging();
@@ -1080,6 +1084,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             }
             table->EndExclusive(std::move(reopened), next_options);
             serving_finished = true;
+            if (previous.max_disk_bytes != next_options.max_disk_bytes) WakeDiskSampler();
         }
         return true;
     } catch (...) {
@@ -1098,7 +1103,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 try {
                     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_MIGRATION_RESUME_FAIL_ONCE"))
                         throw std::runtime_error("injected migration preparation resume failure");
-                    if (maintenance_stopped && store->background_maintenance_) store->StartMaintenanceThread();
+                    if (maintenance_stopped) store->StartMaintenanceThread();
                     table->EndExclusive(std::move(store), previous);
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
