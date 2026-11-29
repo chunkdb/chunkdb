@@ -1,6 +1,6 @@
 #pragma once
 #include "chunkdb/server.hpp"
-#include "server_io.hpp"
+#include "request_framing.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 #include "statement_control.hpp"
@@ -85,8 +85,9 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     // a change that only the poll loop acts on, such as a rights change.
     void WakePoll() noexcept;
     bool Add(std::shared_ptr<ServerConnection> connection);
-    bool RegisterSlot(std::shared_ptr<SlotWatch> state);
+    std::unique_ptr<SlotWatchReservation> ReserveSlot();
   private:
+    class ReservedSlot;
     friend struct FeedDeliveryTestAccess;
     friend struct AckDeadlineIoTestAccess;
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
@@ -147,6 +148,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     std::atomic<std::size_t> slot_count_{0};
     std::atomic<bool> catchup_signaled_{false};
     std::vector<std::shared_ptr<SlotWatch>> slots_;
+    std::size_t reserved_slots_ = 0U; // Covered by the same allocation as slots_.
     std::thread catchup_thread_;
 };
 }

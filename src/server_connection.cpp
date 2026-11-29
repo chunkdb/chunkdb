@@ -80,8 +80,9 @@ bool ChunkServer::HandleClient(
                     engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
                     !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
                         std::move(connection->payload_rejection)) :
-                    engine_->Execute(session, connection->request_line, connection->parameters,
-                        &connection->reply_continuation, &reserve_reply, &transport);
+                    engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
+                        &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
+                connection->payload.parsed_block.reset();
                 if (close_on_stream_error) return false;
                 stopped = control->Complete(&connection->irreversible_reply);
                 if (stopped) {
@@ -110,17 +111,16 @@ bool ChunkServer::HandleClient(
                 io->Reply(*connection, Protocol::Error("BUSY", "reply capture budget is full", {{"reason", "reply_budget"}}));
                 return park();
             }
-            // A watch is counted once, when the statement that opened it is answered.
-            if (session.Watching() && !connection->watch_slot) {
-                auto count = watch_count_.load();
-                while (count < config_.max_watches && !watch_count_.compare_exchange_weak(count, count + 1U)) {}
-                if (count >= config_.max_watches) {
-                    session.watch.reset();
-                    session.catalog_watch.reset();
-                    if (session.slot_watch) session.slot_watch->Cancel();
-                    session.slot_watch.reset();
-                    connection->response = Protocol::Error("BUSY", "maximum watches reached");
-                } else connection->watch_slot = true;
+            if (connection->watch_slot) {
+                // Failed watch admission returns capacity before the refusal is sent.
+                if (!session.Watching()) {
+                    connection->watch_slot = false;
+                    watch_count_.fetch_sub(1U);
+                } else if (session.slot_watch && connection->response.starts_with('%')) {
+                    // The reply can be observed before the feed I/O thread starts
+                    // delivery. From here the socket goes to that thread or closes.
+                    session.slot_watch->MarkTakeoverReady();
+                }
             }
             connection->response_offset = 0U;
             { std::lock_guard lock(connection->record->mutex); connection->record->state = "writing"; }
@@ -248,10 +248,11 @@ ChunkServer::NextRequest ChunkServer::AwaitNextRequest(WorkerWait& wait, ServerC
         struct Registration {
             ChunkServer& server;
             WorkerWait& wait;
+            bool registered = false;
             bool yielded = false;
             void Leave() noexcept {
+                if (!std::exchange(registered, false)) return;
                 std::lock_guard lock(server.pending_clients_mutex_);
-                if (!wait.waiting) return;
                 wait.waiting = false;
                 wait.connection = nullptr;
                 yielded = std::exchange(wait.yield, false);
@@ -269,6 +270,7 @@ ChunkServer::NextRequest ChunkServer::AwaitNextRequest(WorkerWait& wait, ServerC
                 return NextRequest::kReturn;
             wait.waiting = true;
             wait.connection = &connection;
+            registration.registered = true;
         }
         // A KILL published before the registration sent no wake; one after it did.
         bool ready = false;

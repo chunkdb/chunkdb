@@ -6,6 +6,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "feed_slot_records.hpp"
 #include "txn_history.hpp"
 #include "txn_intent_format.hpp"
 #include "txn_test_utils.hpp"
@@ -28,6 +29,7 @@ struct Fixture {
     test::ScopedTempDir directory{"chunkdb-rollback-preflight"};
     StoreConfig config = txn_test::Config(directory.path(), DurabilityMode::kFsyncWal, 8U);
     StoreId id{};
+    std::uint64_t revision = 0U;
     Geometry geometry{config.geometry};
     std::filesystem::path wal, intent;
     Bytes original;
@@ -38,6 +40,7 @@ struct Fixture {
             ChunkStore store(config);
             id = store.store_id();
             store.SetBlockBits(0, 0, "10000000");
+            revision = store.GetChunkVersion(0, 0);
             wal = ChunkWalPath(directory.path(), geometry, {0, 0});
         }
         original = LoadFile(wal);
@@ -129,6 +132,39 @@ void ConflictingTransactionsAndBoundedRecords() {
     Reject([&] { ChunkStore refused(fixture.config); });
     assert(LoadFile(fixture.wal) == fixture.original);
 }
+void RecoveryRefusesArchiveAliasPastRollbackCut() {
+    for (const auto boundary : {std::uint64_t{0U}, static_cast<std::uint64_t>(ChunkWalHeaderBytes(2U))}) {
+        Fixture fixture;
+        const auto directory = fixture.directory.path() / kFeedArchiveDirName;
+        std::filesystem::create_directory(directory);
+        const auto revision = std::to_string(fixture.revision);
+        const auto archive = directory / ("C_0_0." + revision + "-" + revision + ".wal");
+        std::filesystem::create_hard_link(fixture.wal, archive);
+        const auto intent = Conditional(false, boundary);
+        AtomicWrite(fixture.intent, intent, true, true);
+        std::string error;
+        try { ChunkStore refused(fixture.config); }
+        catch (const std::runtime_error& failure) { error = failure.what(); }
+        assert(error.find("aliased archived WAL extends past its rollback cut") != std::string::npos);
+        assert(LoadFile(fixture.intent) == intent && LoadFile(fixture.wal) == fixture.original);
+        assert(LoadFile(archive) == fixture.original && std::filesystem::equivalent(fixture.wal, archive));
+    }
+}
+
+void StartupRequiresCanonicalArchiveWalName() {
+    Fixture fixture;
+    const auto directory = fixture.directory.path() / kFeedArchiveDirName;
+    std::filesystem::create_directory(directory);
+    const auto revision = std::to_string(fixture.revision);
+    const auto archive = directory / ("C_0_0.0" + revision + "-0" + revision + ".wal");
+    std::filesystem::create_hard_link(fixture.wal, archive);
+    std::string error;
+    try { ChunkStore refused(fixture.config); }
+    catch (const std::runtime_error& failure) { error = failure.what(); }
+    assert(error.find("invalid feed archive WAL name") != std::string::npos);
+    assert(LoadFile(fixture.wal) == fixture.original && LoadFile(archive) == fixture.original);
+}
+
 void RollbackPrefixUsesRetainedRequiredMetadata() {
     test::ScopedTempDir directory("chunkdb-rollback-retained-base");
     auto config = txn_test::Config(directory.path(), DurabilityMode::kFsyncWal, 8U);
@@ -165,5 +201,7 @@ int main() {
     AdmissionPrecedesEveryCleanup();
     PendingCutsMustAgreeAcrossDecisionKinds();
     RollbackPrefixUsesRetainedRequiredMetadata();
+    RecoveryRefusesArchiveAliasPastRollbackCut();
+    StartupRequiresCanonicalArchiveWalName();
     ConflictingTransactionsAndBoundedRecords();
 }

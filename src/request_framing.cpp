@@ -1,13 +1,17 @@
-#include "server_io.hpp"
+#include "request_framing.hpp"
+
+#include "chunkdb/protocol.hpp"
 
 namespace chunkdb::server_detail {
 
-ParameterFrameDecoder::ParameterFrameDecoder(ParameterFrameRules rules) : rules_(rules) {
+ParameterFrameDecoder::ParameterFrameDecoder(ParameterFrameRules rules,
+    std::vector<std::optional<std::string>>&& reuse) : rules_(rules), parameters_(std::move(reuse)) {
     if ((!rules.discard && rules.limits.size() != rules.frame_count) ||
         (rules.opaque != nullptr && !rules.opaque->empty() && rules.opaque->size() != rules.frame_count) ||
         (rules.rejections != nullptr && !rules.rejections->empty() && rules.rejections->size() != rules.frame_count)) {
         throw std::invalid_argument("parameter frame rules have inconsistent counts");
     }
+    parameters_.clear();
     if (!rules.discard) parameters_.reserve(rules.frame_count);
 }
 
@@ -25,12 +29,13 @@ void ParameterFrameDecoder::FinishFrame() {
 bool ParameterFrameDecoder::Consume(PendingLineBuffer& pending, std::size_t max_line_bytes, std::size_t charged) {
     while (!complete()) {
         if (phase_ == Phase::kHeader) {
-            std::string header;
-            if (!pending.extract_line(&header, max_line_bytes)) {
+            const auto header = pending.peek_line(max_line_bytes);
+            if (!header) {
                 pending.enforce_partial_line_limit(max_line_bytes);
                 return false;
             }
-            const auto length = Protocol::ParseFrameHeader(header);
+            const auto length = Protocol::ParseFrameHeader(*header);
+            pending.discard_bytes(header->size());
             ++pieces_;
             if (!length) {
                 if (!rules_.discard) parameters_.emplace_back(std::nullopt);
@@ -73,12 +78,14 @@ bool ParameterFrameDecoder::Consume(PendingLineBuffer& pending, std::size_t max_
             phase_ = Phase::kTerminator;
         }
         if (phase_ == Phase::kTerminator) {
-            std::string terminator;
-            if (!pending.extract_line(&terminator, max_line_bytes)) {
+            const auto terminator = pending.peek_line(max_line_bytes);
+            if (!terminator) {
                 pending.enforce_partial_line_limit(max_line_bytes);
                 return false;
             }
-            if (terminator != "\r\n" && terminator != "\n")
+            const bool empty_line = *terminator == "\r\n" || *terminator == "\n";
+            pending.discard_bytes(terminator->size());
+            if (!empty_line)
                 throw std::invalid_argument("a parameter must be followed by an empty line");
             FinishFrame();
         }

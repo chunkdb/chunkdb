@@ -1,0 +1,1 @@
+- SHOW TABLE STATS reports `present_blocks` from the table's coordinate index, including blocks with zero or NULL values. Transactions publish the chunk and block totals together, and checkpoints save changed counts in per-chunk index files with retryable publication (#149)
