@@ -44,5 +44,6 @@ The write returns the containing chunk's **version**. Use `GET BLOCK ... WITH VE
 - [Change feed](docs/CHANGE_FEED.md), [Users and rights](docs/USERS.md), and [Backup and restore](docs/BACKUP.md) cover subscriptions and operation.
 - [Durability](docs/DURABILITY_CONTRACT.md), [Compatibility](docs/COMPATIBILITY.md), and [Known limitations](docs/KNOWN_LIMITATIONS.md) describe runtime guarantees and boundaries.
 - [Server flags](docs/SERVER_FLAGS.md), [Protocol](docs/PROTOCOL.md), and [Storage format](docs/STORAGE_FORMAT.md) are the detailed references.
+- [Related data](docs/RELATED_DATA.md) shows how to read chunks across tables at one snapshot, store related values together, and maintain derived tables.
 
 chunkdb uses the [MIT license](LICENSE).

@@ -130,6 +130,7 @@ The read bound counts distinct table and chunk-coordinate pairs and applies to o
 
 BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut for tables the session can read and records errors for authorized tables unavailable at that cut. The server charges snapshot bookkeeping to the transaction and server byte limits before registering snapshots.
 An authorized statement that uses a table that was busy or advanced during capture receives `CONFLICT reason=snapshot_busy`.
+Transactional GET AREA, GET BLOCKS and AGGREGATE check the table's snapshot even when the selection is empty or reads only staged writes. SCAN CHUNKS in a READ ONLY transaction checks its snapshot even for an empty page. If the snapshot was evicted for history space, the statement returns `CONFLICT reason=history_limit`.
 COMMIT with writes returns the written table's revision, or null when it publishes nothing. A write to a second table returns `INVALID_ARGUMENT reason=invalid_argument` and leaves the earlier writes staged.
 COMMIT with writes checks block and whole-chunk dependencies across the participating tables. A changed block value or presence, or a newer revision for a whole-chunk dependency, returns `CONFLICT reason=chunk_changed`.
 Predecision cache-admission, chunk-lock and checkpoint waits can return `CONFLICT reason=duration` if the transaction deadline expires.
