@@ -1,0 +1,10 @@
+# Slot member handoffs
+
+A member handoff fences new ACKs from the retiring generation and flushes its accepted ACKs through the durable frontier before granting any of its partitions to another watch. UNWATCH, ACK timeout and disconnect use the same forced record publication. The handoff receives the result of that publication before releasing the claim.
+If the flush fails with accepted ACKs still unwritten, the group refuses new watches with that failure. An ambiguous slot record publication reports `OUTCOME_UNKNOWN stage=slot_records` and requires table recovery or a writer restart. A definite failure in the group can be cleared by restarting the writer.
+If archive cleanup fails after the final ACK is confirmed, the retiring watch can report the cleanup error. A successor can still start from the saved position when the slot remains usable.
+After restart, members join from the exact positions in the atomic slot record. An ACK that had yet to reach that record can replay its changes. Membership changes preserve each partition's position and resync flag except where a flushed ACK advances it.
+
+An IF EPOCH mismatch on CREATE SLOT or DROP SLOT returns INVALID_ARGUMENT before slot publication or removal. A connection loss before the CREATE SLOT reply leaves its outcome unconfirmed. SHOW SLOTS identifies the table epoch and slot name, with no receipt for the specific creation request.
+
+Slot delivery stays within the durable frontier, and saved ACKs govern retention. CHANNEL filters are persisted with the slot and apply to live delivery and replay. Filtered commits still count toward retention. Slot progress can advance through processed revisions while a later commit waits for durability, after any earlier merged CHUNKS frame is sent.

@@ -10,7 +10,7 @@ A consumer at revision R of the current epoch has the catalog the server has at 
 
 ## Record
 
-`data_dir/chunkdb.catalog` holds the catalog epoch, the last revision and an in-progress flag (layout in STORAGE_FORMAT.md).
+`data_dir/chunkdb.catalog` holds the catalog epoch, the last revision and an in-progress flag (layout in [Catalog revision](../storage-format/catalog-revision.md)).
 It has one writer, the catalog clock of the server process, and every write is an atomic replace with file and directory sync.
 `chunkdb.manifest` is not used: four paths rewrite it (DROP's version floor, migration journal images, feature activation, offline restore), and any of them could revert or lose a revision.
 The directory feature `catalog_revision` (incompat bit 7) owns the file, so a build that does not keep it refuses to write the directory.

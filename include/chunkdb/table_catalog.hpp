@@ -598,7 +598,7 @@ struct CatalogTxnLease {
     Table::Lease lease;
 };
 
-// The tables of one data directory (docs/STORAGE_FORMAT.md Section 1):
+// The tables of one data directory (docs/storage-format/directory-layout.md):
 // `chunkdb.manifest`, the writer lock, and one store per `tables/<name>/`.
 // Tables share one StoreResources, so the cache and WAL-stream budgets cover
 // all of them.
@@ -926,7 +926,7 @@ class TableCatalog {
     void MoveToDropped(const std::filesystem::path& dir, const std::string& name, const std::string& operation = {},
         bool remove_tree = true);
     // The grant change of a DROP TABLE or RENAME TO, journaled before the
-    // directory move that commits it (docs/STORAGE_FORMAT.md, pending
+    // directory move that commits it (docs/storage-format/named-migrations.md, pending
     // migration decision version 2).
     struct GrantJournal;
     // Under operations_mutex_: locks `users` when present and returns the journal

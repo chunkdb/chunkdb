@@ -483,7 +483,7 @@ struct GrantRight {
 };
 struct ShowUsers {};
 // Transactions (docs/design/TRANSACTIONS_DESIGN.md).
-// BEGIN READ ONLY: reads only, without a read set (docs/reference/TRANSACTION_STATEMENTS.md).
+// BEGIN READ ONLY: reads only, without a read set (docs/reference/transactions/transaction-statements.md).
 struct Begin {
     bool read_only = false;
     Parameter tag{};
@@ -520,7 +520,7 @@ struct PromoteTable {
 };
 
 using MigrationStatement = std::variant<CreateTable, AlterTable, DropTable, GrantRight, CreateSlot, DropSlot>;
-// A migration of several steps is one unit (docs/reference/MIGRATIONS.md):
+// A migration of several steps is one unit (docs/reference/migrations/migrate.md#steps):
 // `statement` is its first step and `then` the steps after it, in order.
 inline constexpr std::size_t kMaxMigrationSteps = 64U;
 struct Migrate { std::string name; std::string text; MigrationStatement statement; std::vector<MigrationStatement> then; };

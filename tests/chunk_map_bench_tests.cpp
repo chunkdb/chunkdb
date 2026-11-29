@@ -2,6 +2,7 @@
 // benchmark.
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -270,6 +271,23 @@ void TestSizesMustBePositiveDigits() {
     assert(Parse({"--help"}).help);
 }
 
+void TestLookupBreakdownIsOptIn() {
+    assert(!Parse({}).lookup_breakdown);
+    assert(Parse({"--lookup-breakdown", "--runs", "2"}).lookup_breakdown);
+    assert(Rejected({"--lookup-breakdown", "1"}));
+}
+
+void TestReplicaHashSeedRequiresBreakdown() {
+    assert(!Parse({"--lookup-breakdown"}).replica_hash_seed.has_value());
+    assert(Parse({"--replica-hash-seed", "0", "--lookup-breakdown"}).replica_hash_seed == 0U);
+    assert(Parse({"--lookup-breakdown", "--replica-hash-seed", "18446744073709551615"}).replica_hash_seed == UINT64_MAX);
+    assert(Rejected({"--replica-hash-seed", "0"}));
+    for (const std::string seed : {"-1", "1x", "18446744073709551616"}) {
+        assert(Rejected({"--lookup-breakdown", "--replica-hash-seed", seed}));
+    }
+    assert(Rejected({"--lookup-breakdown", "--replica-hash-seed"}));
+}
+
 }  // namespace
 
 int main() {
@@ -286,5 +304,7 @@ int main() {
     TestDefaultDataDirUsesTempParent();
     TestLatencyPercentilesInterpolateSmallSamples();
     TestSizesMustBePositiveDigits();
+    TestLookupBreakdownIsOptIn();
+    TestReplicaHashSeedRequiresBreakdown();
     return 0;
 }

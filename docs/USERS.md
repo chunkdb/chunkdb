@@ -28,7 +28,7 @@ chunk-cli --uri "$CHUNKDB_URI" "ALTER USER admin PASSWORD"
 ```
 
 The CLI prompts twice and computes the password verifier locally.
-See [User statements](reference/USER_STATEMENTS.md) for creation, password files, and conditional forms.
+See [User statements](reference/users/user-statements.md) for creation, password files, and conditional forms.
 
 ## Rotate a password
 
@@ -64,8 +64,8 @@ They give no table rights and no user management.
 MONITOR reads server status: SHOW METRICS, SHOW STATUS, SHOW CONNECTIONS of every user, SHOW TABLE STATS and SHOW SLOTS on every table, and WATCH CATALOG.
 MONITOR also runs CHECK TABLE on every table.
 BACKUP permits BACKUP TO and BACKUP STREAM. It also permits RESTORE TABLE under a name the user has ADMIN on. A backup may hold any table, and the restored table falls under the grants that match its new name.
-REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and creates follower tables with CREATE TABLE ... WITH follower, together with the right CREATE TABLE needs.
-REPLICATION permits [WATCH table REPLICATION](reference/FEED.md#watch-replication) for any table.
+REPLICATION runs [APPLY](reference/feed/apply.md#apply) into every follower table and creates follower tables with CREATE TABLE ... WITH follower, together with the right CREATE TABLE needs.
+REPLICATION permits [WATCH table REPLICATION](reference/feed/watch-replication.md#watch-replication) for any table.
 
 | Statement | Required right |
 | --- | --- |

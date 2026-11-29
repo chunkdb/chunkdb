@@ -1,0 +1,27 @@
+# Feature activation
+
+`SHOW STATUS` requires MONITOR or ADMIN on `*` and reports recorded directory and table features, plus the roles and epochs of tables it can inspect.
+`tables` lists the tables whose features can be read; a table's `state` is `ok`, `fenced` with the fence reason, or `frozen`.
+A `frozen` table is fenced and has a slot that is not lost: its store failed closed after a durability failure, so its slots' durable `revision` stays until RECOVER TABLE or a restart; its `reason` says so and names the fence reason.
+`fenced` lists, with the fence reason, the fenced tables whose features cannot be read: those whose store is not open or whose feed cleanup failed.
+Its protected snapshot refuses unhealthy serving state instead of guessing whether activation completed.
+`ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
+
+New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, `slot_partitions`, and `write_tags`.
+`commit_groups` installs the INACTIVE [commit owner](../../storage-format/commit-group-owner.md#commit-group-owner). [Transactions](../transactions/transaction-statements.md) can read several tables and commit writes to one.
+`catalog_revision` keeps the [catalog revision](../feed/watch-catalog.md#watch-catalog) across restarts from the next start after it is enabled.
+A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
+Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
+`secondary_indexes` activation records a directory bit even before a table has an index. A table carries the bit while it has one or more indexes.
+Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
+A fenced table refuses activation with its fenced message until RECOVER TABLE.
+An incomplete published activation fences serving until writer startup completes recovery.
+
+| Error | Meaning |
+|---|---|
+| INVALID_ARGUMENT reason=feature_disabled | The command needs explicit activation of the named feature. |
+| INVALID_ARGUMENT reason=feature_required | Enable the prerequisite named by `feature` first. |
+| INVALID_ARGUMENT reason=unknown_feature | The feature name is not registered. |
+| OUTCOME_UNKNOWN stage=feature_activation | Publication may have happened; restart to finish recovery. |
+
+[Table reference index](../TABLES.md)

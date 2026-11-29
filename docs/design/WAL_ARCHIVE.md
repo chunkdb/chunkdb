@@ -3,7 +3,7 @@
 A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound (#149).
 `chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal. `--until-revision` restores one table through a chosen revision. `--until-time` restores a catalog or one table through a chosen WAL commit time.
 See [Backup scope](#backup-scope) for the role of streamed backups.
-The [backup design](BACKUP_DESIGN.md) defines cuts, pins and publication; [Feed slots and archives](../STORAGE_FORMAT.md#feed-slots-and-archives) defines segments and base descriptors.
+The [backup design](BACKUP_DESIGN.md) defines cuts, pins and publication; [Feed slots and archives](../storage-format/feed-archives.md) defines segments and base descriptors.
 
 ## Terms
 
@@ -112,7 +112,7 @@ A table manifest at the selected seal can precede write-tag activation even when
 ## Backup scope
 
 BACKUP STREAM sends the full catalog in a single container, which ordinary offline restore accepts. Selecting tables with a TABLES clause is a proposal.
-See the [backup stream protocol](../PROTOCOL.md#backup-stream) and [backup instructions](../BACKUP.md#download-a-backup).
+See the [backup stream protocol](../protocol/backup-stream.md#backup-stream) and [backup instructions](../BACKUP.md#download-a-backup).
 Archive roll-forward takes a BACKUP TO directory.
 
 ## Crash points

@@ -59,7 +59,7 @@ struct StartupRecoveryScan {
 
 inline constexpr std::size_t kWalMagicSize = 8;
 
-// Chunk image (docs/STORAGE_FORMAT.md Section 3): a fixed header, a directory
+// Chunk image (docs/storage-format/checkpoint-images.md): a fixed header, a directory
 // of sections, a header CRC over both, then the section bodies.
 inline constexpr std::size_t kImageMagicSize = 8;
 inline constexpr std::uint8_t kImageMagic[kImageMagicSize] = {'C', 'H', 'K', 'I', 'M', 'A', 'G', 'E'};
@@ -82,7 +82,7 @@ inline constexpr std::uint16_t kImageSectionVars = 3U;
 inline constexpr std::uint16_t kImageSectionSchema = 4U;
 inline constexpr std::uint16_t kImageSectionChunkColumns = 5U;
 inline constexpr std::uint16_t kImageSectionFlagZrle = 1U;
-// WAL (docs/STORAGE_FORMAT.md Section 4): a checksummed file header, then an
+// WAL (docs/storage-format/delta-logs.md): a checksummed file header, then an
 // append-only sequence of frames, one per mutation.
 inline constexpr std::uint8_t kWalMagic[kWalMagicSize] = {'C', 'H', 'K', 'W', 'A', 'L', 'O', 'G'};
 inline constexpr std::uint16_t kWalFormatVersion = 2;
@@ -402,7 +402,7 @@ class ScopedChunkReadCapture {
 
 // The absolute coordinate of block `local` of chunk `chunk` on one axis of
 // `width` blocks, or std::nullopt when it lies outside int64; it is then
-// told as the pair [chunk, local] (docs/PROTOCOL.md).
+// told as the pair [chunk, local] (docs/protocol/watch-and-durable-slots.md).
 [[nodiscard]] inline std::optional<std::int64_t> BlockCoordinate(std::int64_t chunk, std::uint32_t width, std::size_t local) {
     const auto factor = static_cast<std::uint64_t>(width);
     const auto offset = static_cast<std::uint64_t>(local);

@@ -1,5 +1,5 @@
 # Transaction snapshots and commits
-The [transaction guide](../TRANSACTIONS.md) defines statements and limits; [storage](../STORAGE_FORMAT.md) defines checked transaction intents.
+The [transaction guide](../TRANSACTIONS.md) defines statements and limits; [storage](../storage-format/transaction-intents.md) defines checked transaction intents.
 
 ## Snapshot history
 
@@ -22,7 +22,7 @@ Chunk and area reads and writes merge any private block edits into the transacti
 The rebased rows receive any commit-time defaults and pass pending schema and CHECK validation before staging.
 COMMIT establishes durable previous WAL boundaries and reserves one revision and time for changed chunks.
 The [physical stage](TRANSACTION_BLOCK_STAGING.md) samples registered snapshots after revision allocation and charges replacement buffers, edits and any history reservation to the transaction.
-A synced rollback intent lists those boundaries before any new frame is appended. Read validation does not flush relaxed inputs. [Durability](../DURABILITY_CONTRACT.md)
+A synced rollback intent lists those boundaries before any new frame is appended. Read validation does not flush relaxed inputs. [Durability](../durability/transaction-inputs.md)
 Every changed chunk receives one synced frame. Publishing the committed intent commits them all before prepared swaps and byte edits expose their new states.
 Rollback truncates to the recorded boundaries; failed repair pins affected chunks and fences writes until RECOVER TABLE or a restart.
 Cleanup after durable commit cannot turn success into rejection; an ambiguous durability decision reports an unknown outcome.

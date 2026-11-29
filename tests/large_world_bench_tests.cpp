@@ -1,4 +1,6 @@
 #include <cassert>
+#include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <latch>
 #include <stdexcept>
@@ -8,6 +10,7 @@
 #include "bench_data_dir.hpp"
 #include "bench_workers.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "server_bench_system.hpp"
 
 namespace {
 
@@ -77,9 +80,41 @@ void TestWriteFailureJoinsBeforeStoreCloses() {
     assert(!std::filesystem::exists(path));
 }
 
+void TestWriterCpuWithoutSchedulerAccounting() {
+    using namespace std::chrono_literals;
+    using chunkdb::server_bench::WriterThreadSample;
+    const auto base = std::chrono::steady_clock::time_point{} + 1s;
+    const WriterThreadSample before{.started = base, .at = base, .cpu_s = 0.25, .runqueue_s = 0.0};
+    const WriterThreadSample after{.started = base + 1s, .at = base + 1s, .cpu_s = 1.25, .runqueue_s = 0.0};
+    const auto timing = chunkdb::server_bench::WriterTimingBetween(before, after);
+    assert(timing.cpu_s == 1.0);
+    assert(!timing.runqueue_s && !timing.off_cpu_s && !timing.blkio_s);
+}
+
+void TestWriterTimingUsesSampleInterval() {
+    using namespace std::chrono_literals;
+    using chunkdb::server_bench::WriterThreadSample;
+    const auto base = std::chrono::steady_clock::time_point{} + 1s;
+    const WriterThreadSample before{.started = base - 2ms, .at = base, .cpu_s = 1.0,
+        .scheduler_accounting = true, .runqueue_s = 0.5, .blkio_s = 0.25};
+    // The final boundary read takes 100 ms of additional runnable delay.
+    // That delay belongs to the counter interval. A loop wall time of 1 s
+    // would hide the 50 ms of off-CPU time when subtracting these counters.
+    const WriterThreadSample after{.started = base + 1s, .at = base + 1100ms, .cpu_s = 1.75,
+        .scheduler_accounting = true, .runqueue_s = 0.8, .blkio_s = 0.28125};
+    const auto timing = chunkdb::server_bench::WriterTimingBetween(before, after);
+    assert(timing.cpu_s == 0.75);
+    assert(timing.runqueue_s && std::abs(*timing.runqueue_s - 0.3) < 1e-9);
+    assert(timing.off_cpu_s && std::abs(*timing.off_cpu_s - 0.05) < 1e-9);
+    assert(timing.blkio_s == 0.03125);
+    assert(std::abs(timing.sampling_skew_ms - 100.0) < 1e-9);
+}
+
 }  // namespace
 
 int main() {
     TestPartialLaunchJoinsBeforeStoreCloses();
     TestWriteFailureJoinsBeforeStoreCloses();
+    TestWriterCpuWithoutSchedulerAccounting();
+    TestWriterTimingUsesSampleInterval();
 }

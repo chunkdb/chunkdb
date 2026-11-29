@@ -236,8 +236,8 @@ underlying behavior.
 
 `chunkdb_large_world_bench` removes that degree of freedom. It pre-fills the
 cache with exactly `max_loaded_chunks` fresh chunks **outside** the measured
-window, so every measured write evicts, and it reports the eviction counters
-next to the throughput:
+window. The measured writes trigger batched evictions, and the benchmark
+reports the eviction counters next to the throughput:
 
 ```bash
 cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release
@@ -254,8 +254,8 @@ for t in 1 4 8 16 32 64; do
 done
 ```
 
-The comparable figure is **`ms_per_eviction`**, not `ops_s`: it is independent
-of how many of the workload's writes happen to miss the cache. The profile is
+Read **`ms_per_eviction`** alongside `ops_s` and the actual eviction count.
+The former normalizes the full write window by successful removals. The profile is
 pinned inside the binary (default geometry, `relaxed`,
 `wal_group_commit_updates=8`, `checkpoint_update_interval=256`,
 `checkpoint_wal_bytes=1 MiB`, `background_maintenance=off`); only `--cache`,
@@ -318,9 +318,11 @@ Writer scaling, `relaxed`, `--chunks 15000`, 5 repeats (median, range):
 | 32 | 38609 (38005–41152) |
 | 64 | 31753 (24750–33125) |
 
-Throughput peaks at 16 writers on this 12-thread host; at 4 and 8 writers single repeats fell to a third of the median.
+Throughput peaks at 16 writers on this 12-thread host. The lowest four-writer repeat reached about a third of its median. The lowest eight-writer repeat fell further below its median.
 
 For #326, all four-writer repeats recorded 16,424 evictions and WAL batch flushes. The eight-writer repeats recorded 16,456 or 16,457 of each. Neither group recorded checkpoints. The two slow eight-writer repeats also had slower single-writer warm-ups at 1.56 and 2.02 s against 0.18–0.19 s in the other repeats. The durable-sync probe for that invocation was 278 ms, against 1.1 ms for four and sixteen writers. The probe ran once per invocation. The rows establish that the slow runs performed similar amounts of eviction and flush work, and leave per-run CPU, off-CPU and I/O wait unmeasured.
+
+See the [writer scaling investigation](#writer-scaling-investigation-326) for the code-path audit and repeat commands.
 
 FLUSH WAL of 65536 dirty chunks (`--scenario flush --cache 65536 --threads 8`, 3 repeats): 11.6, 14.3 and 14.3 s; closing the store afterwards took 6.6–7.1 s.
 
@@ -339,6 +341,82 @@ The cold cost per page grows with the world: about 20 ms at 20000 chunks, 30 ms 
 Opening a table (the `startup recovery summary` log line on reopen): 37–38 ms for 20000 WAL files; with 200000 and 1000000 chunks the startup scan stopped at its 100000-file cap (`scan_capped=true`) after 158–162 ms and 324 ms.
 
 Not recorded for the 2.0 engine: Windows.
+
+### Writer scaling investigation (#326)
+
+The archived table is the before record. The benchmark fills the cache with single-threaded writes, then claims one fresh coordinate per measured write using a shared atomic index. Each coordinate is written once, with one changed 16-bit value and one newly present block. Writers that claim nearby coordinates can share an 8 × 8 large-chunk container. Store open, warm-up and cleanup are outside `total_s`. The measured window includes writer launch and join. The historical driver released the stores without closing by default. The current driver closes each store before cleanup, so the heap and filesystem state inherited by later repeats can differ. [Benchmark](../../bench/large_world_bench.cpp#L437)
+
+| Work | Cost in this workload |
+| --- | --- |
+| Fresh coordinate | One cache miss with a global map lookup and a large-chunk lock. The miss allocates empty payload and presence buffers (512 and 32 bytes), a regular chunk and its shared-pointer control block, and map entries. It records a candidate under the eviction-state mutex. The directory probe can enumerate existing siblings while the loader holds the large-chunk lock. On `0645b43` the loader also checks the absent image and WAL paths even when the directory is absent. No image or WAL is read on these fresh coordinates. [Cache insertion](../../src/chunk_cache.cpp#L229), [file probes](../../src/chunk_cache.cpp#L629), [directory enumeration](../../src/atomic_write.cpp#L133) |
+| First mutation | Under the new chunk's exclusive lock, grow rollback scratch and the staged WAL vector for this chunk. The thread-local after-image scratch grows once per writer for this fixed width. Reserve a revision, prepare and publish the coordinate index entry and population membership, read wall time, update the shared commit time, and encode a checksummed frame with two spans (value and presence). No transaction history copy is needed. One staged mutation is below the eight-update WAL batch trigger and both checkpoint thresholds. [Mutation](../../src/block_ops.cpp#L289), [commit](../../src/block_ops.cpp#L184), [coordinate index](../../src/chunk_coordinate_index.cpp#L527), [checkpoint eligibility](../../src/checkpoint.cpp#L62) |
+| Inline eviction | An insertion over the count limit can make its writer evict before staging its own frame. The count target is 15,360, so a lone writer's first pass can remove 1,025 victims. Concurrent passes use independent starting counts and account removals in bulk at the end. Each pass reads a steady clock and holds the shared store-registry lock while filling a victim vector and collecting affected containers. Every probed candidate takes queue locks and can take global and container locks. A successful removal also locks the victim for its WAL and takes container and victim locks again for the erase. Post-pass container checks, candidate refill and retirement can do additional shared work. [Watermark and pass](../../src/eviction.cpp#L436), [victim](../../src/eviction.cpp#L233), [post-pass](../../src/eviction.cpp#L390) |
+| First WAL flush of a victim | One staged frame forces a rollback-boundary path probe, a parent-directory cache lookup and possible directory creation, a temporary append stream open/create, header and frame writes through that stream, and close. Relaxed eviction tracks the unsynced file and directory under a shared mutex. The snapshot-generation bracket updates shared mapped state. Neither the relaxed append nor the mapped bracket syncs the WAL or directory. The filesystem can still block these operations on metadata, dirty-page writeback or its journal. [WAL batch](../../src/wal_writer.cpp#L524), [stream and parent cache](../../src/wal_stream_pool.cpp#L295), [unsynced tracking](../../src/barrier.cpp#L360), [generation bracket](../../src/snapshot_generation.cpp#L933) |
+
+**Ranked causes and how to distinguish them**
+
+1. **Host I/O or scheduling stalls.** The eight-writer warm-up slowed in the same repeats as the measured writes. Warm-up is single-threaded and stops at the cache limit, so competing eviction passes cannot explain that warm-up. The invocation-wide sync probe also slowed, but it sampled a separate file before all repeats. The four-writer evidence is weaker. Some warm-ups slowed and the slowest warm-up and slowest write window occurred in different repeats. On ext4, compare slow and fast rows at the same writer count using `writer_runqueue_s`, `writer_off_cpu_s`, `writer_blkio_s`, `machine_cpu_iowait_s`, I/O pressure and the backing device's write/flush times. Rising runnable delay with low I/O delay points to CPU scheduling. Longer metadata or append calls with elevated I/O pressure, followed by the tail shrinking on tmpfs, implicate filesystem or device waits. Compare otherwise idle ext4 repeats too. A tmpfs repeat alone changes version-clock sync and filesystem metadata costs together.
+2. **One synchronous version-clock extension in every historical measured window.** In `0645b43:src/version_clock.cpp:26–29,193–223,286–340`, the first warm-up mutation extends the fresh clock by 16,384 tokens. The 16,384 warm-up writes consume that range. The first measured revision reservation then takes the version-clock mutex and performs one atomic ceiling replacement with a file sync and a directory sync. Writers reaching it before publication can wait behind it. This is a proven stall opportunity, including in relaxed mode, and the archive has no per-repeat timing for it. Main already incorporates the fix from `1c722bee`. The first reservation still pays in warm-up, but 31,384 total writes fall below the 32,768-token prefetch point of the initial 65,536-token range. For this profile the expected measured effect is one fewer ceiling replacement, one fewer file sync and one fewer directory sync per repeat, with zero version-clock wait in the measured window. Compare the clock-file sync and mutex-wait durations in the trace below with the slow repeat's excess wall time. Short clock syncs and waits would refute it as the principal cause of an outlier. [Range and reservation](../../src/version_clock.cpp#L43), [ceiling write](../../src/version_clock.cpp#L370), [wait and prefetch](../../src/version_clock.cpp#L565), [concurrency regression coverage](../../tests/version_clock_tests.cpp#L129)
+3. **Eviction and shared-lock contention.** Equal successful eviction counts allow different numbers of unsuccessful probes, different wait times and different time per flush. Compare `eviction_probes`, `eviction_snapshot_builds`, `eviction_recency_skips` and `eviction_no_progress_cycles` per successful eviction, along with writer CPU and off-CPU totals. Inspect long worker futex waits with call stacks to distinguish eviction/cache/index/WAL bookkeeping from the version clock and thread joins. A tail with extra probes and CPU, or engine-lock waits that persist on tmpfs, would support this cause. Similar probe totals and no significant engine-lock waits in a reproduced slow repeat would weaken it. The archived 32- and 64-writer rows clearly do more eviction work and leave fewer resident chunks. The four- and eight-writer outliers had essentially the same removal counts as their faster repeats.
+
+Checkpoint bursts are ruled out for these rows. They recorded zero checkpoints, and the workload writes each coordinate just once. `ms_per_eviction` divides the entire write window by successful removals, so it includes work and waits from both the mutation and eviction paths.
+
+**Linux repeat commands**
+
+Set `ext4_dir` and `tmpfs_dir` to existing benchmark parents on the intended mounts. Record the revision, build flags, CPU governor and affinity, open-file limit, mounts, background load and kernel settings. Check `kernel.sched_schedstats` and `kernel.task_delayacct` before sampling, and retain the raw CSV and stderr for each invocation. Run the ext4 matrix with and without the diagnostics, and match slow and fast repeats by `run` within each invocation.
+
+```bash
+bench=./build-bench/chunkdb_large_world_bench
+for writers in 1 4 8 16 32 64; do
+  "$bench" --scenario sparse-writes --cache 16384 --chunks 15000 --threads "$writers" \
+    --repeats 5 --durability relaxed --output csv --data-dir "$ext4_dir" \
+    >"ext4-$writers.csv"
+  "$bench" --scenario sparse-writes --cache 16384 --chunks 15000 --threads "$writers" \
+    --repeats 5 --durability relaxed --output csv --data-dir "$ext4_dir" --system-stats \
+    >"ext4-$writers-system.csv" 2>"ext4-$writers-system.log"
+done
+for writers in 4 8; do
+  "$bench" --scenario sparse-writes --cache 16384 --chunks 15000 --threads "$writers" \
+    --repeats 5 --durability relaxed --output csv --data-dir "$tmpfs_dir" --system-stats \
+    >"tmpfs-$writers.csv" 2>"tmpfs-$writers-system.log"
+done
+```
+
+Use Release binaries for `0645b43` and the current revision in `build-baseline` and `build-current`. The baseline deletes its entire `--data-dir` tree on success. Give each invocation a fresh disposable child and write the trace and CSV to the working directory. This trace is for syscall attribution because tracing changes scheduling and syscall timing. In each run directory, identify the baseline clock replacement after WAL creation starts and before the first measured writer can publish its revision. Check the durations of the clock temporary file's sync and its containing directory's sync. Compare long `mkdir`, file open, append and directory enumeration calls with the writer and device wait data. If futex waits dominate, repeat the same commands with `-k -e trace=futex` in place of the syscall filter and inspect the blocked user stacks.
+
+```bash
+: "${ext4_dir:?set ext4_dir to the ext4 benchmark parent}"
+for revision in baseline current; do
+  for writers in 4 8; do
+    data=$(mktemp -d -- "$ext4_dir/large-world-$revision-$writers.XXXXXXXX") || exit 1
+    strace -f -ttt -T -yy -e trace=%file,getdents64,write,close,fsync,fdatasync,futex \
+      -o "$revision-$writers.strace" \
+      "./build-$revision/chunkdb_large_world_bench" --scenario sparse-writes \
+      --cache 16384 --chunks 15000 --threads "$writers" --repeats 5 \
+      --durability relaxed --output csv --data-dir "$data" >"$revision-$writers-trace.csv" || exit 1
+    if [ -d "$data" ]; then
+      rmdir -- "$data" || exit 1
+    fi
+  done
+done
+```
+
+To isolate the version-clock change, build the Release target at `aed68d17` (the parent of `1c722bee`) in `build-clock-before` and at `1c722bee` in `build-clock-after`. These revisions contain the same large-world driver. Use `--close-store` on both sides so they both flush and close after each measured repeat. Run on the same machine and mount with identical build settings. Compare `total_s`, the scaling and tail in `ops_s`, the eviction and WAL counters, and `close_s` at each writer count. Keep this pair separate from the archived trace, which used the historical default close mode.
+
+```bash
+: "${ext4_dir:?set ext4_dir to the ext4 benchmark parent}"
+for writers in 4 8; do
+  for revision in clock-before clock-after; do
+    data=$(mktemp -d -- "$ext4_dir/large-world-$revision-$writers.XXXXXXXX") || exit 1
+    "./build-$revision/chunkdb_large_world_bench" --scenario sparse-writes \
+      --cache 16384 --chunks 15000 --threads "$writers" --repeats 5 \
+      --durability relaxed --close-store --output csv --data-dir "$data" \
+      >"$revision-$writers.csv" || exit 1
+  done
+done
+```
+
+The after table and attribution of the remaining outliers await the matched Linux repeats.
 
 
 ### Measured Snapshot (2026-09-05, macOS/APFS, before 2.0)

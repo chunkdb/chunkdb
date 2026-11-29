@@ -121,6 +121,10 @@ std::shared_ptr<void> FeedDeliveryTestAccess::ReserveReplyCredit(ChunkServer& se
     if (auto io = server.IdleIoHandle()) return io->data_output_credit_->TryAcquire(bytes);
     return {};
 }
+std::shared_ptr<void> FeedDeliveryTestAccess::ReservePipelineReplyCredit(ChunkServer& server, std::size_t bytes) {
+    if (auto io = server.IdleIoHandle()) return io->pipeline_output_credit_->TryAcquire(bytes);
+    return {};
+}
 std::shared_ptr<void> FeedDeliveryTestAccess::ReserveListingReplyCredit(ChunkServer& server, std::size_t bytes) {
     if (auto io = server.IdleIoHandle()) return io->listing_output_credit_->TryAcquire(bytes);
     return {};
@@ -1188,6 +1192,7 @@ void ChunkServer::CloseClient(ServerConnection& connection) {
     connection.parameters.clear();
     connection.frames.reset();
     connection.reply_continuation.reset();
+    connection.response_prefix.reset();
     std::string{}.swap(connection.response);
     std::string{}.swap(connection.request_line);
     std::string{}.swap(connection.pending.bytes);

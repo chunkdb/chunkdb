@@ -182,7 +182,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             ") is fail-closed: its WAL could not be repaired; reopen the store with RECOVER TABLE or a restart");
     }
     // Group commit counts mutations, whatever number of records each one
-    // appended (docs/STORAGE_FORMAT.md Section 5).
+    // appended (docs/storage-format/wal-frames.md).
     const auto flush_indexes = CommitWithSecondaryIndexes<Indexed>(reserved_version,
         [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
         [&](const auto& publish) {

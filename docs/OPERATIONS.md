@@ -20,7 +20,7 @@ chunk-cli --uri "$CHUNKDB_URI" "GRANT MONITOR ON * TO monitor"
 
 ## Choose write durability
 
-`--durability` sets the default for new tables and must match any existing tables when supplied at startup. Omit it to use different persisted modes on different tables. With the default `relaxed`, a process crash can lose acknowledged changes still in memory, and power loss can also lose unsynced changes. With `fsync-wal` or `fsync-checkpoint`, a successful ordinary write survives both if the filesystem and device honor sync. Transaction COMMIT is durable in every mode. A successful FLUSH WAL makes earlier acknowledged changes durable across tables and requires WRITE or higher in at least one grant. See the [durability contract](DURABILITY_CONTRACT.md) for the exact boundaries.
+`--durability` sets the default for new tables and must match any existing tables when supplied at startup. Omit it to use different persisted modes on different tables. With the default `relaxed`, a process crash can lose acknowledged changes still in memory, and power loss can also lose unsynced changes. With `fsync-wal` or `fsync-checkpoint`, a successful ordinary write survives both if the filesystem and device honor sync. Transaction COMMIT is durable in every mode. A successful FLUSH WAL makes earlier acknowledged changes durable across tables and requires WRITE or higher in at least one grant. See the [durability contract](durability/write-acknowledgements.md) for the exact boundaries.
 
 ```cql docs-check
 CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'
@@ -38,7 +38,7 @@ OK
 
 With BACKUP or MANAGES USERS, run `BACKUP TO 'snapshot'` to copy the catalog and data into `snapshot` under the server's `--backup-dir`. The destination must be absent or empty. Use a safe relative path outside the live data directory. Each table has its own recorded revision at a common backup cut. The server pauses table admission for a multi-table capture, then writes can continue while files are linked and copied. Both backup forms need a writable server with exclusive access to its data directory.
 
-`BACKUP STREAM` works without `--backup-dir`. Download it with the Go client's `BackupStream` or, with a CLI that has the stream command, `chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckst`. A protocol client must validate the container and receive the empty terminator before publishing the file. Sync the saved file and its parent directory for local crash durability. See [backup stream framing](PROTOCOL.md#backup-stream).
+`BACKUP STREAM` works without `--backup-dir`. Download it with the Go client's `BackupStream` or, with a CLI that has the stream command, `chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckst`. A protocol client must validate the container and receive the empty terminator before publishing the file. Sync the saved file and its parent directory for local crash durability. See [backup stream framing](protocol/backup-stream.md#backup-stream).
 
 Verify and restore a directory backup offline, into an absent or empty destination outside the source. Stop any writer that uses the destination. A full restore retains users, grants and completed migrations, and gives the tables new epochs. For a stream backup, pass the saved `snapshot.ckst` in place of the source directory. Allow space for unpacking and restoring the stream.
 
@@ -59,7 +59,7 @@ To rename a table without replacing another one, run `ALTER TABLE world RENAME T
 
 ## Apply schema and grant migrations
 
-Use MIGRATE outside a transaction for a named change. Save the exact statement text with its name. The first success returns `applied`, and the same name and text return `skipped` on repeat. Reusing the name with other text returns MIGRATION_MISMATCH. Each step needs its underlying rights. If the outcome is unknown, restart the writer to finish recovery and retry the same name and text. See [Migration statements](reference/MIGRATIONS.md).
+Use MIGRATE outside a transaction for a named change. Save the exact statement text with its name. The first success returns `applied`, and the same name and text return `skipped` on repeat. Reusing the name with other text returns MIGRATION_MISMATCH. Each step needs its underlying rights. If the outcome is unknown, restart the writer to finish recovery and retry the same name and text. See [Migration statements](reference/migrations/migrate.md).
 
 ```cql docs-check
 MIGRATE 'world_add_label' ALTER TABLE world ADD COLUMN label text(16) NULL
@@ -90,6 +90,8 @@ Use SHOW STATUS for feature masks and table health, SHOW METRICS for counters an
 | Feed | `feed_buffer_bytes` per table and `--feed-total-bytes` across tables bound live feed history. `slot_max_bytes` caps retained history per slot. Watch for resync and SLOT_LOST. |
 | Query replies | `--max-area-chunks` bounds visited chunk cells and `--max-area-response-bytes` bounds area, block-page, aggregate and RETURNING replies. Use smaller pages on a limit error. |
 | Disk space | `--min-free-disk-bytes` and table `max_disk_bytes` use periodic samples. Affected writes return DISK_FULL before mutation when a sampled limit is reached. Keep space for backups, checkpoints and WAL repair. |
+
+For follower setup, lag checks, promotion and rebuild, see [Operate a follower table](REPLICATION.md).
 
 ## Recover a fenced table
 

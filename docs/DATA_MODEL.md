@@ -1,18 +1,18 @@
 # Data model
 
-A table is a sparse grid with a schema. The schema gives each column a name, a type, and rules for omitted values. A new table has no blocks. You create a table before writing to it. See [CREATE TABLE](reference/TABLES.md).
+A table is a sparse grid with a schema. The schema gives each column a name, a type, and rules for omitted values. A new table has no blocks. You create a table before writing to it. See [CREATE TABLE](reference/tables/table-statements.md).
 
 ## Blocks and chunks
 
-A block is one cell at signed coordinates `x y` in 2D or `x y z` in 3D. SET BLOCK makes a block present and preserves any existing columns it leaves unnamed. DELETE BLOCK makes the cell absent. A present block can have a NULL column or hold zero values. GET BLOCK returns the row for a present block and NULL for an absent block. See [Blocks](reference/BLOCKS.md).
+A block is one cell at signed coordinates `x y` in 2D or `x y z` in 3D. SET BLOCK makes a block present and preserves any existing columns it leaves unnamed. DELETE BLOCK makes the cell absent. A present block can have a NULL column or hold zero values. GET BLOCK returns the row for a present block and NULL for an absent block. See [Blocks](reference/blocks/block-statements.md).
 
-A chunk is a rectangle or cuboid of blocks with a fixed shape. `CHUNK 2 x 2` creates four block positions per chunk. `CHUNK 2 x 2 x 2` creates eight and selects 3D. The default is 2D with 16 × 16 blocks per chunk. `LARGE` controls how chunks are grouped on disk. The default is 8 × 8 chunks in 2D and 8 × 8 × 1 in 3D. Set `LARGE 8 x 8 x 8` at creation to group eight chunks along each 3D axis. Both shapes are fixed at creation. See [Table geometry](reference/TABLES.md#arguments).
+A chunk is a rectangle or cuboid of blocks with a fixed shape. `CHUNK 2 x 2` creates four block positions per chunk. `CHUNK 2 x 2 x 2` creates eight and selects 3D. The default is 2D with 16 × 16 blocks per chunk. `LARGE` controls how chunks are grouped on disk. The default is 8 × 8 chunks in 2D and 8 × 8 × 1 in 3D. Set `LARGE 8 x 8 x 8` at creation to group eight chunks along each 3D axis. Both shapes are fixed at creation. See [Table geometry](reference/tables/table-statements.md#arguments).
 
-Chunk coordinates use the same number of axes as block coordinates. Divide each block coordinate by the corresponding chunk side and round down. In a table with chunk width 2, block x-coordinates `-2` and `-1` are in chunk x-coordinate `-1`, and `0` and `1` are in chunk x-coordinate `0`. GET CHUNK and GET AREA take chunk coordinates. GET BLOCK and GET BLOCKS take block coordinates. See [Chunks and areas](reference/CHUNKS.md).
+Chunk coordinates use the same number of axes as block coordinates. Divide each block coordinate by the corresponding chunk side and round down. In a table with chunk width 2, block x-coordinates `-2` and `-1` are in chunk x-coordinate `-1`, and `0` and `1` are in chunk x-coordinate `0`. GET CHUNK and GET AREA take chunk coordinates. GET BLOCK and GET BLOCKS take block coordinates. See [Chunks and areas](reference/chunks/chunk-statements.md).
 
 ## Block columns and chunk columns
 
-Block columns store one row per present block. Chunk columns store one metadata row for the whole chunk and have their own names. SET CHUNK with META updates only the named metadata values. Conditions can read them as `chunk.column`. See [CQL conditions](CQL.md#conditions).
+Block columns store one row per present block. Chunk columns store one metadata row for the whole chunk and have their own names. SET CHUNK with META updates only the named metadata values. Conditions can read them as `chunk.column`. See [CQL conditions](cql/conditions.md#conditions).
 
 SET BLOCK must supply each REQUIRED block column when creating a block, even if the column has a DEFAULT. Other omitted block columns take their DEFAULT, then NULL if allowed, then zero or the type's empty value. REQUIRED and NULL are mutually exclusive.
 
@@ -56,13 +56,13 @@ error: INVALID_ARGUMENT reason=invalid_argument column kind is REQUIRED: a new b
 | `bits(N)` | A fixed sequence of 1 to 65,535 bits |
 | `text(max)`, `bytes(max)` | UTF-8 text or opaque bytes, bounded by a byte count |
 
-Both column domains use these types. Every table needs at least one fixed-width block column. Each chunk has a shared variable-value byte budget for text and bytes in both domains. See [Type and schema limits](reference/TABLES.md#limits).
+Both column domains use these types. Every table needs at least one fixed-width block column. Each chunk has a shared variable-value byte budget for text and bytes in both domains. See [Type and schema limits](reference/tables/table-statements.md#limits).
 
 ## Change a schema
 
-ALTER TABLE adds, drops, and renames block and chunk columns. For block columns it can also change a type within its family, change the DEFAULT, NULL, or REQUIRED attributes, or add and drop checks on block values. A non-nullable `u64` block column can use DEFAULT COMMIT_TIME. A schema change advances the table's schema version. See [ALTER TABLE](reference/TABLES.md) and [Commit time](reference/TABLES.md#commit-time).
+ALTER TABLE adds, drops, and renames block and chunk columns. For block columns it can also change a type within its family, change the DEFAULT, NULL, or REQUIRED attributes, or add and drop checks on block values. A non-nullable `u64` block column can use DEFAULT COMMIT_TIME. A schema change advances the table's schema version. See [ALTER TABLE](reference/tables/table-statements.md) and [Commit time](reference/tables/commit-time.md#commit-time).
 
-Adding a column supplies its initial value to existing rows. Changing a block column's default affects future blocks. Narrowing a type without a conversion requires every stored value to fit. DROP NULL requires the column to have no stored NULLs. Use [MIGRATE](reference/MIGRATIONS.md) to record named schema changes that can be safely rerun.
+Adding a column supplies its initial value to existing rows. Changing a block column's default affects future blocks. Narrowing a type without a conversion requires every stored value to fit. DROP NULL requires the column to have no stored NULLs. Use [MIGRATE](reference/migrations/migrate.md) to record named schema changes that can be safely rerun.
 
 ```cql docs-check
 ALTER TABLE voxel_guide ADD COLUMN light u4 DEFAULT 15

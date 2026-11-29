@@ -12,7 +12,7 @@ A partition's position is the revision through which its consumer acknowledged e
 
 `CREATE SLOT 's' ON t ... PARTITIONS n` fixes n, 1 to 256, at creation; without PARTITIONS a slot has one partition.
 The count never changes: to partition an existing consumer differently, create another slot.
-A chunk's partition is `SplitMix64` of its coordinates modulo n (exact steps in STORAGE_FORMAT.md), the same in every build and every process.
+A chunk's partition is `SplitMix64` of its coordinates modulo n (exact steps in [Feed slots and archives](../storage-format/feed-slots.md)), the same in every build and every process.
 One change can touch chunks of several partitions; each watch receives the part of the change for its partitions, with the change's revision, time, user, tag and txn.
 A watch receives a change if it keeps a block, chunk change or chunk form. When the slot specifies areas, each kept chunk must also fall inside at least one area. Every kept fragment carries the commit message, if present. A watch on a slot without areas can also receive a message with no data when it holds the partition of the chunk whose WAL frame carries the message. A partitioned CHUNKS watch sends every kept change under its own revision.
 Schema, progress and resync pushes go to every watch of the slot.
@@ -43,7 +43,7 @@ UNWATCH leaves after the final ACK flush and transport retirement. An ACK timeou
 
 `chunkdb.slots` keeps format tag 4; header flag `0x4` marks the partition format, and then every slot record ends with its partition count `u16`, followed, for a count of 2 or more, by each partition's position `u64` and flags `u8` (`0x1` resync).
 The slot's written revision is the lowest partition position and its resync flag is set when any partition has resync; a record that disagrees is damage.
-The flag stays set once written, like the filter format flag. The partition section follows all filter and owner fields, including the counted area section when header flag `0x2` is also set. See [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
+The flag stays set once written, like the filter format flag. The partition section follows all filter and owner fields, including the counted area section when header flag `0x2` is also set. See [Storage format](../storage-format/feed-slots.md#feed-slots-and-archives).
 The table feature `slot_partitions` (incompat bit 8, `0x100`) owns the partition format: CREATE SLOT with PARTITIONS 2 or more requires it, and a table whose records carry the flag without the feature is refused.
 
 ## Upgrade

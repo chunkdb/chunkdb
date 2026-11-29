@@ -106,5 +106,5 @@ Press Ctrl-C to stop it.
 ## Next steps
 
 Build a small world from code with the [Go](https://github.com/chunkdb/chunkdb-go/tree/main/examples/world), [Node.js](https://github.com/chunkdb/chunkdb-js/blob/main/examples/world.ts), or [chunk-cli](https://github.com/chunkdb/chunk-cli/blob/main/examples/world.sh) world example.
-Create tables at application startup with [MIGRATE](reference/MIGRATIONS.md), which skips a step it has already applied.
+Create tables at application startup with [MIGRATE](reference/migrations/migrate.md), which skips a step it has already applied.
 See also the [Blocks reference](reference/BLOCKS.md), [Change feed](CHANGE_FEED.md), and [Users and rights](USERS.md).

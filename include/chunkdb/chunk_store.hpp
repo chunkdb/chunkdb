@@ -255,7 +255,7 @@ struct TableLineage {
 };
 
 // Feature flags of a store and of each file it writes
-// (docs/STORAGE_FORMAT.md). A reader that does not know a bit of
+// (docs/storage-format/feature-flags.md). A reader that does not know a bit of
 //   incompat  - must not open the store,
 //   ro_compat - may open it read-only and must not write,
 //   compat    - may ignore it.
@@ -282,7 +282,7 @@ inline constexpr std::uint32_t kAllGeometryFields =
     kGeometryLargeChunkDepth | kGeometryChunkDepth;
 
 // Settings of a table, recorded in its manifest and changeable after
-// creation (docs/STORAGE_FORMAT.md).
+// creation (docs/storage-format/table-manifest.md).
 // A table's durable definition. Runs use id and column_id as their identity.
 struct TableIndexDefinition {
     std::string name{};
@@ -532,7 +532,7 @@ class AreaEntryTooLargeError : public std::out_of_range {
 };
 
 // A chunk's whole state: what GET CHUNK and SET CHUNK carry
-// (docs/CQL.md).
+// (docs/protocol/chunk-form.md).
 struct ChunkState {
     std::uint64_t version = 0;
     std::vector<std::uint8_t> payload{};
@@ -1018,7 +1018,7 @@ class ChunkStore {
     [[nodiscard]] ChunkIdentityScanPage ScanChunkIdentitiesAt(const TxnSnapshot& snapshot,
         bool has_cursor, ChunkCoord cursor, std::size_t limit, bool with_data = false,
         const ChunkScanFilter* filter = nullptr, const ChunkAreaSelector* area = nullptr);
-    // Expiry (docs/reference/TABLES.md#expiry): visits at most `max_chunks`
+    // Expiry (docs/reference/tables/expiry.md): visits at most `max_chunks`
     // chunk identities after `cursor` in coordinate order and deletes their
     // present blocks whose u64 column `column_id` holds a time t with
     // 0 < t <= now_ms. Each chunk with such blocks is one ordinary commit of

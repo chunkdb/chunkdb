@@ -65,7 +65,7 @@ jobs:
           go-version-file: docs-cli/go.mod
       - name: Check documentation examples and links
         run: |
-          ctest --test-dir build -R '^docs_check$' --output-on-failure
+          ctest --test-dir build -R '^docs_check(_release_docs)?$' --output-on-failure
           nice -n 10 go build -C docs-cli -o "$GITHUB_WORKSPACE/page-bin/chunk-cli" ./cmd/chunk-cli
           build/chunkdb_docs_check image-tags
           nice -n 10 build/chunkdb_docs_check walkthrough --cli page-bin/chunk-cli

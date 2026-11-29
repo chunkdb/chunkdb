@@ -1,0 +1,29 @@
+# Find blocks by value
+
+```cql
+GET BLOCKS FROM table WHERE condition [COLUMNS column, ...] [LIMIT n] [AFTER 'cursor'] [ALLOW SCAN]
+```
+
+The statement requires READ. Check HELLO for `block_value_lookup` before sending it. It returns a page of rows `[x, y(, z), values...]` for present blocks with coordinates in the signed 64-bit range. Values follow COLUMNS or table schema order. Options may appear in any order, once each.
+
+```cql
+CREATE INDEX by_kind ON terrain (kind)
+GET BLOCKS FROM terrain WHERE kind = 1 AND height > 10 COLUMNS height LIMIT 100
+```
+
+Put the preferred indexed comparison first in a top-level AND. The first usable conjunct chooses one [fixed-width index](../tables/secondary-indexes.md#secondary-indexes). A bare block column compared with a literal or binary parameter by `=`, `<`, `<=`, `>` or `>=` qualifies on either side. A bare column also qualifies with BETWEEN, IN, or IS NOT NULL. Bool and bits columns support equality, IN and IS NOT NULL. IS NOT NULL on a float column needs a scan or another usable conjunct because it can match NaN. Null or NaN operands cannot match equality or an ordered comparison. The server checks the complete condition on candidates, including other AND terms and any nested OR.
+
+An OR or NOT around the whole condition, IS NULL, `<>`, and computations on the indexed operand do not select an index. A condition with potentially failing integer arithmetic uses a scan so it reports evaluation errors even on rows an index would skip. ALLOW SCAN permits the fallback wherever a usable index is absent. The server still chooses an eligible index. Transactions use a scan of their snapshot and any staged writes. A server opened read-only also needs ALLOW SCAN for this form.
+
+The reply has `rows`, `more` and `after`. LIMIT counts rows, defaults to 1024, and accepts 1 through 1024. An indexed page examines up to 4096 candidate positions and performs up to 64 chunk reads. A scanned page examines up to 4096 block slots across up to 64 chunks. Indexed pages order by index key, chunk coordinates, then local block index. Scans order by chunk coordinates, then local block index. This is the order of slots within a chunk, with local x varying fastest, then y, then z. Continue with the returned `after` as a quoted string while `more` is true, even if `rows` is empty. Reuse the same filter and parameters. Outside a transaction, each request sees its own current read state.
+
+An indexed continuation requires a usable plan on the same index slot and column. A replacement in that slot with the same key ordering can continue the lookup. If the plan is unavailable, restart the lookup with ALLOW SCAN to permit a scan. A scan continuation keeps its scan order and still requires ALLOW SCAN. Read-write transactions record the scanned chunks as whole-chunk reads.
+
+| Error | When |
+| --- | --- |
+| `INVALID_ARGUMENT reason=no_index` | WHERE cannot use an index and a scan needs ALLOW SCAN. The error names the condition's columns. |
+| `INVALID_ARGUMENT reason=index_unavailable` | A matching index cannot serve the query, or an indexed cursor cannot continue on its plan. |
+| `BUSY reason=index_changed` or `reason=index_resource` | The index changed during recheck or file resources were temporarily exhausted. Retry the same page. |
+| `OUT_OF_RANGE reason=response_limit` | A row or the framing it needs exceeds the response byte limit. A lone row can use a terminal page if bounded lookahead finds no next match. Request fewer columns. |
+
+[Block reference index](../BLOCKS.md)

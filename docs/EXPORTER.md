@@ -1,7 +1,7 @@
 # Export metrics to Prometheus
 
 The server serves no HTTP.
-`chunkdb_exporter` logs in to a server, reads [SHOW METRICS](reference/SERVER.md) on each scrape and serves the text at `GET /metrics` for Prometheus.
+`chunkdb_exporter` logs in to a server, reads [SHOW METRICS](reference/server/metrics.md) on each scrape and serves the text at `GET /metrics` for Prometheus.
 It ships beside `chunkdb_server` in the release archives and the Docker image.
 
 ## Set up
@@ -68,7 +68,7 @@ The listener holds at most 16 connections; a slow client delays no other one.
 ## Metrics
 
 Metric names, types and label names are fixed for 2.x: a 2.x release may add a metric or a label value, and renames, removes or retypes none.
-[SHOW METRICS](reference/SERVER.md#returns) says what the table metrics count.
+[SHOW METRICS](reference/server/metrics.md) says what the table metrics count.
 
 - By `class` (`auth`, `point_read`, `point_write`, `chunk_read`, `chunk_write`, `scan`, `range`, `conditional`, `barrier`, `admin`, `other`): the counter `chunkdb_commands_total`, also by `outcome` (`ok`, `error`), and the histogram `chunkdb_command_duration_seconds`.
 - The counter `chunkdb_errors_total` by `code`: `invalid_argument`, `out_of_range`, `auth_required`, `auth_failed`, `unknown_command`, `version_mismatch`, `internal`, `other`.

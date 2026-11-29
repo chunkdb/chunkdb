@@ -62,7 +62,6 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/resource.h>
-#include <time.h>
 #include <poll.h>
 #include <unistd.h>
 #endif
@@ -98,9 +97,7 @@ std::optional<double> ThreadCpuSeconds() {
     if (!GetThreadTimes(GetCurrentThread(), &creation, &exited, &kernel, &user)) return std::nullopt;
     return FileTimeSeconds(kernel) + FileTimeSeconds(user);
 #else
-    timespec now{};
-    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) return std::nullopt;
-    return static_cast<double>(now.tv_sec) + static_cast<double>(now.tv_nsec) / 1e9;
+    return detail::PosixThreadCpuSeconds();
 #endif
 }
 // CPU seconds and context switches of this process so far; switches stay 0 on Windows.

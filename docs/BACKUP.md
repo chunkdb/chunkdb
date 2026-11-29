@@ -34,7 +34,7 @@ Tables created after capture are outside the backup.
 
 ### Download a backup
 
-Run `BACKUP STREAM` on a connection whose client implements the [stream reply](PROTOCOL.md#backup-stream). It sends the full catalog using the same common-cut rules and inventory as BACKUP TO.
+Run `BACKUP STREAM` on a connection whose client implements the [stream reply](protocol/backup-stream.md#backup-stream). It sends the full catalog using the same common-cut rules and inventory as BACKUP TO.
 Write the nonempty bulk payloads in order to a private file, validate the container, and only publish the file after receiving the empty terminator. Protect the file as you would a directory backup.
 
 ```sh
@@ -137,7 +137,7 @@ chunkdb_restore ./backups/snapshot ./restored --archive ./archive --until-revisi
 
 An out-of-range error reports the available range for the table. If tombstone compaction advances the deletion floor, or a follower restart moves its sealed revision backwards, earlier covered cuts remain available. Take a fresh backup to restore from after that boundary.
 
-A broken chain, missing archive file or mismatched chunk base stops the restore. The server refuses an incomplete destination. After correcting the error or after an interruption, rerun the same command to recover it. If the generation was already installed and synced, a matching retry can finish publication after retention prunes the seal chain. Keep the original backup marker for that retry. If restore reports an unknown publication outcome after removing the guard, it preserves the installed files. See the [offline restore options](reference/SERVER.md#offline-restore-with-a-wal-archive).
+A broken chain, missing archive file or mismatched chunk base stops the restore. The server refuses an incomplete destination. After correcting the error or after an interruption, rerun the same command to recover it. If the generation was already installed and synced, a matching retry can finish publication after retention prunes the seal chain. Keep the original backup marker for that retry. If restore reports an unknown publication outcome after removing the guard, it preserves the installed files. See the [offline restore options](reference/server/archive-restore.md#offline-restore-with-a-wal-archive).
 
 ### Restore an incremental backup by commit time
 
@@ -196,7 +196,7 @@ SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE re
 A consumer of `world` then sees the restored epoch and resumes by its [lineage](CHANGE_FEED.md) or receives resync.
 After the swap, `world` reports each unchanged chunk at a version above every version it gave before, so an IF VERSION write with a version read before the swap is refused; read the chunk again first.
 SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
-See [Tables](reference/TABLES.md) for SWAP TABLES.
+See [Tables](reference/tables/table-names.md) for SWAP TABLES.
 
 ## 5. Restore one table offline
 
@@ -233,7 +233,7 @@ CHECK TABLE finds damaged chunk files while the server keeps serving:
 CHECK TABLE world
 ```
 
-It lists each damaged chunk with its coordinates, the damaged file and the `chunkdb_verify` code; see [Tables](reference/TABLES.md).
+It lists each damaged chunk with its coordinates, the damaged file and the `chunkdb_verify` code; see [Tables](reference/tables/check-table.md).
 It needs ADMIN on the table or MONITOR.
 
 A damaged chunk refuses BACKUP TO; SKIP DAMAGED backs up the other chunks:
@@ -259,13 +259,13 @@ Each healthy slot and all of its partitions are marked to resync on the next wat
 It refuses a chunk that passes the checks unless you add `--force`.
 It also refuses a chunk whose WAL a pending recovery needs, or whose deletion the coordinate inventory does not list yet, because opening the table needs its files; restore the table from a backup then.
 Finish a pending SWAP TABLES before quarantining any chunk in that data directory.
-Rebuild a damaged follower from its primary to preserve the correspondence between its data and its replication position.
+For a damaged follower, see [Resume or rebuild](REPLICATION.md#resume-or-rebuild) to preserve the correspondence between its data and its replication position.
 If it stops partway, run it again before starting the server; until then `chunkdb_verify` warns `quarantine_interrupted`.
 If a saved file is missing or differs from its quarantine record, the rerun refuses to remove any remaining live files.
 A run after a finished one reports the chunk as already quarantined.
 The moved files stay for inspection; `chunkdb_verify` lists them as `chunk_quarantined`, and you delete the entry when you no longer need it.
 
-To get the chunk's data back, restore it from a backup into a new table, start the server, and copy it with the [CLI](reference/CHUNKS.md) while both tables have the same columns:
+To get the chunk's data back, restore it from a backup into a new table, start the server, and copy it with the [CLI](reference/chunks/examples.md) while both tables have the same columns:
 
 ```sh
 chunkdb_restore --table world --as world_repair --area 3 -1 TO 3 -1 /backups/snapshot /var/lib/chunkdb
@@ -299,7 +299,7 @@ The server logs a warning for anything it cannot remove.
 - Unfinished migration recovery: restart the writer before taking another backup.
 - A fenced table: run RECOVER TABLE before taking another backup.
 - `OUTCOME_UNKNOWN` from BACKUP TO, or exit status 3 from `chunkdb_restore`: publication may have happened. Verify the destination before deciding whether to use it.
-- A failed RESTORE TABLE can leave the new name fenced if publication succeeded and the server could not undo it. Check DESCRIBE and [RECOVER TABLE](reference/TABLES.md#notes) before retrying.
+- A failed RESTORE TABLE can leave the new name fenced if publication succeeded and the server could not undo it. Check DESCRIBE and [RECOVER TABLE](reference/tables/recovery.md) before retrying.
 - RESTORE TABLE `TABLE_EXISTS`: restore under another name with AS.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
 - `chunkdb_restore --area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
