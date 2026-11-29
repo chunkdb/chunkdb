@@ -599,6 +599,8 @@ class TableCatalog {
     // restart recovers. After a failure the table stays fenced.
     // `cancelled` ends the wait for a running feature activation or backup.
     void RecoverTable(std::string_view name, std::stop_token cancelled = {});
+    // Pass the live registry when recovering a catalog that serves users.
+    void RecoverTable(std::string_view name, std::stop_token cancelled, UserRegistry* users);
     // Drops collected deletion identities older than before and reopens the table.
     [[nodiscard]] std::uint64_t CompactTombstones(std::string_view name, std::uint64_t before);
 
@@ -757,7 +759,7 @@ class TableCatalog {
     void RecordNameFloor(const std::filesystem::path& dir, bool* uncertain = nullptr);
     // Cleans interrupted operations, optionally for one table, and preserves
     // staging directories registered by running restores and migrations.
-    void RemoveInterruptedOperations(std::string_view table = {});
+    void RemoveInterruptedOperations(std::string_view table = {}, UserRegistry* users = nullptr);
     void OpenExistingTables();
     struct FoundTable;
     // Reads a table directory to open without changing it; a writer drops an
@@ -830,7 +832,9 @@ class TableCatalog {
     // RecoverTable or a restart drops the narrowing; the failure is rethrown.
     void EndNarrowing(Table& table, const TableOptions& options, const std::function<void(StoreManifest*)>& change);
     // Moves `dir` out of `tables/` into `.chunkdb.dropped/` and syncs both.
-    void MoveToDropped(const std::filesystem::path& dir, const std::string& name);
+    void MoveToDropped(const std::filesystem::path& dir, const std::string& name,
+        bool forget_grants = false, UserRegistry* users = nullptr);
+    void FinishDropGrantCleanup(const std::filesystem::path& intent, const std::string& table, UserRegistry* users);
     void RemoveDroppedTree(const std::filesystem::path& dropped) noexcept;
     // Ends an exclusive section with the table out of service: removed from
     // the catalog and gone for every connection holding it.

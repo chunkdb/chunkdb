@@ -1419,7 +1419,7 @@ void TableCatalog::RecordNameFloor(const std::filesystem::path& dir, bool* uncer
     }
 }
 
-void TableCatalog::RemoveInterruptedOperations(std::string_view table) {
+void TableCatalog::RemoveInterruptedOperations(std::string_view table, UserRegistry* users) {
     // Operation directories are named `<table>.<suffix>`; table names hold no dot.
     const std::string prefix = table.empty() ? std::string{} : std::string(table) + ".";
     for (const auto& dir : {StagingDir(), DroppedDir()}) {
@@ -1437,6 +1437,23 @@ void TableCatalog::RemoveInterruptedOperations(std::string_view table) {
             throw std::runtime_error("cannot list " + dir.string() + ": " + ec.message());
         }
         for (const auto& leftover : leftovers) {
+            const auto name = leftover.filename().string();
+            if (dir == DroppedDir() && name.ends_with(".grants")) {
+                if (!process_lock_) throw std::runtime_error("DROP TABLE grant recovery requires the exclusive writer lock");
+                const auto manifest = ReadDataDirManifest(config_.data_dir);
+                if (!manifest) throw std::runtime_error("data directory manifest disappeared");
+                RequireFeature(manifest->features, *FindFeature("catalog_apply"));
+                const auto dot = name.find('.');
+                const auto table_name = name.substr(0, dot);
+                const auto suffix = std::string_view(name).substr(dot + 1U);
+                if (!IsValidTableName(table_name) || suffix.size() != 23U ||
+                    suffix.substr(0, 16U).find_first_not_of("0123456789abcdef") != std::string_view::npos ||
+                    !std::filesystem::is_directory(std::filesystem::symlink_status(leftover))) {
+                    throw std::runtime_error("invalid DROP TABLE grant intent " + leftover.string());
+                }
+                FinishDropGrantCleanup(leftover, table_name, users);
+                continue;
+            }
             LogMessage(
                 LogLevel::kInfo,
                 LogComponent::kRecovery,
@@ -1775,6 +1792,10 @@ void TableCatalog::FenceTable(Table& table, const TableOptions& options, FenceNo
 }
 
 void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled) {
+    RecoverTable(name, cancelled, nullptr);
+}
+
+void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled, UserRegistry* users) {
     RequireWritable("RECOVER TABLE");
     auto topology = LockTopologyShared(cancelled);
     RequireValidTableName(name);
@@ -1876,7 +1897,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         // catalog until the restart that completes it.
         if (recovering_swap) RecoverFencedTableSwap(config_.data_dir, name);
         if (topology_unresolved) SyncCatalogNamespace();
-        RemoveInterruptedOperations(table_name);
+        RemoveInterruptedOperations(table_name, users);
         if (recovering_swap || IsDirectory(dir)) {
             auto found = ReadTableToOpen(table_name, dir);
             RequireRecoverableOptions(table_name, found.manifest);
@@ -2137,9 +2158,18 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     return table;
 }
 
-void TableCatalog::MoveToDropped(const std::filesystem::path& dir, const std::string& name) {
+void TableCatalog::MoveToDropped(const std::filesystem::path& dir, const std::string& name,
+    bool forget_grants, UserRegistry* users) {
     EnsureDirectoryPathExists(DroppedDir(), /*durable_sync=*/true);
-    const auto dropped = DroppedDir() / UniqueOperationName(name);
+    auto dropped = DroppedDir() / UniqueOperationName(name);
+    if (forget_grants) {
+        // Sync the intent before moving the table. Recovery uses the source
+        // name to distinguish an interrupted decision from a decided drop.
+        dropped += ".grants";
+        if (!CreateOwnerOnlyDirectory(dropped)) throw std::runtime_error("DROP TABLE grant intent already exists");
+        SyncDirectoryPath(DroppedDir());
+        dropped /= "table";
+    }
     EnterStatementDecision();
     const auto moved = MoveDirectoryNoReplace(dir, dropped);
     if (moved) {
@@ -2152,8 +2182,29 @@ void TableCatalog::MoveToDropped(const std::filesystem::path& dir, const std::st
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_DROP_SYNC_FAIL_ONCE"))
         throw std::runtime_error("injected directory sync failure after dropping a table");
     SyncDirectoryPath(TablesDir());
+    SyncDirectoryPath(dropped.parent_path());
+    if (forget_grants) FinishDropGrantCleanup(dropped.parent_path(), name, users);
+    else RemoveDroppedTree(dropped);
+}
+
+void TableCatalog::FinishDropGrantCleanup(const std::filesystem::path& intent, const std::string& table, UserRegistry* users) {
+    // The intent was created while the source name existed. Even if the
+    // destination child did not survive a power loss, a missing source
+    // after namespace sync means the grants must be removed.
+    if (!std::filesystem::exists(TablesDir() / table)) {
+        SyncDirectoryPath(intent);
+        if (users) {
+            users->ForgetTable(table);
+        } else if (auto stored = ReadUsersFile(config_.data_dir)) {
+            bool changed = false;
+            for (auto& [_, user] : stored->users) changed |= user.grants.erase(table) != 0U;
+            if (changed) WriteUsersFile(config_.data_dir, *stored);
+            else SyncDirectoryPath(config_.data_dir);
+        }
+    }
+    // The name can be reused only after the cleanup intent cannot come back.
+    std::filesystem::remove_all(intent);
     SyncDirectoryPath(DroppedDir());
-    RemoveDroppedTree(dropped);
 }
 
 void TableCatalog::RemoveDroppedTree(const std::filesystem::path& dropped) noexcept {
@@ -2263,6 +2314,13 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // it is fenced, with a fence made now, while a failure still serves it.
     auto fence = PrepareFence(table, table->name_, kFenceDropUnknown);
     fence.mapped().topology_unresolved = true;
+    const bool forget_grants = !follower_epoch && (users != nullptr || std::filesystem::exists(config_.data_dir / kUsersFileName));
+    if (forget_grants) {
+        if (!process_lock_) throw std::invalid_argument("DROP TABLE with catalog users requires the exclusive writer lock");
+        const auto directory = ReadDataDirManifest(config_.data_dir);
+        if (!directory) throw std::runtime_error("data directory manifest disappeared");
+        RequireFeature(directory->features, *FindFeature("catalog_apply"));
+    }
     // A table created later under this name must not issue this table's
     // tokens again: the data directory keeps a floor above all of them,
     // durably before the drop. Failing here fails the drop.
@@ -2276,7 +2334,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE")) {
             throw std::runtime_error("injected failure before moving a dropped table");
         }
-        MoveToDropped(table->dir_, table->name_);
+        MoveToDropped(table->dir_, table->name_, forget_grants, users);
     } catch (const std::exception& e) {
         std::error_code status_ec;
         const bool in_place = std::filesystem::exists(table->dir_, status_ec);
@@ -2286,6 +2344,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         if (in_place) {
             // Still in place: serve it again and report the failure.
             try {
+                if (forget_grants) RemoveInterruptedOperations(table->name_, users);
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_DROP_REOPEN_FAIL_ONCE"))
                     throw std::runtime_error("injected failure reopening a table that was not dropped");
                 auto reopened =
@@ -2311,9 +2370,6 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     }
     retire.Dismiss();
     RetireTable(*table, options);
-    // Keep grant cleanup inside catalog admission: a migration creating or
-    // granting the same name must follow the entire DROP operation.
-    if (users) users->ForgetTable(table->name_);
     LogMessage(
         LogLevel::kInfo,
         LogComponent::kStore,

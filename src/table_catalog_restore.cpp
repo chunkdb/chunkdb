@@ -75,7 +75,6 @@ class RestoreProgressLog {
 
 TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request) {
     RequireWritable("RESTORE TABLE");
-    auto topology = LockTopologyShared(request.cancelled);
     RequireNewTableName(request.name);
     const auto require_name = [&] {
         migration_health_->Check();
@@ -107,6 +106,7 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     TableRestoreResult result;
     result.name = request.name;
     StoreManifest manifest;
+    std::shared_lock<BackupMaintenanceGate> topology;
     std::shared_lock<BackupMaintenanceGate> metadata;
     std::unique_lock operations(operations_mutex_, std::defer_lock);
     TableOptions options;
@@ -122,6 +122,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
             throw FeatureAdmissionError("feature_disabled", "table_lineage",
                 "restore requires table_lineage on the backed-up table; enable it on the source and create another backup");
+        // Copying can call back into this catalog. Enter topology admission
+        // only after the last callback and before any other admission gate.
+        topology = LockTopologyShared(request.cancelled);
         // Keep the destination owner stable from the staged rewrite through publication.
         if (!feature_metadata_gate_.lock_shared(request.cancelled)) throw std::runtime_error("backup cancelled");
         metadata = std::shared_lock(feature_metadata_gate_, std::adopt_lock);

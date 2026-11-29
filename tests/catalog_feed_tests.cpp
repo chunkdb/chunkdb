@@ -883,6 +883,20 @@ void ArmFailpoint(const char* name) {
 #endif
 }
 
+void TestSnapshotCertifiesTableTopologyOnly() {
+    EngineFixture fixture;
+    auto session = fixture.Session();
+    assert(fixture.Run(*session, "CREATE SLOT 'saved' ON default") == "+OK\r\n");
+    ArmFailpoint("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE");
+    assert(fixture.Run(*session, "ALTER TABLE default SET checkpoint_updates = 32").starts_with("-ERR INTERNAL "));
+    const auto fence = fixture.catalog->Fence("default");
+    assert(fence && fence->info);
+    auto watcher = fixture.Watcher();
+    const auto whole = CatalogPush(NextBytes(*watcher->catalog_watch));
+    assert(whole.whole == true && HasEvent(whole, "table", "create", "default"));
+    assert(!HasEvent(whole, "slot", "create", "saved"));
+}
+
 template <typename Fn> bool Throws(Fn&& fn) {
     try {
         fn();
@@ -1006,6 +1020,7 @@ int main() {
     TestFailureEndsWatches();
     TestRefusedStatementTakesNoRevision();
     TestCancelAfterCatalogMark();
+    TestSnapshotCertifiesTableTopologyOnly();
     TestTableNeedingRecoveryKeepsWatch();
     TestConcurrentStatements();
     TestRenameAndSwap();

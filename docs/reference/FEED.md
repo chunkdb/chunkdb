@@ -204,15 +204,15 @@ For a slot, ACK of the merged revision acknowledges every merged change; after a
 WATCH CATALOG streams changes to tables, columns, users, grants and slots.
 It needs MONITOR or ADMIN on `*`; users, grants and slot owners appear only with MANAGES USERS.
 The reply is `{epoch, revision}`: the catalog epoch, and the catalog revision the watch starts at; one revision of an epoch names one catalog state.
-Without `AFTER`, the first push holds the whole catalog as one `create` for each visible table, user and slot.
+Without `AFTER`, the first push holds one `create` for each visible table, user and readable slot.
 Each catalog statement that reaches its decision takes the next revision when it ends, including one that then changed nothing or failed.
 A statement refused or cancelled before its decision takes no statement revision.
 An event carries what a statement changed, under its revision. When statements overlap, the feed waits for them to settle and can publish their combined changes at a later revision.
 When no visible change is pending, `[progress, epoch, revision]` advances the watch to the latest known revision.
 A progress push or a later visible change can advance past several revisions that changed nothing the watch can see.
-An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, marker]`, with `txn` null. `user` names the user whose statement sent the event and is null for snapshots, combined refreshes and watches without MANAGES USERS. `marker` is the bulk string `delta` for changes, `snapshot` for a complete inventory, or `incomplete` when the read overlapped a catalog decision, a table record was unavailable, or recovery must resolve a namespace change.
+An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, marker]`, with `txn` null. `user` names the user whose statement sent the event and is null for snapshots, combined refreshes and watches without MANAGES USERS. `marker` is the bulk string `delta` for changes, `snapshot` for a complete table topology, or `incomplete` when the read overlapped a catalog decision, a table record was unavailable, or recovery must resolve a namespace change. Table topology covers the visible table names and epochs. Slot records can be temporarily absent even in a `snapshot`, for example when the table is fenced after an options change. The feed can send their changes when it can read them again.
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
-A table's `data` is its DESCRIBE map without `revision`, so columns, CHECK constraints and options changes appear as `alter`.
+A table's `data` has the DESCRIBE fields except `revision`, so columns, CHECK constraints and options changes appear as `alter`. Above schema version 1 it also has `block_schema` and `chunk_schema` bulk strings, the corresponding [manifest schema areas](../STORAGE_FORMAT.md#schema-area-and-history), including the full schema histories. The fields describe published schema and exclude pending narrowing or CHECK changes.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
 A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including both `area` and `areas`.
 Changes to a slot's position, lag or loss state leave its catalog record as it was.
@@ -280,19 +280,19 @@ After OUTCOME_UNKNOWN, recover the table or restart before retrying.
 
 ## APPLY CATALOG
 
-`APPLY CATALOG $1` takes the RESP3 bytes of one [WATCH CATALOG](#watch-catalog) `catalog` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. It needs REPLICATION and an exclusive writer with the `catalog_revision` and `catalog_apply` directory features. Run it outside transactions.
+`APPLY CATALOG $1` takes the RESP3 bytes of one [WATCH CATALOG](#watch-catalog) `catalog` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. The value limit also applies to bootstrap and resync snapshots. Increasing the byte limit does not make a snapshot above the value limit applicable. APPLY CATALOG needs REPLICATION and an exclusive writer with the `catalog_revision` and `catalog_apply` directory features. Run it outside transactions.
 An existing directory can add a missing feature with [ENABLE FEATURE](TABLES.md#feature-activation). Restart after enabling `catalog_revision` to start its durable WATCH CATALOG clock.
 
 Send a `snapshot` to initialize a receiver or start a different catalog epoch. Send later deltas and progress in stream order. Gaps between revisions are allowed, and every catalog push requires the string marker. On `resync`, send the complete snapshot that follows. If it is marked `incomplete`, watch again for a complete snapshot.
 
-- A table create makes an empty follower with the primary's epoch, block and chunk columns, geometry, checks and table options. An unfollowed epoch in an `alter` can also create a follower. Creation requires schema version 1, the `feed_slots` feature, and options that agree with the receiver's explicit flags. A missing follower whose entry has a later schema version requires a seed that carries schema history.
+- A table create makes an empty follower with the primary's epoch, block and chunk columns, geometry, checks and table options. An unfollowed epoch in an `alter` can also create a follower. Creation requires the `feed_slots` feature and options that agree with the receiver's explicit flags. For schema versions above 1, creation uses the two binary schema areas in the descriptor to preserve the primary's schema history. A descriptor missing that history receives INVALID_ARGUMENT with reason `catalog_seed_required`.
 - A table drop removes a follower of that name. A drop and create of the same epoch move the existing follower, as does a swap expressed by the two table alters. The epoch and data move together.
 - A complete snapshot reconciles the follower names and drops followers whose epochs are absent. Use one primary per follower directory. A local writable table at a desired name is a conflict. Catalog replay ignores the reserved legacy table name `catalog`.
 - An alter at the same name and epoch leaves the follower's schema and options in place. User, grant, slot and index changes leave local state in place. Replay keeps grants attached to their local names.
 
 The response is the saved `{epoch, revision}`. A push at or below the saved revision in the same epoch returns the saved position. Use `SHOW APPLIED CATALOG` with REPLICATION to retrieve it after reconnecting to the exclusive writer. That query returns null before the first successful apply and on read-only and shared servers. SHOW STATUS also includes it under `applied_catalog`. Use the position in `WATCH CATALOG AFTER epoch revision` on the primary. If APPLY CATALOG fails, stop forwarding later pushes and resume from the stored position. Changes before the failure may already be visible and replay keeps matching epochs.
 
-Catalog replay sets up tables for an independent table replication stream. Table APPLY currently accepts commit and progress pushes. Table `schema`, `collect`, and `compact` pushes still receive INVALID_ARGUMENT. `APPLY GROUP $1 [$2 ...]` receives INVALID_ARGUMENT until commit group replication is available.
+Catalog replay sets up tables for an independent table replication stream. Table APPLY currently accepts commit and progress pushes. Table `schema`, `collect`, and `compact` pushes still receive INVALID_ARGUMENT. `APPLY GROUP $1 [$2 ...]` receives INVALID_ARGUMENT until commit group replication is available, after the server discards the parameter frames. If their combined byte lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), the server instead replies PROTOCOL and closes the connection.
 
 ## Limits
 

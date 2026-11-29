@@ -3,6 +3,7 @@
 // commits are sent as WATCH t REPLICATION pushes built from its chunk forms.
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <thread>
 #include <tuple>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
@@ -45,6 +47,10 @@ namespace chunkdb {
 struct CatalogApplyTestAccess {
     static bool TryAdmitTopology(TableCatalog& catalog) {
         std::shared_lock guard(catalog.topology_gate_, std::try_to_lock);
+        return guard.owns_lock();
+    }
+    static bool TryAdmitReplay(TableCatalog& catalog) {
+        std::unique_lock guard(catalog.topology_gate_, std::try_to_lock);
         return guard.owns_lock();
     }
 };
@@ -327,6 +333,141 @@ void TestCatalogOverlapKeepsRenameTogether() {
     ForwardCatalogFrame(follower, *watcher);
     assert(!follower.catalog->Find("a") && !watcher->catalog_watch->Next());
     assert(Form(follower.Run("GET CHUNK 0 0 FROM b")) == form);
+}
+
+void TestCatalogSeedsCoalescedCreateAndAlter() {
+    Server primary("chunkdb-catalog-schema-source");
+    Server follower("chunkdb-catalog-schema-follower");
+    auto watcher = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*watcher, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
+    ForwardCatalogFrame(follower, *watcher);
+
+    struct PauseCreateRefresh final : CommandEngineTestHook {
+        std::atomic<bool> armed{true};
+        std::latch entered{1}, release{1};
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kBeforeCatalogRefresh || !armed.exchange(false)) return;
+            entered.count_down();
+            release.wait();
+        }
+    } pause;
+    primary.engine->SetHookForTests(&pause);
+    std::thread create([&] {
+        auto session = Greeted(*primary.engine);
+        assert(primary.engine->Execute(*session, std::string("CREATE TABLE t ") + kColumns + "\r\n") == "+OK\r\n");
+    });
+    pause.entered.wait();
+    assert(primary.Run("ALTER TABLE t ADD COLUMN extra u8 NULL") == "+OK\r\n");
+    assert(!watcher->catalog_watch->Next());
+    pause.release.count_down();
+    create.join();
+    primary.engine->SetHookForTests(nullptr);
+    const auto position = ForwardCatalogFrame(follower, *watcher);
+    const auto source = primary.catalog->Require("t")->Info();
+    assert(source.schema.version == 2U && source.schema.history.size() == 1U && !watcher->catalog_watch->Next());
+    follower.Restart();
+    const auto restored = follower.catalog->Require("t")->Info();
+    assert(restored.follower && restored.store_id == source.store_id && restored.schema == source.schema &&
+        restored.chunk_schema == source.chunk_schema);
+    assert(follower.Run("SHOW APPLIED CATALOG") == position);
+    assert(primary.Run("SET BLOCK 0 0 IN t n = 7, extra = 3").front() == ':');
+    const auto form = Form(primary.Run("GET CHUNK 0 0 FROM t"));
+    assert(follower.Apply(CommitPush(StoreIdHex(source.store_id), FormVersion(form), FormTime(form), std::nullopt,
+        FormSchema(form), {FormChunk(0, 0, FormVersion(form), form)})) == "+applied\r\n");
+    assert(Form(follower.Run("GET CHUNK 0 0 FROM t")) == form);
+}
+
+void TestCatalogSubnormalAndOversizedDefaults() {
+    Server primary("chunkdb-catalog-defaults-source");
+    Server follower("chunkdb-catalog-defaults-follower");
+    assert(primary.Run("CREATE TABLE t (small f32 DEFAULT 1e-40, tiny f64 DEFAULT 1e-310) CHUNK 2 x 2") == "+OK\r\n");
+    auto watcher = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*watcher, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
+    ForwardCatalogFrame(follower, *watcher);
+    const auto expected = primary.catalog->Require("t")->Info().schema;
+    const auto actual = follower.catalog->Require("t")->Info().schema;
+    assert(actual == expected);
+    assert(std::fpclassify(std::get<float>(DecodeColumnValue(actual.columns[0], actual.columns[0].default_value.data()))) == FP_SUBNORMAL);
+    assert(std::fpclassify(std::get<double>(DecodeColumnValue(actual.columns[1], actual.columns[1].default_value.data()))) == FP_SUBNORMAL);
+
+    const std::string epoch(32U, 'd');
+    for (const auto* type : {"text(1) DEFAULT 'x'", "bytes(1) DEFAULT x'78'"}) {
+        const std::string create = std::string("CREATE TABLE v (n u8, payload ") + type + ") CHUNK 2 x 2";
+        assert(primary.Run(create) == "+OK\r\n");
+        auto event = CatalogTable(primary, "v");
+        const auto key = Bulk("default");
+        const auto marker = key + Bulk("x");
+        const auto at = event.find(marker);
+        assert(at != std::string::npos);
+        event.replace(at + key.size(), marker.size() - key.size(), Bulk(std::string(65536U, 'x')));
+        const auto push = CatalogFrame(epoch, 1U, {event}, Bulk("snapshot"));
+        ExpectError(follower.ApplyCatalog(push), "INVALID_ARGUMENT reason=invalid_argument malformed catalog push: variable default exceeds the width of column payload");
+        assert(follower.catalog->Find("t") && !follower.catalog->Find("v"));
+        assert(primary.Run("DROP TABLE v") == "+OK\r\n");
+    }
+}
+
+void TestCatalogRecoversVisibleCursorAfterSyncFailure() {
+    Server follower("chunkdb-catalog-cursor-recheck");
+    const std::string epoch(32U, 'a');
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 10U, {}, Bulk("snapshot"))) == CatalogPosition(epoch, 10U));
+    const auto progress = ProgressPush(epoch, 11U);
+    {
+        const ScopedEnv fail("CHUNKDB_FAILPOINT_APPLY_CATALOG_POSITION_SYNC_FAIL_ONCE", "1");
+        ExpectError(follower.ApplyCatalog(progress), "INTERNAL ");
+    }
+    const auto root = follower.catalog->data_dir();
+    const auto visible = ReadAppliedCatalog(root);
+    assert(visible && visible->revision == 11U);
+    std::atomic<bool> synced{false};
+    {
+        struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset;
+        SetDirectorySyncObserverForTests([&](const auto& path) { if (path == root) synced.store(true); });
+        assert(follower.Run("SHOW APPLIED CATALOG") == CatalogPosition(epoch, 11U));
+    }
+    assert(synced.load());
+    assert(follower.ApplyCatalog(progress) == CatalogPosition(epoch, 11U));
+}
+
+void TestCatalogDropSkipsFencedWritableTable() {
+    Server primary("chunkdb-catalog-drop-fenced-source");
+    Server follower("chunkdb-catalog-drop-fenced-target");
+    assert(primary.Run(std::string("CREATE TABLE a ") + kColumns) == "+OK\r\n");
+    assert(follower.Run(std::string("CREATE TABLE b ") + kColumns) == "+OK\r\n");
+    const std::string epoch(32U, 'a');
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 1U, {CatalogTable(primary, "a")}, Bulk("snapshot"))) ==
+        CatalogPosition(epoch, 1U));
+    {
+        const ScopedEnv fail("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE", "1");
+        ExpectError(follower.Run("ALTER TABLE b SET checkpoint_updates = 19"), "INTERNAL ");
+    }
+    const auto local = follower.catalog->Fence("b");
+    assert(local && local->info && !local->info->follower);
+    const auto drop = CatalogFrame(epoch, 2U, {CatalogEvent("table", "drop", "a", {}, Null()),
+        CatalogEvent("table", "drop", "b", {}, Null())});
+    assert(follower.ApplyCatalog(drop) == CatalogPosition(epoch, 2U));
+    assert(!follower.catalog->Find("a") && follower.catalog->Fence("b"));
+}
+
+void TestRestoreAllowsCatalogApplyFromProgress() {
+    test::ScopedTempDir backups("chunkdb-restore-catalog-progress-backup");
+    Server source("chunkdb-restore-catalog-progress-source", backups.path());
+    Server target("chunkdb-restore-catalog-progress-target");
+    assert(source.Run(std::string("CREATE TABLE t ") + kColumns) == "+OK\r\n");
+    assert(source.Run("BACKUP TO 'snapshot'").starts_with("%"));
+    const std::string epoch(32U, 'b');
+    const auto push = CatalogFrame(epoch, 1U, {CatalogTable(source, "t")}, Bulk("snapshot"));
+    bool called = false;
+    const auto restored = target.catalog->RestoreTable(TableRestoreRequest{.backup = backups.path() / "snapshot", .table = "t",
+        .name = "restored", .progress = [&](std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t) {
+            if (called) return;
+            called = true;
+            // Assert before the synchronous callback would deadlock.
+            assert(CatalogApplyTestAccess::TryAdmitReplay(*target.catalog));
+            assert(target.ApplyCatalog(push) == CatalogPosition(epoch, 1U));
+        }});
+    assert(called && restored.name == "restored" && target.catalog->Require("t")->follower());
+    assert(!target.catalog->Require("restored")->follower());
 }
 
 void TestCatalogWaitsForDropRecovery() {
@@ -1341,6 +1482,11 @@ int main(int argc, char** argv) {
     TestApplyCatalog();
     TestApplyCatalogRefusals();
     TestCatalogOverlapKeepsRenameTogether();
+    TestCatalogSeedsCoalescedCreateAndAlter();
+    TestCatalogSubnormalAndOversizedDefaults();
+    TestCatalogRecoversVisibleCursorAfterSyncFailure();
+    TestCatalogDropSkipsFencedWritableTable();
+    TestRestoreAllowsCatalogApplyFromProgress();
     TestCatalogWaitsForDropRecovery();
     TestCatalogChecksExplicitOptionsBeforeChangingNames();
     TestCatalogHoldsTopologyThroughPositionPublication();

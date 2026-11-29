@@ -37,7 +37,7 @@ inline constexpr std::uint32_t kFeatureCatalogRevision = 128U;
 // in its commit (docs/design/MESSAGES.md). Older writers must refuse: they
 // would read the TLV as damage.
 inline constexpr std::uint32_t kFeatureMessages = 512U;
-// The upstream catalog position in chunkdb.follow, owned by the directory.
+// The upstream catalog position and local DROP grant cleanup intents.
 inline constexpr std::uint32_t kFeatureCatalogApply = 0x800U;
 
 struct FeatureDefinition {
@@ -56,7 +56,7 @@ inline constexpr std::array<FeatureDefinition, 10> kFeatureRegistry{{
     {"commit_groups", kFeatureCommitGroups, true, "directory commit decisions and grouped table artifacts"},
     {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
     {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
-    {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position in chunkdb.follow"},
+    {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position and DROP grant cleanup"},
 }};
 inline constexpr FeatureFlags kKnownFeatures{.incompat = kFeatureFeedSlots | kFeatureMigrations |
     kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel | kFeatureCommitGroups |

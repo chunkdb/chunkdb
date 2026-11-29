@@ -92,9 +92,11 @@ A filesystem rollback or a cold copy of the data directory keeps the catalog epo
 
 WATCH CATALOG waits for overlapping decisions to settle before publishing their combined delta. A namespace operation whose durability or final names are unresolved stays fenced, and snapshot pushes are marked `incomplete`. Recovery syncs the visible namespace and the feed publishes the settled inventory after the affected names have recovered.
 
-APPLY CATALOG commits each table creation, rename, swap or drop at its ordinary DDL boundary. It excludes concurrent local name changes from reconciliation through position publication. The server syncs changed names before storing the upstream position in `chunkdb.follow` by atomic replace with file and directory sync. It returns that position after both syncs. Catalog progress pushes also store their position durably. An exclusive writer syncs the directory before treating a position recovered after a process restart as saved.
+APPLY CATALOG commits each table creation, rename, swap or drop at its ordinary DDL boundary. It excludes concurrent local name changes from reconciliation through position publication. The server syncs changed names before storing the upstream position in `chunkdb.follow` by atomic replace with file and directory sync. It returns that position after both syncs. Catalog progress pushes also store their position durably. After a process restart or an error following replacement, the exclusive writer syncs the directory before treating the recovered position as saved.
 
 A crash or I/O failure can leave a prefix of the table changes visible at the previous applied position. Resume from that position and replay the event. The receiver matches by epoch, so it preserves tables already created or moved by that event. The receiver refuses further replay if it cannot read a valid position record.
+
+When a local DROP needs to clean up grants, it syncs an intent before moving the table. After a failed move or directory sync, RECOVER TABLE or writer startup settles the namespace and completes the grant cleanup for a drop that took effect. The name becomes reusable only after the old exact-name grants and the intent have been durably removed. A replication drop retains local grants.
 
 ## Disk full
 

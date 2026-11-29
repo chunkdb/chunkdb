@@ -39,7 +39,7 @@ Other pushes on the same stream:
 
 ## WATCH CATALOG marker
 
-WATCH CATALOG carries an eighth element as a bulk string. `snapshot` authorizes APPLY CATALOG to drop followers whose epochs the inventory omits. Changes carry `delta`, and uncertain inventories carry `incomplete`. APPLY CATALOG requires a string marker so a boolean from an earlier sender cannot turn an incomplete snapshot into a delta.
+WATCH CATALOG carries an eighth element as a bulk string. `snapshot` certifies the visible table names and epochs and authorizes APPLY CATALOG to drop followers whose epochs the topology omits. Slot records may temporarily be absent. Changes carry `delta`, and uncertain table topology carries `incomplete`. APPLY CATALOG requires a string marker so a boolean from an earlier sender cannot turn an incomplete snapshot into a delta.
 
 ## Capture
 

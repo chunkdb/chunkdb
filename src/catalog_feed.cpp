@@ -173,6 +173,8 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
             // Before anything is published under this revision: a start must not
             // let a consumer resume where tables could not be read.
             const bool unread = !state.unknown_tables.empty() || !state.unknown_slots.empty();
+            // The snapshot marker certifies table names and epochs. Unread
+            // slots still hold the durable catalog revision open.
             const bool complete = state.unknown_tables.empty();
             clock_->Hold(unread);
             if (!unread) clock_->Settle(revision);
@@ -275,6 +277,7 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
         // none ended during it; with none running the read saw the catalog of
         // the current revision, else the clock gives a new one.
         revision = clock_->Snapshot();
+        // A table topology snapshot can temporarily omit unreadable slots.
         complete = !state->topology_unresolved && state->unknown_tables.empty() && !clock_->HasRunning();
     }
     std::lock_guard lock(mutex_);

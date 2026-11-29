@@ -651,7 +651,9 @@ struct FileUsage {
         if (info.geometry.dims == 3U) Protocol::AppendInteger(reply, third);
     };
     const auto& checks = info.schema.checks;
-    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U));
+    const bool history = !revision && info.schema.version > 1U;
+    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) +
+        (checks.empty() ? 0U : 1U) + (history ? 2U : 0U));
     key("table");
     Protocol::AppendBulk(reply, info.name);
     key("version");
@@ -720,6 +722,15 @@ struct FileUsage {
             key("expression");
             Protocol::AppendBulk(reply, check.expression);
         }
+    }
+    if (history) {
+        const auto append = [&](std::string_view field, const std::vector<std::uint8_t>& bytes) {
+            key(field);
+            Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        };
+        // A pending narrowing or CHECK is not an upstream schema version.
+        append("block_schema", EncodeTableSchema(info.schema.pending ? WithoutPendingNarrowing(info.schema) : info.schema));
+        append("chunk_schema", EncodeChunkSchema(info.chunk_schema));
     }
     if (fenced != nullptr) {
         key("fenced");
@@ -2849,7 +2860,7 @@ std::string CommandEngine::ExecuteStatement(
                     const auto request_stop = [&] { cancelled.request_stop(); };
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
                     std::stop_callback statement(StatementStopToken(), request_stop);
-                    catalog_->RecoverTable(recover.table, cancelled.get_token());
+                    catalog_->RecoverTable(recover.table, cancelled.get_token(), config_.users.get());
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::CompactTombstones& compact) {

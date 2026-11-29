@@ -37,6 +37,8 @@ data_dir/
   .chunkdb.lock/                      writer-process lock
   .chunkdb.staging/                    table creation and restore staging
   .chunkdb.dropped/                    tables renamed out of the catalog
+  .chunkdb.dropped/<name>.<16 hex>.grants/  local DROP grant-cleanup intent, with catalog_apply
+    table/                            table renamed out by a local DROP with grant cleanup
   .chunkdb.backups/                    temporary pinned backup files
   chunkdb.groups.objects/             commit group owner objects, not created by this build
   chunkdb.groups.journal/             commit group journal generations, not created by this build
@@ -77,6 +79,7 @@ Linux and macOS exchange the directories atomically and sync `tables/`. Windows 
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
 DROP raises and syncs the root version floor before moving the closed table into `.chunkdb.dropped/`.
 The rename commits the drop; deletion can finish at startup.
+A local DROP with a user registry or a saved `chunkdb.users` requires the `catalog_apply` feature and an exclusive writer. It creates an owner-only `.chunkdb.dropped/<name>.<16 lowercase hex digits>.grants/` directory and syncs `.chunkdb.dropped/` before renaming the table into the intent's `table/` child. The suffix is the ordinary DROP operation suffix. The writer syncs `tables/` and the intent directory after the rename. When `tables/<name>/` is absent, it durably removes grants for that exact name from `chunkdb.users` before removing the intent tree and syncing `.chunkdb.dropped/`. If recovery finds the source name still present after syncing the namespace, it discards the intent and retains the grants. Replication drops use the ordinary dropped-table path and leave local grants in place.
 Writer startup recovers decided migrations and then a pending swap before interrupted-table cleanup and table opening.
 RECOVER TABLE finishes a pending swap that names the table, removes that table's interrupted entries in `.chunkdb.staging/` and `.chunkdb.dropped/`, then opens `tables/<name>/` when it exists.
 It never completes a decided migration; a pending decision fences the catalog until writer startup.
@@ -119,7 +122,7 @@ Directory and table incompat bit 6 (`0x40`), named `commit_groups`, owns checked
 It also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`; a missing claimed owner is damage.
 Directory incompat bit 7 (`0x80`), named `catalog_revision`, owns `chunkdb.catalog`; a build without it would change the catalog without recording a revision, so it must refuse the directory.
 Directory and table incompat bit 9 (`0x200`), named `messages`, owns MESSAGE WAL TLVs.
-Directory incompat bit 11 (`0x800`), named `catalog_apply`, owns `chunkdb.follow`.
+Directory incompat bit 11 (`0x800`), named `catalog_apply`, owns `chunkdb.follow` and local DROP grant-cleanup intents.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
 
 Data-directory incompat bit 1 (`0x2`) enables named migrations.
@@ -194,7 +197,7 @@ Backups do not copy it, so a restored directory starts a new epoch.
 | 24 | Upstream catalog revision (`u64`) |
 | 32 | CRC32 of bytes 0–31 (`u32`) |
 
-The exclusive writer creates or replaces this file atomically with file and directory sync after applying the event. After restart the exclusive writer syncs the parent directory on first reading a valid position. Missing means APPLY CATALOG has no upstream position. A malformed record fails APPLY CATALOG and position queries on the exclusive writer and is an error in `chunkdb_verify`. Backups leave it out.
+The exclusive writer creates or replaces this file atomically with file and directory sync after applying the event. An error after replacement invalidates the live position cache. On restart or cache invalidation, the exclusive writer syncs the parent directory on first reading a valid position before answering a query or skipping a duplicate. Missing means APPLY CATALOG has no upstream position. A malformed record fails APPLY CATALOG and position queries on the exclusive writer and is an error in `chunkdb_verify`. Backups leave it out.
 
 ### Table manifest
 

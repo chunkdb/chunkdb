@@ -571,6 +571,60 @@ void TestRenameTableGrants() {
     ExpectError(server.Run(carol, "ALTER TABLE archive RENAME TO logs"), "PERMISSION_DENIED ADMIN on logs");
 }
 
+void TestFailedDropFinishesGrantCleanup() {
+    for (const bool restart : {false, true}) {
+        Server server;
+        auto admin = server.LoggedIn("admin", "secret");
+        auto reader = [&] {
+            ExpectReply(server.Run(admin, "CREATE USER reader VERIFIER $1", {VerifierText("pw")}), "+OK\r\n");
+            return server.LoggedIn("reader", "pw");
+        }();
+        const auto create = "CREATE TABLE t (bits bits(4)) CHUNK 2 x 2";
+        ExpectReply(server.Run(admin, create), "+OK\r\n");
+        ExpectReply(server.Run(admin, "GRANT READ ON t TO reader"), "+OK\r\n");
+        ExpectReply(server.Run(reader, "GET BLOCK 0 0 FROM t"), "_\r\n");
+        {
+            chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_SYNC_FAIL_ONCE", "1");
+            ExpectError(server.Run(admin, "DROP TABLE t"), "INTERNAL");
+        }
+        assert(server.users->Find("reader")->grants.contains("t"));
+        if (!restart) {
+            ExpectReply(server.Run(admin, "RECOVER TABLE t"), "+OK\r\n");
+            ExpectReply(server.Run(admin, create), "+OK\r\n");
+            ExpectError(server.Run(reader, "GET BLOCK 0 0 FROM t"), "NO_TABLE");
+        } else {
+            server.engine.reset();
+            server.users.reset();
+            server.catalog.reset();
+            chunkdb::CatalogConfig config;
+            config.data_dir = server.dir.path();
+            server.catalog = std::make_shared<chunkdb::TableCatalog>(config);
+            const auto saved = chunkdb::ReadUsersFile(server.dir.path());
+            assert(saved && !saved->users.at("reader").grants.contains("t"));
+            server.users = std::make_shared<chunkdb::UserRegistry>(server.dir.path(), std::nullopt,
+                std::array<std::uint8_t, 32>{7});
+            server.engine = std::make_unique<CommandEngine>(chunkdb::EngineConfig{.require_auth = true, .users = server.users}, server.catalog);
+            auto next_admin = server.LoggedIn("admin", "secret");
+            auto next_reader = server.LoggedIn("reader", "pw");
+            ExpectReply(server.Run(next_admin, create), "+OK\r\n");
+            ExpectError(server.Run(next_reader, "GET BLOCK 0 0 FROM t"), "NO_TABLE");
+        }
+    }
+}
+
+void TestCatalogDropPreservesLocalGrants() {
+    Server server;
+    auto admin = server.LoggedIn("admin", "secret");
+    ExpectReply(server.Run(admin, "GRANT REPLICATION ON * TO admin"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "CREATE USER reader VERIFIER $1", {VerifierText("pw")}), "+OK\r\n");
+    const std::string epoch(32U, 'a');
+    ExpectReply(server.Run(admin, "CREATE TABLE t (bits bits(4)) CHUNK 2 x 2 WITH follower = '" + epoch + "'"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT READ ON t TO reader"), "+OK\r\n");
+    const std::string catalog = ">8\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n:1\r\n:1\r\n_\r\n*0\r\n_\r\n$8\r\nsnapshot\r\n";
+    assert(server.Run(admin, "APPLY CATALOG $1", {catalog}).starts_with("%2\r\n"));
+    assert(!server.catalog->Find("t") && server.users->Find("reader")->grants.contains("t"));
+}
+
 // Runs `at_forget` on the second users change of this thread's rename: the
 // removal of the old name's grants, after they were copied to the new name.
 struct PauseRenameGrants final : chunkdb::MigrationTestHook {
@@ -1372,6 +1426,8 @@ int main(int argc, char** argv) {
     TestServerRights();
     TestPrefixGrants();
     TestRenameTableGrants();
+    TestFailedDropFinishesGrantCleanup();
+    TestCatalogDropPreservesLocalGrants();
     TestRenameGrantFailures();
     TestRenamePrefixGrants();
     TestRecreatedUser();

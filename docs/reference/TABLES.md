@@ -209,6 +209,7 @@ A chunk with metadata differing from that baseline is populated even when it has
 At least one fixed-width column must remain.
 A text-only application can use `kind u1 DEFAULT 0` alongside its text column.
 DROP TABLE deletes its data, durable slots, and table-specific grants.
+With a live user registry or a saved `chunkdb.users`, DROP TABLE requires an exclusive writer and the `catalog_apply` directory feature. Recovering a local drop that took effect finishes removing its exact-name grants before the name can be reused. A drop through APPLY CATALOG keeps the local grants.
 It waits for a running backup to pin its tables and save their grants, so a backup holds the table with its grants or neither.
 Use [Migrations](MIGRATIONS.md) to record repeatable schema changes.
 

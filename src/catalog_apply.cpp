@@ -2,17 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
-#include <locale>
+#include <locale.h>
 #include <map>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +29,10 @@
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "table_options_text.hpp"
+
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 namespace chunkdb {
 namespace {
@@ -92,10 +99,31 @@ Float Floating(const Value& value) {
     if (value.text == "nan") return std::numeric_limits<Float>::quiet_NaN();
     if (value.text == "inf") return std::numeric_limits<Float>::infinity();
     if (value.text == "-inf") return -std::numeric_limits<Float>::infinity();
-    Float number = 0;
-    std::istringstream input{std::string(value.text)};
-    input.imbue(std::locale::classic());
-    if (!(input >> std::noskipws >> number) || input.peek() != std::char_traits<char>::eof())
+    if (value.text.empty() || value.text.size() > 64U || value.text.find_first_not_of("0123456789+-.eE") != std::string_view::npos)
+        Bad("invalid floating point default");
+    const std::string text(value.text);
+    char* end = nullptr;
+    Float number;
+#ifdef _WIN32
+    const auto locale = _create_locale(LC_NUMERIC, "C");
+    if (!locale) throw std::runtime_error("cannot create the C numeric locale");
+    errno = 0;
+    if constexpr (std::is_same_v<Float, float>) number = _strtof_l(text.c_str(), &end, locale);
+    else number = _strtod_l(text.c_str(), &end, locale);
+    const int conversion_error = errno;
+    _free_locale(locale);
+#else
+    const auto locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    if (!locale) throw std::runtime_error("cannot create the C numeric locale");
+    errno = 0;
+    if constexpr (std::is_same_v<Float, float>) number = strtof_l(text.c_str(), &end, locale);
+    else number = strtod_l(text.c_str(), &end, locale);
+    const int conversion_error = errno;
+    freelocale(locale);
+#endif
+    // Darwin reports ERANGE for nonzero subnormals as well as overflow.
+    if (end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(number) ||
+        (conversion_error == ERANGE && (number == Float{} || std::abs(number) >= std::numeric_limits<Float>::max())))
         Bad("invalid floating point default");
     return number;
 }
@@ -109,11 +137,9 @@ ColumnValue DefaultValue(const Column& column, const Value& value) {
         case ColumnKind::kBool: return Boolean(value);
         case ColumnKind::kFloat32: return Floating<float>(value);
         case ColumnKind::kFloat64: return Floating<double>(value);
-        case ColumnKind::kText: return std::string(String(value));
-        case ColumnKind::kBytes: {
-            const auto bytes = String(value);
-            return BytesValue{.bytes = std::vector<std::uint8_t>(bytes.begin(), bytes.end())};
-        }
+        case ColumnKind::kText:
+        case ColumnKind::kBytes:
+            throw std::logic_error("variable defaults are already encoded");
         case ColumnKind::kBits: {
             const auto bits = column.type.size;
             const auto bytes = String(value);
@@ -152,10 +178,12 @@ TableSchema InitialSchema(const Value& value) {
             if (column.type.kind == ColumnKind::kUnsigned && supplied.type == '$' && supplied.text == "COMMIT_TIME") {
                 column.default_commit_time = true;
                 column.default_value.assign(8U, 0U);
+            } else if (IsFixedWidth(column.type.kind)) {
+                column.default_value = EncodeColumnValue(column, DefaultValue(column, supplied));
             } else {
-                const auto decoded = DefaultValue(column, supplied);
-                column.default_value = IsFixedWidth(column.type.kind) ? EncodeColumnValue(column, decoded)
-                    : EncodeVarValue(column, decoded);
+                const auto bytes = String(supplied);
+                if (bytes.size() > column.type.size) Bad("variable default exceeds the width of column " + column.name);
+                column.default_value.assign(bytes.begin(), bytes.end());
             }
         }
         schema.columns.push_back(std::move(column));
@@ -171,20 +199,35 @@ struct DesiredTable {
 };
 
 TableDefinition Definition(const DesiredTable& desired, const TableOptions& defaults, const DataDirManifest& directory) {
-    if (desired.version != 1U) {
-        throw TableArgumentError("catalog_seed_required", "APPLY CATALOG needs a seeded follower for table '" +
-            std::string(String(Field(desired.fields, "table"))) + "' at schema version " + std::to_string(desired.version));
-    }
-    auto schema = InitialSchema(Field(desired.fields, "columns"));
-    auto chunks = InitialSchema(Field(desired.fields, "chunk_columns"));
-    if (const auto at = desired.fields.find("checks"); at != desired.fields.end()) {
-        const auto& checks = Array(*at->second);
-        if (checks.size() > kMaxChecksPerTable) Bad("too many checks");
-        for (const auto& entry : checks) {
-            const auto check = Map(entry);
-            schema.checks.push_back(CheckConstraint{.name = std::string(String(Field(check, "name"))),
-                .expression = std::string(String(Field(check, "expression")))});
+    TableSchema schema, chunks;
+    if (desired.version == 1U) {
+        schema = InitialSchema(Field(desired.fields, "columns"));
+        chunks = InitialSchema(Field(desired.fields, "chunk_columns"));
+        if (const auto at = desired.fields.find("checks"); at != desired.fields.end()) {
+            const auto& checks = Array(*at->second);
+            if (checks.size() > kMaxChecksPerTable) Bad("too many checks");
+            for (const auto& entry : checks) {
+                const auto check = Map(entry);
+                schema.checks.push_back(CheckConstraint{.name = std::string(String(Field(check, "name"))),
+                    .expression = std::string(String(Field(check, "expression")))});
+            }
         }
+    } else {
+        const auto block = desired.fields.find("block_schema"), chunk = desired.fields.find("chunk_schema");
+        if (block == desired.fields.end() || chunk == desired.fields.end())
+            throw TableArgumentError("catalog_seed_required", "APPLY CATALOG needs the schema history for table '" +
+                std::string(String(Field(desired.fields, "table"))) + "' at schema version " + std::to_string(desired.version));
+        const auto blocks_bytes = String(*block->second), chunks_bytes = String(*chunk->second);
+        if (blocks_bytes.size() > kStoreManifestMaxSize || chunks_bytes.size() > kStoreManifestMaxSize)
+            Bad("table schema history is too large");
+        try {
+            schema = DecodeTableSchema(reinterpret_cast<const std::uint8_t*>(blocks_bytes.data()), blocks_bytes.size());
+            chunks = DecodeChunkSchema(reinterpret_cast<const std::uint8_t*>(chunks_bytes.data()), chunks_bytes.size());
+        } catch (const std::runtime_error& error) {
+            Bad(error.what());
+        }
+        if (schema.version != desired.version || chunks.version != desired.version || schema.pending || chunks.pending)
+            Bad("table schema history does not name the published schema version");
     }
     const auto dims = Unsigned(Field(desired.fields, "dims"), 3U);
     if (dims != 2U && dims != 3U) Bad("table dimensions must be 2 or 3");
@@ -333,8 +376,8 @@ void RequireCatalogFollower(const Table& table, const StoreId& epoch) {
 void TableCatalog::LoadAppliedCatalog() {
     if (applied_catalog_loaded_) return;
     const auto position = ReadAppliedCatalog(config_.data_dir);
-    // A process crash can leave the replacement visible before its parent
-    // directory was synced. Confirm it before any duplicate can acknowledge it.
+    // A crash or post-replace I/O error can leave a visible position without
+    // a synced parent directory. Confirm it before reporting the position.
     if (position) SyncDirectoryPath(config_.data_dir);
     applied_catalog_ = position;
     applied_catalog_loaded_ = true;
@@ -396,9 +439,12 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
                 }
             }
         }
-        for (const auto& fence : Fences()) {
-            if (touched(fence.table) && (!fence.info || fence.info->follower || push.desired.contains(fence.table)))
+        const auto refuse_fence = [&](const TableFence& fence) {
+            if (!fence.info || fence.info->follower || push.desired.contains(fence.table))
                 throw TableFencedError("table '" + fence.table + "' is fenced; run RECOVER TABLE " + fence.table);
+        };
+        for (const auto& fence : Fences()) {
+            if (touched(fence.table)) refuse_fence(fence);
         }
 
         std::vector<std::pair<std::string, StoreId>> drops;
@@ -469,7 +515,7 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
         for (const auto& name : push.drops) {
             if (const auto table = Find(name); table && table->follower())
                 throw TableArgumentError("catalog_conflict", "table '" + name + "' still holds a follower");
-            ThrowIfFenced(name);
+            if (const auto fence = Fence(name)) refuse_fence(*fence);
         }
         SyncCatalogNamespace();
     }
@@ -488,9 +534,15 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
     bytes.insert(bytes.end(), push.position.epoch.begin(), push.position.epoch.end());
     WriteLe64(bytes, push.position.revision);
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
-    AtomicWrite(config_.data_dir / kAppliedCatalogFileName, bytes, /*fsync_file=*/true, /*fsync_directory=*/true,
-        /*out_replaced=*/nullptr, /*after_rename_failpoint=*/nullptr, /*enable_generic_failpoints=*/false,
-        /*before_replace=*/nullptr, "CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_REPLACE_ONCE");
+    bool replaced = false;
+    try {
+        AtomicWrite(config_.data_dir / kAppliedCatalogFileName, bytes, /*fsync_file=*/true, /*fsync_directory=*/true,
+            &replaced, "CHUNKDB_FAILPOINT_APPLY_CATALOG_POSITION_SYNC_FAIL_ONCE", /*enable_generic_failpoints=*/false,
+            /*before_replace=*/nullptr, "CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_REPLACE_ONCE");
+    } catch (const std::exception&) {
+        if (replaced) applied_catalog_loaded_ = false;
+        throw;
+    }
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_POSITION_ONCE")) ExitAbruptly(86);
     applied_catalog_ = push.position;
     return push.position;

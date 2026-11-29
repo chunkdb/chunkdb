@@ -3630,6 +3630,27 @@ void TestParameterFrameSum() {
     for (const char* value : {"a", "b", "c", "d", "e"}) assert(client.ReadBulkText() == value);
 }
 
+void TestApplyGroupParameterDiscard() {
+    ServerHarness harness("apply-group-discard", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient small("127.0.0.1", harness.port);
+    small.Hello();
+    small.SendBytes("APPLY GROUP $1 $2\r\n" + Frame("one") + Frame("two") + "PING\r\n");
+    assert(small.ReadLine() == "-ERR INVALID_ARGUMENT APPLY GROUP requires commit group replication, which is not available yet\r\n");
+    assert(small.ReadLine() == "+PONG\r\n");
+
+    RawClient oversized("127.0.0.1", harness.port);
+    oversized.Hello();
+    constexpr std::size_t bytes = 700U * 1024U;
+    oversized.SendLine("APPLY GROUP $1 $2");
+    oversized.SendBytes(Frame(std::string(bytes, 'x')));
+    // Each length fits the budget on its own. The second header makes the
+    // aggregate exceed it, so the server closes without draining that body.
+    oversized.SendBytes("$" + std::to_string(bytes) + "\r\n");
+    assert(oversized.ReadLine() == "-ERR PROTOCOL unparsed parameter bytes exceed the configured limit\r\n");
+    assert(oversized.WaitForClose(std::chrono::seconds(5)));
+}
+
 // A request line cut off by the end of the stream is not executed: the
 // client may have been interrupted in the middle of it ("DROP TABLE t" of
 // "DROP TABLE t2").
@@ -9000,6 +9021,7 @@ int main(int argc, char** argv) {
         run("TestChunkGetLengthsAndForms", TestChunkGetLengthsAndForms);
         run("TestChunkPutWritesAndFraming", TestChunkPutWritesAndFraming);
         run("TestParameterFrameSum", TestParameterFrameSum);
+        run("TestApplyGroupParameterDiscard", TestApplyGroupParameterDiscard);
         run("TestUnterminatedLineIsNotExecuted", TestUnterminatedLineIsNotExecuted);
         run("TestHandshakeIsBounded", TestHandshakeIsBounded);
         run("TestHelloDeadlineEndsAPartialLine", TestHelloDeadlineEndsAPartialLine);
