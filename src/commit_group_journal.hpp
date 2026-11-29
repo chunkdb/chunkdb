@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "commit_group_format.hpp"
@@ -27,6 +28,9 @@ struct CommitJournalRecord {
     crypto::Sha256Digest sha256{};
 };
 
+using CommitJournalValue = std::variant<CommitGroupDecision, CommitGroupReceipt>;
+using CommitJournalVisitor = std::function<void(const CommitJournalRecord&, bool certified, const CommitJournalValue&)>;
+
 // Group rules over one journal generation: each group has at most one decision,
 // and at most one receipt, which follows that decision and names its digest.
 // Seal records are refused: this build places no seal in a live journal.
@@ -34,7 +38,7 @@ class CommitJournalGroups {
   public:
     // Completely admits one record that starts at `offset`; errors name it.
     CommitJournalRecord Admit(std::span<const std::uint8_t> record, const CommitGroupId& directory,
-        std::uint64_t offset, bool certified);
+        std::uint64_t offset, bool certified, const CommitJournalVisitor& visit = {});
 
   private:
     struct Group {
@@ -62,7 +66,11 @@ using CommitJournalReader = std::function<void(std::uint64_t offset, std::span<s
 // a checksum-valid record with an invalid structure is damage. Each cursor must
 // be a complete record boundary within the cut. Refusals throw
 // std::runtime_error naming the byte offset.
+// The optional visitor sees decoded records in order on both sides of the cut.
+// Certification describes the journal bytes only. Visits are provisional until
+// the entire scan succeeds, and the visitor must discard them all on refusal.
 [[nodiscard]] CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified,
-    std::uint64_t measured_bytes, const CommitJournalReader& read, std::span<const std::uint64_t> cursors = {});
+    std::uint64_t measured_bytes, const CommitJournalReader& read, std::span<const std::uint64_t> cursors = {},
+    const CommitJournalVisitor& visit = {});
 
 }  // namespace chunkdb

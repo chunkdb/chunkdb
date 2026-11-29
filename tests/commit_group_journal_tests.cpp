@@ -68,12 +68,13 @@ CommitJournalInventory Certify(const Bytes& bytes, std::uint64_t cut, const Comm
     CommitRecordKind kind = CommitRecordKind::kNone, const CommitJournalContext& context = kContext) {
     return {context, 1U, {cut, group, kind, Prefix(bytes, cut)}};
 }
-CommitJournalScan Scan(const Bytes& bytes, const CommitJournalInventory& inventory, std::vector<std::uint64_t> cursors = {}) {
+CommitJournalScan Scan(const Bytes& bytes, const CommitJournalInventory& inventory,
+    std::vector<std::uint64_t> cursors = {}, const CommitJournalVisitor& visit = {}) {
     const CommitJournalReader read = [&](std::uint64_t at, std::span<std::uint8_t> out) {
         assert(at <= bytes.size() && out.size() <= bytes.size() - at);
         std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(at), out.size(), out.begin());
     };
-    return ScanCommitJournal(inventory, bytes.size(), read, cursors);
+    return ScanCommitJournal(inventory, bytes.size(), read, cursors, visit);
 }
 
 void LeafName() {
@@ -109,6 +110,41 @@ void CertifiedSuffix() {
     RejectWith("is not a complete record boundary", [&] { (void)Scan(journal.bytes, inventory, {74U}); });
     RejectWith("is not a complete record boundary", [&] { (void)Scan(journal.bytes, inventory, {journal.ends[3]}); });
     RejectWith("is not a complete record boundary", [&] { (void)Scan(journal.bytes, inventory, {0U}); });
+}
+void RecoveryRecords() {
+    const auto a = Decision(kA), b = Decision(kB, 2U, Bytes{7U}), receipt = Receipt(kA, a);
+    Journal journal;
+    journal.Add(a).Add(b).Add(receipt);
+    const auto cut = journal.ends[2];
+    const auto inventory = Certify(journal.bytes, cut, kB, CommitRecordKind::kDecision);
+    const std::array raw{a, b, receipt};
+    std::size_t visited = 0U;
+    const auto visit = [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
+        assert(visited < raw.size());
+        assert(record.offset == journal.ends[visited] && record.bytes == raw[visited].size());
+        assert(record.sha256 == crypto::Sha256Of(raw[visited]));
+        assert(certified == (visited < 2U));
+        if (visited < 2U) {
+            assert(record.kind == CommitRecordKind::kDecision);
+            assert(std::get<CommitGroupDecision>(value) == ParseCommitGroupDecision(raw[visited], kDirectory));
+        } else {
+            assert(record.kind == CommitRecordKind::kReceipt);
+            assert(std::get<CommitGroupReceipt>(value) == ParseCommitGroupReceipt(receipt, kDirectory));
+        }
+        ++visited;
+    };
+    (void)Scan(journal.bytes, inventory, {}, visit);
+    assert(visited == 3U);
+
+    auto bad_digest = inventory;
+    bad_digest.certified.sha256[0U] ^= 1U;
+    visited = 0U;
+    RejectWith("certified prefix digest mismatch", [&] { (void)Scan(journal.bytes, bad_digest, {}, visit); });
+    assert(visited == 2U);  // These provisional visits must be discarded by the caller.
+    auto torn = journal.bytes;
+    torn.pop_back();
+    visited = 0U;
+    assert(Scan(torn, inventory, {}, visit).complete_bytes == cut && visited == 2U);
 }
 void Truncation() {
     const auto a = Decision(kA), b = Decision(kB);
@@ -160,6 +196,13 @@ void TailShapes() {
     RejectWith("framing continues at offset " + std::to_string(interior.ends[2]), [&] { (void)Scan(interior.bytes, inventory); });
     auto interior_header = base; interior_header.Add(b).Add(c); interior_header.bytes[cut + 60U] ^= 0x01U;
     RejectWith("framing continues", [&] { (void)Scan(interior_header.bytes, inventory); });
+    auto incomplete_body = base; incomplete_body.Add(b).Add(c);
+    const auto declared = incomplete_body.bytes.size() - cut + 1U;
+    Put(incomplete_body.bytes, cut + 8U, declared, 8U);
+    Put(incomplete_body.bytes, cut + 48U, declared - 68U, 8U);
+    Put(incomplete_body.bytes, cut + 60U, Crc32(incomplete_body.bytes.data() + cut, 60U), 4U);
+    RejectWith("framing continues at offset " + std::to_string(incomplete_body.ends[2]),
+        [&] { (void)Scan(incomplete_body.bytes, inventory); });
     // A zeroed seal header leaves its nested decision header valid, so the scan
     // reports later framing; no build writes seals into a live journal.
     auto seal = base; seal.Add(Seal(b)); std::fill_n(seal.bytes.begin() + static_cast<std::ptrdiff_t>(cut), 64U, 0U);
@@ -265,7 +308,7 @@ int main(int argc, char** argv) {
     owner_artifact_allocation::CalibrateAligned();
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"leaf-name", LeafName}, Case{"empty", Empty}, Case{"certified-suffix", CertifiedSuffix},
-        Case{"truncation", Truncation}, Case{"certified-bytes", CertifiedBytes}, Case{"tail-shapes", TailShapes},
+        Case{"recovery-records", RecoveryRecords}, Case{"truncation", Truncation}, Case{"certified-bytes", CertifiedBytes}, Case{"tail-shapes", TailShapes},
         Case{"malformed", Malformed}, Case{"groups", Groups}, Case{"inventory-binding", InventoryBinding},
         Case{"oversized", Oversized}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {

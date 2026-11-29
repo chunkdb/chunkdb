@@ -1,0 +1,1 @@
+- Pair checked commit-group journal records with live WAL discovery before planning recovery. (#136)

@@ -40,10 +40,15 @@ std::optional<CommitOwnerRootArtifact> CommitGroupCoordinator::ReadOwner() const
 }
 
 CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoot& root) const {
+    return AdmitSelection(root, {}, nullptr);
+}
+
+CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoot& root,
+    const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const {
     if (root.scope != scope_) Fail("owner root names another scope");
     if (root.state == CommitOwnerState::kPending) Fail("pending owner replacement is not admitted by this build");
     if (root.state != CommitOwnerState::kActive) Fail("owner root has no selections");
-    // The child, value and plan codecs are missing, so only empty trees are admitted.
+    // Native tree traversal and replacement plans are not yet admitted.
     for (const auto tree : {CommitOwnerTreeKind::kCoverage, CommitOwnerTreeKind::kGroups}) {
         const auto& reference = tree == CommitOwnerTreeKind::kCoverage ? root.coverage_tree : root.group_tree;
         const auto page = io_.ReadPage(reference, tree, root.generation);
@@ -53,15 +58,17 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
     CommitGroupSelection selection{io_.ReadJournalInventory(root.journal_inventory), {}, {}};
     const auto& context = selection.journal.value.context;
     // The named generation stays pinned while both cursors are admitted.
-    auto journal = io_.OpenJournal(context);
+    auto journal = io_.OpenJournalReadOnly(context);
+    if (binding) *binding = journal.ReadBinding();
     selection.ids = io_.ReadIdInventory(root.id_inventory, context);
     // ID entries are bound to decisions only by the ID work, so none is admitted yet.
     if (selection.ids.header.entry_count != 0U) Fail("retained ID entries are not admitted by this build");
     const std::uint64_t cursors[] = {selection.ids.header.replay.bytes, root.reference_replay.bytes};
-    selection.scan = journal.Scan(selection.journal.value, cursors);
+    selection.scan = journal.Scan(selection.journal.value, cursors, visit);
+    if (binding && journal.ReadBinding() != *binding) Fail("native journal changed during admission");
     ValidateCommitOwnerSelections(root, {selection.journal.reference, selection.journal.value, selection.scan.certified,
         selection.ids.reference, selection.ids.header, selection.scan.cursors[0], selection.scan.cursors[1]});
-    // No native counter format exists yet, so only a zero counter owner is admitted.
+    // Counter records have a codec, but no runtime counter admission yet.
     ValidateCommitOwnerCounter(root, {}, 0U);
     return selection;
 }
@@ -86,6 +93,37 @@ void CommitGroupCoordinator::ValidateLiveWalInventory(const CommitGroupLiveWalIn
         Fail("native bindings or extents changed during live WAL discovery");
     const auto current = ReadOwner();
     if (!current || current->reference != inventory.owner) Fail("canonical owner changed during live WAL discovery");
+}
+
+CommitGroupRecoveryInputs CommitGroupCoordinator::DiscoverRecoveryInputs(const CommitJournalVisitor& visit_record,
+    const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) const {
+    if (!writable_) Fail("recovery input discovery requires the exclusive writer");
+    if (!visit_record || !visit_frame || !visit_wal) throw std::invalid_argument("recovery input discovery requires all visitors");
+    const auto owner = ReadOwner();
+    if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("recovery input discovery requires an ACTIVE owner");
+
+    CommitGroupRecoveryInputs inputs;
+    {
+        const auto selection = AdmitSelection(owner->value, visit_record, &inputs.journal_binding);
+        inputs.journal_certified = selection.scan.certified.cut;
+        inputs.journal_complete_bytes = selection.scan.complete_bytes;
+        inputs.journal_measured_bytes = selection.scan.measured_bytes;
+    }
+    inputs.wals = {owner->reference, io_.ReadLiveWalBindings(visit_frame, visit_wal)};
+    ValidateRecoveryInputs(inputs);
+    return inputs;
+}
+
+void CommitGroupCoordinator::ValidateRecoveryInputs(const CommitGroupRecoveryInputs& inputs) const {
+    ValidateLiveWalInventory(inputs.wals);
+    const auto owner = ReadOwner();
+    if (!owner || owner->reference != inputs.wals.owner) Fail("canonical owner changed during recovery input discovery");
+    const auto inventory = io_.ReadJournalInventory(owner->value.journal_inventory);
+    if (inventory.value.certified != inputs.journal_certified ||
+        io_.OpenJournalReadOnly(inventory.value.context).ReadBinding() != inputs.journal_binding)
+        Fail("selected journal changed during recovery input discovery");
+    const auto current = ReadOwner();
+    if (!current || current->reference != inputs.wals.owner) Fail("canonical owner changed during recovery input discovery");
 }
 
 CommitOwnerStagedArtifact CommitGroupCoordinator::InstallInactiveOwner() {

@@ -58,7 +58,7 @@ class CommitGroupJournalFile {
     [[nodiscard]] std::uint64_t MeasuredBytes() const;
     // Refuses an extent change during the scan; a tail-free result admits its end.
     [[nodiscard]] CommitJournalScan Scan(const CommitJournalInventory& certified,
-        std::span<const std::uint64_t> cursors = {});
+        std::span<const std::uint64_t> cursors = {}, const CommitJournalVisitor& visit = {});
     // Appends one completely admitted record at the admitted end without
     // syncing it, and returns the new end.
     std::uint64_t Append(std::span<const std::uint8_t> record);
@@ -67,6 +67,8 @@ class CommitGroupJournalFile {
 
   private:
     friend class CommitOwnerArtifactIo;
+    friend class CommitGroupCoordinator;
+    [[nodiscard]] crypto::Sha256Digest ReadBinding() const;
     struct Impl;
     explicit CommitGroupJournalFile(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
@@ -121,6 +123,7 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] std::shared_ptr<CommitOwnerArtifactIo> PinDirectories(std::span<const std::string> names) const;
     [[nodiscard]] bool MatchesDirectory(const std::filesystem::path& directory) const;
     [[nodiscard]] std::vector<std::string> CatalogTableNames() const;
+    [[nodiscard]] CommitGroupJournalFile OpenJournalReadOnly(const CommitJournalContext& context) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
         const CommitGroupLiveWalVisitor& visit_wal) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;

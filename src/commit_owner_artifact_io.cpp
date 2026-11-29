@@ -617,7 +617,7 @@ bool HasWalSuffix(std::string_view name) {
 
 // Stream native bindings into one in-memory witness. Revalidation follows
 // the same native enumeration and needs no per-WAL memory or retained handles.
-class LiveWalBindings {
+class NativeArtifactBindings {
   public:
     void Directory(std::string_view name, const Native& directory) {
         hash_.Update("directory");
@@ -640,15 +640,15 @@ class LiveWalBindings {
         hash_.Update(bytes);
     }
 
-    std::uint64_t Wal(std::string_view name, const Native& file) {
-        hash_.Update("wal");
+    std::uint64_t File(std::string_view kind, std::string_view name, const Native& file) {
+        hash_.Update(kind);
         Number(name.size());
         hash_.Update(name);
 #ifdef _WIN32
         const auto id = ReadCommitOwnerNativeIdentity(file.get());
         FILE_BASIC_INFO info{};
         if (!GetFileInformationByHandleEx(file.get(), FileBasicInfo, &info, sizeof(info)))
-            NativeError("read live WAL native timestamps");
+            NativeError("read owner artifact native timestamps");
         Number(id.volume);
         hash_.Update(id.file);
         Number(static_cast<std::uint64_t>(info.CreationTime.QuadPart));
@@ -656,7 +656,7 @@ class LiveWalBindings {
         const auto extent = Extent(file);
 #else
         const auto info = Stat(file);
-        if (info.st_size < 0) Damage("negative WAL extent");
+        if (info.st_size < 0) Damage("negative owner artifact extent");
         Number(static_cast<std::uint64_t>(info.st_dev));
         Number(static_cast<std::uint64_t>(info.st_ino));
 #if defined(__APPLE__)
@@ -678,7 +678,7 @@ class LiveWalBindings {
 #ifndef _WIN32
     static struct stat Stat(const Native& file) {
         struct stat info{};
-        if (::fstat(file.get(), &info) != 0) NativeError("read native live WAL binding");
+        if (::fstat(file.get(), &info) != 0) NativeError("read native owner artifact binding");
         return info;
     }
 #endif
@@ -691,7 +691,7 @@ class LiveWalBindings {
 };
 
 void ScanTableWals(const Native& table, const std::filesystem::path& table_label, const StoreManifest& manifest,
-    LiveWalBindings& bindings,
+    NativeArtifactBindings& bindings,
     const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) {
     const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
     std::optional<CommitGroupWalSchema> schema;
@@ -716,7 +716,7 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
             if (wal_directory || wal_redirected) Damage("live WAL is not a plain file");
             const auto wal_label = label / wal;
             const auto file = OpenChild(chunk_dir, wal, false, false, false, false, wal_label);
-            const auto extent = bindings.Wal(wal, file);
+            const auto extent = bindings.File("wal", wal, file);
             CommitGroupWalScan scan;
             if (schema) {
                 NativeWalInput buffer(file, extent);
@@ -752,7 +752,14 @@ CommitGroupJournalFile& CommitGroupJournalFile::operator=(CommitGroupJournalFile
 const CommitJournalContext& CommitGroupJournalFile::context() const noexcept { return impl_->context; }
 bool CommitGroupJournalFile::writable() const noexcept { return impl_->writable; }
 std::uint64_t CommitGroupJournalFile::MeasuredBytes() const { return Extent(impl_->file); }
-CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& certified, std::span<const std::uint64_t> cursors) {
+crypto::Sha256Digest CommitGroupJournalFile::ReadBinding() const {
+    NativeArtifactBindings bindings;
+    bindings.Directory(kJournals, impl_->directory);
+    bindings.File("journal", CommitJournalLeafName(impl_->context), impl_->file);
+    return bindings.Finish();
+}
+CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& certified,
+    std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) {
     // A refused scan withdraws any end admitted before it; only a complete scan admits a new one.
     impl_->end.reset();
     impl_->tail = false;
@@ -761,11 +768,11 @@ CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& cer
     const auto& file = impl_->file;
     const auto measured = Extent(file);
     auto scan = ScanCommitJournal(certified, measured,
-        [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(file, offset, bytes); }, cursors);
+        [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(file, offset, bytes); }, cursors, visit);
     if (Extent(file) != measured) Damage("journal changed during admission");
+    if (impl_->writable) impl_->groups = scan.groups;
     impl_->tail = scan.complete_bytes != measured;
     impl_->end = impl_->tail ? std::nullopt : std::optional<std::uint64_t>(measured);
-    impl_->groups = scan.groups;
     return scan;
 }
 std::uint64_t CommitGroupJournalFile::Append(std::span<const std::uint8_t> record) {
@@ -902,12 +909,12 @@ struct CommitOwnerArtifactIo::Impl {
         state->writable = true; state->end = kCommitJournalHeaderBytes;
         return CommitGroupJournalFile(std::move(state));
     }
-    CommitGroupJournalFile OpenJournal(const CommitJournalContext& context) const {
+    CommitGroupJournalFile OpenJournal(const CommitJournalContext& context, bool write) const {
         CheckJournalContext(context);
         const auto leaf = CommitJournalLeafName(context);
         const auto journals = directory / kJournals;
-        auto opened = OpenChild(root, kJournals, true, writable, false, false, journals);
-        auto file = OpenChild(opened, leaf, false, writable, false, false, journals / leaf);
+        auto opened = OpenChild(root, kJournals, true, write, false, false, journals);
+        auto file = OpenChild(opened, leaf, false, write, false, false, journals / leaf);
         const auto expected = SerializeCommitJournalHeader(context);
         std::array<std::uint8_t, kCommitJournalHeaderBytes> actual{};
         if (Extent(file) < actual.size()) Damage("journal is shorter than its header");
@@ -915,7 +922,7 @@ struct CommitOwnerArtifactIo::Impl {
         if (actual != expected) Damage("journal header does not match its generation");
         auto state = std::make_unique<CommitGroupJournalFile::Impl>();
         state->context = context; state->label = journals / leaf;
-        state->directory = std::move(opened); state->file = std::move(file); state->writable = writable;
+        state->directory = std::move(opened); state->file = std::move(file); state->writable = write;
         return CommitGroupJournalFile(std::move(state));
     }
     CommitOwnerStagedArtifact AdmitCanonicalInactive(bool create) {
@@ -1242,7 +1249,7 @@ std::vector<std::string> CommitOwnerArtifactIo::CatalogTableNames() const {
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
     const CommitGroupLiveWalVisitor& visit_wal) const {
     const auto& scope = impl_->scope;
-    LiveWalBindings bindings;
+    NativeArtifactBindings bindings;
     bindings.Directory("", impl_->root);
     std::set<StoreId> epochs;
     const auto scan = [&](const Native& table, const std::filesystem::path& label) {
@@ -1367,7 +1374,10 @@ CommitGroupJournalFile CommitOwnerArtifactIo::CreateJournal(const CommitJournalC
     return impl_->CreateJournal(context);
 }
 CommitGroupJournalFile CommitOwnerArtifactIo::OpenJournal(const CommitJournalContext& context) const {
-    return impl_->OpenJournal(context);
+    return impl_->OpenJournal(context, impl_->writable);
+}
+CommitGroupJournalFile CommitOwnerArtifactIo::OpenJournalReadOnly(const CommitJournalContext& context) const {
+    return impl_->OpenJournal(context, false);
 }
 CommitOwnerStagedArtifact CommitOwnerArtifactIo::InstallCanonicalInactive() { return impl_->AdmitCanonicalInactive(true); }
 CommitOwnerStagedArtifact CommitOwnerArtifactIo::SettleCanonicalInactive() { return impl_->AdmitCanonicalInactive(false); }

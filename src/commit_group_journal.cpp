@@ -82,16 +82,17 @@ std::string CommitJournalLeafName(const CommitJournalContext& context) {
 }
 
 CommitJournalRecord CommitJournalGroups::Admit(std::span<const std::uint8_t> record, const CommitGroupId& directory,
-    std::uint64_t offset, bool certified) {
+    std::uint64_t offset, bool certified, const CommitJournalVisitor& visit) {
     const auto where = Where(certified, offset);
     if (record.size() < kHeader) Fail(where + ": record is shorter than its header");
     const auto header = Inspect(record.first(kHeader), directory, where);
     if (header.record_bytes != record.size()) Fail(where + ": complete extent mismatch");
     CommitJournalRecord admitted{offset, record.size(), header.kind, header.id, crypto::Sha256Of(record)};
     if (header.kind == CommitRecordKind::kDecision) {
-        Admitted(where, [&] { (void)ParseCommitGroupDecision(record, directory); });
+        auto decision = Admitted(where, [&] { return ParseCommitGroupDecision(record, directory); });
         if (!groups_.emplace(header.id, Group{admitted.sha256, false}).second)
             Fail("conflicting decisions for one group at offset " + At(offset));
+        if (visit) visit(admitted, certified, std::move(decision));
         return admitted;
     }
     const auto receipt = Admitted(where, [&] { return ParseCommitGroupReceipt(record, directory); });
@@ -100,11 +101,12 @@ CommitJournalRecord CommitJournalGroups::Admit(std::span<const std::uint8_t> rec
         Fail("receipt at offset " + At(offset) + " has no matching decision");
     if (found->second.receipt) Fail("duplicate receipt for one group at offset " + At(offset));
     found->second.receipt = true;
+    if (visit) visit(admitted, certified, receipt);
     return admitted;
 }
 
 CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std::uint64_t measured,
-    const CommitJournalReader& read, std::span<const std::uint64_t> cursors) {
+    const CommitJournalReader& read, std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) {
     Admitted("certified inventory", [&] { (void)SerializeCommitJournalInventory(certified); });
     const auto& context = certified.context;
     const auto& directory = context.directory_id;
@@ -141,7 +143,7 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
         const auto declared = Inspect(header, directory, Where(true, offset));
         if (declared.record_bytes > cut - offset) Fail("certified cut " + At(cut) + " is between records");
         const auto record = ReadRecord(read, offset, header, declared.record_bytes);
-        const auto admitted = scan.groups.Admit(record, directory, offset, true);
+        const auto admitted = scan.groups.Admit(record, directory, offset, true, visit);
         prefix.Update(record);
         offset += record.size();
         last.last_group = admitted.group;
@@ -169,14 +171,16 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
             break;
         }
         const auto declared = Inspect(header, directory, Where(false, offset));
-        // The remainder is the declared body itself, so no later framing can follow it.
-        if (declared.record_bytes > remaining) break;
+        if (declared.record_bytes > remaining) {
+            RequireNoLaterFraming(read, offset, offset + 1U, measured);
+            break;
+        }
         const auto record = ReadRecord(read, offset, header, declared.record_bytes);
         if (!FinalChecksum(record)) {
             RequireNoLaterFraming(read, offset, offset + record.size(), measured);
             break;
         }
-        scan.uncertified.push_back(scan.groups.Admit(record, directory, offset, false));
+        scan.uncertified.push_back(scan.groups.Admit(record, directory, offset, false, visit));
         offset += record.size();
         scan.complete_bytes = offset;
     }

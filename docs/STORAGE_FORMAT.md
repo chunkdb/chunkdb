@@ -618,12 +618,13 @@ An existing root, or one that arrives during that publication, is admitted only 
 `chunkdb.groups.journal/<32 hex journal id>-<16 hex generation>` is one journal generation: a 64-byte `CKGJ` header followed by `CKGR` records, named from the admitted journal context.
 Each temporary is synced before its no-replace publication, the published name is reopened and checked against the temporary's native object and exact bytes, and the file and then its directory are synced; a name is durable only after that directory sync.
 Every byte at or below an inventory's certified cut must match its digest and last record; any failure there is damage.
-Above the cut, a final record whose header or final checksum fails, or that extends past the end, is an interrupted append only when no later checksum-valid record header follows, as for live WALs.
+Above the cut, a final record whose header or final checksum fails, or that extends past the end, is an interrupted append only when no later checksum-valid record header follows.
+The search starts one byte after the candidate when the header checksum fails or its declared extent exceeds the file. After a failed final checksum on a full extent, it starts at the declared end.
 That rule shares the live-WAL limit: a crash that loses an earlier unsynced record while a later one survives is refused, not repaired.
 A checksum-valid record with an invalid structure, a seal record, conflicting decisions and a receipt without its matching decision are damage.
 No path truncates a journal tail in this build.
 The internal coordinator can stage a generation-two ACTIVE root object that names an empty journal generation, but it never replaces the canonical INACTIVE root.
-Internal discovery checks the managed live WAL namespace and streams complete GROUP frames from each pinned generation. A companion check binds each discovered frame to its exact changed member in a checked decision. Ordinary WAL replay still refuses those frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
+Internal recovery discovery streams decoded decisions and receipts from the selected journal, then complete GROUP frames from the managed live WAL namespace under the same ACTIVE owner and exclusive, quiescent writer. It reports the certified journal cut and the last complete record boundary separately and rechecks the native input bindings. A companion check can compare a frame with its exact changed member. Serving replay refuses GROUP frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
 Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 ## Feed slots and archives

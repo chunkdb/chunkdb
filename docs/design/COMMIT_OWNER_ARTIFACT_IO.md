@@ -166,7 +166,7 @@ Crash children stop after the stage, leaf and directory syncs of journal creatio
 Journal append crash children stop after each decision and receipt append and sync, and after the inventory temporary, published file and directory syncs.
 The journal file's post-sync observer drives both sync stops. Append stops and inventory staging check the number of journal syncs already completed.
 Reopening against the original inventory finds only uncertified records beyond its original cut. A visible new inventory checks against the exact complete journal prefix and remains unselected under the canonical INACTIVE root.
-Failed journal writes and changes during a native journal scan have review coverage only.
+The coordinator recovery-input case checks a journal append during the native scan and verifies refusal before WAL discovery. The same case checks a later change in extent and a byte-identical replacement of the journal generation. Failed journal writes have review coverage only.
 Live-WAL discovery tests cover an append to an open WAL and, on POSIX, replacement of its canonical name during the scan. They also replace an already visited WAL while a later table is being scanned and require the final binding check to refuse it.
 Isolated omission controls target no-follow and native type admission, digest and measured-length checks, namespace scope, correct writer ownership and publication ordering.
 Pure identity checks distinguish equal low 64-bit IDs with different upper halves, and native Windows hard links and distinct files validate the full identity query.

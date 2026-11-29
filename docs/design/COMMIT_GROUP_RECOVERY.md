@@ -97,7 +97,7 @@ The live discovery pass uses a quiescent exclusive writer and a canonical ACTIVE
 It enumerates through pinned directory handles, opens only canonical live WAL paths relative to those handles, and checks placement against the manifest geometry. It visits orphan WALs without consulting the coordinate index.
 Each WAL is measured and scanned on the same native handle. The pass rechecks its extent and name binding while the handle is pinned.
 After visiting all tables, it reopens the canonical names and checks a streamed digest of directory identities, manifest bytes, WAL identities, native timestamps and extents. A changed enumeration also refuses the observation.
-Plan admission must revalidate that inventory against the same canonical owner and namespace while retaining exclusive, quiescent ownership through its use.
+The internal coordinator can pair this pass with the selected journal scan. It delivers decoded decisions and receipts on both sides of the certified cut before visiting WALs and checks that the canonical owner, selected journal generation, certified cut and managed live WAL bindings still match. Plan admission must revalidate those bindings while retaining exclusive, quiescent ownership through its use.
 The caller discards all visits on refusal. The live scan retains a bounded frame and directory enumeration buffers, and holds the managed table names and epochs separately from the streamed member facts.
 History-only epochs and archives still require their selected owner proofs. Anchor and prefix replay, transitive cuts and whole-group decisions still precede any authorization to replay or trim.
 

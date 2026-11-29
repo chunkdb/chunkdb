@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,10 +15,13 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "chunk_store_internal.hpp"
 #include "commit_group_coordinator.hpp"
 #include "process_lock.hpp"
+#include "store_manifest.hpp"
 #include "test_utils.hpp"
+#include "wal_writer.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -248,6 +253,143 @@ void AdmitSelection() {
     f.Sentinel();
 }
 
+const StoreId kRecoveryEpoch{3U};
+const CommitGroupId kRecoveryGroup{4U};
+const std::array<ChunkCoord, 2U> kRecoveryCoords{{{0, 0}, {1, 0}}};
+
+StoreManifest RecoveryTable() {
+    StoreManifest table;
+    table.features.incompat |= kFeatureCommitGroups;
+    table.geometry.block_bits = 8U;
+    table.store_id = kRecoveryEpoch;
+    table.schema = SingleBitsColumnSchema(8U);
+    table.commit_owner = kScope;
+    return table;
+}
+
+CommitOwnerRoot PrepareRecoveryFixture(const Path& root, CommitGroupCoordinator& writer) {
+    DataDirManifest catalog;
+    catalog.features.incompat |= kFeatureCommitGroups;
+    catalog.data_dir_id = kScope.directory_id;
+    catalog.commit_owner = kScope;
+    Save(DataDirManifestPath(root), SerializeDataDirManifest(catalog));
+    const auto table = root / "tables" / "alpha";
+    std::filesystem::create_directories(table);
+    Save(StoreManifestPath(table), SerializeStoreManifest(RecoveryTable()));
+    (void)writer.InstallInactiveOwner();
+    return writer.StageActivation().value;
+}
+
+struct RecoveryRecords {
+    std::array<Path, 2U> paths{};
+    std::array<Bytes, 2U> wals{};
+    Bytes decision;
+    Bytes receipt;
+
+    explicit RecoveryRecords(const Path& root) {
+        const auto table = RecoveryTable();
+        const Geometry geometry(table.geometry, table.schema);
+        CommitGroupDecision value;
+        value.directory_id = kScope.directory_id;
+        value.id = kRecoveryGroup;
+        value.created_ms = 34U;
+        value.versions.push_back({kRecoveryEpoch, 12U, "alpha"});
+        for (std::size_t i = 0U; i < wals.size(); ++i) {
+            const auto coord = kRecoveryCoords[i];
+            paths[i] = ChunkWalPath(root / "tables" / "alpha", geometry, coord);
+            auto& wal = wals[i];
+            wal = BuildWalHeader(coord, kRecoveryEpoch, table.features, geometry.dims());
+            const auto offset = wal.size();
+            WalFrameBuilder frame(&wal, 1U, {}, {}, false, WalGroupRef{kRecoveryGroup, wals.size(), i});
+            const std::uint8_t byte = 7U;
+            frame.AppendSpan(0U, &byte, 1U);
+            (void)frame.Finish(12U, 34U);
+            CommitGroupMember member;
+            member.table_epoch = kRecoveryEpoch;
+            member.coord = coord;
+            member.revision = 12U;
+            member.commit_time_ms = 34U;
+            member.schema_version = 1U;
+            member.frame_offset = offset;
+            member.frame_bytes = wal.size() - offset;
+            member.frame_sha256 = crypto::Sha256Of(std::span(wal).subspan(offset));
+            value.members.push_back(member);
+        }
+        decision = SerializeCommitGroupDecision(value);
+        receipt = Receipt(value.id, decision);
+    }
+
+    void SaveWal(std::size_t index, bool torn = false) const {
+        const auto& path = paths[index];
+        std::filesystem::create_directories(path.parent_path());
+        const auto& wal = wals[index];
+        Save(path, std::span(wal).first(wal.size() - (torn ? 1U : 0U)));
+    }
+};
+
+void RecoveryInputBinding() {
+    Fixture f;
+    CommitGroupCoordinator writer(f.root, kScope, f.lock, false);
+    auto owner = PrepareRecoveryFixture(f.root, writer);
+    const RecoveryRecords records(f.root);
+    const auto leaf = Leaf(f.root, owner.reference_context);
+    const auto noop_record = [](const auto&, bool, const auto&) {};
+    const auto noop_wal = [](const auto&) {};
+    const auto discover = [&] { return writer.DiscoverRecoveryInputs(noop_record, noop_wal, noop_wal); };
+    RejectWith("requires an ACTIVE owner", [&] { (void)discover(); });
+    const CommitGroupCoordinator reader(f.root, kScope);
+    RejectWith("requires the exclusive writer", [&] { (void)reader.DiscoverRecoveryInputs(noop_record, noop_wal, noop_wal); });
+
+    Append(leaf, records.decision);
+    const auto prefix = LoadFile(leaf);
+    const CommitJournalCut cut{prefix.size(), kRecoveryGroup, CommitRecordKind::kDecision, crypto::Sha256Of(prefix)};
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    owner.generation = 3U;
+    owner.journal_inventory = io.StageJournalInventory({owner.reference_context, 2U, cut}).reference;
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(owner));
+    Append(leaf, records.receipt);
+    records.SaveWal(0U);
+    records.SaveWal(1U);
+    unsigned visited = 0U;
+    const auto inputs = writer.DiscoverRecoveryInputs([&](const auto& record, bool certified, const auto&) {
+        assert(record.group == kRecoveryGroup);
+        assert(certified == (record.kind == CommitRecordKind::kDecision));
+        ++visited;
+    }, [&](const auto&) { assert(visited == 2U); }, noop_wal);
+    assert(visited == 2U && inputs.journal_certified == cut);
+    writer.ValidateRecoveryInputs(inputs);
+    const auto journal = LoadFile(leaf);
+    const auto other = Decision(CommitGroupId{7U});
+    RejectWith("journal changed during admission", [&] {
+        (void)writer.DiscoverRecoveryInputs([&](const auto& record, bool, const auto&) {
+            if (record.kind == CommitRecordKind::kReceipt) Append(leaf, other);
+        }, [](const auto&) { assert(false); }, noop_wal);
+    });
+    Save(leaf, journal);
+
+    bool appended = false;
+    RejectWith("selected journal changed", [&] {
+        (void)writer.DiscoverRecoveryInputs(noop_record, [&](const auto&) {
+            if (!appended) { Append(leaf, other); appended = true; }
+        }, noop_wal);
+    });
+    assert(appended && LoadFile(leaf).size() == journal.size() + other.size());
+    RejectWith("selected journal changed", [&] { writer.ValidateRecoveryInputs(inputs); });
+    Save(leaf, journal);
+
+    const auto current = discover();
+    // Replacing the journal by byte-identical contents changes its native binding.
+    const auto displaced = f.root / "displaced-journal";
+    std::filesystem::rename(leaf, displaced);
+    Save(leaf, journal);
+    RejectWith("selected journal changed", [&] { writer.ValidateRecoveryInputs(current); });
+    records.SaveWal(1U, true);
+    const auto after_replacement = discover();
+    records.SaveWal(1U);
+    RejectWith("native bindings or extents changed", [&] { writer.ValidateRecoveryInputs(after_replacement); });
+    f.Sentinel();
+}
+
 // Crash points in one fresh InstallInactiveOwner then StageActivation run. Each
 // child stops after the real sync with the given label and ordinal, so the
 // children check outcome shapes after a process crash; sync order is checked by
@@ -315,9 +457,9 @@ std::wstring Quote(const std::wstring& input) {
     result.append(slashes * 2U, L'\\'); return result + L'"';
 }
 #endif
-int CrashChild(const Path& executable, const Path& root, std::size_t point) {
+int CrashChild(const Path& executable, const Path& root, std::size_t point, const char* mode = "--crash") {
 #ifdef _WIN32
-    auto command = Quote(executable.wstring()) + L" --crash " + Quote(root.wstring()) + L" " + std::to_wstring(point);
+    auto command = Quote(executable.wstring()) + L" " + Path(mode).wstring() + L" " + Quote(root.wstring()) + L" " + std::to_wstring(point);
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
     assert(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0U, nullptr, nullptr,
         &startup, &process) != 0);
@@ -331,7 +473,7 @@ int CrashChild(const Path& executable, const Path& root, std::size_t point) {
 #else
     const auto number = std::to_string(point);
     const auto pid = ::fork(); assert(pid >= 0);
-    if (pid == 0) { ::execl(executable.c_str(), executable.c_str(), "--crash", root.c_str(), number.c_str(), nullptr); std::_Exit(127); }
+    if (pid == 0) { ::execl(executable.c_str(), executable.c_str(), mode, root.c_str(), number.c_str(), nullptr); std::_Exit(127); }
     int status = 0; assert(::waitpid(pid, &status, 0) == pid && WIFEXITED(status)); return WEXITSTATUS(status);
 #endif
 }
@@ -364,16 +506,127 @@ void CrashBoundaries(const Path& executable) {
         assert(LoadFile(root / "sentinel") == Bytes{'s'});
     }
 }
+
+enum class RecoveryCrashPoint : unsigned { kFirstMember, kTornMember, kMembers, kTornDecision, kDecision, kTornReceipt, kReceipt };
+
+[[noreturn]] void CrashRecoveryInputs(const Path& root, RecoveryCrashPoint point) {
+    ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+    CommitGroupCoordinator coordinator(root, kScope, lock, false);
+    const auto owner = coordinator.ReadOwner();
+    assert(owner && owner->value.state == CommitOwnerState::kActive);
+    const auto& selected = owner->value;
+    const auto leaf = Leaf(root, selected.reference_context);
+    const RecoveryRecords records(root);
+    records.SaveWal(0U);
+    if (point == RecoveryCrashPoint::kFirstMember) ExitAbruptly(86);
+    records.SaveWal(1U, point == RecoveryCrashPoint::kTornMember);
+    if (point <= RecoveryCrashPoint::kMembers) ExitAbruptly(86);
+
+    // Deliberately materialize torn bytes for the partial append shapes. The
+    // complete records use the native journal append implementation.
+    if (point == RecoveryCrashPoint::kTornDecision) {
+        Append(leaf, std::span(records.decision).first(records.decision.size() - 1U));
+        ExitAbruptly(86);
+    }
+    {
+        CommitOwnerArtifactIo io(root, kScope, lock, false);
+        auto journal = io.OpenJournal(selected.reference_context);
+        (void)journal.Scan(io.ReadJournalInventory(selected.journal_inventory).value);
+        (void)journal.Append(records.decision);
+        if (point == RecoveryCrashPoint::kDecision) ExitAbruptly(86);
+        if (point == RecoveryCrashPoint::kReceipt) {
+            (void)journal.Append(records.receipt);
+            ExitAbruptly(86);
+        }
+    }
+    Append(leaf, std::span(records.receipt).first(records.receipt.size() - 1U));
+    ExitAbruptly(86);
+}
+
+void RecoveryInputCrashBoundaries(const Path& executable) {
+    constexpr std::array points{RecoveryCrashPoint::kFirstMember, RecoveryCrashPoint::kTornMember,
+        RecoveryCrashPoint::kMembers, RecoveryCrashPoint::kTornDecision, RecoveryCrashPoint::kDecision,
+        RecoveryCrashPoint::kTornReceipt, RecoveryCrashPoint::kReceipt};
+    for (const auto point : points) {
+        test::ScopedTempDir temporary("chunkdb-group-recovery-input-crash");
+        const auto root = std::filesystem::canonical(temporary.path());
+        CommitOwnerRoot owner;
+        {
+            ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+            CommitGroupCoordinator writer(root, kScope, lock, false);
+            owner = PrepareRecoveryFixture(root, writer);
+            // The checked ACTIVE root is selected by the fixture only.
+            Save(root / kRoot, SerializeCommitOwnerRoot(owner));
+        }
+        const auto status = CrashChild(executable, root, static_cast<unsigned>(point), "--recovery-input-crash");
+        if (status != 86) std::fprintf(stderr, "recovery input crash point %u exited %d\n", static_cast<unsigned>(point), status);
+        assert(status == 86);
+
+        const RecoveryRecords records(root);
+        const auto leaf = Leaf(root, owner.reference_context);
+        const auto journal = LoadFile(leaf);
+        const auto owner_bytes = LoadFile(root / kRoot);
+        const auto has_second = point != RecoveryCrashPoint::kFirstMember;
+        const auto has_decision = point >= RecoveryCrashPoint::kDecision;
+        const auto has_receipt = point == RecoveryCrashPoint::kReceipt;
+        const auto torn_journal = point == RecoveryCrashPoint::kTornDecision || point == RecoveryCrashPoint::kTornReceipt;
+        std::optional<CommitGroupDecision> decision;
+        std::optional<CommitGroupReceipt> receipt;
+        std::size_t frame_count = 0U;
+        std::size_t wal_count = 0U;
+        ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+        CommitGroupCoordinator writer(root, kScope, lock, false);
+        const auto inputs = writer.DiscoverRecoveryInputs([&](const auto& record, bool certified, const auto& value) {
+            assert(!certified && record.group == kRecoveryGroup);
+            if (record.kind == CommitRecordKind::kDecision) {
+                assert(!decision && record.sha256 == crypto::Sha256Of(records.decision));
+                decision = std::get<CommitGroupDecision>(value);
+            } else {
+                assert(record.kind == CommitRecordKind::kReceipt && decision && !receipt);
+                receipt = std::get<CommitGroupReceipt>(value);
+                assert(receipt->decision_sha256 == crypto::Sha256Of(records.decision));
+            }
+        }, [&](const auto& frame) {
+            assert(decision.has_value() == has_decision && frame.group.member_count == 2U);
+            if (decision) ValidateCommitGroupWalMember(*decision, frame);
+            ++frame_count;
+        }, [&](const auto& wal) {
+            const auto torn = point == RecoveryCrashPoint::kTornMember && wal.coord == kRecoveryCoords[1];
+            assert(wal.scan.end == (torn ? CommitGroupWalEnd::kCrashTail : CommitGroupWalEnd::kComplete));
+            ++wal_count;
+        });
+        const auto complete = kCommitJournalHeaderBytes + (has_decision ? records.decision.size() : 0U) +
+            (has_receipt ? records.receipt.size() : 0U);
+        assert(decision.has_value() == has_decision && receipt.has_value() == has_receipt);
+        assert(wal_count == (has_second ? 2U : 1U) && frame_count == (point >= RecoveryCrashPoint::kMembers ? 2U : 1U));
+        assert(inputs.journal_certified == owner.reference_replay && inputs.journal_complete_bytes == complete);
+        assert(inputs.journal_measured_bytes == journal.size() && (inputs.journal_measured_bytes > complete) == torn_journal);
+        writer.ValidateRecoveryInputs(inputs);
+        assert(LoadFile(leaf) == journal && LoadFile(root / kRoot) == owner_bytes);
+        assert(LoadFile(records.paths[0]) == records.wals[0]);
+        if (has_second) {
+            auto expected = records.wals[1];
+            if (point == RecoveryCrashPoint::kTornMember) expected.pop_back();
+            assert(LoadFile(records.paths[1]) == expected);
+        } else {
+            assert(!std::filesystem::exists(records.paths[1]));
+        }
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--crash") Crash(std::stoul(argv[3]), argv[2]);
+    if (argc == 4 && std::string_view(argv[1]) == "--recovery-input-crash")
+        CrashRecoveryInputs(argv[2], static_cast<RecoveryCrashPoint>(std::stoul(argv[3])));
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"absent", Absent}, Case{"bootstrap", Bootstrap}, Case{"inactive-generation", InactiveGeneration},
-        Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection}};
+        Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection},
+        Case{"recovery-input-binding", RecoveryInputBinding}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
         if (std::string_view(argv[2]) == "crash") { CrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
+        if (std::string_view(argv[2]) == "recovery-input-crash") { RecoveryInputCrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
         return 2;
     }
     if (argc != 1) return 2;

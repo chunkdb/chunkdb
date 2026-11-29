@@ -22,7 +22,7 @@ Creation and `ENABLE FEATURE` reach the same fixed-bytes installer of artifact I
 `StageActivation` requires the exact generation-one INACTIVE canonical root and first re-syncs it and the root directory, because a visible root may come from an installer that failed before its syncs.
 It then creates a journal generation with a fresh random nonzero journal identity and generation one, holding only its 64-byte header.
 It stages an empty coverage page and an empty groups page of generation two, a generation-one journal inventory and a generation-one empty ID inventory that both certify the 64-byte header cut.
-Last it stages a generation-two ACTIVE root object that names them, with that cut as its reference replay and a zero counter owner, because no native counter format exists yet.
+Last it stages a generation-two ACTIVE root object that names them, with that cut as its reference replay and a zero counter owner. The counter codec exists and runtime counter admission is pending.
 Every selected object and its parent names are durable before the root object names them.
 The canonical root never changes; the candidate is only a durable private object.
 After a crash nothing is resumed: leftovers stay unselected and uncollected, and a new attempt uses a fresh journal identity.
@@ -36,10 +36,16 @@ It proves admission, not durability; durability comes from the syncs of staging.
 ## Selection admission
 
 `AdmitSelection` admits an ACTIVE root without changing files and refuses a PENDING root, because replacement plans are not admitted by this build.
-It reads both tree roots and refuses any nonempty tree, because the child, value and plan codecs are missing.
+It reads both tree roots and refuses any nonempty tree, because native tree traversal and replacement plans are not admitted.
 It reads the journal inventory, pins the journal generation it names, reads the ID inventory against that context and refuses any retained ID entry, because entries are not bound to decisions yet.
 It scans the pinned generation once against the inventory with the ID cursor and the reference cursor, then checks the selections and the zero counter owner.
 Journal records are admitted only as records: member frames, rollback bases and synced-member presence are not checked in this build.
+
+## Recovery inputs
+
+`DiscoverRecoveryInputs` requires a quiescent exclusive writer and the canonical ACTIVE root. It admits that root's selection while streaming the selected journal's decoded decisions and receipts with their offsets, extents, raw digests and whether each falls within the selected certified cut. It then streams managed live WAL frames and boundary facts under the same owner. The certified flag describes journal bytes only, including for a relaxed decision whose member durability still needs a separate proof.
+
+The journal is measured and scanned through the same pinned handle. The coordinator checks its native journal directory and file identities, file timestamps and extent before and after that scan, then reopens the selected generation to recheck the binding after WAL enumeration. It also rechecks the current root, selected cut and live WAL bindings. `ValidateRecoveryInputs` repeats those binding checks before plan admission under the same quiescence. Callers discard all visitor results on any refusal, including a refusal after delivery. The scanner delivers one decoded record at a time and retains its existing index for checking decision and receipt uniqueness.
 
 ## Verification
 

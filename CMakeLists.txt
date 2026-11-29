@@ -445,7 +445,8 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME commit_group_journal_append_crash COMMAND chunkdb_commit_owner_artifact_io_test --case journal-append-crash)
     set_tests_properties(commit_owner_artifact_io_crash commit_group_journal_append_crash PROPERTIES TIMEOUT 300)
     add_test(NAME commit_group_coordinator_crash COMMAND chunkdb_commit_group_coordinator_test --case crash)
-    set_tests_properties(commit_group_coordinator_crash PROPERTIES TIMEOUT 300)
+    add_test(NAME commit_group_recovery_inputs_crash COMMAND chunkdb_commit_group_coordinator_test --case recovery-input-crash)
+    set_tests_properties(commit_group_coordinator_crash commit_group_recovery_inputs_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_area_paging_test tests/area_paging_tests.cpp)
     target_link_libraries(chunkdb_area_paging_test PRIVATE chunkdb_core)
@@ -1600,6 +1601,7 @@ if(CHUNKDB_BUILD_TESTS)
         commit_owner_artifact_io_crash
         commit_group_journal_append_crash
         commit_group_coordinator_crash
+        commit_group_recovery_inputs_crash
         recover_table
         version_clock_crash
         restore_table_crash

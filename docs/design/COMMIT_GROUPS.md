@@ -92,7 +92,7 @@ If such a suffix contains a later group's member, the recovery plan includes tha
 Rollback never guesses or silently replaces an invalid preceding prefix.
 A checked synced decision or durability receipt with a missing required member is damage rather than an undecided crash tail.
 Above the certified cut, a final record whose header or final checksum fails, or whose declared extent passes the end of the journal, is an interrupted append and is unpublished, but only when no later checksum-valid record header follows it.
-After a failed header checksum the search for a later header starts at the next byte; after a failed final checksum it starts after the declared record, so that record's own body is not searched.
+After a failed header checksum or a declared extent beyond the measured journal end, the search for a later header starts at the next byte. After a failed final checksum on a full extent, it starts after the declared record.
 This matches the live-WAL policy and shares its limits: a crash that loses an earlier unsynced record while a later one survives is refused rather than repaired, and so is a torn record whose remaining bytes hold a checksum-valid record header, such as a seal's nested decision or request and tag bytes.
 A checksum-valid record with an invalid identity or structure, any failure at or below the cut, a shortened certified prefix and conflicting decisions refuse recovery without repair.
 The journal scanner in this build also refuses any seal record and any receipt without an earlier matching decision; seal placement is not decided yet.

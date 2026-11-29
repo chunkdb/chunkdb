@@ -28,6 +28,14 @@ struct CommitGroupLiveWalInventory {
     crypto::Sha256Digest bindings{};
 };
 
+struct CommitGroupRecoveryInputs {
+    CommitGroupLiveWalInventory wals{};
+    crypto::Sha256Digest journal_binding{};
+    CommitJournalCut journal_certified{};
+    std::uint64_t journal_complete_bytes = kCommitJournalHeaderBytes;
+    std::uint64_t journal_measured_bytes = kCommitJournalHeaderBytes;
+};
+
 // The lazy owner of one data directory's or standalone store's commit group
 // state. It is serialized by its caller and nothing in the server constructs it
 // in this build: commit groups stay inactive, and no path makes a canonical
@@ -62,6 +70,16 @@ class CommitGroupCoordinator {
     // The same exclusive writer and quiescence must extend through its use.
     void ValidateLiveWalInventory(const CommitGroupLiveWalInventory& inventory) const;
 
+    // Stream the selected journal, then the managed live WALs, under the same
+    // quiescent exclusive writer and canonical ACTIVE root. Visitors keep only
+    // private facts and discard them all if any part of discovery refuses.
+    // The result does not admit membership, coverage, replay or repair.
+    [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryInputs(const CommitJournalVisitor& visit_record,
+        const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) const;
+    // Recheck the native inputs before using those facts in plan admission.
+    // The original exclusive writer and quiescence must extend through use.
+    void ValidateRecoveryInputs(const CommitGroupRecoveryInputs& inputs) const;
+
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims
     // the feature; late initialization of an existing directory is forbidden.
@@ -77,6 +95,8 @@ class CommitGroupCoordinator {
     void ValidateActivation(const CommitGroupActivation& candidate) const;
 
   private:
+    [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,
+        const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     CommitOwnerScope scope_;
     bool writable_ = false;
     CommitOwnerArtifactIo io_;
