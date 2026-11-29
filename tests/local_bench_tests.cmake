@@ -60,11 +60,40 @@ if(NOT large_contents STREQUAL "chunkdb-sync-probe.tmp;run-1-t1" OR
 endif()
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
-    execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1
-        --durability fsync-wal --max-open-wal-streams 1 --output csv
-        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
-    if(NOT status STREQUAL "0" OR NOT output MATCHES "wal_streams_after_warmup\n1,[^\n]*,1\n")
-        message(FATAL_ERROR "Expected one stream after the capped fsync-wal warm-up (${status}): ${error}\n${output}")
+    function(run_large_csv expected_streams)
+        execute_process(COMMAND sh -c [=[ulimit -S -n 64 && exec "$@"]=] sh
+            "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1
+            --durability fsync-wal --output csv ${ARGN}
+            RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+        if(NOT status STREQUAL "0" OR
+           NOT output MATCHES "^run,threads,cache,[^\n]*,wal_streams_after_warmup\n1,[^\n]*,${expected_streams}\n$")
+            message(FATAL_ERROR "Expected clean CSV and ${expected_streams} warm streams (${status}): ${error}\n${output}")
+        endif()
+        set(large_diagnostics "${error}" PARENT_SCOPE)
+    endfunction()
+
+    run_large_csv(1 --max-open-wal-streams 1)
+    run_large_csv(2 --max-open-wal-streams 2)
+    run_large_csv(16 --warmup-memory-details)
+    if(NOT large_diagnostics MATCHES "max_open_wal_streams clamped by RLIMIT_NOFILE reserve")
+        message(FATAL_ERROR "Expected a descriptor clamp warning on stderr: ${large_diagnostics}")
+    endif()
+    foreach(phase baseline warm)
+        if(NOT large_diagnostics MATCHES "phase=${phase} rss_anon_bytes=[0-9]+ rss_file_bytes=[0-9]+ rss_shmem_bytes=[0-9]+")
+            message(FATAL_ERROR "Missing ${phase} RSS breakdown on stderr: ${large_diagnostics}")
+        endif()
+    endforeach()
+
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=LD_PRELOAD
+        "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1 --trim-warmup
+        RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 30)
+    if(status STREQUAL "0")
+        if(NOT error MATCHES "phase=post-trim rss_anon_bytes=[0-9]+ rss_file_bytes=[0-9]+ rss_shmem_bytes=[0-9]+" OR
+           NOT error MATCHES "warmup_trim run=1 released=[01]")
+            message(FATAL_ERROR "Missing post-trim RSS breakdown: ${error}")
+        endif()
+    elseif(NOT status STREQUAL "1" OR NOT error MATCHES "--trim-warmup requires Linux with glibc")
+        message(FATAL_ERROR "Trim diagnostic failed (${status}): ${error}")
     endif()
 endif()
 

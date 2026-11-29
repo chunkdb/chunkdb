@@ -156,9 +156,13 @@ LogLevel GetLogLevel() noexcept {
     return g_log_level.load(std::memory_order_relaxed);
 }
 
-void SetLogSinkForTests(LogSink sink) {
+void SetLogSink(LogSink sink) {
     std::lock_guard lock(g_sink_mutex);
     g_sink = std::move(sink);
+}
+
+void SetLogSinkForTests(LogSink sink) {
+    SetLogSink(std::move(sink));
 }
 
 void ResetLogSinkForTests() {

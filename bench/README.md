@@ -83,7 +83,9 @@ Each store directory is checked and cleaned independently. The outer workspace i
 
 Large-world repeats close their stores before cleanup, after the measured work. In `sparse-writes`, `--close-store` includes the close time in the report.
 
-In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams open at the warm-up boundary. Use `--max-open-wal-streams N` to change the pool cap for this scenario. On Linux, `--profile-warmup` dumps a heap profile before store open and after warm-up when gperftools' full `libtcmalloc` is preloaded and `HEAPPROFILE` is set. See [resident chunk memory](../docs/design/RESIDENT_CHUNK_MEMORY.md#reproduce-and-attribute) for paired RSS and heap profile commands.
+In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams open at the warm-up boundary. Use `--max-open-wal-streams N` to change the pool cap for this scenario. Large-world CSV output sends diagnostics to stderr.
+
+On Linux, `--profile-warmup` writes a baseline and warm profile as `HEAPPROFILE.run-N.baseline.heap` and `HEAPPROFILE.run-N.warm.heap` using the configured `HEAPPROFILE` prefix and preloaded gperftools `libtcmalloc`. `--warmup-memory-details` reports anonymous, file-backed and shared RSS on stderr. With the stock glibc allocator, `--trim-warmup` adds an RSS sample after asking glibc to return free heap pages. [Paired measurement commands](../docs/design/RESIDENT_CHUNK_MEMORY.md#reproduce-and-attribute)
 
 Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
 

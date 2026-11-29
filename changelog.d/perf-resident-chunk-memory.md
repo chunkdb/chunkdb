@@ -1,1 +1,1 @@
-- Report open WAL streams after sparse-write warm-up and allow Linux heap profiles at that boundary. Successful POSIX durability closes avoid allocating an error label (#325)
+- Report open WAL streams after sparse-write warm-up and allow labeled heap profiles and RSS breakdowns on Linux. Large-world CSV keeps diagnostics on stderr. Successful POSIX durability closes avoid allocating an error label (#325)
