@@ -315,6 +315,56 @@ void TestCommitAfterHistoryLimit() {
     assert(f.a.transaction == nullptr && f.RegisteredSnapshots() == 0U);
 }
 
+void TestEmptyPageOnSecondTableAfterHistoryLimit() {
+    Fixture f({}, 1U);
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 2"));
+    int next = 2;
+    for (const char* statement : {"SCAN CHUNKS FROM other AREA 1 0 TO 1 0",
+            "GET AREA 1 0 TO 1 0 FROM other AFTER 1 0",
+            "GET BLOCKS 4 0 TO 7 3 FROM other AFTER 1 0"}) {
+        // An empty page succeeds while the second table's snapshot is valid.
+        ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+        ExpectContains(f.Run(f.a, statement), "$6\r\nchunks\r\n*0\r\n");
+        ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
+
+        ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+        (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = " + std::to_string(++next)));
+        // The only changed coordinate is outside the selector. Even with no
+        // candidates to read, this page must report the lost snapshot.
+        const auto reply = f.Run(f.a, statement);
+        assert(reply.starts_with("-ERR CONFLICT reason=history_limit "));
+        ExpectReply(f.Run(f.a, "COMMIT"), reply);
+        assert(f.a.transaction == nullptr && f.RegisteredSnapshots() == 0U);
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(next));
+    }
+}
+
+void TestAreaWithStagedDeleteAfterHistoryLimit() {
+    Fixture f({}, 1U);
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 2"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 4 0 IN other n = 3"));
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+    ExpectReply(f.Run(f.a, "DELETE BLOCK 0 0 FROM other"), "_\r\n");
+    constexpr auto area = "GET AREA 0 0 TO 0 0 FROM other";
+    ExpectReply(f.Run(f.a, area), "*0\r\n");
+    // The area read promotes the block delta to a staged whole chunk. Its
+    // next read can use that overlay without consulting chunk history.
+    assert(f.a.transaction->tables.at("other").writes.contains(chunkdb::ChunkCoord{0, 0}));
+
+    // A write to another chunk evicts the snapshot without changing the staged deletion.
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 4 0 IN other n = 4"));
+    const auto reply = f.Run(f.a, area);
+    assert(reply.starts_with("-ERR CONFLICT reason=history_limit "));
+    ExpectReply(f.Run(f.a, "COMMIT"), reply);
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(2));
+}
+
 // Writers copy a chunk's state only while a snapshot is registered; the
 // metrics count those copies and their bytes, and the gauge drops when the
 // transaction ends.
@@ -569,6 +619,8 @@ int main() {
     TestDurationLimit();
     TestHistoryLimit();
     TestCommitAfterHistoryLimit();
+    TestEmptyPageOnSecondTableAfterHistoryLimit();
+    TestAreaWithStagedDeleteAfterHistoryLimit();
     TestCopyCostMetrics();
     TestScanWaitsForIncludedWrites();
     TestScanWaitEnds();

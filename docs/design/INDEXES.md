@@ -2,21 +2,20 @@
 
 A secondary index finds blocks by the value of one block column without reading every chunk.
 The internal component implements key encoding, files, layers, recovery and verification against a caller-supplied chunk source.
-The statements, table integration and query behavior below describe the planned interface.
+Fixed-width index definitions, maintenance and verification are integrated with tables. The query interface, variable-width definitions and online build described below are future work.
 Chunk state stays the only source of truth: an index is derived data, every index candidate is checked against the chunk, and a lost or damaged index is rebuilt from chunk state.
 
 ## Statements
 
-`CREATE INDEX [IF NOT EXISTS] name ON t (column [PREFIX n])` and `DROP INDEX [IF EXISTS] name ON t` need ADMIN on the table.
-An index covers one block column of type u8 to u64, i8 to i64, bool, f32, f64, bits(N), text(max) or bytes(max); chunk columns are not indexed.
-A text or bytes column with max above 256 needs `PREFIX n` with 1 <= n <= 256, else CREATE INDEX is refused; PREFIX on any other column is refused.
-A table holds at most 16 indexes, each name unique in the table, `[a-z_][a-z0-9_]*` and at most 63 bytes.
-`GET BLOCKS FROM t WHERE condition [COLUMNS ...] [LIMIT n] [AFTER ...] [ALLOW SCAN]` returns rows `[x, y(, z), values...]` of present blocks for which the condition is true.
-It has no selector: `GET AREA|BLOCKS <sel> FROM t` (#145) reads a region, `GET BLOCKS FROM t WHERE` looks blocks up by value.
-DESCRIBE lists the indexes as `indexes: [{name, column, prefix, state}]`, and WATCH CATALOG reports CREATE INDEX and DROP INDEX as table changes carrying that map.
-HELLO adds feature `secondary_indexes`.
+`CREATE INDEX [IF NOT EXISTS] name ON t (column)` and `DROP INDEX [IF EXISTS] name ON t` need ADMIN on the table.
+An administrator with ADMIN on `*` enables `secondary_indexes` for the directory before creating an index.
+An index covers one fixed-width block column with a key at most 256 bytes. A table holds at most 16 indexes, each named by a unique lowercase identifier of at most 63 bytes.
+DESCRIBE and WATCH CATALOG show the table's index definitions as `indexes: [{name, column, prefix, state}]`. Current entries show null `prefix` and state `ready`. HELLO advertises `secondary_indexes`.
 
-## Index selection
+Variable-width definitions will use `PREFIX n` for text or bytes with a declared maximum over 256 bytes, where `1 <= n <= 256`.
+The planned `GET BLOCKS FROM t WHERE condition [COLUMNS ...] [LIMIT n] [AFTER ...] [ALLOW SCAN]` returns rows `[x, y(, z), values...]` of present blocks matching the condition. Its value lookup has no selector.
+
+## Planned index selection
 
 The condition is split into its top-level AND conjuncts.
 The first conjunct that compares an indexed column with constants or parameters selects the index: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)` and `IS NOT NULL`; for bits(N) only `=` and `IN`.
@@ -41,7 +40,7 @@ A value longer than its prefix still has one entry; values sharing a prefix sort
 
 ## Structure
 
-The component keeps its in-memory delta in one map keyed by chunk coordinates and holds up to 8 immutable runs on disk, newest first.
+The component keeps a resident delta in one map keyed by chunk coordinates, or uses a committed unlisted run, in addition to up to 8 immutable runs listed in its manifest, newest first.
 A run holds its entries sorted, and a chunk table: every chunk the run covers with the revision whose state produced its entries.
 A chunk's entries come from the newest layer that covers it, the delta included; older layers' entries for that chunk are ignored when read and dropped when runs merge.
 The delta covers each chunk written since the newest run was published: the chunk's full entry set, ordered, with its revision.
@@ -49,11 +48,18 @@ An in-memory map from chunk coordinates to the newest covering layer serves both
 Runs merge when there are more than 8, or when the delta's entries reach a quarter of the base run's; a merge writes one run and drops the inputs.
 An entry removed after an open snapshot is kept, marked with its removal revision, in the delta and in every run a flush or merge writes from it, while any open snapshot predates that revision; current reads skip it and snapshot reads before its removal see it.
 
-## Planned write maintenance
+## Write maintenance
 
-Every path that publishes a chunk state does the maintenance under the chunk's exclusive lock, before the write completes its producer bound, next to the coordinate index publication: SET BLOCK, DELETE BLOCK, SET CHUNK, conditional writes, transaction COMMIT, expiry and the area writes of #145.
-A table without indexes checks one empty list per published chunk and does nothing else.
-The component's `Replace` operation stores the complete entry set for a chunk in the delta. Current reads through the component use the delta before older runs. The caller supplies replacements and initiates flushing.
+SET BLOCK, DELETE BLOCK, SET CHUNK, conditional writes, transaction COMMIT, expiry, and APPLY prepare a complete replacement entry set per changed chunk and index before the durability decision.
+They publish the prepared replacements before finishing their producer bounds, while their chunk locks still hold, next to coordinate index publication. The component's `Replace` operation stores a complete replacement in the delta, which takes precedence over older runs. Area writes use the same mutation paths.
+Group commits can stage all members the same way once the group commit path is active.
+A mutation on a table without indexes checks one empty pointer and uses the resulting flush selection at its inline checkpoint. Independently entered checkpoints check for indexes themselves.
+An indexed write uses the number of present blocks and each key's width to reserve resident staging bytes before encoding. It takes per-table admission before chunk locks so WAL stream admission can evict another chunk's cached stream. The gate serializes indexed mutations through their WAL decision and replacement publication. Checkpoints use the independent layer lock.
+
+The writer flushes resident deltas when their estimated bytes plus a reservation reach 64 MiB per table. If one mutation's reservation reaches that limit on its own, it sorts keys in batches, merges temporary files two at a time and streams one unlisted run per index. Chunk rows and large block indexes also stream. After the WAL decision those runs form the newest layer in memory. By the next indexed mutation or a checkpoint, the writer lists the runs in their manifests and installs their coverage.
+The limit counts resident delta and staging storage. Existing coverage maps, checkpoint and merge workspace, and the chunk states being written are additional. Writer recovery and private fixed-width rebuilds apply the same estimate per index before encoding a chunk.
+Coverage records identify runs by stable generation. Ordinary flushes update coverage only for replaced chunks. A merge still scans existing coverage and effective entries and can hold the table's layer lock while it rewrites the whole index.
+Cache eviction on a request thread leaves replayable WAL for indexed victims. A bounded maintenance queue can reload and checkpoint the evicted chunk.
 
 ## Durability
 
@@ -62,13 +68,16 @@ The manifest lists the runs and their checksums and records the table epoch; its
 A failure after the manifest may have been replaced fails index reads and writes closed until the index is successfully reopened.
 Generation allocation advances past the manifest and surviving runs, and writer recovery records any higher unlisted run generation in the synced manifest before deleting that run.
 Runs and manifests are written in every durability mode; they are a cache of chunk state and never carry a write that its chunk lost.
+A rejected staged mutation removes its unlisted runs. After a crash, writer startup discards unlisted runs and private sort files and derives missing index entries from recovered chunk state.
 A run may cover a chunk state that the chunk's WAL later loses in relaxed mode; recovery then finds a different revision for that chunk and rebuilds its entries.
 Within one epoch and clock a revision is never reissued, because the store clock reserves ranges durably before issuing them, so an equal revision means the same chunk state.
-The component rebuilds when a manifest's epoch differs from the supplied table epoch. The proposed table integration must account for a restore or clock rebuild invalidating the revision comparison.
+The component rebuilds when a manifest's epoch differs from the supplied table epoch. A restored table uses a new epoch, and rebuilding the version clock removes the affected index manifests before issuing a new revision ceiling.
+SWAP TABLES moves each table's index files with its epoch. FLUSH WAL syncs the chunk WAL. The next open repairs index coverage of recovered WAL-only revisions.
 
 ## Recovery
 
 Opening the index component loads its manifest and run chunk tables, then compares them against the caller's recovered chunk source.
+A writer preserves a slot directory with an invalid owner and records a replacement location for its index id. If the replacement cannot be opened or rebuilt, the catalog fences that table.
 An uncovered populated chunk or one with a different revision has its entries recomputed into the delta.
 A previously populated chunk that is now empty or absent is marked as having no entries.
 The comparison walks the source once and reads only populated chunks that need recomputing.
@@ -78,21 +87,22 @@ The open report gives the rebuild reason, if any, and counts the chunks recomput
 
 ## Build and drop
 
-CREATE INDEX publishes the definition in the table manifest in state `building` and replies once the index is ready; when the statement timeout or CANCEL stops the statement first, it answers `INDEX_BUILDING name=...` and the build continues.
-From publication on, every write maintains the index; the builder then walks the coordinate index and, under each chunk's shared lock, adds the chunk unless the delta already covers its current revision.
-When the walk ends the builder flushes the delta and publishes state `ready` in the manifest.
-A crash during a build leaves state `building`, and the next open builds again from the beginning.
-DROP INDEX removes the definition from the table manifest first, then deletes the index directory; an index directory without a definition is deleted at open.
-ALTER TABLE that drops, renames or changes the type of an indexed column is refused while the index exists, naming it; any other schema change keeps the index and records the new schema version in the next run.
+CREATE INDEX uses the exclusive table gate. It walks the coordinate index under shared chunk locks, reports completed and total populated chunks, and checks for cancellation as it goes.
+It checks cancellation during merge and streamed output. It syncs the built layers, then publishes the definition in `table.manifest`. Cancellation before that decision leaves the definition absent and discards owned build files.
+DROP INDEX syncs the removal from the table manifest first, then deletes the index directory if its checked owner matches the table epoch and index id. A writer also uses the owner record to identify orphan directories.
+An indeterminate manifest sync fences the table and holds its catalog revision unsettled. Index DDL refreshes the catalog under the table’s DDL gate so successive index changes are observed in order.
+ALTER TABLE that drops, renames or changes the type of an indexed column is refused while the index exists, naming it. Other schema changes keep the index.
 
-## Reads
+An online build can publish the definition in state `building` first and have writers maintain it while a background scan catches up.
+That version can continue independently when a statement timeout or cancellation ends the caller's wait, and re-open can restart a published incomplete build.
+
+## Planned query reads
 
 An index page seeks the chosen key ranges after `AFTER`, merges the layers in key order, skips entries of chunks a newer layer covers, and checks each candidate.
 A page costs its rows and the candidates it discards, each a seek in up to 9 layers and a block read; it does not grow with the table.
 Inside a transaction, a page reads candidates from the index and checks them at the snapshot; entries removed after the snapshot are kept with their removal revision in the delta and in the runs written from it (see Structure), within `--txn-history-bytes`; a snapshot that outlives that bound ends with CONFLICT reason=history_limit as other snapshot reads do.
-A read-only open never writes or removes an index file.
-It keeps the validated runs open even if the writer merges them, recomputes stale chunks into its own delta at open, and rebuilds in memory an index it cannot trust.
-Refreshing from `chunkdb.snapshot.changes` before a page is part of the planned query integration.
+A read-only table open currently loads the definitions.
+The component can pin the runs and refresh stale chunks or rebuild in memory. Query integration must establish a stable read-only cut and refresh from `chunkdb.snapshot.changes` before a page.
 
 ## Commit groups
 
@@ -103,12 +113,16 @@ No index change is ever a group member, so a group's record and its durability d
 
 ## Backup, restore and verify
 
-The table manifest and BACKUP have no secondary-index definitions. Copying definitions and rebuilding from restored chunk state are part of the proposed integration.
-The component's verifier checks each run's checksums and order and compares current entries against the supplied chunk state. It is exercised directly by component tests.
-The crash tests interrupt run publication, manifest publication, merge and rebuild and compare recovered entries with entries derived from a test chunk source.
+BACKUP copies index definitions with the table manifest. A restored table builds its indexes at open.
+`chunkdb_verify` checks each run's checksums and order and compares ordered entry digests with recovered chunk state where the revisions match. It keeps a digest per chunk and encodes expected keys one chunk at a time.
+It requires persisted coverage of checkpoint images and retained deletion boundaries. WAL-only revisions with stale or missing coverage are checked by replay. Empty chunk covers keep the producing revision, and a run that leads a checkpoint can demonstrate coverage. A missing index manifest is rebuildable.
+Component crash tests interrupt run publication, manifest publication, merge and rebuild and compare the recovered entries with the supplied chunk source. The table cases also interrupt index slot creation and retirement, then check the reopened table's layers.
 The layer tests exercise retention and pruning across a supplied snapshot revision.
-End-to-end coverage for table recovery, backup and restore, and indexed queries belongs to the planned table integration.
 
 ## Limits
 
-The component caps keys at 256 bytes before encoding and merges around its eight-run bound. The proposed table and query limits are 16 indexes per table and 1024 rows per indexed GET BLOCKS page, subject to `--max-area-response-bytes`.
+Indexes per table: 16.
+Key: 256 bytes before encoding.
+Estimated delta flush threshold: 67108864 bytes per table.
+Runs per index: 8 before a merge.
+Planned indexed GET BLOCKS: LIMIT up to 1024 rows, and the reply within `--max-area-response-bytes`.

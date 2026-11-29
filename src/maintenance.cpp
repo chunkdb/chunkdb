@@ -5,6 +5,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "maintenance_pool.hpp"
 #include "snapshot_generation.hpp"
@@ -173,10 +174,28 @@ bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord) {
     return true;
 }
 
+void ChunkStore::DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept {
+    if (!background_maintenance_) return;
+    try {
+        (void)EnqueueBackgroundCheckpoint(chunk_coord);
+    } catch (const std::exception& error) {
+        LogBestEffort([&] {
+            LogMessage(LogLevel::kWarn, LogComponent::kStore, "cannot queue evicted indexed chunk; keeping its WAL",
+                {{"error", error.what()}});
+        });
+    }
+}
+
 void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept {
     std::shared_ptr<RegularChunk> chunk;
     try {
         chunk = TryGetLoadedChunk(chunk_coord);
+        if (!chunk && secondary_indexes_ && !SecondaryIndexRecoveryRequired() &&
+            std::filesystem::exists(ChunkWalPath(data_dir_, geometry_, chunk_coord))) {
+            // Inline eviction kept a replayable WAL. Checkpoint it from a
+            // normal cache entry so concurrent writes still share its lock.
+            chunk = GetOrLoadRegularChunk(chunk_coord);
+        }
     } catch (const std::exception& e) {
         // A lookup failure drops this dequeued checkpoint; the next eligible
         // write re-checkpoints inline, but surface the error rather than
@@ -210,8 +229,8 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
         return;
     }
     if (chunk == nullptr) {
-        // Evicted meanwhile; eviction already flushed and, when due,
-        // checkpointed the chunk.
+        // Eviction flushed the batch. There is no usable cold indexed WAL
+        // to compact from this task.
         return;
     }
 

@@ -1,0 +1,3 @@
+- Document how to read matching chunks across tables at one snapshot (#132)
+- Report snapshot conflicts on empty transactional scans and on area or aggregate reads that can bypass history (#132)
+- Show how to make derived-table updates durable before acknowledging source changes (#132)

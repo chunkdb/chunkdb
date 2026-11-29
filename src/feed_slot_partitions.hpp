@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "chunkdb/feed_slots.hpp"
@@ -26,6 +28,12 @@ namespace chunkdb {
 
 // Whether two watches' partitions (empty: every partition) share one.
 [[nodiscard]] bool FeedSlotPartitionsOverlap(const std::vector<std::uint16_t>& first, const std::vector<std::uint16_t>& second) noexcept;
+
+// Keeps the maximum possible number of assignments while balancing the
+// available partitions. Member names break ties; reserved partitions are omitted.
+using FeedSlotAssignments = std::map<std::string, std::vector<std::uint16_t>, std::less<>>;
+void BalanceFeedSlotMembers(FeedSlotAssignments& members, std::uint32_t count,
+    std::span<const std::uint16_t> reserved = {});
 
 // `slot` as a watch holding `held` (empty: every partition) sees it: its
 // position is the lowest of those partitions, its resync any of theirs.
