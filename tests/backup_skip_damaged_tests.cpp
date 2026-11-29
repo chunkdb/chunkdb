@@ -181,7 +181,7 @@ void NothingToSkip() {
     assert(f.Run("BACKUP TO 'plain'").starts_with("%4\r\n"));
 }
 
-// Version 2 round trip, three-dimensional coordinates and refused records.
+// Version 2 round trip, version 3 with an archive anchor, and refused records.
 void RecordFormat() {
     BackupRecord record;
     record.created_at_ms = 7U;
@@ -189,10 +189,19 @@ void RecordFormat() {
     record.files.push_back({"chunkdb.manifest", 3U, 4U});
     record.skipped.push_back({"t", 3U, ChunkCoord{-1, 2, -3}, "wal_damaged"});
     const auto bytes = SerializeBackupRecord(record);
+    assert(bytes.at(4U) == 2U && bytes.at(5U) == 0U);
     const auto parsed = ParseBackupRecord(bytes);
     assert(parsed.skipped.size() == 1U && parsed.skipped[0].dims == 3U);
     assert(parsed.skipped[0].coord.x == -1 && parsed.skipped[0].coord.y == 2 && parsed.skipped[0].coord.z == -3);
     assert(parsed.skipped[0].code == "wal_damaged" && parsed.files.size() == 1U);
+    auto anchored = record;
+    anchored.archive_anchor = BackupRecord::ArchiveAnchor{StoreId{2U}, 17U};
+    const auto anchored_bytes = SerializeBackupRecord(anchored);
+    assert(anchored_bytes.at(4U) == 3U && anchored_bytes.at(5U) == 0U);
+    const auto parsed_anchor = ParseBackupRecord(anchored_bytes);
+    assert(parsed_anchor.archive_anchor && parsed_anchor.archive_anchor->chain == StoreId{2U} &&
+        parsed_anchor.archive_anchor->seal == 17U);
+    assert(parsed_anchor.skipped.size() == 1U && parsed_anchor.skipped.front().coord == record.skipped.front().coord);
     auto repeated = record;
     repeated.skipped.push_back(repeated.skipped.front());
     assert(Contains(Throws([&] { (void)SerializeBackupRecord(repeated); }), "skipped backup chunk"));

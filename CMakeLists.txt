@@ -183,6 +183,7 @@ add_library(chunkdb_core STATIC
     src/zrle.cpp
     src/secondary_index.cpp
     src/table_disk_guard.cpp
+    src/wal_archive.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -788,7 +789,8 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
-    set_tests_properties(migrations_crash PROPERTIES TIMEOUT 600)
+    chunkdb_add_crash_test(migrations_unit_boundaries_crash chunkdb_migrations_crash_test --unit-boundaries)
+    set_tests_properties(migrations_crash migrations_unit_boundaries_crash PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_catalog_revision_crash_test tests/catalog_revision_crash_tests.cpp)
     target_link_libraries(chunkdb_catalog_revision_crash_test PRIVATE chunkdb_core)
@@ -1297,6 +1299,18 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(feed_slots_crash chunkdb_feed_slots_crash_test)
     set_tests_properties(feed_slots_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_wal_archive_test tests/wal_archive_tests.cpp)
+    target_link_libraries(chunkdb_wal_archive_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_wal_archive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME wal_archive COMMAND chunkdb_wal_archive_test)
+    set_tests_properties(wal_archive PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_wal_archive_crash_test tests/wal_archive_crash_tests.cpp)
+    target_link_libraries(chunkdb_wal_archive_crash_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_wal_archive_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    chunkdb_add_crash_test(wal_archive_crash chunkdb_wal_archive_crash_test)
+    set_tests_properties(wal_archive_crash PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_feed_slots_durability_test tests/feed_slots_durability_tests.cpp)
     target_link_libraries(chunkdb_feed_slots_durability_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_feed_slots_durability_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1496,6 +1510,8 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_verify_index_test
         chunkdb_verify_memory_test
         chunkdb_version_clock_test
+        chunkdb_wal_archive_crash_test
+        chunkdb_wal_archive_test
         chunkdb_wal_barrier_memory_test
         chunkdb_wal_checkpoint_cycle_test
         chunkdb_wal_durability_pin_test
@@ -1670,6 +1686,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_apply
         secondary_index
         expiry
+        wal_archive
     )
     if(WIN32)
         add_test(

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -26,6 +27,7 @@
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
+#include "wal_archive.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -296,6 +298,23 @@ void RefusesResumeWithoutSavedFile(const std::string& admin) {
     assert(std::filesystem::exists(live_wal) && std::filesystem::exists(live_image));
 }
 
+void QuarantineEndsArchiveChain(const std::string& admin) {
+    Fixture f(admin);
+    auto config = f.Config();
+    config.wal_archive.directory = f.directory.path() / "archive";
+    config.wal_archive.interval = std::chrono::hours(24);
+    {
+        TableCatalog catalog(config);
+        catalog.RunArchivePass();
+        assert(catalog.ArchiveStatus()->last_seal_ms != 0U);
+    }
+    const auto staging = f.data / kWalArchiveStagingName;
+    assert(std::filesystem::is_regular_file(staging / kWalArchiveChainName));
+    std::string output;
+    assert(f.Run("quarantine --table t --chunk 0 0 --force", &output) == 0);
+    assert(!std::filesystem::exists(staging));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -309,6 +328,7 @@ int main(int argc, char** argv) {
     RefusesPendingSwapAndFollower(admin);
     Crashes(admin);
     RefusesResumeWithoutSavedFile(admin);
+    QuarantineEndsArchiveChain(admin);
     std::cout << "admin_quarantine tests passed\n";
     return 0;
 }

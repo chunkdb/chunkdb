@@ -376,16 +376,18 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
     // A read-only store archives nothing, so it keeps no WAL prefixes.
     const bool track_prefix =
         access_mode_ == AccessMode::kReadWrite && feed_slots_ && feed_slots_->ArchiveRequired();
-    const auto token = track_prefix ? feed_slots_->prefix_index().BeginSeed(chunk_coord) : FeedWalPrefixIndex::SeedToken{};
+    FeedWalPrefixIndex::SeedToken token;
     bool prefix_seeded = false;
     const auto seed = [&] {
-        if (!track_prefix || prefix_seeded) return;
+        if (!track_prefix || prefix_seeded || (authoritative_prefix && boundaries.empty())) return;
         feed_slots_->prefix_index().SeedReplay(chunk_coord, boundaries, authoritative_prefix ? nullptr : &token,
             {}, &checkpoint_publish_mutex_);
         prefix_seeded = true;
     };
     const auto wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
     const auto data_path = ChunkDataPath(data_dir_, geometry_, chunk_coord);
+    if (track_prefix && !authoritative_prefix && std::filesystem::exists(wal_path))
+        token = feed_slots_->prefix_index().BeginSeed(chunk_coord);
     const bool writable = access_mode_ != AccessMode::kReadOnly;
     LoadedChunkPayload loaded{
         .payload = EmptyPayload(),

@@ -40,14 +40,18 @@ inline constexpr std::uint32_t kFeatureSlotPartitions = 256U;
 // in its commit (docs/design/MESSAGES.md). Older writers must refuse: they
 // would read the TLV as damage.
 inline constexpr std::uint32_t kFeatureMessages = 512U;
+// Directory-only. Explicit archive opt-in prevents older writers from
+// checkpointing through a live archive chain.
+inline constexpr std::uint32_t kFeatureWalArchive = 0x800U;
 
 struct FeatureDefinition {
     std::string_view name;
     std::uint32_t incompat;
     bool table_scoped;
     std::string_view ownership;
+    bool enabled_by_default = true;
 };
-// Next free incompatibility bit is 0x800 (0x400 for write_tags).
+// Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes).
 inline constexpr auto kFeatureRegistry = [] {
     auto features = std::to_array<FeatureDefinition>({
         {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
@@ -60,6 +64,7 @@ inline constexpr auto kFeatureRegistry = [] {
         {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
         {"slot_partitions", kFeatureSlotPartitions, true, "partitioned slot records and per-partition positions"},
         {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
+        {"wal_archive", kFeatureWalArchive, false, "continuous WAL archive chains", false},
     });
     // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.
     const auto partitions = std::ranges::find(features, kFeatureSlotPartitions, &FeatureDefinition::incompat);
@@ -67,15 +72,19 @@ inline constexpr auto kFeatureRegistry = [] {
     std::iter_swap(partitions, messages);
     return features;
 }();
-[[nodiscard]] constexpr FeatureFlags RegisteredFeatures(bool table_only) noexcept {
+template <typename Include>
+[[nodiscard]] constexpr FeatureFlags RegisteredFeatures(Include include) noexcept {
     FeatureFlags flags;
     for (const auto& feature : kFeatureRegistry) {
-        if (!table_only || feature.table_scoped) flags.incompat |= feature.incompat;
+        if (include(feature)) flags.incompat |= feature.incompat;
     }
     return flags;
 }
-inline constexpr FeatureFlags kKnownFeatures = RegisteredFeatures(false);
-inline constexpr FeatureFlags kTableBaselineFeatures = RegisteredFeatures(true);
+inline constexpr FeatureFlags kKnownFeatures = RegisteredFeatures([](const FeatureDefinition&) { return true; });
+inline constexpr FeatureFlags kDefaultFeatures =
+    RegisteredFeatures([](const FeatureDefinition& feature) { return feature.enabled_by_default; });
+inline constexpr FeatureFlags kTableBaselineFeatures =
+    RegisteredFeatures([](const FeatureDefinition& feature) { return feature.table_scoped; });
 
 [[nodiscard]] constexpr const FeatureDefinition* FindFeature(std::string_view name) noexcept {
     for (const auto& feature : kFeatureRegistry) {

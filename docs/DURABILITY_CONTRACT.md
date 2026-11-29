@@ -65,6 +65,21 @@ On Windows, a write that checkpoints its chunk or undoes a failed WAL append wai
 Above 65,536 tracked files and directories, a table tracks its changed large-chunk directories (`L_<lx>_<ly>`) instead, and the barrier syncs every file in each of them.
 Above 65,536 changed large-chunk directories, the barrier syncs every file and directory of the table.
 
+## WAL archive
+
+With `--archive-dir` or `--archive-command`, every checkpoint keeps its WAL as a sealed segment, and checkpoints publish their images synced in every mode.
+Every `--archive-interval-ms`, at start and at clean shutdown, the server attempts to seal each table: it samples a revision S as backup does, syncs the WALs and checkpoints every chunk whose live WAL holds a change at or below S.
+The seal record names busy and fenced tables, carries their last published positions when available, and records new positions for tables that could be sealed.
+If the catalog requires journal recovery, an archive pass waits for the restart that completes it.
+It ships the sealed segments, then publishes a seal record; a record's revision S for a table means that every change at or below S is in a segment the record or an earlier one of its chain lists, durable in the archive before the record.
+The record also holds a time bound taken before S: a change above S has a commit time at or above it, unless it is a conditional or expression write that took its commit time before its revision and was in flight while S was sampled.
+Follower tables carry a zero time bound because APPLY records commit times from the primary.
+Changes after the newest record are not in the archive yet.
+A failed copy or command is retried every interval; until then the files stay in the data directory.
+A record is written to the data directory before it ships and becomes the chain's last only after it shipped, so a crash at any step leaves a chain without a fork, and the next start ships what is left.
+A dropped table's changes after the last pass before DROP are not archived.
+A writer start without archiving ends the chain.
+
 ## Failures
 
 An interrupted BACKUP STREAM without its complete trailer is unusable for restore. A complete input is validated before offline restore publishes its guarded destination.
@@ -74,8 +89,9 @@ An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
 
-Named migrations use a durable decision containing their metadata change and completion record.
-After an unknown migration outcome, restart and retry the same name and text.
+Named migrations use one durable decision containing the metadata changes and completion record for the whole unit.
+A crash before the decision leaves no applied steps or listing for that unit. Writer recovery finishes a surviving decision before serving commands.
+SHOW MIGRATIONS snapshots the caller's rights and reads the completed ledger under the same catalog lock. It fails if migration recovery is required. After an unknown migration outcome, restart the writer and retry the same name and text. The retry returns `skipped` if the unit was already recorded and preserves its `applied` history.
 Checkpoint or collection failures do not silently weaken synced durability.
 
 A required sync can fail after the kernel has cleared dirty pages. A subsequent sync may succeed even though the failed writeback never reached storage.

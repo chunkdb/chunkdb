@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -17,6 +18,8 @@
 #include "users.hpp"
 
 namespace chunkdb {
+
+class SharedFileInput;
 
 inline constexpr std::string_view kBackupMarkerName = "chunkdb.backup";
 inline constexpr std::string_view kBackupIncompleteName = ".chunkdb.backup.incomplete";
@@ -51,8 +54,14 @@ struct BackupRecord {
     std::uint64_t created_at_ms = 0;
     std::vector<BackupTableCut> tables;
     std::vector<BackupFileRecord> files;
-    // Version 2 of the record lists them; a record without them stays version 1.
+    // Version 2 and later record the chunks omitted by SKIP DAMAGED.
     std::vector<BackupSkippedChunk> skipped{};
+    // The published seal observed before any table cut, if archiving is active.
+    struct ArchiveAnchor {
+        StoreId chain{};
+        std::uint64_t seal = 0U;
+    };
+    std::optional<ArchiveAnchor> archive_anchor{};
 };
 struct BackupResult {
     std::vector<BackupTableCut> tables;
@@ -121,6 +130,11 @@ void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const St
 // establish its incomplete guard before any backup contents are copied.
 // Resolve configured aliases at the boundary; descendant walks stay no-follow.
 [[nodiscard]] std::filesystem::path CanonicalBackupPath(const std::filesystem::path& path);
+// Callers canonicalize the operator-selected root before constructing these
+// paths. All components below that boundary are opened without following links.
+[[nodiscard]] std::unique_ptr<SharedFileInput> OpenBackupSourceFile(const std::filesystem::path& path);
+[[nodiscard]] std::vector<std::filesystem::path> ListBackupSourceDirectory(const std::filesystem::path& path);
+void RemoveBackupSourceFiles(const std::filesystem::path& directory, const std::vector<std::filesystem::path>& names);
 [[nodiscard]] std::filesystem::path ResolveBackupTarget(const std::filesystem::path& backup_directory,
     const std::filesystem::path& requested, BackupTestHook* hook = nullptr);
 void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target);
@@ -178,6 +192,9 @@ struct TableRestoreRequest;
 struct TableRestoreResult;
 [[nodiscard]] TableRestoreResult RestoreTableOffline(const std::filesystem::path& data_dir,
     const TableRestoreRequest& request);
+// Restores the sealed tables and returns diagnostics for the unavailable ones.
+[[nodiscard]] std::vector<std::string> RestoreArchiveSeal(const std::filesystem::path& backup,
+    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t captured_ms);
 
 // The completed backup a RESTORE TABLE statement names, resolved under the
 // configured --backup-dir with the BACKUP TO path rules.
