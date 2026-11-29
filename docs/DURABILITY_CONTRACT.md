@@ -27,6 +27,8 @@ Without IF it has the ordinary write guarantees in the table above. With IF it u
 The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
 In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
 
+In a [protocol pipeline](PROTOCOL.md), each executed statement follows its own durability rules. A reply from a statement that entered its irreversible decision can share a transport write with earlier replies. The server finishes sending it before starting another statement on that connection. Losing the connection before receiving the reply can leave the write outcome unknown.
+
 A [write tag](PROTOCOL.md#write-tags) is covered by the WAL frame's header checksum and has the durability of the write or COMMIT it accompanies.
 For a transaction, the first frame carries the tag and the transaction intent governs recovery of every frame. Recovery keeps the tag with the commit or removes it with the rolled-back frames.
 Durable slots replay tags from their retained live and archived WALs across restart. Chunk images omit tags, and a backup preserves tags only in the WAL frames included in its state cut.

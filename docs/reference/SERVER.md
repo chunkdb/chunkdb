@@ -53,7 +53,7 @@ KILL CONNECTION id
 
 ## Returns
 
-- PING: `PONG`. A pipeline of PING commands receives one ordered `PONG` per command. Several replies can arrive together. See [protocol framing](../PROTOCOL.md).
+- PING: `PONG`. A pipeline receives one reply per command in request order until the connection closes. Small replies, including block command replies, can arrive together. See [protocol framing](../PROTOCOL.md).
 - FLUSH WAL: `OK` after every write acknowledged before its arrival is durable.
 - A failed FLUSH WAL sync reports `OUTCOME_UNKNOWN stage=barrier_sync` and the affected table. Later barriers report the fence until RECOVER TABLE or a writer restart runs recovery. FLUSH WAL still attempts the other tables.
 - SHOW METRICS: Prometheus text, obtained through an authenticated connection with MONITOR or ADMIN on all tables; [chunkdb_exporter](../EXPORTER.md) serves it to Prometheus over HTTP.
