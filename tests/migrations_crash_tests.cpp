@@ -384,6 +384,67 @@ void RecoveryCrash(const std::string& executable) {
     }
 }
 
+[[noreturn]] void RejectUnitsChild(const std::filesystem::path& root) {
+    Engine e(root, true);
+    txn_test::ScopedEnv step("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_1_ONCE", "1");
+    txn_test::ScopedEnv decision("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE", "1");
+    struct Case { const char* statement; const char* code; const char* detail; };
+    const Case cases[] = {
+        {"SET BLOCK 0 0 IN realm v = 9; DELETE BLOCK 0 0 FROM other", "SYNTAX", "MIGRATE step 1 must be"},
+        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; SET BLOCK 0 0 IN other v = 9", "SYNTAX", "MIGRATE step 2 must be"},
+        {"TRUNCATE TABLE realm", "SYNTAX", "MIGRATE step 1 at column"},
+        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; TRUNCATE TABLE other", "SYNTAX", "MIGRATE step 2 at column"},
+        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; ALTER TABLE other ADD COLUMN extra u8 NULL",
+            "INVALID_ARGUMENT", "use one table name or grant target"},
+        {"GRANT WRITE ON realm TO limited; REVOKE READ ON other FROM limited",
+            "INVALID_ARGUMENT", "use one table name or grant target"},
+        {"CREATE SLOT 'second' ON realm; GRANT WRITE ON other TO limited",
+            "INVALID_ARGUMENT", "use one table name or grant target"},
+    };
+    for (const auto& test : cases) {
+        const auto reply = e.Run(std::string("MIGRATE 'refused' ") + test.statement);
+        Error(reply, test.code);
+        assert(reply.find(test.detail) != std::string::npos);
+        Reply(e.Run("SHOW MIGRATIONS"), "*0\r\n");
+        assert(!ReadMigrationJournal(root));
+    }
+    // Distinct from a crash at a preparation or decision failpoint.
+    ExitAbruptly(87);
+}
+
+void RejectedUnitsLeaveNoChanges(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-migration-rejected-units");
+    std::string first_block, second_block;
+    {
+        Engine e(dir.path(), true);
+        e.users->Create("limited", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
+        e.users->Grant("limited", "realm", Right::kRead);
+        e.users->Grant("limited", "other", Right::kRead);
+        Reply(e.Run(kCreate), "+OK\r\n");
+        Reply(e.Run("CREATE TABLE other (v u8) CHUNK 2 x 2"), "+OK\r\n");
+        assert(e.Run("SET BLOCK 0 0 IN realm v = 7").front() == ':');
+        assert(e.Run("SET BLOCK 0 0 IN other v = 8").front() == ':');
+        Reply(e.Run("FLUSH WAL"), "+OK\r\n");
+        first_block = e.Run("GET BLOCK 0 0 FROM realm COLUMNS v");
+        second_block = e.Run("GET BLOCK 0 0 FROM other COLUMNS v");
+        assert(first_block.find(":7\r\n") != std::string::npos);
+        assert(second_block.find(":8\r\n") != std::string::npos);
+    }
+    const auto manifest = [&](const char* name) { return LoadFile(StoreManifestPath(dir.path() / "tables" / name)); };
+    const auto first_manifest = manifest("realm");
+    const auto second_manifest = manifest("other");
+    const auto users = LoadFile(dir.path() / "chunkdb.users");
+    assert(RunChild(executable, {"--reject-units", dir.path().string()}) == 87);
+    Engine e(dir.path(), true);
+    Reply(e.Run("SHOW MIGRATIONS"), "*0\r\n");
+    assert(!ReadMigrationJournal(dir.path()));
+    assert(manifest("realm") == first_manifest && manifest("other") == second_manifest);
+    assert(LoadFile(dir.path() / "chunkdb.users") == users);
+    assert(e.catalog->Find("realm")->ListFeedSlots().empty());
+    Reply(e.Run("GET BLOCK 0 0 FROM realm COLUMNS v"), first_block);
+    Reply(e.Run("GET BLOCK 0 0 FROM other COLUMNS v"), second_block);
+}
+
 }  // namespace
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--unit-boundaries") { UnitBoundaries(argv[0]); return 0; }
@@ -393,5 +454,7 @@ int main(int argc, char** argv) {
         Engine e(argv[2], true);
         return 3;
     }
+    if (argc == 3 && std::string(argv[1]) == "--reject-units") RejectUnitsChild(argv[2]);
+    RejectedUnitsLeaveNoChanges(argv[0]);
     Matrix(argv[0]); RecoveryCrash(argv[0]);
 }

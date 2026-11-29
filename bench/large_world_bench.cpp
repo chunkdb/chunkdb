@@ -475,6 +475,8 @@ struct RepeatResult {
     double rss_bytes_per_warm_chunk = 0.0;
     double warmup_seconds = 0.0;
     double close_seconds = 0.0;
+    std::uint64_t cache_charge_before_bytes = 0U;
+    std::uint64_t cache_charge_after_bytes = 0U;
 };
 
 RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
@@ -520,6 +522,7 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
 
     // ---- measured window: every fresh chunk now costs one eviction -------
     const chunkdb::StoreRuntimeStats before = store->RuntimeStats();
+    result.cache_charge_before_bytes = store->LoadedChunkBytes();
     std::atomic<std::size_t> next_index{args.cache};
     const std::size_t end_index = args.cache + args.chunks;
 
@@ -544,6 +547,7 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
         }
     }
     result.seconds = Secs(started, Clock::now());
+    result.cache_charge_after_bytes = store->LoadedChunkBytes();
 
     const chunkdb::StoreRuntimeStats after = store->RuntimeStats();
     result.evictions = after.evictions - before.evictions;
@@ -855,6 +859,8 @@ struct EvictLoadResult {
     double max_us = 0.0;
     std::uint64_t evictions = 0;
     std::uint64_t checkpoints = 0;
+    std::uint64_t cache_charge_before_bytes = 0U;
+    std::uint64_t cache_charge_after_bytes = 0U;
 };
 
 EvictLoadResult RunEvictLoadRepeat(const Args& args, std::size_t run_index) {
@@ -929,6 +935,7 @@ EvictLoadResult RunEvictLoadRepeat(const Args& args, std::size_t run_index) {
     const auto loaded = [&store] { return store.resources()->LoadedChunkCount(); };
 
     const chunkdb::StoreRuntimeStats before = store.RuntimeStats();
+    result.cache_charge_before_bytes = store.LoadedChunkBytes();
     std::atomic<bool> evictor_done{false};
     // Victims are loaded in order and each one is checkpointed once, least
     // recently used first, so the k-th checkpoint of the window is of
@@ -985,6 +992,7 @@ EvictLoadResult RunEvictLoadRepeat(const Args& args, std::size_t run_index) {
         }
     }
     result.seconds = Secs(started, Clock::now());
+    result.cache_charge_after_bytes = store.LoadedChunkBytes();
 
     const chunkdb::StoreRuntimeStats after = store.RuntimeStats();
     result.evictions = after.evictions - before.evictions;
@@ -1149,7 +1157,7 @@ int main(int argc, char** argv) {
             } else {
                 std::cout << "run,scenario,durability,cache,world_chunks,threads,populate_s,window_s,"
                              "cold_loads,overlap,p50_us,p90_us,p99_us,p999_us,max_us,evictions,checkpoints,"
-                             "fs,durable_sync,durable_sync_median_us\n"
+                             "fs,durable_sync,durable_sync_median_us,cache_charge_before_bytes,cache_charge_after_bytes\n"
                           << std::flush;
             }
 
@@ -1182,6 +1190,8 @@ int main(int argc, char** argv) {
                               << ',' << fs_name
                               << ',' << sync_probe.kind
                               << ',' << sync_probe.median_us
+                              << ',' << r.cache_charge_before_bytes
+                              << ',' << r.cache_charge_after_bytes
                               << '\n' << std::flush;
                 } else {
                     std::cout << "run=" << r.run
@@ -1196,6 +1206,8 @@ int main(int argc, char** argv) {
                               << " max_us=" << r.max_us
                               << " evictions=" << r.evictions
                               << " checkpoints=" << r.checkpoints
+                              << " cache_charge_before_bytes=" << r.cache_charge_before_bytes
+                              << " cache_charge_after_bytes=" << r.cache_charge_after_bytes
                               << '\n' << std::flush;
                 }
             }
@@ -1476,7 +1488,7 @@ int main(int argc, char** argv) {
                    "ms_per_eviction,loaded_chunks,rss_baseline_bytes,rss_current_bytes,"
                    "rss_bytes_per_resident_chunk,loaded_after_warmup,rss_after_warmup_bytes,"
                    "rss_bytes_per_warm_chunk,warmup_s,close_s,fs,durable_sync,"
-                   "durable_sync_median_us\n"
+                   "durable_sync_median_us,cache_charge_before_bytes,cache_charge_after_bytes\n"
                 << std::flush;
         }
 
@@ -1522,6 +1534,8 @@ int main(int argc, char** argv) {
                           << ',' << fs_name
                           << ',' << sync_probe.kind
                           << ',' << std::setprecision(1) << sync_probe.median_us
+                          << ',' << r.cache_charge_before_bytes
+                          << ',' << r.cache_charge_after_bytes
                           << '\n' << std::flush;
             } else {
                 std::cout << "run=" << r.run
@@ -1535,6 +1549,8 @@ int main(int argc, char** argv) {
                           << " ms_per_eviction=" << std::setprecision(3)
                           << (r.s_per_eviction * 1000.0)
                           << " loaded=" << r.loaded_chunks
+                          << " cache_charge_before_bytes=" << r.cache_charge_before_bytes
+                          << " cache_charge_after_bytes=" << r.cache_charge_after_bytes
                           << " rss_mb=" << std::setprecision(1)
                           << static_cast<double>(r.rss_current_bytes) / (1024.0 * 1024.0)
                           << " rss_b_per_chunk=" << std::setprecision(0)

@@ -68,6 +68,14 @@ inline constexpr std::uint16_t kOptionExpireColumn = 13;           // u32 block 
 inline constexpr std::uint16_t kOptionNameFloor = 15;              // u64, > 0
 inline constexpr std::uint16_t kOptionMaxDiskBytes = 12;           // u64, > 0; absent for no limit
 
+inline constexpr std::uint16_t kOptionSecondaryIndexes = 17;
+
+[[nodiscard]] bool IsValidIndexName(std::string_view name) noexcept;
+[[nodiscard]] std::size_t RequireFixedIndexColumn(const TableSchema& schema, std::uint32_t column_id);
+
+void RequireCompatibleIndexColumns(const std::vector<TableIndexDefinition>& indexes,
+    const TableSchema& before, const TableSchema& after);
+
 struct StoreManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
     // block_bits is the schema's fixed bits per block; ParseStoreManifest
@@ -90,6 +98,7 @@ struct StoreManifest {
     std::optional<CommitOwnerScope> commit_owner{};
     // Owned like the lineage: option replacements keep it. 0 when absent.
     std::uint64_t name_floor = 0;
+    std::vector<TableIndexDefinition> indexes{};
 };
 
 // Options area holding every option of `options`.
@@ -120,6 +129,11 @@ void AlignManifestSchemaDomains(
 // Returns std::nullopt only when the manifest does not exist. A manifest that
 // cannot be inspected, read, or parsed is an error.
 [[nodiscard]] std::optional<StoreManifest> ReadStoreManifest(const std::filesystem::path& data_dir);
+struct StoreManifestReadHook {
+    virtual ~StoreManifestReadHook() = default;
+    virtual void AfterOpen(const std::filesystem::path& path) = 0;
+};
+void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 // Whether a top-level entry of a store directory is chunkdb state: chunk
 // directories (`L_<x>_<y>`), the manifest and bookkeeping (`chunkdb.*`,
 // `.chunkdb.*`). The writer lock and unpublished manifest temp files are not,

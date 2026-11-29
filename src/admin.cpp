@@ -15,6 +15,7 @@
 #include "process_lock.hpp"
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "table_swap_guard.hpp"
 #include "user_registry.hpp"
 #include "verify.hpp"
@@ -155,8 +156,10 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
     }
     for (std::size_t i = 0; i < result.size(); ++i) {
         const auto& table_dir = survey.tables[i].table_dir;
-        if (result[i].rewritten)
+        if (result[i].rewritten) {
+            if (const auto manifest = ReadStoreManifest(table_dir)) InvalidateTableIndexes(table_dir, *manifest);
             PublishClockRecord(table_dir / "chunkdb.version", SerializeVersionClockRecord(result[i].ceiling));
+        }
         // Like first initialization: the clock is durable before the marker.
         if (result[i].marker_rewritten)
             PublishClockRecord(table_dir / ".chunkdb.initialized", SerializeInitializedStoreMarker());

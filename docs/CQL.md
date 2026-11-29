@@ -8,11 +8,11 @@ Run the examples in order as the first administrator in the [chunk-cli shell](QU
 
 | Family | Try it below |
 | --- | --- |
-| [Blocks](reference/BLOCKS.md) | Write and read a cell with SET BLOCK and GET BLOCK. DELETE BLOCK removes it. |
+| [Blocks](reference/BLOCKS.md) | Write and read a cell with SET BLOCK and GET BLOCK. DELETE BLOCK removes it. GET BLOCKS with a point list reads several specified cells. |
 | [Expressions](reference/EXPRESSIONS.md) | Compute a value, guard a write with IF, or filter reads with WHERE. |
-| [Chunks and areas](reference/CHUNKS.md) | List populated chunks with SCAN CHUNKS. Use GET CHUNK or SET CHUNK for one chunk and GET AREA or GET BLOCKS for a region. See also COMPACT TOMBSTONES and SHOW TABLE STATS. |
+| [Chunks and areas](reference/CHUNKS.md) | List populated chunks with SCAN CHUNKS. Use GET CHUNK or SET CHUNK for one chunk and GET AREA or GET BLOCKS with TO for a region. SET CHUNK BLOCKS edits a list of blocks in one chunk. See also COMPACT TOMBSTONES and SHOW TABLE STATS. |
 | [Aggregates](reference/AGGREGATE.md) | Count and sum present blocks with AGGREGATE. |
-| [Tables](reference/TABLES.md) | Define a grid with CREATE TABLE. Other table statements include ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, and ENABLE FEATURE. |
+| [Tables](reference/TABLES.md) | Define a grid with CREATE TABLE. Other table statements include ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE, CREATE INDEX, DROP INDEX, and PROMOTE TABLE. |
 | [Migrations](reference/MIGRATIONS.md) | Record a schema change with MIGRATE. Repeating the same name and statement skips it. SHOW MIGRATIONS lists recorded changes. |
 | [Transactions](reference/TRANSACTION_STATEMENTS.md) | Read a consistent view with BEGIN READ ONLY and COMMIT. BEGIN also opens a read-write transaction, and ROLLBACK discards pending changes. |
 | [Change feed](reference/FEED.md) | Create a durable slot with CREATE SLOT. The family also includes WATCH, WATCH AREA, WATCH CATALOG, WATCH REPLICATION, ACK, UNWATCH, DROP SLOT, SHOW SLOTS, and APPLY. |
@@ -80,7 +80,7 @@ Values include integers such as `-12`, floats such as `1.5`, `2e-3`, `inf`, `-in
 
 GET BLOCK metadata clauses and the trailing options of GET AREA, GET BLOCKS, AGGREGATE, CREATE SLOT, SHOW SLOTS, and ordinary table watches may appear in any order, once each. A repeat gives SYNTAX. Place `IF NOT EXISTS` immediately after `CREATE SLOT`, before the slot name. Block writes take the clauses in the order IF, RETURNING, PUBLISH. RETURNING includes block values in the reply. PUBLISH attaches a message to the commit's change. See [Block replies](reference/BLOCKS.md#returns) and [Publish](reference/BLOCKS.md#publish).
 
-Clients can send binary `$n` parameters for SET BLOCK values and expressions, block-write IF conditions and IF VERSION, WHERE in GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS, SET CHUNK forms and META values, PUBLISH messages, APPLY pushes, and CREATE USER and ALTER USER verifiers including ADD VERIFIER. HELLO WITH options and the SCRAM exchanges `HELLO 3 USER <name> $1` and `AUTH $1` also accept parameters. See [Protocol](PROTOCOL.md#parameters).
+Clients can send binary `$n` parameters for SET BLOCK values and expressions, block-write IF conditions and IF VERSION, WHERE in GET AREA, rectangular GET BLOCKS, AGGREGATE, and SCAN CHUNKS, SET CHUNK forms and META or BLOCKS values, PUBLISH messages, APPLY pushes, and CREATE USER and ALTER USER verifiers including ADD VERIFIER. HELLO WITH options and the SCRAM exchanges `HELLO 3 USER <name> $1` and `AUTH $1` also accept parameters. See [Protocol](PROTOCOL.md#parameters).
 
 Feed and scan positions are revisions ordered within a table epoch. A reported chunk version can be raised to the table's name floor after a swap, rename, or restore. Use it as an equality token with IF VERSION, which also detects changes to other blocks of the chunk. DESCRIBE reports the schema `version` and the completed commit `revision` as separate fields. A server started with `--read-only` reports a null revision frontier.
 
@@ -88,7 +88,7 @@ Feed and scan positions are revisions ordered within a table epoch. A reported c
 
 ## Conditions
 
-WHERE keeps only present blocks for which the condition is true in GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS. IF in SET BLOCK and DELETE BLOCK also requires true. A table CHECK rejects false and accepts unknown. See [Table checks](reference/TABLES.md#checks).
+WHERE keeps only present blocks for which the condition is true in GET AREA, GET BLOCKS with TO, AGGREGATE, and SCAN CHUNKS. IF in SET BLOCK and DELETE BLOCK also requires true. A table CHECK rejects false and accepts unknown. See [Table checks](reference/TABLES.md#checks).
 
 Use boolean values, EXISTS, comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), IS [NOT] NULL, [NOT] BETWEEN, or [NOT] IN with a list of literals or parameters. Combine conditions with NOT, AND, and OR in that precedence order, or use parentheses. Values can use `+`, `-`, `*`, `/`, `%`, and unary minus.
 

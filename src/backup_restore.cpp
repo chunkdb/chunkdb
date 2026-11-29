@@ -1061,7 +1061,7 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
 
 enum class ArchiveReplayPhase { kVerifyAndAppend, kVerify, kAppend };
 
-void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::path& archive,
+FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::filesystem::path& archive,
     const WalArchiveTableEntry& table, const std::map<std::string, WalArchiveFile>& inventory, std::uint64_t base_cut,
     bool revision_restore, bool covered_floor, const std::set<std::string>& legacy_segments,
     const WalArchiveTableEntry* scan_table, ArchiveReplayPhase phase) {
@@ -1210,7 +1210,7 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
         bases.emplace(coord, base);
         if (verify) walk_segments(coord, segments, base, join_state, nullptr);
     }
-    if (phase == ArchiveReplayPhase::kVerify) return;
+    if (phase == ArchiveReplayPhase::kVerify) return manifest.features;
 
     AtomicWrite(StoreManifestPath(copy), bytes, true, true);
     for (const auto& [coord, segments] : chunks) {
@@ -1235,6 +1235,7 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
         throw std::runtime_error("invalid backed-up revision clock for '" + table.name + "'");
     if (ceiling <= cut)
         AtomicWrite(clock, SerializeVersionClockRecord(cut + 1U), true, true);
+    return manifest.features;
 }
 
 // An outer guard grants permission to restart the revision restore at this
@@ -1636,6 +1637,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         auto directory_manifest = *copied_manifest;
         RequireOpenableFeatures(directory_manifest.features, AccessMode::kReadWrite);
         const auto old_directory_id = directory_manifest.data_dir_id;
+        std::uint32_t archived_directory_features = 0U;
         if (archive_plan) {
             const auto& seal = archive_plan->seal;
             record.tables.clear();
@@ -1645,7 +1647,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
                     return table.epoch == entry.epoch;
                 });
                 const auto scan = archive_plan->scan_tables.find(entry.epoch);
-                RollForwardTable(temporary / "tables" / entry.name, archived_table, entry,
+                return RollForwardTable(temporary / "tables" / entry.name, archived_table, entry,
                     archive_plan->files[entry.epoch], base == source_record.tables.end() ? 0U : base->revision,
                     revision_restore, seal.coverage.has_value(), archive_plan->legacy_segments[entry.epoch],
                     scan != archive_plan->scan_tables.end() ? &scan->second : nullptr, phase);
@@ -1657,7 +1659,9 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
             }
             for (const auto& entry : seal.tables) {
                 if (entry.state != WalArchiveTableState::kSealed) continue;
-                replay(entry, point.until_ms ? ArchiveReplayPhase::kAppend : ArchiveReplayPhase::kVerifyAndAppend);
+                const auto features = replay(entry, point.until_ms ? ArchiveReplayPhase::kAppend : ArchiveReplayPhase::kVerifyAndAppend);
+                // The sealed table can record index definitions enabled after the full backup.
+                archived_directory_features |= features.incompat & kFeatureSecondaryIndexes;
                 record.tables.push_back({entry.name, entry.epoch, *entry.revision});
             }
             if (seal.users.empty()) std::filesystem::remove(temporary / kUsersFileName);
@@ -1678,6 +1682,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         if (directory_manifest.commit_owner)
             directory_manifest = CommitOwnerBootstrap::RewriteInactiveRestore(temporary, record);
         else directory_manifest.data_dir_id = NewStoreId();
+        directory_manifest.features.incompat |= archived_directory_features;
         if (directory_manifest.data_dir_id == old_directory_id) throw std::runtime_error("restore generated an existing data-directory id");
         AtomicWrite(DataDirManifestPath(temporary), SerializeDataDirManifest(directory_manifest), true, true);
         if (std::filesystem::exists(temporary / kMigrationsFileName))

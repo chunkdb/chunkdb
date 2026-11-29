@@ -154,8 +154,9 @@ class WalArchiver {
     void Stop(bool final_pass) noexcept;
     // One pass now; rethrows its failure. `cancel` stops a wait for the
     // backup metadata gate.
-    void RunPass(std::stop_token cancel = {});
+    void RunPass(std::stop_token cancel = {}, bool sample_usage = true);
     [[nodiscard]] WalArchiveStatus Status() const;
+    [[nodiscard]] WalArchiveUsage SampledUsage(const StoreId& epoch) const;
     [[nodiscard]] std::uint64_t BackupSeal(bool* time_certified) const;
     [[nodiscard]] const StoreId& ChainId() const noexcept { return chain_id_; }
 
@@ -175,7 +176,7 @@ class WalArchiver {
     };
 
     void Run(std::stop_token stop);
-    void RunPassLogged(std::stop_token cancel) noexcept;
+    void RunPassLogged(std::stop_token cancel, bool sample_usage = true) noexcept;
     void Pass(std::stop_token cancel);
     // Ships a seal record staged before a crash and makes it the chain's last.
     void FinishStagedRecords();
@@ -195,9 +196,11 @@ class WalArchiver {
         std::set<std::filesystem::path> files{};
     };
     [[nodiscard]] RetentionPlan PlanRetention(WalArchiveRecord& record) const;
-    void ApplyRetention(const RetentionPlan& plan) const;
-    void ResumeRetention() const;
+    void ApplyRetention(const RetentionPlan& plan);
+    void ResumeRetention();
     [[nodiscard]] std::uint64_t StagedBytes() const;
+    void SampleUsage(std::stop_token stop);
+    void InvalidateUsage(const StoreId& epoch);
     // Ships the local file `source` as `<relative_dir>/<name>`.
     [[nodiscard]] WalArchiveFile Ship(const std::filesystem::path& source, const std::string& relative_dir,
         const std::string& name);
@@ -229,6 +232,18 @@ class WalArchiver {
     std::string shipped_ledger_;
     mutable std::mutex status_mutex_;
     WalArchiveStatus status_;
+    // The worker advances these cursors under pass_mutex_, between archive
+    // mutations. Readers of the published values take only usage_mutex_.
+    struct UsageScan {
+        std::optional<std::filesystem::file_time_type> modified{};
+        std::filesystem::directory_iterator next{};
+        std::uint64_t bytes = 0U;
+        std::optional<std::uint64_t> complete_bytes{};
+        bool seen_directory = false;
+    };
+    std::map<StoreId, UsageScan> usage_scans_;
+    mutable std::mutex usage_mutex_;
+    std::map<StoreId, std::optional<std::uint64_t>> published_usage_;
     std::mutex wait_mutex_;
     std::condition_variable_any wait_cv_;
     std::jthread worker_;

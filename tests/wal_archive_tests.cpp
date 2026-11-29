@@ -4,6 +4,7 @@
 #include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -28,6 +29,7 @@
 #include "login_helpers.hpp"
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
+#include "table_stats_test_access.hpp"
 #include "feed_slot_records.hpp"
 #include "feed_slots.hpp"
 #include "users.hpp"
@@ -45,6 +47,11 @@ struct WalArchiveTestAccess {
         archiver.last_attempt_ms_ += static_cast<std::uint64_t>(age.count());
     }
     static void Stop(TableCatalog& catalog) { catalog.archiver_->Stop(false); }
+    static void SampleUsage(TableCatalog& catalog) {
+        auto& archiver = *catalog.archiver_;
+        std::lock_guard lock(archiver.pass_mutex_);
+        archiver.SampleUsage({});
+    }
     static bool CatalogOperationsLocked(TableCatalog& catalog) {
         auto& operations = catalog.operations_mutex_;
         const std::lock_guard lock(operations.mutex_);
@@ -89,6 +96,15 @@ std::vector<std::filesystem::path> Files(const std::filesystem::path& directory,
         if (entry.path().filename().string().ends_with(suffix)) files.push_back(entry.path());
     std::sort(files.begin(), files.end());
     return files;
+}
+
+std::uint64_t TableArchiveBytes(CommandEngine& engine, SessionState& session) {
+    const auto reply = engine.Execute(session, "SHOW TABLE STATS default\r\n");
+    constexpr std::string_view key = "$17\r\nwal_archive_bytes\r\n:";
+    const auto at = reply.find(key);
+    assert(reply.starts_with("%22\r\n") && at != std::string::npos);
+    assert(reply.ends_with("$17\r\nwal_archive_state\r\n$9\r\navailable\r\n"));
+    return std::stoull(reply.substr(at + key.size()));
 }
 
 std::vector<WalArchiveRecord> Records(const std::filesystem::path& archive, const StoreId& directory) {
@@ -921,6 +937,29 @@ void ArchiveSessionCompatibility() {
     command.wal_archive.interval = std::chrono::hours(24);
     ArchiveSessionPreventsLegacyWriterRollback(std::move(command), command_archive);
 #endif
+}
+
+void RestoreRevisionKeepsArchivedIndexActivation() {
+    RevisionArchiveFixture fixture;
+    (void)fixture.catalog.BackupTo(fixture.backup, {});
+    const auto backup_manifest = ReadDataDirManifest(fixture.backup);
+    assert(backup_manifest && (backup_manifest->features.incompat & kFeatureSecondaryIndexes) == 0U);
+    assert(fixture.catalog.EnableFeature("secondary_indexes"));
+    fixture.catalog.CreateIndex("default", "by_bits", "bits", false);
+    const auto table = fixture.catalog.Require("default");
+    Write(*table, 0, 0, 2U);
+    const auto revision = table->Acquire()->store().GetChunkVersion(0, 0);
+    fixture.catalog.RunArchivePass();
+
+    const auto target = fixture.root / "restored-index";
+    assert(RestoreArchiveRevision(fixture.backup, target, fixture.archive, revision).revision == revision);
+    const auto manifest = ReadDataDirManifest(target);
+    assert(manifest && (manifest->features.incompat & kFeatureSecondaryIndexes) != 0U);
+    TableCatalog restored(Config(target));
+    const auto opened = restored.Require("default");
+    const auto info = opened->Info();
+    assert(info.indexes.size() == 1U && info.indexes.front().name == "by_bits");
+    assert(opened->Acquire()->store().GetBlockBits(0, 0) == Bits(2U));
 }
 
 void RestoreRevisionMatchesModel() {
@@ -2054,21 +2093,33 @@ void Retention() {
     const auto root = std::filesystem::canonical(temporary.path());
     const auto data = root / "data", archive = root / "archive";
     auto config = ArchiveConfig(data, archive);
-    config.wal_archive.retention = std::chrono::milliseconds(1);
-    TableCatalog catalog(config);
-    AwaitFirstPass(catalog);
-    const auto table = CreateDefault(catalog);
+    config.wal_archive.retention = std::chrono::hours(1);
+    const auto catalog = std::make_shared<TableCatalog>(config);
+    WalArchiveTestAccess::Stop(*catalog);
+    TableStatsTestAccess::Stop(*catalog);
+    const auto table = CreateDefault(*catalog);
     const auto directory = ReadDataDirManifest(data)->data_dir_id;
+    const auto files = archive / WalArchiveTableDirName(table->store_id());
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    WalArchiveTestAccess::SampleUsage(*catalog);
+    assert(TableArchiveBytes(engine, session) == 0U);
+    std::uint64_t before = 0U;
     for (std::uint32_t value = 1U; value <= 3U; ++value) {
         Write(*table, 0, 0, value);
-        catalog.RunArchivePass();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        catalog->RunArchivePass();
+        const auto reported = TableArchiveBytes(engine, session);
+        std::uint64_t size = 0U;
+        for (const auto& segment : Files(files, ".wal")) size += std::filesystem::file_size(segment);
+        assert(reported > before && reported == size);
+        before = reported;
     }
-    catalog.RunArchivePass();
+    WalArchiveTestAccess::AgeSeals(*catalog, std::chrono::hours(2));
+    catalog->RunArchivePass();
     // The newest record older than the bound and every later one stay.
     const auto records = Records(archive, directory);
     assert(records.size() == 2U);
-    const auto files = archive / WalArchiveTableDirName(table->store_id());
     for (const auto& segment : Files(files, ".wal")) {
         const auto name = segment.filename().string();
         assert(std::any_of(records.begin(), records.end(), [&](const auto& record) {
@@ -2076,7 +2127,83 @@ void Retention() {
             return entry && std::any_of(entry->files.begin(), entry->files.end(), [&](const auto& file) { return file.name == name; });
         }));
     }
-    assert(Files(files, ".wal").size() == 1U);
+    const auto segments = Files(files, ".wal");
+    assert(segments.size() == 1U);
+    const auto retained = TableArchiveBytes(engine, session);
+    assert(retained < before && retained == std::filesystem::file_size(segments.front()));
+    TableStatsTestAccess::Sample(*catalog);
+    assert(engine.RenderMetrics().find("\nchunkdb_table_wal_archive_bytes{table=\"default\"} " +
+        std::to_string(retained) + "\n") != std::string::npos);
+}
+
+void TableStatsWithUnavailableArchive() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-stats-unavailable");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto catalog = std::make_shared<TableCatalog>(ArchiveConfig(root / "data", root / "archive"));
+    WalArchiveTestAccess::Stop(*catalog);
+    TableStatsTestAccess::Stop(*catalog);
+    const auto table = CreateDefault(*catalog);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    const auto path = root / "archive" / WalArchiveTableDirName(table->store_id());
+    std::filesystem::create_directories(path);
+    WalArchiveTestAccess::SampleUsage(*catalog);
+    assert(TableArchiveBytes(engine, session) == 0U);
+    Write(*table, 0, 0, 1U);
+    // A regular file at the epoch directory is a portable directory-read failure.
+    assert(std::filesystem::remove(path));
+    AtomicWrite(path, {1U}, true, true);
+    const auto unavailable = [&] {
+        const auto reply = engine.Execute(session, "SHOW TABLE STATS default\r\n");
+        assert(reply.starts_with("%22\r\n"));
+        assert(reply.find("$14\r\npresent_blocks\r\n:1\r\n") != std::string::npos);
+        assert(reply.find("$13\r\narchive_bytes\r\n:0\r\n") != std::string::npos);
+        assert(reply.ends_with("$17\r\nwal_archive_bytes\r\n_\r\n$17\r\nwal_archive_state\r\n$11\r\nunavailable\r\n"));
+        const auto metrics = engine.RenderMetrics();
+        assert(metrics.find("\nchunkdb_table_wal_archive_bytes{table=\"default\"}") == std::string::npos);
+        assert(metrics.find("\nchunkdb_table_archive_bytes{table=\"default\"} 0\n") != std::string::npos);
+    };
+    TableStatsTestAccess::Sample(*catalog);
+    WalArchiveTestAccess::SampleUsage(*catalog);
+    unavailable();
+    assert(std::filesystem::remove(path));
+    catalog->RunArchivePass();
+    const auto retained = TableArchiveBytes(engine, session);
+    assert(retained > 0U);
+    const auto destination = path.parent_path();
+    const auto saved = root / "removed-archive";
+    std::filesystem::rename(destination, saved);
+    // Both consumers keep returning the published observation until the
+    // archiver observes the disappearance. Neither touches the destination.
+    assert(TableArchiveBytes(engine, session) == retained);
+    assert(engine.RenderMetrics().find("\nchunkdb_table_wal_archive_bytes{table=\"default\"} " +
+        std::to_string(retained) + "\n") != std::string::npos);
+    WalArchiveTestAccess::SampleUsage(*catalog);
+    unavailable();
+    std::filesystem::rename(saved, destination);
+    WalArchiveTestAccess::SampleUsage(*catalog);
+    assert(TableArchiveBytes(engine, session) == retained);
+}
+
+void ArchiveUsagePublishesOnlyCompleteBatches() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-stats-batches");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto catalog = std::make_shared<TableCatalog>(ArchiveConfig(root / "data", root / "archive"));
+    WalArchiveTestAccess::Stop(*catalog);
+    const auto table = CreateDefault(*catalog);
+    const auto directory = root / "archive" / WalArchiveTableDirName(table->store_id());
+    std::filesystem::create_directories(directory);
+    for (std::size_t i = 1U; i <= 257U; ++i) {
+        const auto revision = std::to_string(i);
+        std::ofstream file(directory / ("C_0_0." + revision + "-" + revision + ".wal"), std::ios::binary);
+        file.put('x');
+        assert(file);
+    }
+    WalArchiveTestAccess::SampleUsage(*catalog);
+    assert(!catalog->SampledWalArchiveUsage(table->store_id()).bytes);
+    WalArchiveTestAccess::SampleUsage(*catalog);
+    assert(catalog->SampledWalArchiveUsage(table->store_id()).bytes == 257U);
 }
 
 void RetentionPreservesRepeatedFiles() {
@@ -2179,22 +2306,32 @@ void CommandArchive() {
     config.wal_archive.command = "test -f \"" + ready.string() + "\" && " + CopyArchiveCommand(copies);
     StoreId epoch{};
     {
-        TableCatalog catalog(config);
-        const auto table = CreateDefault(catalog);
+        const auto catalog = std::make_shared<TableCatalog>(config);
+        WalArchiveTestAccess::Stop(*catalog);
+        const auto table = CreateDefault(*catalog);
         epoch = table->store_id();
         Write(*table, 0, 0, 1U);
-        Throws([&] { catalog.RunArchivePass(); });
-        const auto status = catalog.ArchiveStatus();
+        Throws([&] { catalog->RunArchivePass(); });
+        const auto status = catalog->ArchiveStatus();
         assert(status && status->mode == "command" && status->error);
         // The sealed segment waits staged for the next pass.
-        assert(Files(data / std::string(kWalArchiveStagingName) / WalArchiveTableDirName(epoch), ".wal").size() == 1U);
+        const auto segments = Files(data / kWalArchiveStagingName / WalArchiveTableDirName(epoch), ".wal");
+        assert(segments.size() == 1U);
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(TableArchiveBytes(engine, session) == std::filesystem::file_size(segments.front()));
         assert(Files(data / "tables/default" / kFeedArchiveDirName, ".wal").empty());
     }
     AtomicWrite(ready, {1U}, true, true);
     {
-        TableCatalog catalog(config);
-        catalog.RunArchivePass();
-        assert(!catalog.ArchiveStatus()->error);
+        const auto catalog = std::make_shared<TableCatalog>(config);
+        catalog->RunArchivePass();
+        assert(!catalog->ArchiveStatus()->error);
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(TableArchiveBytes(engine, session) == 0U);
     }
     assert(!std::filesystem::exists(data / std::string(kWalArchiveStagingName) / WalArchiveTableDirName(epoch)));
     assert(Files(copies / WalArchiveTableDirName(epoch), ".wal").size() == 1U);
@@ -2216,19 +2353,38 @@ int main() {
     RejectMalformedArchiveSources();
     Configuration();
     DirectoryArchive();
-    ArchiveSessionCompatibility();
     EmptyReadsDoNotAllocateWalPrefixes();
     ChangedMetadata();
     ExistingArchiveFileMustMatch();
     RetrySyncsExistingArchiveFiles();
-    ArchiveStagingRetryKeepsOriginalsUntilParentSync();
     RestoreTableCreatedAfterBackupWithOwner();
+    ArchiveRestoreRefusesIncompleteBaseline();
+    BusyTableLeavesHealthySeals();
+    FencedTableLeavesHealthySealsAndRetention();
+    ArchiveShowStatus();
+    ArchiveUsesCatalogFenceEpoch();
+    FollowerSealHasNoLocalTimeBound();
+    PendingGrantStopsArchiveAndWrites();
+    ChainAndTimeBound();
+    BackupCannotCrossNewChain();
+    Retention();
+    TableStatsWithUnavailableArchive();
+    ArchiveUsagePublishesOnlyCompleteBatches();
+    RetentionPreservesRepeatedFiles();
+    SlotsKeepTheirSegments();
+#ifndef _WIN32
+    CommandArchive();
+    CancelStalledArchiveCommand();
+#endif
+    ArchiveSessionCompatibility();
+    ArchiveStagingRetryKeepsOriginalsUntilParentSync();
     RestoreChainSelection();
     RestoreLegacyArchiveSealWithoutPinnedImages();
     MixedExactSealChecksDeletionFloor();
     ArchiveRequiresPinnedReplayImage();
     ArchiveCaptureSerializesCatalogChanges();
     RestoreRevisionSelection();
+    RestoreRevisionKeepsArchivedIndexActivation();
     RestoreRevisionMatchesModel();
 #ifdef CHUNKDB_FAILPOINTS
     RestoreTimeMatchesModel();
@@ -2243,23 +2399,7 @@ int main() {
     RestoreRevisionRejectsDivergentBackupBase();
     RestoreRevisionAcceptsRewrittenSchemaImage();
     TombstoneCompactionEndsRevisionCoverage();
-    ArchiveRestoreRefusesIncompleteBaseline();
-    BusyTableLeavesHealthySeals();
-    FencedTableLeavesHealthySealsAndRetention();
-    ArchiveShowStatus();
-    ArchiveUsesCatalogFenceEpoch();
-    FollowerSealHasNoLocalTimeBound();
     FollowerRestartPreservesEarlierRevisionCuts();
-    PendingGrantStopsArchiveAndWrites();
-    ChainAndTimeBound();
-    BackupCannotCrossNewChain();
-    Retention();
-    RetentionPreservesRepeatedFiles();
-    SlotsKeepTheirSegments();
-#ifndef _WIN32
-    CommandArchive();
-    CancelStalledArchiveCommand();
-#endif
     std::cout << "wal archive tests passed\n";
     return 0;
 }

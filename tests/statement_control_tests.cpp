@@ -58,6 +58,13 @@ void QueueStopAndDeadline() {
     Stopped([&] { running.Check(); }, StatementStopReason::kTimeout);
 }
 
+void StopRepliesDistinguishKillFromCancel() {
+    assert(StatementStoppedReply(StatementStopReason::kKilled) ==
+        "-ERR CANCELLED applied=false reason=connection_killed connection killed before the statement commit decision\r\n");
+    assert(StatementStoppedReply(StatementStopReason::kCancelled) ==
+        "-ERR CANCELLED applied=false reason=cancelled statement cancelled before its commit decision\r\n");
+}
+
 void IrreversibleDecisionKeepsItsOutcome() {
     const Clock::time_point admitted{};
     simulated_now = admitted;
@@ -225,6 +232,7 @@ void ProgressEndsAtCompletion() {
 
 int main() {
     QueueStopAndDeadline();
+    StopRepliesDistinguishKillFromCancel();
     IrreversibleDecisionKeepsItsOutcome();
     DecisionAndCancelArbitrate();
     CompletionAndCancelArbitrate();

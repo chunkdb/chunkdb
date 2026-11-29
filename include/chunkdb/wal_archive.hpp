@@ -50,4 +50,9 @@ struct WalArchiveStatus {
     std::uint64_t staged_bytes = 0;
 };
 
+struct WalArchiveUsage {
+    const char* state = "disabled";
+    std::optional<std::uint64_t> bytes{};
+};
+
 }  // namespace chunkdb

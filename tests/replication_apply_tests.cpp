@@ -9,10 +9,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <thread>
 #include <memory>
+#include <new>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,13 +26,17 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "chunk_store_internal.hpp"
 #include "feature_flags.hpp"
 #include "feed_archive.hpp"
 #include "replication_push.hpp"
 #include "store_manifest.hpp"
 #include "table_expiry.hpp"
+#include "table_indexes.hpp"
+#include "table_swap_guard.hpp"
 #include "test_utils.hpp"
+#include "verify.hpp"
 #include "wal_replay.hpp"
 
 #ifndef _WIN32
@@ -75,6 +82,7 @@ struct Server {
     test::ScopedTempDir dir;
     std::filesystem::path backups;
     std::size_t written_chunk_limit = kMaxTxnWrittenChunks;
+    std::uint64_t min_free_disk_bytes = 0U;
     std::shared_ptr<TableCatalog> catalog;
     std::unique_ptr<CommandEngine> engine;
     std::unique_ptr<SessionState> session;
@@ -87,8 +95,11 @@ struct Server {
         CatalogConfig config;
         config.data_dir = dir.path();
         config.query_limits.txn_max_written_chunks = written_chunk_limit;
+        config.min_free_disk_bytes = min_free_disk_bytes;
         catalog = std::make_shared<TableCatalog>(config);
-        engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false, .backup_dir = backups}, catalog);
+        // Snapshot-conflict cases hold a transaction across disk publication.
+        engine = std::make_unique<CommandEngine>(
+            EngineConfig{.require_auth = false, .backup_dir = backups, .txn_max_duration = std::chrono::hours(1)}, catalog);
         session = Greeted(*engine);
     }
 
@@ -358,6 +369,8 @@ void TestDuplicateEpochRefusesStartup() {
 
 void TestApplyForms() {
     Pair pair;
+    assert(pair.follower.Run("ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    assert(pair.follower.Run("CREATE INDEX by_n ON f (n)") == "+OK\r\n");
     assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1, s = 'a'").front() == ':');
     assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
     pair.ExpectSameChunk(0, 0);
@@ -387,6 +400,35 @@ void TestApplyForms() {
         {FormChunk(1, 0, FormVersion(empty), std::nullopt)})) == "+applied\r\n");
     pair.ExpectSameChunk(1, 0);
     pair.ExpectSameRevision();
+    auto lease = pair.follower.catalog->Require("f")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    store.CheckpointForTests(0, 0);
+    const auto root = pair.follower.dir.path() / "tables" / "f";
+    const auto manifest = ReadStoreManifest(root);
+    assert(manifest && manifest->indexes.size() == 1U);
+    const auto& definition = manifest->indexes.front();
+    SecondaryIndex layers(TableIndexDirectory(root, manifest->store_id, definition.id), store.geometry().layout(), 0U,
+        TableIndexIdentity(*manifest, definition), true);
+    const IndexChunkSource source{
+        .for_each = [&](const auto& visit) {
+            visit({0, 0}, store.ReadChunkState({0, 0}).version, true);
+            visit({1, 0}, store.ReadChunkState({1, 0}).version, false);
+        },
+        .read = [&](const auto& coord) { return store.ReadChunkState(coord); },
+        .retain_empty_revisions = true,
+    };
+    const auto report = layers.Open(source);
+    assert(report.rebuilt.empty() && report.recomputed == 0U);
+    assert(layers.Verify(source).empty());
+    std::vector<std::uint8_t> keys;
+    layers.ForEach([&](const IndexEntry& entry) {
+        assert(entry.key.size() == 1U);
+        keys.push_back(entry.key.front());
+        return true;
+    });
+    assert((keys == std::vector<std::uint8_t>{1U, 2U}));
+
 }
 
 void TestApplyTxnTables() {
@@ -645,6 +687,28 @@ void TestApplyDiskLimitAndFence() {
     assert(lease && lease->store().CompletedRevision() == revision);
 }
 
+void TestFollowerRefusalBeforeDiskAdmission() {
+    Pair pair;
+    auto& follower = pair.follower;
+    follower.min_free_disk_bytes = 1U;
+    follower.Restart();
+    assert(follower.Run(std::string("CREATE TABLE local ") + kColumns) == "+OK\r\n");
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    const auto form = Form(pair.primary.Run("GET CHUNK 0 0 FROM t"));
+    follower.catalog->SetDiskSpaceProbeForTests([](const std::filesystem::path&) {
+        return std::optional<std::uint64_t>(0U);
+    });
+    follower.catalog->SampleDisk();
+    ExpectError(follower.Run("SET BLOCK 0 0 IN local n = 1"), "DISK_FULL reason=min_free_disk ");
+    for (const auto* statement : {"SET BLOCK 0 0 IN f n = 1", "DELETE BLOCK 0 0 FROM f",
+             "SET BLOCK 0 0 IN f n = n + 1 IF n = 0", "DELETE BLOCK 0 0 FROM f IF n = 0",
+             "SET CHUNK 0 0 IN f BLOCKS (SET 0 0 n = 1)"})
+        ExpectError(follower.Run(statement), "INVALID_ARGUMENT reason=follower ");
+    ExpectError(follower.Run("SET CHUNK 0 0 IN f $1", {form}), "INVALID_ARGUMENT reason=follower ");
+    ExpectError(pair.ApplyForms({{0, 0}}), "DISK_FULL reason=min_free_disk ");
+    assert(follower.Run("GET CHUNK 0 0 FROM f") == "_\r\n");
+}
+
 void TestDecoder() {
     const auto value = DecodeReplicationValue(">2\r\n$4\r\nkind\r\n*3\r\n:-5\r\n(18446744073709551615\r\n_\r\n");
     assert(value.type == '>' && value.items.size() == 2U && value.items[0].text == "kind");
@@ -811,19 +875,41 @@ void TestApplyRollbackCanRetry() {
     ExpectWholeOrNothing(pair, push, false);
 }
 
-// A commit record that cannot be made durable answers OUTCOME_UNKNOWN; after
-// a restart the push is skipped, since the commit stands.
+// Refuse a resend until recovery resolves the uncertain commit record.
 void TestOutcomeUnknownResend() {
     Pair pair;
     const auto push = TwoChunkCommit(pair);
     {
         ScopedEnv rename("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        ScopedEnv sync("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE", "1");
-        ExpectError(pair.follower.Apply(push), "OUTCOME_UNKNOWN ");
+        ExpectError(pair.follower.Apply(push), "OUTCOME_UNKNOWN stage=transaction_commit_sync ");
     }
+    assert(pair.follower.catalog->Fence("f").has_value());
+    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
+    ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision)), "INTERNAL ");
     pair.follower.Restart();
     ExpectWholeOrNothing(pair, push, true);
     ExpectReplayedCommit(pair, push, true);
+}
+
+void TestApplyResendOnSnapshotFence() {
+    Pair pair;
+    const auto push = TwoChunkCommit(pair);
+    const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
+    {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_SNAPSHOT_GENERATION_END_FAIL_ONCE", "1");
+        assert(pair.follower.Apply(push) == "+applied\r\n");
+    }
+    const auto fence = pair.follower.catalog->Fence("f");
+    assert(fence && fence->reason.find("snapshot") != std::string::npos);
+    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision + 1U)), "INTERNAL ");
+    {
+        const auto lease = pair.follower.catalog->Require("f")->Acquire();
+        assert(lease && lease->store().CompletedRevision() == revision);
+    }
+    pair.follower.Restart();
+    ExpectWholeOrNothing(pair, push, true);
 }
 
 constexpr int kCrashExit = 86;
@@ -902,6 +988,519 @@ void TestCrashDuringApply(const std::string& executable, DurabilityMode mode) {
     }
 }
 
+void TestPromoteFollower() {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto hello_role = [&](std::string_view role) {
+        SessionState fresh;
+        const auto hello = follower.engine->Execute(fresh, "HELLO 3\r\n");
+        assert(hello.find(Bulk("replication") + "%2\r\n" + Bulk("role") + Bulk(role) +
+            Bulk("read_only") + "#f\r\n") != std::string::npos);
+    };
+    hello_role("follower");
+    assert(follower.Run("SHOW STATUS").find(Bulk("role") + Bulk("follower") + Bulk("epoch") + Bulk(pair.epoch)) !=
+        std::string::npos);
+    assert(follower.Run(std::string("CREATE TABLE local ") + kColumns) == "+OK\r\n");
+    hello_role("mixed");
+    assert(follower.Run("DROP TABLE local") == "+OK\r\n");
+    assert(follower.Run("ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    assert(follower.Run("CREATE INDEX by_n ON f (n)") == "+OK\r\n");
+    const auto push = TwoChunkCommit(pair);
+    assert(follower.Apply(push) == "+applied\r\n");
+    const auto old_form = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+    const auto old_version = FormVersion(old_form);
+    const auto cut = old_version + 1U;
+    assert(follower.Apply(ProgressPush(pair.epoch, cut)) == "+applied\r\n");
+    pair.primary.Restart();
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 99").front() == ':');
+    assert(pair.primary.Run("GET BLOCK 0 0 FROM t") != follower.Run("GET BLOCK 0 0 FROM f"));
+
+    auto watch = Greeted(*follower.engine);
+    assert(follower.engine->Execute(*watch, "WATCH f\r\n").starts_with("%2\r\n") && watch->watch);
+    assert(follower.Run("BEGIN READ ONLY") == "+OK\r\n");
+    assert(follower.Run("GET CHUNK 0 0 FROM f").front() == '$');
+    ExpectError(follower.Run("PROMOTE TABLE f"), "INVALID_ARGUMENT reason=invalid_argument inside a READ ONLY transaction");
+
+    auto admin = Greeted(*follower.engine);
+    const auto promoted = follower.engine->Execute(*admin, "PROMOTE TABLE f\r\n");
+    assert(promoted.starts_with("%4\r\n"));
+    const auto epoch = DescribeField(promoted, "epoch");
+    assert(epoch.size() == 32U && epoch != pair.epoch);
+    assert(DescribeField(promoted, "parent_epoch") == pair.epoch);
+    assert(DescribeField(promoted, "fork_revision") == ":" + std::to_string(cut));
+    const auto root = follower.dir.path() / "tables" / "f";
+    const auto manifest = ReadStoreManifest(root);
+    assert(manifest && StoreIdHex(manifest->store_id) == epoch && manifest->indexes.size() == 1U);
+    const auto& index = manifest->indexes.front();
+    assert(index.name == "by_n");
+    const auto index_dir = TableIndexDirectory(root, manifest->store_id, index.id);
+    assert(OwnsTableIndexDirectory(index_dir, manifest->store_id, index.id));
+    assert(std::filesystem::is_regular_file(SecondaryIndex::ManifestPath(index_dir)));
+    ExpectError(follower.Run("GET CHUNK 0 0 FROM f"), "CONFLICT reason=table_changed ");
+    ExpectError(follower.Run("COMMIT"), "CONFLICT reason=table_changed ");
+    const auto end = watch->watch->Next(std::chrono::milliseconds(0));
+    assert(end && end->kind == FeedEntry::Kind::kEnd && end->protocol_frame &&
+        *end->protocol_frame == "-ERR INTERNAL reason=watch_feed_failed watched table was promoted; watch it again\r\n");
+    hello_role("primary");
+    assert(follower.Run("SHOW STATUS").find(Bulk("role") + Bulk("primary") + Bulk("epoch") + Bulk(epoch)) !=
+        std::string::npos);
+    const auto new_form = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+    assert(FormVersion(new_form) > cut);
+    assert(new_form.substr(16U) == old_form.substr(16U));
+    ExpectError(follower.Run("SET BLOCK 0 0 IN f n = 7 IF VERSION " + std::to_string(old_version)), "VERSION_MISMATCH ");
+    ExpectError(follower.Apply(push), "NO_TABLE ");
+    ExpectError(follower.Run("PROMOTE TABLE f"), "INVALID_ARGUMENT reason=not_follower ");
+    auto resumed = Greeted(*follower.engine);
+    const auto resume = follower.engine->Execute(*resumed, "WATCH f AFTER " + pair.epoch + " " + std::to_string(cut));
+    assert(DescribeField(resume, "epoch") == epoch && resumed->watch);
+    assert(!resumed->watch->Next(std::chrono::milliseconds(0)));
+    auto divergent = Greeted(*follower.engine);
+    assert(follower.engine->Execute(*divergent, "WATCH f AFTER " + pair.epoch + " " + std::to_string(cut + 1U)).starts_with("%2\r\n"));
+    const auto resync = divergent->watch->Next(std::chrono::milliseconds(0));
+    assert(resync && resync->kind == FeedEntry::Kind::kResync && StoreIdHex(resync->position.epoch) == epoch);
+    resumed.reset();
+    divergent.reset();
+    assert(follower.Run("CREATE SLOT 'successor' ON f") == "+OK\r\n");
+    assert(follower.Run("SET BLOCK 1 1 IN f n = 42").front() == ':');
+    const auto after = follower.Run("GET CHUNK 0 0 FROM f");
+    watch.reset();
+    admin.reset();
+    follower.Restart();
+    hello_role("primary");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == epoch);
+    assert(follower.Run("GET CHUNK 0 0 FROM f") == after);
+    assert(follower.Run("SHOW SLOTS ON f").find(Bulk("successor")) != std::string::npos);
+}
+
+void TestPromoteUnknownOutcome() {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto push = TwoChunkCommit(pair);
+    assert(follower.Apply(push) == "+applied\r\n");
+    const auto form = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+    const auto cut = FormVersion(form) + 1U;
+    assert(follower.Apply(ProgressPush(pair.epoch, cut)) == "+applied\r\n");
+    {
+        const ScopedEnv failure("CHUNKDB_FAILPOINT_PROMOTE_BEFORE_GUARD_FAIL_ONCE", "1");
+        ExpectError(follower.Run("PROMOTE TABLE f"), "INTERNAL ");
+    }
+    assert(follower.catalog->ReplicationRole() == "follower");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":" + std::to_string(cut));
+    assert(Form(follower.Run("GET CHUNK 0 0 FROM f")) == form);
+    {
+        const ScopedEnv failure("CHUNKDB_FAILPOINT_PROMOTE_SYNC_FAIL_ONCE", "1");
+        ExpectError(follower.Run("PROMOTE TABLE f"), "OUTCOME_UNKNOWN stage=table_promotion table=f ");
+    }
+    assert(follower.catalog->ReplicationRole() == "unknown");
+    assert(follower.catalog->Fence("f"));
+    assert(follower.Run("RECOVER TABLE f") == "+OK\r\n");
+    assert(follower.catalog->ReplicationRole() == "primary");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") != pair.epoch);
+    ExpectError(follower.Apply(push), "NO_TABLE ");
+    assert(follower.Run("SET BLOCK 0 0 IN f n = 10").front() == ':');
+}
+
+void TestPromoteReopenFailure() {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto push = TwoChunkCommit(pair);
+    assert(follower.Apply(push) == "+applied\r\n");
+    const auto form = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+    {
+        const ScopedEnv failure("CHUNKDB_FAILPOINT_VERSION_READ_FAIL_ONCE", "1");
+        ExpectError(follower.Run("PROMOTE TABLE f"), "OUTCOME_UNKNOWN stage=table_promotion table=f ");
+    }
+    const auto root = follower.dir.path();
+    assert(!TableSwapPending(root) && follower.catalog->ReplicationRole() == "unknown");
+    const auto manifest = ReadStoreManifest(root / "tables" / "f");
+    assert(manifest && !manifest->follower && StoreIdHex(manifest->store_id) != pair.epoch);
+    assert(follower.Run("RECOVER TABLE f") == "+OK\r\n");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == StoreIdHex(manifest->store_id));
+    assert(Form(follower.Run("GET CHUNK 0 0 FROM f")).substr(16U) == form.substr(16U));
+    assert(follower.Run("SET BLOCK 0 0 IN f n = 10").front() == ':');
+}
+
+void TestPromoteFirstMoveRefused() {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto push = TwoChunkCommit(pair);
+    assert(follower.Apply(push) == "+applied\r\n");
+    const auto form = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+    {
+        const ScopedEnv failure("CHUNKDB_FAILPOINT_PROMOTE_PARK_FIRST_FAIL_ONCE", "1");
+        ExpectError(follower.Run("PROMOTE TABLE f"), "INTERNAL ");
+    }
+    assert(!TableSwapPending(follower.dir.path()));
+    assert(std::filesystem::is_empty(follower.dir.path() / ".chunkdb.staging"));
+    assert(follower.catalog->ReplicationRole() == "follower");
+    follower.Restart();
+    assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == pair.epoch);
+    assert(Form(follower.Run("GET CHUNK 0 0 FROM f")) == form);
+    assert(follower.Apply(push) == "+skipped\r\n");
+}
+
+void TestPromoteReplyFailure() {
+    struct ReplyFailure final : CommandEngineTestHook {
+        bool reached = false;
+        void Run(Point point, std::string_view name) override {
+            if (point != Point::kBeforePromotionReply || name != "f") return;
+            reached = true;
+            throw std::bad_alloc();
+        }
+    } hook;
+    Pair pair;
+    auto& follower = pair.follower;
+    follower.engine->SetHookForTests(&hook);
+    ExpectError(follower.Run("PROMOTE TABLE f"), "INTERNAL ");
+    follower.engine->SetHookForTests(nullptr);
+    assert(hook.reached && !TableSwapPending(follower.dir.path()));
+    assert(follower.catalog->ReplicationRole() == "follower");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == pair.epoch);
+    ExpectError(follower.Run("SET BLOCK 0 0 IN f n = 1"), "INVALID_ARGUMENT reason=follower ");
+    assert(follower.Run("PROMOTE TABLE f").starts_with("%4\r\n"));
+}
+
+void TestPromoteClassifiesSourceEntries() {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto source = follower.dir.path() / "tables" / "f";
+    const auto push = TwoChunkCommit(pair);
+    assert(follower.Apply(push) == "+applied\r\n");
+    follower.catalog->Require("f")->Acquire()->store().CheckpointForTests(0, 0);
+    const auto before = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+    SaveBytes(source / "L_notes", {1U});
+    follower.Restart();
+    SaveBytes(source / "L_1malformed", {1U});
+    ExpectError(follower.Run("PROMOTE TABLE f"), "INTERNAL ");
+    assert(!TableSwapPending(follower.dir.path()));
+    assert(std::filesystem::remove(source / "L_1malformed"));
+    assert(follower.Run("RECOVER TABLE f") == "+OK\r\n");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == pair.epoch);
+    assert(follower.Run("PROMOTE TABLE f").starts_with("%4\r\n"));
+    assert(Form(follower.Run("GET CHUNK 0 0 FROM f")).substr(16U) == before.substr(16U));
+    assert(follower.Run("SHOW TABLE STATS f").find("$14\r\npresent_blocks\r\n:2\r\n") != std::string::npos);
+}
+
+void TestPromoteCopyAllowsOtherCatalogChanges() {
+    struct PauseCopy final : MigrationTestHook {
+        std::promise<void> paused;
+        std::promise<void> release;
+        std::future<void> released = release.get_future();
+        void Run(Point point, std::string_view name) override {
+            if (point != Point::kBeforePromotionCopy || name != "f") return;
+            paused.set_value();
+            released.get();
+        }
+    } hook;
+    Pair pair;
+    auto& follower = pair.follower;
+    auto paused = hook.paused.get_future();
+    follower.catalog->SetMigrationTestHook(&hook);
+    auto promotion = std::async(std::launch::async, [&] {
+        auto admin = Greeted(*follower.engine);
+        return follower.engine->Execute(*admin, "PROMOTE TABLE f");
+    });
+    assert(paused.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    auto ddl = std::async(std::launch::async, [&] {
+        assert(follower.Run(std::string("CREATE TABLE local ") + kColumns) == "+OK\r\n");
+        assert(follower.Run("SET BLOCK 0 0 IN local n = 1").front() == ':');
+        assert(follower.Run("DROP TABLE local") == "+OK\r\n");
+        const auto manifest = ReadDataDirManifest(follower.dir.path());
+        assert(manifest);
+        return DataDirVersionFloor(*manifest);
+    });
+    const auto ddl_status = ddl.wait_for(std::chrono::seconds(10));
+    hook.release.set_value();
+    assert(ddl_status == std::future_status::ready);
+    const auto floor = ddl.get();
+    assert(floor > 1U && promotion.get().starts_with("%4\r\n"));
+    follower.catalog->SetMigrationTestHook(nullptr);
+    const auto manifest = ReadStoreManifest(follower.dir.path() / "tables" / "f");
+    assert(manifest && manifest->name_floor == floor);
+}
+
+void TestPromoteReplayAllowsOtherCatalogChanges(bool fail_before_publish) {
+    class PauseReplay final : public CoordinateArtifactTestHook {
+      public:
+        std::promise<void> paused;
+        std::promise<void> release;
+        std::future<void> released = release.get_future();
+        void BeforeStatus(const std::filesystem::path& path) override {
+            if (path.parent_path().parent_path().filename() != "f" || entered_.exchange(true)) return;
+            paused.set_value();
+            released.get();
+        }
+      private:
+        std::atomic<bool> entered_{false};
+    } hook;
+    Pair pair;
+    auto& follower = pair.follower;
+    assert(follower.Apply(TwoChunkCommit(pair)) == "+applied\r\n");
+    const auto path = follower.dir.path() / "tables" / "f";
+    std::optional<ScopedEnv> failure;
+    if (fail_before_publish) failure.emplace("CHUNKDB_FAILPOINT_PROMOTE_BEFORE_GUARD_FAIL_ONCE", "1");
+    auto paused = hook.paused.get_future();
+    SetCoordinateArtifactTestHook(&hook);
+    auto promotion = std::async(std::launch::async, [&] {
+        auto admin = Greeted(*follower.engine);
+        return follower.engine->Execute(*admin, "PROMOTE TABLE f");
+    });
+    assert(paused.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    const auto replaying = ReadStoreManifest(path);
+    assert(replaying && replaying->follower.has_value() == fail_before_publish);
+    auto ddl = std::async(std::launch::async, [&] {
+        const auto duplicate = std::string("CREATE TABLE duplicate ") + kColumns + " WITH follower = '" +
+            StoreIdHex(replaying->store_id) + "'";
+        ExpectError(follower.Run(duplicate), "INVALID_ARGUMENT reason=epoch_in_use ");
+        assert(follower.Run(std::string("CREATE TABLE local ") + kColumns) == "+OK\r\n");
+        assert(follower.Run("SET BLOCK 0 0 IN local n = 1").front() == ':');
+        assert(follower.Run("DROP TABLE local") == "+OK\r\n");
+        return DataDirVersionFloor(*ReadDataDirManifest(follower.dir.path()));
+    });
+    const auto status = ddl.wait_for(std::chrono::seconds(10));
+    hook.release.set_value();
+    assert(status == std::future_status::ready);
+    const auto floor = ddl.get();
+    const auto reply = promotion.get();
+    SetCoordinateArtifactTestHook(nullptr);
+    if (fail_before_publish) {
+        ExpectError(reply, "INTERNAL ");
+        pair.ExpectSameChunk(0, 0);
+    } else {
+        assert(reply.starts_with("%4\r\n") && floor > replaying->name_floor);
+        assert(ReadStoreManifest(path)->name_floor == floor);
+        const auto form = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+        assert(FormVersion(form) == floor);
+        assert(follower.Run("SET BLOCK 0 0 IN f n = 10").front() == ':');
+        assert(FormVersion(Form(follower.Run("GET CHUNK 0 0 FROM f"))) > floor);
+    }
+}
+
+int RunPromoteCrashChild(const std::filesystem::path& dir, const char* failpoint) {
+    CatalogConfig config;
+    config.data_dir = dir;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    auto session = Greeted(engine);
+    const ScopedEnv armed(failpoint, "1");
+    const auto reply = engine.Execute(*session, "PROMOTE TABLE f\r\n");
+    std::fprintf(stderr, "promotion replied before crash: %s\n", reply.c_str());
+    return 3;
+}
+
+void TestReadOnlyOpenDuringPromotion(const std::string& executable, bool complete) {
+    struct PauseInventory final : MigrationTestHook {
+        std::promise<void> paused;
+        std::promise<void> release;
+        std::future<void> released = release.get_future();
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kBeforeReadOnlyTableInventory) return;
+            paused.set_value();
+            released.get();
+        }
+    } hook;
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto root = follower.dir.path();
+    follower.Close();
+    auto paused = hook.paused.get_future();
+    auto reader = std::async(std::launch::async, [&] {
+        CatalogConfig config;
+        config.data_dir = root;
+        config.access_mode = AccessMode::kReadOnly;
+        try {
+            const TableCatalog opened(config, &hook);
+            return std::to_string(opened.TableCount());
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+    });
+    assert(paused.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    if (complete) {
+        follower.Open();
+        assert(follower.Run("PROMOTE TABLE f").starts_with("%4\r\n"));
+        follower.Close();
+        assert(!TableSwapPending(root));
+    } else {
+        assert(RunChild(executable, {"--promote-crash-child", root.string(),
+            "CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_PARK_ONCE"}) == kCrashExit);
+        assert(TableSwapPending(root) && !std::filesystem::exists(root / "tables" / "f"));
+    }
+    hook.release.set_value();
+    assert(reader.get().find(complete ? "publication changed during read-only startup" : "pending swap") != std::string::npos);
+    follower.Open();
+    assert(follower.catalog->ReplicationRole() == "primary");
+}
+
+void TestParkedPromotionRequiresAllWalBytes(const std::string& executable, bool missing) {
+    Pair pair;
+    auto& follower = pair.follower;
+    assert(follower.Apply(TwoChunkCommit(pair)) == "+applied\r\n");
+    const auto geometry = follower.catalog->Require("f")->geometry();
+    const auto root = follower.dir.path();
+    follower.Close();
+    const auto original = root / "tables" / "f";
+    const auto first_size = std::filesystem::file_size(ChunkWalPath(original, geometry, ChunkCoord{0, 0}));
+    const auto second_size = std::filesystem::file_size(ChunkWalPath(original, geometry, ChunkCoord{1, 0}));
+    assert(RunChild(executable, {"--promote-crash-child", root.string(),
+        "CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_PARK_ONCE"}) == kCrashExit);
+    PendingPromotion pending;
+    assert(ValidatePendingTableSwap(root, nullptr, &pending));
+    const auto wal = ChunkWalPath(pending.successor, geometry, ChunkCoord{0, 0});
+    const auto size = std::filesystem::file_size(wal);
+    assert(size > ChunkWalHeaderBytes(geometry.dims()));
+    if (missing) assert(std::filesystem::remove(wal));
+    else std::filesystem::resize_file(wal, size - 1U);
+    const std::string_view expected = missing ? "missing promotion artifact" : "promotion inventory length or file type mismatch";
+    std::ostringstream damaged;
+    assert(VerifyDataDirectory(root, damaged).errors != 0U && damaged.str().find(expected) != std::string::npos);
+    assert(damaged.str().find("swap_recovery_pending") == std::string::npos);
+    bool refused = false;
+    try {
+        follower.Open();
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find(expected) != std::string_view::npos;
+    }
+    assert(refused && TableSwapPending(root) && !std::filesystem::exists(root / "tables" / "f"));
+    auto parked = pending.successor;
+    parked += ".old";
+    assert(std::filesystem::file_size(ChunkWalPath(parked, geometry, ChunkCoord{0, 0})) == first_size);
+    assert(std::filesystem::file_size(ChunkWalPath(parked, geometry, ChunkCoord{1, 0})) == second_size);
+}
+
+void TestVerifyOversizedPromotionRecords(const std::string& executable) {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto root = follower.dir.path();
+    follower.Close();
+    assert(RunChild(executable, {"--promote-crash-child", root.string(),
+        "CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_PARK_ONCE"}) == kCrashExit);
+    PendingPromotion pending;
+    assert(ValidatePendingTableSwap(root, nullptr, &pending));
+    for (const auto* file : {"chunkdb.snapshot", ".chunkdb.initialized"})
+        std::filesystem::resize_file(pending.successor / file, 1024U * 1024U);
+    std::ostringstream damaged;
+    assert(VerifyDataDirectory(root, damaged).errors != 0U);
+    const auto findings = damaged.str();
+    for (const auto* code : {"snapshot_generation_invalid", "initialized_marker_invalid"}) {
+        const auto at = findings.find(code);
+        assert(at != std::string::npos);
+        const auto line = findings.substr(at, findings.find('\n', at) - at);
+        assert(line.find("expected exactly 16 bytes") != std::string::npos);
+    }
+    bool refused = false;
+    try {
+        follower.Open();
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("promotion inventory length or file type mismatch") != std::string_view::npos;
+    }
+    assert(refused && TableSwapPending(root));
+}
+
+void TestVerifyParkedPromotion(const std::string& executable) {
+    Pair pair;
+    auto& follower = pair.follower;
+    assert(follower.Apply(TwoChunkCommit(pair)) == "+applied\r\n");
+    {
+        const auto lease = follower.catalog->Require("f")->Acquire();
+        assert(lease);
+        lease->store().CheckpointForTests(0, 0);
+    }
+    const auto geometry = follower.catalog->Require("f")->geometry();
+    const auto root = follower.dir.path();
+    assert(std::filesystem::is_regular_file(ChunkDataPath(root / "tables" / "f", geometry, ChunkCoord{0, 0})));
+    follower.Close();
+    assert(RunChild(executable, {"--promote-crash-child", root.string(),
+        "CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_PARK_ONCE"}) == kCrashExit);
+    assert(!std::filesystem::exists(root / "tables" / "f"));
+    PendingPromotion pending;
+    assert(ValidatePendingTableSwap(root, nullptr, &pending) && pending.successor.parent_path() == root / ".chunkdb.staging");
+    std::ostringstream healthy;
+    assert(VerifyDataDirectory(root, healthy).errors == 0U && healthy.str().find("swap_recovery_pending") != std::string::npos);
+    const auto image = ChunkDataPath(pending.successor, geometry, ChunkCoord{0, 0});
+    assert(std::filesystem::is_regular_file(image));
+    {
+        std::fstream damaged_image(image, std::ios::binary | std::ios::in | std::ios::out);
+        damaged_image.put('\0');  // Damage the magic without shortening the file.
+        damaged_image.close();
+        assert(damaged_image);
+    }
+    std::ostringstream damaged;
+    assert(VerifyDataDirectory(root, damaged).errors != 0U);
+    assert(damaged.str().find("chunk_image_invalid") != std::string::npos);
+    assert(damaged.str().find("swap_recovery_pending") == std::string::npos);
+    bool refused = false;
+    try {
+        follower.Open();
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("promotion inventory checksum mismatch") != std::string_view::npos;
+    }
+    assert(refused && TableSwapPending(root) && !std::filesystem::exists(root / "tables" / "f"));
+}
+
+void TestRecoverFirstMoveRefusal(const std::string& executable) {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto root = follower.dir.path();
+    follower.Close();
+    assert(RunChild(executable, {"--promote-crash-child", root.string(),
+        "CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_GUARD_SYNC_ONCE"}) == kCrashExit);
+    assert(TableSwapPending(root));
+    {
+        const ScopedEnv failure("CHUNKDB_FAILPOINT_PROMOTE_PARK_FIRST_FAIL_ONCE", "1");
+        follower.Open();
+    }
+    assert(!TableSwapPending(root));
+    assert(follower.catalog->ReplicationRole() == "follower");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == pair.epoch);
+}
+
+void TestCrashDuringPromotion(const std::string& executable) {
+    struct Case {
+        const char* failpoint;
+        bool promoted;
+    };
+    for (const auto& item : std::vector<Case>{
+             {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE", false},
+             {"CHUNKDB_FAILPOINT_CRASH_PROMOTE_BEFORE_GUARD_ONCE", false},
+             {"CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_GUARD_PUBLISH_ONCE", true},
+             {"CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_GUARD_SYNC_ONCE", true},
+             {"CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_PARK_ONCE", true},
+             {"CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_MOVE_ONCE", true},
+             {"CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_SYNC_ONCE", true},
+             {"CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_UNLINK_ONCE", true}}) {
+        Pair pair;
+        auto& follower = pair.follower;
+        assert(follower.Run("ALTER TABLE f SET durability_mode = 'relaxed'") == "+OK\r\n");
+        const auto push = TwoChunkCommit(pair);
+        assert(follower.Apply(push) == "+applied\r\n");
+        const auto before = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+        const auto other = Form(follower.Run("GET CHUNK 1 0 FROM f"));
+        follower.Close();
+        assert(RunChild(executable, {"--promote-crash-child", follower.dir.path().string(), item.failpoint}) == kCrashExit);
+        follower.Open();
+        const auto epoch = DescribeField(follower.Run("DESCRIBE f"), "epoch");
+        const auto after = Form(follower.Run("GET CHUNK 0 0 FROM f"));
+        assert(after.substr(16U) == before.substr(16U));
+        assert(Form(follower.Run("GET CHUNK 1 0 FROM f")).substr(16U) == other.substr(16U));
+        assert((epoch != pair.epoch) == item.promoted);
+        assert(follower.catalog->ReplicationRole() == (item.promoted ? "primary" : "follower"));
+        assert(!std::filesystem::exists(follower.dir.path() / "chunkdb.swap.pending"));
+        assert(std::filesystem::is_empty(follower.dir.path() / ".chunkdb.staging"));
+        follower.Restart();
+        assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == epoch);
+        if (item.promoted) {
+            const auto lineage = follower.catalog->Require("f")->lineage();
+            assert(lineage && StoreIdHex(lineage->parent_epoch) == pair.epoch && lineage->fork_revision == FormVersion(before));
+            ExpectError(follower.Apply(push), "NO_TABLE ");
+            assert(follower.Run("SET BLOCK 0 0 IN f n = 11").front() == ':');
+        } else {
+            ExpectError(follower.Run("SET BLOCK 0 0 IN f n = 11"), "INVALID_ARGUMENT reason=follower ");
+            assert(follower.Apply(push) == "+skipped\r\n");
+        }
+    }
+}
+
 // A backup of a follower restores as a writable table with a new epoch whose
 // lineage is the primary's epoch at the cut.
 void TestRestoreFollowerWritable() {
@@ -965,12 +1564,25 @@ void TestManifestFollower() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--promote-crash-child")
+        return RunPromoteCrashChild(argv[2], argv[3]);
     if (argc == 6 && std::string(argv[1]) == "--apply-crash-child")
         return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5]);
     assert(argc >= 1);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint})
             TestCrashDuringApply(argv[0], mode);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--promote-crash") {
+        TestCrashDuringPromotion(argv[0]);
+        TestVerifyParkedPromotion(argv[0]);
+        TestRecoverFirstMoveRefusal(argv[0]);
+        TestParkedPromotionRequiresAllWalBytes(argv[0], false);
+        TestParkedPromotionRequiresAllWalBytes(argv[0], true);
+        TestReadOnlyOpenDuringPromotion(argv[0], false);
+        TestReadOnlyOpenDuringPromotion(argv[0], true);
+        TestVerifyOversizedPromotionRecords(argv[0]);
         return 0;
     }
     TestManifestFollower();
@@ -988,11 +1600,22 @@ int main(int argc, char** argv) {
     TestApplyRefusals();
     TestProgressAndRestart();
     TestApplyDiskLimitAndFence();
+    TestFollowerRefusalBeforeDiskAdmission();
     TestDdlRacingReopen();
     TestFollowerCheckpoint();
     TestApplyRollbackCanRetry();
     TestAppliedAuthorSurvivesReopen();
     TestOutcomeUnknownResend();
+    TestApplyResendOnSnapshotFence();
+    TestPromoteFollower();
+    TestPromoteUnknownOutcome();
+    TestPromoteReopenFailure();
+    TestPromoteFirstMoveRefused();
+    TestPromoteCopyAllowsOtherCatalogChanges();
+    TestPromoteReplayAllowsOtherCatalogChanges(false);
+    TestPromoteReplayAllowsOtherCatalogChanges(true);
+    TestPromoteReplyFailure();
+    TestPromoteClassifiesSourceEntries();
     TestRestoreFollowerWritable();
     TestFollowerAfterNameMoves();
     return 0;
