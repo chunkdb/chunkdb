@@ -44,11 +44,6 @@ constexpr std::size_t kTxnSpanMergeGap = 16;
 // so its deadline never overflows the clock.
 constexpr auto kTxnMaxDurationCap = std::chrono::hours(24 * 365);
 
-void CrashAtTxnFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
 // True, once, when the failpoint `key` holds `value`.
 [[nodiscard]] bool ConsumeFailpointAt(const char* key, std::size_t value) {
@@ -431,8 +426,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     // revisions against this clock without advancing it.
     if (replicated != nullptr && replicated->revision < version_clock_.load(std::memory_order_seq_cst))
         throw std::invalid_argument("the push's revision is not above the follower's revision");
-    // Only a local COMMIT publishes the message from the write scope.
-    const FeedMessage* const message = replicated == nullptr ? WriteMessage() : nullptr;
+    // Only a local COMMIT uses metadata from the write scope.
+    const auto* write_metadata = replicated == nullptr ? WriteMetadataForWal() : nullptr;
+    const auto* message = write_metadata ? write_metadata->message : nullptr;
+    const auto* tag = write_metadata ? write_metadata->tag : nullptr;
     if (message != nullptr && writes.empty() && !sparse_writes)
         throw std::invalid_argument("a transaction's message needs a write");
 
@@ -873,9 +870,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         }
         feed->Before(change.target->coord, chunk.payload, chunk.presence_bitmap, chunk.vars, chunk.chunk_columns.get(), chunk.written);
         const auto user = replicated != nullptr ? std::optional{CurrentWriteUser()} : SlotWriteUser();
-        // The first frame carries the commit's message.
+        // The first frame carries the commit's message and tag.
+        const bool first_frame = &change == &changes.front();
         WalFrameBuilder frame(&change.bytes, geometry_.layout().schema().version, {}, user, false,
-            &change == &changes.front() ? message : nullptr);
+            first_frame ? message : nullptr, first_frame ? tag : nullptr);
         const auto* metadata = change.write ? change.write->state.chunk_columns.get() : block_stage->Metadata(change.target->coord);
         const auto& presence = change.write ? change.write->state.presence_bitmap : chunk.presence_bitmap;
         if (change.write) {
@@ -948,7 +946,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         }
         throw;
     }
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE");
 
     // Made before the commit point, so reporting an unknown outcome after it
     // cannot fail (copying an exception does not allocate).
@@ -979,7 +977,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
                 change.append_started);
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
-        CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
         flush_indexes = CommitWithSecondaryIndexes<Indexed>(version, [&](const auto& stage) {
             for (const auto& change : changes) {
                 const auto coord = change.target->coord;
@@ -1081,7 +1079,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         snapshot_write.Finish();
         throw;
     }
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE");
 
     // Committed. From here no failure may escape: an error would read as
     // "not applied", and a retry would apply the transaction twice. What
@@ -1190,7 +1188,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     feed.reset();
     txn_history_->PauseForTests(TxnPausePoint::kBeforePostCommitCheckpoints);
 
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE");
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_INTENT_UNLINK_FAIL_ONCE")) {
             throw std::runtime_error("injected transaction intent unlink failure");

@@ -576,19 +576,26 @@ inline std::pair<std::string, std::uint64_t> Start(const Reply& reply) {
     return {epoch.value, Number(Field(reply, "revision"), &reply)};
 }
 
-inline std::uint64_t Change(const Reply& reply, std::size_t blocks = 1U) {
+inline void CheckTag(const Reply& reply, std::optional<std::string_view> tag) {
+    ExpectType(reply.items[7], tag ? '$' : '_', &reply);
+    ExpectType(reply.items[8], '_', &reply);
+    if (tag) assert(reply.items[7].value == *tag);
+}
+
+inline std::uint64_t Change(const Reply& reply, std::size_t blocks = 1U,
+    std::optional<std::string_view> tag = std::nullopt) {
     ExpectType(reply, '>');
     if (reply.items.size() != 10U || reply.items[0].value != "change")
         throw std::runtime_error("expected change, got " + DescribeReply(reply));
     ExpectType(reply.items[6], '*', &reply);
     assert(reply.items[6].items.size() == blocks);
-    ExpectType(reply.items[7], '_', &reply);
-    ExpectType(reply.items[8], '_', &reply);
+    CheckTag(reply, tag);
     ExpectType(reply.items[9], '*', &reply);
     assert(reply.items[9].items.empty());
     return Number(reply.items[2], &reply);
 }
-inline Reply ChangeFrom(Client& client, Reply reply, const Reply* expected = nullptr) {
+inline Reply ChangeFrom(Client& client, Reply reply, const Reply* expected = nullptr,
+    std::optional<std::string_view> tag = std::nullopt) {
     std::optional<std::uint64_t> schema_version;
     if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") {
         assert(reply.items.size() == 2U);
@@ -607,10 +614,12 @@ inline Reply ChangeFrom(Client& client, Reply reply, const Reply* expected = nul
         ExpectType(reply, '>');
         assert(reply.items.size() == 10U && Number(reply.items[5], &reply) == *schema_version);
     }
-    (void)Change(reply, reply.items.size() == 10U ? reply.items[6].items.size() : 0U);
+    (void)Change(reply, reply.items.size() == 10U ? reply.items[6].items.size() : 0U, tag);
     return reply;
 }
-inline Reply NextChange(Client& client) { return ChangeFrom(client, client.Read()); }
+inline Reply NextChange(Client& client, std::optional<std::string_view> tag = std::nullopt) {
+    return ChangeFrom(client, client.Read(), nullptr, tag);
+}
 inline Reply NextMessageChange(Client& client) {
     auto reply = client.Read();
     if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();

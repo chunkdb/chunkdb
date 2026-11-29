@@ -27,6 +27,7 @@
 #include "chunkdb/byte_budget.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "aggregate.hpp"
 #include "block_checks.hpp"
@@ -188,6 +189,41 @@ void RequireTxnWriteTable(const SessionTransaction& txn, std::string_view table)
     if (txn.writer != nullptr && txn.writer->table->name() != table)
         throw std::invalid_argument("a transaction can write to at most one table; this transaction writes to '" +
             txn.writer->table->name() + "'");
+}
+
+[[nodiscard]] const std::string* TagParameter(cql::Parameter tag,
+    std::span<const std::optional<std::string>> parameters) {
+    if (tag.index == 0U) return nullptr;
+    const auto& value = parameters[tag.index - 1U];
+    if (!value) throw std::invalid_argument("a write tag cannot be NULL");
+    if (value->size() > kMaxWriteTagBytes)
+        throw std::out_of_range("a write tag has at most " + std::to_string(kMaxWriteTagBytes) + " bytes");
+    return &*value;
+}
+
+[[nodiscard]] const std::string* WriteTagFor(const SessionState& session, cql::Parameter tag,
+    std::span<const std::optional<std::string>> parameters) {
+    const auto* specified = TagParameter(tag, parameters);
+    if (session.transaction != nullptr) {
+        const auto& transaction_tag = session.transaction->tag;
+        if (specified != nullptr && (!transaction_tag || *specified != *transaction_tag))
+            throw std::invalid_argument("the write tag must agree with the transaction's tag");
+        return transaction_tag ? &*transaction_tag : nullptr;
+    }
+    if (specified != nullptr) return specified;
+    const auto& default_tag = session.hello_options.default_tag;
+    return default_tag ? &*default_tag : nullptr;
+}
+
+void RequireWriteTag(const ChunkStore& store, const std::string* tag) {
+    if (tag != nullptr) RequireFeature(store.features(), *FindFeature("write_tags"));
+}
+
+void AllowTagParameter(CommandEngine::PayloadRequest& request, cql::Parameter tag) {
+    if (tag.index == 0U) return;
+    request.parameter_limits.at(tag.index - 1U) = kMaxWriteTagBytes;
+    if (request.parameter_bytes_limit != std::numeric_limits<std::size_t>::max())
+        request.parameter_bytes_limit += kMaxWriteTagBytes;
 }
 
 // The most bytes a parameter of `type` holds: uN and iN 8, little-endian;
@@ -881,6 +917,7 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
         [&](const cql::DropTable& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
         [&](const cql::RecoverTable& recover) -> std::optional<CatalogScope> { return tables({recover.table}); },
         [&](const cql::RestoreTable& restore) -> std::optional<CatalogScope> { return tables({restore.name}); },
+        [&](const cql::PromoteTable& promote) -> std::optional<CatalogScope> { return tables({promote.table}); },
         [&](const cql::SwapTables& swap) -> std::optional<CatalogScope> { return tables({swap.first, swap.second}); },
         [&](const cql::CreateSlot& create) -> std::optional<CatalogScope> { return tables({create.table}); },
         [&](const cql::DropSlot& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
@@ -1307,6 +1344,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::DropIndex& drop) { table_change(drop, "DROP INDEX", "drop_index"); },
             [&](const cql::DropTable& drop) { table_change(drop, "DROP TABLE", "drop_table"); },
             [&](const cql::RecoverTable& recover) { table_change(recover, "RECOVER TABLE", "recover_table"); },
+            [&](const cql::PromoteTable& promote) { table_change(promote, "PROMOTE TABLE", "promote_table"); },
             [&](const cql::CompactTombstones& compact) { table_change(compact, "COMPACT TOMBSTONES", "compact_tombstones"); },
             [&](const cql::ShowTableStats& stats) { info.verb = "SHOW TABLE STATS"; info.table = stats.table; },
             [&](const cql::CheckTable& check) { info.verb = "CHECK TABLE"; info.table = check.table; },
@@ -1781,6 +1819,12 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         request.plan = PayloadPlan::kParameters;
         return request;
     }
+    if (const auto* begin = std::get_if<cql::Begin>(&parsed.statement)) {
+        request.parameter_limits.assign(parsed.parameters, 0U);
+        AllowTagParameter(request, begin->tag);
+        request.plan = PayloadPlan::kParameters;
+        return request;
+    }
     if (const auto* chunk = std::get_if<cql::SetChunk>(&parsed.statement); chunk != nullptr) {
         const std::shared_ptr<Table> table = find(chunk->table);
         if (table == nullptr) {
@@ -1817,6 +1861,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
             request.parameter_limits[chunk->state.index - 1U] = ChunkFormBytes(table->geometry(), !chunk->columns.empty());
         }
         AllowMessageParameter(request, chunk->publish.get());
+        AllowTagParameter(request, chunk->tag);
         request.plan = PayloadPlan::kParameters;
         return request;
     }
@@ -1856,7 +1901,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     }
     const auto* set = std::get_if<cql::SetBlock>(&parsed.statement);
     const auto* del = std::get_if<cql::DeleteBlock>(&parsed.statement);
-    if (set == nullptr && (del == nullptr || (!del->expressions && !del->publish))) {
+    if (set == nullptr && (del == nullptr || (!del->expressions && !del->publish && del->tag.index == 0U))) {
         return reject(Protocol::Error("UNKNOWN_COMMAND", "this statement is not available yet"));
     }
     const std::string& table_name = set != nullptr ? set->table : del->table;
@@ -1899,6 +1944,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     // when their columns allow a much larger total.
     request.parameter_bytes_limit = kMaxStatementParameterBytes;
     AllowMessageParameter(request, set != nullptr ? set->publish.get() : del->publish.get());
+    AllowTagParameter(request, set != nullptr ? set->tag : del->tag);
     request.plan = PayloadPlan::kParameters;
     if (block_syntax_budget && set != nullptr && !set->expressions && !set->returning) {
         const auto bytes = BlockSyntaxBytes(*set, block_syntax_budget->limit());
@@ -2607,10 +2653,11 @@ std::string CommandEngine::ExecuteStatement(
                                                                : MetricsRegistry::CommandClass::kPointWrite;
                     RequireRight(session, set.table, Right::kWrite);
                     RequireNoVersionInTxn(session, set.if_version);
-                    const auto lease = WriteLease(session, set.table);
+                    const auto* tag = WriteTagFor(session, set.tag, parameters);
+                    const auto lease = WriteLease(session, set.table, "SET BLOCK");
                     ChunkStore& store = lease.store();
-                    RequireLocalWrites(store, set.table, "SET BLOCK");
                     RequireDimensions(store.geometry(), set.dims);
+                    RequireWriteTag(store, tag);
                     const auto& layout = store.geometry().layout();
                     std::vector<ChunkStore::BlockColumnValue> values;
                     values.reserve(set.values.size());
@@ -2638,8 +2685,9 @@ std::string CommandEngine::ExecuteStatement(
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
-                    std::optional<ScopedWriteMessage> publishing;
-                    if (message) publishing.emplace(&*message);
+                    std::optional<ScopedWriteMetadata> write_metadata;
+                    if (message || tag != nullptr)
+                        write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
                     return VersionReply(store.SetBlockByIndex(set.x, set.y, set.z, values, set.if_version));
                 },
                 [&](const cql::DeleteBlock& del) {
@@ -2649,11 +2697,12 @@ std::string CommandEngine::ExecuteStatement(
                                                                : MetricsRegistry::CommandClass::kPointWrite;
                     RequireRight(session, del.table, Right::kWrite);
                     RequireNoVersionInTxn(session, del.if_version);
+                    const auto* tag = WriteTagFor(session, del.tag, parameters);
+                    const auto lease = WriteLease(session, del.table, "DELETE BLOCK");
                     if (session.transaction != nullptr) {
-                        const auto lease = WriteLease(session, del.table);
                         ChunkStore& store = lease.store();
-                        RequireLocalWrites(store, del.table, "DELETE BLOCK");
                         RequireDimensions(store.geometry(), del.dims);
+                        RequireWriteTag(store, tag);
                         auto message = PublishedMessage(del.publish.get(), store, parameters);
                         RequireTxnMessageRoom(*session.transaction, message);
                         auto& txn = *session.transaction;
@@ -2662,12 +2711,12 @@ std::string CommandEngine::ExecuteStatement(
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
-                    const auto lease = WriteLease(session, del.table);
-                    RequireLocalWrites(lease.store(), del.table, "DELETE BLOCK");
                     RequireDimensions(lease.store().geometry(), del.dims);
+                    RequireWriteTag(lease.store(), tag);
                     const auto message = PublishedMessage(del.publish.get(), lease.store(), parameters);
-                    std::optional<ScopedWriteMessage> publishing;
-                    if (message) publishing.emplace(&*message);
+                    std::optional<ScopedWriteMetadata> write_metadata;
+                    if (message || tag != nullptr)
+                        write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
                     return VersionReply(del.dims == 3U
                         ? lease.store().UnsetBlock3D(del.x, del.y, del.z, del.if_version)
                         : lease.store().UnsetBlock(del.x, del.y, del.if_version));
@@ -2714,17 +2763,19 @@ std::string CommandEngine::ExecuteStatement(
                     RequireNoVersionInTxn(session, set.if_version);
                     if (session.transaction != nullptr && set.if_absent)
                         throw std::invalid_argument("IF ABSENT is not used inside a transaction");
-                    const auto lease = WriteLease(session, set.table);
+                    const auto* tag = WriteTagFor(session, set.tag, parameters);
+                    const auto lease = WriteLease(session, set.table, "SET CHUNK");
                     ChunkStore& store = lease.store();
-                    RequireLocalWrites(store, set.table, "SET CHUNK");
                     const auto& geometry = store.geometry();
                     RequireDimensions(geometry, set.dims);
+                    RequireWriteTag(store, tag);
                     const ChunkCoord coord{set.chunk_x, set.chunk_y, set.chunk_z};
-                    // Every write below runs under the statement's message.
+                    // Scope the commit metadata to the standalone write.
                     auto message = PublishedMessage(set.publish.get(), store, parameters);
                     if (session.transaction != nullptr) RequireTxnMessageRoom(*session.transaction, message);
-                    std::optional<ScopedWriteMessage> publishing;
-                    if (message && session.transaction == nullptr) publishing.emplace(&*message);
+                    std::optional<ScopedWriteMetadata> write_metadata;
+                    if ((message || tag != nullptr) && session.transaction == nullptr)
+                        write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
                     const auto change = [&](const std::function<void(ChunkState&)>& transform) {
                         if (session.transaction == nullptr)
                             return VersionReply(store.TransformChunkState(coord, set.if_version, set.if_absent, transform));
@@ -3559,7 +3610,11 @@ std::string CommandEngine::ExecuteStatement(
                         };
                         (void)catalog_->BackupTo(target, options);
                         return reply;
-                    } catch (const std::exception&) {
+                    } catch (const std::exception& error) {
+                        if (const auto* io = dynamic_cast<const std::system_error*>(&error);
+                            io != nullptr && io->code() == std::errc::no_space_on_device)
+                            LogMessage(LogLevel::kError, LogComponent::kStore, "backup ran out of space",
+                                {{"error", io->what()}});
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kAfterBackupAborted, {});
                         CheckStatementCancellation();
@@ -3620,6 +3675,29 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendInteger(reply, result.bytes);
                     return reply;
                 },
+                [&](const cql::PromoteTable& promote) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireRight(session, promote.table, Right::kAdmin);
+                    std::stop_source cancelled;
+                    const auto request_stop = [&] { cancelled.request_stop(); };
+                    std::stop_callback shutdown(session.backup_cancelled, request_stop);
+                    std::stop_callback statement(StatementStopToken(), request_stop);
+                    std::string reply;
+                    (void)catalog_->PromoteTable(promote.table, cancelled.get_token(), [&](const TablePromotionResult& result) {
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforePromotionReply, promote.table);
+                        Protocol::AppendMapHeader(reply, 4U);
+                        Protocol::AppendBulk(reply, "table");
+                        Protocol::AppendBulk(reply, promote.table);
+                        Protocol::AppendBulk(reply, "epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(result.epoch));
+                        Protocol::AppendBulk(reply, "parent_epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(result.parent_epoch));
+                        Protocol::AppendBulk(reply, "fork_revision");
+                        Protocol::AppendInteger(reply, result.fork_revision);
+                    });
+                    return reply;
+                },
                 [&](const cql::SwapTables& swap) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     // Grants stay with names: each table moves under a name the user administers.
@@ -3632,7 +3710,7 @@ std::string CommandEngine::ExecuteStatement(
                     catalog_->SwapTables(swap.first, swap.second, cancelled.get_token());
                     return Protocol::SimpleString("OK");
                 },
-                [&](const cql::Begin& begin) { return TxnBegin(session, begin.read_only); },
+                [&](const cql::Begin& begin) { return TxnBegin(session, begin.read_only, TagParameter(begin.tag, parameters)); },
                 [&](const cql::Commit&) {
                     command_class = MetricsRegistry::CommandClass::kConditional;
                     if (info != nullptr && session.transaction != nullptr && session.transaction->writer != nullptr) {
@@ -3887,7 +3965,7 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendBulk(reply, "tables"); Protocol::AppendArrayHeader(reply, readable);
                     for (const auto& table : status.tables) {
                         if (!table.features) continue;
-                        Protocol::AppendMapHeader(reply, 7U);
+                        Protocol::AppendMapHeader(reply, 9U);
                         Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
                         // A frozen table is fenced too; its slots' durable frontier stopped with it.
                         const bool frozen = table.frontier_frozen && table.fence;
@@ -3898,6 +3976,8 @@ std::string CommandEngine::ExecuteStatement(
                         else if (table.fence) Protocol::AppendBulk(reply, *table.fence);
                         else Protocol::AppendNull(reply);
                         flags(*table.features);
+                        Protocol::AppendBulk(reply, "role"); Protocol::AppendBulk(reply, table.follower ? "follower" : "primary");
+                        Protocol::AppendBulk(reply, "epoch"); Protocol::AppendBulk(reply, StoreIdHex(*table.epoch));
                     }
                     Protocol::AppendBulk(reply, "fenced"); Protocol::AppendArrayHeader(reply, status.tables.size() - readable);
                     for (const auto& table : status.tables) {
@@ -3918,9 +3998,10 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, "staged_bytes"); Protocol::AppendInteger(reply, archive->staged_bytes);
                         Protocol::AppendBulk(reply, "tables"); Protocol::AppendArrayHeader(reply, archive->tables.size());
                         for (const auto& table : archive->tables) {
-                            Protocol::AppendMapHeader(reply, 2U);
+                            Protocol::AppendMapHeader(reply, 3U);
                             Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
                             Protocol::AppendBulk(reply, "revision"); Protocol::AppendInteger(reply, table.revision);
+                            Protocol::AppendBulk(reply, "time_bound_ms"); Protocol::AppendInteger(reply, table.time_bound_ms);
                         }
                     }
                     return reply;
@@ -4075,12 +4156,16 @@ std::string CommandEngine::ReplaceWatchAreas(SessionState& session, const std::v
     return reply;
 }
 
-std::string CommandEngine::TxnBegin(SessionState& session, bool read_only) {
+std::string CommandEngine::TxnBegin(SessionState& session, bool read_only, const std::string* tag) {
     if (session.transaction != nullptr) {
         throw std::invalid_argument("a transaction is already open; COMMIT or ROLLBACK it first");
     }
     auto transaction = std::make_unique<SessionTransaction>(&txn_budget_, std::chrono::steady_clock::now());
     transaction->read_only = read_only;
+    if (!read_only) {
+        if (tag != nullptr) transaction->tag = *tag;
+        else transaction->tag = session.hello_options.default_tag;
+    }
     EnterStatementDecision();
     session.transaction = std::move(transaction);
     return Protocol::SimpleString("OK");
@@ -4114,12 +4199,15 @@ Table::Lease CommandEngine::TxnLease(SessionState& session, const std::string& t
     return LeaseTxnEntry(txn, TxnTable(txn, table));
 }
 
-Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table) {
+Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table, std::string_view verb) {
     if (session.transaction != nullptr) {
         RequireTxnWriteTable(*session.transaction, table);
-        return TxnLease(session, table);
+        auto lease = TxnLease(session, table);
+        RequireLocalWrites(lease.store(), table, verb);
+        return lease;
     }
     auto lease = AcquireNamedTable(session, table);
+    RequireLocalWrites(lease.store(), table, verb);
     catalog_->RequireDiskRoom(session.table.get());
     return lease;
 }
@@ -4670,11 +4758,12 @@ std::string CommandEngine::BlockWriteWithExpressions(
     // E3); WRITE includes READ.
     RequireRight(session, table, Right::kWrite);
     RequireNoVersionInTxn(session, if_version);
-    const auto lease = WriteLease(session, table);
+    const auto* tag = WriteTagFor(session, set != nullptr ? set->tag : del->tag, parameters);
+    const auto lease = WriteLease(session, table, set != nullptr ? "SET BLOCK" : "DELETE BLOCK");
     ChunkStore& store = lease.store();
-    RequireLocalWrites(store, table, set != nullptr ? "SET BLOCK" : "DELETE BLOCK");
     const Geometry& geometry = store.geometry();
     RequireDimensions(geometry, set != nullptr ? set->dims : del->dims);
+    RequireWriteTag(store, tag);
     const auto& layout = geometry.layout();
     BlockWritePlan plan = PlanBlockWrite(expressions, geometry);
     const std::vector<ColumnValue> values = ExpressionParameters(plan, parameters);
@@ -4784,11 +4873,12 @@ std::string CommandEngine::BlockWriteWithExpressions(
 
     auto message = PublishedMessage(set != nullptr ? set->publish.get() : del->publish.get(), store, parameters);
     if (session.transaction == nullptr) {
-        std::optional<ScopedWriteMessage> publishing;
-        if (message) publishing.emplace(&*message);
+        std::optional<ScopedWriteMetadata> write_metadata;
+        if (message || tag != nullptr)
+            write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
         const auto result =
             store.WriteBlockDecided(x, y, z, del != nullptr, plan.block_slots, plan.reads_chunk_columns, decide);
-        publishing.reset();
+        write_metadata.reset();
         // With RETURNING, a refused write answers applied false (E4); a
         // never-written chunk has no version, as for GET BLOCK WITH VERSION.
         if (rows) {
@@ -4885,9 +4975,10 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     for (auto& [coord, state] : writer.writes) {
         writes.push_back(TxnChunkWrite{.coord = coord, .state = std::move(state)});
     }
-    // The commit publishes the transaction's message.
-    std::optional<ScopedWriteMessage> publishing;
-    if (txn->message) publishing.emplace(&*txn->message);
+    std::optional<ScopedWriteMetadata> write_metadata;
+    const auto* tag = txn->tag ? &*txn->tag : nullptr;
+    if (txn->message || tag != nullptr)
+        write_metadata.emplace(WriteMetadata{.message = txn->message ? &*txn->message : nullptr, .tag = tag});
     const std::uint64_t version = store->CommitTransactionImpl(*writer.snapshot, read_set, std::move(writes), nullptr,
         std::move(other_reads), writer.blocks ? &writer.blocks->deltas : nullptr,
         writer.blocks ? &writer.blocks->memory : nullptr);

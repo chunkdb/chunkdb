@@ -118,9 +118,13 @@ CREATE TABLE can be only the first step; with IF NOT EXISTS and an existing tabl
 ADD CHECK, DROP NULL and a narrowing ALTER COLUMN ... TYPE without USING check stored values, so they can be only the first step; CREATE SLOT and DROP SLOT on a table the same migration creates go in a later migration.
 A migration with table or slot steps waits for running statements on its table, as ALTER TABLE does, also when every step's condition already holds.
 
+The migration decision covers table and slot metadata and grants for one target. A prefix or wildcard grant can apply to several tables through that single target.
+Block and chunk writes and unknown commands receive `SYNTAX` with the step number during parsing. Steps naming different tables or grant targets are rejected before preparation. These refusals leave the data, metadata, and migration listing unchanged.
+
 ## Limits
 
 The migration ledger holds at most 16384 records and 16777216 bytes. A recorded statement is at most 65536 bytes, subject to the request-line limit.
+Migrations that change grants accept users images up to the 64 MiB users file limit.
 Existing names remain retryable when the ledger is full.
 Migrations require the server's data-directory writer lock.
 

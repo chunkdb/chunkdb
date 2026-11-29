@@ -31,6 +31,7 @@ The restore copies only the table's inventory files into a private directory und
 Before copying, it checks the source directory manifest and any claimed INACTIVE owner root against the backup inventory.
 Each copied file's length and CRC must match the backup inventory, and the table directory in the backup must hold exactly those files, all regular.
 The copy is then checked against its cut like a backup inventory check, rebound to the new identity with the offline restore's code, verified like `chunkdb_verify`, and synced.
+Online rebind adds the destination's `write_tags` bit to a legacy table only when it writes the staged manifest. All copied data are checked under the source feature masks first.
 Rebinding drops a column narrowing, DROP NULL check or ADD CHECK that the backup caught running: it belonged to the backed-up table, and the restored schema is the one before it.
 Until publication the table is in no catalog listing and no statement can name it.
 Publication takes the catalog's table operations, checks the name again and renames the directory into `tables/` without replacing anything, then syncs both parents.

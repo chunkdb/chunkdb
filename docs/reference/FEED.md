@@ -207,6 +207,8 @@ Conditional removal still checks rights and requires an existing table.
 Change events contain complete before and after metadata rows when chunk columns change.
 A null metadata before row means the chunk had never been written.
 Metadata-only changes remain visible under block-column projections.
+In both `change` and `chunks` pushes, `tag` is the commit's [write tag](../PROTOCOL.md#write-tags), a bulk value of 0 to 256 bytes, or null when absent.
+Live watches and durable slot replay deliver the same tag, including slot catch-up after a restart. Each fragment kept by AREA or a partitioned watch carries the transaction's tag.
 Watches have no idle timeout.
 A full WATCH on a connection that already watches receives PROTOCOL and closes. Use WATCH AREA to change the areas of an ordinary watch without SLOT.
 Watches without SLOT that have the same AREA set in any order, COLUMNS, NO BEFORE and CHUNKS share each projected event and its encoding. Shared events that a member has not read yet take at most `feed_buffer_bytes` per table in addition to the live feed history, divided equally among the sets.
@@ -222,7 +224,7 @@ An ordinary CHUNKS watch or a CHUNKS watch of an unpartitioned slot lags while t
 Its next pushes then merge into one `chunks` push, sent once that output is written: each chunk keeps its newest version and form, and the push takes the revision, `commit_time_ms` and `user` of the newest merged change.
 Applying a merged push gives the same table state as applying each change, and its revision covers all of them.
 A merged push stays within the watch's share and never spans a schema event; a watch that keeps up receives one push per change.
-A push whose commit [published a message](BLOCKS.md#publish) is never merged, so each message arrives in its own commit's push.
+A commit that carries a tag or [published a message](BLOCKS.md#publish) gets its own push.
 For a slot, ACK of the merged revision acknowledges every merged change; after a reconnect from an earlier ACK, the slot sends those changes again.
 
 ## Partitions
@@ -359,6 +361,7 @@ A follower's checkpoints do not collect its empty chunks.
 A follower is made with `CREATE TABLE f (...) WITH follower = 'epoch'`, the primary table's epoch, for a primary table without commits or schema changes.
 It requires the `feed_slots` table feature for WAL user metadata.
 It refuses SET BLOCK, DELETE BLOCK, SET CHUNK, ALTER TABLE column and check changes, COMPACT TOMBSTONES and CREATE SLOT with `INVALID_ARGUMENT reason=follower`.
+After [PROMOTE TABLE](TABLES.md#manual-promotion), pushes for the old epoch receive NO_TABLE when no other table of that epoch exists. Re-establish replication from the new primary's epoch.
 MIGRATE also refuses ALTER TABLE and CREATE SLOT steps on a follower.
 Reads, WATCH, DROP TABLE, RENAME TO and ALTER TABLE SET of options work.
 A data directory holds one table per epoch, so a follower and its primary are on different servers.

@@ -634,7 +634,7 @@ void RunRelaxedInputChild(const std::filesystem::path& dir, bool flush) {
     auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
     chunkdb::CommandEngine engine({.require_auth = false}, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%14\r\n"));
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%15\r\n"));
     assert(engine.Execute(session, "CREATE TABLE input (n u16 REQUIRED) CHUNK 4 x 4\r\n") == "+OK\r\n");
     assert(engine.Execute(session, "CREATE TABLE derived (n u16 REQUIRED) CHUNK 4 x 4\r\n") == "+OK\r\n");
     assert(engine.Execute(session, "SET BLOCK 0 0 IN input n = 7\r\n").starts_with(':'));
@@ -654,7 +654,7 @@ void TestRelaxedInputDurability(const std::string& executable) {
         auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
         chunkdb::CommandEngine engine({.require_auth = false}, catalog);
         chunkdb::SessionState session;
-        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%14\r\n"));
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%15\r\n"));
         assert(engine.Execute(session, "GET BLOCK 0 0 FROM derived\r\n") == "*1\r\n:14\r\n");
         assert(engine.Execute(session, "GET BLOCK 0 0 FROM input\r\n") == (flush ? "*1\r\n:7\r\n" : "_\r\n"));
     }

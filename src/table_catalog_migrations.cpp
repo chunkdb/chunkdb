@@ -7,6 +7,8 @@
 #include <mutex>
 
 #include "chunk_store_internal.hpp"
+#include "shared_file_input.hpp"
+#include "populated_index_format.hpp"
 #include "checkpoint.hpp"
 #include "file_permissions.hpp"
 #include "durability_io.hpp"
@@ -23,14 +25,12 @@
 namespace chunkdb {
 namespace {
 
-std::optional<std::vector<std::uint8_t>> FileImage(const std::filesystem::path& path) {
-    if (!std::filesystem::exists(path)) return std::nullopt;
-    return LoadFile(path);
+std::optional<std::vector<std::uint8_t>> FileImage(
+    const std::filesystem::path& root, const std::filesystem::path& relative) {
+    return ReadOptionalRegularFile(root / relative, MigrationParticipantLimit(relative.generic_string()),
+        "migration participant");
 }
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
-}
 
 void CrashAfterUnitStep(const std::string& number) {
     CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + number + "_ONCE").c_str());
@@ -299,7 +299,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             std::chrono::system_clock::now().time_since_epoch()).count());
         journal.table = request.kind == MigrationRequest::Kind::kGrant ? std::string{} : request.table;
         const auto add_file = [&](const std::filesystem::path& relative, std::vector<std::uint8_t> after) {
-            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir / relative), std::move(after)});
+            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir, relative), std::move(after)});
         };
         std::optional<Users> next_users;
         std::shared_ptr<const CommitOwnerContext> creation_admission;
@@ -336,7 +336,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             SyncDirectoryPath(StagingDir());
             journal.files.push_back({"tables/" + request.table + "/" + std::string(kStoreManifestFileName), std::nullopt, bytes});
             journal.files.push_back({"tables/" + request.table + "/" + std::string(kChunkIndexFileName),
-                std::nullopt, LoadFile(staging / kChunkIndexFileName)});
+                std::nullopt, LoadFile(staging / kChunkIndexFileName, kEmptyIndexInventoryBytes)});
             next_options = definition.options;
         } else if (request.kind != MigrationRequest::Kind::kGrant) {
             store->ThrowIfDurabilityPoisoned();
@@ -568,8 +568,8 @@ bool ChecksStoredValues(const MigrationRequest& step) {
 }
 
 // The shape of a migration of several steps, checked before it waits for
-// anything: one table, no DROP TABLE, CREATE TABLE and a value check only
-// as the first step. Steps across tables need the cross-table commit.
+// anything: one table or grant target, no DROP TABLE, CREATE TABLE and a
+// value check only as the first step. The redo decision binds one table epoch.
 void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
     using Kind = MigrationRequest::Kind;
     if (steps.size() > cql::kMaxMigrationSteps)
@@ -579,7 +579,7 @@ void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
         const auto where = "step " + std::to_string(i + 1U) + " of the migration ";
         if (step.table != steps.front()->table)
             throw std::invalid_argument(where + "names '" + step.table + "' and step 1 names '" + steps.front()->table +
-                                        "'; the steps of one migration change one table, so migrate each table under its own name");
+                                        "'; use one table name or grant target per migration");
         if (step.kind == Kind::kDrop)
             throw std::invalid_argument(where + "drops the table; run DROP TABLE as a migration of its own");
         if (step.kind == Kind::kCreate && i != 0U)
@@ -790,7 +790,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     prepared_create.files.push_back({"tables/" + request.table + "/" + std::string(kStoreManifestFileName),
                         std::nullopt, std::move(bytes)});
                     prepared_create.files.push_back({"tables/" + request.table + "/" + std::string(kChunkIndexFileName),
-                        std::nullopt, LoadFile(staging / kChunkIndexFileName)});
+                        std::nullopt, LoadFile(staging / kChunkIndexFileName, kEmptyIndexInventoryBytes)});
                 } catch (const std::exception&) {
                     preparation_failure = std::current_exception();
                 }
@@ -908,7 +908,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             std::chrono::system_clock::now().time_since_epoch()).count());
         journal.table = grants_only ? std::string{} : request.table;
         const auto add_file = [&](const std::filesystem::path& relative, std::vector<std::uint8_t> after) {
-            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir / relative), std::move(after)});
+            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir, relative), std::move(after)});
         };
         // The table's manifest as the steps change it, step by step.
         StoreManifest manifest = std::move(staged_manifest);

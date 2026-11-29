@@ -5,7 +5,7 @@ The supported forms are in [Blocks](../reference/BLOCKS.md#publish), [Protocol](
 
 ## Statement
 
-A write ends with `PUBLISH 'channel' message`: SET BLOCK, DELETE BLOCK and every SET CHUNK form, after IF and RETURNING.
+SET BLOCK, DELETE BLOCK and every SET CHUNK form accept `PUBLISH 'channel' message` after IF and RETURNING and before TAG.
 The channel is a quoted literal of 1 to 63 bytes matching `[a-z_][a-z0-9_.]*`, checked when the statement parses.
 The message is a text or bytes literal or a `$n` parameter frame of 0 to 16384 bytes, `limits.max_message_bytes` in HELLO; NULL is refused.
 The table needs the `messages` feature: new directories enable it, existing ones run `ENABLE FEATURE 'messages'`; without it the write is refused with `INVALID_ARGUMENT reason=feature_disabled` before it changes anything.

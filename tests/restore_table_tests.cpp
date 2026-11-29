@@ -8,6 +8,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "durability_io.hpp"
+#include "directory_alias_test_utils.hpp"
 #include "feed_slots.hpp"
 #include "feature_flags.hpp"
 #include "migrations_records.hpp"
@@ -87,6 +88,53 @@ void KeepsTheBackedUpName() {
     assert(table->Acquire()->store().GetBlockBits(8, 0) == "00000011");
     // The restored clock starts above the dropped table's, not at the cut's successor.
     RefusesStaleVersion(catalog, "t", stale);
+}
+
+void RestoreBeforeWriteTagsActivation() {
+    test::ScopedTempDir dir("chunkdb-restore-before-write-tags");
+    const auto legacy = [](const std::filesystem::path& path) {
+        CatalogConfig config;
+        config.data_dir = path;
+        config.background_maintenance = false;
+        { TableCatalog initialized(config); }
+        auto root = *ReadDataDirManifest(path);
+        root.features.incompat &= ~kFeatureWriteTags;
+        AtomicWrite(DataDirManifestPath(path), SerializeDataDirManifest(root), true, true);
+        return config;
+    };
+    const auto config = legacy(dir.path() / "source");
+    TableCatalog catalog(config);
+    const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
+    {
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, "00000011");
+    }
+    const auto before = dir.path() / "before";
+    (void)catalog.BackupTo(before, {});
+    assert(catalog.EnableFeature("write_tags"));
+    const auto restored = catalog.RestoreTable({.backup = before, .table = "t", .name = "restored"});
+    const auto restored_table = catalog.Require("restored");
+    assert(restored_table->store_id() == restored.epoch);
+    {
+        const auto lease = restored_table->Acquire();
+        assert((lease->store().features().incompat & kFeatureWriteTags) != 0U);
+        assert(lease->store().GetBlockBits(0, 0) == "00000011");
+    }
+    assert((ReadStoreManifest(before / "tables/t")->features.incompat & kFeatureWriteTags) == 0U);
+
+    {
+        const std::string tag = "after activation";
+        const ScopedWriteMetadata write(WriteMetadata{.tag = &tag});
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(1, 0, "00000101");
+    }
+    const auto after = dir.path() / "after";
+    (void)catalog.BackupTo(after, {});
+    TableCatalog destination(legacy(dir.path() / "destination"));
+    assert(Throws<std::invalid_argument>([&] {
+        (void)destination.RestoreTable({.backup = after, .table = "t", .name = "refused"});
+    }).find("the backed-up table has features") != std::string::npos);
+    assert(!destination.Find("refused") && Entries(destination.data_dir() / ".chunkdb.staging") == 0U);
 }
 
 // After RESTORE ... AS t_restored and SWAP TABLES, `t` reaches the restored
@@ -544,6 +592,23 @@ void DamagedBackups() {
         std::filesystem::create_symlink(moved, wal);
     }, "unsafe backup entry");
 #endif
+}
+
+void RefusesShardRedirectedAfterInventoryWalk() {
+    Source source;
+    TableCatalog catalog(source.Config());
+    auto request = source.Request();
+    const auto shard = FirstChunkFile(source.backup / "tables/t", ".wal").parent_path();
+    const auto moved = source.root / "relocated-shard";
+    std::optional<test::ScopedDirectoryAlias> redirect;
+    request.progress = [&](std::uint64_t files, std::uint64_t, std::uint64_t, std::uint64_t) {
+        if (files != 0U) return;
+        std::filesystem::rename(shard, moved);
+        redirect.emplace(moved, shard);
+    };
+    const auto error = Throws([&] { (void)catalog.RestoreTable(request); });
+    assert(redirect.has_value() && error.find("safe directory") != std::string::npos);
+    LeavesNothingAfterRefusal(source, catalog);
 }
 
 void RefusesDamagedBackupOwner() {
@@ -1385,6 +1450,7 @@ void RenameStatementStops() {
 int main() {
     RestoresIntoNewName();
     KeepsTheBackedUpName();
+    RestoreBeforeWriteTagsActivation();
     RestoreKeepsOwnerStableDuringRewrite();
     Refusals();
     DamagedBackups();
@@ -1429,5 +1495,6 @@ int main() {
     SharedWriterRefusesGrantJournal();
     DropGrantPreparationAllocationFailure();
     RefusedDropDiscardsJournalAndKeepsDurabilityFence();
+    RefusesShardRedirectedAfterInventoryWalk();
     std::cout << "restore table tests passed\n";
 }

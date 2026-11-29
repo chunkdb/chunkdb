@@ -42,7 +42,8 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     const bool metadata_changed = chunk_columns ?
         !chunk->chunk_columns || chunk_columns->bytes != chunk->chunk_columns->bytes : chunk->chunk_columns != nullptr;
     // A write that publishes a message commits even an unchanged state.
-    const FeedMessage* const message = WriteMessage();
+    const auto* metadata = WriteMetadataForWal();
+    const auto* message = metadata ? metadata->message : nullptr;
     if (new_payload == chunk->payload && new_presence == chunk->presence_bitmap &&
         var_update.empty() && !metadata_changed && (!force_write || chunk->written) && message == nullptr) {
         return false;
@@ -140,7 +141,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // guard stays strict even when a large state splits into several
         // records. The frame keeps the whole replace atomic.
         WalFrameBuilder frame(&chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, metadata ? metadata->tag : nullptr);
         // Sized once, so a large state is not copied again as the batch grows.
         frame.Reserve(
             WalFrameBuilder::SpanRecordBytes(chunk->payload.size()) +

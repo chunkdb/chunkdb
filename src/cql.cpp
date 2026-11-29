@@ -319,10 +319,10 @@ std::string StatementSuggestion(std::string_view word) {
     const auto lower = Lower(word);
     if (lower == "select") return "; read with GET BLOCK, GET AREA or GET CHUNK";
     if (lower == "insert" || lower == "update" || lower == "upsert") return "; write with SET BLOCK or SET CHUNK";
-    const std::array<std::string_view, 28U> keywords{
+    constexpr auto keywords = std::to_array<std::string_view>({
         "get", "set", "delete", "create", "alter", "drop", "show", "describe", "grant", "revoke",
         "begin", "commit", "rollback", "ping", "flush", "watch", "unwatch", "ack", "backup", "migrate",
-        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check"};
+        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check", "promote"});
     std::string_view closest;
     std::size_t best = word.size() < 4U ? 2U : 3U;
     bool tied = false;
@@ -699,8 +699,8 @@ class Parser {
         return at_;
     }
 
-    // SET BLOCK's values: single values followed by IF, RETURNING or the
-    // end, as before expressions; otherwise every value is an expression
+    // SET BLOCK's values: single values followed by a write clause or the
+    // end; otherwise every value is an expression
     // (docs/design/EXPRESSIONS_DESIGN.md), parsed into `*expressions`.
     void BlockValues(std::vector<Assignment>* values, std::shared_ptr<expr::WriteExpressions>* expressions) {
         const std::size_t start = Rewind();
@@ -709,7 +709,7 @@ class Parser {
         try {
             *values = Assignments();
             if (Peek().kind == TokenKind::kEnd || IsKeyword(Peek(), "if") || IsKeyword(Peek(), "returning") ||
-                IsKeyword(Peek(), "publish")) return;
+                IsKeyword(Peek(), "publish") || IsKeyword(Peek(), "tag")) return;
         } catch (const ParseError&) {
             // Not single values: read again as expressions below.
         }
@@ -778,6 +778,12 @@ class Parser {
         if ((text != nullptr ? text->value.size() : bytes != nullptr ? bytes->value.size() : 0U) > kMaxFeedMessageBytes)
             Fail(column, "a message has at most " + std::to_string(kMaxFeedMessageBytes) + " bytes");
         return publish;
+    }
+
+    [[nodiscard]] Parameter TagClause() {
+        if (!Accept("tag")) return {};
+        if (Peek().kind != TokenKind::kParameter) Fail(Peek().column, "TAG takes a parameter ($n)");
+        return std::get<Parameter>(Value(true));
     }
 
     [[nodiscard]] std::uint8_t Point(std::int64_t& x, std::int64_t& y, std::int64_t& z, bool chunk = false) {
@@ -1179,7 +1185,13 @@ class Parser {
                     Fail(column, "MIGRATE cannot contain another MIGRATE");
                 if (step > 1U && Peek().kind == TokenKind::kEnd)
                     Fail(column, "a MIGRATE step is empty; separate statements with one ';' and end the last one without it");
-                auto statement = ParseStatement();
+                auto statement = [&] {
+                    try {
+                        return ParseStatement();
+                    } catch (const UnknownCommandError& error) {
+                        throw ParseError("MIGRATE step " + std::to_string(step) + " at " + error.what());
+                    }
+                }();
                 MigrationStatement* target = step == 1U ? &migration.statement : &migration.then.emplace_back();
                 bool allowed = false;
                 std::visit([&](auto&& value) {
@@ -1191,9 +1203,11 @@ class Parser {
                         allowed = true;
                     }
                 }, statement);
-                if (!allowed || !parameters_.empty())
-                    Fail(column, step == 1U ? "MIGRATE takes one schema statement without parameters"
-                                            : "each MIGRATE step is one schema statement without parameters");
+                if (!allowed)
+                    Fail(column, "MIGRATE step " + std::to_string(step) +
+                        " must be CREATE/ALTER/DROP TABLE, CREATE/DROP SLOT, GRANT or REVOKE");
+                if (!parameters_.empty())
+                    Fail(column, "MIGRATE steps must use literal values instead of parameters");
                 if (const auto* alter = std::get_if<AlterTable>(target);
                     alter != nullptr && std::holds_alternative<RenameTable>(alter->change))
                     Fail(column, "MIGRATE cannot rename a table; run ALTER TABLE ... RENAME TO on its own");
@@ -1296,6 +1310,7 @@ class Parser {
                 set.expressions = std::move(expressions);
                 set.returning = ReturningClause(false);
                 set.publish = PublishClause();
+                set.tag = TagClause();
                 return set;
             }
             if (Accept("chunk")) {
@@ -1324,6 +1339,7 @@ class Parser {
                     }
                 }
                 set.publish = PublishClause();
+                set.tag = TagClause();
                 return set;
             }
             Fail(Peek().column, "expected BLOCK or CHUNK, got " + Quote(Peek()));
@@ -1339,6 +1355,7 @@ class Parser {
             del.expressions = std::move(expressions);
             del.returning = ReturningClause(true);
             del.publish = PublishClause();
+            del.tag = TagClause();
             return del;
         }
         if (Accept("create")) {
@@ -1666,6 +1683,10 @@ class Parser {
             restore.name = Accept("as") ? Name("a table name") : restore.table;
             return restore;
         }
+        if (Accept("promote")) {
+            Expect("table");
+            return PromoteTable{.table = Name("a table name")};
+        }
         if (Accept("swap")) {
             Expect("tables");
             SwapTables swap{.first = Name("a table name"), .second = {}};
@@ -1702,7 +1723,7 @@ class Parser {
             if (Accept("read")) {
                 Expect("only");
                 begin.read_only = true;
-            }
+            } else begin.tag = TagClause();
             return begin;
         }
         if (Accept("commit")) {

@@ -45,7 +45,7 @@ namespace chunkdb {
 class ChangeFeed;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
-struct FeedMessage;
+struct WriteMetadata;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
@@ -666,7 +666,10 @@ class ConditionFailedError : public std::runtime_error {
 // unknown (any other write error means "not applied").
 class WriteOutcomeUnknownError : public std::runtime_error {
   public:
-    enum class Stage { kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync, kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest };
+    enum class Stage {
+        kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync,
+        kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest, kTablePromotion
+    };
     explicit WriteOutcomeUnknownError(std::string message, Stage stage = Stage::kPublication)
         : std::runtime_error(std::move(message)), stage_(stage) {}
     WriteOutcomeUnknownError(const WriteOutcomeUnknownError& error, std::shared_ptr<const std::string> table) noexcept
@@ -681,6 +684,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
             case Stage::kFeatureActivation: return "feature_activation";
             case Stage::kBarrierSync: return "barrier_sync";
             case Stage::kIndexManifest: return "index_manifest";
+            case Stage::kTablePromotion: return "table_promotion";
             case Stage::kPublication: return "write_publication";
         }
         return "write_publication";
@@ -1429,7 +1433,7 @@ class ChunkStore {
     // The message the current write scope publishes (ScopedWriteMessage), or
     // null. Throws before anything is staged when the table lacks the
     // `messages` feature.
-    [[nodiscard]] const FeedMessage* WriteMessage() const;
+    [[nodiscard]] const WriteMetadata* WriteMetadataForWal() const;
 
   private:
     friend class StoreResources;
@@ -1451,14 +1455,15 @@ class ChunkStore {
     struct ArchiveSeal {
         // Every frame at or below it is in a sealed segment.
         std::uint64_t revision = 0;
-        // Issued from the commit-time counter before `revision` was sampled.
+        // Every subsequent commit of the table has a time at least this high.
+        // Zero when the archiver could not certify that property.
         std::uint64_t time_bound_ms = 0;
     };
-    // Issues a time bound, samples a cut as backup does, and seals every
-    // frame at or below it into archived WAL segments by checkpointing each
+    // Seals the sampled time cut, or a revision cut sampled as backup does,
+    // into archived WAL segments by checkpointing each
     // chunk whose live WAL holds one; std::nullopt when a running backup
     // deferred a checkpoint (docs/design/WAL_ARCHIVE.md).
-    [[nodiscard]] std::optional<ArchiveSeal> SealForArchive();
+    [[nodiscard]] std::optional<ArchiveSeal> SealForArchive(std::optional<ArchiveSeal> sampled);
     // Hard-links every archived segment and its base descriptor not staged
     // yet into `directory`, syncs it, then lets slot retention remove what is
     // staged. Returns how many segments it staged.

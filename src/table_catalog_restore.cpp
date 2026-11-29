@@ -4,13 +4,18 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 #include "backup.hpp"
+#include "backup_directory.hpp"
 #include "checkpoint.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "durability_io.hpp"
 #include "feature_flags.hpp"
@@ -27,6 +32,7 @@ namespace chunkdb {
 namespace {
 
 constexpr const char* kFenceRestore = "a failed restore could not remove it";
+constexpr const char* kFencePromote = "the table could not reopen during promotion";
 
 // Runs `fn` when the scope ends, unless dismissed. `fn` must not throw.
 template <typename Fn>
@@ -45,12 +51,46 @@ class ScopeExit {
     bool active_ = true;
 };
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
-}
 
 std::string OperationName(const std::string& table) {
     return table + "." + StoreIdHex(NewStoreId()).substr(0, 16);
+}
+
+// The source store is closed. Only live data and metadata needed for the
+// fork travel to the new epoch, just as in a backup cut.
+std::vector<std::filesystem::path> CopyPromotionFiles(const std::filesystem::path& source,
+    const std::filesystem::path& staging, const Geometry& geometry, std::stop_token cancelled) {
+    std::vector<std::filesystem::path> files;
+    const auto copy = [&](const std::filesystem::path& relative) {
+        const auto path = source / relative;
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
+            throw std::runtime_error("unsafe promotion source: " + path.string());
+        (void)CopyBackupFile(path, staging, relative, std::filesystem::file_size(path), cancelled);
+        files.push_back(relative);
+    };
+    for (const auto file : {std::string_view("table.manifest"), std::string_view(".chunkdb.initialized"),
+             std::string_view("chunkdb.version"), std::string_view("chunkdb.snapshot"), kChunkIndexFileName})
+        copy(std::filesystem::path(file));
+    for (const auto& large : backup_detail::OpenDirectory(source, true)) {
+        const auto name = large.path().filename();
+        const auto spelling = name.string();
+        if (!spelling.starts_with("L_")) continue;
+        const auto status = large.symlink_status();
+        if (!IsLargeChunkStorageEntry(spelling, std::filesystem::is_regular_file(status))) continue;
+        LargeChunkCoord lc;
+        if (!std::filesystem::is_directory(status) ||
+            !ParseLargeChunkName(spelling, geometry.dims(), &lc) ||
+            name != LargeChunkDirectory({}, lc, geometry.dims()))
+            throw std::runtime_error("unsafe promotion source: " + large.path().string());
+        for (const auto& item : backup_detail::OpenDirectory(large.path(), true)) {
+            CheckStatementCancellation();
+            const auto file = item.path().filename();
+            // Replay derives present-block counts from the copied images and WALs.
+            if (file == kChunkIndexFileName || file.extension() == ".chk" || file.extension() == ".wal")
+                copy(name / file);
+        }
+    }
+    return files;
 }
 
 // Logs the start, each tenth of the bytes and the end of a table copy.
@@ -137,7 +177,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         served.incompat &= ~kFeatureCommitGroups;
         auto restored = TableScopedFeatures(manifest.features);
         restored.incompat &= ~kFeatureCommitGroups;
-        if (restored.incompat != served.incompat)
+        const auto add_write_tags = (served.incompat & ~restored.incompat & kFeatureWriteTags) != 0U;
+        const auto rebound_incompat = restored.incompat | (add_write_tags ? kFeatureWriteTags : 0U);
+        if (rebound_incompat != served.incompat)
             throw std::invalid_argument("the backed-up table has features " + DescribeFeatures(TableScopedFeatures(manifest.features)) +
                 " but this data directory gives its tables " + DescribeFeatures(served));
         options = DecodeTableOptions(manifest.options);
@@ -157,11 +199,12 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         result.bytes = copy.bytes;
         const auto owner = commit_owner_context_ ? std::optional(commit_owner_context_->scope()) : std::nullopt;
         if (owner != directory_manifest->commit_owner) throw std::runtime_error("destination commit owner scope changed");
-        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled);
+        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled, add_write_tags);
         manifest.store_id = result.epoch;
         manifest.commit_owner = owner;
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;
         else manifest.features.incompat &= ~kFeatureCommitGroups;
+        if (add_write_tags) manifest.features.incompat |= kFeatureWriteTags;
         manifest.lineage = TableLineage{result.parent_epoch, result.fork_revision};
         manifest.follower.reset();
         std::ostringstream findings;
@@ -195,7 +238,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     } catch (const std::exception& error) {
         std::error_code cleanup_ec;
         std::filesystem::remove_all(staging, cleanup_ec);
-        LogMessage(LogLevel::kWarn, LogComponent::kStore, "table restore failed; nothing was published",
+        const auto* io = dynamic_cast<const std::system_error*>(&error);
+        const auto level = io && io->code() == std::errc::no_space_on_device ? LogLevel::kError : LogLevel::kWarn;
+        LogMessage(level, LogComponent::kStore, "table restore failed; nothing was published",
             {{"table", request.name}, {"error", error.what()}});
         if (request.cancelled.stop_requested()) throw std::runtime_error("RESTORE TABLE cancelled; nothing was restored");
         throw;
@@ -242,6 +287,200 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         {{"table", request.name}, {"store_id", StoreIdHex(result.epoch)}, {"parent_epoch", StoreIdHex(result.parent_epoch)},
          {"fork_revision", std::to_string(result.fork_revision)}, {"files", std::to_string(result.files)},
          {"bytes", std::to_string(result.bytes)}});
+    return result;
+}
+
+TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop_token cancelled) {
+    return PromoteTable(name, cancelled, {});
+}
+
+TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop_token cancelled,
+    const std::function<void(const TablePromotionResult&)>& before_publish) {
+    RequireWritable("PROMOTE TABLE");
+    RequireValidTableName(name);
+    if (!process_lock_) throw std::invalid_argument("PROMOTE TABLE requires the exclusive writer lock");
+    if (!feature_metadata_gate_.lock_shared(cancelled)) throw std::runtime_error("PROMOTE TABLE cancelled");
+    std::shared_lock feature_metadata(feature_metadata_gate_, std::adopt_lock);
+    if (!backup_metadata_gate_.lock_shared(cancelled)) throw std::runtime_error("PROMOTE TABLE cancelled");
+    std::shared_lock backup_metadata(backup_metadata_gate_, std::adopt_lock);
+    const auto table = Require(name);
+    std::lock_guard ddl(table->ddl_mutex_);
+    const auto options = table->Info().options;
+    auto store = table->BeginExclusive(/*closing=*/false, cancelled);
+    if (!store) {
+        if (cancelled.stop_requested()) throw std::runtime_error("PROMOTE TABLE cancelled");
+        throw TableNotFoundError("table '" + table->name_ + "' does not exist");
+    }
+    ScopeExit serving([&] { table->EndExclusive(std::move(store), options); });
+    const auto require_name = [&] {
+        migration_health_->Check();
+        if (Find(name) != table) throw TableNotFoundError("table '" + table->name_ + "' does not exist");
+    };
+    if (!store->follower()) throw TableArgumentError("not_follower", "table '" + table->name_ + "' is already a primary");
+    if (const char* reason = Table::StoreFenceReason(*store))
+        throw TableFencedError("table '" + table->name_ + "' is fenced: " + reason + "; run RECOVER TABLE " + table->name_);
+    if (store->coordinate_index_->failed())
+        throw TableFencedError("table '" + table->name_ + "' has a failed coordinate index");
+    RequireFeature(store->features(), *FindFeature("table_lineage"));
+    RequireDiskRoom(table.get());
+    try {
+        store->WalBarrier();
+    } catch (const WriteOutcomeUnknownError& error) {
+        throw WriteOutcomeUnknownError(error, {table, &table->name_});
+    }
+    const auto cut = *store->CompletedRevision();
+    auto manifest = ReadOpenableManifest(table->dir_);
+    if (cut == std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("promotion fork has no successor");
+    const auto staging_id = NewStoreId();
+    const auto leaf = PromotionStageName(name, staging_id);
+    const auto parked_leaf = leaf + ".old";
+    const auto inventory_leaf = leaf + ".inventory";
+    const auto staging = StagingDir() / leaf;
+    const auto parked = StagingDir() / parked_leaf;
+    const auto inventory = StagingDir() / inventory_leaf;
+    const BackupTableCut parent{table->name_, table->store_id_, cut};
+    auto fence = PrepareFence(table, table->name_, kFencePromote);
+    const WriteOutcomeUnknownError unknown(
+        WriteOutcomeUnknownError("table promotion requires recovery", WriteOutcomeUnknownError::Stage::kTablePromotion),
+        {table, &table->name_});
+    const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
+    if (cancelled.stop_requested()) throw std::runtime_error("PROMOTE TABLE cancelled");
+    bool registered = false;
+    bool created = false;
+    bool promoted = false;
+    bool recovery_required = false;
+    std::optional<StoreId> reserved_epoch;
+    std::unique_lock operations(operations_mutex_, std::defer_lock);
+    ScopeExit cleanup([&] {
+        if (!registered) return;
+        if (!recovery_required && created) {
+            if (operations.owns_lock()) operations.unlock();
+            std::error_code error;
+            std::filesystem::remove_all(promoted ? parked : staging, error);
+            std::filesystem::remove(inventory, error);
+        }
+        // Keep the names registered until garbage deletion finishes. On a
+        // fence the guard owns both names, so RECOVER TABLE can reclaim them.
+        const ScopedStatementControl detached(nullptr);
+        if (!operations.owns_lock()) operations.lock();
+        active_staging_.erase(leaf);
+        active_staging_.erase(parked_leaf);
+        active_staging_.erase(inventory_leaf);
+        if (reserved_epoch) opening_promotion_epochs_.erase(*reserved_epoch);
+    });
+    operations.lock();
+    require_name();
+    RequireNoPendingTableSwap(config_.data_dir);
+    if (active_staging_.contains(leaf) || active_staging_.contains(parked_leaf) || active_staging_.contains(inventory_leaf))
+        throw std::runtime_error("promotion stage already registered");
+    registered = true;
+    active_staging_.insert(leaf);
+    active_staging_.insert(parked_leaf);
+    active_staging_.insert(inventory_leaf);
+    operations.unlock();
+
+    EnsureDirectoryPathExists(StagingDir(), /*durable_sync=*/true);
+    if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("promotion staging directory already exists");
+    created = true;
+
+    serving.Dismiss();
+    store->HandOverUnsyncedOnClose(unsynced);
+    store.reset();
+    ScopeExit retire([&] {
+        const ScopedStatementControl detached(nullptr);
+        if (!operations.owns_lock()) operations.lock();
+        FenceTable(*table, options, std::move(fence));
+    });
+    if (unsynced->durability_failed_on_close)
+        throw TableFencedError("table durability failed while closing for promotion; run RECOVER TABLE " + table->name_);
+
+    TablePromotionResult result{.epoch = {}, .parent_epoch = parent.epoch, .fork_revision = cut};
+    const auto reopen = [&](const GeometryConfig& geometry) {
+        const auto floor = version_floor_;  // Captured under catalog admission.
+        operations.unlock();
+        return OpenStore(table->name_, table->dir_, geometry, 0U, options, {}, floor);
+    };
+    try {
+        if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
+            hook->Run(MigrationTestHook::Point::kBeforePromotionCopy, table->name_);
+        const auto files = CopyPromotionFiles(table->dir_, staging, table->geometry(), cancelled);
+        result.epoch = RebindRestoredTable(staging, parent, files, manifest.commit_owner, cancelled);
+        manifest = ReadOpenableManifest(staging);
+        std::ostringstream findings;
+        if (VerifyTableDirectory(staging, findings).errors != 0U)
+            throw std::runtime_error("promotion copy failed verification: " + findings.str());
+        SyncBackupTree(staging, cancelled);
+        auto seal = WritePromotionInventory(staging, inventory, cancelled);
+        if (before_publish) before_publish(result);
+        operations.lock();
+        require_name();
+        RequireNoPendingTableSwap(config_.data_dir);
+        RequireUnusedEpoch(result.epoch);
+        // Other names may have raised the directory floor while we copied.
+        // Only the small final manifest update needs catalog admission.
+        manifest.name_floor = std::max({version_floor_, manifest.name_floor, cut + 1U});
+        ChunkStore::RequireWritableNameFloor(manifest.name_floor);
+        const auto manifest_bytes = SerializeStoreManifest(manifest);
+        seal.manifest_size = manifest_bytes.size();
+        seal.manifest_digest = crypto::Sha256Of(manifest_bytes);
+        AtomicWrite(StoreManifestPath(staging), manifest_bytes, true, true);
+        if (cancelled.stop_requested()) throw std::runtime_error("PROMOTE TABLE cancelled");
+        opening_promotion_epochs_.insert(result.epoch);
+        reserved_epoch = result.epoch;
+        fence.mapped().pending_epoch = result.epoch;
+        PublishTablePromotion(config_.data_dir, table->name_, parent.epoch, result.epoch, staging_id, seal, recovery_required);
+        promoted = true;
+    } catch (const std::exception&) {
+        if (recovery_required) {
+            fence.mapped().reason = kFenceSwapPending;
+            throw unknown;
+        }
+        fence.mapped().pending_epoch.reset();
+        // An unpublished copy leaves the follower and its live progress in
+        // service, including when the caller cancelled the copy.
+        const ScopedStatementControl detached(nullptr);
+        if (!operations.owns_lock()) operations.lock();
+        require_name();
+        auto reopened = reopen(table->geometry().config());
+        reopened->AdoptUnsynced(*unsynced);
+        (void)reopened->ApplyReplicatedProgress(cut);
+        operations.lock();
+        require_name();
+        table->EndExclusive(std::move(reopened), options);
+        retire.Dismiss();
+        throw;
+    }
+
+    fence.mapped().epoch = result.epoch;
+    fence.mapped().pending_epoch.reset();
+    std::shared_ptr<Table> replacement;
+    try {
+        auto primary = reopen(manifest.geometry);
+        operations.lock();
+        require_name();
+        if (version_floor_ > manifest.name_floor) {
+            ChunkStore::RequireWritableNameFloor(version_floor_);
+            manifest.name_floor = version_floor_;
+            AtomicWrite(StoreManifestPath(table->dir_), SerializeStoreManifest(manifest), true, true);
+            primary->name_floor_ = manifest.name_floor;
+            const auto was_at_opening = primary->version_clock_.load(std::memory_order_relaxed) == primary->first_version_clock_;
+            primary->RaiseVersionClockAbove(manifest.name_floor);
+            primary->ThrowIfDurabilityPoisoned();
+            if (was_at_opening) primary->first_version_clock_ = primary->version_clock_.load(std::memory_order_relaxed);
+        }
+        replacement.reset(new Table(table->name_, table->dir_, result.epoch, primary->geometry(), options,
+            primary, config_.feed_buffer_bytes, migration_health_, config_.feed_linger));
+    } catch (const std::exception&) {
+        // Publication and the role change are durable even if opening failed.
+        throw unknown;
+    }
+    {
+        std::unique_lock lock(tables_mutex_);
+        tables_.find(name)->second = std::move(replacement);
+    }
+    retire.Dismiss();
+    table->watch_end_cause_.store(FeedEndCause::kPromoted, std::memory_order_release);
+    table->EndExclusive(nullptr, options);
     return result;
 }
 
@@ -318,9 +557,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
         if (const char* reason = Table::StoreFenceReason(*stores[i]))
             throw TableFencedError("table '" + names[i] + "' is fenced: " + reason + "; run RECOVER TABLE " + names[i]);
     }
-#ifdef _WIN32
     RequireNoPendingTableSwap(config_.data_dir);
-#endif
     // Everything acknowledged becomes durable under the old names first.
     // A failed barrier stops the swap before it publishes a name floor.
     for (std::size_t i = 0U; i < stores.size(); ++i) {

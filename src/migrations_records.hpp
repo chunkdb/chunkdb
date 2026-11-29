@@ -13,7 +13,7 @@ namespace chunkdb {
 inline constexpr std::string_view kMigrationsFileName = "chunkdb.migrations";
 inline constexpr std::string_view kMigrationPendingFileName = "chunkdb.migration.pending";
 inline constexpr std::size_t kMaxMigrationRecordsBytes = 16U * 1024U * 1024U;
-inline constexpr std::size_t kMaxMigrationJournalBytes = 64U * 1024U * 1024U;
+[[nodiscard]] std::size_t MigrationParticipantLimit(std::string_view path) noexcept;
 
 struct MigrationRecord {
     std::string name;

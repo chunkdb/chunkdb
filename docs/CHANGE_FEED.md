@@ -36,7 +36,7 @@ SET BLOCK 0 0 IN world kind = 1
 1
 ```
 
-A change carries before and after rows, the writing user and the commit time. An absent or deleted row is null. Chunk-column changes carry their own before and after rows, including writes with no block changes. One transaction has one revision, and schema pushes precede changes that need that schema. Order by revision within an epoch because timestamps can move backward.
+A change carries before and after rows, the writing user and the commit time. An absent or deleted row is null. Chunk-column changes carry their own before and after rows, including writes with no block changes. One transaction has one revision, and schema pushes precede changes that need that schema. Order by revision within an epoch because timestamps can move backward. A [write tag](PROTOCOL.md#write-tags) travels with its commit in live delivery and in slot replay across restart while its history is retained.
 
 ## Save and resume a position
 
@@ -78,7 +78,7 @@ TAKEOVER reserves the requested partitions. It saves the current holder's accept
 
 AREA matches the union of up to 64 inclusive ranges in chunk coordinates. Give x and y for a 2D table and x, y and z for a 3D table. On an ordinary table watch, send `WATCH AREA 0 0 TO 3 3, AREA 8 8 TO 9 9` on the watch connection. The reply follows old-area output and gives the boundary for later pushes. Fetch a baseline for newly included chunks.
 
-A slot's AREA, COLUMNS, CHANNEL, NO BEFORE and CHUNKS options are fixed at creation and inherited on attach. Column projections follow stable IDs through renames. Dropping a projected column makes the slot lost. NO BEFORE replaces before rows with null. CHUNKS sends full post-commit forms in the selected projection, using null for a deleted chunk. Ordinary and unpartitioned CHUNKS watches may merge while lagging. A partitioned CHUNKS watch keeps each matching commit's revision.
+A slot's AREA, COLUMNS, CHANNEL, NO BEFORE and CHUNKS options are fixed at creation and inherited on attach. Column projections follow stable IDs through renames. Dropping a projected column makes the slot lost. NO BEFORE replaces before rows with null. CHUNKS sends full post-commit forms in the selected projection, using null for a deleted chunk. Ordinary and unpartitioned CHUNKS watches may merge while lagging. A partitioned CHUNKS watch keeps each matching commit's revision. Every CHUNKS watch sends matching tagged commits individually.
 
 With the `watch_channel` HELLO capability, `CHANNEL 'world.updated'` selects commits publishing on that channel in WATCH or CREATE SLOT. A matching commit carries its data and message, subject to the other filters. An ordinary CHUNKS resume resyncs if a matching retained commit lacks complete forms. A durable slot can use its retained archive prefix.
 

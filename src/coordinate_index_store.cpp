@@ -16,13 +16,6 @@
 #include "wal_replay.hpp"
 #include "shared_file_input.hpp"
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace chunkdb {
 
 namespace {
@@ -42,16 +35,6 @@ std::vector<std::uint8_t> Prefix(std::istream& input, std::size_t count) {
         throw std::runtime_error("coordinate artifact header is truncated");
     return bytes;
 }
-void RequirePlainPath(const std::filesystem::path& path, bool directory) {
-    const auto status = std::filesystem::symlink_status(path);
-    if (directory ? !std::filesystem::is_directory(status) : !std::filesystem::is_regular_file(status))
-        throw std::runtime_error("coordinate artifact is not an owned plain path: " + path.string());
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
-        throw std::runtime_error("coordinate artifact is a reparse point: " + path.string());
-#endif
-}
 }
 
 void SetCoordinateArtifactTestHook(CoordinateArtifactTestHook* hook) noexcept {
@@ -63,12 +46,7 @@ std::vector<ChunkCoord> ChunkStore::AdmitCoordinateArtifacts(ChunkCoordinateInde
     for (const auto& directory : std::filesystem::directory_iterator(data_dir_)) {
         const auto name = directory.path().filename().string();
         if (!name.starts_with("L_")) continue;
-        if (std::filesystem::is_regular_file(directory.symlink_status()) && name.size() > 2U) {
-            const auto first = name[2U];
-            // Foreign notes are not coordinate storage. Numeric-looking
-            // names and every directory/link still require strict admission.
-            if ((first < '0' || first > '9') && first != '-' && first != '+' && first != '_') continue;
-        }
+        if (!IsLargeChunkStorageEntry(name, std::filesystem::is_regular_file(directory.symlink_status()))) continue;
         LargeChunkCoord large;
         if (!ParseLargeChunkName(name, geometry_.dims(), &large))
             throw std::runtime_error("coordinate directory has noncanonical dimensions or spelling: " + name);

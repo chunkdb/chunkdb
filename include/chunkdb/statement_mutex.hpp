@@ -24,6 +24,7 @@ class StatementMutex {
     void unlock() noexcept;
   private:
     friend struct CatalogFeedTestAccess;
+    friend struct WalArchiveTestAccess;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     bool locked_ = false;

@@ -9,10 +9,18 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
 namespace chunkdb {
+
+[[nodiscard]] std::system_error BuildErrnoError(
+    std::string_view action, const std::filesystem::path& path, int error);
+#ifdef _WIN32
+[[nodiscard]] std::system_error BuildWin32Error(
+    std::string_view action, const std::filesystem::path& path, unsigned long error);
+#endif
 
 // A file or directory sync (fsync, fdatasync, F_FULLFSYNC, FlushFileBuffers)
 // that failed. The kernel may already have dropped the dirty pages, so a
@@ -62,12 +70,15 @@ class ScopedDurabilitySync {
 
 // Sync the already admitted native generation without reopening its path.
 // Labels are diagnostic and observer values, never I/O instructions.
+// Copy callers can suppress test observer notifications for staging syncs.
 #ifdef _WIN32
-void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label);
+void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label, bool notify_observer = true);
 void SyncOwnerDirectoryHandle(void* handle, const std::filesystem::path& label);
 #else
-void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label);
-void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label);
+// Use fsync on POSIX filesystems where the caller also needs file metadata.
+void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label,
+    bool sync_metadata = false, bool notify_observer = true);
+void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label, bool notify_observer = true);
 #endif
 
 using AtomicFileSink = std::function<void(std::span<const std::uint8_t>)>;
@@ -105,6 +116,10 @@ std::error_code MovePathNoReplace(
 std::error_code MoveDirectoryNoReplace(
     const std::filesystem::path& from,
     const std::filesystem::path& to);
+// Detects different devices or volumes before a directory move. The move
+// can still be refused, for example at a bind mount of the same device.
+void RequireSameRenameFilesystem(
+    const std::filesystem::path& directory, const std::filesystem::path& target_parent);
 
 // Exchanges two existing directory entries in one atomic step: after a crash
 // both names hold their old entries or both hold the other's. Returns

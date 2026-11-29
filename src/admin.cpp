@@ -46,6 +46,9 @@ void ResetPassword(const std::filesystem::path& data_dir, const std::string& use
     // A backup is never opened as a data directory; refuse it before the lock
     // creates anything inside it.
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
+#ifdef CHUNKDB_FAILPOINTS
+    RunCatalogStartupBackupHookForTests();
+#endif
     // Checked before the lock too, so a wrong directory gets no lock file.
     if (!std::filesystem::exists(data_dir / kUsersFileName)) {
         throw no_users();
@@ -53,6 +56,7 @@ void ResetPassword(const std::filesystem::path& data_dir, const std::string& use
     // Format admission precedes writer-lock and recovery bookkeeping.
     if (const auto users = ReadUsersFileImage(data_dir)) ValidateUsersImage(*users);
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
+    RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
     // The reset writes where a read-write open writes, so it admits only what
     // such an open admits, before recovery changes anything.
     if (const auto root = ReadDataDirManifest(data_dir)) RequireOpenableFeatures(root->features, AccessMode::kReadWrite);
@@ -75,12 +79,14 @@ namespace {
 // Reads a clock record or initialized marker; std::nullopt when it is absent.
 // Inspection and read errors throw, since an unreadable clock may hold a
 // higher ceiling than the rebuild would choose.
-std::optional<std::vector<std::uint8_t>> ReadClockRecord(const std::filesystem::path& path) {
-    std::error_code error;
-    const bool present = std::filesystem::exists(path, error);
-    if (error) throw std::runtime_error("cannot inspect " + path.string() + ": " + error.message());
-    if (!present) return std::nullopt;
-    return LoadFile(path);
+std::optional<std::vector<std::uint8_t>> ReadClockRecord(const std::filesystem::path& path, std::size_t limit) {
+    try {
+        return ReadOptionalRegularFile(path, limit, "clock record or initialized marker");
+    } catch (const FileSizeLimitError&) {
+        // An oversized record is malformed. Let the rebuild replace it just
+        // like one with a bad checksum.
+        return std::vector<std::uint8_t>{};
+    }
 }
 
 void PublishClockRecord(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
@@ -94,11 +100,15 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
     // A backup is never opened as a data directory; refuse it before the lock
     // creates anything inside it.
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
+#ifdef CHUNKDB_FAILPOINTS
+    RunCatalogStartupBackupHookForTests();
+#endif
     // Checked before the lock too, so a wrong directory gets no lock file.
     if (!std::filesystem::exists(DataDirManifestPath(data_dir))) {
         throw std::invalid_argument("the directory " + data_dir.string() + " is not a chunkdb data directory");
     }
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
+    RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
     // The revision survey would miss a table parked by a pending swap.
     RequireNoPendingTableSwap(data_dir);
     const auto survey = SurveyRevisions(data_dir, findings);
@@ -127,11 +137,11 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
             .rewritten = false,
             .marker_rewritten = false,
         };
-        if (const auto bytes = ReadClockRecord(table.table_dir / "chunkdb.version")) {
+        if (const auto bytes = ReadClockRecord(table.table_dir / "chunkdb.version", kVersionClockRecordSize)) {
             std::uint64_t ceiling = 0;
             if (TryParseVersionClockRecord(*bytes, &ceiling)) rebuilt.previous_ceiling = ceiling;
         }
-        const auto marker = ReadClockRecord(table.table_dir / ".chunkdb.initialized");
+        const auto marker = ReadClockRecord(table.table_dir / ".chunkdb.initialized", kInitializedMarkerRecordSize);
         const bool keep = rebuilt.previous_ceiling && *rebuilt.previous_ceiling > table.highest;
         if (keep) {
             rebuilt.ceiling = *rebuilt.previous_ceiling;
@@ -160,10 +170,6 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
 }
 
 namespace {
-
-void CrashAtFailpoint(const char* point) {
-    if (ConsumeFailpointEnv(point)) std::_Exit(86);
-}
 
 struct FileSum {
     std::uint64_t size = 0;
@@ -244,10 +250,14 @@ std::size_t RequireSlotResync(const std::filesystem::path& table_dir, const Stor
 QuarantinedChunk QuarantineChunk(const std::filesystem::path& data_dir, const std::string& table, std::uint8_t dims,
     const ChunkCoord& coord, bool force, std::ostream& findings) {
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
+#ifdef CHUNKDB_FAILPOINTS
+    RunCatalogStartupBackupHookForTests();
+#endif
     RequireValidTableName(table);
     if (!std::filesystem::exists(DataDirManifestPath(data_dir)))
         throw std::invalid_argument("the directory " + data_dir.string() + " is not a chunkdb data directory");
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
+    RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
     const auto directory = ReadDataDirManifest(data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
     RequireNoPendingTableSwap(data_dir);

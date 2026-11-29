@@ -3,12 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#include <fstream>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <system_error>
 
+#include "shared_file_input.hpp"
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
 #include "chunk_store_internal.hpp"
@@ -25,7 +25,6 @@ constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'F', 'A'};
 [[noreturn]] void Bad(const std::string& why) {
     throw std::runtime_error("invalid feature activation metadata: " + why);
 }
-void Crash(const char* name) { if (ConsumeFailpointEnv(name)) ExitAbruptly(86); }
 
 void ValidateStructure(const FeatureActivationJournal& journal) {
     if (journal.data_dir_id == StoreId{}) Bad("zero data-directory identity");
@@ -192,21 +191,9 @@ FeatureActivationJournal DecodeFeatureActivationJournal(const std::vector<std::u
 
 std::optional<FeatureActivationJournal> ReadFeatureActivationJournal(const std::filesystem::path& root) {
     const auto path = root / kFeaturePendingFileName;
-    std::error_code error;
-    const auto status = std::filesystem::symlink_status(path, error);
-    if (error == std::errc::no_such_file_or_directory ||
-        (!error && status.type() == std::filesystem::file_type::not_found)) return std::nullopt;
-    if (error) throw std::filesystem::filesystem_error("cannot inspect feature activation decision", path, error);
-    if (status.type() != std::filesystem::file_type::regular) Bad("decision is not a regular file");
-    const auto size = std::filesystem::file_size(path);
-    if (size > kMaxFeatureJournalBytes) Bad("file size");
-    std::ifstream input(path, std::ios::binary);
-    if (!input) Bad("cannot read decision");
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    if (size != 0U) input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
-    if (!input || input.peek() != std::char_traits<char>::eof()) Bad("decision changed while reading");
-    if (input.bad()) Bad("cannot read decision");
-    return DecodeFeatureActivationJournal(bytes);
+    const auto bytes = ReadOptionalRegularFile(path, kMaxFeatureJournalBytes, "feature activation decision");
+    if (!bytes) return std::nullopt;
+    return DecodeFeatureActivationJournal(*bytes);
 }
 
 void ValidateFeatureInventory(const std::filesystem::path& root, const StoreId& directory_id,
@@ -221,10 +208,10 @@ void ValidateFeatureActivationJournal(const std::filesystem::path& root, const F
 void WriteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal, bool* published) {
     ValidateFeatureActivationJournal(root, journal);
     if (ReadFeatureActivationJournal(root)) Bad("a decision is already pending");
-    Crash("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_DECISION_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_DECISION_ONCE");
     AtomicWrite(root / kFeaturePendingFileName, EncodeFeatureActivationJournal(journal), true, true,
         published, "CHUNKDB_FAILPOINT_FEATURE_DECISION_SYNC_FAIL_ONCE", false, EnterStatementDecision);
-    Crash("CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_DECISION_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_DECISION_ONCE");
 }
 
 void CompleteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal,
@@ -238,27 +225,27 @@ void CompleteFeatureActivationJournal(const std::filesystem::path& root, const F
         participants.directory.commit_owner = journal.commit_owner;
     }
     participants.directory.features.incompat |= journal.feature;
-    Crash("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_BEFORE_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_BEFORE_PUBLISH_ONCE");
     AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(participants.directory), true, true,
         nullptr, "CHUNKDB_FAILPOINT_FEATURE_ROOT_SYNC_FAIL_ONCE", false);
-    Crash("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_AFTER_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_AFTER_PUBLISH_ONCE");
     const bool table_scoped = (journal.feature & kTableBaselineFeatures.incompat) != 0U;
     for (std::size_t i = 0; table_scoped && i < journal.tables.size(); ++i) {
         participants.tables[i].features.incompat |= journal.feature;
         if (journal.feature == kFeatureCommitGroups) participants.tables[i].commit_owner = journal.commit_owner;
         const auto prefix = "CHUNKDB_FAILPOINT_FEATURE_TABLE_" + std::to_string(i);
-        Crash((prefix + "_BEFORE_PUBLISH_ONCE").c_str());
+        CrashAtFailpoint((prefix + "_BEFORE_PUBLISH_ONCE").c_str());
         const auto failure = prefix + "_SYNC_FAIL_ONCE";
         AtomicWrite(StoreManifestPath(root / "tables" / journal.tables[i].name),
             SerializeStoreManifest(participants.tables[i]), true, true, nullptr, failure.c_str(), false);
-        Crash((prefix + "_AFTER_PUBLISH_ONCE").c_str());
+        CrashAtFailpoint((prefix + "_AFTER_PUBLISH_ONCE").c_str());
     }
-    Crash("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_PENDING_REMOVE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_PENDING_REMOVE_ONCE");
     if (!std::filesystem::remove(root / kFeaturePendingFileName)) Bad("decision disappeared before completion");
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_FEATURE_PENDING_REMOVE_SYNC_FAIL_ONCE"))
         throw std::system_error(std::make_error_code(std::errc::io_error), "feature decision removal directory sync failed");
     SyncDirectoryPath(root);
-    Crash("CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_PENDING_REMOVE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_PENDING_REMOVE_ONCE");
 }
 
 void RecoverFeatureActivation(const std::filesystem::path& root, AccessMode access_mode, const ProcessLock* exclusive_lock) {

@@ -158,7 +158,7 @@ struct Fixture {
             chunkdb::EngineConfig{.require_auth = false, .server_version = "test"},
             catalog);
         const std::string hello = engine->Execute(session, "HELLO 3\r\n");
-        assert(hello.rfind("%14\r\n", 0) == 0);
+        assert(hello.rfind("%15\r\n", 0) == 0);
     }
 
     std::string Run(const std::string& line, const Parameters& parameters = {}) {
@@ -326,7 +326,7 @@ void TestHello() {
 
     chunkdb::SessionState session;
     const std::string hello = chunkdb::test::LoginOnEngine(engine, session, "admin", "secret");
-    assert(hello.rfind("%14\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n", 0) == 0);
+    assert(hello.rfind("%15\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n", 0) == 0);
     assert(Contains(hello, "$14\r\nmax_parameters\r\n:65535\r\n"));
     assert(session.greeted);
     assert(Contains(hello, "$14\r\nmax_scan_limit\r\n:1024\r\n"));
@@ -359,6 +359,8 @@ void TestHello() {
         "slot_members",
         "block_batches",
         "secondary_indexes",
+        "failover",
+        "write_tags",
     };
     constexpr std::string_view kWirePrefix[]{
         "protocol_foundation",
@@ -410,10 +412,13 @@ void TestHello() {
         const auto erased = remaining_features.erase(name);
         assert(erased == 1U);
         if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
+        else if (wire_position == std::size(kWirePrefix)) assert(name == "failover");
+        else if (wire_position == std::size(kWirePrefix) + 1U) assert(name == "write_tags");
         ++wire_position;
     }
-    assert(wire_position >= std::size(kWirePrefix));
+    assert(wire_position == std::size(kWirePrefix) + 2U);
     assert(feature_bytes.starts_with("$7\r\noptions\r\n"));
+    assert(hello.ends_with("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nprimary\r\n$9\r\nread_only\r\n#f\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
     assert(Contains(hello, "$17\r\nmax_message_bytes\r\n:16384\r\n"));
     ExpectError(engine.Execute(session, "HELLO 3\r\n"), "PROTOCOL HELLO was already sent");
@@ -602,6 +607,14 @@ void TestPlanParametersBoundsTheirTotal() {
     assert(plan.parameter_bytes_limit == chunkdb::kVarMaxChunkBytesLimit + chunkdb::kMaxColumnsPerTable * 8U);
     ExpectError(f.Run(line, Parameters{"a", "b", "c", "d", "e"}), "column b is given twice");
 
+    const auto tagged = f.engine->PlanPayload(f.session, line + " TAG $6\r\n");
+    assert(tagged.plan == Plan::kParameters && tagged.parameter_limits.size() == 6U);
+    assert(tagged.parameter_limits.back() == 256U && tagged.parameter_bytes_limit == 67117312U);
+    const auto publishing = f.engine->PlanPayload(f.session, line + " PUBLISH 'orders' $6 TAG $7\r\n");
+    assert(publishing.plan == Plan::kParameters && publishing.parameter_limits.size() == 7U);
+    assert(publishing.parameter_limits[5] == chunkdb::kMaxFeedMessageBytes && publishing.parameter_limits[6] == 256U);
+    assert(publishing.parameter_bytes_limit == tagged.parameter_bytes_limit + chunkdb::kMaxFeedMessageBytes);
+
     // Many fixed-width parameters stay well inside it.
     assert(f.engine->PlanPayload(f.session, "SET BLOCK 0 0 IN big f = $1, b = $2\r\n").plan == Plan::kParameters);
 }
@@ -772,7 +785,7 @@ void TestUnwrittenChunk() {
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("GET CHUNK 9 9 FROM world"), "_\r\n");
     chunkdb::SessionState writer;
-    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%14\r\n");
+    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%15\r\n");
     assert(VersionOf(f.engine->Execute(writer, "SET BLOCK 36 36 IN world id = 7\r\n")) > 0);
     // The snapshot remembers absence even though the live chunk now exists.
     ExpectReply(f.Run("GET CHUNK 9 9 FROM world"), "_\r\n");
@@ -879,7 +892,7 @@ void TestPagedAreaInTransactionAfterEmptyingWrite() {
     assert(first.starts_with("%3\r\n$6\r\nchunks\r\n*1\r\n*3\r\n:0\r\n:0\r\n$"));
     assert(first.ends_with("$4\r\nmore\r\n#t\r\n$5\r\nafter\r\n*2\r\n:0\r\n:0\r\n"));
     chunkdb::SessionState writer;
-    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%14\r\n");
+    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%15\r\n");
     assert(VersionOf(f.engine->Execute(writer, "DELETE BLOCK 4 0 FROM world\r\n")) > 0);
     ExpectReply(f.Run("GET AREA 0 0 TO 2 0 FROM world AFTER 0 0 LIMIT 2"),
         "%3\r\n$6\r\nchunks\r\n*1\r\n" + emptied_entry + "$4\r\nmore\r\n#f\r\n$5\r\nafter\r\n_\r\n");
@@ -1270,7 +1283,7 @@ void TestTableStats() {
     // The first data statement captures both snapshots, even though the
     // transaction accesses only world. A write to plain retains the old state.
     chunkdb::SessionState reader;
-    ExpectReply(f.engine->Execute(reader, "HELLO 3\r\n").substr(0, 5), "%14\r\n");
+    ExpectReply(f.engine->Execute(reader, "HELLO 3\r\n").substr(0, 5), "%15\r\n");
     ExpectReply(f.engine->Execute(reader, "BEGIN\r\n"), "+OK\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 0U);
     ExpectReply(f.engine->Execute(reader, "GET BLOCK 0 0 FROM world\r\n"), "_\r\n");
@@ -1651,9 +1664,9 @@ void TestShowStatus() {
     const auto status = f.Run("SHOW STATUS");
     assert(status.starts_with("%7\r\n$7\r\nversion\r\n$4\r\ntest\r\n$9\r\nuptime_ms\r\n:"));
     assert(Contains(status, "\r\n$9\r\nread_only\r\n#f\r\n$9\r\ndirectory\r\n%4\r\n"));
-    assert(Contains(status, "$8\r\nmessages\r\n$15\r\nslot_partitions\r\n"));
-    assert(Contains(status, "$6\r\ntables\r\n*2\r\n%7\r\n$4\r\nname\r\n$5\r\nplain\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
-    assert(Contains(status, "%7\r\n$4\r\nname\r\n$5\r\nworld\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
+    assert(Contains(status, "$8\r\nmessages\r\n$15\r\nslot_partitions\r\n$10\r\nwrite_tags\r\n"));
+    assert(Contains(status, "$6\r\ntables\r\n*2\r\n%9\r\n$4\r\nname\r\n$5\r\nplain\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
+    assert(Contains(status, "%9\r\n$4\r\nname\r\n$5\r\nworld\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(status.ends_with("$6\r\nfenced\r\n*0\r\n$18\r\nactivation_pending\r\n#f\r\n"));
 }
 

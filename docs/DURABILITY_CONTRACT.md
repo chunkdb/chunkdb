@@ -14,6 +14,7 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
 | Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
 | FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
+| PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
 
 A checkpoint that publishes a changed coordinate-index count syncs its image and directory even in relaxed mode, then syncs the replacement count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A failure specific to publishing or removing the derived count file leaves the WAL in place and the table serving. A later checkpoint retries the publication or collects the empty chunk.
 
@@ -23,6 +24,10 @@ Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk rev
 Without IF it has the ordinary write guarantees in the table above. With IF it uses the same rollback boundary and decision as `SET CHUNK ... META`.
 The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
 In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
+
+A [write tag](PROTOCOL.md#write-tags) is covered by the WAL frame's header checksum and has the durability of the write or COMMIT it accompanies.
+For a transaction, the first frame carries the tag and the transaction intent governs recovery of every frame. Recovery keeps the tag with the commit or removes it with the rolled-back frames.
+Durable slots replay tags from their retained live and archived WALs across restart. Chunk images omit tags, and a backup preserves tags only in the WAL frames included in its state cut.
 
 ## Transaction inputs and writes
 
@@ -60,6 +65,14 @@ A flushed index can cover a revision that relaxed durability later loses. A writ
 Backups carry the definitions and omit index artifacts. An indexed table can be restored into a single-writer catalog, where it rebuilds its indexes for the restored epoch. An offline clock replacement removes index manifests before issuing a new revision ceiling.
 The verifier checks persisted coverage of checkpoints, including retained deletion boundaries. It compares ordered entry digests for revisions that match recovered chunk state. WAL-only revisions whose runs are stale are validated by WAL replay. Missing index manifests are rebuildable warnings.
 
+## Replication and loss of a primary
+
+An asynchronous primary acknowledges writes using its local durability mode. If the primary or its storage is lost, a promoted follower retains the commits it received through its promotion cut. A successfully acknowledged primary write beyond that cut can be absent from the new primary, including in either fsync mode and after FLUSH WAL or COMMIT.
+
+Manual promotion assumes the operator has fenced the former primary from writes. The directory guard selects the follower's applied cut under a new epoch. A crash before guard publication leaves the follower. Recovery checks the complete successor against the guard's sealed inventory and verifies its storage records before moving either directory. If an artifact is missing or has changed, recovery refuses to proceed and preserves the follower. A refused first move can leave the follower in place if the writer confirms both original paths and durably withdraws the guard. An unconfirmed publication or a failure opening the durable successor fences the table and returns `OUTCOME_UNKNOWN stage=table_promotion`. RECOVER TABLE or a writer restart settles a recoverable decision before the table serves again.
+
+Synchronous quorum replication is planned. Its write acknowledgement will require the data and commit decision to be durable on a write quorum. An elected successor must preserve that committed entry, so an acknowledged write survives loss of the leader within the group's replica failure tolerance. Loss of a write quorum prevents a success reply. See [the failover design](design/FAILOVER.md).
+
 ## Make earlier writes durable
 
 ```cql docs-check
@@ -84,7 +97,12 @@ Barrier time grows with the files and directories written without sync since the
 
 With `--archive-dir` or `--archive-command`, checkpoints sync their images in every mode and keep WALs as sealed segments. The writer attempts an archive pass at startup, every `--archive-interval-ms`, and at clean shutdown. A pass samples a completed revision per table, syncs WALs, and checkpoints each chunk whose live WAL holds a change through that cut.
 
-A published seal certifies that the sealed table's WAL through its recorded revision is durable in segments listed by that record or earlier records in its chain. The time bound applies to later revisions whose commit time was taken after their revision. An in-flight conditional or expression write can have taken its time before its revision, and follower tables report a zero time bound because APPLY supplies primary commit times.
+A published seal certifies that the sealed table's WAL through its recorded revision S is durable in segments listed by that record or earlier records in its chain.
+
+A format-5 seal can certify a positive time bound B. The archive advances the table clock and checks for outstanding leases before sampling S. WAL frames above S have a commit time at or above B, including after a writer restart. The writer persists the time floor before staging the seal and checks it against the published chain and staged seals before reopening tables. A pass that finds an active lease can still seal the revision and report a zero time bound. Followers use zero because APPLY retains commit times from the primary.
+
+Feed retention removes the originals only after the archiver has synced the staging links and their directory's parent, including after a failed sync on a previous pass.
+The publisher checks each new segment's replay descriptor and required pinned image before retention may remove the feed files. A seal inventory cannot certify a staged segment whose replay base is missing or differs from its descriptor.
 
 A busy, fenced or otherwise unsealed table carries its last published position if available. A pending catalog recovery decision prevents a new seal until writer restart. Writes beyond the newest certified position and changes a dropped table made after its last seal have no archive durability guarantee.
 
@@ -104,8 +122,11 @@ The `wal_archive_bytes` statistic reports the archiver's latest complete observa
 | ALTER TABLE ... RENAME TO | Flushes the table before durably moving it. After crash recovery it has one of the two names, with the grants on that name. |
 | Offline quarantine | Syncs the saved files and record before removing the live WAL and then the image. After an interruption the chunk can be whole, without its WAL, or gone. Rerun quarantine before opening the writer. |
 | DROP TABLE | Success durably removes the table and its exact grants. After crash recovery both remain or both are gone. |
+| `chunkdb_restore --archive` with `--until-revision` or `--until-time` | The restored tables, new epochs and successor clocks are durable before the destination opens. Writer and read-only startup refuse a guarded destination. A sync error after guard removal preserves the installed generation and reports an unknown outcome. |
 
 Restore persists a successor clock in the staged copy before exposing the new epoch. Restored chunks keep their stored revisions and commit times. The immediate parent and fork revision identify the backup cut. An ordinary table that takes a name through restore, swap or rename can report a higher chunk version to invalidate earlier conditional-write tokens. Feed revisions, SCAN CHUNKS SINCE positions and lineage keep their stored values. Followers keep the primary's revisions. A failed name change can still invalidate a token, so read it again before a conditional write.
+
+Revision and time restore verify the backup, the seals' published coverage, the archive files and the chunk states at the replay boundaries. All chunks of a table transaction share one revision, so the inclusive cut keeps or omits them together. The offline tool installs the catalog manifest last and syncs the rebound files and destination names before removing the incomplete guard. It records an outstanding parent sync inside each newly created destination ancestor and completes that sync on retry. Writer startup and offline admin commands recheck the guard under the writer lock. Read-only startup checks it after reading the manifest. Before deleting an incomplete entry, a retry moves it into a private directory and rechecks its recorded native identity there. It can finish publication of an installed generation using the original backup marker and recorded identities after archive retention has pruned its seals. A sync failure after guard removal reports an unknown publication outcome and preserves that generation.
 
 ## Failures
 
@@ -128,11 +149,15 @@ FLUSH WAL waits for submitted table barriers even if one fails. An unknown outco
 
 A failed sync of private staging can be retried with fresh files. A visible users-file replacement with uncertain durability reports `OUTCOME_UNKNOWN stage=users_record`. The next users change first persists the visible state in a fresh file. An unconfirmed migration or feature activation fences the catalog and requires writer restart. A named migration has one durable decision for all its steps and its completion record. A crash before the decision leaves the steps unapplied and the ledger unchanged. SHOW MIGRATIONS snapshots the caller's rights with the completed ledger and fails during pending recovery. After restart, retry the same name and text. It returns `skipped` if already recorded and keeps the original `applied` record.
 
+Named migration decisions cover schema, slots, and grants on one table, or rights changes for one grant target. The server rejects data writes and steps naming different tables or grant targets before any migration decision.
+
 CREATE TABLE and RESTORE TABLE try to withdraw a failed publication and fence the name if withdrawal fails. A failed sync of a backup destination leaves the source tables' admission unchanged. A backup with its incomplete guard is treated as interrupted.
 
 Outside MIGRATE, DROP TABLE and RENAME TO journal grant changes before the directory move. Recovery applies the grants if the move happened and discards the journal if the table stayed in place. A failure to complete or discard that journal can fence the catalog until writer restart. An unconfirmed DROP move reserves the name. A failed name-floor sync fences the affected table before a SWAP or RENAME moves it. If compaction publication fails, the server fences the table until recovery and releases DDL and feature metadata admission before logging the failure.
 
 Writer recovery can trim a crash-shaped incomplete WAL tail or roll back to a recorded boundary. Malformed headers and interior frames are refused. Recovery and offline feed replay validate canonical WAL names in conditional intents and every complete nonzero rollback prefix. They refuse conflicting cuts or aliased archives beyond a cut before touching WALs or replaying revisions. A zero cut syncs the existing WAL directory before removing its intent even when the WAL was already unlinked. For a conditional intent whose WAL directory is absent, recovery syncs its parent.
+
+An unconfirmed promotion decision or move fences the affected name. Recovery of a guarded swap or promotion writes a fresh copy of any retained decision before continuing.
 
 Keep `chunkdb.version` and `.chunkdb.initialized` with the table. A missing or invalid clock in an initialized table, an invalid initialized marker, or both records missing with chunk artifacts or an uncertain inventory refuses writer opening. Verification also reports missing clock records as an error when it finds chunk artifacts or cannot complete the inventory. Startup leaves the revision and recovery records unchanged. Restore a consistent backup or [rebuild the version clock offline](REBUILD_VERSION_CLOCK.md) after resolving any inventory access or traversal error. Read-only inspection reports an unknown completed revision as null.
 
@@ -150,14 +175,19 @@ If writing or closing a temporary eviction WAL stream runs out of space and roll
 When repair of an earlier WAL batch fails while preparing a conditional write or COMMIT, the current command returns INTERNAL and is unapplied.
 A conditional write whose WAL append repair fails under a rollback intent also returns INTERNAL. Local repair or recovery removes its records.
 
+When preparing or copying backup files fails with a filesystem no-space error, BACKUP TO leaves an incomplete destination and RESTORE TABLE leaves its new name unpublished.
+Both report `DISK_FULL reason=disk_full`. A backup whose guard removal cannot be made durable or reversed reports an unknown publication outcome.
+
 ## Replication watch
 
 WATCH REPLICATION delivers commits through the live completed frontier with the producing operation's durability. Collection and compaction pushes follow durable publication of their coordinate-index decisions and have separate live resume positions. If a published maintenance decision cannot produce a replication entry, replication history requires resync while the durable decision and ordinary feed and slot frontier keep their guarantees. Replication history is in memory. A position outside retained capture requires rebuilding the mirror. Follower APPLY makes each accepted data push durable on the follower. See [Replication watch](reference/FEED.md#watch-replication).
 
 ## Platform requirements
 
-Linux uses fdatasync for files where supported and fsync as needed, including for directories. macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations. Windows requires FlushFileBuffers, native file IDs for scoped syncs and directory-sync support. Required publication and sync failures are reported even in relaxed mode where the operation requires them.
+Linux uses fdatasync for files where supported and fsync as needed, including for directories. Backup output files and pinned WAL generations use fsync. macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations. Windows requires FlushFileBuffers, native file IDs for scoped syncs and directory-sync support. Required publication and sync failures are reported even in relaxed mode where the operation requires them.
 
-On Windows a crash before guard publication leaves both names as they were. Startup finishes a surviving guard by table identity. An unresolved swap can fence both names. RECOVER TABLE on either name can finish a pending swap and reopen that name. Recover the second name separately or restart the writer. A read-only or multi-process start refuses a pending swap. `chunkdb_verify` inspects the files without repairing them and reports a retained guard as recovery pending or damaged.
+On Windows a crash before guard publication leaves both names as they were. Startup finishes a surviving guard by table identity. An unresolved swap can fence both names. RECOVER TABLE on either name can finish a pending swap and reopen that name. Recover the second name separately or restart the writer.
 
-See [Operations](OPERATIONS.md), [Storage format](STORAGE_FORMAT.md) and [Compatibility](COMPATIBILITY.md). Follower APPLY is a single-table operation and provides no cross-machine durability guarantee.
+A read-only or multi-process start refuses a pending swap or promotion. Read-only startup also refuses admission if a guarded table move changed the publication generation while it opened the catalog. `chunkdb_verify` inspects the files without repairing them and reports a retained guard as recovery pending or damaged.
+
+Asynchronous replication supports durable single-table APPLY and manual promotion. Primary acknowledgements carry the primary's local durability guarantee. Synchronous quorum durability and automatic election are planned. See [Operations](OPERATIONS.md), [Storage format](STORAGE_FORMAT.md) and [Compatibility](COMPATIBILITY.md).

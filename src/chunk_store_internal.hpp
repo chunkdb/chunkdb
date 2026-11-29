@@ -130,6 +130,7 @@ inline constexpr std::uint16_t kWalTlvGroup = 4U;
 // then the payload; at most one per frame and one frame per commit, and only
 // in tables with the `messages` feature.
 inline constexpr std::uint16_t kWalTlvMessage = 5U;
+inline constexpr std::uint16_t kWalTlvWriteTag = 6U;
 inline constexpr std::uint64_t kWriterHeartbeatIntervalMs = 250;
 inline constexpr std::uint64_t kWriterStaleThresholdMs = 5000;
 inline constexpr std::uint64_t kAtomicTmpCurrentPidCleanupMinAgeMs = 500;
@@ -235,11 +236,18 @@ struct VersionClockWaitTestHook {
 // Crash failpoints and crash test children end through it while other
 // threads still run.
 [[noreturn]] void ExitAbruptly(int code) noexcept;
+inline void CrashAtFailpoint(const char* key) noexcept {
+    if (kFailpointsCompiled && key != nullptr && ConsumeFailpointEnv(key)) ExitAbruptly(86);
+}
 [[nodiscard]] bool TryParseInt64(const std::string& text, std::int64_t* out);
 [[nodiscard]] bool TryParseUint64(const std::string& text, std::uint64_t* out);
 [[nodiscard]] bool IsProcessAlive(std::int64_t pid);
 
-[[nodiscard]] std::vector<std::uint8_t> LoadFile(const std::filesystem::path& path);
+[[nodiscard]] std::vector<std::uint8_t> LoadFile(
+    const std::filesystem::path& path, std::uint64_t limit = std::numeric_limits<std::uint64_t>::max());
+inline constexpr std::size_t kVersionClockRecordSize = 16U;
+inline constexpr std::size_t kInitializedMarkerRecordSize = 16U;
+inline constexpr std::size_t kRollbackIntentRecordSize = 16U;
 // `chunkdb.version`: magic "CKVR", little-endian u64 exclusive ceiling,
 // then CRC32 over the preceding 12 bytes (16 bytes total).
 [[nodiscard]] std::vector<std::uint8_t> SerializeVersionClockRecord(

@@ -103,7 +103,6 @@ void WriteInventoryFile(const std::filesystem::path& path, const IndexInventoryH
     }, true, true, replaced, nullptr, false);
 }
 
-void Crash(const char* point) { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
 
 // A split leaves two runs of at least half this many coordinates. Smaller
 // runs make a page visit fewer coordinates inside a changed run; larger ones
@@ -295,10 +294,10 @@ void ChunkCoordinateIndex::CompleteRecovery() {
             auto entry = shard.inventory;
             if (inventory_.compaction_pending) {
                 if (!shard.installed_replacement) {
-                    if (const auto error = ReplacePathAtomically(StagePath(coord), LogPath(coord)); error)
+                    if (const auto error = ReplaceAtomicFile(StagePath(coord), LogPath(coord)); error)
                         throw std::system_error(error, "failed to install decided coordinate compaction");
                 }
-                Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_REPLACE_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_REPLACE_ONCE");
                 SyncDirectoryPath(LogPath(coord).parent_path());
                 entry.committed_bytes = entry.replacement_bytes;
                 entry.replacement_bytes = 0U;
@@ -888,9 +887,9 @@ void ChunkCoordinateIndex::PublishCheckpointCount(ChunkCoordinateNode& node, con
             nullptr, false, [] {
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_COUNT_BEFORE_REPLACE_ENOSPC_ONCE"))
                     throw std::system_error(ENOSPC, std::generic_category(), "coordinate count publication");
-                Crash("CHUNKDB_FAILPOINT_CRASH_COUNT_BEFORE_REPLACE_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_COUNT_BEFORE_REPLACE_ONCE");
             });
-        Crash("CHUNKDB_FAILPOINT_CRASH_COUNT_AFTER_PUBLISH_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_COUNT_AFTER_PUBLISH_ONCE");
     } catch (const std::exception&) {
         if (replaced) {
             node.has_count_file = true;
@@ -947,9 +946,9 @@ void ChunkCoordinateIndex::AppendRecord(const ChunkIndexRecord& record) {
             if (!output.good()) throw std::runtime_error("failed to close coordinate log " + log_path.string());
             SyncFilePath(log_path);
         }
-        Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_AFTER_LOG_SYNC_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_AFTER_LOG_SYNC_ONCE");
         PublishInventory(decision, entries);
-        Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_AFTER_INVENTORY_PUBLISH_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_AFTER_INVENTORY_PUBLISH_ONCE");
         shards_.swap(next);
         inventory_ = decision;
     } catch (const std::exception&) {
@@ -1003,30 +1002,30 @@ void ChunkCoordinateIndex::Compact(std::uint64_t before, std::uint64_t completed
                     }
                 }
             }, true, false, nullptr, nullptr, false);
-            Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_STAGE_RENAME_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_STAGE_RENAME_ONCE");
             SyncDirectoryPath(StagePath(coord).parent_path());
             const auto checksum = ChecksumFile(StagePath(coord));
             shard.inventory.replacement_bytes = checksum.bytes;
             shard.inventory.replacement_sha256 = checksum.digest;
         }
-        Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_STAGE_DIRECTORY_SYNC_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_STAGE_DIRECTORY_SYNC_ONCE");
         std::vector<IndexInventoryEntry> entries;
         entries.reserve(replacements.size());
         for (const auto& [coord, shard] : replacements) { (void)coord; entries.push_back(shard.inventory); }
         PublishInventory(pending, entries);
         inventory_ = pending;
         deletion_floor_.store(pending.retained_deletion_floor, std::memory_order_release);
-        Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_DECISION_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_DECISION_ONCE");
         for (auto& [coord, shard] : replacements) {
-            if (const auto error = ReplacePathAtomically(StagePath(coord), LogPath(coord)); error)
+            if (const auto error = ReplaceAtomicFile(StagePath(coord), LogPath(coord)); error)
                 throw std::system_error(error, "failed to replace compacted coordinate log");
-            Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_REPLACE_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_REPLACE_ONCE");
             SyncDirectoryPath(LogPath(coord).parent_path());
             shard.inventory.committed_bytes = shard.inventory.replacement_bytes;
             shard.inventory.replacement_bytes = 0U;
             shard.inventory.replacement_sha256 = {};
         }
-        Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_DIRECTORY_SYNC_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_DIRECTORY_SYNC_ONCE");
         entries.clear();
         for (const auto& [coord, shard] : replacements) { (void)coord; entries.push_back(shard.inventory); }
         auto finished = pending;
@@ -1036,7 +1035,7 @@ void ChunkCoordinateIndex::Compact(std::uint64_t before, std::uint64_t completed
         PublishInventory(finished, entries);
         inventory_ = finished;
         shards_.swap(replacements);
-        Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_FINAL_INVENTORY_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_FINAL_INVENTORY_ONCE");
         // Exclusive table admission must reopen the store before serving again;
         // cached node pointers remain valid throughout destruction of this owner.
         failed_.store(true, std::memory_order_release);
