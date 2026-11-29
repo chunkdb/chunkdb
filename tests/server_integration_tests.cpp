@@ -5591,6 +5591,8 @@ void TestExpiredTransactionReleasesBudget() {
         assert(holder.ReadLine() == "+OK\r\n");
         holder.SendLine("BEGIN");
         assert(holder.ReadLine() == "+OK\r\n");
+        holder.SendLine("GET CHUNK 0 0 FROM t");
+        assert(holder.ReadLine() == "_\r\n");
         holder.SendLine("SET BLOCK 0 0 IN t n = 1");
         assert(holder.ReadLine() == "_\r\n");
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
@@ -5599,6 +5601,8 @@ void TestExpiredTransactionReleasesBudget() {
         other.Hello();
         other.SendLine("BEGIN");
         assert(other.ReadLine() == "+OK\r\n");
+        other.SendLine("GET CHUNK 1 0 FROM t");
+        assert(other.ReadLine() == "_\r\n");
         other.SendLine("SET BLOCK 4 0 IN t n = 2");
         assert(other.ReadLine() == "_\r\n");
         holder.SendLine("PING");
@@ -5620,6 +5624,8 @@ void TestExpiredTransactionReleasesBudget() {
     assert(idle.ReadLine() == "+OK\r\n");
     idle.SendLine("BEGIN");
     assert(idle.ReadLine() == "+OK\r\n");
+    idle.SendLine("GET CHUNK 0 0 FROM t");
+    assert(idle.ReadLine() == "_\r\n");
     idle.SendLine("SET BLOCK 0 0 IN t n = 1");
     assert(idle.ReadLine() == "_\r\n");
     assert(idle.WaitForClose(std::chrono::milliseconds(5000)));
@@ -5627,6 +5633,8 @@ void TestExpiredTransactionReleasesBudget() {
     other.Hello();
     other.SendLine("BEGIN");
     assert(other.ReadLine() == "+OK\r\n");
+    other.SendLine("GET CHUNK 1 0 FROM t");
+    assert(other.ReadLine() == "_\r\n");
     other.SendLine("SET BLOCK 4 0 IN t n = 2");
     assert(other.ReadLine() == "_\r\n");
 }

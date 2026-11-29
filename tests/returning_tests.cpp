@@ -314,14 +314,14 @@ void TestTransactions() {
     ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins, a"), "*2\r\n:6\r\n:0\r\n");
     assert(f.ChunkVersion(0, 0) > committed);
 
-    // RETURNING reads its block: a write to the chunk before COMMIT conflicts.
-    const chunkdb::ChunkCoord coord{2, 2, 0};
+    // RETURNING observes its row, so the neighboring block can also commit.
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 1 RETURNING OLD coins"), Answer(true, std::nullopt, "*0\r\n"));
-    assert(f.session.transaction->tables.at("bank").read_set.contains(coord));
+    assert(f.session.transaction->read_chunks == 1U);
     (void)VersionOf(f.Run(other, "SET BLOCK 9 9 IN bank coins = 7"));
-    ExpectError(f.Run("COMMIT"), "CONFLICT");
-    ExpectReply(f.Run("GET BLOCK 8 8 FROM bank"), "_\r\n");
+    (void)VersionOf(f.Run("COMMIT"));
+    ExpectReply(f.Run("GET BLOCK 8 8 FROM bank COLUMNS coins"), "*1\r\n:1\r\n");
+    ExpectReply(f.Run("GET BLOCK 9 9 FROM bank COLUMNS coins"), "*1\r\n:7\r\n");
 }
 
 // A DEFAULT COMMIT_TIME column: NEW holds the commit time the write stamps,
@@ -421,10 +421,17 @@ void TestResponseBound() {
     ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:10\r\n");
 
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run("PING"), "+PONG\r\n");
+    const auto charged = f.session.transaction->bytes;
     ExpectError(f.Run("DELETE BLOCK 0 0 FROM bank RETURNING coins, name"), "OUT_OF_RANGE");
-    assert(f.session.transaction != nullptr && f.session.transaction->tables.at("bank").writes.empty());
-    ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
-    ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:10\r\n");
+    assert(f.session.transaction != nullptr && f.session.transaction->bytes == charged && f.session.transaction->read_chunks == 0U);
+    SessionState other;
+    f.Hello(other);
+    (void)VersionOf(f.Run(other, "SET BLOCK 0 0 IN bank coins = 11"));
+    ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 12"), "_\r\n");
+    (void)VersionOf(f.Run("COMMIT"));
+    ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:11\r\n");
+    ExpectReply(f.Run("GET BLOCK 8 8 FROM bank COLUMNS coins"), "*1\r\n:12\r\n");
 }
 
 // The row and byte bounds of ReturningRows, exact at the edge.

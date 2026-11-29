@@ -43,6 +43,9 @@ A message a write or transaction publishes is stored in its WAL frame, so it has
 A slot's CHANNEL filter is synced with its slot record and applies to live delivery and replay after restart. Filtered commits still count toward retained history, and progress can advance the consumer through them only up to the durable frontier.
 A slot can report progress through revisions it has processed while a later commit waits for that frontier. Any earlier merged CHUNKS frame goes out first.
 
+COMMIT validates and prepares rebased block edits under the chunk locks before publishing the rollback intent.
+It writes the rebased frames using the same rollback boundaries and installs the prepared edits in memory after the committed intent is published.
+
 ## Make earlier writes durable
 
 ```cql docs-check

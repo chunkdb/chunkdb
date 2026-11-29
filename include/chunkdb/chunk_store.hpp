@@ -714,6 +714,9 @@ class TransactionConflictError : public std::runtime_error {
 };
 
 class TxnHistory;
+class TxnBlockDeltas;
+class TxnBlockMemoryResource;
+class CommandEngine;
 struct TxnKeep;
 
 // A transaction's snapshot of one store: reads through it see the store as
@@ -760,6 +763,7 @@ struct TxnTableReads {
     ChunkStore* store = nullptr;
     TxnSnapshot* snapshot = nullptr;
     std::vector<ChunkCoord> coords{};
+    const TxnBlockDeltas* deltas = nullptr;
 };
 
 // A transaction's area read: its private copy of a chunk in place of the
@@ -1993,6 +1997,8 @@ class ChunkStore {
     // limit may still shrink.
     void RequireVarWrite(const ChunkVars& current, const VarUpdate& update,
         std::size_t chunk_variable_bytes = 0U, std::size_t previous_chunk_variable_bytes = 0U) const;
+    void RequireVarWriteSize(std::size_t before_block_bytes, std::size_t after_block_bytes,
+        std::size_t chunk_variable_bytes, std::size_t previous_chunk_variable_bytes) const;
     [[nodiscard]] LoadedChunkPayload LoadChunkPayload(const ChunkCoord& chunk_coord, bool authoritative_prefix = false,
         const std::shared_ptr<ChunkCoordinateIndex>& recovery_index = {},
         const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint);
@@ -2123,9 +2129,14 @@ class ChunkStore {
         std::uint64_t revision = 0U;
         std::uint64_t commit_time_ms = 0U;
     };
+    friend class CommandEngine;
+    void RequireRegisteredTxnSnapshot(const TxnSnapshot& snapshot) const;
+    [[nodiscard]] ChunkState ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord,
+        const detail::ChunkStoragePolicyPtr& policy);
     std::uint64_t CommitTransactionImpl(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
         std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
-        std::vector<TxnTableReads> other_reads = {});
+        std::vector<TxnTableReads> other_reads = {}, const TxnBlockDeltas* deltas = nullptr,
+        TxnBlockMemoryResource* block_memory = nullptr);
     // Raises an ordinary writer's clock to its floors after recovery, durably
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();
@@ -2337,6 +2348,8 @@ class ChunkStore {
     template <typename Assignment>
     void SetBlockInStateAtIndex(ChunkState& state, std::size_t index, const std::vector<Assignment>& values,
         const std::optional<ChunkCoord>& coord) const;
+    void SetTxnBlockInState(ChunkState& state, const ChunkCoord& coord, std::size_t index,
+        const std::vector<ColumnAssignment>& values) const;
     void UnsetBlockInStateAtIndex(ChunkState& state, std::size_t index) const;
     [[nodiscard]] std::optional<std::vector<ColumnValue>> BlockInStateAtIndex(const ChunkState& state, std::size_t index) const;
     // This thread's BlockWrite, emptied.

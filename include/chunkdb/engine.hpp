@@ -143,6 +143,10 @@ struct ChunkCoordLess {
 };
 
 struct SessionTransaction;
+struct SessionTxnBlocks;
+class TxnOverlayCharge;
+enum class TxnBlockAction;
+struct TxnBlockKey;
 class BackupStreamTransport;
 
 // An engine's open transactions and their charged bytes.
@@ -162,12 +166,18 @@ struct TxnBudget {
 };
 
 struct SessionTxnTable {
+    SessionTxnTable();
+    ~SessionTxnTable();
+    SessionTxnTable(SessionTxnTable&&) noexcept;
+    SessionTxnTable& operator=(SessionTxnTable&&) noexcept;
+
     std::shared_ptr<Table> table{};
     std::unique_ptr<TxnSnapshot> snapshot{};
     std::exception_ptr unavailable{};
     bool touched = false;
     std::set<ChunkCoord, ChunkCoordLess> read_set{};
     std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes{};
+    std::unique_ptr<SessionTxnBlocks> blocks{};
 };
 
 // A connection's open transaction (docs/design/TRANSACTIONS_DESIGN.md).
@@ -204,7 +214,7 @@ struct SessionTransaction {
     std::size_t read_chunks = 0;
     // Points into tables after the first successfully staged write.
     SessionTxnTable* writer = nullptr;
-    // The bytes of private writes and snapshot entries, also in budget->bytes.
+    // Snapshot entries, private writes and sparse block state, also counted in budget->bytes.
     std::size_t bytes = 0;
     // The message a write's PUBLISH gave, which COMMIT publishes; at most
     // kMaxFeedMessageBytes, outside `bytes`.
@@ -224,15 +234,7 @@ struct SessionTransaction {
     // Ends the transaction, keeping `reply` as the answer and releasing its
     // bytes; the snapshot, copies and message are returned, so a caller
     // holding a lock can destroy them after releasing it.
-    [[nodiscard]] Released Detach(std::string reply) {
-        writer = nullptr;
-        read_chunks = 0;
-        Released released{std::exchange(tables, {}), std::exchange(message, std::nullopt)};
-        budget->bytes.fetch_sub(bytes);
-        bytes = 0;
-        aborted = std::move(reply);
-        return released;
-    }
+    [[nodiscard]] Released Detach(std::string reply);
     // Drops the snapshot, writes and message, keeping `reply` as the answer.
     void Abort(std::string reply) { (void)Detach(std::move(reply)); }
 };
@@ -615,7 +617,16 @@ class CommandEngine {
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
     // Adds chunks to the transaction's read set, or throws past its limit
     // leaving it as it was.
-    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, std::span<const ChunkCoord> coords) const;
+    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, std::span<const ChunkCoord> coords);
+    [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store);
+    [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
+        TxnOverlayCharge& charge);
+    [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
+        std::optional<ChunkState>& scratch, TxnOverlayCharge& charge);
+    [[nodiscard]] BlockReadMetadata TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
+        std::int64_t x, std::int64_t y, std::int64_t z, bool observe = true);
+    void TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key, TxnBlockAction action,
+        const std::vector<ColumnAssignment>* assignments = nullptr, bool count_read = false);
     // Throws as TxnWrite would for a change that leaves the chunk's private
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,

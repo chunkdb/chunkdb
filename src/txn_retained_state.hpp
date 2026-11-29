@@ -22,7 +22,7 @@ struct TxnRetainedStateView {
     std::size_t metadata_variable_bytes = 0U;
 
     [[nodiscard]] std::shared_ptr<const ChunkColumnState> CopyMetadata() const;
-    [[nodiscard]] ChunkState CopyState() const;
+    [[nodiscard]] ChunkState CopyState(const detail::ChunkStoragePolicyPtr& policy = {}) const;
 };
 
 [[nodiscard]] TxnRetainedStateView ViewTxnState(const ChunkState& state) noexcept;

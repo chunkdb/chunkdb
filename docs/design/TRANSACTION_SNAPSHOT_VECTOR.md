@@ -13,7 +13,7 @@ The first statement does not defer a table's cut until its first data access.
 Cancellation and duration are checked before publishing the vector. An unavailable table contributes an error entry rather than a revision.
 
 Each available vector entry owns its original table object, immutable table name and epoch, and registered snapshot.
-It also owns that table's read set and private chunk copies. The first successfully staged write selects the single write table.
+It also owns that table's whole-chunk read set, private chunk copies and sparse block journal. The first successfully staged write selects the single write table.
 The session resolves names only in the original vector. Commit admission sorts the touched entries by epoch.
 No mutable ambient current-table field determines the owner of a read set or private write.
 An absent name or a replacement epoch produces a table-changed conflict rather than admitting a newly created table.
@@ -39,13 +39,14 @@ An empty cohort, missing original owner, duplicate epoch or expired admission is
 COMMIT retains the complete lease cohort until it returns. DROP, SWAP and RENAME drain leases while taking exclusive admission on their affected tables.
 For a commit with writes, stores load and pin the target chunks before locking them in epoch and coordinate order. Read dependencies use shared locks and written chunks use exclusive locks.
 The commit validates each participating history under these locks and holds them through publication of the written table. Cache admission, chunk-lock and checkpoint ownership waits use the transaction deadline as well as statement cancellation.
+Whole-chunk dependencies validate the producing revision. Block dependencies validate the captured row's presence and exact stored values, including on tables the transaction only read.
 Cache admission keeps the native mutex fast path and adds a waiter-count read on unlock. Timed waiters use a shared wake-up channel per store. File I/O already issued by the committing thread remains synchronous.
 READ ONLY COMMIT and ordinary COMMIT with no writes check the identity and registration of every touched snapshot. READ ONLY uses an empty chunk read set.
 DESCRIBE observes identity and registration only. Its informational revision adds no chunk dependency.
 
 The configured read and written chunk bounds count distinct pairs of table epoch and coordinate across the whole transaction.
 Equal coordinates in different tables count separately, and a lowered per-table counter cannot bypass the directory bound.
-Snapshot entries and private writes share the per-transaction and global byte reservations. A refused write to a second table leaves the first table's writes and byte charge intact.
+Snapshot entries, private chunk copies and sparse journals share the per-transaction and global byte reservations. A refused write to a second table leaves the first table's writes and byte charge intact.
 Abort, rollback and connection close release the complete vector. Subsequent writes may retain history even on tables the session has yet to read.
 
 Regression fixtures cover late reads after PING and DESCRIBE, table creation after an empty cut, DDL on touched and untouched tables, equal coordinates in different tables, and write skew across tables.

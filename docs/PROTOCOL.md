@@ -129,7 +129,7 @@ The read bound counts distinct table and chunk-coordinate pairs and applies to o
 BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut for tables the session can read and records errors for authorized tables unavailable at that cut. The server charges snapshot bookkeeping to the transaction and server byte limits before registering snapshots.
 An authorized statement that uses a table that was busy or advanced during capture receives `CONFLICT reason=snapshot_busy`.
 COMMIT with writes returns the written table's revision, or null when it publishes nothing. A write to a second table returns `INVALID_ARGUMENT reason=invalid_argument` and leaves the earlier writes staged.
-COMMIT with writes checks for intervening changes to chunks read or written across the participating tables and returns `CONFLICT reason=chunk_changed` if one changed.
+COMMIT with writes checks block and whole-chunk dependencies across the participating tables. A changed block value or presence, or a newer revision for a whole-chunk dependency, returns `CONFLICT reason=chunk_changed`.
 Predecision cache-admission, chunk-lock and checkpoint waits can return `CONFLICT reason=duration` if the transaction deadline expires.
 Earlier relaxed writes used as inputs have their own durability boundary. See the [durability contract](DURABILITY_CONTRACT.md).
 An absent or changed snapshot table can return `CONFLICT reason=table_changed` on a table statement or COMMIT. See [Transaction statements](reference/TRANSACTION_STATEMENTS.md).
@@ -434,6 +434,8 @@ Errors contain a code, structured keys, and optional diagnostic text.
 Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII bytes in values.
 Every error includes `reason`; additional keys identify versions, options, publication stages, or retry delays.
 Clients classify errors by code, never diagnostic text, and preserve unknown keys.
+
+Disjoint block changes in one chunk can commit with separate revisions. [Transaction statements](reference/TRANSACTION_STATEMENTS.md)
 
 | Retry class | Codes | Action |
 | --- | --- | --- |

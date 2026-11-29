@@ -242,8 +242,8 @@ void TestConditions() {
     assert(plan.plan == Plan::kDiscard && Contains(plan.reject_response, "NO_TABLE"));
 }
 
-// E3: in a transaction a condition reads the transaction's view and is a
-// read of the chunk at COMMIT; values read the view too.
+// E3: in a transaction a condition observes its row at COMMIT. Computed
+// values also read the transaction's view.
 void TestTransactions() {
     Fixture f;
     SessionState other;
@@ -270,13 +270,21 @@ void TestTransactions() {
     ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
     ExpectReply(f.Coins(), Int(3));
 
-    // The chunk a failed condition read changes before COMMIT: CONFLICT.
+    // A neighboring edit leaves the failed condition's observation valid.
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectError(f.Run("SET BLOCK 0 0 IN bank coins = 0 IF coins > 100"), "CONDITION_FAILED");
     ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 1"), "_\r\n");
     (void)VersionOf(f.Run(other, "SET BLOCK 1 1 IN bank coins = 200"));
+    (void)VersionOf(f.Run("COMMIT"));
+    ExpectReply(f.Coins(8, 8), Int(1));
+
+    // A change to the observed block still invalidates a failed condition.
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectError(f.Run("SET BLOCK 0 0 IN bank coins = 0 IF coins > 100"), "CONDITION_FAILED");
+    ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 2"), "_\r\n");
+    (void)VersionOf(f.Run(other, "SET BLOCK 0 0 IN bank coins = 4"));
     ExpectError(f.Run("COMMIT"), "CONFLICT");
-    ExpectReply(f.Run("GET BLOCK 8 8 FROM bank"), "_\r\n");
+    ExpectReply(f.Coins(8, 8), Int(1));
 
     // Computed values without a condition rely on the write's own check.
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
@@ -393,23 +401,27 @@ void TestConcurrentWriters() {
 }
 
 
-// In a transaction a value that reads the block is a read of its chunk, as
-// a condition is; a value that reads nothing of the chunk is not.
+// A computed row write observes its row. A chunk-column expression also
+// depends on the whole chunk.
 void TestTransactionReadSet() {
     Fixture f;
+    SessionState other;
+    f.Hello(other);
     (void)VersionOf(f.Run("SET BLOCK 0 0 IN bank coins = 1"));
-    const chunkdb::ChunkCoord first{0, 0, 0};
-    const chunkdb::ChunkCoord second{2, 2, 0};
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 9 9 IN bank coins = 2 * 3"), "_\r\n");
-    assert(!f.session.transaction->tables.at("bank").read_set.contains(second));
+    assert(f.session.transaction->read_chunks == 0U);
     ExpectReply(f.Run("SET BLOCK 0 0 IN bank coins = coins + 1"), "_\r\n");
-    assert(f.session.transaction->tables.at("bank").read_set.contains(first));
-    ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
+    assert(f.session.transaction->read_chunks == 1U);
+    (void)VersionOf(f.Run(other, "SET BLOCK 1 0 IN bank coins = 7"));
+    (void)VersionOf(f.Run("COMMIT"));
+    ExpectReply(f.Coins(), Int(2));
+    ExpectReply(f.Coins(1, 0), Int(7));
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 9 9 IN bank a = chunk.status"), "_\r\n");
-    assert(f.session.transaction->tables.at("bank").read_set.contains(second));
-    ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
+    assert(f.session.transaction->tables.at("bank").read_set.contains(chunkdb::ChunkCoord{2, 2}));
+    (void)VersionOf(f.Run(other, "SET BLOCK 8 8 IN bank coins = 7"));
+    ExpectError(f.Run("COMMIT"), "CONFLICT");
 }
 
 // A refused condition in a transaction answers CONDITION_FAILED even when
@@ -423,7 +435,7 @@ void TestTransactionRefusalTakesNoWriteRoom() {
     ExpectReply(f.Run("SET BLOCK 0 0 IN bank coins = 1"), "_\r\n");
     ExpectError(f.Run("SET BLOCK 8 8 IN bank coins = 5 IF coins > 4"), "CONDITION_FAILED");
     ExpectError(f.Run("DELETE BLOCK 100 100 FROM bank IF EXISTS"), "CONDITION_FAILED current=0 ");
-    assert(f.session.transaction->tables.at("bank").writes.size() == 1U);
+    ExpectReply(f.Coins(), Int(1));
     ExpectError(f.Run("SET BLOCK 8 8 IN bank coins = 5 IF coins = 4"), "INVALID_ARGUMENT a transaction writes at most 1 chunks");
     (void)VersionOf(f.Run("COMMIT"));
     ExpectReply(f.Coins(8, 8), Int(4));
