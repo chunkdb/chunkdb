@@ -58,6 +58,12 @@ struct CheckedChunkIndexLog {
     const StoreId& table_id, const LargeChunkCoord& large_coord,
     std::optional<std::uint64_t> committed_bytes = std::nullopt);
 
+// Read a stream bounded to the committed cut. Checks every record's encoding
+// and the selected coordinate's transitions while retaining only that history's
+// latest record and empty boundary. A forget record remains a distinct boundary.
+[[nodiscard]] std::optional<ChunkIndexRecord> ReadChunkIndexEmptyBoundary(
+    std::istream& input, std::uint64_t committed_bytes, const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
+
 struct IndexInventoryHeader {
     StoreId table_id{};
     std::uint8_t dims = 2;

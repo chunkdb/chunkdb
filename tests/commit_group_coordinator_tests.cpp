@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +21,7 @@
 #include "chunk_store_internal.hpp"
 #include "commit_group_coordinator.hpp"
 #include "directory_alias_test_utils.hpp"
+#include "populated_index_format.hpp"
 #include "process_lock.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
@@ -581,6 +583,51 @@ struct NativeProofFiles {
     }
 };
 
+Bytes RecoveryIndexInventory(IndexInventoryHeader header, std::span<const IndexInventoryEntry> entries = {}) {
+    header.count = entries.size();
+    std::ostringstream output;
+    WriteIndexInventory(output, header, entries);
+    const auto bytes = output.str();
+    return Bytes(bytes.begin(), bytes.end());
+}
+
+struct EmptyAnchorFiles {
+    NativeProofFiles native;
+    Geometry geometry{RecoveryTable().geometry, RecoveryTable().schema};
+    Path inventory_path{};
+    Path log_path{};
+    LargeChunkCoord large{};
+    ChunkIndexRecord deletion{};
+    Bytes header{};
+    Bytes log{};
+    CommitGroupMember retained{};
+    CommitGroupMember unwritten{};
+
+    explicit EmptyAnchorFiles(const Path& table_path)
+        : native(table_path), inventory_path(table_path / "chunkdb.index"),
+          log_path(native.image_path.parent_path() / "chunkdb.index"), large(geometry.ChunkToLarge(native.member.coord)),
+          deletion{.kind = ChunkIndexKind::kDeleted, .coord = native.member.coord, .revision = 2U,
+              .commit_time_ms = 20U, .schema_version = 1U},
+          header(SerializeChunkIndexHeader({kRecoveryEpoch, geometry.dims(), large})), log(header),
+          retained(native.member), unwritten(native.member) {
+        const auto bytes = SerializeChunkIndexRecord(deletion, geometry, large);
+        log.insert(log.end(), bytes.begin(), bytes.end());
+        retained.rollback_base = {CommitRollbackBaseKind::kRetainedEmpty, deletion.revision,
+            deletion.commit_time_ms, deletion.schema_version, 0U, {}};
+        retained.certified_prefix = {};
+        unwritten.rollback_base = {};
+        unwritten.certified_prefix = {};
+    }
+
+    Bytes Inventory(std::uint64_t cut = 0U, std::uint64_t floor = 0U) const {
+        const IndexInventoryHeader identity{.table_id = kRecoveryEpoch, .dims = geometry.dims(),
+            .retained_deletion_floor = floor, .generation = cut == 0U ? 1U : 2U};
+        if (cut == 0U) return RecoveryIndexInventory(identity);
+        const std::array entries{IndexInventoryEntry{.coord = large, .committed_bytes = cut}};
+        return RecoveryIndexInventory(identity, entries);
+    }
+};
+
 void RecoveryNativeProofs() {
     Fixture f;
     CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
@@ -603,7 +650,7 @@ void RecoveryNativeProofs() {
     const auto facts = DiscoverMembership(owner);
     assert(facts.members.size() == 2U && facts.members.front().live_frame && facts.undecided.size() == 1U);
     const auto admitted = verify(facts.members.front().expected);
-    assert(admitted.image_anchor == files.member.rollback_base && admitted.wal_prefix == files.member.certified_prefix);
+    assert(admitted.rollback_anchor == files.member.rollback_base && admitted.wal_prefix == files.member.certified_prefix);
     auto header_only = files.member;
     header_only.certified_prefix.bytes = ChunkWalHeaderBytes(header_only.dims);
     header_only.certified_prefix.sha256 = crypto::Sha256Of(std::span(files.wal).first(
@@ -653,17 +700,18 @@ void RecoveryNativeProofs() {
 
     std::filesystem::remove(files.image_path);
     RejectWith("missing rollback image anchor", [&] { (void)verify(files.member); });
+    Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}));
     request = files.member;
     request.rollback_base = {};
     const auto prefix_only = verify(request);
-    assert(!prefix_only.image_anchor && prefix_only.wal_prefix == files.member.certified_prefix);
+    assert(prefix_only.rollback_anchor == CommitRollbackBase{} && prefix_only.wal_prefix == files.member.certified_prefix);
     std::filesystem::remove(files.wal_path);
     RejectWith("missing certified pre-group WAL", [&] { (void)verify(request); });
     files.SaveImage();
     request = files.member;
     request.certified_prefix = {};
     const auto image_only = verify(request);
-    assert(image_only.image_anchor == files.member.rollback_base && !image_only.wal_prefix);
+    assert(image_only.rollback_anchor == files.member.rollback_base && !image_only.wal_prefix);
     f.Sentinel();
 }
 
@@ -681,7 +729,86 @@ void StandaloneRecoveryNativeProofs() {
     Save(files.wal_path, files.wal);
     RejectWith("takes no managed table name", [&] { (void)owner.VerifyRecoveryNativeProofs("alpha", files.member); });
     const auto proofs = owner.VerifyRecoveryNativeProofs({}, files.member);
-    assert(proofs.image_anchor == files.member.rollback_base && proofs.wal_prefix == files.member.certified_prefix);
+    assert(proofs.rollback_anchor == files.member.rollback_base && proofs.wal_prefix == files.member.certified_prefix);
+    std::filesystem::remove(files.image_path);
+    Save(f.root / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}));
+    auto empty = files.member;
+    empty.rollback_base = {};
+    const auto empty_proofs = owner.VerifyRecoveryNativeProofs({}, empty);
+    assert(empty_proofs.rollback_anchor == CommitRollbackBase{} && empty_proofs.wal_prefix == empty.certified_prefix);
+}
+
+void RecoveryEmptyAnchors() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(PrepareRecoveryFixture(f.root, owner)));
+    const EmptyAnchorFiles files(f.root / "tables" / "alpha");
+    const auto verify = [&](const CommitGroupMember& member) { return owner.VerifyRecoveryNativeProofs("alpha", member); };
+    RejectWith("missing rollback coordinate inventory", [&] { (void)verify(files.unwritten); });
+    Save(files.inventory_path, files.Inventory());
+    const auto unwritten = verify(files.unwritten);
+    assert(unwritten.rollback_anchor == CommitRollbackBase{} && !unwritten.wal_prefix);
+    assert(!std::filesystem::exists(files.log_path.parent_path()));
+    RejectWith("missing committed retained-empty rollback anchor", [&] { (void)verify(files.retained); });
+
+    std::filesystem::create_directories(files.log_path.parent_path());
+    const auto selected = files.Inventory(files.log.size());
+    auto damaged_inventory = selected;
+    damaged_inventory.back() ^= 1U;
+    Save(files.inventory_path, damaged_inventory);
+    RejectWith("index inventory checksum mismatch", [&] { (void)verify(files.retained); });
+    Save(files.inventory_path, selected);
+    RejectWith("missing rollback coordinate log", [&] { (void)verify(files.retained); });
+    Save(files.log_path, std::span(files.log).first(files.log.size() - 1U));
+    RejectWith("shorter than its committed boundary", [&] { (void)verify(files.retained); });
+    auto invalid = files.log;
+    invalid.back() ^= 1U;
+    Save(files.log_path, invalid);
+    RejectWith("record checksum mismatch", [&] { (void)verify(files.retained); });
+    auto other = files.deletion;
+    other.coord = kRecoveryCoords[1U];
+    Save(files.log_path, files.header);
+    Append(files.log_path, SerializeChunkIndexRecord(other, files.geometry, files.large));
+    RejectWith("missing committed retained-empty rollback anchor", [&] { (void)verify(files.retained); });
+    assert(verify(files.unwritten).rollback_anchor == CommitRollbackBase{});
+    Save(files.log_path, files.log);
+    const auto retained = verify(files.retained);
+    assert(retained.rollback_anchor == files.retained.rollback_base && !retained.wal_prefix);
+    RejectWith("conflicts with a committed empty boundary", [&] { (void)verify(files.unwritten); });
+    for (auto field : {&CommitRollbackBase::revision, &CommitRollbackBase::commit_time_ms, &CommitRollbackBase::schema_version}) {
+        auto wrong = files.retained;
+        ++(wrong.rollback_base.*field);
+        RejectWith("retained-empty rollback anchor producing identity differs", [&] { (void)verify(wrong); });
+    }
+
+    Save(files.native.wal_path, files.native.wal);
+    auto with_prefix = files.retained;
+    with_prefix.certified_prefix = files.native.member.certified_prefix;
+    const auto both = verify(with_prefix);
+    assert(both.rollback_anchor == files.retained.rollback_base && both.wal_prefix == with_prefix.certified_prefix);
+    files.native.SaveImage();
+    RejectWith("conflicts with a canonical image", [&] { (void)verify(files.retained); });
+    RejectWith("conflicts with a canonical image", [&] { (void)verify(files.unwritten); });
+    std::filesystem::remove(files.native.image_path);
+
+    auto forget = files.deletion;
+    forget.kind = ChunkIndexKind::kForget;
+    const auto record = SerializeChunkIndexRecord(forget, files.geometry, files.large);
+    Append(files.log_path, record);
+    const auto with_forget = LoadFile(files.log_path);
+    assert(verify(files.retained).rollback_anchor == files.retained.rollback_base);
+    assert(LoadFile(files.inventory_path) == selected && LoadFile(files.log_path) == with_forget);
+    Save(files.inventory_path, files.Inventory(with_forget.size()));
+    RejectWith("forget record exceeds the retained deletion floor", [&] { (void)verify(files.retained); });
+    Save(files.inventory_path, files.Inventory(with_forget.size(), forget.revision));
+    RejectWith("missing committed retained-empty rollback anchor", [&] { (void)verify(files.retained); });
+    RejectWith("conflicts with a committed empty boundary", [&] { (void)verify(files.unwritten); });
+
+    Save(files.inventory_path, RecoveryIndexInventory({.table_id = kRecoveryEpoch, .compaction_pending = true,
+        .retained_deletion_floor = 2U, .compaction_through = 2U}));
+    RejectWith("pending coordinate compaction", [&] { (void)verify(files.unwritten); });
+    assert(LoadFile(files.log_path) == with_forget && LoadFile(files.native.wal_path) == files.native.wal);
+    f.Sentinel();
 }
 
 void RecoveryMembership() {
@@ -1054,12 +1181,64 @@ void NativeProofCrashBoundaries(const Path& executable) {
         const auto& member = facts.members.front().expected;
         if (point != NativeProofCrashPoint::kShortCertifiedPrefix) {
             const auto proofs = owner.VerifyRecoveryNativeProofs("alpha", member);
-            assert(proofs.image_anchor == member.rollback_base && proofs.wal_prefix == member.certified_prefix);
+            assert(proofs.rollback_anchor == member.rollback_base && proofs.wal_prefix == member.certified_prefix);
         } else {
             RejectWith("shorter than its certified pre-group prefix", [&] { (void)owner.VerifyRecoveryNativeProofs("alpha", member); });
         }
         assert(LoadFile(files.wal_path) == previous && LoadFile(files.image_path) == files.image);
         assert(LoadFile(journal) == previous_journal && LoadFile(root / kRoot) == previous_owner);
+    }
+}
+
+enum class EmptyAnchorCrashPoint : unsigned { kUnpublishedLog, kSelectedLog, kTornSuffix };
+
+[[noreturn]] void CrashEmptyAnchor(const Path& root, EmptyAnchorCrashPoint point) {
+    ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+    const EmptyAnchorFiles files(root / "tables" / "alpha");
+    EnsureDirectoryPathExists(files.log_path.parent_path(), true);
+    AtomicWrite(files.log_path, files.log, true, true);
+    if (point == EmptyAnchorCrashPoint::kUnpublishedLog) ExitAbruptly(86);
+    AtomicWrite(files.inventory_path, files.Inventory(files.log.size()), true, true);
+    if (point == EmptyAnchorCrashPoint::kSelectedLog) ExitAbruptly(86);
+    auto next = files.deletion;
+    ++next.revision;
+    const auto bytes = SerializeChunkIndexRecord(next, files.geometry, files.large);
+    Append(files.log_path, std::span(bytes).first(bytes.size() - 1U));
+    ExitAbruptly(86);
+}
+
+void EmptyAnchorCrashBoundaries(const Path& executable) {
+    for (const auto point : {EmptyAnchorCrashPoint::kUnpublishedLog, EmptyAnchorCrashPoint::kSelectedLog,
+            EmptyAnchorCrashPoint::kTornSuffix}) {
+        test::ScopedTempDir temporary("chunkdb-group-empty-anchor-crash");
+        const auto root = std::filesystem::canonical(temporary.path());
+        const EmptyAnchorFiles files(root / "tables" / "alpha");
+        {
+            ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+            CommitGroupCoordinator owner(root, kScope, lock, false);
+            Save(root / kRoot, SerializeCommitOwnerRoot(PrepareRecoveryFixture(root, owner)));
+            AtomicWrite(files.inventory_path, files.Inventory(), true, true);
+        }
+        assert(CrashChild(executable, root, static_cast<unsigned>(point), "--empty-anchor-crash") == 86);
+        const auto log = LoadFile(files.log_path);
+        const auto inventory = LoadFile(files.inventory_path);
+        const auto torn_bytes = files.log.size() - files.header.size() - 1U;
+        assert(log.size() == files.log.size() + (point == EmptyAnchorCrashPoint::kTornSuffix ? torn_bytes : 0U));
+        const auto cut = point == EmptyAnchorCrashPoint::kUnpublishedLog ? 0U : files.log.size();
+        assert(inventory == files.Inventory(cut));
+
+        ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+        CommitGroupCoordinator owner(root, kScope, lock, false);
+        const auto verify = [&](const auto& member) { return owner.VerifyRecoveryNativeProofs("alpha", member); };
+        if (point == EmptyAnchorCrashPoint::kUnpublishedLog) {
+            assert(verify(files.unwritten).rollback_anchor == CommitRollbackBase{});
+            RejectWith("missing committed retained-empty rollback anchor", [&] { (void)verify(files.retained); });
+        } else {
+            assert(verify(files.retained).rollback_anchor == files.retained.rollback_base);
+            RejectWith("conflicts with a committed empty boundary", [&] { (void)verify(files.unwritten); });
+        }
+        assert(LoadFile(files.log_path) == log && LoadFile(files.inventory_path) == inventory);
+        assert(!std::filesystem::exists(files.native.image_path) && !std::filesystem::exists(files.native.wal_path));
     }
 }
 }  // namespace
@@ -1070,18 +1249,26 @@ int main(int argc, char** argv) {
         CrashRecoveryInputs(argv[2], static_cast<RecoveryCrashPoint>(std::stoul(argv[3])));
     if (argc == 4 && std::string_view(argv[1]) == "--native-proof-crash")
         CrashNativeProof(argv[2], static_cast<NativeProofCrashPoint>(std::stoul(argv[3])));
+    if (argc == 4 && std::string_view(argv[1]) == "--empty-anchor-crash")
+        CrashEmptyAnchor(argv[2], static_cast<EmptyAnchorCrashPoint>(std::stoul(argv[3])));
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"absent", Absent}, Case{"bootstrap", Bootstrap}, Case{"inactive-generation", InactiveGeneration},
         Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection},
         Case{"recovery-input-binding", RecoveryInputBinding}, Case{"recovery-content-binding", RecoveryInputContentBinding},
         Case{"recovery-scratch-write-failure", RecoveryScratchWriteFailure},
         Case{"recovery-membership", RecoveryMembership}, Case{"recovery-native-proofs", RecoveryNativeProofs},
+        Case{"recovery-empty-anchors", RecoveryEmptyAnchors},
         Case{"standalone-recovery-native-proofs", StandaloneRecoveryNativeProofs}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
         if (std::string_view(argv[2]) == "crash") { CrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
         if (std::string_view(argv[2]) == "recovery-input-crash") { RecoveryInputCrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
-        if (std::string_view(argv[2]) == "native-proof-crash") { NativeProofCrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
+        if (std::string_view(argv[2]) == "native-proof-crash") {
+            const auto executable = std::filesystem::absolute(argv[0]);
+            NativeProofCrashBoundaries(executable);
+            EmptyAnchorCrashBoundaries(executable);
+            return 0;
+        }
         return 2;
     }
     if (argc != 1) return 2;

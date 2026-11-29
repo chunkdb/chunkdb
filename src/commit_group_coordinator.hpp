@@ -89,7 +89,7 @@ class CommitGroupCoordinator {
     [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryMembership(const CommitGroupRecoveryVisitors& visits) const;
 
     // Under the same exclusive quiescence as discovery, verify the selected
-    // changed member's canonical image anchor and any certified WAL prefix.
+    // changed member's canonical rollback anchor and any certified WAL prefix.
     // The caller supplies a managed table name from the native inventory (or
     // an empty name for standalone). The file context must match the epoch.
     // These checks grant no replay or repair rights. The planner must retain

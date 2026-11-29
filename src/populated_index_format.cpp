@@ -212,10 +212,12 @@ ChunkIndexRecord ParseChunkIndexRecord(
     return record;
 }
 
-CheckedChunkIndexLog ReadChunkIndexLog(
+namespace {
+template <bool PointProof>
+CheckedChunkIndexLog ReadIndexLog(
     std::istream& input, std::uint64_t file_bytes, const Geometry& geometry,
     const StoreId& table_id, const LargeChunkCoord& large_coord,
-    std::optional<std::uint64_t> committed_bytes) {
+    std::optional<std::uint64_t> committed_bytes, const ChunkCoord* selected) {
     const auto header_bytes = static_cast<std::size_t>(28U + 8U * geometry.dims());
     const auto record_bytes = static_cast<std::size_t>(36U + 8U * geometry.dims());
     if (file_bytes < header_bytes) throw std::invalid_argument("index log header is truncated");
@@ -242,7 +244,7 @@ CheckedChunkIndexLog ReadChunkIndexLog(
             const auto parsed = ParseChunkIndexRecord(record, geometry, large_coord);
             if (parsed.schema_version > geometry.layout().schema().version)
                 throw std::invalid_argument("index record schema is newer than table schema");
-            AddRecord(&log, parsed);
+            if (!PointProof || parsed.coord == *selected) AddRecord(&log, parsed);
             log.valid_bytes += record_bytes;
             continue;
         }
@@ -262,6 +264,22 @@ CheckedChunkIndexLog ReadChunkIndexLog(
     }
     RequireEnd(input);
     return log;
+}
+}  // namespace
+
+CheckedChunkIndexLog ReadChunkIndexLog(
+    std::istream& input, std::uint64_t file_bytes, const Geometry& geometry,
+    const StoreId& table_id, const LargeChunkCoord& large_coord,
+    std::optional<std::uint64_t> committed_bytes) {
+    return ReadIndexLog<false>(input, file_bytes, geometry, table_id, large_coord, committed_bytes, nullptr);
+}
+
+std::optional<ChunkIndexRecord> ReadChunkIndexEmptyBoundary(std::istream& input, std::uint64_t committed_bytes,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
+    const auto log = ReadIndexLog<true>(input, committed_bytes, geometry, table_id, geometry.ChunkToLarge(coord),
+        committed_bytes, &coord);
+    const auto found = log.empty_boundaries.find(coord);
+    return found == log.empty_boundaries.end() ? std::nullopt : std::optional(found->second);
 }
 
 crypto::Sha256Digest IndexFileDigest(std::istream& input, std::uint64_t file_bytes) {

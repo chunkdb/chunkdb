@@ -129,6 +129,7 @@ A failed write or sync fences that file object; only a fresh object whose scan f
 Read-only views open both handles without write rights and refuse append and sync.
 The recovery journal scan and live membership join each open private scratch on their first indexed entry in the system temporary directory. POSIX unlinks the name before use, and Windows opens the file with delete-on-close. Scratch files are never selected by an owner root. Scratch I/O or validation failure refuses the observation.
 The native rollback proof reader opens the canonical image and WAL relative to a pinned table and large-chunk directory without following redirects. It measures and validates a borrowed stream on the same handle, then rechecks the names, extents and proof digests before returning. The WAL stream exposes only the certified prefix to its parser.
+For an empty anchor the reader rechecks image absence and reads the checked coordinate inventory and the one committed log prefix it selects for the member. It rechecks the inventory's full digest and the log's committed prefix digest on their pinned handles. It retains only the requested coordinate's history and leaves uncommitted bytes untouched.
 Tail truncation is not implemented, so a generation with a tail above the cut cannot be appended to in this build.
 
 ## Canonical INACTIVE root

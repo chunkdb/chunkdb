@@ -32,10 +32,10 @@ struct CommitGroupRecoveryMember {
     bool live_frame = false;
 };
 
-// Native facts for a changed decision member. Presence means the exact source
-// matched at this observation. These facts do not resolve earlier GROUP frames.
+// Native facts for a changed decision member. These facts do not resolve
+// earlier GROUP frames or admit replay over the checked anchor.
 struct CommitGroupRecoveryNativeProofs {
-    std::optional<CommitRollbackBase> image_anchor{};
+    CommitRollbackBase rollback_anchor{};
     std::optional<CommitWalPrefixCertificate> wal_prefix{};
 };
 

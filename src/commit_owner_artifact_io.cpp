@@ -19,6 +19,7 @@
 #include "commit_owner_artifact_identity.hpp"
 #include "commit_group_recovery.hpp"
 #include "commit_group_scratch.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "chunk_store_internal.hpp"
 #include "file_permissions.hpp"
 #include "process_lock.hpp"
@@ -626,10 +627,17 @@ class NativeFileInput final : public std::streambuf {
     }
 
     pos_type seekoff(off_type offset, std::ios_base::seekdir direction, std::ios_base::openmode mode) override {
+        if (direction == std::ios_base::cur && offset == 0 && mode == std::ios_base::in &&
+            offset_ <= static_cast<std::uint64_t>(std::numeric_limits<off_type>::max()))
+            return pos_type(static_cast<off_type>(offset_));
         if (direction != std::ios_base::beg || mode != std::ios_base::in ||
             offset < 0 || static_cast<std::uint64_t>(offset) > extent_) return pos_type(off_type(-1));
         offset_ = static_cast<std::uint64_t>(offset);
         return pos_type(offset);
+    }
+
+    pos_type seekpos(pos_type offset, std::ios_base::openmode mode) override {
+        return seekoff(static_cast<off_type>(offset), std::ios_base::beg, mode);
     }
 
   private:
@@ -656,20 +664,22 @@ void HashNativeThrough(const Native& file, std::uint64_t& at, std::uint64_t end,
     }
 }
 
-[[nodiscard]] crypto::Sha256Digest HashNativeBytes(const Native& file, std::uint64_t extent) {
+[[nodiscard]] crypto::Sha256Digest HashNativePrefix(const Native& file, std::uint64_t bytes) {
     crypto::Sha256 hash;
     std::uint64_t at = 0U;
-    HashNativeThrough(file, at, extent, hash);
-    if (Extent(file) != extent) Damage("owner artifact extent changed during binding");
+    HashNativeThrough(file, at, bytes, hash);
     return hash.Finish();
 }
 
+[[nodiscard]] crypto::Sha256Digest HashNativeBytes(const Native& file, std::uint64_t extent) {
+    const auto digest = HashNativePrefix(file, extent);
+    if (Extent(file) != extent) Damage("owner artifact extent changed during binding");
+    return digest;
+}
+
 void RequireProofBytes(const Native& file, std::uint64_t measured, std::uint64_t bytes, const crypto::Sha256Digest& expected) {
-    crypto::Sha256 hash;
-    std::uint64_t at = 0U;
     if (Extent(file) != measured) Damage("native proof extent changed during admission");
-    HashNativeThrough(file, at, bytes, hash);
-    if (hash.Finish() != expected) Damage("native proof bytes changed during admission");
+    if (HashNativePrefix(file, bytes) != expected) Damage("native proof bytes changed during admission");
     if (Extent(file) != measured) Damage("native proof extent changed during admission");
 }
 
@@ -819,6 +829,47 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
     });
 }
 
+std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, const std::filesystem::path& label,
+    const Native& large, const std::filesystem::path& large_path, const Geometry& geometry, const CommitGroupMember& member) {
+    const auto name = std::string(kChunkIndexFileName);
+    const auto inventory_path = label / name;
+    const auto inventory = OpenChild(table, name, false, false, false, true, inventory_path);
+    if (!inventory) Damage("missing rollback coordinate inventory");
+    const auto inventory_bytes = Extent(inventory);
+    const auto inventory_digest = HashNativeBytes(inventory, inventory_bytes);
+    const auto large_coord = geometry.ChunkToLarge(member.coord);
+    std::optional<IndexInventoryEntry> shard;
+    NativeFileInput inventory_buffer(inventory, inventory_bytes);
+    std::istream inventory_input(&inventory_buffer);
+    inventory_input.exceptions(std::ios_base::badbit);
+    const auto header = ReadIndexInventory(inventory_input, inventory_bytes, geometry, member.table_epoch,
+        [&](const IndexInventoryEntry& entry) { if (entry.coord == large_coord) shard = entry; });
+    if (header.compaction_pending) Damage("pending coordinate compaction needs recovery before rollback proof admission");
+
+    std::optional<ChunkIndexRecord> boundary;
+    if (shard) {
+        if (!large) Damage("missing rollback coordinate log directory");
+        const auto log_path = large_path / name;
+        const auto log = OpenChild(large, name, false, false, false, true, log_path);
+        if (!log) Damage("missing rollback coordinate log");
+        const auto log_bytes = Extent(log);
+        const auto cut = shard->committed_bytes;
+        if (log_bytes < cut) Damage("rollback coordinate log is shorter than its committed boundary");
+        const auto log_digest = HashNativePrefix(log, cut);
+        NativeFileInput buffer(log, cut);
+        std::istream input(&buffer);
+        input.exceptions(std::ios_base::badbit);
+        boundary = ReadChunkIndexEmptyBoundary(input, cut, geometry, member.table_epoch, member.coord);
+        if (boundary && boundary->kind == ChunkIndexKind::kForget && boundary->revision > header.retained_deletion_floor)
+            Damage("rollback coordinate forget record exceeds the retained deletion floor");
+        RequireChildBinding(large, log, name, false, log_path);
+        RequireProofBytes(log, log_bytes, cut, log_digest);
+    }
+    RequireChildBinding(table, inventory, name, false, inventory_path);
+    RequireProofBytes(inventory, inventory_bytes, inventory_bytes, inventory_digest);
+    return boundary;
+}
+
 CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std::filesystem::path& label,
     const CommitOwnerScope& scope, const CommitGroupMember& member) {
     RequireNoPendingMetadataAt(table, label);
@@ -834,17 +885,17 @@ CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std:
     const auto image_path = ChunkDataPath(label, geometry, member.coord);
     const auto large_path = image_path.parent_path();
     const auto large_name = large_path.filename().string();
-    const auto large = OpenChild(table, large_name, true, false, false, false, large_path);
+    const auto large = OpenChild(table, large_name, true, false, false, true, large_path);
     const auto image_name = image_path.filename().string();
     const auto wal_path = ChunkWalPath(label, geometry, member.coord);
     const auto wal_name = wal_path.filename().string();
     const auto& base = member.rollback_base;
     const auto& certificate = member.certified_prefix;
-    CommitGroupRecoveryNativeProofs proofs;
+    CommitGroupRecoveryNativeProofs proofs{.rollback_anchor = base};
 
     Native image;
+    if (large) image = OpenChild(large, image_name, false, false, false, true, image_path);
     if (base.kind == CommitRollbackBaseKind::kImage) {
-        image = OpenChild(large, image_name, false, false, false, true, image_path);
         if (!image) Damage("missing rollback image anchor");
         const auto bytes = Extent(image);
         if (bytes != base.image_bytes) Damage("rollback image anchor extent differs");
@@ -857,12 +908,24 @@ CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std:
         if (checked.revision != base.revision || checked.commit_time_ms != base.commit_time_ms ||
             checked.schema_version != base.schema_version)
             Damage("rollback image anchor producing identity differs");
-        proofs.image_anchor = base;
+    } else {
+        if (image) Damage("empty rollback anchor conflicts with a canonical image");
+        const auto boundary = ReadCommittedEmptyBoundary(table, label, large, large_path, geometry, member);
+        if (base.kind == CommitRollbackBaseKind::kNeverWritten) {
+            if (boundary) Damage("never-written rollback anchor conflicts with a committed empty boundary");
+        } else {
+            if (!boundary || boundary->kind != ChunkIndexKind::kDeleted)
+                Damage("missing committed retained-empty rollback anchor");
+            if (boundary->revision != base.revision || boundary->commit_time_ms != base.commit_time_ms ||
+                boundary->schema_version != base.schema_version)
+                Damage("retained-empty rollback anchor producing identity differs");
+        }
     }
 
     Native wal;
     std::uint64_t wal_bytes = 0U;
     if (certificate.bytes != 0U) {
+        if (!large) Damage("missing certified pre-group WAL");
         wal = OpenChild(large, wal_name, false, false, false, true, wal_path);
         if (!wal) Damage("missing certified pre-group WAL");
         wal_bytes = Extent(wal);
@@ -881,12 +944,16 @@ CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std:
     if (image) {
         RequireChildBinding(large, image, image_name, false, image_path);
         RequireProofBytes(image, base.image_bytes, base.image_bytes, base.image_sha256);
+    } else if (large && OpenChild(large, image_name, false, false, false, true, image_path)) {
+        Damage("canonical image appeared during empty rollback proof admission");
     }
     if (wal) {
         RequireChildBinding(large, wal, wal_name, false, wal_path);
         RequireProofBytes(wal, wal_bytes, certificate.bytes, certificate.sha256);
     }
-    RequireChildBinding(table, large, large_name, true, large_path);
+    if (large) RequireChildBinding(table, large, large_name, true, large_path);
+    else if (OpenChild(table, large_name, true, false, false, true, large_path))
+        Damage("large-chunk path appeared during empty rollback proof admission");
     if (ReadManifestAt(table, label, false) != manifest_bytes) Damage("table manifest changed during proof admission");
     RequireNoPendingMetadataAt(table, label);
     return proofs;
@@ -1428,12 +1495,11 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     if (member.kind != CommitGroupMemberKind::kChanged ||
         (member.dims != 2U && member.dims != 3U) || (member.dims == 2U && member.coord.z != 0))
         Damage("native rollback proof requires a changed member with valid dimensions");
-    if (member.rollback_base.kind != CommitRollbackBaseKind::kImage && member.certified_prefix.bytes == 0U)
-        Damage("member has no image anchor or certified WAL prefix to verify");
     if (member.certified_prefix.bytes > member.wal_before_bytes)
         Damage("certified pre-group WAL prefix exceeds the pre-group boundary");
     if (member.certified_prefix.bytes > std::numeric_limits<std::uint64_t>::max() / 8U)
         Damage("certified pre-group WAL prefix exceeds SHA-256 message limit");
+    (void)EncodeCommitGroupMember(member, 0U);
 
     RequireNoPendingMetadata();
     if (scope.role == CommitOwnerRole::kStandalone) {
