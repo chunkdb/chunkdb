@@ -60,6 +60,7 @@ struct FeedOptions {
     std::function<void()> notify{};
     // A slot watch's partitions of a partitioned slot; empty for every partition.
     std::vector<std::uint16_t> partitions{};
+    bool replication = false;
 };
 
 struct FeedBlockChange {
@@ -103,7 +104,7 @@ inline constexpr std::size_t kMaxFeedMessageBytes = 16384U;
 [[nodiscard]] bool IsValidFeedChannel(std::string_view channel) noexcept;
 
 struct FeedEntry {
-    enum class Kind { kChange, kChunks, kSchema, kResync, kProgress, kEnd };
+    enum class Kind { kChange, kChunks, kSchema, kResync, kProgress, kEnd, kReplication, kCollect, kCompact };
     Kind kind = Kind::kChange;
     FeedPosition position;
     std::uint64_t commit_time_ms = 0;
@@ -147,8 +148,8 @@ class FeedSubscription {
     [[nodiscard]] std::shared_ptr<const FeedEntry> Next(
         std::chrono::milliseconds timeout = std::chrono::milliseconds{0});
     // Keeps a chunk inside any of `areas` in the entries read after the
-    // returned position, which is the last one read; a slot reader cannot.
-    // The reader calls it, between reads.
+    // returned position, which is the last one read. The reader of an
+    // ordinary watch without a slot calls it between reads.
     [[nodiscard]] FeedPosition SetAreas(std::vector<FeedArea> areas);
 
   private:
@@ -165,6 +166,7 @@ class FeedSubscription {
     bool chunks_ = false;
     // A slot watch's live reader, which projects each entry itself.
     bool slot_ = false;
+    bool replication_ = false;
     std::uint64_t reset_ = 0;
     bool invalid_ = false;
     bool ended_ = false;

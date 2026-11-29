@@ -330,6 +330,7 @@ void TestHello() {
         "read_metadata",
         "read_only_transactions",
         "replication_apply",
+        "replication_watch",
         "returning",
         "scan_area",
         "slot_areas",
@@ -363,6 +364,7 @@ void TestHello() {
         "replication_apply",
         "messages",
         "slot_partitions",
+        "replication_watch",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
     const auto features_at = hello.find(kFeaturesKey);

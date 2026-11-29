@@ -465,6 +465,11 @@ std::string CommandEngine::LostCatalogWatchReply(bool user_dropped) {
     return ErrorReply(PermissionDeniedError("MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users"));
 }
 
+std::string CommandEngine::LostReplicationWatchReply(bool user_dropped) {
+    if (user_dropped) return ErrorReply(UserDroppedError());
+    return ErrorReply(PermissionDeniedError("REPLICATION on *"));
+}
+
 std::string CommandEngine::LostUserReply(SessionState& session) const {
     if (!config_.require_auth || !session.greeted) return {};
     // One atomic load while the users are unchanged; after a change, the
@@ -1149,6 +1154,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         {"read_metadata", 2},
         {"read_only_transactions", 12},
         {"replication_apply", 19},
+        {"replication_watch", 22},
         {"returning", 13},
         {"scan_area", 16},
         {"slot_areas", 15},

@@ -489,6 +489,7 @@ if(CHUNKDB_BUILD_TESTS)
         feed_archive_base
         feed_chunk_model
         feed_chunk_protocol
+        feed_replication
         ordinary_write_failure
         populated_index_format
         read_only_index_refresh
@@ -1426,6 +1427,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_feed_completed_prefix_reader_test
         chunkdb_feed_lifecycle_test
         chunkdb_feed_order_test
+        chunkdb_feed_replication_test
         chunkdb_feed_slot_records_test
         chunkdb_feed_slots_crash_test
         chunkdb_feed_slots_durability_test
@@ -1687,6 +1689,7 @@ if(CHUNKDB_BUILD_TESTS)
         secondary_index
         expiry
         wal_archive
+        feed_replication
     )
     if(WIN32)
         add_test(

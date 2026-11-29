@@ -40,7 +40,7 @@ So the two maps account for about 220 ns of the 423 ns a read gains across many 
 
 ## Schema evolution
 
-The version-4 manifest stores current columns and the history needed to rebuild previous schemas.
+The CKMF version 5 table manifest stores current columns and the history needed to rebuild previous schemas.
 Images and WAL frames identify their schema version; loading translates values by stable column ids and recorded conversions.
 New columns receive their default, null, or zero/empty value as their flags require during translation; dropped columns disappear and renames preserve identity.
 ADD of a required column needs a default for existing blocks.

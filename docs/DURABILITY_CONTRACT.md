@@ -23,8 +23,9 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
 | RESTORE TABLE, `chunkdb_restore --table` | The restored table is durable and complete under its name, or nothing is published. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
-| ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably; after a crash it has one of the two names. |
+| ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably. After a crash it has one of the two names, with the grants on that name. |
 | `chunkdb_admin quarantine` | The chunk's files and their record are synced in the quarantine entry before the WAL, then the image, leave the table; a crash leaves the chunk whole, without its WAL, or gone, and a rerun finishes. |
+| DROP TABLE | The table and the grants on its name are gone durably. After a crash either both remain or neither does. |
 
 The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
@@ -92,6 +93,11 @@ A failed rollback also requires that recovery before durability-changing operati
 Named migrations use one durable decision containing the metadata changes and completion record for the whole unit.
 A crash before the decision leaves no applied steps or listing for that unit. Writer recovery finishes a surviving decision before serving commands.
 SHOW MIGRATIONS snapshots the caller's rights and reads the completed ledger under the same catalog lock. It fails if migration recovery is required. After an unknown migration outcome, restart the writer and retry the same name and text. The retry returns `skipped` if the unit was already recorded and preserves its `applied` history.
+
+Outside MIGRATE, DROP TABLE and RENAME TO journal any grant changes before the directory move that commits them.
+Writer recovery writes the grants when the move happened and removes the journal when the table stayed in place.
+When grants change, a failure after the move or a failure to remove the journal after a refused move causes the catalog to refuse commands until a writer restart resolves the journal.
+
 Checkpoint or collection failures do not silently weaken synced durability.
 
 A required sync can fail after the kernel has cleared dirty pages. A subsequent sync may succeed even though the failed writeback never reached storage.
@@ -156,6 +162,14 @@ SWAP TABLES stops at its first failed barrier before exchanging the names and re
 
 Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the table option `max_disk_bytes` to bound one table; see [Server flags](SERVER_FLAGS.md#disk-space).
 
+## Replication watch
+
+WATCH REPLICATION delivers commits at the live completed frontier, with the same durability as the producing operation.
+Collection and compaction pushes follow publication of their coordinate-index decisions and have separate live revisions for resuming with AFTER.
+If a published maintenance decision cannot be assigned a replication entry, replication history requires a resync. The durable decision and the ordinary feed and slot frontier keep their existing guarantees.
+Replication history is in memory. When the requested position has left the live ring or predates capture, the watch sends `resync` and the mirror must be rebuilt from a copy.
+Durable slot delivery applies to ordinary watches. Each server provides its own durability guarantees. APPLY acknowledges a commit after making it durable on the follower.
+
 ## Platforms and scope
 
 - Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
@@ -164,7 +178,6 @@ Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the tabl
 - Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
 - On Linux and macOS, SWAP TABLES requires an atomic directory exchange and syncs `tables/` before acknowledging success.
 - On Windows, SWAP TABLES requires the exclusive writer lock. It syncs a guard record before moving either table, syncs the completed moves, then removes the record and syncs its removal before acknowledging success.
-- Replication and durability across machines are unavailable.
 
 On Windows, a crash before guard publication leaves both names as they were. A guard that survives a crash tells the next writer to finish the swap by table identity before it opens any tables.
 An error before publication or a failed first move whose guard was durably removed leaves the tables under their old names. A failure that leaves the outcome unresolved fences both names. RECOVER TABLE on either name finishes a retained guard and opens that name. Restarting opens both.
