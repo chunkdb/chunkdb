@@ -1,17 +1,14 @@
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -333,58 +330,23 @@ void ChunkStore::AppendTxnFrameLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     const std::vector<std::uint8_t>& bytes,
-    bool new_wal) {
-    if (chunk->wal_path.empty()) {
-        chunk->wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
-    }
+    bool new_wal,
+    bool& artifact_touched) {
+    // The rollback boundary initialized the path and flushed any older batch.
     const auto& wal_path = chunk->wal_path;
-    const auto parent = wal_path.parent_path();
+    std::filesystem::path wal_parent;
+    std::span<const std::uint8_t> header;
     if (new_wal) {
-        EnsureWalParentDirectoryCached(parent, /*force_refresh=*/false, /*durable_sync=*/true);
+        wal_parent = wal_path.parent_path();
+        EnsureWalParentDirectoryCached(wal_parent, /*force_refresh=*/false, /*durable_sync=*/true);
+        header = std::span<const std::uint8_t>(bytes).first(ChunkWalHeaderBytes(geometry_.dims()));
     }
-    WalAppendStream out(wal_path, std::ios::binary | std::ios::app);
-    if (!out.is_open() && new_wal) {
-        // The directory may have been removed since it was prepared.
-        InvalidateWalParentDirectoryCache(parent);
-        EnsureWalParentDirectoryCached(parent, /*force_refresh=*/true, /*durable_sync=*/true);
-        out.clear();
-        out.open(wal_path, std::ios::binary | std::ios::app);
-    }
-    if (!out.is_open()) {
-        throw BuildWalOpenError(wal_path, out.error());
-    }
-    // A full file system: half of the frame reaches the file, then the write
-    // fails with ENOSPC.
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_APPEND_ENOSPC_ONCE")) {
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size() / 2U));
-        out.flush();
-        throw std::system_error(ENOSPC, std::generic_category(),
-            "injected ENOSPC while appending a transaction frame to WAL " + wal_path.string());
-    }
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    out.flush();
-    if (!out.good()) {
-        throw std::system_error(out.error(), std::generic_category(),
-            "failed to append a transaction frame to WAL " + wal_path.string());
-    }
-    out.close();
-    int close_error = out.error();
-    if constexpr (kFailpointsCompiled) {
-        if (close_error == 0 && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_APPEND_CLOSE_ENOSPC_ONCE")) {
-            close_error = ENOSPC;
-        }
-    }
-    if (close_error != 0) {
-        throw std::system_error(close_error, std::generic_category(),
-            "failed to close WAL " + wal_path.string() + " after a transaction frame");
-    }
-    SyncFilePath(wal_path);
-    if (new_wal) {
-        // The large-chunk directory's own entry was synced when it was
-        // prepared just above, or by an earlier preparation of this store.
-        SyncDirectoryPath(parent);
-        chunk->wal_header_written = true;
-    }
+    constexpr auto kind = WalAppendKind::kTransaction;
+    WalAppendStream stream;
+    OpenWalAppendFile(chunk_coord, stream, wal_path, new_wal, kind, artifact_touched, header);
+    AppendWalRecords(stream, wal_path, bytes, kind);
+    SyncWalAppend(wal_path, new_wal ? &wal_parent : nullptr);
+    if (new_wal) chunk->wal_header_written = true;
 }
 
 std::uint64_t ChunkStore::CommitTransaction(
@@ -404,7 +366,9 @@ std::uint64_t ChunkStore::CommitTransactionWithReads(
 }
 
 std::unique_lock<std::mutex> ChunkStore::LockReplicationApply() {
-    return std::unique_lock<std::mutex>(replication_apply_mutex_);
+    std::unique_lock lock(replication_apply_mutex_);
+    ThrowIfDurabilityPoisoned();
+    return lock;
 }
 
 bool ChunkStore::ApplyReplicatedCommit(
@@ -413,6 +377,7 @@ bool ChunkStore::ApplyReplicatedCommit(
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     RequireFeature(features_, *FindFeature("feed_slots"));
     if (revision == 0U) throw std::invalid_argument("the push's revision is out of range");
+    ThrowIfDurabilityPoisoned();
     if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     if (writes.empty()) return ApplyReplicatedProgress(revision);
     auto snapshot = BeginTxnSnapshot(std::chrono::hours(24));
@@ -425,8 +390,8 @@ bool ChunkStore::ApplyReplicatedProgress(std::uint64_t revision) {
     if (!follower_base_) throw std::logic_error("APPLY into a table that is not a follower");
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     RequireFeature(features_, *FindFeature("feed_slots"));
-    if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     ThrowIfDurabilityPoisoned();
+    if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     ReserveReplicatedRevision(revision);
     version_clock_.store(revision + 1U, std::memory_order_seq_cst);
     return true;
@@ -846,15 +811,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     for (std::size_t i = 0; i < changes.size(); ++i) {
         auto& change = changes[i];
         const auto& chunk = change.target->chunk;
-        try {
-            // Without a stream from the shared pool, which may be full of
-            // streams of chunks this commit holds.
-            MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
-        } catch (const WriteOutcomeUnknownError& error) {
-            // About the batch's own writes; the transaction has not touched
-            // the WAL yet.
-            throw std::runtime_error(std::string("the transaction was not applied: ") + error.what());
-        }
+        // The shared pool may be full of streams of chunks this commit holds.
+        MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
         // The commit appends through a stream of its own, and the pool gets
         // the slot back.
         CloseWalAppendStream(chunk);
@@ -948,12 +906,13 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     try {
         EnsureDirectoryPathExists(intent_dir, /*durable_sync=*/true);
         AtomicWrite(intent_path, rollback_record, /*fsync_file=*/true, /*fsync_directory=*/true, &intent_visible);
-    } catch (...) {
+    } catch (const std::exception&) {
         bool cleaned = true;
-        if (intent_visible && !durability_poisoned_.load(std::memory_order_acquire)) {
+        if (intent_visible) {
             // Published but not synced: no WAL changed yet, so the intent
             // just has to go, durably, before any of them takes a write.
             try {
+                ThrowIfDurabilityPoisoned();
                 std::error_code remove_ec;
                 if (!std::filesystem::remove(intent_path, remove_ec) || remove_ec) {
                     throw std::runtime_error("failed to remove " + intent_path.string());
@@ -964,6 +923,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 for (const auto& change : changes) {
                     change.target->chunk->wal_repair_failed = true;
                 }
+                durability_poisoned_.store(true, std::memory_order_release);
                 PoisonDurability(
                     "a transaction intent was published but neither synced nor removed: " +
                     std::string(cleanup_error.what()));
@@ -1000,8 +960,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 break;
             }
             auto& change = changes[i];
-            change.append_started = true;
-            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.bytes, change.new_wal);
+            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.bytes, change.new_wal,
+                change.append_started);
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
         CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
@@ -1150,6 +1110,12 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         block_stage.reset();
     }
     coordinate_index_->PublishStatsDelta(stats_delta);
+    if (!commit_durable) {
+        // A writer waiting on one of these chunks may have passed the table
+        // check. Recovery may still cut its WAL back to the rollback intent.
+        for (const auto& change : changes) change.target->chunk->wal_repair_failed = true;
+        durability_poisoned_.store(true, std::memory_order_release);
+    }
     feed->Commit();
     locks.Release();
     txn_history_->PauseForTests(TxnPausePoint::kBeforePostCommitOutcome);
@@ -1168,10 +1134,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     };
 
     if (!commit_durable) {
-        // The commit form is visible but its directory entry may not be
-        // durable: a crash may keep or drop the transaction. Fail closed
-        // first, with a reason that cannot fail to build, then name it.
-        PoisonDurability(std::string());
+        // The fence is already in force. Record the reason and report the
+        // uncertain outcome of the visible commit record.
         try {
             PoisonDurability(
                 "transaction commit record " + intent_path.string() +

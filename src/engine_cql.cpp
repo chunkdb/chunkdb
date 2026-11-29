@@ -1203,6 +1203,9 @@ void RequireLocalWrites(const ChunkStore& store, std::string_view table, std::st
     const Geometry& geometry = store.geometry();
     const auto push = ReadReplicationPush(value, geometry.dims(), name);
     const auto apply = store.LockReplicationApply();
+    if (const auto fence = catalog.Fence(name)) {
+        throw TableFencedError("follower '" + name + "' is fenced; run RECOVER TABLE or restart");
+    }
     if (const auto completed = store.CompletedRevision(); completed && push.revision <= *completed) return ApplyReply(false);
     catalog.RequireDiskRoom(table.get());
     if (push.kind == ReplicationPushKind::kProgress) return ApplyReply(store.ApplyReplicatedProgress(push.revision));

@@ -110,7 +110,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     std::filesystem::path rollback_intent_path;
     try {
         rollback_intent_path =
-            WriteConditionalRollbackIntent(chunk_coord, committed_wal_size);
+            WriteConditionalRollbackIntent(chunk_coord, *chunk, committed_wal_size);
     } catch (...) {
         snapshot_write.Finish();
         throw;
@@ -158,7 +158,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // One mutation, whatever its record count.
         chunk->pending_wal_flush_updates += 1;
         if (sync_required || chunk->pending_wal_flush_updates >= wal_group_commit_updates_) {
-            FlushWalBatch(chunk_coord, chunk, sync_required);
+            FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kConditional);
         }
 
         chunk->pending_updates += 1;
@@ -178,7 +178,11 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // the WAL whether the committed marker or its later unlink survives.
         commit_record_durable = PublishConditionalCommitIntent(
             rollback_intent_path, committed_wal_size);
-    } catch (...) {
+        if (!commit_record_durable && durability_poisoned_.load(std::memory_order_acquire)) {
+            // Recovery may still find the rollback form of this intent.
+            chunk->wal_repair_failed = true;
+        }
+    } catch (const std::exception& error) {
         // CKRB still owns the prior boundary, so fully roll back memory and
         // the WAL tail. If local repair cannot finish, startup repeats the
         // repair before replay and the live store is poisoned.
@@ -230,6 +234,17 @@ bool ChunkStore::ApplyFullChunkStateLocked(
                 // The store is fail-closed already; only the reason or the
                 // log line is missing.
             }
+        }
+        if (const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error);
+            outcome != nullptr && outcome->stage() == "wal_append_repair") {
+            // Local repair removed the tail, or the durable rollback intent
+            // still owns it. Either way recovery cannot apply this write.
+            chunk->wal_repair_failed = true;
+            PoisonDurability(std::string());
+            snapshot_write.Finish();
+            throw std::runtime_error(
+                "the conditional write was rejected after WAL append repair failed; "
+                "reopen the store with RECOVER TABLE or a restart");
         }
         snapshot_write.Finish();
         throw;

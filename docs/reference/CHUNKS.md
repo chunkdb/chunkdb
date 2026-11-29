@@ -163,6 +163,8 @@ edit:
 | INVALID_ARGUMENT | Encoded scan rows exceed the scan reply byte limit. | Request fewer rows or read chunk forms individually with GET CHUNK. |
 | OUT_OF_RANGE reason=area_entry_too_large | One chunk cannot fit the response limit. | Read it with GET CHUNK or fewer COLUMNS; continue AFTER it. |
 | RESYNC_REQUIRED reason=history_lost | SINCE is below the retained-deletion floor. | Rebuild the consumer's state and resume at an admitted position. |
+| DISK_FULL reason=disk_full | The filesystem ran out of space during the request, including a WAL write or close during eviction that could be rolled back. | Free space before retrying. |
+| INTERNAL | A conditional write is rejected if a boundary sync or WAL repair fails. | If SHOW STATUS reports a fence, run RECOVER TABLE or restart the writer before retrying. |
 
 ## Notes
 
@@ -179,6 +181,7 @@ Reading an unwritten chunk leaves it unwritten.
 
 Plain area reads and scan pages do not share a snapshot.
 Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one table.
+Reads on a fenced table can still load a cold chunk if the cache can make room. Eviction leaves dirty batches and unresolved WALs in memory until orderly close or recovery.
 
 ## Edit several blocks in one chunk
 

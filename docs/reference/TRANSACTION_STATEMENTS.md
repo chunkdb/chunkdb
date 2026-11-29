@@ -92,6 +92,7 @@ The first staged write selects the only table the transaction can write.
 | CONFLICT reason=snapshot_busy | The table was busy or its revision advanced during capture. | ROLLBACK, then retry from BEGIN. |
 | INVALID_ARGUMENT | You try to write to a second table. | Stage writes in one table per transaction. |
 | INVALID_ARGUMENT | Snapshot bookkeeping exceeds the per-transaction or server-wide byte limit. | Check the configured limits or try again when there is capacity. |
+| OUTCOME_UNKNOWN stage=transaction_commit_sync | COMMIT made its decision visible and could not confirm its durability. The table refuses later writes, including writers waiting on changed chunks. | Run RECOVER TABLE or restart the writer, then check whether the transaction applied before retrying. |
 
 ## Notes
 

@@ -499,6 +499,7 @@ SLOT_BUSY identifies an attached requested partition or a takeover in progress. 
 `DISK_FULL reason=min_free_disk` refuses a request before it changes anything and reports `available` and `limit` when free space is below `--min-free-disk-bytes`.
 `DISK_FULL reason=max_disk_bytes` also leaves the request unapplied and reports `table`, `used` and `limit` when the table's files reach its option.
 `DISK_FULL reason=disk_full` means the file system reported no space and leaves ordinary block and chunk writes and transaction commits unapplied ([durability](DURABILITY_CONTRACT.md#disk-full)).
+This also covers a WAL write or close during eviction when the WAL can be cut back successfully. The request that triggered eviction stops before applying a mutation.
 A catalog change can report `reason=disk_full` after publication, such as when a rename completes but its directory sync fails, so inspect the catalog state before retrying.
 `reason=schema_filter` identifies a lost stable-ID projection; `reason=retention_limit` identifies retained-history overflow.
 SHOW SLOTS adds `lost_reason` (null while healthy), a `filters` map, and `owner` (shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner).
@@ -519,9 +520,13 @@ OUTCOME_UNKNOWN includes `stage` and requires writer recovery before retrying ([
 An unknown barrier outcome during FLUSH WAL, SWAP TABLES or ALTER TABLE ... RENAME TO includes the affected `table`.
 A failed barrier sync reports `stage=barrier_sync`. A failed WAL append repair reports `stage=wal_append_repair`.
 FLUSH WAL waits for all serving tables' barriers and reports an unknown outcome if any occurred, otherwise it reports the first definite error.
+A table fenced by an overlapping rollback-boundary sync failure cannot complete a FLUSH WAL barrier or advance its slot frontier.
 SWAP TABLES stops at its first failed barrier.
 SHOW STATUS and DESCRIBE expose the fence, and RECOVER TABLE or a writer restart runs recovery before another barrier can succeed.
 INTERNAL reports other operational failures without exposing internal diagnostics.
+If WAL repair or a required sync for earlier acknowledgements fails while establishing a rollback boundary, the pending conditional write or COMMIT reports INTERNAL and applies nothing. The table requires recovery.
+A conditional write whose WAL append repair fails under a rollback intent also reports INTERNAL and is rolled back locally or during recovery.
+APPLY answers INTERNAL while the follower is fenced, including after a snapshot generation publication fails and the push's revision is already visible.
 
 ```text
 -ERR SCHEMA_MISMATCH current=2 actual=1 table=world reason=schema_mismatch the chunk was encoded for schema version 1; use DESCRIBE world and encode the chunk again with the current columns
