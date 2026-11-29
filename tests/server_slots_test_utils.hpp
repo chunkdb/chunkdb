@@ -406,14 +406,15 @@ class Harness {
             std::chrono::milliseconds io_timeout = 0ms, std::shared_ptr<AuditLog> audit = {}, std::size_t max_watches = 64U)
         : tls(use_tls), auth(use_auth) {
         test::FeedPhaseWatchdog::Phase("harness: constructor");
-        auto config = feed_test::Config(std::filesystem::canonical(directory.path()));
+        auto& config = catalog_config_;
+        config = feed_test::Config(std::filesystem::canonical(directory.path()));
         config.slot_max_bytes = max_bytes;
         config.feed_buffer_bytes = feed_bytes;
         config.slot_sync_interval = sync;
         config.default_options.wal_group_commit_updates = 1000;
         catalog = std::make_shared<TableCatalog>(config);
         (void)feed_test::CreateDefault(*catalog);
-        EngineConfig engine_config;
+        auto& engine_config = engine_config_;
         engine_config.require_auth = auth;
         engine_config.backup_dir = std::move(backup_dir);
         engine_config.audit = std::move(audit);
@@ -446,10 +447,17 @@ class Harness {
     }
     // Another process may have bound the old port since Stop; no caller needs
     // the same port, so the server restarts on one the system picks again.
-    void Restart() {
+    void Restart(bool reopen_writer = false) {
         test::FeedPhaseWatchdog::Phase("harness: restart Stop"); server_->Stop();
         test::FeedPhaseWatchdog::Phase("harness: restart join"); thread_.join();
         { std::lock_guard lock(error_mutex_); if (error_) std::rethrow_exception(error_); }
+        if (reopen_writer) {
+            server_.reset();
+            engine_.reset();
+            catalog.reset();
+            catalog = std::make_shared<TableCatalog>(catalog_config_);
+            engine_ = std::make_shared<CommandEngine>(engine_config_, catalog);
+        }
         server_ = std::make_unique<ChunkServer>(server_config_, engine_);
         Start();
     }
@@ -493,6 +501,8 @@ class Harness {
             throw;
         }
     }
+    CatalogConfig catalog_config_{};
+    EngineConfig engine_config_{};
     std::shared_ptr<CommandEngine> engine_;
     ServerConfig server_config_;
     std::unique_ptr<ChunkServer> server_;
@@ -534,6 +544,16 @@ inline Reply ChangeFrom(Client& client, Reply reply) {
     return reply;
 }
 inline Reply NextChange(Client& client) { return ChangeFrom(client, client.Read()); }
+inline Reply NextMessageChange(Client& client) {
+    auto reply = client.Read();
+    if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
+    if (reply.type != '>' || reply.items.size() != 11U || reply.items[0].value != "change")
+        throw std::runtime_error("expected a change carrying a message, got " +
+            (reply.items.empty() ? reply.value : reply.items[0].value));
+    assert(reply.items[10].type == '*' && reply.items[10].items.size() == 1U);
+    assert(reply.items[10].items[0].type == '*' && reply.items[10].items[0].items.size() == 2U);
+    return reply;
+}
 // A watch that idles for its progress interval receives a progress push, so a
 // fixture with a short interval can read progress before a change on a slow host.
 inline Reply NextChangeAfterProgress(Client& client) {

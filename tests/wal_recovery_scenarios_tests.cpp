@@ -78,13 +78,6 @@ std::string ReadBytes(const std::filesystem::path& path) {
     return out;
 }
 
-// ---- v4 frame builders -----------------------------------------------------
-//
-// The production writer only ever emits well-formed frames, so the format-v2
-// replay guards (frame header CRC, record CRC over byte_offset || data_size ||
-// body, frame trailer CRC, torn-frame handling, and the legacy record stream)
-// are exercised against hand-built byte streams.
-
 void SetEnvVar(const char* key, const char* value) {
 #ifdef _WIN32
     const int rc = _putenv_s(key, value);
@@ -929,6 +922,17 @@ int main() {
         assert(replay.tail_truncated_or_corrupt);
         assert(replay.stop_reason == "frame_magic_mismatch");
         assert(replay.applied_frames == 0U);
+        assert(!replay.stopped_at_crash_tail);
+        WriteBytes(wal_path, duplicated);
+        bool refused = false;
+        try {
+            chunkdb::ChunkStore store(config);
+            (void)store.GetBlockBits(0, 0);
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("damaged before its end (frame_magic_mismatch") !=
+                std::string_view::npos;
+        }
+        assert(refused && ReadBytes(wal_path) == duplicated);
 
         std::filesystem::remove_all(data_dir);
     }

@@ -929,6 +929,7 @@ void TestVerifyStandaloneOwner(const std::string& verify) {
     std::string output;
     assert(Run(verify, args, log, &output) == 0);
     assert(Contains(output, "commit_groups") && Contains(output, " errors=0"));
+    assert(Contains(output, "messages,slot_partitions"));
 
     const auto index_path = data_dir / "chunkdb.index";
     auto index = ReadBytes(index_path);
@@ -1143,7 +1144,13 @@ void TestNamedFeatureRegistry() {
             feature.incompat != chunkdb::kFeatureWalArchive && feature.incompat != chunkdb::kFeatureWalArchiveTime));
     }
     assert(!chunkdb::FindFeature("unknown"));
+    const auto* archive = chunkdb::FindFeature("wal_archive");
+    assert(archive && archive->incompat == chunkdb::kFeatureWalArchive);
+    const auto* archive_time = chunkdb::FindFeature("wal_archive_time");
+    assert(archive_time && archive_time->incompat == chunkdb::kFeatureWalArchiveTime && !archive_time->enabled_by_default);
     assert(bits == chunkdb::kKnownFeatures.incompat);
+    assert((chunkdb::kKnownFeatures.incompat & chunkdb::kFeatureWalArchive) != 0U);
+    assert(chunkdb::kDefaultFeatures.incompat == (bits & ~(chunkdb::kFeatureWalArchive | chunkdb::kFeatureWalArchiveTime)));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
     assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);

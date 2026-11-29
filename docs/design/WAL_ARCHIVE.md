@@ -1,7 +1,8 @@
-# WAL archive, streamed backup and point-in-time restore: design
+# WAL archive and point-in-time restore: design
 
 A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound (#149).
 `chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal. `--until-revision` restores one table through a chosen revision. `--until-time` restores a catalog or one table through a chosen WAL commit time.
+See [Backup scope](#backup-scope) for the role of streamed backups.
 The [backup design](BACKUP_DESIGN.md) defines cuts, pins and publication; [Feed slots and archives](../STORAGE_FORMAT.md#feed-slots-and-archives) defines segments and base descriptors.
 
 ## Terms
@@ -31,13 +32,12 @@ One archiver thread serves the server and runs a pass at start, every `--archive
 6. Stage the table manifest when its bytes differ from the last staged one.
 
 A checkpoint deferred by a running backup leaves the table without a seal point in this pass; its staged files still ship.
-The catalog part of a record (names, epochs, manifests, users file, migrations ledger) is captured and timestamped under the backup metadata gate. The seal's capture timestamp advances past its predecessor and any assigned attempt even when the wall clock moves backwards.
+Capture samples names, epochs, manifests, users, the migrations ledger and the catalog timestamp under the backup metadata gate and catalog operations mutex. This keeps table DDL and grant changes on one side of the same decision. Capture releases both locks before staging the bytes. The seal's capture timestamp advances past its predecessor and any assigned attempt even when the wall clock moves backwards.
 An unavailable table lease records `busy`; a catalog or store fence records `fenced` with its reason; either state lets the other tables seal normally.
 An unsealed, busy or fenced table carries its last published seal revision, time bound and matching manifest when available.
 A busy table that has never had a captured manifest appears with no manifest or position.
 If a table's manifest changes between capture and sealing, or a backup defers its checkpoint, it is unsealed for this pass.
 A catalog-wide pending migration decision blocks the complete capture until startup recovers it.
-Capture samples names, manifests, users, the migrations ledger and the catalog timestamp under the backup metadata gate and catalog operations mutex. This keeps table DDL and grant changes on one side of the same decision. Capture releases both locks before staging the sampled bytes.
 The lease is released before shipping, so a slow archive never delays DDL; staged links survive DROP TABLE.
 
 ## Shipping and seal records
@@ -81,6 +81,8 @@ The restore reads the archive from a local path; with `--archive-command`, fetch
 Restore reports and omits a busy, fenced or otherwise unsealed table because the selected seal cannot certify its state at that cut; the message gives its last position when known and the fence reason when present.
 Healthy tables still restore normally, and `chunkdb_verify --archive <path>` checks the stored records and referenced file inventory.
 
+### Selection by revision or commit time
+
 `--until-revision n` selects the sole table in the backup or takes its name there from `--table`. It follows the backed-up epoch through renames and restores only that table into a new catalog. The inclusive range runs from the backup cut to the highest compatible `sealed` entry. Reserved revisions without a frame still denote a prefix. A busy or fenced entry adds no coverage. A drop or epoch replacement ends coverage. A higher deletion floor ends coverage for a pre-compaction backup, and a follower's first decreasing sealed revision ends coverage for the earlier anchor. Earlier compatible seals still certify their cuts. Take a fresh backup to resume roll-forward after either boundary. R is the first compatible seal that certifies n. Its table name, manifest, users and ledger determine the restored catalog.
 
 Revision restore verifies the ordered records from the exact backup anchor to the newest seal of that chain before selecting R. It verifies the selected epoch's listed files through R, including segments that overhang the requested cut. It verifies each pinned image against its descriptor, then reconstructs the archived state from that image, a retained-empty base or a never-written base. The join compares revision, WAL commit time, presence, values and chunk columns under the selected schema. This permits checkpoints re-encoded at the same revision after a schema change. At later joins restore checks the next descriptor base against the previous segment's result. All needed chunk chains are checked before appending archived frames. The append checks the source files again and takes whole frames. All members of a table transaction share the same revision. GROUP frames require directory admission and are refused while the restore path admits only INACTIVE commit owners.
@@ -105,9 +107,9 @@ For each selected table, choose the first such certifying seal, then stop immedi
 
 Transactions within a table have one revision and commit timestamp across their WAL frames and therefore stay whole. Followers lack a certified time bound because the archive does not receive a primary clock watermark. When cross-table groups are admitted to archive restore, their shared decision must lower the per-table cuts together if any participant lies beyond its cut.
 
-## BACKUP STREAM
+## Backup scope
 
-BACKUP STREAM sends a full backup as a container, which ordinary offline restore accepts.
+BACKUP STREAM sends the full catalog in a single container, which ordinary offline restore accepts. Selecting tables with a TABLES clause is a proposal.
 See the [backup stream protocol](../PROTOCOL.md#backup-stream) and [backup instructions](../BACKUP.md#download-a-backup).
 Archive roll-forward takes a BACKUP TO directory.
 
@@ -125,7 +127,6 @@ Archive roll-forward takes a BACKUP TO directory.
 ## Checks
 
 Crash tests stop the archiver at each point above, including between shipping the record and replacing `chain`, and check that a restart ships again, the chain has no fork and the archive still restores.
-A restore test writes, backs up, then writes with ALTER, collection, transactions, CREATE and DROP TABLE, and compares a restore at each seal point and at chosen times with the acknowledged state.
+A restore test writes, backs up, then writes with ALTER, collection, transactions, CREATE and DROP TABLE, and compares a restore at a selected seal with the acknowledged state. Revision and time tests compare the restored state with the acknowledged writes at chosen cuts.
 Damage tests remove a listed segment, break a chunk chain, restart without archiving, fork a chain, and start the archive after the backup.
-Stream tests cover rights, BUSY, TABLES, disconnect, CANCEL, a statement during the stream and a receiver that restores.
 The archive is off by default; a bench scenario with `--archive-dir` measures writes with archiving on.

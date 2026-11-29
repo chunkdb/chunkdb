@@ -17,6 +17,7 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/wal_archive.hpp"
 #include "crypto.hpp"
+#include "feed_slot_records.hpp"
 
 namespace chunkdb {
 
@@ -126,12 +127,6 @@ struct WalArchiveRevisionSeal {
 // `positions` contains only sealed positions for the backed-up epoch, in chain order.
 [[nodiscard]] WalArchiveRevisionSeal SelectWalArchiveRevision(std::span<const WalArchiveRevisionSeal> positions,
     std::string_view table, std::uint64_t backup_revision, std::uint64_t requested_revision, std::uint64_t backup_floor = 0U);
-struct WalArchiveSegmentName {
-    ChunkCoord coord{};
-    std::uint64_t first = 0U;
-    std::uint64_t last = 0U;
-};
-[[nodiscard]] std::optional<WalArchiveSegmentName> ParseWalArchiveSegmentName(std::string_view name, std::uint8_t dims);
 // The last revision of a sealed segment name `C_<coordinates>.<first>-<last>.wal`.
 [[nodiscard]] std::optional<std::uint64_t> WalArchiveSegmentLast(std::string_view name);
 // Also refuses an archive directory that contains the data directory or lies in it.

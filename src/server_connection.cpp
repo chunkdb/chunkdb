@@ -5,10 +5,22 @@
 #include "server_idle.hpp"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 
 namespace chunkdb {
 using namespace server_detail;
+
+namespace {
+// Looking ahead is safe only for work that does not wait on storage or a
+// transaction. Check only the complete, frame-free spelling at the cursor.
+bool BufferedPing(const PendingLineBuffer& pending, std::size_t max_line_bytes) {
+    const auto input = std::string_view(pending.bytes).substr(pending.cursor);
+    if (input.size() < 5U || !Protocol::CommandEquals(input.substr(0, 4U), "PING")) return false;
+    return (max_line_bytes >= 5U && input[4] == '\n') ||
+        (max_line_bytes >= 6U && input.substr(4U, 2U) == "\r\n");
+}
+}
 
 bool ChunkServer::HandleClient(
 #ifdef _WIN32
@@ -23,6 +35,11 @@ bool ChunkServer::HandleClient(
     const auto io = IdleIoHandle();
     if (!io) return false;
     auto& session = connection->session;
+    // Authentication can wait in user admission or on a rights snapshot.
+    // Slow-statement logging and deadline registration can also wait. Drain
+    // the previous reply before admitting another command in those modes.
+    const bool gather = !engine_->config_.require_auth && engine_->config_.slow_statement_ms == 0U &&
+        session.hello_options.statement_timeout_ms.value_or(config_.statement_timeout_ms) == 0U;
     // A connection handed back is the I/O thread's to dispatch: return what
     // its waiting worker kept, and free the worker first, so that dispatch
     // counts it.
@@ -41,6 +58,30 @@ bool ChunkServer::HandleClient(
         FreeWorker(wait);
         return ParkClient(connection);
     };
+    // An ordinary reply reservation covers this prefix and the next PING's
+    // bounded reply. No further input is read while a prefix is staged.
+    constexpr std::size_t kPrefixBytes = 512U;
+    constexpr std::size_t kMaxReplies = 16U;
+    std::array<char, kPrefixBytes> prefix;
+    std::size_t prefix_size = 0U;
+    std::size_t prefix_replies = 0U;
+    std::chrono::steady_clock::time_point first_deadline{};
+    // A session-control request can hold this mutex while inspecting a
+    // connection. Try it before staging output and carry it through PING
+    // publication and completion so neither waits with an unwritten prefix.
+    std::unique_lock record_lock(connection->record->mutex, std::defer_lock);
+    const auto pack_replies = [&] {
+        if (prefix_replies == 0U) return;
+        if (connection->reply_credit_bytes < kPrefixBytes ||
+            connection->response.capacity() > connection->reply_credit_bytes - kPrefixBytes)
+            throw std::logic_error("buffered PING reply exceeds its reservation");
+        connection->response.insert(0U, prefix.data(), prefix_size);
+        if (connection->response.capacity() > connection->reply_credit_bytes - kPrefixBytes)
+            throw std::logic_error("gathered reply exceeds its reservation");
+        connection->response_replies = prefix_replies + 1U;
+        connection->output_deadline = first_deadline;
+        prefix_size = prefix_replies = 0U;
+    };
     try {
         while (running_.load()) {
             // A statement this worker parsed was published running already.
@@ -52,11 +93,13 @@ bool ChunkServer::HandleClient(
             }
             connection->worker_queued = false;
             if (!io->ReserveReply(*connection, 65536U, false)) {
+                if (record_lock.owns_lock()) record_lock.unlock();
                 const auto stopped = control->Complete();
                 connection->parameters.clear();
                 connection->payload_credit.reset();
                 io->Reply(*connection, stopped ? StatementStoppedReply(*stopped) :
                     Protocol::Error("BUSY", "reply admission budget is full", {{"reason", "reply_budget"}}));
+                pack_replies();
                 return park();
             }
             {
@@ -79,8 +122,9 @@ bool ChunkServer::HandleClient(
                     engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
                     !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
                         std::move(connection->payload_rejection)) :
-                    engine_->Execute(session, connection->request_line, connection->parameters,
-                        &connection->reply_continuation, &reserve_reply, &transport);
+                    engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
+                        &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
+                connection->payload.parsed_block.reset();
                 if (close_on_stream_error) return false;
                 bool decision_entered = false;
                 if (const auto stopped = control->Complete(&decision_entered)) {
@@ -100,18 +144,28 @@ bool ChunkServer::HandleClient(
             if (!io->ReserveReply(*connection, encoded_buffer, false)) {
                 // A lost reply after an irreversible decision is ambiguous, never a retryable refusal.
                 if (connection->irreversible_reply) return false;
+                if (record_lock.owns_lock()) record_lock.unlock();
                 connection->reply_continuation.reset();
                 std::string{}.swap(connection->response);
                 io->Reply(*connection, Protocol::Error("BUSY", "reply capture budget is full", {{"reason", "reply_budget"}}));
+                pack_replies();
                 return park();
             }
-            // Failed watch admission returns capacity before the refusal is sent.
-            if (connection->watch_slot && !session.Watching()) {
-                connection->watch_slot = false;
-                watch_count_.fetch_sub(1U);
+            if (connection->watch_slot) {
+                // Failed watch admission returns capacity before the refusal is sent.
+                if (!session.Watching()) {
+                    connection->watch_slot = false;
+                    watch_count_.fetch_sub(1U);
+                } else if (session.slot_watch && connection->response.starts_with('%')) {
+                    // The reply can be observed before the feed I/O thread starts
+                    // delivery. From here the socket goes to that thread or closes.
+                    session.slot_watch->MarkTakeoverReady();
+                }
             }
             connection->response_offset = 0U;
-            { std::lock_guard lock(connection->record->mutex); connection->record->state = "writing"; }
+            if (!record_lock.owns_lock()) record_lock.lock();
+            connection->record->state = "writing";
+            record_lock.unlock();
             connection->response_write_size = 0;
             connection->phase = ServerConnection::Phase::kReply;
             connection->io_wait = POLLOUT;
@@ -119,9 +173,25 @@ bool ChunkServer::HandleClient(
             // and the idle deadline and bounded receive of a reply finished at once.
             const auto replied = std::chrono::steady_clock::now();
             connection->output_deadline = replied + std::chrono::milliseconds(config_.client_io_timeout_ms);
-            if (!io->Write(*connection, true, replied)) return false;
-            if (connection->phase != ServerConnection::Phase::kInput || session.Watching())
-                return park();
+            if (!connection->pending.empty() && gather && prefix_replies < kMaxReplies - 1U &&
+                !connection->response.empty() && connection->response.size() <= kPrefixBytes - prefix_size &&
+                connection->response.capacity() <= kPrefixBytes && !connection->reply_continuation &&
+                !connection->irreversible_reply && !session.close_after_reply && !session.Watching() &&
+                !session.transaction && BufferedPing(connection->pending, config_.max_line_bytes) &&
+                (prefix_replies == 0U || replied < first_deadline) &&
+                io->data_line_credit_->Owns(connection->line_credit) && record_lock.try_lock()) {
+                if (prefix_replies == 0U) first_deadline = *connection->output_deadline;
+                std::copy(connection->response.begin(), connection->response.end(), prefix.data() + prefix_size);
+                prefix_size += connection->response.size();
+                ++prefix_replies;
+                std::string{}.swap(connection->response);
+                io->ResetRequest(*connection, true);
+                connection->phase = ServerConnection::Phase::kInput;
+            } else {
+                pack_replies();
+                if (!io->Write(*connection, true, replied)) return false;
+                if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
+            }
             // The first wait after a reply is the bounded receive, then the poller.
             bool receive = true;
             while (connection->pending.empty()) {
@@ -131,24 +201,32 @@ bool ChunkServer::HandleClient(
                 if (next == NextRequest::kClose) return false;
                 if (next == NextRequest::kReturn) return park();
                 connection->read_ready = false;
-                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                    hook->Run(FeedDeliveryTestHook::Point::kBeforeClientRead, connection->completed_replies);
                 const bool alive = io->Read(*connection);
-                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                    hook->Run(FeedDeliveryTestHook::Point::kAfterClientRead, connection->completed_replies);
                 if (!alive) return false;
                 // Nothing arrived: keep waiting, unless part of a TLS record, a TLS
                 // write or credit is waited for, which the I/O owner times.
                 if (connection->pending.empty() && (connection->input_deadline || connection->io_wait != POLLIN ||
                     connection->waiting_line_credit || connection->waiting_credit)) return park();
             }
-            try { (void)io->Parse(*connection, true); }
+            try { (void)io->Parse(*connection, true, record_lock.owns_lock()); }
             catch (const std::runtime_error& error) {
+                if (record_lock.owns_lock()) record_lock.unlock();
                 if (!io->RejectProtocol(*connection, error)) return false;
             } catch (const std::invalid_argument& error) {
+                if (record_lock.owns_lock()) record_lock.unlock();
                 if (!io->RejectProtocol(*connection, error)) return false;
             }
-            if (connection->phase != ServerConnection::Phase::kReady) return park();
+            if (connection->phase != ServerConnection::Phase::kReady) {
+                if (record_lock.owns_lock()) record_lock.unlock();
+                if (prefix_replies != 0U) {
+                    // An already-buffered PING can be refused at admission, but
+                    // cannot need more input or a control handoff.
+                    if (connection->phase != ServerConnection::Phase::kReply)
+                        throw std::logic_error("buffered PING did not reach admission");
+                    pack_replies();
+                }
+                return park();
+            }
         }
     } catch (const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer,
@@ -236,10 +314,11 @@ ChunkServer::NextRequest ChunkServer::AwaitNextRequest(WorkerWait& wait, ServerC
         struct Registration {
             ChunkServer& server;
             WorkerWait& wait;
+            bool registered = false;
             bool yielded = false;
             void Leave() noexcept {
+                if (!std::exchange(registered, false)) return;
                 std::lock_guard lock(server.pending_clients_mutex_);
-                if (!wait.waiting) return;
                 wait.waiting = false;
                 wait.connection = nullptr;
                 yielded = std::exchange(wait.yield, false);
@@ -257,6 +336,7 @@ ChunkServer::NextRequest ChunkServer::AwaitNextRequest(WorkerWait& wait, ServerC
                 return NextRequest::kReturn;
             wait.waiting = true;
             wait.connection = &connection;
+            registration.registered = true;
         }
         // A KILL published before the registration sent no wake; one after it did.
         bool ready = false;

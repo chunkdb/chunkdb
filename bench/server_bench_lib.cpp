@@ -430,6 +430,8 @@ class Client {
         SendRaw(line);
     }
 
+    void SendBurst(const std::string& requests) { SendRaw(requests); }
+
     [[nodiscard]] std::string ReadSimpleLine() {
         const std::string line = ReadLine();
         if (line.empty() || (line[0] != '+' && line[0] != '-')) {
@@ -1742,6 +1744,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     std::array<std::size_t, kRequestNames.size()> request_mix{};
 
     std::atomic<std::size_t> max_in_flight{0};
+    std::size_t request_bursts = 0U;
     std::atomic<bool> failed{false};
     std::mutex error_mutex;
     std::string first_error;
@@ -1791,6 +1794,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 std::vector<double> local_latencies_ms;
                 local_latencies_ms.reserve(work.request_count);
                 std::size_t local_max_in_flight = 0;
+                std::size_t local_bursts = 0U;
                 std::size_t local_blocks = 0;
                 std::size_t local_area_chunks = 0;
                 std::size_t local_response_bytes = 0;
@@ -1829,27 +1833,48 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     local_latencies_ms.push_back(latency_ms);
                 };
 
+                // Keep a burst within one server input fill. A larger request
+                // goes alone, so its reply can drain before more input is sent.
+                constexpr std::size_t kBurstBytes = 4096U;
+                std::string burst;
+                const auto send_burst = [&] {
+                    if (burst.empty()) return;
+                    client.SendBurst(burst);
+                    ++local_bursts;
+                    const auto sent_at = Clock::now();
+                    burst.clear();
+                    for (auto& request : pending) request.sent_at = sent_at;
+                    while (!pending.empty()) consume_one();
+                };
                 for (std::size_t i = 0; i < work.request_count; ++i) {
                     if (failed.load(std::memory_order_acquire)) {
                         return;
                     }
                     const RequestPlan plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, geometry);
-                    if (plan.payload.empty()) {
+                    if (args.pipeline_burst) {
+                        const auto bytes = plan.command.size() + 2U + (plan.payload.empty() ? 0U : plan.payload.size() + 2U);
+                        if (bytes > kBurstBytes - burst.size()) send_burst();
+                        burst.append(plan.command).append("\r\n");
+                        if (!plan.payload.empty()) burst.append(plan.payload).append("\r\n");
+                    } else if (plan.payload.empty()) {
                         client.SendLine(plan.command);
                     } else {
                         client.SendLineWithPayload(plan.command, plan.payload);
                     }
                     pending.push_back(PendingRequest{
-                        .sent_at = Clock::now(),
+                        .sent_at = args.pipeline_burst ? Clock::time_point{} : Clock::now(),
                         .expected = plan.expected,
                         .kind = plan.kind,
                     });
                     local_max_in_flight = std::max(local_max_in_flight, pending.size());
 
-                    if (pending.size() >= args.pipeline) {
+                    if (args.pipeline_burst) {
+                        if (pending.size() >= args.pipeline || burst.size() >= kBurstBytes) send_burst();
+                    } else if (pending.size() >= args.pipeline) {
                         consume_one();
                     }
                 }
+                send_burst();
                 while (!pending.empty()) {
                     consume_one();
                 }
@@ -1858,6 +1883,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 {
                     std::lock_guard lock(latencies_mutex);
                     completed_blocks += local_blocks;
+                    request_bursts += local_bursts;
                     returned_area_chunks += local_area_chunks;
                     response_bytes += local_response_bytes;
                     metadata_envelopes += local_metadata_envelopes;
@@ -1994,6 +2020,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.payload_bytes = payload.bytes;
     result.payload_label = payload.label;
     result.max_in_flight = max_in_flight.load(std::memory_order_relaxed);
+    result.request_bursts = request_bursts;
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     for (const auto& watch : watches) watch->Unwatch();
@@ -2273,6 +2300,8 @@ std::string UsageText() {
         << "                                   listens on a free port\n"
         << "  --clients <N>                    default: 50\n"
         << "  --pipeline <N>                   default: 1\n"
+        << "  --pipeline-burst                 send up to N requests in one batch, then read replies\n"
+        << "                                   batches up to 4096 bytes; larger requests are sent alone\n"
         << "  --io-timeout-ms <N>              send/receive wait: 1..86400000 ms (default: 5000);\n"
         << "                                   also configures the spawned server\n"
         << "  --requests <N>                   default: 5000\n"
@@ -2294,8 +2323,7 @@ std::string UsageText() {
         << "  --slot-create-timeout-ms <N>     measure: CREATE SLOT reply wait (default: 600000)\n"
         << "  --with <none|version|schema|both> report-only metadata on applicable block/area reads\n"
         << "  --tests takeover                report-only idle ownership cycles; clients/pipeline must be 1\n"
-        << "  --server-workers <N>             spawn mode: server worker threads (default: 4); a\n"
-        << "                                   connection holds one, so use at least --clients\n"
+        << "  --server-workers <N>             spawn mode: statement worker threads (default: 4)\n"
         << "  --chunk-blocks <N>               spawn mode: N x N blocks (1..1024, default: 16)\n"
         << "  --block-bits <N>                 spawn mode: bits(N) blocks (1..65535, default: 16)\n"
         << "                                   Combined chunk payload must fit in 64 MiB.\n"
@@ -2375,6 +2403,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--pipeline") {
             args.pipeline = ParsePositiveSize(require_value("--pipeline"), "--pipeline");
+            continue;
+        }
+        if (arg == "--pipeline-burst") {
+            args.pipeline_burst = true;
             continue;
         }
         if (arg == "--requests" || arg == "--ops") {
@@ -2587,6 +2619,7 @@ BenchmarkReport Run(const Args& requested) {
     report.requested_clients = args.clients;
     report.active_clients = 0;
     report.pipeline = args.pipeline;
+    report.pipeline_burst = args.pipeline_burst;
     report.io_timeout_ms = args.io_timeout_ms;
     report.requests = args.requests;
     report.keyspace = args.keyspace;
@@ -2766,6 +2799,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
         << " active_clients=" << report.active_clients
         << " io_timeout_ms=" << report.io_timeout_ms
         << " pipeline=" << report.pipeline
+        << (report.pipeline_burst ? " pipeline_burst=on" : "")
         << " keyspace=" << report.keyspace
         << " seed=" << report.seed
         << " keepalive=on\n";
@@ -2800,6 +2834,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
             << "  Keepalive: " << (result.keepalive ? "on" : "off")
             << "  Max In-Flight: " << result.max_in_flight
             << "\n";
+        if (report.pipeline_burst) out << "Request bursts: " << result.request_bursts << "\n";
         if (descriptive || result.ownership_cycles != 0U) {
             out << "Response bytes: " << result.response_bytes << " Metadata envelopes: " << result.metadata_envelopes
                 << " Watch bytes: " << result.watch_bytes << " change=" << result.watch_changes
@@ -2859,6 +2894,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"requested_clients\":" << report.requested_clients << ",";
     out << "\"active_clients\":" << report.active_clients << ",";
     out << "\"pipeline\":" << report.pipeline << ",";
+    if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     out << "\"io_timeout_ms\":" << report.io_timeout_ms << ",";
     out << "\"keyspace\":" << report.keyspace << ",";
     out << "\"seed\":" << report.seed << ",";
@@ -2891,6 +2927,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         out << "{";
         out << "\"test\":\"" << JsonEscape(r.name) << "\",";
         out << "\"completed_requests\":" << r.completed_requests << ",";
+        if (report.pipeline_burst) out << "\"request_bursts\":" << r.request_bursts << ",";
         out << "\"duration_s\":" << std::fixed << std::setprecision(6) << r.duration_s << ",";
         out << "\"throughput_req_s\":" << std::fixed << std::setprecision(3) << r.throughput_req_s << ",";
         out << "\"completed_blocks\":" << r.completed_blocks << ",";

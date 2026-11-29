@@ -25,19 +25,25 @@ namespace {
 using namespace chunkdb;
 using namespace chunkdb::backup_test;
 std::atomic<std::uint64_t> restore_time_test_ms{1000U};
-constexpr std::array<const char*, 12U> kRestorePoints{
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_FILE_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_FILE_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_FORK_CLOCK_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_SYNC_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_RENAME_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_REMOVE_ONCE",
-    "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COMPLETE_ONCE"};
+enum class RestoreLayout { kAbsent, kGuardedCopy, kGuardedTarget, kPublished };
+struct RestoreCrashPoint {
+    const char* name = nullptr;
+    RestoreLayout layout = RestoreLayout::kAbsent;
+};
+constexpr std::array<RestoreCrashPoint, 12U> kRestorePoints{{
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE", RestoreLayout::kAbsent},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE", RestoreLayout::kGuardedCopy},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_FILE_ONCE", RestoreLayout::kGuardedCopy},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_ONCE", RestoreLayout::kGuardedCopy},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_FILE_ONCE", RestoreLayout::kGuardedCopy},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_FORK_CLOCK_ONCE", RestoreLayout::kGuardedCopy},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE", RestoreLayout::kGuardedCopy},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_SYNC_ONCE", RestoreLayout::kGuardedCopy},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_RENAME_ONCE", RestoreLayout::kGuardedTarget},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE", RestoreLayout::kGuardedTarget},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_REMOVE_ONCE", RestoreLayout::kPublished},
+    {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COMPLETE_ONCE", RestoreLayout::kPublished},
+}};
 constexpr std::array<const char*, 4U> kBackupPoints{
     "CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_MARKER_ONCE",
     "CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_MARKER_ONCE",
@@ -62,29 +68,45 @@ int Child(const std::string& executable, const std::vector<std::string>& argumen
 }
 void RestoreCrashes(const std::string& executable) {
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) {
-        for (const auto* point : kRestorePoints) {
+        for (const auto& point : kRestorePoints) {
             Fixture fixture(mode); const auto before = InspectBackupFile(fixture.backup, kBackupMarkerName);
             const auto target = fixture.root / "restored";
-            assert(Child(executable, {"--restore-child", fixture.backup.string(), target.string(), point}) == 86);
+            assert(Child(executable, {"--restore-child", fixture.backup.string(), target.string(), point.name}) == 86);
             assert(InspectBackupFile(fixture.backup, kBackupMarkerName).crc32 == before.crc32 && Verify(fixture.backup).errors == 0U);
-            const std::string name(point);
-            if (std::filesystem::exists(target)) {
-                const bool complete = name.find("AFTER_GUARD_REMOVE") != std::string::npos || name.find("AFTER_COMPLETE") != std::string::npos;
-                if (complete) { assert(Verify(target).errors == 0U); RequireNotBackupDirectory(target); }
-                else { assert(Verify(target).errors > 0U); Throws([&] { RequireNotBackupDirectory(target); }); RefusesOpen(target); }
+            std::vector<std::filesystem::path> copies;
+            for (const auto& entry : std::filesystem::directory_iterator(fixture.root)) {
+                if (entry.path().filename().string().starts_with(".chunkdb.restore.")) copies.push_back(entry.path());
             }
-            for (const auto& entry : std::filesystem::directory_iterator(fixture.root))
-                if (entry.path().filename().string().rfind(".chunkdb.restore.", 0U) == 0U) {
-                    assert(std::filesystem::exists(entry.path() / kRestoreIncompleteName));
-                    Throws([&] { RequireNotBackupDirectory(entry.path()); });
-                    RefusesOpen(entry.path());
+            const bool target_expected = point.layout == RestoreLayout::kGuardedTarget || point.layout == RestoreLayout::kPublished;
+            assert(std::filesystem::exists(target) == target_expected);
+            assert(copies.size() == (point.layout == RestoreLayout::kGuardedCopy ? 1U : 0U));
+            if (point.layout == RestoreLayout::kPublished) {
+                assert(!std::filesystem::exists(target / kRestoreIncompleteName));
+                assert(Verify(target).errors == 0U);
+                RequireNotBackupDirectory(target);
+                CatalogConfig config;
+                config.data_dir = target;
+                TableCatalog restored(config);
+                auto lease = restored.Require("default")->Acquire();
+                const auto row = lease->store().GetBlock(0, 0);
+                assert(row && row->size() == 2U && std::get<std::uint64_t>(row->back()) == 9U);
+                assert(std::get<BitsValue>(row->front()).digits == "00010000");
+                assert(lease->store().GetChunkVersion(0, 0) == 3U);
+            } else if (point.layout != RestoreLayout::kAbsent) {
+                const auto& guarded = target_expected ? target : copies.front();
+                assert(std::filesystem::exists(guarded / kRestoreIncompleteName));
+                assert(Verify(guarded).errors > 0U);
+                Throws([&] { RequireNotBackupDirectory(guarded); });
+                RefusesOpen(guarded);
+                if (point.layout == RestoreLayout::kGuardedCopy) {
                     try {
                         RestoreBackup(fixture.backup, fixture.root / "retry");
                         assert(false && "crashed temporary copy must be identified");
-                    } catch (const std::exception& error) {
-                        assert(std::string(error.what()).find(entry.path().string()) != std::string::npos);
+                    } catch (const std::runtime_error& error) {
+                        assert(std::string(error.what()).find(guarded.string()) != std::string::npos);
                     }
                 }
+            }
         }
     }
 }

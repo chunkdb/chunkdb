@@ -15,6 +15,7 @@ OK
 ```
 
 For a server-directory backup or online table restore, configure `--backup-dir`. A streamed backup needs a client that reads the backup reply and can be restored offline. See [Backup and restore](../BACKUP.md).
+Use [SHOW TABLE STATS](CHUNKS.md#table-stats) for per-table block counts, storage usage, and transaction usage.
 To inspect metrics:
 
 ```sh docs-check-shell
@@ -48,10 +49,11 @@ KILL CONNECTION id
 - `backup`: a completed backup under the configured backup directory, with the same path rules.
 - `table`: a table the backup holds; `name`: the new table, `table` when AS is omitted.
 - `SKIP DAMAGED`: leave out each chunk whose image or WAL fails the `chunkdb_verify` checks instead of refusing the backup.
+- `id` is the unsigned 64-bit identifier from SHOW CONNECTIONS or HELLO. It is scoped to the server process.
 
 ## Returns
 
-- PING: `PONG`.
+- PING: `PONG`. A pipeline of PING commands receives one ordered `PONG` per command. Several replies can arrive together. See [protocol framing](../PROTOCOL.md).
 - FLUSH WAL: `OK` after every write acknowledged before its arrival is durable.
 - A failed FLUSH WAL sync reports `OUTCOME_UNKNOWN stage=barrier_sync` and the affected table. Later barriers report the fence until RECOVER TABLE or a writer restart runs recovery. FLUSH WAL still attempts the other tables.
 - SHOW METRICS: Prometheus text, obtained through an authenticated connection with MONITOR or ADMIN on all tables; [chunkdb_exporter](../EXPORTER.md) serves it to Prometheus over HTTP.
@@ -59,7 +61,7 @@ KILL CONNECTION id
   The remaining metrics are server-wide.
   When an exclusive statement holds a table or waits for its leases, when failed change feed cleanup has fenced it, or when it is being dropped, SHOW METRICS can emit its `chunkdb_table_fenced` sample and any applicable expiry samples without waiting for a lease.
 - `chunkdb_table_fenced` is 1 for each table that SHOW STATUS reports fenced or frozen, also one out of service, and 0 for each other table. `chunkdb_slot_frontier_frozen` is 1 for each table that SHOW STATUS reports frozen, one with a slot that is not lost whose store failed closed after a durability failure: slot passes stop and the slots' durable `revision` stays until RECOVER TABLE or a restart; it is 0 for each other table that is serving. The [metric names](../EXPORTER.md#metrics) are fixed for 2.x.
-- BACKUP TO returns the table count, inventoried files and bytes, and per-table epoch/revision cuts. With SKIP DAMAGED it also returns `skipped`, one entry per omitted chunk with its `table`, `chunk` coordinates, damaged `file`, `code` and `detail`.
+- BACKUP TO returns `tables`, `files`, `bytes`, and `cuts`, in that order. The first three fields are counts. Each entry of `cuts` contains `table`, `epoch`, and `revision`. SKIP DAMAGED appends `skipped`, with one entry per omitted chunk containing `table`, `chunk` coordinates, damaged `file`, `code`, and `detail`.
 - BACKUP STREAM sends the complete backup over the connection. See [backup stream framing](../PROTOCOL.md#backup-stream).
 - RESTORE TABLE: the new `table`, its `epoch`, its `parent_epoch` and `fork_revision` (the backed-up epoch and cut), and the `files` and `bytes` copied.
 - RELOAD TLS: `OK` once connections that start from then on use the certificate and key read again from the `--tls-cert` and `--tls-key` files.
@@ -71,13 +73,16 @@ KILL CONNECTION id
 
 | Error | When | What to do |
 | --- | --- | --- |
-| PERMISSION_DENIED | FLUSH lacks WRITE on a table, metrics lack MONITOR and wildcard ADMIN, RELOAD TLS lacks wildcard ADMIN, backup lacks BACKUP and MANAGES USERS, or RESTORE TABLE lacks MANAGES USERS and wildcard ADMIN, and BACKUP or ADMIN on the new name. | Request access. |
+| PERMISSION_DENIED | FLUSH WAL requires a WRITE grant or higher. SHOW METRICS requires MONITOR or ADMIN on `*`. RELOAD TLS requires ADMIN on `*`. Both backup forms require BACKUP or MANAGES USERS. RESTORE TABLE requires MANAGES USERS, ADMIN on `*`, or both BACKUP and ADMIN on the destination name. | Request the required right. |
 | TABLE_EXISTS | RESTORE TABLE names a table that exists. | Restore under another name with AS. |
 | BUSY | Another backup is running. | Wait for it to finish. |
 | INVALID_ARGUMENT | Backup configuration, destination or source is invalid, the backup has no such table, or its features or stored options differ from what this server serves. | Follow [Backup and restore](../BACKUP.md). |
 | INVALID_ARGUMENT | You run FLUSH WAL, BACKUP or RESTORE TABLE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
-| INVALID_ARGUMENT | RELOAD TLS on a server without a `chunks://` listener, or the files hold no readable certificate and matching key. | Fix the files; the previous certificate stays in use. |
-| INTERNAL | Required persistence or copying fails, a backed-up chunk is damaged, a restored backup is incomplete, damaged or changed, or the server stops during a restore. | Check the error and [Durability](../DURABILITY_CONTRACT.md); for a damaged chunk, see [Repair damaged chunks](../BACKUP.md#repair-damaged-chunks). |
+| INVALID_ARGUMENT | RELOAD TLS runs on a server without a `chunks://` listener. | Start a TLS listener first. |
+| INTERNAL | RELOAD TLS cannot load the certificate and key. | Fix the files. The previous certificate stays in use. |
+| INTERNAL | Required persistence or copying fails, a backed-up chunk is damaged, a restore source is incomplete, damaged or changed, or the server stops a restore before publication. | Check the error and [Durability](../DURABILITY_CONTRACT.md). For a damaged chunk, see [Repair damaged chunks](../BACKUP.md#repair-damaged-chunks). |
+| OUTCOME_UNKNOWN stage=publication_guard_reinstatement | BACKUP TO could not confirm the destination's publication state. | Inspect and verify the destination before retrying. |
+| INVALID_ARGUMENT | RESTORE TABLE names a missing backup. | Check the backup name relative to `--backup-dir`. |
 
 ## Notes
 
@@ -87,7 +92,7 @@ The expiry metrics have a `table` label and appear for each serving primary tabl
 Until a sweep completes, it counts from when expiry started on the table: the server start, the `expire_column` change, or the RENAME TO, SWAP TABLES, RESTORE TABLE or RECOVER TABLE that serves it.
 `chunkdb_expired_blocks_total` counts the blocks expiry deleted and `chunkdb_expiry_failed_passes_total` its passes that failed, which the log names; both start at zero then too.
 A read-only server runs no expiry and reports none of these metrics.
-A backup has one cut per table, rather than a shared cross-table snapshot.
+A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](TABLES.md) to put the restored table under the live name.
 CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored.
@@ -95,8 +100,30 @@ While RESTORE TABLE copies the backup, SHOW CONNECTIONS shows its `progress`: `f
 `progress` is null while the restore checks the backup before the copy and once the statement completes, also after a failure.
 
 When both revision bookkeeping records are missing, a writer refuses directories with chunk artifacts, a capped startup inventory, or an unavailable inventory.
-Restore a consistent backup or reinitialize the whole store. A refused writer does not publish replacement revision records.
-Read-only inspection remains available with an unknown completed revision. See [Durability](../DURABILITY_CONTRACT.md#failures).
+Restore a consistent backup or reinitialize the whole store; a refused writer does not publish replacement revision records.
+Read-only inspection remains available with an unknown completed revision; see [Durability](../DURABILITY_CONTRACT.md#failures).
+
+RELOAD TLS replaces the certificate for new connections only; open connections keep their session.
+Replace the certificate and key files first, then run it; SIGHUP does the same on Linux and macOS.
+
+Connection identifiers are exact unsigned integers scoped to the server process.
+A user may list and control connections of the same live user incarnation; ADMIN on `*` permits access to all connections, and MONITOR lists all connections without controlling them.
+Dropping and recreating a user does not grant the replacement user access to the previous user's connections.
+An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains only the statement verb.
+`progress` reports work while RESTORE TABLE is copying or awaiting publication, BACKUP STREAM is sending its file inventory and contents, or CHECK TABLE is checking chunks.
+CHECK TABLE reports chunks as files.
+At other times `progress` is null.
+A listing that exceeds 1048576 encoded bytes returns `OUT_OF_RANGE reason=response_limit` without a partial listing. `BUSY reason=reply_budget` indicates that the listing output reserve is occupied.
+Missing, unauthorized, idle, self, and decision-entered targets return `cancelled: false`. Missing or unauthorized KILL CONNECTION targets return `killed: false`.
+Killing a connection preserves the real outcome of a statement that already entered its decision boundary.
+Self-KILL returns its reply before closing the connection.
+These statements also run inside an open or aborted transaction and on a read-only server.
+
+## Limits
+
+Both backup forms require BACKUP or MANAGES USERS, the single-process writer lock and a session outside a transaction. BACKUP TO also requires a configured backup directory.
+BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL, KILL CONNECTION, a statement timeout or disconnection can stop it. Each buffer gets a socket write deadline when it is ready to send. An interrupted reply closes the connection.
+See [Backup and restore](../BACKUP.md) for space requirements.
 
 ## Offline restore with a WAL archive
 
@@ -114,25 +141,3 @@ Use an anchored `BACKUP TO` directory, the local archive path and a separate des
 - `--table` selects the name in the backup for `--until-revision` and is required when that backup has more than one table. The first seal covering the requested revision determines the restored name. With `--until-time`, `--table` selects one table by its name in the chosen catalog seal. Omit it to restore the whole catalog. A follower has no time bounds.
 
 Archive restore refuses `--as`, `--area` and `--allow-split`. For the backup, verification and retry commands, see [Incremental backup and point-in-time restore by revision](../BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision) and [Restore an incremental backup by commit time](../BACKUP.md#restore-an-incremental-backup-by-commit-time).
-
-RELOAD TLS replaces the certificate for new connections only; open connections keep their session.
-Replace the certificate and key files first, then run it; SIGHUP does the same on Linux and macOS.
-
-Connection identifiers are exact unsigned integers scoped to the server process.
-A user may list and control connections of the same live user incarnation; ADMIN on `*` permits access to all connections, and MONITOR lists all connections without controlling them.
-Dropping and recreating a user does not grant the replacement user access to the previous user's connections.
-An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains only the statement verb.
-`progress` reports work while RESTORE TABLE is copying or awaiting publication, BACKUP STREAM is sending its file inventory and contents, or CHECK TABLE is checking chunks.
-CHECK TABLE reports chunks as files.
-At other times `progress` is null.
-A listing that exceeds the response limit returns OUT_OF_RANGE without a partial listing.
-Missing, idle, self-cancelled, and decision-entered statements return `cancelled: false`.
-Killing a connection preserves the real outcome of a statement that already entered its decision boundary.
-Self-KILL returns its reply before closing the connection.
-These statements also run inside an open or aborted transaction and on a read-only server.
-
-## Limits
-
-Both backup forms require BACKUP or MANAGES USERS, the single-process writer lock and a session outside a transaction. BACKUP TO also requires a configured backup directory.
-BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL, KILL CONNECTION, a statement timeout or disconnection can stop it. An interrupted reply closes the connection.
-See [Backup and restore](../BACKUP.md) for space requirements.

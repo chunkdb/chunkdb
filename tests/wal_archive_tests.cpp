@@ -69,6 +69,13 @@ CatalogConfig ArchiveConfig(const std::filesystem::path& data, const std::filesy
     return config;
 }
 
+#ifndef _WIN32
+std::string CopyArchiveCommand(const std::filesystem::path& archive) {
+    const auto path = archive.string();
+    return "mkdir -p \"" + path + "/$(dirname '%f')\" && cp \"%p\" \"" + path + "/%f\"";
+}
+#endif
+
 CatalogConfig TimeArchiveConfig(const std::filesystem::path& data, const std::filesystem::path& archive) {
     TableCatalog catalog(Config(data));
     assert(catalog.EnableFeature("wal_archive_time"));
@@ -869,7 +876,7 @@ void ArchiveCaptureSerializesCatalogChanges() {
     assert(has_fresh(after) && RightOn(read_users(after).users.at("reader"), "fresh") == Right::kWrite);
 }
 
-void ArchiveSessionPreventsLegacyWriterRollback(CatalogConfig config) {
+void ArchiveSessionPreventsLegacyWriterRollback(CatalogConfig config, const std::filesystem::path& archive) {
     const auto session = config.data_dir / kWalArchiveStagingName / "session";
     {
         TableCatalog catalog(config);
@@ -895,19 +902,24 @@ void ArchiveSessionPreventsLegacyWriterRollback(CatalogConfig config) {
         const auto upgraded = LoadFile(session);
         assert(upgraded == marked && !admits_legacy(upgraded));
         catalog.RunArchivePass();
-        assert(!catalog.ArchiveStatus()->error);
+        const auto status = catalog.ArchiveStatus();
+        assert(status && !status->error);
+        const auto records = Records(archive, ReadDataDirManifest(config.data_dir)->data_dir_id);
+        assert(!records.empty() && records.back().coverage && records.back().captured_ms == status->last_seal_ms);
     }
 }
 
 void ArchiveSessionCompatibility() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-session");
     const auto root = std::filesystem::canonical(temporary.path());
-    ArchiveSessionPreventsLegacyWriterRollback(ArchiveConfig(root / "data", root / "archive"));
+    const auto archive = root / "archive";
+    ArchiveSessionPreventsLegacyWriterRollback(ArchiveConfig(root / "data", archive), archive);
 #ifndef _WIN32
+    const auto command_archive = root / "command-archive";
     auto command = Config(root / "command-data");
-    command.wal_archive.command = ":";
+    command.wal_archive.command = CopyArchiveCommand(command_archive);
     command.wal_archive.interval = std::chrono::hours(24);
-    ArchiveSessionPreventsLegacyWriterRollback(std::move(command));
+    ArchiveSessionPreventsLegacyWriterRollback(std::move(command), command_archive);
 #endif
 }
 
@@ -2164,8 +2176,7 @@ void CommandArchive() {
     auto config = Config(data);
     config.wal_archive.interval = std::chrono::hours(24);
     const auto ready = root / "ready";
-    config.wal_archive.command = "test -f \"" + ready.string() + "\" && mkdir -p \"" +
-        copies.string() + "/$(dirname '%f')\" && cp \"%p\" \"" + copies.string() + "/%f\"";
+    config.wal_archive.command = "test -f \"" + ready.string() + "\" && " + CopyArchiveCommand(copies);
     StoreId epoch{};
     {
         TableCatalog catalog(config);

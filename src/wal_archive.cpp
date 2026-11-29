@@ -764,21 +764,6 @@ std::optional<StoreId> ParseWalArchiveTableDirName(std::string_view name) {
     return ParseHexId(name.substr(prefix.size()));
 }
 
-std::optional<WalArchiveSegmentName> ParseWalArchiveSegmentName(std::string_view name, std::uint8_t dims) {
-    if (!name.ends_with(".wal")) return std::nullopt;
-    const auto dot = name.find('.');
-    const auto dash = name.find('-', dot);
-    WalArchiveSegmentName segment;
-    if (dot == std::string_view::npos || dash == std::string_view::npos ||
-        !ParseChunkFileStem(name.substr(0U, dot), dims, &segment.coord) ||
-        !Digits(name.substr(dot + 1U, dash - dot - 1U), &segment.first) ||
-        !Digits(name.substr(dash + 1U, name.size() - dash - 5U), &segment.last) ||
-        segment.first == 0U || segment.last < segment.first ||
-        ChunkFileStem(segment.coord, dims) + "." + std::to_string(segment.first) + "-" + std::to_string(segment.last) + ".wal" != name)
-        return std::nullopt;
-    return segment;
-}
-
 std::optional<std::uint64_t> WalArchiveSegmentLast(std::string_view name) {
     if (const auto segment = ParseWalArchiveSegmentName(name, 2U)) return segment->last;
     if (const auto segment = ParseWalArchiveSegmentName(name, 3U)) return segment->last;

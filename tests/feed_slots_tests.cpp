@@ -1,6 +1,7 @@
 #include <cassert>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <condition_variable>
 #include <fstream>
@@ -1038,6 +1039,11 @@ void OwnerSpaceAtFileLimit() {
             assert(LoadFile(file) == before);
         };
         refuse("targets"); // Would exceed the limit by one after binding.
+        // The first CHANNEL makes every existing record carry a count byte.
+        const auto before = LoadFile(file);
+        try { (void)table->CreateFeedSlot("first", false, {.channels = {"a"}}, "a"); assert(false); }
+        catch (const std::out_of_range&) {}
+        assert(LoadFile(file) == before);
         (void)table->CreateFeedSlot("target", false, {}, std::nullopt, false, 2U);
         assert(LoadFile(file).size() == limit - 64U);
         refuse("extra"); // Existing owner reservations still count.
@@ -1062,6 +1068,51 @@ void OwnerSpaceAtFileLimit() {
     assert(SlotWatch::Create(table, "target", {}, false, user, authorize)->BindOwner(authorize) == user);
 }
 
+void ChannelOwnerSpaceBeforeBaseline() {
+    struct SyncCount final : FeedSlotTestHook {
+        std::atomic<unsigned> calls{0U};
+        void Run(Point point, std::uint64_t) override { if (point == Point::kBeforeSync) ++calls; }
+    } count;
+    ScopedTempDir dir("chunkdb-channel-owner-room");
+    const auto config = SlotsConfig(dir.path());
+    const auto root = dir.path() / "tables" / "default";
+    StoreId epoch{};
+    {
+        TableCatalog catalog(config);
+        epoch = CreateDefault(catalog)->store_id();
+    }
+    FeedSlotFilters wide;
+    for (std::size_t i = 100U; i < 100U + kMaxFeedChannels; ++i)
+        wide.channels.push_back(std::string(60U, 'a') + std::to_string(i));
+    FeedSlotRecords records{epoch, 0U, {}};
+    // 251 four-byte names with full channel lists leave 109 bytes when
+    // counting each of their owner reservations. The next slot needs 145.
+    for (unsigned i = 100U; i < 351U; ++i) records.slots.push_back({"s" + std::to_string(i), 0U, false, wide});
+    const auto file = root / kFeedSlotsFileName;
+    WriteFeedSlotRecords(root, records);
+    const auto before = LoadFile(file);
+    auto catalog = std::make_shared<TableCatalog>(config);
+    auto table = catalog->Find("default");
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    const std::string create = "CREATE SLOT 'next' ON default CHANNEL '" + wide.channels.front() + "'";
+    for (const auto& command : {create, "MIGRATE 'large_slot' " + create,
+             "MIGRATE 'large_unit' " + create + "; DROP SLOT IF EXISTS 'absent' ON default"}) {
+        FeedSlotTestAccess::SetHook(*table, &count);
+        const auto reply = engine.Execute(session, command + "\r\n");
+        FeedSlotTestAccess::SetHook(*table, nullptr);
+        assert(reply.starts_with("-ERR OUT_OF_RANGE") && reply.find("including owner reservations") != std::string::npos);
+        assert(count.calls.load() == 0U && LoadFile(file) == before);
+    }
+    // An unfiltered slot fits and can still bind the longest valid owner.
+    assert(engine.Execute(session, "CREATE SLOT 'next' ON default\r\n") == "+OK\r\n");
+    const std::string user(63U, 'b');
+    const auto authorize = [&](std::string_view owner) { assert(owner == user); };
+    auto watch = SlotWatch::Create(table, "next", {}, false, user, authorize);
+    assert(watch->BindOwner(authorize) == user);
+}
+
 }  // namespace
 
 int main() {
@@ -1084,6 +1135,7 @@ int main() {
     StartupCollisionAndTornFirstFrame();
     PartitionedOwnerBinding();
     OwnerSpaceAtFileLimit();
+    ChannelOwnerSpaceBeforeBaseline();
     PersistentPartitions();
     LaggingPartitionLosesSlot();
 }

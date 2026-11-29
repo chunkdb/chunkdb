@@ -216,6 +216,7 @@ void TestConditionalObjects() {
     }
     ExpectError("CREATE TABLE IF NOT UNKNOWN t (a u8) CHUNK 4 x 4", "expected EXISTS");
     ExpectError("DROP TABLE IF NOT EXISTS t", "expected EXISTS");
+    ExpectError("CREATE SLOT 's' ON t IF NOT EXISTS", "expected the end of the statement");
     const auto migration = Get<cql::Migrate>("MIGRATE 'init' CREATE TABLE IF NOT EXISTS t (a u8) CHUNK 4 x 4");
     assert(std::get<cql::CreateTable>(migration.statement).if_not_exists);
     ExpectError("CREATE TABLE IF EXISTS t (a u8) CHUNK 4 x 4", "expected NOT, got 'EXISTS'");
@@ -648,6 +649,20 @@ void TestWatch() {
     assert(std::get<cql::CreateSlot>(std::get<cql::Migrate>(migrate.statement).statement).owner == "bot");
     const auto filters = Get<cql::Watch>("WATCH t COLUMNS b,a NO BEFORE AREA 0 0 TO 1 1 SLOT 's' CHUNKS ACK TIMEOUT 9");
     assert(filters.columns->size() == 2U && filters.no_before && filters.chunks && filters.ack_timeout_ms == 9U);
+    const auto channels = Get<cql::Watch>("WATCH t CHANNEL 'orders.paid', 'audit' AREA 0 0 TO 1 1 COLUMNS a");
+    assert((channels.channels == std::vector<std::string>{"orders.paid", "audit"}));
+    assert(channels.areas.size() == 1U && channels.columns->size() == 1U);
+    assert(Get<cql::CreateSlot>("CREATE SLOT 's' ON t CHANNEL 'audit', 'orders' OWNER bot").channels.size() == 2U);
+    ExpectError("WATCH t CHANNEL audit", "expected a quoted channel name");
+    ExpectError("WATCH t CHANNEL 'audit',", "expected a quoted channel name");
+    ExpectError("WATCH t CHANNEL 'audit' CHANNEL 'orders'", "CHANNEL is given twice");
+    ExpectError("CREATE SLOT 's' ON t CHANNEL ''", "channel names must match");
+    ExpectError("CREATE SLOT 's' ON t CHANNEL 'Audit'", "channel names must match");
+    ExpectError("WATCH CATALOG CHANNEL 'audit'", "expected the end of the statement");
+    std::string channel_list = "WATCH t CHANNEL 'audit'";
+    for (std::size_t i = 1U; i < chunkdb::kMaxFeedChannels; ++i) channel_list += ", 'audit'";
+    assert(Get<cql::Watch>(channel_list).channels.size() == chunkdb::kMaxFeedChannels);
+    ExpectError(channel_list + ", 'audit'", "at most 64 channels");
     for (const auto suffix : {"AREA 0 0 TO 1 1 AREA 0 0 TO 1 1", "COLUMNS a COLUMNS b", "NO BEFORE NO BEFORE", "CHUNKS CHUNKS", "COLUMNS ()", "AREA 1 0 TO 0 1", "OWNER bot OWNER bot", "OWNER", "OWNER Bot", "OWNER 'bot'"}) {
         const auto statement = std::string("CREATE SLOT 's' ON t ") + suffix;
         bool rejected = false; try { (void)cql::Parse(statement); } catch (const cql::ParseError&) { rejected = true; }
@@ -691,6 +706,20 @@ void TestWatch() {
     ExpectError("WATCH world SLOT 's' PARTITION 256", "between 0 and 255");
     ExpectError("WATCH world SLOT 's' PARTITION 1 PARTITION 2", "PARTITION is given twice");
     ExpectError("WATCH world SLOT 's' PARTITION", "expected a partition");
+    const auto member = Get<cql::Watch>("WATCH world MEMBER 'worker' SLOT 's' ACK TIMEOUT 10 CHANNEL 'audit'");
+    assert(member.member == "worker" && member.ack_timeout_ms == 10U && member.partitions.empty());
+    assert((member.channels == std::vector<std::string>{"audit"}));
+    assert(Get<cql::Ack>("ACK 42 GENERATION 'incarnation-9'").generation == "incarnation-9" &&
+        Get<cql::Ack>("ACK 42").generation.empty());
+    ExpectError("ACK 42 GENERATION 9", "expected a nonempty quoted ACK generation");
+    ExpectError("WATCH world REPLICATION MEMBER 'worker'", "WATCH REPLICATION takes only AFTER");
+    ExpectError("WATCH world MEMBER 'worker'", "requires SLOT and ACK TIMEOUT");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker'", "requires SLOT and ACK TIMEOUT");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' MEMBER 'other' ACK TIMEOUT 10", "MEMBER is given twice");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' PARTITION 0 ACK TIMEOUT 10", "MEMBER cannot be combined");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' TAKEOVER ACK TIMEOUT 10", "MEMBER cannot be combined");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' AFTER 00000000000000000000000000000000 0 ACK TIMEOUT 10",
+        "MEMBER cannot be combined");
     (void)Get<cql::Unwatch>("UNWATCH");
     ExpectError("WATCH world AREA 2 0 TO 1 0", "bounds are reversed");
     ExpectError("WATCH world AFTER abc 0", "32 hex digits");

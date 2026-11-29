@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "migrations_test_utils.hpp"
 #include "../src/catalog_feed.hpp"
 #include "../src/catalog_revision.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/chunk_store_internal.hpp"
 #include "../src/feed_slot_records.hpp"
 #include "../src/store_manifest.hpp"
@@ -123,6 +125,46 @@ void CrashAfterAuthModeChange(const std::string& executable) {
     assert(first && first->bytes->find("$6\r\nresync\r\n") != std::string::npos);
     const auto whole = reopened.session.catalog_watch->Next();
     assert(whole && whole->bytes->find("$7\r\ncrash_t\r\n") != std::string::npos);
+}
+
+void GrantRecoveryInvalidatesDropRevision() {
+    test::ScopedTempDir dir("chunkdb-catalog-grant-recovery");
+    const auto original = dir.path() / "tables" / "doomed";
+    {
+        Engine seed(dir.path(), true);
+        Reply(seed.Run("CREATE TABLE doomed (n u8) CHUNK 4 x 4"), "+OK\r\n");
+        seed.users->Grant("admin", "doomed", Right::kWrite);
+    }
+    std::string position;
+    {
+        // Authentication is disabled, so the startup digest covers no users.
+        // With no active watch, the failed DROP can leave a settled revision
+        // on disk even though the table is fenced and the journal is pending.
+        Engine e(dir.path());
+        {
+            struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
+            SetDirectorySyncObserverForTests([&](const auto& path) {
+                if (path == original.parent_path() && !std::filesystem::exists(original))
+                    throw std::runtime_error("injected DROP directory sync failure");
+            });
+            Error(e.Run("DROP TABLE doomed"), "INTERNAL");
+        }
+        assert(!e.catalog->Find("doomed") && e.catalog->Fence("doomed"));
+        const auto revision = *ReadCatalogRevision(dir.path());
+        assert(!revision.in_progress);
+        position = StoreIdHex(revision.epoch) + " " + std::to_string(revision.revision);
+    }
+    const auto journal = ReadMigrationJournal(dir.path());
+    assert(journal && journal->catalog_operation && journal->directory_action == MigrationDirectoryAction::kDrop);
+    // Model a restart where the directory move whose sync failed was lost.
+    std::filesystem::rename(dir.path() / ".chunkdb.dropped" / journal->operation_name, original);
+    Engine reopened(dir.path());
+    assert(reopened.catalog->Find("doomed") && !ReadMigrationJournal(dir.path()));
+    assert(reopened.Run("WATCH CATALOG AFTER " + position).starts_with("%2\r\n"));
+    const auto first = reopened.session.catalog_watch->Next();
+    assert(first && first->bytes->find("$6\r\nresync\r\n") != std::string::npos);
+    const auto whole = reopened.session.catalog_watch->Next();
+    assert(whole && whole->bytes->find("$6\r\ndoomed\r\n") != std::string::npos);
 }
 
 // chunkdb_verify reads the record, and reports a damaged one as a warning: the
@@ -246,5 +288,6 @@ int main(int argc, char** argv) {
     VerifyRecord();
     SlotOwnerRevision();
     UsersAcrossStarts();
+    GrantRecoveryInvalidatesDropRevision();
     std::cout << "catalog revision crash cases: " << std::size(kPoints) << '\n';
 }

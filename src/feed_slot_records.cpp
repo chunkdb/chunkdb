@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -12,10 +13,38 @@
 #include "statement_control.hpp"
 #include "chunkdb/crc32.hpp"
 #include "feed_slot_partitions.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "store_manifest.hpp"
 #include "user_registry.hpp"
 
 namespace chunkdb {
+
+std::optional<WalArchiveSegmentName> ParseWalArchiveSegmentName(std::string_view name, std::uint8_t dims) {
+    if (!name.starts_with("C_") || !name.ends_with(".wal")) return std::nullopt;
+    const auto stem = name.substr(0U, name.size() - 4U);
+    const auto dot = stem.find('.');
+    const auto dash = dot == std::string_view::npos ? dot : stem.find('-', dot + 1U);
+    const auto revision = [](std::string_view digits, std::uint64_t& value) {
+        if (digits.empty() || digits.front() == '0') return false;
+        const auto end = digits.data() + digits.size();
+        const auto parsed = std::from_chars(digits.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    WalArchiveSegmentName result;
+    if (dash == std::string_view::npos || !ParseChunkFileStem(stem.substr(0U, dot), dims, &result.coord) ||
+        !revision(stem.substr(dot + 1U, dash - dot - 1U), result.first) ||
+        !revision(stem.substr(dash + 1U), result.last) || result.last < result.first)
+        return std::nullopt;
+    return result;
+}
+
+std::optional<WalArchiveSegmentName> ParseFeedArchiveWalName(std::string_view name, std::uint8_t dims) {
+    if (const auto segment = ParseWalArchiveSegmentName(name, dims)) return segment;
+    if (name.starts_with("C_") && name.ends_with(".wal"))
+        throw std::runtime_error("invalid feed archive WAL name: " + std::string(name));
+    return std::nullopt;
+}
+
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'S', 'L'};
 constexpr std::size_t kFixedBytes = 4U + 2U + 2U + 16U + 8U + 4U + 4U;
@@ -32,18 +61,22 @@ constexpr std::uint8_t kAreaCountHeaderFlag = 2U;
 // Every slot record ends with its partition count (docs/design/SLOT_PARTITIONS.md).
 constexpr std::uint8_t kPartitionHeaderFlag = 4U;
 constexpr std::uint8_t kPartitionResyncFlag = 1U;
+// Every slot has a channel count when any slot has a channel filter.
+constexpr std::uint8_t kChannelsHeaderFlag = 0x8U;
 constexpr std::uint8_t kOwnerFlag = 64U;
 constexpr std::uint8_t kResyncFlag = 128U;
 constexpr unsigned kSlotFlags = 1U | 2U | 4U | 8U | 16U | 32U | kOwnerFlag | kResyncFlag;
 
 // The bytes one slot record takes in chunkdb.slots.
 // `counts_areas`: the records give each slot's count of areas (header flag 0x2).
-std::size_t SlotRecordBytes(const FeedSlotRecord& slot, std::uint8_t dims, bool counts_areas, bool partition_format,
+std::size_t SlotRecordBytes(const FeedSlotRecord& slot, std::uint8_t dims, bool counts_areas, bool partition_format, bool has_channels,
     bool reserve_owner = false) {
     const auto owner_bytes = slot.owner ? 1U + slot.owner->size() : (reserve_owner ? 1U + kMaxOwnerBytes : 0U);
+    std::size_t channel_bytes = has_channels ? 1U : 0U;
+    for (const auto& channel : slot.filters.channels) channel_bytes += 1U + channel.size();
     return 12U + slot.name.size() +
         (slot.filters.areas.empty() ? 0U : (counts_areas ? 1U : 0U) + 16U * dims * slot.filters.areas.size()) +
-        (slot.filters.column_ids ? slot.filters.column_ids->size() * 4U : 0U) + owner_bytes +
+        (slot.filters.column_ids ? slot.filters.column_ids->size() * 4U : 0U) + channel_bytes + owner_bytes +
         (partition_format ? 2U + 9U * slot.partitions.size() : 0U);
 }
 bool PartitionFormat(const FeedSlotRecords& records) {
@@ -57,6 +90,9 @@ bool PartitionFormat(const FeedSlotRecords& records) {
 bool CountsAreas(const FeedSlotRecords& records) {
     return std::any_of(records.slots.begin(), records.slots.end(), [](const auto& slot) { return slot.filters.areas.size() > 1U; });
 }
+bool HasChannels(const FeedSlotRecords& records) {
+    return std::any_of(records.slots.begin(), records.slots.end(), [](const auto& slot) { return !slot.filters.channels.empty(); });
+}
 void ValidateRecords(const FeedSlotRecords& records) {
     if (records.dims != 2U && records.dims != 3U) BadRecords("dimensionality");
     if (std::all_of(records.epoch.begin(), records.epoch.end(), [](auto b) { return b == 0U; }))
@@ -66,6 +102,7 @@ void ValidateRecords(const FeedSlotRecords& records) {
     std::set<std::string> names;
     std::size_t encoded_size = kFixedBytes;
     const bool counts_areas = CountsAreas(records);
+    const bool has_channels = HasChannels(records);
     for (const auto& slot : records.slots) {
         RequireValidFeedSlotName(slot.name);
         if (!names.insert(slot.name).second) BadRecords("duplicate name");
@@ -91,6 +128,12 @@ void ValidateRecords(const FeedSlotRecords& records) {
                 if (id == 0U || !ids.insert(id).second) BadRecords("zero or duplicate projection id");
         }
         if (slot.owner && !IsValidUserName(*slot.owner)) BadRecords("owner is not a user name");
+        const auto& channels = slot.filters.channels;
+        if (channels.size() > kMaxFeedChannels) BadRecords("too many filter channels");
+        if (!std::is_sorted(channels.begin(), channels.end()) || std::adjacent_find(channels.begin(), channels.end()) != channels.end())
+            BadRecords("filter channels are not ordered and distinct");
+        for (const auto& channel : channels)
+            if (!IsValidFeedChannel(channel)) BadRecords("invalid filter channel");
         if (!slot.partitions.empty()) {
             if (slot.partitions.size() < 2U || slot.partitions.size() > kMaxFeedSlotPartitions) BadRecords("partition count");
             auto lowest = std::numeric_limits<std::uint64_t>::max();
@@ -103,7 +146,7 @@ void ValidateRecords(const FeedSlotRecords& records) {
             if (lowest != slot.written) BadRecords("slot position is not its lowest partition position");
             if (resync != slot.resync) BadRecords("slot resync differs from its partitions");
         }
-        encoded_size += SlotRecordBytes(slot, records.dims, counts_areas, partition_format);
+        encoded_size += SlotRecordBytes(slot, records.dims, counts_areas, partition_format, has_channels);
         if (encoded_size > kMaxRecordsBytes) BadRecords("size");
     }
 }
@@ -122,17 +165,19 @@ void RequireFeedSlotRoom(const FeedSlotRecords& records, const FeedSlotRecord& s
     if (records.slots.size() >= kMaxSlots) throw std::out_of_range("a table has at most 1024 slots");
     const bool partition_format = PartitionFormat(records) || !slot.partitions.empty();
     const bool counts_areas = CountsAreas(records) || slot.filters.areas.size() > 1U;
-    std::size_t bytes = kFixedBytes + SlotRecordBytes(slot, records.dims, counts_areas, partition_format, true);
-    for (const auto& existing : records.slots) bytes += SlotRecordBytes(existing, records.dims, counts_areas, partition_format, true);
+    const bool has_channels = HasChannels(records) || !slot.filters.channels.empty();
+    std::size_t bytes = kFixedBytes + SlotRecordBytes(slot, records.dims, counts_areas, partition_format, has_channels, true);
+    for (const auto& existing : records.slots)
+        bytes += SlotRecordBytes(existing, records.dims, counts_areas, partition_format, has_channels, true);
     if (bytes > kMaxRecordsBytes)
         throw std::out_of_range("a table's slot records take at most 1048576 bytes, and this slot would bring them to " +
                                 std::to_string(bytes) + " bytes including owner reservations");
 }
 
 void RequireFeedSlotOwnerRoom(const FeedSlotRecords& records) {
-    const bool counted = CountsAreas(records), partitioned = PartitionFormat(records);
+    const bool counted = CountsAreas(records), partitioned = PartitionFormat(records), has_channels = HasChannels(records);
     std::size_t bytes = kFixedBytes;
-    for (const auto& slot : records.slots) bytes += SlotRecordBytes(slot, records.dims, counted, partitioned);
+    for (const auto& slot : records.slots) bytes += SlotRecordBytes(slot, records.dims, counted, partitioned, has_channels);
     if (bytes > kMaxRecordsBytes)
         throw std::out_of_range("cannot record the slot owner: the table's slot records would exceed 1048576 bytes");
 }
@@ -148,10 +193,11 @@ std::vector<std::uint8_t> SerializeFeedSlotRecords(const FeedSlotRecords& record
         [](const auto& slot) { return !slot.filters.empty() || slot.schema_filter_lost; });
     const bool partitioned = PartitionFormat(records);
     const bool counted = CountsAreas(records);
+    const bool has_channels = HasChannels(records);
     WriteLe16(bytes, kVersion);
     bytes.push_back(records.dims);
     bytes.push_back(static_cast<std::uint8_t>((extended ? kFilterHeaderFlag : 0U) | (counted ? kAreaCountHeaderFlag : 0U) |
-        (partitioned ? kPartitionHeaderFlag : 0U)));
+        (partitioned ? kPartitionHeaderFlag : 0U) | (has_channels ? kChannelsHeaderFlag : 0U)));
     bytes.insert(bytes.end(), records.epoch.begin(), records.epoch.end());
     WriteLe64(bytes, records.durable_watermark);
     WriteLe32(bytes, static_cast<std::uint32_t>(records.slots.size()));
@@ -175,6 +221,13 @@ std::vector<std::uint8_t> SerializeFeedSlotRecords(const FeedSlotRecords& record
         }
         if (slot.filters.column_ids)
             for (const auto id : *slot.filters.column_ids) WriteLe32(bytes, id);
+        if (has_channels) {
+            bytes.push_back(static_cast<std::uint8_t>(slot.filters.channels.size()));
+            for (const auto& channel : slot.filters.channels) {
+                bytes.push_back(static_cast<std::uint8_t>(channel.size()));
+                bytes.insert(bytes.end(), channel.begin(), channel.end());
+            }
+        }
         if (slot.owner) {
             bytes.push_back(static_cast<std::uint8_t>(slot.owner->size()));
             bytes.insert(bytes.end(), slot.owner->begin(), slot.owner->end());
@@ -199,11 +252,13 @@ FeedSlotRecords ParseRecords(const std::vector<std::uint8_t>& bytes, const Store
     if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin())) BadRecords("magic");
     if (version >= 1U && version < kVersion) throw EarlierDevelopmentFormatError();
     if (version != kVersion || (bytes[6U] != 2U && bytes[6U] != 3U) ||
-        (bytes[7U] & ~(kFilterHeaderFlag | kAreaCountHeaderFlag | kPartitionHeaderFlag)) != 0U)
+        (bytes[7U] & ~(kFilterHeaderFlag | kAreaCountHeaderFlag | kPartitionHeaderFlag | kChannelsHeaderFlag)) != 0U)
         BadRecords("magic, version or reserved field");
     // Area counts belong to the filter format.
     const bool counted = (bytes[7U] & kAreaCountHeaderFlag) != 0U;
     if (counted && (bytes[7U] & kFilterHeaderFlag) == 0U) BadRecords("area counts without the filter format");
+    const bool has_channels = (bytes[7U] & kChannelsHeaderFlag) != 0U;
+    if (has_channels && (bytes[7U] & kFilterHeaderFlag) == 0U) BadRecords("channel counts without the filter format");
     if (expected_dims && *expected_dims != bytes[6U]) BadRecords("dimensionality differs from table");
     const auto crc_at = bytes.size() - 4U;
     if (ReadLe32(bytes, crc_at) != Crc32(bytes.data(), crc_at)) BadRecords("checksum");
@@ -264,6 +319,21 @@ FeedSlotRecords ParseRecords(const std::vector<std::uint8_t>& bytes, const Store
             if (crc_at - at < static_cast<std::size_t>(columns) * 4U) BadRecords("truncated projection ids");
             slot.filters.column_ids.emplace(); slot.filters.column_ids->reserve(columns);
             for (std::uint16_t j = 0U; j < columns; ++j, at += 4U) slot.filters.column_ids->push_back(ReadLe32(bytes, at));
+        }
+        if (has_channels) {
+            if (crc_at - at < 1U) BadRecords("truncated filter channel count");
+            const std::size_t channels = bytes[at++];
+            if (channels > kMaxFeedChannels) BadRecords("filter channel count");
+            slot.filters.channels.reserve(channels);
+            for (std::size_t j = 0U; j < channels; ++j) {
+                if (crc_at - at < 1U) BadRecords("truncated filter channel length");
+                const std::size_t size = bytes[at++];
+                if (size == 0U || size > kMaxFeedChannelBytes) BadRecords("filter channel length");
+                if (crc_at - at < size) BadRecords("truncated filter channel");
+                slot.filters.channels.emplace_back(bytes.begin() + static_cast<std::ptrdiff_t>(at),
+                                                    bytes.begin() + static_cast<std::ptrdiff_t>(at + size));
+                at += size;
+            }
         }
         if ((flags & kOwnerFlag) != 0U) {
             if (crc_at - at < 1U) BadRecords("truncated slot owner length");

@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "txn_block_stage.hpp"
 #include "txn_block_stage_allocation_guard.hpp"
@@ -486,8 +487,15 @@ void HistoryOutlivesTheTransactionAccount(bool retain) {
         catch (const TransactionConflictError& error) { refused = error.reason() == TxnConflictReason::kHistoryLimit; }
         assert(refused && history->KeptCount() == 0U);
     }
-    // Installed regular storage must not retain or call the ended account.
-    scenario.first.state.vars.Assign({4U, 2U}, std::array<std::uint8_t, 1U>{9U});
+    // Growth in installed storage retains its policy bookkeeping, after the
+    // transaction account and its counters have been released.
+    auto& vars = scenario.first.state.vars;
+    const auto policy = ChunkVarsStorageAccess::Policy(vars);
+    const auto before_growing = policy->allocation_bytes();
+    const std::vector<std::uint8_t> value(vars.Encode().capacity() + 1U, 9U);
+    vars.Assign({4U, 2U}, value);
+    assert(vars.Encode().get_allocator().policy() == policy.get() && policy->allocation_bytes() > before_growing);
+    assert(policy->transaction_bytes() == 0U);
 }
 
 enum class MixedHistoryMode { kMeasure, kExact, kOneByteShort };

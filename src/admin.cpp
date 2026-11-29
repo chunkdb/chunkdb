@@ -53,7 +53,7 @@ void ResetPassword(const std::filesystem::path& data_dir, const std::string& use
         throw no_users();
     }
     // Format admission precedes writer-lock and recovery bookkeeping.
-    (void)ReadUsersFile(data_dir);
+    if (const auto users = ReadUsersFileImage(data_dir)) ValidateUsersImage(*users);
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
     // The reset writes where a read-write open writes, so it admits only what
