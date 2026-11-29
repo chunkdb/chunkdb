@@ -33,10 +33,10 @@ A message a write or transaction publishes is stored in its WAL frame, so it has
 ## Writer ownership
 
 The exclusive writer holds the operating system lock for the data directory and refreshes its heartbeat in `writer.meta`.
-On a shared volume where the operating system lock does not exclude another host, that host also checks the heartbeat and may take over after it is more than five seconds old.
-An error opening or reading writer metadata refuses startup and leaves the existing metadata in place.
-Invalid or incomplete metadata naming another host blocks takeover until the writer's age can be established or the lock metadata is cleared after verifying that the other writer has stopped.
-A watchdog reports degraded ownership when the last published heartbeat reaches five seconds of age, including while a refresh is blocked in the filesystem. The running writer keeps its operating system lock and continues serving requests.
+Writable access requires a filesystem whose operating system lock excludes every writer, including writers on other hosts. The heartbeat provides diagnostics on filesystems with host-local locking.
+Metadata naming another host refuses writer startup regardless of heartbeat age. A clean shutdown leaves the last record in place. To move the directory to another host, verify that the old writer has stopped before clearing `writer.meta`.
+An error opening or reading writer metadata, including a record larger than 4096 bytes, refuses startup and preserves the record.
+A watchdog reports a stale heartbeat at five seconds of age, including while a refresh is blocked. The writer keeps its operating system lock and continues serving requests.
 
 ## Make earlier writes durable
 

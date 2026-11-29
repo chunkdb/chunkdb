@@ -1,7 +1,7 @@
 # Limitations
 
 - **One writer:** one process owns a data directory; shared multi-writer use is unsupported.
-- **Local filesystem:** the writer lock relies on `flock`, so keep the data directory on a local filesystem; on network and shared volumes a process on another host does not start beside a writer whose heartbeat is under 5 seconds old by its own clock, but this cannot exclude two hosts that start together and needs distinct host names and agreeing clocks.
+- **Writer exclusion:** use a local filesystem or a filesystem that enforces operating system writer locks across hosts. The retained heartbeat identifies the last writer. See [Writer ownership](DURABILITY_CONTRACT.md#writer-ownership).
 - **One transaction table:** each transaction covers one table and, by default, at most 1024 written chunks and 8192 read chunks, without a read limit for `BEGIN READ ONLY`; see [Transactions](TRANSACTIONS.md#limits).
 - **Bounded transactions:** duration defaults to 5000 ms, with private-write and snapshot-history budgets; see [Transactions](TRANSACTIONS.md#limits).
 - **No global read snapshot:** ordinary area reads and scan pages can observe concurrent changes; use a transaction within one table, `BEGIN READ ONLY` for scan pages.
@@ -27,7 +27,7 @@
 - **Background threads:** maintenance and FLUSH WAL share `--maintenance-workers` threads, but a table with watches or slots still runs its own feed sender and slot worker threads, and a timer thread while `--feed-linger-ms` keeps its feed after the last watch; see [Server flags](SERVER_FLAGS.md).
 - **Background checkpoint syncs:** at most `--maintenance-workers` background checkpoints sync at once per data directory; when writes make checkpoints due faster than those workers finish them, a write waits for or runs its chunk's checkpoint once the chunk holds four checkpoint intervals of deferred updates.
 - **Metrics over HTTP:** the server serves no HTTP; SHOW METRICS gives Prometheus text over an authenticated connection, and [chunkdb_exporter](EXPORTER.md) serves it to Prometheus.
-- **Audit log durability:** audit lines are flushed but not synced, so a power loss can drop the latest ones; a line that cannot be written does not fail its statement; on Windows a rotated audit log is reopened only by a restart; see [Server flags](SERVER_FLAGS.md#logs).
+- **Audit log durability:** server audit events are queued and flushed without a disk sync. A full queue can drop new events, and a power loss can drop recent lines. See [Server flags](SERVER_FLAGS.md#logs).
 - **Channel binding behind TLS termination:** a login can be bound only to TLS that ends at the server; behind a load balancer that ends TLS, clients turn channel binding off, and `--auth-channel-binding require` and REQUIRE CHANNEL BINDING cannot be used; `tls-server-end-point` is undefined for a certificate whose signature algorithm has no single hash, such as Ed25519, where clients need TLS 1.3 and `tls-exporter`.
 - **PROXY protocol version 2 only:** the text header of version 1 is not accepted.
 - **Windows toolchain:** native builds use MSYS2 UCRT64/OpenSSL on Windows 10 or later; see [Windows native](WINDOWS_NATIVE.md) for untested alternatives.

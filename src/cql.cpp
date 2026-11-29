@@ -361,15 +361,17 @@ class Parser {
         Expect("hello");
         result.protocol = Unsigned("a protocol version", std::numeric_limits<std::uint64_t>::max());
         if (Accept("user")) {
-            if (parsed_user != nullptr) {
-                // Capture the full field before lexing can split it into a
-                // word and invalid trailing punctuation.
-                const auto first = line_.find_first_not_of(" \t", at_);
-                if (first != std::string_view::npos)
-                    *parsed_user = line_.substr(first, line_.find_first_of(" \t", first) - first);
-            }
-            if (Peek().kind != TokenKind::kWord) Fail(Peek().column, "expected a user name");
-            result.user = Take().text;
+            // USER consumes a complete whitespace-separated field. Prevent
+            // the lexer from accepting a name followed immediately by $1.
+            while (at_ < line_.size() && IsHorizontalSpace(line_[at_])) ++at_;
+            const auto start = at_;
+            while (at_ < line_.size() && !IsHorizontalSpace(line_[at_])) ++at_;
+            const auto field = line_.substr(start, at_ - start);
+            if (parsed_user != nullptr) *parsed_user = field;
+            if (field.empty() || !IsWordStart(field.front()) ||
+                !std::all_of(field.begin() + 1, field.end(), IsWordPart))
+                Fail(start + 1U, "expected a user name followed by whitespace and $1");
+            result.user.emplace(field);
             const auto first = Value(true);
             const auto* parameter = std::get_if<Parameter>(&first);
             if (parameter == nullptr || parameter->index != 1U)

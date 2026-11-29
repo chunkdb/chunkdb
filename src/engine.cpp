@@ -517,7 +517,7 @@ void CommandEngine::LogStatement(
     const std::string& response) const {
     const bool ok = response.empty() || response[0] != '-';
     if (config_.audit != nullptr && info.audit_event != nullptr) {
-        config_.audit->Write(AuditLog::Event{
+        const AuditLog::Event event{
             .event = info.audit_event,
             .connection = session.connection_id,
             .user = session.user,
@@ -530,7 +530,9 @@ void CommandEngine::LogStatement(
             .migration = info.migration,
             .change = info.change != nullptr ? std::string_view{info.change} : std::string_view{},
             .target_connection = info.target_connection,
-        });
+        };
+        if (session.defer_audit) config_.audit->Enqueue(event);
+        else config_.audit->Write(event);
     }
     if (config_.slow_statement_ms != 0U) {
         const auto elapsed =
@@ -581,7 +583,7 @@ void CommandEngine::AuditLogin(
             if (reason != "banned") reason = "invalid_user_name";
         }
     }
-    config_.audit->Write(AuditLog::Event{
+    const AuditLog::Event event{
         .event = "login",
         .connection = session.connection_id,
         .user = user,
@@ -589,7 +591,9 @@ void CommandEngine::AuditLogin(
         .ok = succeeded,
         .error_code = code,
         .reason = reason,
-    });
+    };
+    if (session.defer_audit) config_.audit->Enqueue(event);
+    else config_.audit->Write(event);
 }
 
 void CommandEngine::ObserveReply(

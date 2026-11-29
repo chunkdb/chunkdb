@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -303,23 +304,11 @@ void TestOtherHostFreshHeartbeatRefused() {
     std::filesystem::remove_all(data_dir);
 }
 
-// A writer of another host whose heartbeat is older than the stale threshold
-// is taken over.
-void TestOtherHostExpiredHeartbeatTakeover() {
-    ExpectTakeover(
-        "other-host-expired",
-        "session_id=old-session\n"
-        "pid=999999\n"
-        "host=chunkdb-test-other-host\n"
-        "heartbeat_ms=" + std::to_string(std::stoull(UnixMillisNowText()) - 6000) + "\n"
-        "mode=writer\n");
-}
-
-void TestOtherHostMalformedHeartbeatRefusesTakeover() {
-    chunkdb::test::ScopedTempDir directory("chunkdb-process-lock-malformed-heartbeat");
+void TestOtherHostHeartbeatRefusesTakeover(std::string_view heartbeat) {
+    chunkdb::test::ScopedTempDir directory("chunkdb-process-lock-other-heartbeat");
     const auto path = WriterMetaPath(directory.path());
     const std::string metadata = "session_id=other-session\npid=999999\nhost=chunkdb-test-other-host\n"
-                                 "heartbeat_ms=invalid\nmode=writer\n";
+                                 "heartbeat_ms=" + std::string(heartbeat) + "\nmode=writer\n";
     WriteTextFile(path, metadata);
     bool refused = false;
     try {
@@ -327,9 +316,9 @@ void TestOtherHostMalformedHeartbeatRefusesTakeover() {
     } catch (const std::runtime_error& error) {
         const std::string_view message(error.what());
         refused = message.find("already has an active writer on another host") != std::string_view::npos &&
-            message.find("heartbeat age could not be verified") != std::string_view::npos;
+            message.find("writer metadata must be cleared") != std::string_view::npos;
     }
-    assert(refused && ReadKvFile(path).at("heartbeat_ms") == "invalid");
+    assert(refused && ReadKvFile(path).at("heartbeat_ms") == heartbeat);
     assert(CountStaleMeta(directory.path()) == 0U);
 }
 
@@ -382,7 +371,7 @@ void TestCleanShutdownReleasesWriterOwnership() {
         session_a = meta.at("session_id");
         assert(!session_a.empty());
     }
-    assert(!std::filesystem::exists(WriterMetaPath(data_dir)));
+    assert(ReadKvFile(WriterMetaPath(data_dir)).at("session_id") == session_a);
 
     // After clean shutdown, writer lock state should be removable/re-creatable.
     {
@@ -392,6 +381,42 @@ void TestCleanShutdownReleasesWriterOwnership() {
     }
 
     std::filesystem::remove_all(data_dir);
+}
+
+void TestOversizedWriterMetadataIsPreserved() {
+    chunkdb::test::ScopedTempDir directory("chunkdb-process-lock-oversized-metadata");
+    const auto path = WriterMetaPath(directory.path());
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool held = false;
+    bool fail = false;
+    const std::function<void()> hook = [&] {
+        std::unique_lock lock(mutex);
+        held = true;
+        ready.notify_all();
+        ready.wait(lock, [&] { return fail; });
+        throw std::runtime_error("keep oversized writer metadata in place");
+    };
+    {
+        chunkdb::ProcessLock writer(directory.path());
+        // Replace the contents with a record still naming this session.
+        // Pause asynchronous refresh while doing so.
+        chunkdb::SetWriterHeartbeatBeforeReplaceHookForTests(&hook);
+        std::unique_lock lock(mutex);
+        assert(ready.wait_for(lock, std::chrono::seconds(5), [&] { return held; }));
+        std::filesystem::resize_file(path, 4097U);
+        fail = true;
+        ready.notify_all();
+    }
+    chunkdb::SetWriterHeartbeatBeforeReplaceHookForTests(nullptr);
+    assert(std::filesystem::file_size(path) == 4097U);
+    bool refused = false;
+    try {
+        chunkdb::ProcessLock writer(directory.path());
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("writer metadata exceeds 4096 bytes") != std::string_view::npos;
+    }
+    assert(refused && std::filesystem::file_size(path) == 4097U);
 }
 
 void TestHeartbeatDoesNotConsumeAtomicWriteFailpoints() {
@@ -492,6 +517,47 @@ void TestWriterHeartbeatWatchdog(bool block_refresh) {
     chunkdb::SetWriterHeartbeatBeforeReplaceHookForTests(nullptr);
     chunkdb::ResetLogSinkForTests();
     chunkdb::SetLogLevel(previous_level);
+}
+
+void TestBlockedLogSinkDoesNotStopHeartbeat() {
+    chunkdb::test::ScopedTempDir directory("chunkdb-process-lock-blocked-log");
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::size_t attempts = 0U;
+    bool sink_blocked = false;
+    bool unblock = false;
+    const std::function<void()> hook = [&] {
+        std::lock_guard lock(mutex);
+        ++attempts;
+        changed.notify_all();
+        if (attempts == 1U) throw std::runtime_error("fail the first heartbeat refresh");
+    };
+    const auto level = chunkdb::GetLogLevel();
+    chunkdb::SetLogLevel(chunkdb::LogLevel::kWarn);
+    chunkdb::SetLogSinkForTests([&](const std::string& line) {
+        if (line.find("failed to update writer heartbeat") == std::string::npos) return;
+        std::unique_lock lock(mutex);
+        sink_blocked = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return unblock; });
+    });
+    chunkdb::SetWriterHeartbeatBeforeReplaceHookForTests(&hook);
+    auto writer = std::make_unique<chunkdb::ProcessLock>(directory.path());
+    {
+        std::unique_lock lock(mutex);
+        assert(changed.wait_for(lock, std::chrono::seconds(5), [&] { return sink_blocked && attempts >= 3U; }));
+    }
+    auto stopped = std::async(std::launch::async, [&] { writer.reset(); });
+    assert(stopped.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    stopped.get();
+    {
+        std::lock_guard lock(mutex);
+        unblock = true;
+    }
+    changed.notify_all();
+    chunkdb::SetWriterHeartbeatBeforeReplaceHookForTests(nullptr);
+    chunkdb::ResetLogSinkForTests();
+    chunkdb::SetLogLevel(level);
 }
 
 // A regular file where the lock directory belongs (the lock of releases
@@ -681,13 +747,15 @@ int main(int argc, char** argv) {
     TestSameHostDeadPidTakeover();
     TestMetadataWithoutHostTakeover();
     TestOtherHostFreshHeartbeatRefused();
-    TestOtherHostExpiredHeartbeatTakeover();
-    TestOtherHostMalformedHeartbeatRefusesTakeover();
+    TestOtherHostHeartbeatRefusesTakeover("1");
+    TestOtherHostHeartbeatRefusesTakeover("invalid");
     TestUnreadableWriterMetadataRefusesStartup();
     TestCleanShutdownReleasesWriterOwnership();
+    TestOversizedWriterMetadataIsPreserved();
     TestHeartbeatDoesNotConsumeAtomicWriteFailpoints();
     TestWriterHeartbeatWatchdog(/*block_refresh=*/true);
     TestWriterHeartbeatWatchdog(/*block_refresh=*/false);
+    TestBlockedLogSinkDoesNotStopHeartbeat();
     TestLockFileInPlaceOfLockDirectoryRefused();
     TestSymlinkedDataDirectoryStarts();
 

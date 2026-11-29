@@ -82,16 +82,16 @@ With `off`, the server never reads a header, so a client cannot claim another ad
 The server log goes to standard output at `--log-level`.
 The INFO line `ready to accept connections` is written out as soon as the server accepts connections, also to a pipe or file; its `port` field names the port it listens on.
 
-The writer heartbeat logs its first failed refresh. An independent watchdog logs degraded writer ownership at ERROR when the last published heartbeat reaches five seconds of age, even if a refresh is still in progress.
-It repeats the degraded-ownership error every 30 seconds and logs recovery when a fresh heartbeat is published.
+The writer heartbeat logs its first failed refresh. An independent watchdog queues an ERROR when the last published heartbeat reaches five seconds of age, even if a refresh is still in progress.
+It repeats the stale-heartbeat error every 30 seconds and queues a recovery message when a fresh heartbeat is published. If the log sink blocks, the bounded diagnostics queue keeps older messages and reports drops when output resumes.
 
 `--slow-statement-ms` logs a WARN line for each statement that took at least that long.
 The line names the statement verb, table, user, peer address, duration in milliseconds and, where the server knows it, the number of chunks read or written; it never contains values.
 Slow-statement lines are WARN lines, so `--log-level error` leaves them out.
 
 `--audit-log` appends one JSON object per line to the file, creating it readable and writable by its owner only.
-Each line is written and flushed when its event ends; it is not synced to disk.
-A line that cannot be written does not fail the statement; the server log reports the first failure.
+Completed events enter a queue of up to 256 lines, and an audit writer appends and flushes them without a disk sync. Replies can arrive before their audit lines.
+New events are dropped when the queue is full, and the writer reports the number dropped when output catches up. The server log reports the first file write failure.
 The path must name a regular file or nothing yet.
 These events are recorded:
 

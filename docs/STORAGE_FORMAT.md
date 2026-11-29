@@ -69,7 +69,7 @@ Noncanonical names, wrong axis counts, or artifacts placed in another large dire
 Secondary index run generations are positive decimal values written without signs, whitespace or leading zeroes. Only canonical run names reserve generations.
 
 The writer's `data_dir/.chunkdb.lock/writer.meta` holds its identity and heartbeat. The `heartbeat_ms` field is an unsigned decimal Unix timestamp in milliseconds, refreshed every 250 ms while the writer holds the lock.
-While a refresh is blocked or after it fails, the last published timestamp remains in effect for [writer ownership](DURABILITY_CONTRACT.md#writer-ownership).
+The reader accepts up to 4096 bytes. The last record remains after shutdown and its timestamp is diagnostic. See [writer ownership](DURABILITY_CONTRACT.md#writer-ownership).
 
 The catalog's directory names match `[a-z0-9][a-z0-9_-]{0,63}`, excluding `con`, `prn`, `aux`, `nul`, `com0`–`com9` and `lpt0`–`lpt9`; CQL identifiers follow the grammar in [CQL](CQL.md).
 Entries in `tables/` with invalid names are ignored; a table directory with a valid name and no manifest is damage.

@@ -266,6 +266,8 @@ struct SessionState {
     std::shared_ptr<const SessionControlCallbacks> connection_controls;
     // The transport counted this complete request before queue admission.
     bool request_admitted = false;
+    // Socket sessions queue audit output so the transport never flushes it.
+    bool defer_audit = false;
     // Identifies the connection in HELLO replies and the audit log; unique
     // within the process (NewConnectionId).
     std::uint64_t connection_id = 0U;

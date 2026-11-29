@@ -59,7 +59,6 @@ class ProcessLock {
     std::string session_id_;
     // This host's identity, recorded as `host` in `writer.meta`.
     std::string host_;
-    bool published_meta_ = false;
     // Holds heartbeat state only. Metadata I/O always runs without it.
     std::mutex heartbeat_mutex_;
     std::condition_variable heartbeat_changed_;

@@ -166,6 +166,7 @@ bool IdleIo::Initialize(ServerConnection& connection) {
         return false;
     }
     auto& session = connection.session;
+    session.defer_audit = true;
     session.connection_id = NewConnectionId();
     const auto now = std::chrono::steady_clock::now();
     connection.handshake_deadline = now + std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
@@ -966,8 +967,8 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
             // A request still queued for credit leaves the queue with this reply.
             connection->waiting_credit = false;
             connection->credit_deadline.reset();
-            connection->session.close_after_reply = true;
-            Reply(*connection, Protocol::Error("PROTOCOL", "HELLO 3 was not completed within the I/O timeout"));
+            ReplyTerminalInputError(*connection,
+                Protocol::Error("PROTOCOL", "HELLO 3 was not completed within the I/O timeout"));
         }
     } else if (alive && connection->waiting_credit) {
         if (connection->credit_deadline && now >= *connection->credit_deadline) {

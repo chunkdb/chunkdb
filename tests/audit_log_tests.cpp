@@ -4,10 +4,12 @@
 
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -492,6 +494,54 @@ void TestInvalidUserNames() {
     assert(!Contains(all, "Admin") && !Contains(all, std::string(200, 'a')) && !Contains(all, "\xff"));
 }
 
+void TestHelloRequiresASeparatedUserField() {
+    Engine e;
+    const auto login = chunkdb::scram::StartClientLogin(kAdmin, chunkdb::scram::NewNonce());
+    auto session = e.Session(30);
+    assert(e.Run(session, "HELLO 3 USER admin$1", {login.first}).starts_with("-ERR SYNTAX "));
+    assert(session.pending_login == nullptr);
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 1U);
+    LineWith(lines, {"\"connection\":30", "\"user\":\"\"", "\"reason\":\"invalid_user_name\""});
+}
+
+void TestAuditQueueDropsNewest() {
+    Engine e;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool blocked = false;
+    bool released = false;
+    const std::function<void()> hook = [&] {
+        std::unique_lock lock(mutex);
+        blocked = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+    };
+    e.audit->SetBeforeWriteHookForTests(&hook);
+    chunkdb::AuditLog::Event event{.event = "login", .user = kAdmin, .peer = kPeer};
+    event.connection = 1U;
+    e.audit->Enqueue(event);
+    {
+        std::unique_lock lock(mutex);
+        assert(changed.wait_for(lock, std::chrono::seconds(5), [&] { return blocked; }));
+    }
+    for (std::uint64_t id = 2U; id <= 258U; ++id) {
+        event.connection = id;
+        e.audit->Enqueue(event);
+    }
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    changed.notify_all();
+    e.audit->DrainPendingForTests();
+    e.audit->SetBeforeWriteHookForTests(nullptr);
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 257U);
+    assert(Contains(lines.front(), "\"connection\":1,"));
+    assert(Contains(lines.back(), "\"connection\":257,"));
+}
+
 class LogCapture {
   public:
     LogCapture() {
@@ -626,6 +676,8 @@ int main() {
     TestFileAndReopen();
     TestJsonEscaping();
     TestInvalidUserNames();
+    TestHelloRequiresASeparatedUserField();
+    TestAuditQueueDropsNewest();
     TestSlowStatements();
     TestLoginLimits();
     std::printf("audit log tests passed\n");

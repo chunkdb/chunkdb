@@ -1,7 +1,7 @@
 #include "process_lock.hpp"
 
+#include <array>
 #include <atomic>
-#include <iterator>
 #include <optional>
 
 #include <chrono>
@@ -76,6 +76,8 @@ bool IsProcessAlive(std::int64_t pid) {
 
 namespace {
 
+constexpr std::size_t kMaxWriterMetadataBytes = 4096U;
+
 std::optional<std::string> ReadWriterMetadata(const std::filesystem::path& path) {
     std::optional<SharedFileInput> input;
     try {
@@ -88,8 +90,13 @@ std::optional<std::string> ReadWriterMetadata(const std::filesystem::path& path)
 #endif
         throw;
     }
-    // Read through the stream buffer so a native read error propagates.
-    return std::string(std::istreambuf_iterator<char>(*input), std::istreambuf_iterator<char>());
+    input->exceptions(std::ios::badbit);
+    std::array<char, kMaxWriterMetadataBytes + 1U> bytes{};
+    input->read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    const auto count = static_cast<std::size_t>(input->gcount());
+    if (count > kMaxWriterMetadataBytes)
+        throw std::runtime_error("writer metadata exceeds 4096 bytes: " + path.string());
+    return std::string(bytes.data(), count);
 }
 
 #if defined(CHUNKDB_FAILPOINTS)
@@ -122,33 +129,12 @@ bool MetadataNamesOtherHost(
     return host_it != meta.end() && host_it->second != local_host;
 }
 
-// Whether the writer `meta` names may be taken over by `local_host`.
-// A pid of another host means nothing here, so such a writer is stale only
-// when its heartbeat is older than the threshold by this host's clock; a
-// heartbeat ahead of this clock is fresh and an invalid one proves no age.
-bool MetadataLooksStale(
-    const std::unordered_map<std::string, std::string>& meta,
-    const std::string& local_host) {
-    const bool other_host = MetadataNamesOtherHost(meta, local_host);
-    const auto now_ms = UnixMillisNow();
-
+// Only used to archive a previous local session after taking the OS lock.
+bool MetadataNamesDeadLocalProcess(const std::unordered_map<std::string, std::string>& meta) {
     const auto pid_it = meta.find("pid");
-    const auto hb_it = meta.find("heartbeat_ms");
-
-    if (pid_it == meta.end() || hb_it == meta.end()) {
-        return !other_host;
-    }
+    if (pid_it == meta.end()) return true;
     const auto pid = ParseStoredInt64(pid_it->second);
-    const auto heartbeat_ms = ParseDecimal<std::uint64_t>(hb_it->second);
-    if (!pid || !heartbeat_ms) {
-        return !other_host;
-    }
-
-    const bool heartbeat_stale = now_ms > *heartbeat_ms && (now_ms - *heartbeat_ms) > kWriterStaleThresholdMs;
-    if (other_host) {
-        return heartbeat_stale;
-    }
-    return !IsProcessAlive(*pid) || heartbeat_stale;
+    return !pid || !IsProcessAlive(*pid);
 }
 
 // The host identity recorded in `writer.meta`: the host name.
@@ -338,7 +324,7 @@ void ProcessLock::RefreshWriterHeartbeat() {
             lock.lock();
             if (!heartbeat_stop_ && !heartbeat_failed_) {
                 heartbeat_failed_ = true;
-                LogMessage(LogLevel::kWarn, LogComponent::kLock, "failed to update writer heartbeat",
+                DeferLogMessage(LogLevel::kWarn, LogComponent::kLock, "failed to update writer heartbeat",
                     {{"path", meta_path_.string()}, {"error", error.what()}});
             }
             continue;
@@ -348,7 +334,7 @@ void ProcessLock::RefreshWriterHeartbeat() {
         // A late replacement may itself carry a timestamp that is already stale.
         if (!heartbeat_stop_ && (heartbeat_failed_ || heartbeat_degraded_) &&
             HeartbeatClock::now() < published_at + kHeartbeatStale) {
-            LogMessage(LogLevel::kWarn, LogComponent::kLock, "writer heartbeat recovered",
+            DeferLogMessage(LogLevel::kWarn, LogComponent::kLock, "writer heartbeat recovered",
                 {{"path", meta_path_.string()}});
             heartbeat_failed_ = false;
             heartbeat_degraded_ = false;
@@ -369,7 +355,7 @@ void ProcessLock::WatchWriterHeartbeat() {
         do {
             const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
                 HeartbeatClock::now() - heartbeat_published_at_);
-            LogMessage(LogLevel::kError, LogComponent::kLock,
+            DeferLogMessage(LogLevel::kError, LogComponent::kLock,
                 "writer heartbeat degraded. Another host may consider the writer stale",
                 {{"path", meta_path_.string()}, {"age_ms", std::to_string(age.count())}});
         } while (!heartbeat_changed_.wait_for(lock, kHeartbeatReminder,
@@ -537,21 +523,19 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
     try {
         const auto existing_meta = ReadWriterMetadata(meta_path_);
         const auto parsed = existing_meta ? ParseKv(*existing_meta) : std::unordered_map<std::string, std::string>{};
-        // On a shared volume the OS lock may not exclude a writer on another
-        // host, so its heartbeat decides: a fresh one refuses this open.
-        // The metadata and its temp files are that writer's and stay.
-        if (MetadataNamesOtherHost(parsed, host_) && !MetadataLooksStale(parsed, host_)) {
+        // A heartbeat is diagnostic. Its age cannot prove another host has
+        // stopped writing, even after this process obtained its OS lock.
+        if (MetadataNamesOtherHost(parsed, host_)) {
             ThrowActiveWriter(
                 data_dir_,
                 lock_file_path_,
                 meta_path_,
-                " on another host (heartbeat age could not be verified as greater than " +
-                    std::to_string(kWriterStaleThresholdMs) + " ms)");
+                " on another host (writer metadata must be cleared after verifying the other writer has stopped)");
         }
         // Temp files of heartbeats a crashed writer was replacing.
         CleanupAtomicTmpArtifacts(meta_path_);
         if (existing_meta && !existing_meta->empty()) {
-            if (MetadataLooksStale(parsed, host_)) {
+            if (MetadataNamesDeadLocalProcess(parsed)) {
                 std::string stale_session = "unknown";
                 std::string stale_pid = "unknown";
                 std::string stale_host = "unknown";
@@ -598,7 +582,6 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
 
         session_id_ = GenerateSessionId();
         heartbeat_published_at_ = WriteWriterMetadata();
-        published_meta_ = true;
         StartWriterHeartbeat();
         LogMessage(
             LogLevel::kInfo,
@@ -619,37 +602,10 @@ ProcessLock::~ProcessLock() {
 }
 
 void ProcessLock::Release() noexcept {
-    const bool had_lock =
-        !session_id_.empty() ||
-#ifdef _WIN32
-        lock_handle_ != nullptr;
-#else
-        lock_fd_ >= 0;
-#endif
-
     StopWriterHeartbeat();
 
-    if (published_meta_) {
-        try {
-            if (const auto text = ReadWriterMetadata(meta_path_)) {
-                const auto parsed = ParseKv(*text);
-                const auto owner = parsed.find("session_id");
-                if (owner != parsed.end() && owner->second == session_id_) std::filesystem::remove(meta_path_);
-            }
-        } catch (const std::exception& error) {
-            try {
-                LogMessage(
-                    LogLevel::kWarn,
-                    LogComponent::kLock,
-                    "failed to remove writer metadata on shutdown",
-                    {
-                        {"path", meta_path_.string()},
-                        {"error", error.what()},
-                    });
-            } catch (const std::exception&) {
-            }
-        }
-    }
+    // Retain the last writer record. There is no atomic read-and-unlink
+    // operation for this path on a filesystem with host-local locking.
 
 #ifdef _WIN32
     if (lock_handle_ != nullptr) {
@@ -657,12 +613,12 @@ void ProcessLock::Release() noexcept {
         if (CloseHandle(handle) == 0) {
             const DWORD code = GetLastError();
             try {
-                LogMessage(
+                DeferLogMessage(
                     LogLevel::kWarn,
                     LogComponent::kLock,
                     "failed to release writer lock handle",
                     {{"error", std::system_category().message(static_cast<int>(code))}});
-            } catch (...) {
+            } catch (const std::exception&) {
             }
         }
         lock_handle_ = nullptr;
@@ -674,20 +630,6 @@ void ProcessLock::Release() noexcept {
         lock_fd_ = -1;
     }
 #endif
-
-    if (had_lock) {
-        try {
-            LogMessage(
-                LogLevel::kInfo,
-                LogComponent::kLock,
-                "lock release result",
-                {
-                    {"session_id", session_id_.empty() ? "unknown" : session_id_},
-                    {"result", "released"},
-                });
-        } catch (...) {
-        }
-    }
 
     session_id_.clear();
     meta_path_.clear();

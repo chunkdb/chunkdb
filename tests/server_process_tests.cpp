@@ -219,6 +219,7 @@ class ServerProcess {
                 assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
                 limit.rlim_cur = descriptor_limit;
                 assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+                assert(setenv("CHUNKDB_TEST_TRACE_ACCEPT_EXHAUSTION", "1", 1) == 0);
             }
             // A test runner may ignore SIGPIPE; the server must not rely on it.
             signal(SIGPIPE, SIG_DFL);
@@ -476,12 +477,15 @@ void TestStatementTimeoutFlag(const std::string& binary) {
 
 // SIGHUP reopens the audit log at its path, so a renamed file stops
 // growing (log rotation), and leaves the server running.
+void WaitForText(const std::filesystem::path& path, const std::string& text);
+
 void TestAuditLogReopensOnHangup(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-audit");
     const auto audit = dir.path() / "audit.log";
     const auto rotated = dir.path() / "audit.log.1";
     ServerProcess server(binary, dir.path() / "data", {"--auth", "none", "--audit-log", audit.string()});
     assert(Command(server.port(), "CREATE TABLE before_hangup (kind u8)") == "+OK\r\n");
+    WaitForText(audit, "before_hangup");
     std::filesystem::rename(audit, rotated);
     server.Signal(SIGHUP);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -491,6 +495,7 @@ void TestAuditLogReopensOnHangup(const std::string& binary) {
     }
     assert(server.Alive());
     assert(Command(server.port(), "CREATE TABLE after_hangup (kind u8)") == "+OK\r\n");
+    WaitForText(audit, "after_hangup");
     const auto old_lines = ReadFile(rotated);
     const auto new_lines = ReadFile(audit);
     assert(old_lines.find("before_hangup") != std::string::npos && old_lines.find("after_hangup") == std::string::npos);
@@ -670,13 +675,17 @@ void TestAcceptRecoversFromDescriptorExhaustion(const std::string& binary) {
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const auto warning = std::string("server listener cannot accept error=\"errno=") + std::to_string(EMFILE);
-    while (ReadFile(log).find(warning) == std::string::npos) {
+    const std::string_view attempt = "test observed accept EMFILE";
+    std::string exhausted;
+    for (;;) {
+        exhausted = ReadFile(log);
+        const auto first = exhausted.find(attempt);
+        if (first != std::string::npos && exhausted.find(attempt, first + attempt.size()) != std::string::npos) break;
         assert(server.Alive() && std::chrono::steady_clock::now() < deadline);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    const auto exhausted = ReadFile(log);
     assert(exhausted.find("WAL stream and worker queue limits sized using RLIMIT_NOFILE") != std::string::npos);
-    assert(exhausted.find(warning) == exhausted.rfind(warning));
+    assert(exhausted.find(warning) != std::string::npos && exhausted.find(warning) == exhausted.rfind(warning));
     // Recovery can include successful accepts between exhaustions, each
     // starting a new episode that may log its own warning.
     for (const auto fd : peers) close(fd);

@@ -8447,6 +8447,8 @@ void TestTabSeparatedScramAndFramingAudit() {
     malformed.SetReadDeadline(std::chrono::seconds(5));
     malformed.SendBytes(chunkdb::test::LineWithFrame("HELLO 3 USER admin! $1", next.first));
     assert(malformed.ReadLine().starts_with("-ERR SYNTAX "));
+    malformed.SendBytes(chunkdb::test::LineWithFrame("HELLO 3 USER admin$1 WITH statement_timeout_ms = -1", next.first));
+    assert(malformed.ReadLine().starts_with("-ERR SYNTAX "));
 
     RawClient terminal_hello("127.0.0.1", harness.port);
     terminal_hello.SetReadDeadline(std::chrono::seconds(5));
@@ -8465,6 +8467,7 @@ void TestTabSeparatedScramAndFramingAudit() {
            "-ERR PROTOCOL reason=protocol $1 is longer than its column holds (1024 bytes)\r\n");
     assert(terminal_auth.WaitForClose(std::chrono::seconds(5)));
 
+    engine_cfg.audit->DrainPendingForTests();
     std::ifstream audit(audit_path);
     std::string success, extra;
     assert(std::getline(audit, success));
@@ -8482,9 +8485,89 @@ void TestTabSeparatedScramAndFramingAudit() {
     };
     check_failure("INVALID_ARGUMENT", "admin", "invalid_login");
     check_failure("SYNTAX", "", "invalid_user_name");
+    check_failure("SYNTAX", "", "invalid_user_name");
     check_failure("PROTOCOL", "admin", "invalid_login");
     check_failure("PROTOCOL", "admin", "invalid_login");
     assert(!std::getline(audit, extra));
+}
+
+std::string ReadText(const std::filesystem::path& path);
+
+void TestStalledAuthFrameIsAudited() {
+    chunkdb::test::ScopedTempDir directory("chunkdb-stalled-auth-audit");
+    const auto path = directory.path() / "audit.jsonl";
+    auto engine_cfg = chunkdb::EngineConfig{.require_auth = true};
+    engine_cfg.audit = std::make_shared<chunkdb::AuditLog>(path);
+    auto config = BaseServerConfig();
+    config.client_io_timeout_ms = 2000U;
+    ServerHarness harness("stalled-auth-audit", BaseStoreConfig(), engine_cfg, config);
+    RawClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(8));
+    const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
+    client.SendBytes(chunkdb::test::HelloUserBytes(login, kAdminUser));
+    assert(client.ReadLine().starts_with("+SCRAM "));
+    client.SendBytes("AUTH $1\r\n$8\r\npart");
+    assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol HELLO 3 was not completed within the I/O timeout\r\n");
+    assert(client.WaitForClose(std::chrono::seconds(5)));
+    engine_cfg.audit->DrainPendingForTests();
+    const auto audit = ReadText(path);
+    assert(audit.find("\"event\":\"login\",\"user\":\"admin\"") != std::string::npos);
+    assert(audit.find("\"ok\":false,\"error_code\":\"PROTOCOL\",\"reason\":\"invalid_login\"") != std::string::npos);
+}
+
+void TestBlockedAuditDoesNotBlockTransport() {
+    chunkdb::test::ScopedTempDir directory("chunkdb-blocked-audit");
+    const auto path = directory.path() / "audit.jsonl";
+    auto engine_cfg = chunkdb::EngineConfig{.require_auth = true};
+    engine_cfg.audit = std::make_shared<chunkdb::AuditLog>(path);
+    ServerHarness harness("blocked-audit", BaseStoreConfig(), engine_cfg, BaseServerConfig());
+    RawClient admin("127.0.0.1", harness.port);
+    admin.SetReadDeadline(std::chrono::seconds(5));
+    admin.Login();
+    engine_cfg.audit->DrainPendingForTests();
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool blocked = false;
+    bool released = false;
+    const std::function<void()> hook = [&] {
+        std::unique_lock lock(mutex);
+        blocked = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+    };
+    engine_cfg.audit->SetBeforeWriteHookForTests(&hook);
+    admin.SendLine("CREATE TABLE audited (kind u8)");
+    {
+        std::unique_lock lock(mutex);
+        assert(changed.wait_for(lock, std::chrono::seconds(5), [&] { return blocked; }));
+    }
+    RawClient malformed("127.0.0.1", harness.port);
+    malformed.SetReadDeadline(std::chrono::seconds(5));
+    const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
+    malformed.SendBytes(chunkdb::test::LineWithFrame("HELLO 3 USER admin $1 WITH default_tag = $2", login.first) +
+                        "$1048577\r\n");
+    std::string rejected, created, pong;
+    const bool rejected_before_release = malformed.ReadLineWithin(std::chrono::seconds(5), &rejected);
+    const bool created_before_release = rejected_before_release && admin.ReadLineWithin(std::chrono::seconds(5), &created);
+    bool pong_before_release = false;
+    if (created_before_release) {
+        admin.SendLine("PING");
+        pong_before_release = admin.ReadLineWithin(std::chrono::seconds(5), &pong);
+    }
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    changed.notify_all();
+    engine_cfg.audit->DrainPendingForTests();
+    engine_cfg.audit->SetBeforeWriteHookForTests(nullptr);
+    assert(rejected_before_release && rejected.starts_with("-ERR PROTOCOL "));
+    assert(created_before_release && created == "+OK\r\n");
+    assert(pong_before_release && pong == "+PONG\r\n");
+    const auto audit = ReadText(path);
+    assert(audit.find("\"event\":\"create_table\"") != std::string::npos);
+    assert(audit.find("\"error_code\":\"PROTOCOL\",\"reason\":\"invalid_login\"") != std::string::npos);
 }
 
 void TestDelayedAuthRepliesDoNotOccupyWorkers() {
@@ -8779,6 +8862,7 @@ void TestProxyProtocolSourceAddress() {
         elsewhere.SendBytes(ProxyV2Header("203.0.113.2"));
         elsewhere.Login();
     }
+    engine_cfg.audit->DrainPendingForTests();
     const auto audit = ReadText(audit_path);
     const auto has = [&](const std::string& peer, const std::string& outcome) {
         for (std::size_t at = 0; (at = audit.find("\"peer\":\"" + peer + "\"", at)) != std::string::npos; ++at) {
@@ -8874,6 +8958,7 @@ void TestProxyProtocolOverTls() {
         }
         assert(refused);
     }
+    engine_cfg.audit->DrainPendingForTests();
     const auto audit = ReadText(audit_path);
     assert(audit.find("\"peer\":\"198.51.100.9\",\"ok\":true") != std::string::npos);
     assert(audit.find("\"peer\":\"2001:db8::9\",\"ok\":true") != std::string::npos);
@@ -9084,6 +9169,8 @@ int main(int argc, char** argv) {
         run("TestProxyProtocolParser", TestProxyProtocolParser);
         run("TestProxyProtocolSourceAddress", TestProxyProtocolSourceAddress);
         run("TestTabSeparatedScramAndFramingAudit", TestTabSeparatedScramAndFramingAudit);
+        run("TestStalledAuthFrameIsAudited", TestStalledAuthFrameIsAudited);
+        run("TestBlockedAuditDoesNotBlockTransport", TestBlockedAuditDoesNotBlockTransport);
         run("TestDelayedAuthRepliesDoNotOccupyWorkers", TestDelayedAuthRepliesDoNotOccupyWorkers);
         run("TestDelayedAuthReplyOutlivesHelloDeadline", TestDelayedAuthReplyOutlivesHelloDeadline);
         run("TestFailedLoginStreamBesideGoodClients", TestFailedLoginStreamBesideGoodClients);

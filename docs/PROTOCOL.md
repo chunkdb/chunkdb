@@ -27,8 +27,8 @@ HELLO 3 USER <name> $1    # client-first SCRAM message in parameter 1
 AUTH $1                 # client-final SCRAM message in parameter 1
 ```
 
-Spaces and horizontal tabs can separate the tokens in HELLO and AUTH.
-A terminal framing error after a recognized login line is also recorded when [login auditing](SERVER_FLAGS.md#logs) is enabled.
+Spaces and horizontal tabs can separate the tokens in HELLO and AUTH. The user name and its following parameter require a separator.
+Terminal framing errors and handshake timeouts after a recognized login line are queued when [login auditing](SERVER_FLAGS.md#logs) is enabled.
 The first reply is `+SCRAM <server-first>`; AUTH success is the HELLO map below.
 SCRAM-SHA-256 uses a GS2 header, nonce/salt/iteration fields and a client proof; messages are at most 1024 bytes.
 The client-first message starts with `n,,` for a login that is not bound, or with `p=tls-exporter,,` or `p=tls-server-end-point,,` for a login bound to its TLS connection (SCRAM-SHA-256-PLUS).
