@@ -1,4 +1,5 @@
 #include "server_socket.hpp"
+#include "chunkdb/logging.hpp"
 
 #include <cassert>
 #include <cerrno>
@@ -81,6 +82,37 @@ int SocketOption(SocketHandle socket, int level, int option) {
 #endif
     return value;
 }
+
+void ListenerBindingAndAcceptBackoff() {
+    Loopback connection;
+#ifdef _WIN32
+    assert(SocketOption(connection.listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE) != 0);
+    constexpr int exhausted = WSAEMFILE;
+    constexpr int interrupted = WSAEINTR;
+#else
+    constexpr int exhausted = EMFILE;
+    constexpr int interrupted = EINTR;
+#endif
+    int warnings = 0;
+    chunkdb::SetLogSinkForTests([&warnings](const std::string& line) {
+        assert(line.find("test listener cannot accept") != std::string::npos);
+        ++warnings;
+    });
+    AcceptBackoff backoff;
+    const auto initial = backoff.until();
+    assert(!backoff.OnError(interrupted, "test listener cannot accept"));
+    assert(backoff.until() == initial && warnings == 0);
+    const auto before = AcceptBackoff::Clock::now();
+    assert(backoff.OnError(exhausted, "test listener cannot accept"));
+    assert(backoff.until() >= before + std::chrono::milliseconds(250) && warnings == 1);
+    const auto first_pause = backoff.until();
+    assert(backoff.OnError(exhausted, "test listener cannot accept"));
+    assert(backoff.until() >= first_pause && warnings == 1);
+    backoff.OnAccepted();
+    assert(backoff.until() == initial);
+    assert(backoff.OnError(exhausted, "test listener cannot accept") && warnings == 2);
+    chunkdb::ResetLogSinkForTests();
+}
 void Keepalive() {
     Loopback connection;
     std::string error;
@@ -112,5 +144,6 @@ void InvalidDescriptorRemainsFailure() {
 }
 int main() {
     Keepalive(); LiveClientAndPendingData(); ClosedPeer(false); ClosedPeer(true); InvalidDescriptorRemainsFailure();
+    ListenerBindingAndAcceptBackoff();
     std::puts("socket timeout passed: live, pending data, FIN, reset, invalid descriptor");
 }

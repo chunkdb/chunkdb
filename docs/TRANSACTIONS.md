@@ -62,7 +62,7 @@ IF VERSION, IF ABSENT, and NOW() in writes are unavailable in transactions. A bl
 
 | Limit | Default |
 | --- | --- |
-| Lifetime from BEGIN, `--txn-max-duration-ms` | 5,000 ms |
+| Lifetime from BEGIN, `--txn-max-duration-ms` (1–31,536,000,000 ms) | 5,000 ms |
 | Written chunks in one table, `--txn-max-written-chunks` | 1,024 |
 | Distinct table and chunk-coordinate pairs read, `--txn-max-read-chunks` | 8,192 for read-write transactions |
 | Snapshot bookkeeping, private state, and block commit staging per transaction, `--txn-max-bytes` | 16 MiB |

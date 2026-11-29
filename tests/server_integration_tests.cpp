@@ -31,6 +31,7 @@
 #include "login_helpers.hpp"
 #include "feed_phase_watchdog.hpp"
 #include "listener_port_test_utils.hpp"
+#include "test_utils.hpp"
 #include "../src/audit_log.hpp"
 #include "../src/change_feed.hpp"
 #include "../src/proxy_protocol.hpp"
@@ -251,45 +252,17 @@ WinsockRuntime& EnsureWinsockRuntime() {
 // the kernel picks.
 class OccupiedPort {
   public:
-    explicit OccupiedPort(std::uint16_t port = 0) {
+    OccupiedPort() {
 #ifdef _WIN32
         (void)EnsureWinsockRuntime();
 #endif
-        socket_ = socket(AF_INET, SOCK_STREAM, 0);
-        if (socket_ == kInvalidSocket) {
-            throw std::runtime_error("failed to create port-holding socket");
-        }
-#ifdef _WIN32
-        // Without exclusive use, a later bind with SO_REUSEADDR (which the
-        // server sets) may take the port over on Windows.
-        int exclusive = 1;
-        if (setsockopt(
-                socket_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-                reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0) {
+        socket_ = chunkdb::server_detail::CreateListenSocket("127.0.0.1", 0);
+        try {
+            port_ = chunkdb::server_detail::ListenSocketPort(socket_);
+        } catch (const std::exception&) {
             CloseSocket(socket_);
-            throw std::runtime_error("failed to set SO_EXCLUSIVEADDRUSE");
+            throw;
         }
-#else
-        // A port a stopped server just closed may still have connections in
-        // TIME_WAIT; this still refuses a second listener.
-        int reuse = 1;
-        if (port != 0 && setsockopt(socket_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
-            CloseSocket(socket_);
-            throw std::runtime_error("failed to set SO_REUSEADDR");
-        }
-#endif
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        SocketLen len = static_cast<SocketLen>(sizeof(addr));
-        if (bind(socket_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-            listen(socket_, 1) != 0 ||
-            getsockname(socket_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-            CloseSocket(socket_);
-            throw std::runtime_error("failed to hold a loopback port");
-        }
-        port_ = ntohs(addr.sin_port);
     }
 
     ~OccupiedPort() { CloseSocket(socket_); }
@@ -326,8 +299,9 @@ constexpr const char* kAdminPassword = "secret";
 // fields these tests use.
 template <typename Client>
 std::unordered_map<std::string, std::string> ReadHelloReply(Client& client) {
+    chunkdb::test::FeedPhaseWatchdog::Phase("client: read HELLO reply");
     const auto text = [&client]() {
-        std::string line = client.ReadLine();
+        std::string line = client.ReadLine(false);
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
             line.pop_back();
         }
@@ -503,8 +477,8 @@ class RawClient {
         const int bytes = 65536;
         assert(setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes)) == 0);
     }
-    std::string ReadLine() {
-        chunkdb::test::FeedPhaseWatchdog::Phase("client: read reply line");
+    std::string ReadLine(bool report_phase = true) {
+        if (report_phase) chunkdb::test::FeedPhaseWatchdog::Phase("client: read reply line");
         auto extract = [&]() -> bool {
             const auto pos = pending_.find('\n');
             if (pos == std::string::npos) {
@@ -1246,8 +1220,8 @@ class TlsClient {
         const int bytes = 65536;
         assert(setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes)) == 0);
     }
-    std::string ReadLine() {
-        chunkdb::test::FeedPhaseWatchdog::Phase("client: read reply line");
+    std::string ReadLine(bool report_phase = true) {
+        if (report_phase) chunkdb::test::FeedPhaseWatchdog::Phase("client: read reply line");
         auto extract = [&]() -> bool {
             const auto pos = pending_.find('\n');
             if (pos == std::string::npos) {
@@ -5705,14 +5679,15 @@ void TestReadTimeoutLogsPhaseAndReason() {
 
     ServerHarness harness("slow-client-timeout-log", store_cfg, engine_cfg, server_cfg);
     RawClient stalled("127.0.0.1", harness.port);
+    stalled.SetReadDeadline(std::chrono::seconds(2));
     stalled.Hello();
     stalled.SendBytes("PING");
 
-    assert(stalled.WaitForClose(std::chrono::milliseconds(1500)));
-    assert(logs.WaitContains("connection terminated", std::chrono::seconds(2)));
-    assert(logs.Contains("phase=read"));
-    assert(logs.Contains("reason=timeout"));
-    assert(logs.CountContains("connection terminated") == 1);
+    if (!stalled.WaitForClose(std::chrono::milliseconds(1500)))
+        throw std::runtime_error("partial request line did not time out; captured log:\n" + logs.Text());
+    constexpr std::string_view expected = "connection terminated phase=read reason=timeout";
+    if (!logs.WaitContains(expected, std::chrono::seconds(2)) || logs.CountContains("connection terminated") != 1U)
+        throw std::runtime_error("expected one read-timeout termination; captured log:\n" + logs.Text());
 }
 
 void TestSendAfterTimedOutCloseReturnsErrorInsteadOfSigpipe() {
@@ -7158,16 +7133,14 @@ void TestServerHarnessStartupFailure() {
     // The harness waits for its own listener and never probes the occupied one.
     assert(!occupied.HasPendingConnection());
     RethrowBackgroundServerError();
-    // The same holds when another listener takes the port while the server
-    // is stopped: Restart reports the listen failure instead of probing it.
+    // Restart reports the listen failure instead of probing another listener.
     {
         ServerHarness harness("harness-restart-taken-port", BaseStoreConfig(),
             chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
-        // Restart on the port the server picked, as a test-given port is kept.
-        harness.saved_server_config.port = harness.port;
+        const OccupiedPort taken;
         harness.server->Stop();
         harness.JoinStopped();
-        const OccupiedPort taken(harness.port);
+        harness.saved_server_config.port = taken.port();
         const auto restarted = Clock::now();
         std::string reported;
         try {
@@ -7176,7 +7149,7 @@ void TestServerHarnessStartupFailure() {
             reported = error.what();
         }
         assert(reported.find("port is already in use") != std::string::npos &&
-            reported.find(std::to_string(harness.port)) != std::string::npos);
+            reported.find(std::to_string(taken.port())) != std::string::npos);
         // Reported by Run, not after the 3 s listener wait.
         assert(Clock::now() - restarted < std::chrono::seconds(3));
         assert(!taken.HasPendingConnection());
@@ -9253,6 +9226,163 @@ class ScheduledAuthHook : public chunkdb::FeedDeliveryTestHook {
     std::size_t scheduled_ = 0U;
 };
 
+void TestTabSeparatedScramAndFramingAudit() {
+    chunkdb::test::ScopedTempDir directory("chunkdb-hello-tab-audit");
+    const auto audit_path = directory.path() / "audit.jsonl";
+    auto engine_cfg = chunkdb::EngineConfig{.require_auth = true};
+    engine_cfg.audit = std::make_shared<chunkdb::AuditLog>(audit_path);
+    ServerHarness harness("hello-tab-audit", BaseStoreConfig(), engine_cfg, BaseServerConfig());
+
+    RawClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(5));
+    const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
+    const std::string hello = "\tHELLO\t3\tUSER\t" + std::string(kAdminUser) + "\t$1";
+    client.SendBytes(chunkdb::test::LineWithFrame(hello + "\tWITH\tclient_name\t=\t'tab-client'", login.first));
+    const auto first = client.ReadLine();
+    assert(first.starts_with("+SCRAM "));
+    auto auth = chunkdb::test::AuthBytes(login, kAdminPassword, first);
+    auth.bytes[4] = '\t';
+    client.SendBytes(auth.bytes);
+    const auto fields = ReadHelloReply(client);
+    assert(fields.at("protocol") == "3" && fields.at("server_signature") == auth.server_signature);
+    client.SendLine("PING");
+    assert(client.ReadLine() == "+PONG\r\n");
+
+    RawClient rejected("127.0.0.1", harness.port);
+    rejected.SetReadDeadline(std::chrono::seconds(5));
+    const auto next = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
+    const std::string oversized_tag(257U, 'x');
+    rejected.SendBytes(chunkdb::test::LineWithFrame(hello + "\tWITH\tdefault_tag\t=\t$2", next.first) +
+                       "$257\r\n" + oversized_tag + "\r\n");
+    assert(rejected.ReadLine().starts_with("-ERR INVALID_ARGUMENT reason=option_value"));
+
+    RawClient malformed("127.0.0.1", harness.port);
+    malformed.SetReadDeadline(std::chrono::seconds(5));
+    malformed.SendBytes(chunkdb::test::LineWithFrame("HELLO 3 USER admin! $1", next.first));
+    assert(malformed.ReadLine().starts_with("-ERR SYNTAX "));
+    malformed.SendBytes(chunkdb::test::LineWithFrame("HELLO 3 USER admin$1 WITH statement_timeout_ms = -1", next.first));
+    assert(malformed.ReadLine().starts_with("-ERR SYNTAX "));
+
+    RawClient terminal_hello("127.0.0.1", harness.port);
+    terminal_hello.SetReadDeadline(std::chrono::seconds(5));
+    terminal_hello.SendBytes(chunkdb::test::LineWithFrame(hello + " WITH default_tag = $2", next.first) +
+                             "$1048577\r\n");
+    assert(terminal_hello.ReadLine() ==
+           "-ERR PROTOCOL reason=parameter_framing unparsed parameter bytes exceed the configured limit\r\n");
+    assert(terminal_hello.WaitForClose(std::chrono::seconds(5)));
+
+    RawClient terminal_auth("127.0.0.1", harness.port);
+    terminal_auth.SetReadDeadline(std::chrono::seconds(5));
+    terminal_auth.SendBytes(chunkdb::test::LineWithFrame(hello, next.first));
+    assert(terminal_auth.ReadLine().starts_with("+SCRAM "));
+    terminal_auth.SendBytes("AUTH\t$1\r\n$1025\r\n");
+    assert(terminal_auth.ReadLine() ==
+           "-ERR PROTOCOL reason=parameter_frame_limit $1 is longer than its column holds (1024 bytes)\r\n");
+    assert(terminal_auth.WaitForClose(std::chrono::seconds(5)));
+
+    engine_cfg.audit->DrainPendingForTests();
+    std::ifstream audit(audit_path);
+    std::string success, extra;
+    assert(std::getline(audit, success));
+    assert(success.find("\"event\":\"login\"") != std::string::npos &&
+           success.find("\"ok\":true") != std::string::npos);
+    const auto check_failure = [&](const char* code, const char* user, const char* reason) {
+        std::string failure;
+        assert(std::getline(audit, failure));
+        assert(failure.find("\"event\":\"login\"") != std::string::npos &&
+               failure.find("\"ok\":false") != std::string::npos &&
+               failure.find(std::string("\"error_code\":\"") + code + "\"") != std::string::npos &&
+               failure.find(std::string("\"user\":\"") + user + "\"") != std::string::npos &&
+               failure.find(std::string("\"reason\":\"") + reason + "\"") != std::string::npos);
+        assert(failure.find(next.first) == std::string::npos && failure.find(oversized_tag) == std::string::npos);
+    };
+    check_failure("INVALID_ARGUMENT", "admin", "invalid_login");
+    check_failure("SYNTAX", "", "invalid_user_name");
+    check_failure("SYNTAX", "", "invalid_user_name");
+    check_failure("PROTOCOL", "admin", "invalid_login");
+    check_failure("PROTOCOL", "admin", "invalid_login");
+    assert(!std::getline(audit, extra));
+}
+
+std::string ReadText(const std::filesystem::path& path);
+
+void TestStalledAuthFrameIsAudited() {
+    chunkdb::test::ScopedTempDir directory("chunkdb-stalled-auth-audit");
+    const auto path = directory.path() / "audit.jsonl";
+    auto engine_cfg = chunkdb::EngineConfig{.require_auth = true};
+    engine_cfg.audit = std::make_shared<chunkdb::AuditLog>(path);
+    auto config = BaseServerConfig();
+    config.client_io_timeout_ms = 2000U;
+    ServerHarness harness("stalled-auth-audit", BaseStoreConfig(), engine_cfg, config);
+    RawClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(8));
+    const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
+    client.SendBytes(chunkdb::test::HelloUserBytes(login, kAdminUser));
+    assert(client.ReadLine().starts_with("+SCRAM "));
+    client.SendBytes("AUTH $1\r\n$8\r\npart");
+    assert(client.ReadLine() == "-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed within the I/O timeout\r\n");
+    assert(client.WaitForClose(std::chrono::seconds(5)));
+    engine_cfg.audit->DrainPendingForTests();
+    const auto audit = ReadText(path);
+    assert(audit.find("\"event\":\"login\",\"user\":\"admin\"") != std::string::npos);
+    assert(audit.find("\"ok\":false,\"error_code\":\"PROTOCOL\",\"reason\":\"invalid_login\"") != std::string::npos);
+}
+
+void TestBlockedAuditDoesNotBlockTransport() {
+    chunkdb::test::ScopedTempDir directory("chunkdb-blocked-audit");
+    const auto path = directory.path() / "audit.jsonl";
+    auto engine_cfg = chunkdb::EngineConfig{.require_auth = true};
+    engine_cfg.audit = std::make_shared<chunkdb::AuditLog>(path);
+    ServerHarness harness("blocked-audit", BaseStoreConfig(), engine_cfg, BaseServerConfig());
+    RawClient admin("127.0.0.1", harness.port);
+    admin.SetReadDeadline(std::chrono::seconds(5));
+    admin.Login();
+    engine_cfg.audit->DrainPendingForTests();
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool blocked = false;
+    bool released = false;
+    const std::function<void()> hook = [&] {
+        std::unique_lock lock(mutex);
+        blocked = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+    };
+    engine_cfg.audit->SetBeforeWriteHookForTests(&hook);
+    admin.SendLine("CREATE TABLE audited (kind u8)");
+    {
+        std::unique_lock lock(mutex);
+        assert(changed.wait_for(lock, std::chrono::seconds(5), [&] { return blocked; }));
+    }
+    RawClient malformed("127.0.0.1", harness.port);
+    malformed.SetReadDeadline(std::chrono::seconds(5));
+    const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
+    malformed.SendBytes(chunkdb::test::LineWithFrame("HELLO 3 USER admin $1 WITH default_tag = $2", login.first) +
+                        "$1048577\r\n");
+    std::string rejected, created, pong;
+    const bool rejected_before_release = malformed.ReadLineWithin(std::chrono::seconds(5), &rejected);
+    const bool created_before_release = rejected_before_release && admin.ReadLineWithin(std::chrono::seconds(5), &created);
+    bool pong_before_release = false;
+    if (created_before_release) {
+        admin.SendLine("PING");
+        pong_before_release = admin.ReadLineWithin(std::chrono::seconds(5), &pong);
+    }
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    changed.notify_all();
+    engine_cfg.audit->DrainPendingForTests();
+    engine_cfg.audit->SetBeforeWriteHookForTests(nullptr);
+    assert(rejected_before_release && rejected.starts_with("-ERR PROTOCOL "));
+    assert(created_before_release && created == "+OK\r\n");
+    assert(pong_before_release && pong == "+PONG\r\n");
+    const auto audit = ReadText(path);
+    assert(audit.find("\"event\":\"create_table\"") != std::string::npos);
+    assert(audit.find("\"error_code\":\"PROTOCOL\",\"reason\":\"invalid_login\"") != std::string::npos);
+}
+
 void TestDelayedAuthRepliesDoNotOccupyWorkers() {
     ScheduledAuthHook hook;
     auto engine_cfg = chunkdb::EngineConfig{.require_auth = true, .max_auth_failures = 5};
@@ -9545,6 +9675,7 @@ void TestProxyProtocolSourceAddress() {
         elsewhere.SendBytes(ProxyV2Header("203.0.113.2"));
         elsewhere.Login();
     }
+    engine_cfg.audit->DrainPendingForTests();
     const auto audit = ReadText(audit_path);
     const auto has = [&](const std::string& peer, const std::string& outcome) {
         for (std::size_t at = 0; (at = audit.find("\"peer\":\"" + peer + "\"", at)) != std::string::npos; ++at) {
@@ -9639,6 +9770,7 @@ void TestProxyProtocolOverTls() {
         }
         assert(refused);
     }
+    engine_cfg.audit->DrainPendingForTests();
     const auto audit = ReadText(audit_path);
     assert(audit.find("\"peer\":\"198.51.100.9\",\"ok\":true") != std::string::npos);
     assert(audit.find("\"peer\":\"2001:db8::9\",\"ok\":true") != std::string::npos);
@@ -9853,6 +9985,9 @@ int main(int argc, char** argv) {
         run("TestReadTimeoutLogsPhaseAndReason", TestReadTimeoutLogsPhaseAndReason);
         run("TestProxyProtocolParser", TestProxyProtocolParser);
         run("TestProxyProtocolSourceAddress", TestProxyProtocolSourceAddress);
+        run("TestTabSeparatedScramAndFramingAudit", TestTabSeparatedScramAndFramingAudit);
+        run("TestStalledAuthFrameIsAudited", TestStalledAuthFrameIsAudited);
+        run("TestBlockedAuditDoesNotBlockTransport", TestBlockedAuditDoesNotBlockTransport);
         run("TestDelayedAuthRepliesDoNotOccupyWorkers", TestDelayedAuthRepliesDoNotOccupyWorkers);
         run("TestDelayedAuthReplyOutlivesHelloDeadline", TestDelayedAuthReplyOutlivesHelloDeadline);
         run("TestFailedLoginStreamBesideGoodClients", TestFailedLoginStreamBesideGoodClients);

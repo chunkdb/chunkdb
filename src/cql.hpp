@@ -603,6 +603,8 @@ struct Parsed {
 // How AGGREGATE names `function` in its reply and errors: `count(*)`,
 // `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
 [[nodiscard]] std::string AggregateFunctionName(const AggregateFunction& function);
-[[nodiscard]] HelloRequest ParseHello(std::string_view line);
+// If supplied, parsed_user receives the complete USER field for audit
+// validation, even if that field or a later part of HELLO fails to parse.
+[[nodiscard]] HelloRequest ParseHello(std::string_view line, std::string* parsed_user = nullptr);
 
 }  // namespace chunkdb::cql

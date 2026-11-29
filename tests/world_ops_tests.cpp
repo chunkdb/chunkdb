@@ -1275,6 +1275,10 @@ void TestMetricsTableLabels() {
     tables[1].table = "odd\"name\\x\n";
     tables[1].stats.checkpoints = 9;
     const auto text = registry.RenderPrometheus(tables, 0);
+    assert(text.find("# HELP chunkdb_connections_rejected_total Connections rejected for an invalid "
+                     "PROXY header or exceeding the per-address handshake limit.\n") != std::string::npos);
+    assert(text.find("# HELP chunkdb_background_checkpoints_total Checkpoints completed by background maintenance.\n")
+           != std::string::npos);
     assert(text.find("chunkdb_checkpoints_total{table=\"terrain\"} 7\n") != std::string::npos);
     assert(text.find("chunkdb_checkpoints_total{table=\"odd\\\"name\\\\x\\n\"} 9\n") != std::string::npos);
     assert(text.find("chunkdb_open_wal_streams{table=\"terrain\"} 2\n") != std::string::npos);

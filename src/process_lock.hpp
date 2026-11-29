@@ -1,8 +1,10 @@
 #pragma once
 
-#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,10 +37,13 @@ class ProcessLock {
     friend class CommitOwnerArtifactIo;
     struct RootDirectoryOwner;
     [[nodiscard]] std::intptr_t NativeRootForArtifacts() const noexcept;
-    [[nodiscard]] std::string BuildWriterMetadata() const;
-    void WriteWriterMetadata();
+    using HeartbeatClock = std::chrono::steady_clock;
+    [[nodiscard]] std::string BuildWriterMetadata(std::uint64_t heartbeat_ms) const;
+    [[nodiscard]] HeartbeatClock::time_point WriteWriterMetadata(void (*before_replace)() = nullptr);
     void StartWriterHeartbeat();
     void StopWriterHeartbeat() noexcept;
+    void RefreshWriterHeartbeat();
+    void WatchWriterHeartbeat();
     void Release() noexcept;
 
     std::filesystem::path data_dir_;
@@ -54,10 +59,22 @@ class ProcessLock {
     std::string session_id_;
     // This host's identity, recorded as `host` in `writer.meta`.
     std::string host_;
-    std::atomic<bool> heartbeat_stop_{false};
+    // Holds heartbeat state only. Metadata I/O always runs without it.
+    std::mutex heartbeat_mutex_;
+    std::condition_variable heartbeat_changed_;
+    // Sample time of the last published record, including time spent writing it.
+    HeartbeatClock::time_point heartbeat_published_at_{};
+    bool heartbeat_stop_ = false;
+    bool heartbeat_failed_ = false;
+    bool heartbeat_degraded_ = false;
     std::thread heartbeat_thread_;
-    mutable std::mutex meta_mutex_;
+    std::thread heartbeat_watchdog_;
 };
+
+#if defined(CHUNKDB_FAILPOINTS)
+// Runs before an asynchronous heartbeat replaces writer.meta.
+void SetWriterHeartbeatBeforeReplaceHookForTests(const std::function<void()>* hook) noexcept;
+#endif
 
 // The writer lock for a read-write open of `data_dir`, or nullptr when the
 // open does not take one (read-only, or the single-writer guard disabled).

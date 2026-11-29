@@ -71,6 +71,10 @@ Three-dimensional names append `_<z>` to each large-directory and chunk stem.
 Large-chunk coordinates are floor division by the manifest's large-chunk dimensions.
 Noncanonical names, wrong axis counts, or artifacts placed in another large directory are invalid.
 SHOW TABLE STATS reports the lengths of these live images, WALs and index files. The local feed archive contributes to `archive_bytes`. The archiver samples continuous archive WALs separately by table epoch at the directory destination or in command staging and publishes the count as `wal_archive_bytes`. See [Table stats](reference/CHUNKS.md#table-stats).
+
+The exclusive writer's `data_dir/.chunkdb.lock/writer.meta` holds its identity and heartbeat. The `heartbeat_ms` field is an unsigned decimal Unix timestamp in milliseconds, refreshed every 250 ms while the writer holds the lock.
+The reader accepts up to 4096 bytes. The last record remains after shutdown and its timestamp is diagnostic. See [writer ownership](DURABILITY_CONTRACT.md#writer-ownership).
+
 The catalog's directory names match `[a-z0-9][a-z0-9_-]{0,63}`, excluding `con`, `prn`, `aux`, `nul`, `com0`–`com9` and `lpt0`–`lpt9`; CQL identifiers follow the grammar in [CQL](CQL.md).
 Entries in `tables/` with invalid names are ignored; a table directory with a valid name and no manifest is damage.
 
@@ -634,6 +638,7 @@ The 28-byte ownership record contains `CKXO`, the 16-byte epoch, the index id as
 DROP INDEX syncs removal of the definition before renaming the owned slot to a private directory. Both normal cleanup and startup sync the parent before erasing a retired directory's contents or owner. Private directories use `.chunkdb-index-<epoch hex>-<id>-creating` and `.chunkdb-index-<epoch hex>-<id>-removing`. Writer startup resumes creation for defined indexes and retires unlisted slots with matching ownership.
 The default location is `indexes/<id>`. If a defined index's location exists but cannot prove ownership, the writer preserves it and records a new location before creating a replacement. The 44-byte file `indexes/.chunkdb-index-<epoch hex>-<id>-location` contains `CKXL`, the 16-byte table epoch, the slot id as a little-endian `u32`, a nonzero 16-byte location id, and CRC32 over the first 40 bytes. The location id selects `indexes/.chunkdb-index-<epoch hex>-<id>-replacement-<location hex>`. A record pointing to an absent directory is usable and can be followed by a rebuild. DROP retires the selected owned directory and leaves the mapping available for reuse of its slot.
 An oversized mutation can create `spill-<generation>-<sequence>` files and an unlisted `run-<generation>` in the owned directory. The spill files are private sort input. Only the runs listed in the index manifest are loaded on restart. Writer recovery removes the spill files and unlisted runs, retaining the run generation floor.
+Secondary index run generations are positive decimal values written without signs, whitespace or leading zeroes. Only canonical run names reserve generations.
 
 The [secondary index component](design/INDEXES.md) uses the recovered chunk coordinates and stored revisions to refresh stale chunk entries, and rebuilds from recovered images and WAL when its files cannot be trusted.
 Integers are little-endian; coordinates are the table's active axes as two's-complement u64 values.

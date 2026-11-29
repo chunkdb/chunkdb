@@ -330,8 +330,8 @@ std::string MetricsRegistry::RenderPrometheus(
         "Accepted client connections waiting for a worker.",
         pending_connections_.load(std::memory_order_relaxed));
 
-    out += "# HELP chunkdb_connections_rejected_total Connections rejected because the "
-           "pending queue was full.\n";
+    out += "# HELP chunkdb_connections_rejected_total Connections rejected for an invalid "
+           "PROXY header or exceeding the per-address handshake limit.\n";
     out += "# TYPE chunkdb_connections_rejected_total counter\n";
     AppendCounter(
         &out, "chunkdb_connections_rejected_total", "",
@@ -381,7 +381,7 @@ std::string MetricsRegistry::RenderPrometheus(
         {"chunkdb_checkpoints_total", "counter", "Chunk checkpoints written.",
          &StoreRuntimeStats::checkpoints},
         {"chunkdb_background_checkpoints_total", "counter",
-         "Checkpoints completed by the background maintenance thread.",
+         "Checkpoints completed by background maintenance.",
          &StoreRuntimeStats::background_checkpoints},
         {"chunkdb_background_checkpoint_failures_total", "counter",
          "Background checkpoint attempts that failed.",

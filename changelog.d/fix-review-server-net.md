@@ -1,0 +1,6 @@
+- Pause and log listener accept failures under descriptor exhaustion, bind exclusively on Windows, and support bracketed IPv6 server and exporter URIs. (#353)
+- Validate numeric server flags as bounded decimal values, including the 365-day transaction lifetime limit, and report the flag when validation fails. (#353)
+- Accept tabs in HELLO and AUTH, audit terminal login framing errors, validate the full login user field, and correct the HELP text for connection rejections and background checkpoints. (#353)
+- Report blocked writer heartbeats without waiting on the log sink. Retain bounded writer metadata and refuse startup over a record naming another host regardless of heartbeat age. (#353)
+- Queue audit output off the transport thread and record timed-out login frames. Require a separator after the HELLO user name. (#353)
+- Require canonical secondary index run names before they can reserve a generation. (#353)

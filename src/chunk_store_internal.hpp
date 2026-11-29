@@ -239,8 +239,6 @@ struct VersionClockWaitTestHook {
 inline void CrashAtFailpoint(const char* key) noexcept {
     if (kFailpointsCompiled && key != nullptr && ConsumeFailpointEnv(key)) ExitAbruptly(86);
 }
-[[nodiscard]] bool TryParseInt64(const std::string& text, std::int64_t* out);
-[[nodiscard]] bool TryParseUint64(const std::string& text, std::uint64_t* out);
 [[nodiscard]] bool IsProcessAlive(std::int64_t pid);
 
 [[nodiscard]] std::vector<std::uint8_t> LoadFile(

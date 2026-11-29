@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <future>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +18,7 @@
 #include <vector>
 
 #include "chunkdb/engine.hpp"
+#include "chunkdb/server_defaults.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
 #include "txn_test_utils.hpp"
@@ -621,7 +621,7 @@ struct CountReclaims final : chunkdb::CommandEngineTestHook {
 // A transaction within its duration keeps its share of --txn-total-bytes,
 // also with the largest duration.
 void TestUnexpiredTransactionKeepsBudget() {
-    Fixture f(OneCopyBudget(std::chrono::milliseconds(std::numeric_limits<std::int64_t>::max())));
+    Fixture f(OneCopyBudget(chunkdb::kMaxTxnDuration));
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");

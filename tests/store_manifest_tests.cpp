@@ -526,6 +526,16 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
 
     RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, incompat), foreign_option);
     auto before = Tree(data_dir);
+    const auto expect_unchanged = [&](bool writable) {
+        auto after = Tree(data_dir);
+        // A writer acquires the lock before checking table features. It can
+        // replace the retained diagnostic record even when the open is refused.
+        if (writable) {
+            constexpr auto kWriterMetadata = ".chunkdb.lock/writer.meta";
+            before.at(kWriterMetadata) = after.at(kWriterMetadata);
+        }
+        assert(after == before);
+    };
     for (const bool read_only : {false, true}) {
         auto config = catalog_config;
         if (read_only) {
@@ -533,7 +543,7 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
         }
         const auto message = ExpectRefused([&] { chunkdb::test::OwnedTableStore store(config, "default"); });
         assert(Contains(message, "does not support (unknown incompat=0x40000000"));
-        assert(Tree(data_dir) == before);
+        expect_unchanged(!read_only);
     }
     assert(Run(verify, "--data-dir \"" + data_dir.string() + "\"", log, &output) == 1);
     assert(Contains(output, "VERIFY error manifest_unknown_features"));
@@ -545,7 +555,7 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
             ExpectRefused([&] { chunkdb::test::OwnedTableStore store(catalog_config, "default"); });
         assert(Contains(message, "can only be opened read-only"));
         assert(Contains(message, "ro_compat=0x8"));
-        assert(Tree(data_dir) == before);
+        expect_unchanged(true);
     }
     {
         auto read_only = catalog_config; read_only.access_mode = chunkdb::AccessMode::kReadOnly;
@@ -558,12 +568,13 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
             throw;
         }
     }
+    expect_unchanged(false);
     // The server always opens read-write.
     assert(Run(server, ServerArgs(data_dir), log, &output) != 0);
     assert(Contains(output, "table 'default'"));
     assert(Contains(output, "can only be opened read-only"));
     assert(!Contains(output, "store initialized"));
-    assert(Tree(data_dir) == before);
+    expect_unchanged(true);
     assert(Run(verify, "--data-dir \"" + data_dir.string() + "\"", log, &output) == 1);
     assert(Contains(output, "VERIFY warning manifest_unknown_features"));
     assert(Contains(output, " errors=0"));

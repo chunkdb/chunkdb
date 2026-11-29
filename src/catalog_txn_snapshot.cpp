@@ -1,4 +1,5 @@
 #include "chunkdb/table_catalog.hpp"
+#include "chunkdb/server_defaults.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -100,9 +101,7 @@ std::vector<CatalogTxnSnapshot> TableCatalog::CaptureTxnSnapshots(
     std::chrono::milliseconds max_duration, std::stop_token cancelled,
     const std::function<bool(const std::string&)>& reserve_entry) {
     if (max_duration.count() <= 0) throw std::invalid_argument("transaction duration must be positive");
-    constexpr auto duration_cap = std::chrono::hours(24 * 365);
-    const auto deadline = std::chrono::steady_clock::now() +
-        std::min(max_duration, std::chrono::duration_cast<std::chrono::milliseconds>(duration_cap));
+    const auto deadline = std::chrono::steady_clock::now() + std::min(max_duration, kMaxTxnDuration);
     std::vector<std::shared_ptr<Table>> tables;
     std::vector<std::optional<Table::Lease>> leases;
     std::vector<CatalogTxnSnapshot> snapshots;
@@ -203,9 +202,7 @@ std::vector<CatalogTxnLease> TableCatalog::AcquireTxnTables(
     std::chrono::milliseconds max_duration, std::stop_token cancelled) {
     if (participants.empty()) throw std::invalid_argument("transaction table cohort is empty");
     if (max_duration.count() <= 0) throw std::invalid_argument("transaction duration must be positive");
-    constexpr auto duration_cap = std::chrono::hours(24 * 365);
-    const auto deadline = std::chrono::steady_clock::now() +
-        std::min(max_duration, std::chrono::duration_cast<std::chrono::milliseconds>(duration_cap));
+    const auto deadline = std::chrono::steady_clock::now() + std::min(max_duration, kMaxTxnDuration);
     for (const auto& participant : participants)
         if (!participant.table) throw std::invalid_argument("transaction table owner is missing");
     std::vector<CatalogTxnParticipant> ordered(participants.begin(), participants.end());

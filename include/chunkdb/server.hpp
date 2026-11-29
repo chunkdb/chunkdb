@@ -140,8 +140,8 @@ class ChunkServer {
     // Under lifecycle_mutex_: Stop was called. Run, before or while it binds
     // its listener, then returns without serving.
     bool stop_requested_ = false;
-    // Signalled when Run binds its listener, fails, or ends on a Stop before
-    // binding it.
+    // Signalled when Run publishes the listener, fails or sees a prior Stop,
+    // and when Stop interrupts an accept backoff.
     std::condition_variable listening_cv_;
     std::mutex pending_clients_mutex_;
     std::mutex active_clients_mutex_;

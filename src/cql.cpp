@@ -91,7 +91,7 @@ std::size_t ReadQuoted(std::string_view line, std::size_t at, std::size_t column
 
 Token Lex(std::string_view line, std::size_t* position, LexMode mode) {
     std::size_t& at = *position;
-    while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) {
+    while (at < line.size() && IsHorizontalSpace(line[at])) {
         ++at;
     }
     const std::size_t start = at;
@@ -359,13 +359,22 @@ class Parser {
   public:
     explicit Parser(std::string_view line) : line_(line) {}
 
-    [[nodiscard]] HelloRequest Hello() {
+    [[nodiscard]] HelloRequest Hello(std::string* parsed_user) {
         HelloRequest result;
         Expect("hello");
         result.protocol = Unsigned("a protocol version", std::numeric_limits<std::uint64_t>::max());
         if (Accept("user")) {
-            if (Peek().kind != TokenKind::kWord) Fail(Peek().column, "expected a user name");
-            result.user = Take().text;
+            // USER consumes a complete whitespace-separated field. Prevent
+            // the lexer from accepting a name followed immediately by $1.
+            while (at_ < line_.size() && IsHorizontalSpace(line_[at_])) ++at_;
+            const auto start = at_;
+            while (at_ < line_.size() && !IsHorizontalSpace(line_[at_])) ++at_;
+            const auto field = line_.substr(start, at_ - start);
+            if (parsed_user != nullptr) *parsed_user = field;
+            if (field.empty() || !IsWordStart(field.front()) ||
+                !std::all_of(field.begin() + 1, field.end(), IsWordPart))
+                Fail(start + 1U, "expected a user name followed by whitespace and $1");
+            result.user.emplace(field);
             const auto first = Value(true);
             const auto* parameter = std::get_if<Parameter>(&first);
             if (parameter == nullptr || parameter->index != 1U)
@@ -414,7 +423,7 @@ class Parser {
     [[nodiscard]] Token Next() {
         if (steps_) {
             std::size_t at = at_;
-            while (at < line_.size() && (line_[at] == ' ' || line_[at] == '\t')) ++at;
+            while (at < line_.size() && IsHorizontalSpace(line_[at])) ++at;
             if (at < line_.size() && line_[at] == ';') {
                 at_ = at + 1U;
                 return Token{.kind = TokenKind::kEnd, .text = ";", .column = at + 1U};
@@ -1947,9 +1956,9 @@ std::string AggregateFunctionName(const AggregateFunction& function) {
     return std::string(name) + "(" + (function.kind == Kind::kCount ? std::string("*") : function.column) + ")";
 }
 
-HelloRequest ParseHello(std::string_view line) {
+HelloRequest ParseHello(std::string_view line, std::string* parsed_user) {
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.remove_suffix(1);
-    return Parser(line).Hello();
+    return Parser(line).Hello(parsed_user);
 }
 
 }  // namespace chunkdb::cql

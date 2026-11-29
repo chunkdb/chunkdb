@@ -8,6 +8,7 @@
 #include <system_error>
 
 #include "chunk_store_internal.hpp"
+#include "decimal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "secondary_index.hpp"
@@ -370,13 +371,11 @@ bool IsStoreEntryName(const std::string& name) {
     if (!StartsWith(name, "L_")) {
         return false;
     }
-    const std::string rest = name.substr(2);
-    const std::size_t separator = rest.find('_');
-    std::int64_t x = 0;
-    std::int64_t y = 0;
-    return separator != std::string::npos &&
-           TryParseInt64(rest.substr(0, separator), &x) &&
-           TryParseInt64(rest.substr(separator + 1), &y);
+    const auto rest = std::string_view(name).substr(2);
+    const auto separator = rest.find('_');
+    return separator != std::string_view::npos &&
+           ParseStoredInt64(rest.substr(0, separator)).has_value() &&
+           ParseStoredInt64(rest.substr(separator + 1)).has_value();
 }
 
 std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir) {

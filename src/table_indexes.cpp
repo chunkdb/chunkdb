@@ -7,6 +7,7 @@
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "decimal.hpp"
 #include "file_permissions.hpp"
 #include "durability_io.hpp"
 #include "chunkdb/logging.hpp"
@@ -235,9 +236,9 @@ bool OwnsTableIndexDirectory(const std::filesystem::path& path, const StoreId& e
             })) return false;
         slot = slot.substr(0U, suffix_at);
     }
-    std::uint64_t id = 0U;
-    return TryParseUint64(std::string(slot), &id) && id > 0U && id <= kMaxTableIndexes &&
-        slot == std::to_string(id) && HasIndexOwner(path, epoch, static_cast<std::uint32_t>(id));
+    const auto id = ParseDecimal<std::uint32_t>(slot);
+    return id && *id > 0U && *id <= kMaxTableIndexes && slot == std::to_string(*id) &&
+        HasIndexOwner(path, epoch, *id);
 }
 
 bool TableIndexSlotAvailable(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id) {

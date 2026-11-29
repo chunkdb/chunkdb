@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <csignal>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -298,6 +299,10 @@ void ChunkServer::Run() {
         // A reader of a pipe or file learns the port of --port 0 from this line.
         FlushLog();
 
+        AcceptBackoff accept_backoff;
+#if defined(CHUNKDB_FAILPOINTS) && defined(__linux__)
+        const bool trace_accept_exhaustion = std::getenv("CHUNKDB_TEST_TRACE_ACCEPT_EXHAUSTION") != nullptr;
+#endif
         while (running_.load()) {
 #ifdef _WIN32
             WSAPOLLFD poll_fd{};
@@ -338,14 +343,23 @@ void ChunkServer::Run() {
                 &client_size);
 
             if (client_socket == kInvalidSocket) {
-                if (IsSocketInterruptedError(CurrentSocketErrorCode())) {
-                    continue;
+                const int code = CurrentSocketErrorCode();
+                if (!running_.load()) break;
+                const bool back_off = accept_backoff.OnError(code, "server listener cannot accept");
+#if defined(CHUNKDB_FAILPOINTS) && defined(__linux__)
+                if (trace_accept_exhaustion && code == EMFILE) {
+                    LogMessage(LogLevel::kInfo, LogComponent::kServer, "test observed accept EMFILE");
+                    FlushLog();
                 }
-                if (!running_.load()) {
-                    break;
+#endif
+                if (back_off) {
+                    std::unique_lock lock(lifecycle_mutex_);
+                    if (listening_cv_.wait_until(lock, accept_backoff.until(), [this] { return stop_requested_; }))
+                        break;
                 }
                 continue;
             }
+            accept_backoff.OnAccepted();
 
 #if defined(SO_NOSIGPIPE)
             // Where send() has no MSG_NOSIGNAL (macOS), per socket.
@@ -550,6 +564,7 @@ void ChunkServer::Stop() {
             listen_socket_ = kInvalidSocket;
         }
     }
+    listening_cv_.notify_all();
     const bool was_running = StopRunning();
     RequestBackupStop();
 

@@ -29,6 +29,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
+#include "chunkdb/server_defaults.hpp"
 #include "aggregate.hpp"
 #include "block_checks.hpp"
 #include "block_filter.hpp"
@@ -4181,8 +4182,7 @@ std::chrono::milliseconds CommandEngine::TxnRemaining(const SessionTransaction& 
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - txn.started);
     if (elapsed >= config_.txn_max_duration) throw TxnDurationConflict();
-    constexpr auto cap = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::hours(24 * 365));
-    return std::min(config_.txn_max_duration - elapsed, cap);
+    return std::min(config_.txn_max_duration - elapsed, kMaxTxnDuration);
 }
 
 SessionTxnTable& CommandEngine::TxnTable(SessionTransaction& txn, const std::string& table) {

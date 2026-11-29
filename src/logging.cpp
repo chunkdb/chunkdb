@@ -1,4 +1,5 @@
 #include "chunkdb/logging.hpp"
+#include "bounded_output_queue.hpp"
 
 #include <array>
 #include <chrono>
@@ -165,15 +166,13 @@ void ResetLogSinkForTests() {
     g_sink = nullptr;
 }
 
-void LogMessage(
+namespace {
+
+std::string FormatLogLine(
     LogLevel level,
     LogComponent component,
     std::string_view message,
     std::initializer_list<LogField> fields) {
-    if (static_cast<int>(level) < static_cast<int>(GetLogLevel())) {
-        return;
-    }
-
     std::ostringstream out;
     out << FormatTimestampIso8601Ms()
         << " " << LogLevelName(level)
@@ -188,8 +187,10 @@ void LogMessage(
         out << " " << field.key << "=" << FormatFieldValue(field.value);
     }
 
-    const std::string line = out.str();
+    return out.str();
+}
 
+void WriteLogLine(LogLevel level, const std::string& line) {
     std::lock_guard lock(g_sink_mutex);
     if (g_sink) {
         g_sink(line);
@@ -199,6 +200,37 @@ void LogMessage(
     std::cout << line << "\n";
     if (level != LogLevel::kInfo) {
         std::cout.flush();
+    }
+}
+
+struct DeferredLine {
+    LogLevel level = LogLevel::kInfo;
+    std::string text{};
+};
+
+}  // namespace
+
+void LogMessage(LogLevel level, LogComponent component, std::string_view message,
+                std::initializer_list<LogField> fields) {
+    if (level < GetLogLevel()) return;
+    WriteLogLine(level, FormatLogLine(level, component, message, fields));
+}
+
+void DeferLogMessage(LogLevel level, LogComponent component, std::string_view message,
+                     std::initializer_list<LogField> fields) noexcept {
+    if (level < GetLogLevel()) return;
+    try {
+        static BoundedOutputQueue<DeferredLine, 64U> queue(
+            [](const DeferredLine& line) { WriteLogLine(line.level, line.text); },
+            [](std::size_t count) {
+                LogMessage(LogLevel::kWarn, LogComponent::kLock, "dropped deferred log lines",
+                    {{"count", std::to_string(count)}});
+            });
+        auto line = FormatLogLine(level, component, message, fields);
+        if (line.size() <= 8192U) queue.Submit({level, std::move(line)});
+        else queue.RecordDrop();
+    } catch (const std::exception&) {
+        // Output and allocation failures cannot stall the producer.
     }
 }
 

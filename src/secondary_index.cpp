@@ -15,6 +15,7 @@
 
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
+#include "decimal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/chunk_layout.hpp"
 #include "durability_io.hpp"
@@ -375,7 +376,13 @@ constexpr std::uint64_t kMaxManifestBytes = 60U + kMaxIndexRuns * 48U + 4U;
 
 bool RunGeneration(const std::string& name, std::uint64_t* generation) {
     if (!name.starts_with(kRunPrefix)) return false;
-    return TryParseUint64(name.substr(kRunPrefix.size()), generation) && *generation != 0U;
+    const auto suffix = std::string_view(name).substr(kRunPrefix.size());
+    // RunPath emits positive decimal generations without leading zeroes.
+    if (suffix.starts_with('0')) return false;
+    const auto value = ParseDecimal<std::uint64_t>(suffix);
+    if (!value) return false;
+    *generation = *value;
+    return true;
 }
 
 bool RemovePublicationTemporary(const std::filesystem::path& path, const std::string& name) {

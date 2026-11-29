@@ -9,7 +9,7 @@
 
 ## Filesystem and durability
 
-- One writer process owns a data directory. Keep it on a local filesystem. The writer uses `flock` on Linux and macOS and an exclusive file handle on Windows. The five-second writer heartbeat check depends on distinct host names and agreeing clocks and cannot exclude simultaneous starts on two hosts.
+- One writer process owns a data directory. Keep it on a local filesystem. The writer uses `flock` on Linux and macOS and an exclusive file handle on Windows. A shared filesystem must enforce those locks across hosts. The retained heartbeat identifies the last exclusive writer and its age is diagnostic. See [Writer ownership](DURABILITY_CONTRACT.md#writer-ownership).
 - In relaxed mode, a crash or power loss can lose acknowledged ordinary writes. A successful FLUSH WAL makes earlier acknowledged writes durable, and a successful transaction COMMIT is durable in every mode. The filesystem and device must honor the required sync and atomic publication operations. See [Durability](DURABILITY_CONTRACT.md).
 - A `--read-only` server loads the tables, schemas, and users at startup. Its reads can fail while a writer is changing a table. Restart it to pick up metadata changes. See [Read-only mode](SERVER_FLAGS.md#read-only).
 - SWAP TABLES requires atomic directory exchange on Linux and macOS. On Windows it requires the exclusive writer lock, and a writer restart finishes an interrupted swap before serving either name. See [Tables](reference/TABLES.md).
@@ -28,7 +28,7 @@
 ## Connections and logging
 
 - The server has no HTTP endpoint. SHOW METRICS returns Prometheus text over a chunkdb connection, and the exporter serves it over HTTP. See [Export metrics](EXPORTER.md).
-- Audit records are flushed without a sync, so power loss can lose recent entries. An audit write failure does not fail the statement. On Windows, restart to reopen a rotated audit log. See [Logs](SERVER_FLAGS.md#logs).
+- Server audit records are queued and flushed without a disk sync. A full queue can drop new events, and power loss can lose recent entries. An audit write failure does not fail the statement. On Windows, restart to reopen a rotated audit log. See [Logs](SERVER_FLAGS.md#logs).
 - Channel binding needs TLS to reach the chunkdb server. If a load balancer terminates TLS, the server cannot require channel binding for those clients. A certificate whose signature has no single hash, such as Ed25519, needs TLS 1.3 and `tls-exporter` for channel binding. See [TLS](SERVER_FLAGS.md#tls).
 - The server accepts the binary PROXY protocol v2 header. See [PROXY protocol](SERVER_FLAGS.md#proxy-protocol).
 - Native Windows builds use MSYS2 UCRT64 on Windows 10 or later. See [Windows native](WINDOWS_NATIVE.md).

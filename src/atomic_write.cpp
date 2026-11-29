@@ -21,6 +21,7 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/zrle.hpp"
 #include "durability_io.hpp"
+#include "decimal.hpp"
 #include "wal_stream_pool.hpp"
 
 #ifdef _WIN32
@@ -117,14 +118,14 @@ bool ShouldCleanupTmpArtifactForCurrentProcess(
         return true;
     }
 
-    std::int64_t pid = -1;
-    if (!TryParseInt64(suffix.substr(0, dot), &pid) || pid <= 0) {
+    const auto pid = ParseStoredInt64(std::string_view(suffix).substr(0, dot));
+    if (!pid || *pid <= 0) {
         return true;
     }
 
     const auto current_pid = static_cast<std::int64_t>(CurrentProcessIdValue());
-    if (pid != current_pid) {
-        return !IsProcessAlive(pid);
+    if (*pid != current_pid) {
+        return !IsProcessAlive(*pid);
     }
     return TmpArtifactAgeMs(tmp_path) >= kAtomicTmpCurrentPidCleanupMinAgeMs;
 }
@@ -171,16 +172,19 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
 }
 
 std::error_code ReplaceAtomicFile(
-    const std::filesystem::path& prepared, const std::filesystem::path& target) {
+    const std::filesystem::path& prepared, const std::filesystem::path& target,
+    bool enable_replace_failpoints) {
     std::error_code rename_ec;
     for (int attempt = 0; attempt < kAtomicWriteRetryCount; ++attempt) {
-        if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_TRANSIENT_ONCE")) {
+        if (kFailpointsCompiled && enable_replace_failpoints &&
+            ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_TRANSIENT_ONCE")) {
 #ifdef _WIN32
             rename_ec = {ERROR_SHARING_VIOLATION, std::system_category()};
 #else
             rename_ec = std::make_error_code(std::errc::device_or_resource_busy);
 #endif
-        } else if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE")) {
+        } else if (kFailpointsCompiled && enable_replace_failpoints &&
+            ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE")) {
 #ifdef _WIN32
             rename_ec = {ERROR_DISK_FULL, std::system_category()};
 #else
@@ -215,7 +219,8 @@ void AtomicWriteImpl(
     const char* after_rename_failpoint,
     bool enable_generic_failpoints,
     const std::function<void()>& before_replace,
-    const char* after_replace_crash_failpoint) {
+    const char* after_replace_crash_failpoint,
+    bool enable_replace_failpoints) {
     if (out_replaced != nullptr) {
         *out_replaced = false;
     }
@@ -245,7 +250,7 @@ void AtomicWriteImpl(
         std::filesystem::remove(tmp_path, cleanup_ec);
         throw;
     }
-    const auto rename_ec = ReplaceAtomicFile(tmp_path, path);
+    const auto rename_ec = ReplaceAtomicFile(tmp_path, path, enable_replace_failpoints);
 
     if (rename_ec) {
         std::error_code cleanup_ec;
@@ -292,16 +297,18 @@ void AtomicWriteImpl(
 
 void AtomicWrite(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
-    bool enable_generic_failpoints, const std::function<void()>& before_replace, const char* after_replace_crash_failpoint) {
+    bool enable_generic_failpoints, const std::function<void()>& before_replace,
+    const char* after_replace_crash_failpoint, bool enable_replace_failpoints) {
     AtomicWriteImpl(path, bytes, fsync_file, fsync_directory, out_replaced,
-        after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint);
+        after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
+        enable_replace_failpoints);
 }
 
 void AtomicWriteStream(const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
     bool enable_generic_failpoints, void (*before_replace)()) {
     AtomicWriteImpl(path, produce, fsync_file, fsync_directory, out_replaced,
-        after_rename_failpoint, enable_generic_failpoints, before_replace, nullptr);
+        after_rename_failpoint, enable_generic_failpoints, before_replace, nullptr, true);
 }
 
 bool PublishNewFile(
