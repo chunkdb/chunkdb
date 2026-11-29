@@ -1,0 +1,1 @@
+- Report the configured chunk limit when GET AREA or GET BLOCKS refuses an oversized selection or an unsigned page limit outside the allowed range (#145)

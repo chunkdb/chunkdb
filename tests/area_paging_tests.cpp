@@ -93,6 +93,41 @@ void EmptyProgressAndCompatibility() {
     assert(f.Run("GET AREA 0 0 TO 4096 0 FROM t LIMIT 2") == Expected({}, ChunkCoord{1, 0}));
 }
 
+void SelectorRefusalsReportConfiguredChunkLimit(bool three) {
+    // Radius 1 includes the origin and two points on each active axis.
+    const std::uint8_t dims = three ? 3U : 2U;
+    const std::size_t limit = three ? 7U : 5U;
+    Fixture f(QueryLimits{.max_area_chunks = limit});
+    assert(f.Run(std::string("CREATE TABLE t (v u8) CHUNK 2 x 2") + (three ? " x 2" : "")) == "+OK\r\n");
+    const std::string origin = three ? "0 0 0" : "0 0";
+    const std::string tail = " FROM t WHERE v > 9";
+    f.Write(origin);
+    const auto along_x = [three](std::size_t x) { return std::to_string(x) + (three ? " 0 0" : " 0"); };
+    const auto range = "GET AREA " + origin + " TO ";
+    const auto around = "GET AREA AROUND " + origin + " RADIUS ";
+    const auto blocks = "GET BLOCKS " + origin + " TO ";
+    const auto chunks = std::to_string(limit) + " requested chunks";
+    const auto check = [&](const std::string& at_limit, const std::string& over_limit, ChunkCoord page_after) {
+        assert(f.Run(at_limit + tail) == "*0\r\n");
+        const auto refused = f.Run(over_limit + tail);
+        Error(refused, "INVALID_ARGUMENT");
+        assert(refused.find("limit of " + chunks) != std::string::npos);
+
+        const auto page = f.Run(over_limit + tail + " LIMIT " + std::to_string(limit));
+        assert(page == Expected({}, page_after, dims));
+        for (const auto invalid_limit : {std::size_t{0}, limit + 1U}) {
+            const auto invalid_page = f.Run(over_limit + tail + " LIMIT " + std::to_string(invalid_limit));
+            Error(invalid_page, "INVALID_ARGUMENT");
+            assert(invalid_page.find("between 1 and " + chunks) != std::string::npos);
+        }
+        Error(f.Run(over_limit + tail + " LIMIT -1"), "SYNTAX");
+    };
+    const ChunkCoord last_x{static_cast<std::int64_t>(limit - 1U), 0, 0};
+    check(range + along_x(limit - 1U), range + along_x(limit), last_x);
+    check(around + "1", around + "2", three ? ChunkCoord{-1, 0, 1} : ChunkCoord{0, -2, 0});
+    check(blocks + along_x(2U * limit - 1U), blocks + along_x(2U * limit), last_x);
+}
+
 void ThreeDimensionsAndProjection() {
     Fixture f;
     f.Create(true, "v u8 DEFAULT 0, other u16 DEFAULT 9");
@@ -521,6 +556,7 @@ int main() {
     TransactionRefusalsAreAtomic();
     SetChunkMeetsConfiguredWrittenLimitBeforeDecoding();
     for (const bool three : {false, true}) {
+        SelectorRefusalsReportConfiguredChunkLimit(three);
         OversizeEntryInPage(three);
         LargestGeometry(three);
         LargestGeometryWithinBound(three);

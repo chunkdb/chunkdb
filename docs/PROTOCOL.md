@@ -343,6 +343,8 @@ UNKNOWN_COMMAND identifies an unavailable statement.
 SYNTAX, INVALID_ARGUMENT and OUT_OF_RANGE describe parsing, validation and response/ledger limits.
 Malformed or unbounded parameter framing receives PROTOCOL and closes the connection.
 INVALID_ARGUMENT also refuses a statement the server configuration rules out, such as a write on a server started with `--read-only`.
+GET AREA and GET BLOCKS require LIMIT to be an unsigned 64-bit integer. A malformed value, including a negative integer, returns SYNTAX.
+An unpaged selector that exceeds `limits.max_area_chunks` or a parsed LIMIT outside `1` through that maximum returns INVALID_ARGUMENT with the configured maximum in the message.
 PERMISSION_DENIED identifies the missing right; NO_TABLE also hides tables on which a user has no rights.
 
 TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
