@@ -167,7 +167,7 @@ void TestChunkModelScan() {
     assert(cql::Parse("apply $1").parameters == 1U);
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");
-    ExpectError("MIGRATE 'apply' APPLY $1", "one schema statement");
+    ExpectError("MIGRATE 'apply' APPLY $1", "column 17: MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
     const auto check = Get<cql::CheckTable>("CHECK TABLE t");
     assert(check.table == "t" && !check.area);
     const auto chunk = Get<cql::CheckTable>("check table t chunk -1 2").area;
@@ -180,7 +180,8 @@ void TestChunkModelScan() {
     ExpectError("CHECK TABLE t BLOCKS", "expected the end of the statement, got 'BLOCKS'");
     ExpectError("CHECK t", "expected TABLE");
     ExpectError("COMPACT TOMBSTONES t BEFORE -1", "a revision must be between 0");
-    ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1", "one schema statement");
+    ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1",
+                "column 19: MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
 }
 
 void TestConditionalObjects() {
