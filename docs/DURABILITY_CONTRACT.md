@@ -90,6 +90,8 @@ A busy, fenced or otherwise unsealed table carries its last published position i
 
 A failed shipment leaves staged files on the writer for a later pass. The writer durably stages the seal before shipping and advances the chain only after successful shipment. With `--archive-command`, a successful command acknowledges durable storage at the destination. Startup with archiving resumes interrupted shipment on the same chain. Startup without archiving ends the chain. See [WAL archive flags](SERVER_FLAGS.md#wal-archive).
 
+The `wal_archive_bytes` statistic reports the archiver's latest complete observation of visible sealed WAL file lengths. The seal record determines the archived durability frontier. See [Table stats](reference/CHUNKS.md#table-stats).
+
 ## Backup and name changes
 
 | Operation | Publication and recovery |

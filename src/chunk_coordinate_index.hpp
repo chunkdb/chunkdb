@@ -56,7 +56,11 @@ struct ChunkCoordinateNode {
         return rewrite_count_file || (at > checkpoint_count_revision && count != checkpoint_blocks);
     }
     // The owning index mutex protects this independently checked boundary.
+    // On a serving writer, changes also hold the coordinate's chunk lock.
     std::optional<ChunkIndexRecord> retained_empty;
+    [[nodiscard]] bool IsRetainedTombstone(std::uint64_t at) const noexcept {
+        return retained_empty && retained_empty->kind == ChunkIndexKind::kDeleted && retained_empty->revision == at;
+    }
     // Set and moved under the owning index mutex; a writer reads it after
     // storing the revision (sequentially consistent on both sides).
     std::atomic<CoordinateRun*> run{nullptr};
@@ -67,6 +71,7 @@ class ChunkCoordinateIndex;
 struct CoordinateStatsDelta {
     std::int64_t chunks = 0;
     std::int64_t present_blocks = 0;
+    std::int64_t tombstones = 0;
 };
 
 // The caller retains its pinned chunk and exclusive chunk lock until this
@@ -158,6 +163,7 @@ class ChunkCoordinateIndex {
     // True if this call installed a new deletion boundary.
     bool PublishTombstone(const ChunkIndexRecord& record);
     [[nodiscard]] StoreCoordinateStats stats() const;
+    [[nodiscard]] std::uint64_t present_blocks() const noexcept { return present_blocks_.load(std::memory_order_relaxed); }
     // A transaction calls this once after publishing all its members.
     void PublishStatsDelta(const CoordinateStatsDelta& delta) noexcept;
     // The caller owns the coordinate's checkpoint files and has published
@@ -231,6 +237,7 @@ class ChunkCoordinateIndex {
     std::vector<std::filesystem::path> count_temporaries_;
     std::uint64_t maximum_recovered_revision_ = 0U;
     std::atomic<std::uint64_t> present_blocks_{0U};
+    std::atomic<std::uint64_t> tombstones_{0U};
     std::atomic<std::uint64_t> deletion_floor_{0U};
     std::atomic<bool> failed_{false};
     std::atomic<std::uint64_t> inventory_generation_{0U};

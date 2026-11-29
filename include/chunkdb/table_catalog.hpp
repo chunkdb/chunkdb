@@ -337,6 +337,14 @@ class Table : public std::enable_shared_from_this<Table> {
     // and the bytes the live feed buffers, under `lease`, a lease of this
     // table.
     [[nodiscard]] FeedCounts CountFeeds(const Lease& lease) const;
+    [[nodiscard]] std::size_t FeedBytes(const Lease& lease) const;
+    struct FileStats {
+        std::optional<std::uint64_t> image_bytes{};
+        std::optional<std::uint64_t> wal_bytes{};
+        std::optional<std::uint64_t> archive_bytes{};
+        std::optional<std::uint64_t> index_bytes{};
+    };
+    [[nodiscard]] FileStats SampledFileStats() const;
     // Whether the durable frontier of this table's slots stopped advancing,
     // under `lease`, a lease of this table: it has a slot that is not lost
     // and its store is fail-closed after a durability failure, which stops
@@ -471,6 +479,8 @@ class Table : public std::enable_shared_from_this<Table> {
     const std::string name_;
     const std::filesystem::path dir_;
     const StoreId store_id_;
+    mutable std::mutex file_stats_mutex_;
+    FileStats file_stats_{};
     const std::optional<TableLineage> lineage_;
     const bool follower_;
     const std::size_t feed_buffer_bytes_;
@@ -783,6 +793,7 @@ class TableCatalog {
     void SetBackupHookForTests(BackupTestHook* hook) noexcept { backup_hook_.store(hook, std::memory_order_release); }
     // std::nullopt without WAL archiving.
     [[nodiscard]] std::optional<WalArchiveStatus> ArchiveStatus() const;
+    [[nodiscard]] WalArchiveUsage SampledWalArchiveUsage(const StoreId& epoch) const;
     // Runs one archive pass now, as the archiver does every interval, and
     // rethrows its failure.
     void RunArchivePass();
@@ -797,6 +808,8 @@ class TableCatalog {
     // Samples free space and the files of tables with max_disk_bytes now; a
     // writer also does so every disk_check_interval.
     void SampleDisk();
+    // Starts file gauge collection on the first metrics request.
+    void StartTableStatsSampler();
     // Replaces the free-space query of later samples; std::nullopt reads as
     // a failed query.
     void SetDiskSpaceProbeForTests(
@@ -808,6 +821,9 @@ class TableCatalog {
     // Asks the sampler for a sample now, after a change of max_disk_bytes.
     void WakeDiskSampler();
     void RunDiskSampler(std::stop_token stop);
+    void RunTableStatsSampler(std::stop_token stop);
+    void SampleTableFiles(std::stop_token stop, const std::function<void()>& between_batches = {});
+    friend struct TableStatsTestAccess;
     friend class WalArchiver;
     [[nodiscard]] std::filesystem::path TablesDir() const;
     [[nodiscard]] BackupResult CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
@@ -989,6 +1005,8 @@ class TableCatalog {
     std::jthread disk_sampler_;
     // The final pass runs after expiry has stopped and before stores close.
     std::unique_ptr<WalArchiver> archiver_;
+    std::once_flag table_stats_sampler_started_;
+    std::jthread table_stats_sampler_;
 };
 
 }  // namespace chunkdb

@@ -185,6 +185,7 @@ add_library(chunkdb_core STATIC
     src/table_disk_guard.cpp
     src/wal_archive.cpp
     src/table_indexes.cpp
+    src/table_stats.cpp
 )
 
 target_include_directories(chunkdb_core

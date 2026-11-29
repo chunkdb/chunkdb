@@ -129,6 +129,11 @@ void AlignManifestSchemaDomains(
 // Returns std::nullopt only when the manifest does not exist. A manifest that
 // cannot be inspected, read, or parsed is an error.
 [[nodiscard]] std::optional<StoreManifest> ReadStoreManifest(const std::filesystem::path& data_dir);
+struct StoreManifestReadHook {
+    virtual ~StoreManifestReadHook() = default;
+    virtual void AfterOpen(const std::filesystem::path& path) = 0;
+};
+void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 // Whether a top-level entry of a store directory is chunkdb state: chunk
 // directories (`L_<x>_<y>`), the manifest and bookkeeping (`chunkdb.*`,
 // `.chunkdb.*`). The writer lock and unpublished manifest temp files are not,

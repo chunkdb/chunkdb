@@ -1298,6 +1298,7 @@ std::string CommandEngine::HandleMetrics() const {
 }
 
 std::string CommandEngine::RenderMetrics() const {
+    catalog_->StartTableStatsSampler();
     // Store counters per table; the cache is shared by them. A table that is
     // not open, such as one an exclusive statement holds or waits for, or one
     // that failed, is left out rather than waited for.
@@ -1322,11 +1323,16 @@ std::string CommandEngine::RenderMetrics() const {
         }
         auto& state = states.emplace_back(MetricsRegistry::TableState{.table = info.name, .fenced = false, .slot_frontier_frozen = std::nullopt});
         const auto lease = table->TryAcquire();
-        if (!lease.has_value()) {
-            continue;
-        }
-        tables.push_back(TableRuntimeStats{.table = info.name, .stats = lease->store().RuntimeStats()});
+        if (!lease) continue;
+        auto& store = lease->store();
+        const auto files = table->SampledFileStats();
+        TableRuntimeStats sample{.table = info.name, .stats = store.RuntimeStats(),
+            .present_blocks = store.SampledPresentBlocks(), .image_bytes = files.image_bytes,
+            .wal_bytes = files.wal_bytes, .archive_bytes = files.archive_bytes, .index_bytes = files.index_bytes,
+            .wal_archive_bytes = catalog_->SampledWalArchiveUsage(store.store_id()).bytes, .cache_bytes = store.LoadedChunkBytes(),
+            .feed_bytes = table->FeedBytes(*lease), .open_transactions = store.OpenTransactionCount()};
         state.slot_frontier_frozen = table->SlotFrontierFrozen(*lease);
+        tables.push_back(std::move(sample));
     }
     // Fences waits for no table.
     for (const auto& fence : catalog_->Fences(expiry_now)) {

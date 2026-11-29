@@ -54,8 +54,8 @@
 #include "feed_protocol.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
-#include "table_indexes.hpp"
 #include "table_options_text.hpp"
+#include "table_stats.hpp"
 #include "user_registry.hpp"
 #include "migrations.hpp"
 #include "reply_stream.hpp"
@@ -649,92 +649,6 @@ void SetCommitTimeDefault(Column& column) {
         ApplyTableOption(&update, option.name, text);
     }
     return update;
-}
-
-struct FileUsage {
-    std::uint64_t files = 0U;
-    std::uint64_t bytes = 0U;
-    // Parts of `bytes`: checkpoint images and live WALs of the large-chunk
-    // directories, the feed archive, and the coordinate index files.
-    std::uint64_t image_bytes = 0U;
-    std::uint64_t wal_bytes = 0U;
-    std::uint64_t archive_bytes = 0U;
-    std::uint64_t index_bytes = 0U;
-};
-
-// SHOW TABLE STATS: the regular files under table `table`'s directory and
-// their sizes, listed without a lease, so that no statement on the table
-// waits for it. A file or directory removed during the walk is not counted,
-// and a table directory removed before it is a dropped table; any other
-// error fails the statement. It stops when the statement is stopped.
-[[nodiscard]] FileUsage DirectoryUsage(
-    const std::filesystem::path& root, const std::string& table, const Geometry& geometry, const StoreId& epoch) {
-    namespace fs = std::filesystem;
-    const auto gone = [](const std::error_code& error) { return error == std::errc::no_such_file_or_directory; };
-    // Coordinate names are ASCII. Check the native spelling before narrowing
-    // it so unrelated Unicode filenames stay countable on Windows.
-    const auto ascii = [](const fs::path& name) {
-        return std::ranges::all_of(name.native(), [](auto ch) { return static_cast<unsigned int>(ch) <= 0x7fU; });
-    };
-    enum class Place { kRoot, kLarge, kArchive, kOther, kIndexRoot, kOwnedIndex };
-    const auto child = [&](Place parent, const fs::path& path) {
-        const auto name = path.filename();
-        if (parent == Place::kIndexRoot) {
-            if (ascii(name) && OwnsTableIndexDirectory(path, epoch))
-                return Place::kOwnedIndex;
-            return Place::kOther;
-        }
-        if (parent != Place::kRoot) return parent == Place::kLarge ? Place::kOther : parent;
-        if (name == kFeedArchiveDirName) return Place::kArchive;
-        if (name == kIndexesDirectoryName) return Place::kIndexRoot;
-        LargeChunkCoord coord;
-        return ascii(name) && ParseLargeChunkName(name.string(), geometry.dims(), &coord) ? Place::kLarge : Place::kOther;
-    };
-    const auto count = [&](FileUsage& usage, Place place, const fs::path& file, std::uint64_t size) {
-        ++usage.files;
-        usage.bytes += size;
-        if (place == Place::kArchive) usage.archive_bytes += size;
-        else if (place == Place::kOwnedIndex ||
-            ((place == Place::kRoot || place == Place::kLarge) && file.filename() == kChunkIndexFileName))
-            usage.index_bytes += size;
-        else if (place == Place::kLarge) {
-            const auto extension = file.extension();
-            if (extension == kChunkCountExtension) {
-                ChunkCoord coord;
-                if (ascii(file.stem()) && ParseChunkCountPath(file.lexically_relative(root), geometry, &coord))
-                    usage.index_bytes += size;
-                return;
-            }
-            if (extension != ".chk" && extension != ".wal") return;
-            ChunkCoord coord;
-            if (!ascii(file.stem()) || !ParseChunkFilePath(file.lexically_relative(root), geometry, &coord)) return;
-            (extension == ".chk" ? usage.image_bytes : usage.wal_bytes) += size;
-        }
-    };
-    FileUsage usage;
-    std::vector<std::pair<fs::path, Place>> pending{{root, Place::kRoot}};
-    while (!pending.empty()) {
-        const auto [dir, place] = std::move(pending.back());
-        pending.pop_back();
-        std::error_code error;
-        fs::directory_iterator it(dir, error);
-        if (error && dir == root && gone(error)) throw TableNotFoundError("table '" + table + "' does not exist");
-        if (error && !gone(error)) throw fs::filesystem_error("cannot list table files", dir, error);
-        for (const fs::directory_iterator end{}; !error && it != end; it.increment(error)) {
-            CheckStatementCancellation();
-            const auto status = it->symlink_status(error);
-            if (!error && fs::is_directory(status))
-                pending.emplace_back(it->path(), child(place, it->path()));
-            if (!error && fs::is_regular_file(status)) {
-                const auto size = fs::file_size(it->path(), error);
-                if (!error) count(usage, place, it->path(), size);
-            }
-            if (error && !gone(error)) throw fs::filesystem_error("cannot read table files", it->path(), error);
-            error.clear();
-        }
-        if (error && !gone(error)) throw fs::filesystem_error("cannot list table files", dir, error);
-    }
-    return usage;
 }
 
 // The value a column's encoded DEFAULT holds.
@@ -3345,21 +3259,23 @@ std::string CommandEngine::ExecuteStatement(
                     std::filesystem::path dir;
                     StoreId epoch{};
                     std::optional<Geometry> geometry;
+                    std::shared_ptr<Table> table;
                     Table::FeedCounts feeds;
                     // The directory is listed after the lease ends: an exclusive section
                     // waiting for the lease would stop every statement on the table.
                     {
                         const auto lease = AcquireNamedTable(session, stats.table);
                         auto& store = lease.store();
-                        feeds = session.table->CountFeeds(lease);
+                        table = session.table;
+                        feeds = table->CountFeeds(lease);
                         dir = store.data_dir();
                         epoch = store.store_id();
                         geometry.emplace(store.geometry());
                         const auto revision = store.CompletedRevision();
                         const auto coordinates = store.CoordinateStats();
-                        Protocol::AppendMapHeader(reply, 20U);
+                        Protocol::AppendMapHeader(reply, 22U);
                         Protocol::AppendBulk(reply, "epoch");
-                        Protocol::AppendBulk(reply, StoreIdHex(store.store_id()));
+                        Protocol::AppendBulk(reply, StoreIdHex(epoch));
                         Protocol::AppendBulk(reply, "revision");
                         if (revision) Protocol::AppendInteger(reply, *revision);
                         else Protocol::AppendNull(reply);
@@ -3384,7 +3300,10 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (auto* hook = hook_.load(std::memory_order_acquire))
                         hook->Run(CommandEngineTestHook::Point::kBeforeTableStatsListing, stats.table);
-                    const auto files = DirectoryUsage(dir, stats.table, *geometry, epoch);
+                    const auto files = ReadTableFileUsage(dir, stats.table, *geometry, epoch, /*include_totals=*/true);
+                    const auto archive = catalog_->SampledWalArchiveUsage(epoch);
+                    if (catalog_->Find(stats.table) != table)
+                        throw TableNotFoundError("table '" + stats.table + "' changed while reading its file stats");
                     Protocol::AppendBulk(reply, "files");
                     Protocol::AppendInteger(reply, files.files);
                     Protocol::AppendBulk(reply, "disk_bytes");
@@ -3403,6 +3322,11 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendInteger(reply, static_cast<std::uint64_t>(feeds.watches));
                     Protocol::AppendBulk(reply, "feed_bytes");
                     Protocol::AppendInteger(reply, static_cast<std::uint64_t>(feeds.feed_bytes));
+                    Protocol::AppendBulk(reply, "wal_archive_bytes");
+                    if (archive.bytes) Protocol::AppendInteger(reply, *archive.bytes);
+                    else Protocol::AppendNull(reply);
+                    Protocol::AppendBulk(reply, "wal_archive_state");
+                    Protocol::AppendBulk(reply, archive.state);
                     return reply;
                 },
                 [&](const cql::CheckTable& check) {

@@ -211,6 +211,7 @@ void ChunkCoordinateIndex::AdmitLog(const Shard& shard, const std::filesystem::p
         auto& node = at->second;
         node.retained_empty = boundary;
         node.revision.store(boundary.kind == ChunkIndexKind::kForget ? 0U : boundary.revision, std::memory_order_relaxed);
+        if (boundary.kind == ChunkIndexKind::kDeleted) tombstones_.fetch_add(1U, std::memory_order_relaxed);
         RaiseRun(*node.run.load(std::memory_order_relaxed), node.revision.load(std::memory_order_relaxed));
         if (boundary.kind != ChunkIndexKind::kForget) any_written_.store(true, std::memory_order_relaxed);
     }
@@ -336,7 +337,14 @@ void ChunkCoordinateIndex::CompleteRecovery() {
             inventory_ = decision;
             {
                 std::lock_guard lock(mutex_);
-                for (const auto& [node, boundary] : boundaries) node->retained_empty = boundary;
+                for (const auto& [node, boundary] : boundaries) {
+                    const auto revision = node->revision.load(std::memory_order_relaxed);
+                    const bool was_tombstone = node->IsRetainedTombstone(revision);
+                    node->retained_empty = boundary;
+                    const bool is_tombstone = node->IsRetainedTombstone(revision);
+                    if (is_tombstone && !was_tombstone) tombstones_.fetch_add(1U, std::memory_order_relaxed);
+                    if (was_tombstone && !is_tombstone) tombstones_.fetch_sub(1U, std::memory_order_relaxed);
+                }
             }
             unlisted_.clear();
         }
@@ -419,6 +427,8 @@ void ChunkCoordinateIndex::ObserveRecoveredIdentity(const RecoveredCoordinateIde
         }
         return;
     }
+    if (node.IsRetainedTombstone(node.revision.load(std::memory_order_relaxed)))
+        tombstones_.fetch_sub(1U, std::memory_order_relaxed);
     node.populated.store(populated, std::memory_order_relaxed);
     const auto before = node.present_blocks.exchange(count, std::memory_order_relaxed);
     PublishPresentBlockDelta(static_cast<std::int64_t>(count) - before);
@@ -474,17 +484,20 @@ void ChunkCoordinateIndex::RefreshReadOnly(std::span<const RecoveredCoordinateId
     // run splits once and then once per kRunNodes / 2 further insertions.
     ReserveRunSplits(std::min(nodes.size(), runs_.size() + nodes.size() / (kRunNodes / 2U) + 1U));
     std::int64_t delta = 0;
+    std::int64_t tombstone_delta = 0;
     for (auto at = nodes.begin(); at != nodes.end();) {
         const auto coord = at->first;
         populated_.erase(coord);
         if (const auto old = coordinates_.find(coord); old != coordinates_.end()) {
             delta -= old->second.present_blocks.load(std::memory_order_relaxed);
+            tombstone_delta -= old->second.IsRetainedTombstone(old->second.revision.load(std::memory_order_relaxed));
             DetachRun(old->second);
             coordinates_.erase(old);
         }
         auto node = nodes.extract(at++);
         if (node.mapped().revision.load(std::memory_order_relaxed) != 0U || node.mapped().retained_empty) {
             delta += node.mapped().present_blocks.load(std::memory_order_relaxed);
+            tombstone_delta += node.mapped().IsRetainedTombstone(node.mapped().revision.load(std::memory_order_relaxed));
             const auto inserted = coordinates_.insert(std::move(node)).position;
             AttachRun(inserted);
         }
@@ -492,6 +505,7 @@ void ChunkCoordinateIndex::RefreshReadOnly(std::span<const RecoveredCoordinateId
     populated_.merge(populated);
     populated_stats_count_ = populated_.size();
     PublishPresentBlockDelta(delta);
+    if (tombstone_delta != 0) tombstones_.fetch_add(static_cast<std::uint64_t>(tombstone_delta), std::memory_order_relaxed);
     maximum_recovered_revision_ = highest;
     if (highest != 0U) any_written_.store(true, std::memory_order_release);
     deletion_floor_.store(retained.retained_deletion_floor(), std::memory_order_release);
@@ -558,6 +572,10 @@ void ChunkCoordinateIndex::PublishReservation(CoordinateReservation& reservation
     reservation.node_->revision.store(revision, std::memory_order_seq_cst);
     RaiseRun(*reservation.node_->run.load(std::memory_order_seq_cst), revision);
     const auto publish_count = [&] {
+        if (!previous && previous_revision != 0U && reservation.node_->IsRetainedTombstone(previous_revision)) {
+            if (transaction_delta) --transaction_delta->tombstones;
+            else tombstones_.fetch_sub(1U, std::memory_order_relaxed);
+        }
         if (before == after) return;
         reservation.node_->present_blocks.store(static_cast<std::uint32_t>(after), std::memory_order_relaxed);
         const auto delta = static_cast<std::int64_t>(after) - static_cast<std::int64_t>(before);
@@ -831,6 +849,7 @@ bool ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
         AppendRecord(record);
         {
             std::lock_guard lock(mutex_);
+            if (!node->IsRetainedTombstone(record.revision)) tombstones_.fetch_add(1U, std::memory_order_relaxed);
             node->retained_empty = record;
         }
         if (live != retained_live_hints_.end()) retained_live_hints_.erase(live);
@@ -1033,15 +1052,8 @@ std::uint64_t ChunkCoordinateIndex::populated_count() const {
 StoreCoordinateStats ChunkCoordinateIndex::stats() const {
     Check();
     std::lock_guard lock(mutex_);
-    StoreCoordinateStats result{.chunks = populated_stats_count_, .present_blocks = present_blocks_.load(std::memory_order_relaxed),
-        .retained_deletion_floor = retained_deletion_floor()};
-    for (const auto& [coord, node] : coordinates_) {
-        (void)coord;
-        if (node.retained_empty && node.retained_empty->kind == ChunkIndexKind::kDeleted &&
-            !node.populated.load(std::memory_order_acquire) &&
-            node.revision.load(std::memory_order_acquire) == node.retained_empty->revision) ++result.tombstones;
-    }
-    return result;
+    return StoreCoordinateStats{.chunks = populated_stats_count_, .present_blocks = present_blocks_.load(std::memory_order_relaxed),
+        .tombstones = tombstones_.load(std::memory_order_relaxed), .retained_deletion_floor = retained_deletion_floor()};
 }
 
 void ChunkCoordinateIndex::PublishPresentBlockDelta(std::int64_t delta) noexcept {
@@ -1050,13 +1062,17 @@ void ChunkCoordinateIndex::PublishPresentBlockDelta(std::int64_t delta) noexcept
 }
 
 void ChunkCoordinateIndex::PublishStatsDelta(const CoordinateStatsDelta& delta) noexcept {
-    if (delta.chunks == 0) {
+    const auto publish_counts = [&] {
         PublishPresentBlockDelta(delta.present_blocks);
+        if (delta.tombstones != 0) tombstones_.fetch_add(static_cast<std::uint64_t>(delta.tombstones), std::memory_order_relaxed);
+    };
+    if (delta.chunks == 0) {
+        publish_counts();
         return;
     }
     std::lock_guard lock(mutex_);
     populated_stats_count_ += static_cast<std::uint64_t>(delta.chunks);
-    PublishPresentBlockDelta(delta.present_blocks);
+    publish_counts();
 }
 
 std::uint64_t ChunkCoordinateIndex::tombstone_count() const {

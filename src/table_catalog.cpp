@@ -833,11 +833,15 @@ std::vector<FeedSlot> Table::ListFeedSlots(const Lease& lease, bool include_lost
 }
 
 Table::FeedCounts Table::CountFeeds(const Lease& lease) const {
+    const auto bytes = FeedBytes(lease);
+    return FeedCounts{.slots = lease.store().feed_slots_->size(), .watches = feed_subscriptions_, .feed_bytes = bytes};
+}
+
+std::size_t Table::FeedBytes(const Lease& lease) const {
     if (lease.table_ != this) throw std::logic_error("feed counts need a lease of their table");
     // Subscriptions and the feed change only in exclusive sections, which wait
     // for leases.
-    return FeedCounts{.slots = lease.store().feed_slots_->size(), .watches = feed_subscriptions_,
-        .feed_bytes = feed_ ? feed_->bytes_.load(std::memory_order_relaxed) : 0U};
+    return feed_ ? feed_->bytes_.load(std::memory_order_relaxed) : 0U;
 }
 
 bool Table::SlotFrontierFrozen(const Lease& lease) const {
@@ -1526,6 +1530,8 @@ TableCatalog::TableCatalog(CatalogConfig config)
 }
 
 TableCatalog::~TableCatalog() {
+    table_stats_sampler_.request_stop();
+    if (table_stats_sampler_.joinable()) table_stats_sampler_.join();
     // The sampler reads the tables; it stops before they close.
     disk_sampler_.request_stop();
     if (disk_sampler_.joinable()) disk_sampler_.join();
@@ -3436,6 +3442,10 @@ CatalogFeatureStatus TableCatalog::FeatureStatus() {
 std::optional<WalArchiveStatus> TableCatalog::ArchiveStatus() const {
     if (!archiver_) return std::nullopt;
     return archiver_->Status();
+}
+
+WalArchiveUsage TableCatalog::SampledWalArchiveUsage(const StoreId& epoch) const {
+    return archiver_ ? archiver_->SampledUsage(epoch) : WalArchiveUsage{};
 }
 
 void TableCatalog::RunArchivePass() {

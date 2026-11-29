@@ -69,6 +69,7 @@ Coordinates are signed and contain exactly the table's two or three active axes.
 Three-dimensional names append `_<z>` to each large-directory and chunk stem.
 Large-chunk coordinates are floor division by the manifest's large-chunk dimensions.
 Noncanonical names, wrong axis counts, or artifacts placed in another large directory are invalid.
+SHOW TABLE STATS reports the lengths of these live images, WALs and index files. The local feed archive contributes to `archive_bytes`. The archiver samples continuous archive WALs separately by table epoch at the directory destination or in command staging and publishes the count as `wal_archive_bytes`. See [Table stats](reference/CHUNKS.md#table-stats).
 The catalog's directory names match `[a-z0-9][a-z0-9_-]{0,63}`, excluding `con`, `prn`, `aux`, `nul`, `com0`–`com9` and `lpt0`–`lpt9`; CQL identifiers follow the grammar in [CQL](CQL.md).
 Entries in `tables/` with invalid names are ignored; a table directory with a valid name and no manifest is damage.
 
