@@ -134,15 +134,16 @@ std::string WarmupHeapProfilePrefix() {
 
 void SaveWarmupHeapProfile([[maybe_unused]] const std::string& path) {
 #if defined(__linux__)
-    const std::unique_ptr<char, decltype(&std::free)> profile(GetHeapProfile(), &std::free);
+    const auto free_profile = [](char* bytes) noexcept { std::free(bytes); };
+    const std::unique_ptr<char, decltype(free_profile)> profile(GetHeapProfile(), free_profile);
     chunkdb::bench::WriteWarmupHeapProfile(path, profile ? std::string_view(profile.get()) : std::string_view{});
 #endif
 }
 
 void ReportWarmupRss([[maybe_unused]] std::size_t run, [[maybe_unused]] const char* phase) {
 #if defined(__linux__)
-    const std::unique_ptr<std::FILE, decltype(&std::fclose)> status(
-        std::fopen("/proc/self/status", "r"), &std::fclose);
+    const auto close = [](std::FILE* file) noexcept { (void)std::fclose(file); };
+    const std::unique_ptr<std::FILE, decltype(close)> status(std::fopen("/proc/self/status", "r"), close);
     if (!status) throw std::runtime_error("cannot open /proc/self/status for warm-up RSS");
     char line[256];
     unsigned long long anon_kib = 0;
