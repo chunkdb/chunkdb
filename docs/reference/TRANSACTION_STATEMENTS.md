@@ -63,15 +63,15 @@ ROLLBACK
 
 - `READ ONLY`: the transaction only reads, keeps no read set and may run SCAN CHUNKS.
 
-The first table statement after BEGIN chooses the table and snapshot.
+The first statement that opens a transaction snapshot chooses the table. DESCRIBE can inspect schema without selecting or reading that snapshot.
 A snapshot is the table's state at that moment.
 
 ## Returns
 
 - BEGIN and ROLLBACK: `OK`.
-- Writes before COMMIT: `(applies at COMMIT)` in the CLI shell.
+- Writes before COMMIT encode null unless they use RETURNING. The CLI prints the null as `(applies at COMMIT)`.
 - COMMIT with writes: one version shared by every changed chunk.
-- COMMIT without writes and COMMIT of a READ ONLY transaction: `(nothing written)` in the CLI shell.
+- A successful COMMIT that publishes no changes encodes null, printed as `(nothing written)` in the CLI shell. A READ ONLY COMMIT also encodes null.
 
 ## Errors
 
@@ -81,20 +81,20 @@ A snapshot is the table's state at that moment.
 | CONFLICT reason=table_changed | The table is altered or dropped. | ROLLBACK, refresh schema, and retry. |
 | CONFLICT reason=duration | Duration exceeds the configured limit. After the first table statement, the next statement the server runs past the limit answers it, PING and DESCRIBE too; HELLO and statements refused before they run do not. SHOW CONNECTIONS, CANCEL and KILL CONNECTION end it but return their own reply; the statement after them gets the conflict. | ROLLBACK and shorten the transaction. |
 | CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | ROLLBACK and retry promptly. |
-| INVALID_ARGUMENT | You use a prohibited statement, IF VERSION, NOW() in a write, another table, or exceed write/read limits. | Correct the statement or reduce the transaction. |
+| INVALID_ARGUMENT | You use a prohibited statement, IF VERSION, IF ABSENT, NOW() in a write, another data table, or exceed write/read limits. | Correct the statement or reduce the transaction. |
 | INVALID_ARGUMENT | You write inside a READ ONLY transaction, or run SCAN CHUNKS SINCE inside a transaction. | COMMIT or ROLLBACK first. |
 | INVALID_ARGUMENT | You run BEGIN on a server started with `--read-only`. | Run the transaction on a server started without `--read-only`. |
 | PERMISSION_DENIED | You lose a required right; COMMIT checks WRITE again. | Request access or ROLLBACK. |
 
 ## Notes
 
-Allowed statements are GET BLOCK, GET CHUNK, GET AREA, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION.
+Allowed statements are GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION, plus COMMIT and ROLLBACK.
 A READ ONLY transaction refuses SET BLOCK, DELETE BLOCK and SET CHUNK and also allows SCAN CHUNKS without SINCE.
 Its SCAN CHUNKS pages, with or without WHERE and WITH DATA, list the chunks populated at the snapshot, also those emptied since, and report the snapshot's revision as `position`.
 Its SCAN CHUNKS first waits for the writes its snapshot includes to finish; CANCEL, a statement timeout or the duration limit ends that wait.
 Its reads are not checked again: COMMIT and ROLLBACK only end it, and `--txn-max-read-chunks` does not apply.
 Ordinary statement errors leave the transaction open without applying the failed statement.
-CANCEL and a statement timeout stop the running statement; the transaction stays open.
+CANCEL and a statement timeout can stop a running statement before its decision. An ordinary statement stop leaves the transaction open. Once COMMIT takes ownership of the transaction, it closes the transaction even if it reports an error.
 An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING read the transaction's view and count as a read of the chunk; CONDITION_FAILED also leaves the transaction open ([Expressions](EXPRESSIONS.md#in-writes)).
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](BLOCKS.md#publish) stages its message, and COMMIT publishes it in the transaction's change; a second PUBLISH is refused and leaves the transaction open, and a transaction that publishes commits even when it changes nothing.

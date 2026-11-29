@@ -30,6 +30,7 @@ Watches advance across revisions with no visible changes through progress or a l
 Every revision is recorded before it is handed out. A failed write leaves the record unknown: the next Begin writes the mark again, and the next read or End writes its revision first.
 While a read could not read some tables, the record stays marked in progress, so a start does not let a consumer resume at a revision that misses them; a whole-catalog read with the record marked takes a new revision, and a refresh that reads every table again clears the mark at its own revision.
 `chunkdb_admin reset-password` changes a user without the server: it marks the record in progress first.
+Writer recovery marks the record in progress before resolving a pending DROP TABLE or RENAME TO grant journal, so a watcher rebuilds from any position it saw before the outcome was settled.
 
 ## Start
 
@@ -60,6 +61,7 @@ A filesystem rollback or a cold copy of the directory keeps the epoch: consumers
 
 Backups leave `chunkdb.catalog` out: a restored directory starts a new epoch, and an offline restore also gives it a new `data_dir_id`.
 RESTORE TABLE and SWAP TABLES are catalog statements in the same directory and take revisions like the others.
+`chunkdb_restore --table` marks an existing catalog's record before publishing the table, so the next writer start moves past positions recorded before the restore.
 
 ## Failures
 

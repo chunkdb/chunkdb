@@ -66,7 +66,8 @@ enum class ServerRight : std::uint8_t;
 struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
-        kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax };
+        kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
+        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -264,6 +265,12 @@ struct ChannelBindings {
     std::vector<std::uint8_t> tls_server_end_point;
 };
 
+class SlotWatchReservation {
+  public:
+    virtual ~SlotWatchReservation() = default;
+    virtual void Publish(std::shared_ptr<SlotWatch> watch) noexcept = 0;
+};
+
 struct SessionState {
     // Transport schedules delayed authentication replies without sleeping.
     std::chrono::steady_clock::time_point reply_not_before{};
@@ -283,7 +290,8 @@ struct SessionState {
     std::shared_ptr<CatalogSubscription> catalog_watch;
     // A WATCH of any kind is open.
     [[nodiscard]] bool Watching() const noexcept { return watch || slot_watch || catalog_watch; }
-    std::function<bool(std::shared_ptr<SlotWatch>)> register_slot_watch;
+    std::function<bool()> reserve_watch{};
+    std::function<std::unique_ptr<SlotWatchReservation>()> reserve_slot_watch{};
     FeedOptions watch_options;
     // Server shutdown interrupts backup work, independent of client lifetime.
     std::stop_token backup_cancelled;
@@ -380,10 +388,10 @@ class CommandEngine {
     // `*`, or MANAGES USERS when the watch shows users: PERMISSION_DENIED, or
     // AUTH_REQUIRED once the user was dropped.
     [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped);
-    // WATCH AREA ... on a connection that watches: the open watch without
-    // SLOT keeps a chunk inside any of `areas` from its next push on. The
-    // reply is `{epoch, revision}`, the last position read with the old areas.
+    // WATCH AREA changes the areas of an ordinary watch without SLOT.
+    // The reply is `{epoch, revision}`, the last position read with the old areas.
     [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);
+    [[nodiscard]] static std::string LostReplicationWatchReply(bool user_dropped);
     [[nodiscard]] const std::shared_ptr<MetricsRegistry>& metrics() const noexcept {
         return metrics_;
     }

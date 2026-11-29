@@ -476,6 +476,11 @@ std::string CommandEngine::LostCatalogWatchReply(bool user_dropped) {
     return ErrorReply(PermissionDeniedError("MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users"));
 }
 
+std::string CommandEngine::LostReplicationWatchReply(bool user_dropped) {
+    if (user_dropped) return ErrorReply(UserDroppedError());
+    return ErrorReply(PermissionDeniedError("REPLICATION on *"));
+}
+
 std::string CommandEngine::LostUserReply(SessionState& session) const {
     if (!config_.require_auth || !session.greeted) return {};
     // One atomic load while the users are unchanged; after a change, the
@@ -1139,28 +1144,58 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     }
     entry("connection_id", session.connection_id);
     Protocol::AppendBulk(reply, "features");
-    Protocol::AppendArrayHeader(reply, 21);
-    Protocol::AppendBulk(reply, "protocol_foundation");
-    Protocol::AppendBulk(reply, "ordered_versions");
-    Protocol::AppendBulk(reply, "read_metadata");
-    Protocol::AppendBulk(reply, "feed_progress");
-    Protocol::AppendBulk(reply, "slot_filters");
-    Protocol::AppendBulk(reply, "slot_takeover");
-    Protocol::AppendBulk(reply, "lineage");
-    Protocol::AppendBulk(reply, "connection_controls");
-    Protocol::AppendBulk(reply, "statement_timeout");
-    Protocol::AppendBulk(reply, "channel_binding");
-    Protocol::AppendBulk(reply, "area_paging");
-    Protocol::AppendBulk(reply, "area_scale");
-    Protocol::AppendBulk(reply, "read_only_transactions");
-    Protocol::AppendBulk(reply, "returning");
-    Protocol::AppendBulk(reply, "watch_catalog");
-    Protocol::AppendBulk(reply, "slot_areas");
-    Protocol::AppendBulk(reply, "scan_area");
-    Protocol::AppendBulk(reply, "watch_area_replace");
-    Protocol::AppendBulk(reply, "block_selection");
-    Protocol::AppendBulk(reply, "replication_apply");
-    Protocol::AppendBulk(reply, "messages");
+    struct Feature {
+        std::string_view name{};
+        std::size_t wire_position = std::string_view::npos;
+    };
+    static constexpr auto in_wire_order = [](auto features) {
+        std::sort(features.begin(), features.end(), [](const Feature& lhs, const Feature& rhs) {
+            if (lhs.wire_position != rhs.wire_position) return lhs.wire_position < rhs.wire_position;
+            return lhs.name < rhs.name;
+        });
+        return features;
+    };
+    // Add new capabilities alphabetically without a wire position. The
+    // unnumbered names follow the frozen prefix in alphabetical order.
+    // Before shipping them, freeze their positions in that emitted order.
+    static constexpr auto kFeatures = in_wire_order(std::to_array<Feature>({
+        {"area_paging", 10},
+        {"area_scale", 11},
+        {"block_selection", 18},
+        {"channel_binding", 9},
+        {"connection_controls", 7},
+        {"feed_progress", 3},
+        {"lineage", 6},
+        {"messages", 20},
+        {"ordered_versions", 1},
+        {"protocol_foundation", 0},
+        {"read_metadata", 2},
+        {"read_only_transactions", 12},
+        {"replication_apply", 19},
+        {"replication_watch", 22},
+        {"returning", 13},
+        {"scan_area", 16},
+        {"slot_areas", 15},
+        {"slot_filters", 4},
+        {"slot_partitions", 21},
+        {"slot_takeover", 5},
+        {"statement_timeout", 8},
+        {"watch_area_replace", 17},
+        {"watch_catalog", 14},
+    }));
+    static_assert([] {
+        for (std::size_t i = 0; i < kFeatures.size(); ++i) {
+            const auto position = kFeatures[i].wire_position;
+            if (position != std::string_view::npos && position != i) return false;
+        }
+        return true;
+    }(), "frozen HELLO feature positions must be unique and contiguous");
+    static_assert([] {
+        const auto features = in_wire_order(std::to_array<Feature>({{"zulu"}, {"middle", 0}, {"alpha"}}));
+        return features[0].name == "middle" && features[1].name == "alpha" && features[2].name == "zulu";
+    }(), "unnumbered HELLO features must follow the frozen prefix in name order");
+    Protocol::AppendArrayHeader(reply, kFeatures.size());
+    for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, session.hello_options.client_name ? 2U : 1U);
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));

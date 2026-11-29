@@ -13,9 +13,12 @@
 #include <future>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -313,12 +316,81 @@ void TestHello() {
     assert(session.greeted);
     assert(Contains(hello, "$14\r\nmax_scan_limit\r\n:1024\r\n"));
     assert(Contains(hello, "$16\r\nserver_signature\r\n$"));
-    assert(Contains(hello, "$8\r\nfeatures\r\n*21\r\n$19\r\nprotocol_foundation\r\n"));
-    assert(Contains(hello, "$12\r\nslot_filters\r\n$13\r\nslot_takeover\r\n$7\r\nlineage\r\n"));
-    assert(Contains(hello, "$19\r\nconnection_controls\r\n$17\r\nstatement_timeout\r\n$15\r\nchannel_binding\r\n"
-        "$11\r\narea_paging\r\n$10\r\narea_scale\r\n$22\r\nread_only_transactions\r\n$9\r\nreturning\r\n"
-        "$13\r\nwatch_catalog\r\n$10\r\nslot_areas\r\n$9\r\nscan_area\r\n$18\r\nwatch_area_replace\r\n"
-        "$15\r\nblock_selection\r\n$17\r\nreplication_apply\r\n$8\r\nmessages\r\n"));
+    std::set<std::string_view> remaining_features{
+        "area_paging",
+        "area_scale",
+        "block_selection",
+        "channel_binding",
+        "connection_controls",
+        "feed_progress",
+        "lineage",
+        "messages",
+        "ordered_versions",
+        "protocol_foundation",
+        "read_metadata",
+        "read_only_transactions",
+        "replication_apply",
+        "replication_watch",
+        "returning",
+        "scan_area",
+        "slot_areas",
+        "slot_filters",
+        "slot_partitions",
+        "slot_takeover",
+        "statement_timeout",
+        "watch_area_replace",
+        "watch_catalog",
+    };
+    constexpr std::string_view kWirePrefix[]{
+        "protocol_foundation",
+        "ordered_versions",
+        "read_metadata",
+        "feed_progress",
+        "slot_filters",
+        "slot_takeover",
+        "lineage",
+        "connection_controls",
+        "statement_timeout",
+        "channel_binding",
+        "area_paging",
+        "area_scale",
+        "read_only_transactions",
+        "returning",
+        "watch_catalog",
+        "slot_areas",
+        "scan_area",
+        "watch_area_replace",
+        "block_selection",
+        "replication_apply",
+        "messages",
+        "slot_partitions",
+        "replication_watch",
+    };
+    constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
+    const auto features_at = hello.find(kFeaturesKey);
+    assert(features_at != std::string::npos);
+    auto feature_bytes = std::string_view(hello).substr(features_at + kFeaturesKey.size());
+    const auto take_line = [&feature_bytes] {
+        const auto end = feature_bytes.find("\r\n");
+        assert(end != std::string_view::npos);
+        const auto line = feature_bytes.substr(0, end);
+        feature_bytes.remove_prefix(end + 2U);
+        return line;
+    };
+    const auto feature_header = take_line();
+    assert(feature_header == "*" + std::to_string(remaining_features.size()));
+    std::size_t wire_position = 0;
+    while (!remaining_features.empty()) {
+        const auto bulk_header = take_line();
+        const auto name = take_line();
+        assert(bulk_header == "$" + std::to_string(name.size()));
+        const auto erased = remaining_features.erase(name);
+        assert(erased == 1U);
+        if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
+        ++wire_position;
+    }
+    assert(wire_position >= std::size(kWirePrefix));
+    assert(feature_bytes.starts_with("$7\r\noptions\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
     assert(Contains(hello, "$17\r\nmax_message_bytes\r\n:16384\r\n"));
     ExpectError(engine.Execute(session, "HELLO 3\r\n"), "PROTOCOL HELLO was already sent");
@@ -1173,6 +1245,7 @@ void TestShowStatus() {
     const auto status = f.Run("SHOW STATUS");
     assert(status.starts_with("%7\r\n$7\r\nversion\r\n$4\r\ntest\r\n$9\r\nuptime_ms\r\n:"));
     assert(Contains(status, "\r\n$9\r\nread_only\r\n#f\r\n$9\r\ndirectory\r\n%4\r\n"));
+    assert(Contains(status, "$8\r\nmessages\r\n$15\r\nslot_partitions\r\n"));
     assert(Contains(status, "$6\r\ntables\r\n*2\r\n%7\r\n$4\r\nname\r\n$5\r\nplain\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(Contains(status, "%7\r\n$4\r\nname\r\n$5\r\nworld\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(status.ends_with("$6\r\nfenced\r\n*0\r\n$18\r\nactivation_pending\r\n#f\r\n"));
@@ -1184,14 +1257,26 @@ void TestSlotStatements() {
     ExpectReply(f.Run("CREATE SLOT 'consumer' ON world"), "+OK\r\n");
     ExpectReply(f.Run("CREATE SLOT 'other' ON plain"), "+OK\r\n");
     const auto world = f.catalog->Find("world")->ListFeedSlots().front();
-    std::string expected = "*1\r\n%14\r\n$5\r\ntable\r\n$5\r\nworld\r\n$4\r\nname\r\n$8\r\nconsumer\r\n$5\r\nepoch\r\n$32\r\n";
+    std::string expected = "*1\r\n%15\r\n$5\r\ntable\r\n$5\r\nworld\r\n$4\r\nname\r\n$8\r\nconsumer\r\n$5\r\nepoch\r\n$32\r\n";
     expected += chunkdb::StoreIdHex(world.position.epoch);
     expected += "\r\n$5\r\nacked\r\n:" + std::to_string(world.position.revision);
     expected += "\r\n$8\r\nrevision\r\n:" + std::to_string(world.durable_watermark);
     expected += "\r\n$13\r\nlag_revisions\r\n:" + std::to_string(world.durable_watermark - world.position.revision);
     expected += "\r\n$14\r\nretained_bytes\r\n:0\r\n$8\r\nattached\r\n#f\r\n$4\r\npeer\r\n_\r\n$11\r\nlast_ack_ms\r\n_\r\n$4\r\nlost\r\n#f\r\n";
     expected += "$11\r\nlost_reason\r\n_\r\n$7\r\nfilters\r\n%6\r\n$4\r\narea\r\n_\r\n$5\r\nareas\r\n_\r\n$10\r\ncolumn_ids\r\n_\r\n$7\r\ncolumns\r\n_\r\n$9\r\nno_before\r\n#f\r\n$6\r\nchunks\r\n#f\r\n$5\r\nowner\r\n_\r\n";
+    // A slot without partitions lists its one partition.
+    expected += "$10\r\npartitions\r\n*1\r\n%5\r\n$9\r\npartition\r\n:0\r\n$5\r\nacked\r\n:" + std::to_string(world.position.revision);
+    expected += "\r\n$8\r\nattached\r\n#f\r\n$4\r\npeer\r\n_\r\n$11\r\nlast_ack_ms\r\n_\r\n";
     ExpectReply(f.Run("SHOW SLOTS ON world"), expected); // No user records no owner.
+    ExpectReply(f.Run("CREATE SLOT 'parts' ON world PARTITIONS 3"), "+OK\r\n");
+    ExpectReply(f.Run("CREATE SLOT IF NOT EXISTS 'parts' ON world PARTITIONS 3"), "+OK\r\n");
+    ExpectError(f.Run("CREATE SLOT IF NOT EXISTS 'parts' ON world"), "INVALID_ARGUMENT reason=slot_filters");
+    ExpectError(f.Run("CREATE SLOT IF NOT EXISTS 'consumer' ON world PARTITIONS 2"), "INVALID_ARGUMENT reason=slot_filters");
+    ExpectError(f.Run("MIGRATE 'partitioned' CREATE SLOT 'migrated' ON world PARTITIONS 2"), "INVALID_ARGUMENT");
+    const auto parts = f.Run("SHOW SLOTS ON world PREFIX 'parts'");
+    assert(Contains(parts, "$10\r\npartitions\r\n*3\r\n%5\r\n$9\r\npartition\r\n:0\r\n"));
+    assert(Contains(parts, "%5\r\n$9\r\npartition\r\n:2\r\n$5\r\nacked\r\n:"));
+    ExpectReply(f.Run("DROP SLOT 'parts' ON world"), "+OK\r\n");
     ExpectReply(f.Run("CREATE SLOT 'owned' ON plain OWNER bot NO BEFORE"), "+OK\r\n");
     assert(f.Run("SHOW SLOTS ON plain").find("$5\r\nowner\r\n$3\r\nbot\r\n") != std::string::npos);
     ExpectError(f.Run("CREATE SLOT 'twice' ON plain OWNER bot OWNER bot"), "SYNTAX");
