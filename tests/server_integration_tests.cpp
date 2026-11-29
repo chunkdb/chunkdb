@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <mutex>
 #include <sstream>
@@ -5745,8 +5746,53 @@ void TestFramedSetBlockResolvesCurrentSchema() {
     assert(writer.ReadReply() == "*1\r\n:7\r\n");
 }
 
+class BlockSyntaxCacheHook final : public chunkdb::CommandEngineTestHook {
+  public:
+    explicit BlockSyntaxCacheHook(bool fail_first_allocation = false) : fail_next_(fail_first_allocation) {}
+
+    void Run(Point point, std::string_view) override {
+        if (point == Point::kBeforeBlockSyntaxCacheAllocation) {
+            allocation_attempts.fetch_add(1U);
+            if (fail_next_.exchange(false)) throw std::bad_alloc{};
+        } else if (point == Point::kReuseBlockSyntax) {
+            hits.fetch_add(1U);
+        }
+    }
+
+    std::atomic<std::size_t> allocation_attempts{0U};
+    std::atomic<std::size_t> hits{0U};
+
+  private:
+    std::atomic<bool> fail_next_;
+};
+
+void TestFramedSetBlockSurvivesSyntaxAllocationFailure() {
+    PayloadCreditHook credit_hook;
+    BlockSyntaxCacheHook syntax_hook(true);
+    ServerHarness harness("framed-set-block-syntax-allocation", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    const auto budget = chunkdb::FeedDeliveryTestAccess::BlockSyntaxBudget(*harness.server);
+    assert(budget);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &credit_hook);
+    harness.engine->SetHookForTests(&syntax_hook);
+    client.SendLine("SET BLOCK 0 0 IN default bits=$1");
+    credit_hook.Wait(id, true);
+    assert(syntax_hook.allocation_attempts.load() == 1U && budget->used() == 0U);
+
+    client.SendBytes("$1\r\n\x06\r\nGET BLOCK 0 0 FROM default\r\n");
+    client.SetReadDeadline(std::chrono::seconds(10));
+    (void)ReadVersion(client);
+    assert(client.ReadReply() == "*1\r\n$1\r\n\x06\r\n");
+    assert(syntax_hook.hits.load() == 0U);
+}
+
 void TestFramedSetBlockSyntaxBudget() {
     PayloadCreditHook hook;
+    BlockSyntaxCacheHook syntax_hook;
     auto config = BaseServerConfig();
     config.client_io_timeout_ms = 60000;
     ServerHarness harness("framed-set-block-syntax-budget", BaseStoreConfig(),
@@ -5759,6 +5805,7 @@ void TestFramedSetBlockSyntaxBudget() {
     const auto budget = chunkdb::FeedDeliveryTestAccess::BlockSyntaxBudget(*harness.server);
     assert(budget && budget->used() == 0U);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    harness.engine->SetHookForTests(&syntax_hook);
 
     const std::string note(4096U, 'x');
     const auto park = [&](RawClient& client, unsigned x) {
@@ -5788,15 +5835,18 @@ void TestFramedSetBlockSyntaxBudget() {
     frame += '\x07';
     frame.append(7U, '\0');
     frame += "\r\n";
-    fallback.SendBytes(frame);
+    fallback.SendBytes(frame + "GET BLOCK 2 0 FROM wide\r\n");
     fallback.SetReadDeadline(std::chrono::seconds(10));
     (void)ReadVersion(fallback);
+    assert(fallback.ReadReply() == "*2\r\n:7\r\n$4096\r\n" + note + "\r\n");
+    assert(syntax_hook.allocation_attempts.load() == 2U && syntax_hook.hits.load() == 0U);
     assert(budget->used() == budget->limit());
     budget->Release(held);
 
     first.SendBytes(frame);
     first.SetReadDeadline(std::chrono::seconds(10));
     (void)ReadVersion(first);
+    assert(syntax_hook.hits.load() == 1U);
     assert(budget->used() == parked_bytes - first_bytes);
 
     second.SendBytes("$9\r\n");
@@ -9115,6 +9165,7 @@ int main(int argc, char** argv) {
         run("TestMaxLineOverflowDisconnects", TestMaxLineOverflowDisconnects);
         run("TestProtocolThreeFrames", TestProtocolThreeFrames);
         run("TestFramedSetBlockResolvesCurrentSchema", TestFramedSetBlockResolvesCurrentSchema);
+        run("TestFramedSetBlockSurvivesSyntaxAllocationFailure", TestFramedSetBlockSurvivesSyntaxAllocationFailure);
         run("TestFramedSetBlockSyntaxBudget", TestFramedSetBlockSyntaxBudget);
         run("TestHelloNegotiation", TestHelloNegotiation);
         run("TestGrammarIndependentFrames", TestGrammarIndependentFrames);

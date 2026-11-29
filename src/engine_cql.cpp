@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -1823,10 +1824,18 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     if (block_syntax_budget && set != nullptr && !set->expressions && !set->returning) {
         const auto bytes = BlockSyntaxBytes(*set, block_syntax_budget->limit());
         if (bytes && block_syntax_budget->TryReserve(*bytes)) {
-            auto cached = std::make_shared<CachedBlockSyntax>(
-                BlockSyntaxCredit{block_syntax_budget, *bytes}, std::move(parsed));
-            const auto* statement = &cached->parsed;
-            request.parsed_block = std::shared_ptr<const cql::Parsed>(std::move(cached), statement);
+            try {
+                BlockSyntaxCredit credit{block_syntax_budget, *bytes};
+#ifdef CHUNKDB_FAILPOINTS
+                if (auto* hook = hook_.load(std::memory_order_acquire))
+                    hook->Run(CommandEngineTestHook::Point::kBeforeBlockSyntaxCacheAllocation, set->table);
+#endif
+                auto cached = std::make_shared<CachedBlockSyntax>(std::move(credit), std::move(parsed));
+                const auto* statement = &cached->parsed;
+                request.parsed_block = std::shared_ptr<const cql::Parsed>(std::move(cached), statement);
+            } catch (const std::bad_alloc&) {
+                // The frame plan is complete. Execution can reparse the line.
+            }
         }
     }
     return request;
@@ -1854,6 +1863,10 @@ std::string CommandEngine::ExecuteStatement(
                 return Protocol::Error("SYNTAX", e.what());
             }
             planned = &*parsed_line;
+#ifdef CHUNKDB_FAILPOINTS
+        } else if (auto* hook = hook_.load(std::memory_order_acquire)) {
+            hook->Run(CommandEngineTestHook::Point::kReuseBlockSyntax, {});
+#endif
         }
         const auto& parsed = *planned;
         // Described before the health check, so a statement refused because

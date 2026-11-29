@@ -1,1 +1,1 @@
-- Reduce warm SET BLOCK overhead in parsing, frame decoding, WAL encoding, and reply handling in relaxed and fsync-wal modes. Bound retained syntax for framed writes with an aggregate input budget. (#138)
+- Reduce warm SET BLOCK overhead in parsing, frame decoding, WAL encoding, and reply handling in relaxed and fsync-wal modes. Bound retained syntax for framed writes and reparse when the syntax cache is full or its allocation fails. (#138)
