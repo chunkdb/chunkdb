@@ -14,6 +14,8 @@ namespace chunkdb::detail {
 // Check exclusive re-entry before passing it to the platform rwlock.
 class CheckedSharedMutex {
   public:
+    explicit CheckedSharedMutex(const char* name) : name_(name) {}
+
     void lock() {
         CheckNotExclusiveOwner("lock");
         mutex_.lock();
@@ -50,17 +52,23 @@ class CheckedSharedMutex {
         // synchronizes normal access. The atomic lets contenders inspect the
         // token, and the owner must see its own prior store.
         if (owner_.load(std::memory_order_relaxed) == &thread_token_) {
-            std::fprintf(stderr, "shared mutex: %s called by its exclusive owner\n", operation);
+            std::fprintf(stderr, "shared mutex %s: %s called by its exclusive owner\n", name_, operation);
+            std::fflush(stderr);
             std::abort();
         }
     }
 
     static inline thread_local char thread_token_ = 0;
+    const char* const name_;
     std::shared_mutex mutex_;
     std::atomic<const char*> owner_{nullptr};
 };
+
+inline CheckedSharedMutex MakeCheckedSharedMutex(const char* name) { return CheckedSharedMutex(name); }
 #else
 using CheckedSharedMutex = std::shared_mutex;
+
+inline CheckedSharedMutex MakeCheckedSharedMutex(const char*) { return CheckedSharedMutex{}; }
 #endif
 
 }  // namespace chunkdb::detail

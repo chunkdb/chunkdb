@@ -1001,7 +1001,7 @@ class TableCatalog {
     std::set<std::string, std::less<>> active_staging_;
     // Successor epochs reserved through promotion replay under operations_mutex_.
     std::set<StoreId> opening_promotion_epochs_;
-    mutable detail::CheckedSharedMutex tables_mutex_;
+    mutable detail::CheckedSharedMutex tables_mutex_ = detail::MakeCheckedSharedMutex("TableCatalog::tables_mutex_");
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables_;
     // Out of service until RecoverTable; disjoint from tables_, which
     // tables_mutex_ guards with it.

@@ -939,6 +939,7 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     FinishForgottenUnsynced(forgotten, /*restore=*/false);
     chunk->wal_boundary_durable = true;
 } catch (const SyncFailedError& error) {
+    if constexpr (kFailpointsCompiled) PauseWalBoundaryFailureAfterUnlockForTests();
     chunk->wal_repair_failed = true;
     durability_poisoned_.store(true, std::memory_order_release);
     throw std::runtime_error("the write was not applied: a WAL boundary sync failed: " +

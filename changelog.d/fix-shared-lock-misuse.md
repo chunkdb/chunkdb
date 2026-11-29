@@ -1,1 +1,2 @@
-- Diagnose shared mutex acquisitions by their exclusive owner in debug builds and cover a transaction WAL-boundary failure racing barrier completion (#130)
+- Name shared mutex acquisitions by their exclusive owner in debug diagnostics and capture caller stacks for transaction concurrency aborts in Windows CI (#130)
+- Verify that a failed transaction WAL boundary fences the store before releasing the shared lock, so a waiting barrier rejects (#130)

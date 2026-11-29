@@ -500,6 +500,33 @@ void ChunkStore::PauseWalBoundarySyncForTests(bool failed) {
     durability_hook_cv_.wait(lock, [this] { return wal_boundary_sync_pause_resumed_; });
 }
 
+void ChunkStore::ArmWalBoundaryFailureAfterUnlockForTests() {
+    std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_failure_after_unlock_armed_ = true;
+    wal_boundary_failure_after_unlock_reached_ = false;
+    wal_boundary_failure_after_unlock_resumed_ = false;
+}
+
+bool ChunkStore::WaitForWalBoundaryFailureAfterUnlockForTests() {
+    std::unique_lock lock(durability_hook_mutex_);
+    return durability_hook_cv_.wait_for(lock, std::chrono::seconds(5),
+        [this] { return wal_boundary_failure_after_unlock_reached_; });
+}
+
+void ChunkStore::ResumeWalBoundaryFailureAfterUnlockForTests() {
+    std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_failure_after_unlock_resumed_ = true;
+    durability_hook_cv_.notify_all();
+}
+
+void ChunkStore::PauseWalBoundaryFailureAfterUnlockForTests() {
+    std::unique_lock lock(durability_hook_mutex_);
+    if (!std::exchange(wal_boundary_failure_after_unlock_armed_, false)) return;
+    wal_boundary_failure_after_unlock_reached_ = true;
+    durability_hook_cv_.notify_all();
+    durability_hook_cv_.wait(lock, [this] { return wal_boundary_failure_after_unlock_resumed_; });
+}
+
 std::unique_lock<detail::CheckedSharedMutex> ChunkStore::LockWalBoundarySyncCompletion() {
     std::unique_lock lock(wal_boundary_sync_mutex_, std::defer_lock);
 #ifdef CHUNKDB_FAILPOINTS

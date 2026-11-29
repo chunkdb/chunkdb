@@ -1332,11 +1332,17 @@ class ChunkStore {
     [[nodiscard]] bool WaitForBarrierBeforeDrainForTests();
     void ResumeBarrierBeforeDrainForTests();
     // Pauses the next rollback boundary once it has taken its chunk's
-    // artifacts out of the unsynced set, before it syncs them.
+    // artifacts out of the unsynced set, before it syncs them. With
+    // after_failure, pause after a sync fails while still holding the lock.
     void ArmWalBoundarySyncPauseForTests(bool after_failure = false);
     [[nodiscard]] bool WaitForWalBoundarySyncPauseForTests();
     [[nodiscard]] bool WaitForWalBoundarySyncWaiterForTests();
     void ResumeWalBoundarySyncForTests();
+    // Pause after releasing the WAL boundary lock and before the outer
+    // failure handler can publish the fence.
+    void ArmWalBoundaryFailureAfterUnlockForTests();
+    [[nodiscard]] bool WaitForWalBoundaryFailureAfterUnlockForTests();
+    void ResumeWalBoundaryFailureAfterUnlockForTests();
     void ArmCheckpointBeforeWalRemovalPauseForTests();
     [[nodiscard]] bool WaitForCheckpointBeforeWalRemovalForTests();
     void ResumeCheckpointBeforeWalRemovalForTests();
@@ -1829,7 +1835,8 @@ class ChunkStore {
     mutable std::mutex wal_barrier_mutex_;
     // Boundaries hold a shared lock until their native sync result is known.
     // A barrier or slot pass takes it exclusively at its completion point.
-    detail::CheckedSharedMutex wal_boundary_sync_mutex_;
+    detail::CheckedSharedMutex wal_boundary_sync_mutex_ =
+        detail::MakeCheckedSharedMutex("ChunkStore::wal_boundary_sync_mutex_");
     mutable std::mutex durability_hook_mutex_;
     std::condition_variable durability_hook_cv_;
     bool barrier_after_drain_armed_ = false;
@@ -1846,6 +1853,9 @@ class ChunkStore {
     bool wal_boundary_sync_pause_reached_ = false;
     bool wal_boundary_sync_pause_resumed_ = false;
     bool wal_boundary_sync_waiter_ = false;
+    bool wal_boundary_failure_after_unlock_armed_ = false;
+    bool wal_boundary_failure_after_unlock_reached_ = false;
+    bool wal_boundary_failure_after_unlock_resumed_ = false;
     bool checkpoint_before_wal_remove_armed_ = false;
     bool checkpoint_before_wal_remove_reached_ = false;
     bool checkpoint_before_wal_remove_resumed_ = false;
@@ -2348,6 +2358,7 @@ class ChunkStore {
     void PauseCacheForTests(CachePausePoint point, const ChunkCoord& chunk);
     void PauseWalDirPrepareForTests();
     void PauseWalBoundarySyncForTests(bool failed = false);
+    void PauseWalBoundaryFailureAfterUnlockForTests();
     void NoteCheckpointPublishAttemptForTests();
     void PauseConditionalMutationForTests(
         ConditionalMutationPausePoint point);
@@ -2706,7 +2717,7 @@ class StoreResources {
     std::atomic<std::uint64_t> access_clock_{0};
     // Held shared by an eviction pass, exclusively to add or remove a store,
     // so a store never leaves while a pass works on its chunks.
-    mutable detail::CheckedSharedMutex stores_mutex_;
+    mutable detail::CheckedSharedMutex stores_mutex_ = detail::MakeCheckedSharedMutex("StoreResources::stores_mutex_");
     std::vector<ChunkStore*> stores_;
 
     // Guards the pool. Opening a stream reserves its place under it, so the

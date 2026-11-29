@@ -14,7 +14,7 @@ While the table has feed slots, a load records the WAL prefix under the checkpoi
 Eviction removes the victim under the large-chunk lock only if no one used it after the flush, bumping the removal counter the no-cache read checks just before; until then a load of the victim gets the same cached object.
 
 Debug and default unconfigured builds check exclusive ownership of the native shared mutexes for the catalog directory, store registry and WAL boundary sync completion.
-An acquisition by the exclusive owner aborts with a diagnostic before reaching the platform lock.
+An acquisition by the exclusive owner names the mutex and operation before aborting at the ownership check.
 Release configurations use the native mutex type directly.
 
 ## Metadata and durability

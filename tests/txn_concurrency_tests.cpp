@@ -6,13 +6,18 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <future>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,7 +51,7 @@ constexpr ChunkCoord kTransferA{5, 5};
 constexpr ChunkCoord kTransferB{6, 5};
 constexpr std::uint32_t kTransferTotal = 10'000;
 
-void TestBarrierWaitsForFailedTransactionBoundary() {
+void RunBarrierAndFailedTransactionBoundary(bool fail_commit_launch = false) {
     ScopedTempDir dir("chunkdb-txn-boundary-barrier");
     const auto config = Config(dir.path(), chunkdb::DurabilityMode::kRelaxed);
     const ChunkCoord coord{0, 0};
@@ -57,10 +62,24 @@ void TestBarrierWaitsForFailedTransactionBoundary() {
         auto state = store.ReadChunkStateAt(*snapshot, coord);
         SetCounter(&state, 2U);
 
+        const ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BOUNDARY_FSYNC_EIO_ONCE", "1");
+        std::future<bool> barrier;
+        std::future<bool> commit;
+        // An async future can join its worker on destruction. Release each
+        // pause first, including when launching the second worker throws.
+        const struct ResumePauses {
+            ChunkStore& store;
+            ~ResumePauses() {
+                store.ResumeBarrierBeforeDrainForTests();
+                store.ResumeWalBoundarySyncForTests();
+                store.ResumeWalBoundaryFailureAfterUnlockForTests();
+            }
+        } resume{store};
+
         // The barrier has flushed pending WALs and released their chunk
         // locks before the transaction takes its rollback boundary.
         store.ArmBarrierBeforeDrainPauseForTests();
-        auto barrier = std::async(std::launch::async, [&] {
+        barrier = std::async(std::launch::async, [&] {
             try {
                 store.WalBarrier();
             } catch (const std::runtime_error& error) {
@@ -68,11 +87,15 @@ void TestBarrierWaitsForFailedTransactionBoundary() {
             }
             return false;
         });
-        assert(store.WaitForBarrierBeforeDrainForTests());
+        if (!store.WaitForBarrierBeforeDrainForTests())
+            throw std::runtime_error("barrier did not pause before draining");
 
         store.ArmWalBoundarySyncPauseForTests(/*after_failure=*/true);
-        const ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BOUNDARY_FSYNC_EIO_ONCE", "1");
-        auto commit = std::async(std::launch::async, [&] {
+        store.ArmWalBoundaryFailureAfterUnlockForTests();
+        if (fail_commit_launch)
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
+                "injected commit launch failure");
+        commit = std::async(std::launch::async, [&] {
             try {
                 (void)store.CommitTransaction(*snapshot, {coord}, {TxnChunkWrite{.coord = coord, .state = std::move(state)}});
             } catch (const std::runtime_error& error) {
@@ -80,18 +103,55 @@ void TestBarrierWaitsForFailedTransactionBoundary() {
             }
             return false;
         });
-        assert(store.WaitForWalBoundarySyncPauseForTests());
+        if (!store.WaitForWalBoundarySyncPauseForTests())
+            throw std::runtime_error("failed WAL boundary did not pause with the shared lock");
         store.ResumeBarrierBeforeDrainForTests();
-        const bool waited = store.WaitForWalBoundarySyncWaiterForTests();
+        if (!store.WaitForWalBoundarySyncWaiterForTests())
+            throw std::runtime_error("barrier did not wait for the shared WAL boundary lock");
         store.ResumeWalBoundarySyncForTests();
 
+        if (!store.WaitForWalBoundaryFailureAfterUnlockForTests())
+            throw std::runtime_error("failed WAL boundary did not pause after releasing the shared lock");
+        // A fence set only by the outer handler is still invisible. Check
+        // the barrier's result while that handler is paused.
+        if (barrier.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            throw std::runtime_error("barrier did not finish after the shared lock was released");
+        if (!barrier.get())
+            throw std::runtime_error("barrier succeeded before the failed WAL boundary handler resumed");
+        store.ResumeWalBoundaryFailureAfterUnlockForTests();
+
         assert(commit.get());
-        assert(barrier.get());
-        assert(waited);
         assert(!HasTxnIntent(dir.path()));
     }
     ChunkStore reopened(config);
     assert(ReadCounter(reopened, coord) == 1U);
+}
+
+void TestBarrierResumedOnCommitLaunchFailure() {
+    try {
+        RunBarrierAndFailedTransactionBoundary(/*fail_commit_launch=*/true);
+        assert(false);
+    } catch (const std::system_error& error) {
+        assert(error.code() == std::errc::resource_unavailable_try_again);
+        assert(std::string_view(error.what()).starts_with("injected commit launch failure"));
+    }
+}
+
+int ReenterSharedMutex() {
+#ifdef CHUNKDB_CHECK_SHARED_MUTEX_OWNERS
+    // Give the parent a portable way to distinguish SIGABRT from a failed
+    // launch, an exception, or an ordinary return.
+    if (std::signal(SIGABRT, [](int) { std::_Exit(86); }) == SIG_ERR) return 2;
+    auto mutex = chunkdb::detail::MakeCheckedSharedMutex("txn_concurrency_test_mutex");
+    mutex.lock();
+    mutex.lock_shared();
+#endif
+    return 2;
+}
+
+[[noreturn]] void AbortWithoutOwnerCheck() {
+    // The default terminate handler aborts from the C++ runtime.
+    std::terminate();
 }
 
 void TestConcurrentTransactions(chunkdb::DurabilityMode mode) {
@@ -226,8 +286,12 @@ void TestConcurrentTransactions(chunkdb::DurabilityMode mode) {
 
 }  // namespace
 
-int main() {
-    TestBarrierWaitsForFailedTransactionBoundary();
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--shared-mutex-reentry-child") return ReenterSharedMutex();
+    if (argc == 2 && std::string_view(argv[1]) == "--native-abort-child") AbortWithoutOwnerCheck();
+
+    RunBarrierAndFailedTransactionBoundary();
+    TestBarrierResumedOnCommitLaunchFailure();
     TestConcurrentTransactions(chunkdb::DurabilityMode::kRelaxed);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncWal);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncCheckpoint);

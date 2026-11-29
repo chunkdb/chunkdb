@@ -42,9 +42,9 @@ Reference:
 Suggested commands:
 
 ```bash
-cmake -S . -B build-release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
-cmake --build build-release --parallel
-cpack --config build-release/CPackConfig.cmake -B build-release/packages
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
+cmake --build build-release --config Release --parallel
+cpack --config build-release/CPackConfig.cmake -C Release -B build-release/packages
 scripts/release/generate_checksums.sh build-release/packages
 ```
 
