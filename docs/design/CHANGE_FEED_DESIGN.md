@@ -1,5 +1,5 @@
 # Change-feed ordering and retention
-The supported protocol is in [change feed](../CHANGE_FEED.md) and [protocol 3](../PROTOCOL.md); archive bytes are in [storage](../STORAGE_FORMAT.md).
+The supported protocol is in [change feed](../CHANGE_FEED.md) and [protocol 3](../PROTOCOL.md); archive bytes are in [storage](../storage-format/feed-archives.md).
 
 ## Producer ordering
 

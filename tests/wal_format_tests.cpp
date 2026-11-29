@@ -1,4 +1,4 @@
-// The 2.0 WAL (docs/STORAGE_FORMAT.md Section 4): a checksummed file header
+// The 2.0 WAL (docs/storage-format/delta-logs.md): a checksummed file header
 // and frames with a commit time, optional TLV fields (TAG) and typed records.
 // Covers the frame guards byte by byte, and the loader rules that keep a
 // writer from appending where replay never reaches.

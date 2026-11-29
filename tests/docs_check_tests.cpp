@@ -269,6 +269,18 @@ void AnchorsMatchReference() {
     assert(Anchors(sample) == expected);
 }
 
+void AnchorsIncludeLegacyNames() {
+    const std::string sample =
+        "# Feed\n\n"
+        "- <a name=\"watch-catalog\"></a>[WATCH CATALOG](feed/watch-catalog.md)\n"
+        "- [Table watches](feed/watch-and-slot-statements.md) "
+        "<a name=\"syntax\"></a>[Syntax](feed/watch-and-slot-statements.md#syntax) "
+        "<a name=\"returns\"></a>[Returns](feed/watch-and-slot-statements.md#returns)\n"
+        "<a name=\"\"></a><a name=\"incomplete\">\n"
+        "```text\n<a name=\"inside-example\"></a>\n```\n";
+    assert((Anchors(sample) == std::set<std::string>{"feed", "returns", "syntax", "watch-catalog"}));
+}
+
 void LinksMatchReference() {
     std::vector<std::string> urls;
     for (const Link& link :
@@ -278,8 +290,9 @@ void LinksMatchReference() {
     assert((urls == std::vector<std::string>{"b.md", "img.png", "d.md#e"}));
     const SplitUrl web = UrlSplit("https://example.com/a#b");
     assert(web.scheme == "https" && web.netloc == "example.com" && web.path == "/a" && web.fragment == "b");
-    const SplitUrl local = UrlSplit("reference/FEED.md?x=1#durable%20slots");
-    assert(local.scheme.empty() && local.netloc.empty() && local.path == "reference/FEED.md" && local.query == "x=1");
+    const SplitUrl local = UrlSplit("reference/feed/watch-and-slot-statements.md?x=1#durable%20slots");
+    assert(local.scheme.empty() && local.netloc.empty() && local.path == "reference/feed/watch-and-slot-statements.md" &&
+           local.query == "x=1");
     assert(Unquote(local.fragment) == "durable slots");
     assert(UrlSplit("#top").path.empty() && UrlSplit("#top").fragment == "top");
     assert(UrlSplit("mailto:x@y").scheme == "mailto");
@@ -448,6 +461,7 @@ int main(int argc, char** argv) {
     UnifiedDiffMatchesDifflib();
     TextHelpersMatchReference();
     AnchorsMatchReference();
+    AnchorsIncludeLegacyNames();
     LinksMatchReference();
     ExactPageCommands(source);
     DuplicateRejected(source);

@@ -1,0 +1,26 @@
+# Data-directory manifest
+
+`data_dir/chunkdb.manifest` is 44 bytes plus its options, at most 64 KiB:
+
+| Order | Field |
+|---|---|
+| 1 | `CKDM` (4 bytes), format tag `2` (`u16`), reserved zero (`u16`) |
+| 2 | `incompat`, `ro_compat`, `compat` (`u32` each) |
+| 3 | nonzero random `data_dir_id` (16 bytes) |
+| 4 | options length (`u32`), options bytes |
+| 5 | CRC32 of all preceding bytes (`u32`) |
+
+Options are consecutive `type:u16, length:u16, value:length` entries filling the declared area.
+Type 1 is `version_floor:u64`, the lower bound for ordinary table clocks: a new clock starts at or above it, and an existing clock below it is raised to it and synced before its first token.
+DROP TABLE raises it to at least the dropped table’s reserved ceiling sampled after draining writers, ALTER TABLE ... RENAME TO to at least the renamed table’s ceiling and SWAP TABLES to at least both tables’ ceilings.
+The floor is synced before the name changes so an ordinary table that takes a name never reissues a token of a table that held it.
+RENAME and SWAP wait for an in-flight clock extension and include the ceiling that reopening would read from its record.
+An exhausted directory floor can still be persisted as an ordinary table's clock ceiling, so the table remains readable and writes that require new local revisions fail with clock exhaustion.
+Missing floor is zero; new clocks start at least at 1, and duplicate floor entries or a wrong length are invalid.
+Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_groups` is set.
+It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
+
+A writer starts fresh catalog creation only when its lock is the sole chunkdb-owned entry.
+A checked creation decision permits recovery of its matching manifest temporary files.
+Foreign entries such as `lost+found` are preserved.
+Read-only opening never initializes the directory.

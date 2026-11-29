@@ -34,7 +34,7 @@ Each chunk is `[cx, cy(, cz), version, kind, data]`:
 Before rows are not sent: a mirror at the previous revision already has them.
 
 Other pushes on the same stream:
-- `[schema, map]` before the first change at a new schema version. The [feed reference](../reference/FEED.md#watch-replication) defines the column maps, `epoch`, `checks` and `step`.
+- `[schema, map]` before the first change at a new schema version. The [feed reference](../reference/feed/watch-replication.md#watch-replication) defines the column maps, `epoch`, `checks` and `step`.
 - `[collect, epoch, revision, chunks]`: a checkpoint published an empty chunk boundary, with `[cx, cy(, cz), version, commit_time_ms]` as its tombstone records it. A follower never collects on its own.
 - `[compact, epoch, revision, before]`: COMPACT TOMBSTONES dropped deletion identities older than the effective `before` bound.
 - `[progress, epoch, revision]` and `[resync, epoch, revision, parent_epoch, fork_revision]` as for WATCH.

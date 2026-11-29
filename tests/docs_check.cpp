@@ -1807,11 +1807,24 @@ std::string Unquote(std::string_view text) {
 
 std::set<std::string> Anchors(const std::string& source) {
     const std::u32string text = RemoveFences(DecodeUtf8(source));
+    constexpr std::u32string_view kNamedAnchor = U"<a name=\"";
+    constexpr std::u32string_view kAnchorEnd = U"\"></a>";
     std::set<std::string> result;
     std::map<std::u32string, int> counts;
     const std::size_t n = text.size();
     std::size_t line = 0;
     while (line <= n) {
+        const std::size_t newline = text.find(U'\n', line);
+        const std::u32string_view content = std::u32string_view(text).substr(line, std::min(newline, n) - line);
+        for (std::size_t start = content.find(kNamedAnchor); start != content.npos;
+             start = content.find(kNamedAnchor, start + kNamedAnchor.size())) {
+            const std::size_t name = start + kNamedAnchor.size();
+            const std::size_t end = content.find(U'"', name);
+            if (end != content.npos && end != name && content.substr(end, kAnchorEnd.size()) == kAnchorEnd) {
+                result.insert(EncodeUtf8(content.substr(name, end - name)));
+            }
+        }
+
         std::size_t from = line;
         if (const auto heading = MatchHeading(text, line)) {
             std::u32string title;
@@ -1833,9 +1846,9 @@ std::set<std::string> Anchors(const std::string& source) {
                 continue;
             }
         }
-        const std::size_t newline = text.find(U'\n', from);
-        if (newline == std::u32string::npos) break;
-        line = newline + 1;
+        const std::size_t next = from == line ? newline : text.find(U'\n', from);
+        if (next == std::u32string::npos) break;
+        line = next + 1;
     }
     return result;
 }
@@ -2103,8 +2116,8 @@ int RunExamples(const ExamplesOptions& options, std::ostream& out) {
 int RunWalkthrough(const ExamplesOptions& options, std::ostream& out) {
     const fs::path root = Resolve(options.root);
     const fs::path server = Resolve(options.server.empty() ? root / "build/chunkdb_server" : options.server);
-    const std::vector<std::string> pages{"docs/QUICK_START.md", "README.md", "docs/reference/BLOCKS.md",
-                                         "docs/reference/MIGRATIONS.md", "docs/reference/FEED.md"};
+    const std::vector<std::string> pages{"docs/QUICK_START.md", "README.md", "docs/reference/blocks/examples.md",
+                                         "docs/reference/migrations/examples.md", "docs/reference/feed/examples.md"};
     TempDir directory("chunkdb-walkthrough-");
     Fixture fixture(server, Resolve(options.cli), directory.path());
     std::size_t count = 0;
@@ -2112,6 +2125,7 @@ int RunWalkthrough(const ExamplesOptions& options, std::ostream& out) {
         fixture.Start();
         for (const std::string& page : pages) {
             const std::vector<Example> blocks = Examples(ReadText(root / page));
+            if (blocks.empty()) throw DocsError(page + ": no checked examples found for the walkthrough");
             std::vector<std::string> results;
             std::optional<std::size_t> watcher;
             for (std::size_t index = 0; index < blocks.size(); ++index) {

@@ -15,7 +15,7 @@
 #include "chunkdb/txn_block_row.hpp"
 
 // The CHECK constraints of a table's current schema version
-// (docs/reference/TABLES.md), planned once and evaluated for the blocks a
+// (docs/reference/tables/checks.md), planned once and evaluated for the blocks a
 // write leaves present. A block fails a check when its condition is false;
 // NULL (unknown) passes. A table without checks has no BlockChecks, so its
 // writes evaluate nothing.

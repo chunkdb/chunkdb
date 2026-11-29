@@ -113,7 +113,7 @@ LIMIT counts visited identities, so the page's reads stay bounded; the reply add
 
 ## CHECK constraints
 
-A table's checks (docs/reference/TABLES.md) are conditions stored as text in the schema and planned once per schema version against its block columns.
+A table's checks ([Checks](../reference/tables/checks.md)) are conditions stored as text in the schema and planned once per schema version against its block columns.
 A block fails a check only when the condition is false (`EvaluatesFalse`): unknown passes, as in SQL, where IF and WHERE treat it as false.
 Checks refuse parameters, chunk columns, NOW() and EXISTS, so a block's result depends only on its own values and position.
 RENAME COLUMN rewrites the column's name in the text (`RenameColumnIn`), keeping a quoted name quoted and quoting a keyword; undoing the step renames it back.

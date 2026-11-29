@@ -219,7 +219,7 @@ void NoteThreadReleasedChunkLock(const void* chunk) noexcept;
 // Room for `count` more entries, so noting a lock cannot fail.
 void ReserveThreadChunkLocks(std::size_t count);
 
-// Transaction intents (docs/STORAGE_FORMAT.md): `.chunkdb.intents/txn-<T>.rollback`.
+// Transaction intents (docs/storage-format/transaction-intents.md): `.chunkdb.intents/txn-<T>.rollback`.
 enum class TxnIntentState {
     kRollback,
     kCommitted,

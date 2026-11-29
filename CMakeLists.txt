@@ -1794,6 +1794,11 @@ if(CHUNKDB_ENABLE_PACKAGING)
             docs/KNOWN_LIMITATIONS.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}
     )
+    install(
+        DIRECTORY docs/durability/
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}/durability
+        FILES_MATCHING PATTERN "*.md"
+    )
 
     set(CPACK_PACKAGE_NAME "chunkdb")
     set(CPACK_PACKAGE_VENDOR "chunkdb")

@@ -12,7 +12,7 @@ namespace chunkdb {
 
 // `chunkdb_admin quarantine` moves a damaged chunk's files into an entry of
 // this directory inside its table directory, with a record of what it moved
-// (docs/STORAGE_FORMAT.md).
+// (docs/storage-format/quarantined-chunks.md).
 inline constexpr std::string_view kQuarantineDirName = ".chunkdb.quarantine";
 inline constexpr std::string_view kQuarantineRecordName = "quarantine.record";
 

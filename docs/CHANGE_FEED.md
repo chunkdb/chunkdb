@@ -36,7 +36,7 @@ SET BLOCK 0 0 IN world kind = 1
 1
 ```
 
-A change carries before and after rows, the writing user and the commit time. An absent or deleted row is null. Chunk-column changes carry their own before and after rows, including writes with no block changes. One transaction has one revision, and schema pushes precede changes that need that schema. Order by revision within an epoch because timestamps can move backward. A [write tag](PROTOCOL.md#write-tags) travels with its commit in live delivery and in slot replay across restart while its history is retained.
+A change carries before and after rows, the writing user and the commit time. An absent or deleted row is null. Chunk-column changes carry their own before and after rows, including writes with no block changes. One transaction has one revision, and schema pushes precede changes that need that schema. Order by revision within an epoch because timestamps can move backward. A [write tag](protocol/write-tags.md#write-tags) travels with its commit in live delivery and in slot replay across restart while its history is retained.
 
 ## Save and resume a position
 
@@ -68,7 +68,7 @@ CREATE SLOT 'workers' ON world PARTITIONS 2
 WATCH world SLOT 'workers' PARTITION 0
 ```
 
-The `slot_partitions` HELLO feature exposes partitioned slots. Each chunk is assigned to a fixed partition by its coordinates. A watch holds all partitions when PARTITION is omitted. Pass a subset on each worker's connection. Without AFTER the watch starts at the lowest saved ACK of the partitions it holds and skips each partition's changes through its own ACK. See the [partition hash](STORAGE_FORMAT.md#feed-slots-and-archives).
+The `slot_partitions` HELLO feature exposes partitioned slots. Each chunk is assigned to a fixed partition by its coordinates. A watch holds all partitions when PARTITION is omitted. Pass a subset on each worker's connection. Without AFTER the watch starts at the lowest saved ACK of the partitions it holds and skips each partition's changes through its own ACK. See the [partition hash](storage-format/feed-slots.md#feed-slots-and-archives).
 
 Store applied positions per partition. AFTER is one bound for the whole watch. If partition 0 is applied through 100 and partition 1 through 40, resume both from 40 and deduplicate per partition. ACK raises every held partition through the acknowledged revision. SHOW SLOTS lists the individual ACKs. The lowest ACK across the slot controls retention.
 
@@ -100,6 +100,6 @@ With `messages` enabled, SET BLOCK, DELETE BLOCK and SET CHUNK can append PUBLIS
 
 ## Replicate a table
 
-`WATCH world REPLICATION` streams a table for mirroring with live history and requires REPLICATION on `*`. Start capture before taking the backup that seeds the mirror. Resume from its epoch and cut with AFTER. Rebuild from a new copy if the watch sends resync. Applications forward commit and progress pushes to follower APPLY and handle schema and maintenance pushes separately. See [Replication watch](reference/FEED.md#watch-replication).
+`WATCH world REPLICATION` streams a table for mirroring with live history and requires REPLICATION on `*`. Start capture before taking the backup that seeds the mirror. Resume from its epoch and cut with AFTER. Rebuild from a new copy if the watch sends resync. Applications forward commit and progress pushes to follower APPLY and handle schema and maintenance pushes separately. See [Replication watch](reference/feed/watch-replication.md#watch-replication).
 
-See [Feed statements](reference/FEED.md), the [wire format](PROTOCOL.md#watch-and-durable-slots), and [Operations](OPERATIONS.md).
+See [Feed statements](reference/FEED.md), the [wire format](protocol/watch-and-durable-slots.md#watch-and-durable-slots), and [Operations](OPERATIONS.md).

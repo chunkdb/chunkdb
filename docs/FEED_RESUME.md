@@ -47,7 +47,7 @@ For a small area, use DESCRIBE and GET AREA in a BEGIN READ ONLY transaction on 
 
 To establish the starting position from a writer's scan, keep the first page's `epoch` and `position`. Start WATCH AFTER that position on another connection to the same writer, buffer its changes and finish the scan using AFTER coordinates. Apply the same epoch, resync and publication checks. Keep the first position across all pages. Pages outside a transaction can see different states, so use each chunk's returned version to skip older replayed changes. Use the page position for WATCH AFTER. A returned chunk version is a conditional-write token and can include a name floor.
 
-For `AREA ... TO ...`, use the same bounds in `WATCH ... AREA ... TO ... AFTER ...`. For `AREA AROUND`, keep changes within the scan's radius of its center. See [Filter a scan](reference/CHUNKS.md#filter-a-scan) for how to combine WHERE with a watch.
+For `AREA ... TO ...`, use the same bounds in `WATCH ... AREA ... TO ... AFTER ...`. For `AREA AROUND`, keep changes within the scan's radius of its center. See [Filter a scan](reference/chunks/examples.md#filter-a-scan) for how to combine WHERE with a watch.
 
 Start a watch before the first page to retain intervening writes, with CHUNKS if you will resume with CHUNKS. Keep it open until WATCH AFTER attaches. A first watch can still resume at the retained floor without an earlier watcher. If a write between the first page and WATCH was never retained, the new watch resyncs. A read-only server returns null for scan position.
 
@@ -61,4 +61,4 @@ Start a watch before the first page to retain intervening writes, with CHUNKS if
 - `TIMEOUT reason=ack_timeout`: reconnect from the last applied position and acknowledge completed work before the mutation deadline.
 - For INTERNAL from a fenced table, run RECOVER TABLE or restart the writer, then reconnect with the saved position.
 
-See [Feed statements](reference/FEED.md) for options and acknowledgement rules.
+See [Feed statements](reference/feed/watch-and-slot-statements.md) for options and acknowledgement rules.

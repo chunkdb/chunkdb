@@ -1,0 +1,3 @@
+# Replication watch
+
+WATCH REPLICATION delivers commits through the live completed frontier with the producing operation's durability. Collection and compaction pushes follow durable publication of their coordinate-index decisions and have separate live resume positions. If a published maintenance decision cannot produce a replication entry, replication history requires resync while the durable decision and ordinary feed and slot frontier keep their guarantees. Replication history is in memory. A position outside retained capture requires rebuilding the mirror. Follower APPLY makes each accepted data push durable on the follower. See [Replication watch](../reference/feed/watch-replication.md#watch-replication).

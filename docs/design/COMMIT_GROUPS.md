@@ -194,7 +194,7 @@ A tag is at most 256 bytes. An explicit tag on a standalone write or BEGIN overr
 BEGIN fixes the transaction's tag. An explicit tag on a later write must match the chosen tag byte-for-byte, including whether a tag is present.
 A conflicting explicit tag refuses the statement without changing private data or the chosen group tag.
 The grouped-write design puts the tag in the checked group decision and catch-up obtains it from the retained group seal.
-The current ungrouped write and single-table intent paths store tags in the [WRITE_TAG WAL TLV](../STORAGE_FORMAT.md#frames-and-records).
+The current ungrouped write and single-table intent paths store tags in the [WRITE_TAG WAL TLV](../storage-format/wal-frames.md#frames-and-records).
 Admission, rollback, uncertain outcomes, crash recovery and split restore receive independent failure tests.
 
 ## Failure and acceptance checks

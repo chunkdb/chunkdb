@@ -273,9 +273,21 @@ build/chunkdb_docs_check walkthrough --server build/chunkdb_server --cli /path/t
 build/chunkdb_docs_check links
 ```
 
+Put feature details in the relevant topic under `docs/protocol/`, `docs/storage-format/`,
+`docs/durability/`, `docs/compatibility/`, `docs/cql/`, or the statement family under
+`docs/reference/`. Give a new subject its own page and link it from the nearest related
+topic. Keep index entries for topic navigation in their existing order. Link directly to
+the topic in new references and preserve the named anchors on the indexes for old links.
+
+Keep shared registries to one entry per line. Insert HELLO capability names, error codes
+and connection-closing reasons in alphabetical order. Insert format numbers in numeric
+order. Put feature-specific explanations and errors on the feature's topic page. Keep
+fields whose order describes the wire or disk layout in format order.
+
 Mark CLI shell input with `cql docs-check`, followed immediately by an `output` fence.
 The checker runs each page against a fresh authenticated data directory.
-Examples on the same page share its tables and named shell connections.
+Examples on the same page share its tables and named shell connections. Keep examples
+that depend on each other's setup on one page.
 Use `session=first` and `session=second` on input fences for two-connection scenarios.
 
 ~~~markdown
