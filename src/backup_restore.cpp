@@ -156,7 +156,7 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
 } // namespace
 StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
-    const BackupCancel& cancelled) {
+    const BackupCancel& cancelled, bool enable_write_tags) {
     const auto check_cancelled = [&] { if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled"); };
     auto manifest = *ReadStoreManifest(directory);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
@@ -239,6 +239,7 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     manifest.commit_owner = owner;
     if (owner) manifest.features.incompat |= kFeatureCommitGroups;
     else manifest.features.incompat &= ~kFeatureCommitGroups;
+    if (enable_write_tags) manifest.features.incompat |= kFeatureWriteTags;
     manifest.lineage = TableLineage{old_epoch, cut.revision};
     // A new epoch is no copy of a primary: the restored table takes writes.
     manifest.follower.reset();

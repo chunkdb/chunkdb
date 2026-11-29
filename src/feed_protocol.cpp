@@ -461,7 +461,7 @@ std::size_t FeedEntryRetainedBytes(const FeedEntry& entry) {
     bytes.Add(sizeof(FeedEntry)); bytes.Add(2U * sizeof(void*));
     if (entry.protocol_frame) { bytes.Add(entry.protocol_frame->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     if (entry.user) bytes.Add(entry.user->capacity());
-    if (entry.tag) bytes.Add(entry.tag->capacity());
+    if (entry.tag) { bytes.Add(entry.tag->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     bytes.Storage(entry.blocks.capacity(), sizeof(FeedBlockChange));
     for (const auto& block : entry.blocks) { bytes.Add(FeedRowRetainedBytes(block.before)); bytes.Add(FeedRowRetainedBytes(block.after)); }
     bytes.Storage(entry.chunk_changes.capacity(), sizeof(FeedChunkChange));

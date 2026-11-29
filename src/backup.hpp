@@ -180,9 +180,10 @@ struct BackupTableCopy {
 // crash tails are normalized, every image, WAL, coordinate log and slot is
 // rebound, the clock restarts at the cut's successor, and the manifest is
 // written last with the destination directory's owner scope `owner`.
+// Online restore may enable write tags at that final manifest write.
 // `files` are the table's inventory files relative to it. Returns the new epoch.
 [[nodiscard]] StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
-    const BackupCancel& cancelled = {});
+    const BackupCancel& cancelled = {}, bool enable_write_tags = false);
 
 } // namespace chunkdb

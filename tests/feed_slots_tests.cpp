@@ -41,7 +41,7 @@ void EqualEntry(const FeedEntry& expected, const FeedEntry& actual) {
     assert(expected.commit_time_ms == actual.commit_time_ms && expected.schema_version == actual.schema_version);
     assert(expected.user == actual.user);
     assert(expected.messages == actual.messages);
-    assert(expected.tag == actual.tag);
+    assert(expected.tag ? actual.tag && *expected.tag == *actual.tag : !actual.tag);
     EqualBlocks(expected.blocks, actual.blocks);
 }
 void ConditionalSlotChanges() {
@@ -76,7 +76,7 @@ void ConditionalSlotChanges() {
     assert(txn_test::Throws([&] { (void)table->CreateFeedSlot("bad name", true); }));
     assert(txn_test::Throws([&] { table->DropFeedSlot("bad name", true); }));
     { auto lease = table->Acquire(); lease->store().SetBlockBits(0, 0, Bits(124U)); }
-    assert(Next(*feed)->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(124U)}});
+    assert(MatchesBitsRow(Next(*feed)->blocks[0].after, 124U));
     table->DropFeedSlot("consumer", true);
     table->DropFeedSlot("consumer", true);
     assert(table->ListFeedSlots(true).empty());
@@ -372,12 +372,12 @@ void WriteTagsInSlotHistory() {
             auto lease = table->Acquire();
             auto& store = lease->store();
             {
-                ScopedWriteTag tag(binary);
+                ScopedWriteMetadata write(WriteMetadata{.tag = &binary});
                 store.SetBlockBits(0, 0, Bits(1U));
             }
             live.push_back(Next(*feed));
             {
-                ScopedWriteTag tag(empty);
+                ScopedWriteMetadata write(WriteMetadata{.tag = &empty});
                 auto snapshot = store.BeginTxnSnapshot(txn_test::kTxnDuration);
                 auto left = store.ReadChunkStateAt(*snapshot, 0, 0);
                 auto right = store.ReadChunkStateAt(*snapshot, 1, 0);
@@ -388,7 +388,7 @@ void WriteTagsInSlotHistory() {
             live.push_back(Next(*feed));
             store.CheckpointForTests(0, 0);  // Archive the tag carrier; chunk 1 stays in the live WAL.
             {
-                ScopedWriteTag tag(binary);
+                ScopedWriteMetadata write(WriteMetadata{.tag = &binary});
                 store.SetBlockBits(4, 0, Bits(4U));
             }
             live.push_back(Next(*feed));
@@ -396,7 +396,9 @@ void WriteTagsInSlotHistory() {
             live.push_back(Next(*feed));
         }
         assert(Archives(dir.path()) != 0U);
-        assert(live[0]->tag == binary && live[1]->tag == empty && live[2]->tag == binary && !live[3]->tag);
+        assert(live[0]->tag && *live[0]->tag == binary);
+        assert(live[1]->tag && live[1]->tag->empty());
+        assert(live[2]->tag && *live[2]->tag == binary && !live[3]->tag);
         assert(live[1]->blocks.size() == 2U);
         FeedSlotTestAccess::Sync(*table);
         replay(*table);
@@ -409,7 +411,7 @@ void WriteTagsInSlotHistory() {
     // The area excludes the frame with the tag, but keeps the transaction.
     const auto transaction = area.Next();
     assert(transaction && transaction->position == live[1]->position);
-    assert(transaction->tag == empty && transaction->blocks.size() == 1U);
+    assert(transaction->tag && transaction->tag->empty() && transaction->blocks.size() == 1U);
     assert((transaction->blocks.front().chunk == ChunkCoord{1, 0}));
 }
 
@@ -435,7 +437,7 @@ void RestartAndPins() {
             lease->store().CheckpointForTests(0, 0);
         }
         const auto entry = reader.Next();
-        assert(entry && entry->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(123U)}});
+        assert(entry && MatchesBitsRow(entry->blocks[0].after, 123U));
         assert(!reader.Next());
         const auto recreated = table->CreateFeedSlot("consumer");
         start = recreated.position;
@@ -454,8 +456,8 @@ void RestartAndPins() {
         assert(slots.size() == 1U && slots[0].position == start && slots[0].durable_watermark == final);
         auto reader = table->ReadFeedArchive(start);
         const auto entry = reader.Next();
-        assert(entry && entry->blocks[0].before == std::vector<ColumnValue>{BitsValue{Bits(123U)}});
-        assert(entry->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(456U)}});
+        assert(entry && MatchesBitsRow(entry->blocks[0].before, 123U));
+        assert(MatchesBitsRow(entry->blocks[0].after, 456U));
         assert(!reader.Next());
     }
     config.access_mode = AccessMode::kReadOnly;
@@ -522,7 +524,7 @@ void UnloadedActivation() {
     {
         auto lease = table->Acquire();
         for (std::int64_t i = 0; i < 8; ++i)
-            assert(lease->store().GetBlock(4 * i, 0) == std::vector<ColumnValue>{BitsValue{Bits(static_cast<std::uint32_t>(i + 1))}});
+            assert(MatchesBitsRow(lease->store().GetBlock(4 * i, 0), static_cast<std::uint32_t>(i + 1)));
     }
     assert(slot.position.revision != 0U && catalog.resources()->LoadedChunkCount() <= 1U);
 }
@@ -564,8 +566,8 @@ void AliasRecovery() {
         assert(LoadFile(archive) == original);
         FeedSlotTestAccess::Sync(*table);
         auto reader = table->ReadFeedArchive(start);
-        assert(reader.Next()->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(1U)}});
-        assert(reader.Next()->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(2U)}});
+        assert(MatchesBitsRow(reader.Next()->blocks[0].after, 1U));
+        assert(MatchesBitsRow(reader.Next()->blocks[0].after, 2U));
         assert(!reader.Next());
     }
 }
@@ -589,15 +591,15 @@ void PinnedAcrossReopen() {
         lease->store().CheckpointForTests(0, 0);
     }
     const auto old = old_reader.Next();
-    assert(old && old->schema_version == 1U && old->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(1U)}});
+    assert(old && old->schema_version == 1U && MatchesBitsRow(old->blocks[0].after, 1U));
     assert(!old_reader.Next());
     FeedSlotTestAccess::Sync(*table);
     auto new_reader = table->ReadFeedArchive(start);
     assert(new_reader.Next()->schema_version == 1U);
     const auto newer = new_reader.Next();
     assert(newer && newer->schema_version == 2U);
-    assert(newer->blocks[0].before == std::vector<ColumnValue>{BitsValue{Bits(1U)}});
-    assert(newer->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(2U)}});
+    assert(MatchesBitsRow(newer->blocks[0].before, 1U));
+    assert(MatchesBitsRow(newer->blocks[0].after, 2U));
     assert(!new_reader.Next());
 }
 
@@ -782,15 +784,15 @@ void StartupCollisionAndTornFirstFrame() {
         auto table = catalog.Find("default");
         {
             auto lease = table->Acquire();
-            assert(lease->store().GetBlock(0, 0) == std::vector<ColumnValue>{BitsValue{Bits(1U)}});
+            assert(MatchesBitsRow(lease->store().GetBlock(0, 0), 1U));
             lease->store().SetBlockBits(0, 0, Bits(2U));
             lease->store().CheckpointForTests(0, 0);
         }
         assert(LoadFile(archive) == original);
         FeedSlotTestAccess::Sync(*table);
         auto reader = table->ReadFeedArchive(start);
-        assert(reader.Next()->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(1U)}});
-        assert(reader.Next()->blocks[0].after == std::vector<ColumnValue>{BitsValue{Bits(2U)}});
+        assert(MatchesBitsRow(reader.Next()->blocks[0].after, 1U));
+        assert(MatchesBitsRow(reader.Next()->blocks[0].after, 2U));
         assert(!reader.Next());
     }
 }

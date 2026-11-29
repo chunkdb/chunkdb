@@ -1253,7 +1253,9 @@ TableCatalog::TableCatalog(CatalogConfig config)
     else RequireNoPendingTableSwap(config_.data_dir);
     commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
     if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
-    version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
+    const auto directory = ReadDataDirManifest(config_.data_dir);
+    version_floor_ = DataDirVersionFloor(*directory);
+    write_tags_enabled_.store((directory->features.incompat & kFeatureWriteTags) != 0U, std::memory_order_relaxed);
     if (writable) {
         EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
         RemoveInterruptedOperations();
@@ -2812,6 +2814,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             }
             if (feature->table_scoped)
                 for (auto& participant : participants) participant.store->features_.incompat |= feature->incompat;
+            if (feature->incompat == kFeatureWriteTags)
+                write_tags_enabled_.store(true, std::memory_order_release);
         }
     } catch (const std::exception& error) {
         if (!published) throw;

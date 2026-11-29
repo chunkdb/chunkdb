@@ -1,6 +1,7 @@
 #include <cassert>
 #include <iostream>
 #include <limits>
+#include <utility>
 
 #include "chunkdb/chunk_columns.hpp"
 #include "feed_protocol.hpp"
@@ -12,6 +13,15 @@ namespace {
 using namespace chunkdb;
 using Row = std::vector<ColumnValue>;
 const StoreId kEpoch{1U, 2U, 3U, 4U};
+
+// Construct each variant in its row. GCC 15 can report inactive variant
+// alternatives as uninitialized when copying an initializer-list array.
+template <typename... Values> Row MakeRow(Values&&... values) {
+    Row row;
+    row.reserve(sizeof...(Values));
+    (row.emplace_back(std::forward<Values>(values)), ...);
+    return row;
+}
 
 template <typename Fn> void Refuse(Fn&& fn) {
     bool refused = false;
@@ -29,9 +39,9 @@ void DimensionalFrames() {
     entry.position = {kEpoch, std::numeric_limits<std::uint64_t>::max()};
     entry.commit_time_ms = 123U; entry.schema_version = 7U; entry.dims = 3U;
     entry.blocks.push_back({.chunk = {-1, 2, 3}, .x = -4, .y = 5,
-        .before = Row{std::uint64_t{1U}}, .after = Row{std::uint64_t{2U}}, .z = 0});
-    entry.chunk_changes.push_back({{-1, 2, 3}, Row{std::uint64_t{10U}, std::string("old")},
-        Row{std::uint64_t{11U}, std::string("new")}});
+        .before = MakeRow(std::uint64_t{1U}), .after = MakeRow(std::uint64_t{2U}), .z = 0});
+    entry.chunk_changes.push_back({{-1, 2, 3}, MakeRow(std::uint64_t{10U}, std::string("old")),
+        MakeRow(std::uint64_t{11U}, std::string("new"))});
     const auto expected = ">10\r\n$6\r\nchange\r\n$32\r\n" + StoreIdHex(kEpoch) +
         "\r\n(18446744073709551615\r\n:123\r\n_\r\n:7\r\n*1\r\n*5\r\n:-4\r\n:5\r\n:0\r\n"
         "*1\r\n:1\r\n*1\r\n:2\r\n_\r\n_\r\n*1\r\n*5\r\n:-1\r\n:2\r\n:3\r\n"
@@ -60,7 +70,7 @@ void OverflowCoordinates() {
     FeedEntry entry;
     entry.dims = 3U; entry.position = {kEpoch, 1U};
     entry.blocks.push_back({.chunk = {INT64_MIN, 0, INT64_MAX}, .y = 0, .before = {},
-        .after = Row{std::uint64_t{1U}}, .local_x = 3U, .local_z = 2U});
+        .after = MakeRow(std::uint64_t{1U}), .local_x = 3U, .local_z = 2U});
     const auto bytes = EncodeFeedEntry(entry);
     assert(bytes.find("*5\r\n*2\r\n:-9223372036854775808\r\n:3\r\n:0\r\n*2\r\n:9223372036854775807\r\n:2\r\n") != std::string::npos);
 }
@@ -70,10 +80,10 @@ void FiltersRetainMetadata() {
     entry->dims = 3U;
     for (const auto z : {-1, 1}) {
         entry->blocks.push_back({.chunk = {0, 0, z}, .x = 0, .y = 0,
-            .before = Row{std::uint64_t{1U}, std::uint64_t{2U}},
-            .after = Row{std::uint64_t{3U}, std::uint64_t{4U}}, .z = z});
-        entry->chunk_changes.push_back({{0, 0, z}, Row{std::uint64_t{5U}, std::uint64_t{6U}},
-            Row{std::uint64_t{7U}, std::uint64_t{8U}}});
+            .before = MakeRow(std::uint64_t{1U}, std::uint64_t{2U}),
+            .after = MakeRow(std::uint64_t{3U}, std::uint64_t{4U}), .z = z});
+        entry->chunk_changes.push_back({{0, 0, z}, MakeRow(std::uint64_t{5U}, std::uint64_t{6U}),
+            MakeRow(std::uint64_t{7U}, std::uint64_t{8U})});
     }
     entry->protocol_frame = std::make_shared<const std::string>("cached whole entry");
     const std::vector<Column> columns{Scalar(1U, "a"), Scalar(2U, "b")};
@@ -84,7 +94,7 @@ void FiltersRetainMetadata() {
     filtered = FilterFeedEntry(entry, area, std::vector<std::uint32_t>{2U}, true, columns);
     // The projection carries its own frame, not the whole entry's.
     assert(filtered && filtered->dims == 3U && filtered->protocol_frame && *filtered->protocol_frame == EncodeFeedEntry(*filtered));
-    assert(!filtered->blocks[0].before && filtered->blocks[0].after == std::optional<Row>(Row{std::uint64_t{4U}}));
+    assert(!filtered->blocks[0].before && filtered->blocks[0].after == MakeRow(std::uint64_t{4U}));
     assert(!filtered->chunk_changes[0].before && filtered->chunk_changes[0].after->size() == 2U);
     assert(entry->blocks[1].before && entry->chunk_changes[1].before && entry->protocol_frame);
     auto metadata_only = std::make_shared<FeedEntry>(*entry);
@@ -144,8 +154,22 @@ void CheckedHistoricalProjection() {
 
 void RetainedMetadataBudget() {
     FeedEntry entry;
+    if constexpr (sizeof(void*) == 8U) {
+        // The pre-tag entry had three aligned slots for kind, dims and the
+        // chunk-form boolean. Its untagged ring charge must stay the same.
+        const auto previous_bytes = 5U * sizeof(void*) + 2U * sizeof(std::uint64_t) +
+            sizeof(entry.position) + sizeof(entry.user) + sizeof(entry.blocks) +
+            sizeof(entry.chunk_forms) + sizeof(entry.columns) + sizeof(entry.protocol_frame) +
+            sizeof(entry.chunk_columns) + sizeof(entry.chunk_changes) + sizeof(entry.messages);
+        assert(FeedEntryRetainedBytes(entry) == previous_bytes);
+    }
+    const auto untagged = FeedEntryRetainedBytes(entry);
+    entry.tag = std::make_shared<const std::string>(kMaxWriteTagBytes, 't');
+    assert(FeedEntryRetainedBytes(entry) >= untagged + kMaxWriteTagBytes + sizeof(std::string) + 2U * sizeof(void*));
+    entry.tag.reset();
     constexpr std::size_t row_bytes = 128U * 1024U;
-    entry.chunk_changes.push_back({{}, Row{std::string(row_bytes, 'a')}, Row{BytesValue{std::vector<std::uint8_t>(row_bytes, 7U)}}});
+    entry.chunk_changes.push_back({{}, MakeRow(std::string(row_bytes, 'a')),
+        MakeRow(BytesValue{std::vector<std::uint8_t>(row_bytes, 7U)})});
     assert(FeedRowRetainedBytes(entry.chunk_changes[0].before) >= row_bytes);
     assert(FeedEntryRetainedBytes(entry) > 2U * row_bytes);
     const auto before_schema = FeedEntryRetainedBytes(entry);
@@ -221,7 +245,7 @@ void ChunksMerge() {
 
     for (const std::string& tag : {std::string{}, std::string(kMaxWriteTagBytes, 't')}) {
         auto tagged = std::make_shared<FeedEntry>(*second);
-        tagged->tag = tag;
+        tagged->tag = std::make_shared<const std::string>(tag);
         tagged->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*tagged));
         const auto bytes = tagged->protocol_frame->size();
         assert(FeedChunksEncodedBytes(*tagged) == bytes);

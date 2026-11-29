@@ -484,7 +484,7 @@ class CommandEngine {
         AuthAudit& audit);
     // The HELLO map that ends a login; `server_signature` is the SCRAM
     // server-final message, empty without a user.
-    [[nodiscard]] std::string HelloReply(const SessionState& session, std::string_view server_signature) const;
+    [[nodiscard]] std::string HelloReply(SessionState& session, std::string_view server_signature) const;
     // The per-source failure tracking of logins: the reply for a banned
     // source (empty when not banned), a failed login (AUTH_FAILED), and a
     // successful one.

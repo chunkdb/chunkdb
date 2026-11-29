@@ -130,7 +130,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         served.incompat &= ~kFeatureCommitGroups;
         auto restored = TableScopedFeatures(manifest.features);
         restored.incompat &= ~kFeatureCommitGroups;
-        if (restored.incompat != served.incompat)
+        const auto add_write_tags = (served.incompat & ~restored.incompat & kFeatureWriteTags) != 0U;
+        const auto rebound_incompat = restored.incompat | (add_write_tags ? kFeatureWriteTags : 0U);
+        if (rebound_incompat != served.incompat)
             throw std::invalid_argument("the backed-up table has features " + DescribeFeatures(TableScopedFeatures(manifest.features)) +
                 " but this data directory gives its tables " + DescribeFeatures(served));
         options = DecodeTableOptions(manifest.options);
@@ -142,11 +144,12 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         result.bytes = copy.bytes;
         const auto owner = commit_owner_context_ ? std::optional(commit_owner_context_->scope()) : std::nullopt;
         if (owner != directory_manifest->commit_owner) throw std::runtime_error("destination commit owner scope changed");
-        result.epoch = RebindRestoredTable(staging, copy.cut, copy.files, owner, request.cancelled);
+        result.epoch = RebindRestoredTable(staging, copy.cut, copy.files, owner, request.cancelled, add_write_tags);
         manifest.store_id = result.epoch;
         manifest.commit_owner = owner;
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;
         else manifest.features.incompat &= ~kFeatureCommitGroups;
+        if (add_write_tags) manifest.features.incompat |= kFeatureWriteTags;
         manifest.lineage = TableLineage{result.parent_epoch, result.fork_revision};
         manifest.follower.reset();
         std::ostringstream findings;

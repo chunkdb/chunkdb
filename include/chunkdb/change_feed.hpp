@@ -102,27 +102,29 @@ inline constexpr std::size_t kMaxWriteTagBytes = 256U;
 [[nodiscard]] bool IsValidFeedChannel(std::string_view channel) noexcept;
 
 struct FeedEntry {
-    enum class Kind { kChange, kChunks, kSchema, kResync, kProgress, kEnd };
+    enum class Kind : std::uint8_t { kChange, kChunks, kSchema, kResync, kProgress, kEnd };
     Kind kind = Kind::kChange;
+    // Pack these alongside the kind so the tag pointer adds no room to an
+    // untagged entry on the 64-bit platforms.
+    std::uint8_t dims = 2U;
+    bool chunk_forms_complete = false;
     FeedPosition position;
     std::uint64_t commit_time_ms = 0;
     std::optional<std::string> user;
     std::uint64_t schema_version = 0;
     std::vector<FeedBlockChange> blocks;
-    bool chunk_forms_complete = false;
     std::vector<FeedChunkForm> chunk_forms;
     std::vector<Column> columns;
     // Immutable RESP3 bytes, charged to the ring and shared by whole-area watches;
     // a filtered entry carries its own, shared by watches with the same filters.
     std::shared_ptr<const std::string> protocol_frame;
-    std::uint8_t dims = 2U;
     std::vector<Column> chunk_columns;
     std::vector<FeedChunkChange> chunk_changes;
     // The messages the commit published, in kChange and kChunks entries; at
     // most one today.
     std::vector<FeedMessage> messages;
-    // The commit's binary tag. Empty bytes and absence are distinct.
-    std::optional<std::string> tag{};
+    // Stored only for tagged commits. A non-null empty string is a tag.
+    std::shared_ptr<const std::string> tag{};
 };
 
 // A subscription has one reader. Different subscriptions are independent.
@@ -185,10 +187,25 @@ class ScopedWriteUser {
     std::string_view previous_;
 };
 
-// The message the writes of the current C++ write context publish; null for
-// none. The engine scopes a single write, or a transaction's COMMIT, to the
-// message of its statement. The message must outlive the scope; nested
-// scopes restore the caller's.
+struct WriteMetadata {
+    const FeedMessage* message = nullptr;
+    const std::string* tag = nullptr;
+};
+
+// Borrow a message and tag for this write or COMMIT. Both values must outlive
+// the scope. Nested scopes restore the caller's metadata.
+class ScopedWriteMetadata {
+  public:
+    explicit ScopedWriteMetadata(WriteMetadata metadata) noexcept;
+    ~ScopedWriteMetadata();
+    ScopedWriteMetadata(const ScopedWriteMetadata&) = delete;
+    ScopedWriteMetadata& operator=(const ScopedWriteMetadata&) = delete;
+  private:
+    WriteMetadata metadata_;
+    const WriteMetadata* previous_;
+};
+
+// Override the message of the current C++ write context.
 class ScopedWriteMessage {
   public:
     explicit ScopedWriteMessage(const FeedMessage* message) noexcept;
@@ -196,7 +213,7 @@ class ScopedWriteMessage {
     ScopedWriteMessage(const ScopedWriteMessage&) = delete;
     ScopedWriteMessage& operator=(const ScopedWriteMessage&) = delete;
   private:
-    const FeedMessage* previous_;
+    ScopedWriteMetadata scope_;
 };
 
 }  // namespace chunkdb

@@ -1094,8 +1094,9 @@ std::optional<std::string> CommandEngine::AdmitUserStatement(SessionState& sessi
         {{"reason", "statements_per_sec"}, {"retry_after_ms", std::to_string(result.retry_after_ms)}});
 }
 
-std::string CommandEngine::HelloReply(const SessionState& session, std::string_view server_signature) const {
+std::string CommandEngine::HelloReply(SessionState& session, std::string_view server_signature) const {
     std::string reply;
+    const bool defer_tag = session.hello_options.default_tag && !catalog_->WriteTagsEnabled();
     const auto& limits = catalog_->query_limits();
     const auto entry = [&reply](std::string_view key, std::uint64_t value) {
         Protocol::AppendBulk(reply, key);
@@ -1144,24 +1145,28 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     Protocol::AppendBulk(reply, "write_tags");
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
-        (session.hello_options.default_tag ? 1U : 0U));
+        (session.hello_options.default_tag && !defer_tag ? 1U : 0U));
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));
     if (session.hello_options.client_name) {
         Protocol::AppendBulk(reply, "client_name");
         Protocol::AppendBulk(reply, *session.hello_options.client_name);
     }
-    if (session.hello_options.default_tag) {
+    if (session.hello_options.default_tag && !defer_tag) {
         Protocol::AppendBulk(reply, "default_tag");
         Protocol::AppendBulk(reply, *session.hello_options.default_tag);
     }
     Protocol::AppendBulk(reply, "not_applied");
-    Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size());
+    Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size() + (defer_tag ? 1U : 0U));
     const auto deferred = [&reply](std::string_view name, std::string_view reason) {
         Protocol::AppendBulk(reply, name);
         Protocol::AppendMapHeader(reply, 1);
         Protocol::AppendBulk(reply, "reason");
         Protocol::AppendBulk(reply, reason);
     };
+    if (defer_tag) {
+        deferred("default_tag", "feature_disabled");
+        session.hello_options.default_tag.reset();
+    }
     for (const auto& name : session.hello_options.unknown_options) deferred(name, "unknown_option");
     entry("idle_timeout_ms", session.idle_timeout_ms);
     Protocol::AppendBulk(reply, "limits");

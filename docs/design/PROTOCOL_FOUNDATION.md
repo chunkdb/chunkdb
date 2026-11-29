@@ -61,7 +61,7 @@ Unavailable capabilities do not become supported merely because their numeric ce
 The initial capability names are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, and `lineage`.
 `statement_timeout`, `write_tags`, `returning`, `expressions`, `watch_catalog`, and `feed_coalescing` appear only when their actual implementation is available.
 Task 51 stores negotiated session options in a session structure that task 54 can move off the worker stack.
-The connection model reports the effective statement timeout and any supplied default tag in `options`.
+The connection model reports the effective statement timeout in `options`. A supplied default tag appears in `options` if `write_tags` is enabled in the directory at HELLO. Before activation it appears in `not_applied` with `reason=feature_disabled`.
 The current write path stores tags in [WAL frame metadata](../STORAGE_FORMAT.md#frames-and-records).
 
 ## Grammar-independent framing (A3)
@@ -306,7 +306,7 @@ Rollback to a build lacking an enabled incompatibility feature requires an expli
 
 ## Session and lineage handoffs
 
-1. **A2 applied keys.** Session negotiation reports client_name when given, the effective statement_timeout_ms and any supplied default_tag in `options`.
+1. **A2 applied keys.** Session negotiation reports client_name when given, the effective statement_timeout_ms and any active default_tag in `options`.
    HELLO lists `statement_timeout` and `write_tags` in `features`. A table must enable the `write_tags` storage feature before it accepts a tagged write.
 2. **A9 continuation.** A parent position at/below the fork continues only when its required replay prefix survives, or it is exactly at the fork.
    Otherwise the consumer receives the lineage-bearing resync and rebuilds; a compatible ancestor does not justify skipping missing changes.

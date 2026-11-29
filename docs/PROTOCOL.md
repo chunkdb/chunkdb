@@ -72,7 +72,8 @@ Keys are case-insensitive; duplicates and invalid known values receive INVALID_A
 Unknown keys are accepted and reported with `reason=unknown_option`.
 Before authentication HELLO takes at most 12 parameters; a HELLO with more receives PROTOCOL and closes without its frames being read.
 
-The applied `default_tag` appears in `options` as bulk bytes, including a zero-length value when explicitly supplied.
+When the data directory has `write_tags` enabled, the applied `default_tag` appears in `options` as bulk bytes, including a zero-length value when explicitly supplied.
+Before activation, HELLO reports a requested `default_tag` in `not_applied` with `reason=feature_disabled`. Reconnect after activation to apply it.
 HELLO takes it as a text literal, hex byte literal, or binary parameter of at most 256 bytes. NULL is invalid.
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, `replication_apply`, `messages`, and `write_tags`.
@@ -151,9 +152,11 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | Expression | The type of the column operand it meets ([Conditions](CQL.md#conditions)). |
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
+| TAG $n | The write tag as 0–256 binary bytes. |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK and DELETE BLOCK, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. SET CHUNK retains its separate chunk-form bound.
+For SET BLOCK, DELETE BLOCK and SET CHUNK META, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
+The TAG allowance applies even to an empty tag frame. Each header is checked before its payload is read or allocated. NULL frames add no payload bytes. SET CHUNK with a chunk-form parameter has its own form bound.
 An oversized typed frame or aggregate closes the connection after its error.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
@@ -222,7 +225,7 @@ Inside a read-write transaction, `BEGIN TAG $n` takes precedence over the HELLO 
 All its writes use this one tag. An explicit statement tag must match byte for byte, including presence. A mismatch receives INVALID_ARGUMENT and leaves the transaction open without staging the statement.
 BEGIN READ ONLY takes no TAG clause and ignores the HELLO default.
 
-An effective tag on a write requires the table's `write_tags` feature. A write to an older table receives `INVALID_ARGUMENT reason=feature_disabled` until an administrator runs `ENABLE FEATURE 'write_tags'`.
+An effective tag on a write requires the table's `write_tags` feature. Before an administrator runs `ENABLE FEATURE 'write_tags'`, a write with an explicit tag receives `INVALID_ARGUMENT reason=feature_disabled`.
 Tags do not change write replies or cause a commit on their own. They accompany successful changes in live delivery and durable-slot catch-up.
 
 ## Messages

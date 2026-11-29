@@ -691,6 +691,7 @@ class TableCatalog {
     // failure is rethrown afterwards.
     [[nodiscard]] bool EnableFeature(std::string_view name);
     [[nodiscard]] CatalogFeatureStatus FeatureStatus();
+    [[nodiscard]] bool WriteTagsEnabled() const noexcept { return write_tags_enabled_.load(std::memory_order_acquire); }
     void WalBarrier();
     [[nodiscard]] BackupResult BackupTo(const std::filesystem::path& target, const BackupOptions& options);
     void BackupStream(const BackupStreamRequest& request);
@@ -848,6 +849,7 @@ class TableCatalog {
     std::mutex backup_mutex_;
     // Slow metadata admission only; ordinary read/write leases do not take it.
     BackupMaintenanceGate feature_metadata_gate_;
+    std::atomic<bool> write_tags_enabled_{false};
     // Named schema operations cannot straddle backup metadata capture.
     // Ordinary table DDL retains its per-table admission. Copying holds no gate.
     BackupMaintenanceGate backup_metadata_gate_;

@@ -494,6 +494,14 @@ void TestPlanParametersBoundsTheirTotal() {
     assert(plan.parameter_bytes_limit == chunkdb::kVarMaxChunkBytesLimit + chunkdb::kMaxColumnsPerTable * 8U);
     ExpectError(f.Run(line, Parameters{"a", "b", "c", "d", "e"}), "column b is given twice");
 
+    const auto tagged = f.engine->PlanPayload(f.session, line + " TAG $6\r\n");
+    assert(tagged.plan == Plan::kParameters && tagged.parameter_limits.size() == 6U);
+    assert(tagged.parameter_limits.back() == 256U && tagged.parameter_bytes_limit == 67117312U);
+    const auto publishing = f.engine->PlanPayload(f.session, line + " PUBLISH 'orders' $6 TAG $7\r\n");
+    assert(publishing.plan == Plan::kParameters && publishing.parameter_limits.size() == 7U);
+    assert(publishing.parameter_limits[5] == chunkdb::kMaxFeedMessageBytes && publishing.parameter_limits[6] == 256U);
+    assert(publishing.parameter_bytes_limit == tagged.parameter_bytes_limit + chunkdb::kMaxFeedMessageBytes);
+
     // Many fixed-width parameters stay well inside it.
     assert(f.engine->PlanPayload(f.session, "SET BLOCK 0 0 IN big f = $1, b = $2\r\n").plan == Plan::kParameters);
 }

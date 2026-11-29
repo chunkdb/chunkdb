@@ -2338,10 +2338,9 @@ std::string CommandEngine::ExecuteStatement(
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
-                    std::optional<ScopedWriteMessage> publishing;
-                    if (message) publishing.emplace(&*message);
-                    std::optional<ScopedWriteTag> tagging;
-                    if (tag != nullptr) tagging.emplace(*tag);
+                    std::optional<ScopedWriteMetadata> write_metadata;
+                    if (message || tag != nullptr)
+                        write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
                     return VersionReply(set.dims == 3U ? store.SetBlock3D(set.x, set.y, set.z, values, set.if_version)
                                                        : store.SetBlock(set.x, set.y, values, set.if_version));
                 },
@@ -2375,10 +2374,9 @@ std::string CommandEngine::ExecuteStatement(
                     RequireDimensions(lease.store().geometry(), del.dims);
                     RequireWriteTag(lease.store(), tag);
                     const auto message = PublishedMessage(del.publish.get(), lease.store(), parameters);
-                    std::optional<ScopedWriteMessage> publishing;
-                    if (message) publishing.emplace(&*message);
-                    std::optional<ScopedWriteTag> tagging;
-                    if (tag != nullptr) tagging.emplace(*tag);
+                    std::optional<ScopedWriteMetadata> write_metadata;
+                    if (message || tag != nullptr)
+                        write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
                     return VersionReply(del.dims == 3U
                         ? lease.store().UnsetBlock3D(del.x, del.y, del.z, del.if_version)
                         : lease.store().UnsetBlock(del.x, del.y, del.if_version));
@@ -2428,13 +2426,12 @@ std::string CommandEngine::ExecuteStatement(
                     RequireDimensions(geometry, set.dims);
                     RequireWriteTag(store, tag);
                     const ChunkCoord coord{set.chunk_x, set.chunk_y, set.chunk_z};
-                    // Every write below runs under the statement's message.
+                    // Scope the commit metadata to the standalone write.
                     auto message = PublishedMessage(set.publish.get(), store, parameters);
                     if (session.transaction != nullptr) RequireTxnMessageRoom(*session.transaction, message);
-                    std::optional<ScopedWriteMessage> publishing;
-                    if (message && session.transaction == nullptr) publishing.emplace(&*message);
-                    std::optional<ScopedWriteTag> tagging;
-                    if (tag != nullptr && session.transaction == nullptr) tagging.emplace(*tag);
+                    std::optional<ScopedWriteMetadata> write_metadata;
+                    if ((message || tag != nullptr) && session.transaction == nullptr)
+                        write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
                     const auto change = [&](const std::function<void(ChunkState&)>& transform) {
                         if (session.transaction == nullptr)
                             return VersionReply(store.TransformChunkState(coord, set.if_version, set.if_absent, transform));
@@ -3881,14 +3878,12 @@ std::string CommandEngine::BlockWriteWithExpressions(
 
     auto message = PublishedMessage(set != nullptr ? set->publish.get() : del->publish.get(), store, parameters);
     if (session.transaction == nullptr) {
-        std::optional<ScopedWriteMessage> publishing;
-        if (message) publishing.emplace(&*message);
-        std::optional<ScopedWriteTag> tagging;
-        if (tag != nullptr) tagging.emplace(*tag);
+        std::optional<ScopedWriteMetadata> write_metadata;
+        if (message || tag != nullptr)
+            write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
         const auto result =
             store.WriteBlockDecided(x, y, z, del != nullptr, plan.block_slots, plan.reads_chunk_columns, decide);
-        tagging.reset();
-        publishing.reset();
+        write_metadata.reset();
         // With RETURNING, a refused write answers applied false (E4); a
         // never-written chunk has no version, as for GET BLOCK WITH VERSION.
         if (rows) {
@@ -4006,11 +4001,10 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     for (auto& [coord, state] : txn->writes) {
         writes.push_back(TxnChunkWrite{.coord = coord, .state = std::move(state)});
     }
-    // The commit publishes the transaction's message.
-    std::optional<ScopedWriteMessage> publishing;
-    if (txn->message) publishing.emplace(&*txn->message);
-    std::optional<ScopedWriteTag> tagging;
-    if (txn->tag && !writes.empty()) tagging.emplace(*txn->tag);
+    std::optional<ScopedWriteMetadata> write_metadata;
+    const auto* tag = txn->tag && !writes.empty() ? &*txn->tag : nullptr;
+    if (txn->message || tag != nullptr)
+        write_metadata.emplace(WriteMetadata{.message = txn->message ? &*txn->message : nullptr, .tag = tag});
     const std::uint64_t version = store.CommitTransaction(*txn->snapshot, read_set, std::move(writes));
     if (version == 0) {
         return NullReply();

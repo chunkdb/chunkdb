@@ -19,8 +19,7 @@ namespace chunkdb {
 namespace {
 std::atomic<std::uint64_t> g_feed_id{0};
 thread_local std::string_view g_write_user;
-thread_local const FeedMessage* g_write_message = nullptr;
-thread_local const std::string* g_write_tag = nullptr;
+thread_local const WriteMetadata* g_write_metadata = nullptr;
 
 template <typename Change>
 std::size_t BlockValuesBytes(const Change& block) {
@@ -43,16 +42,15 @@ bool SameValues(const std::optional<std::vector<ColumnValue>>& a,
 ScopedWriteUser::ScopedWriteUser(std::string_view user) noexcept : previous_(g_write_user) { g_write_user = user; }
 ScopedWriteUser::~ScopedWriteUser() { g_write_user = previous_; }
 std::string_view CurrentWriteUser() noexcept { return g_write_user; }
-ScopedWriteMessage::ScopedWriteMessage(const FeedMessage* message) noexcept : previous_(g_write_message) {
-    g_write_message = message;
+ScopedWriteMetadata::ScopedWriteMetadata(WriteMetadata metadata) noexcept
+    : metadata_(metadata), previous_(g_write_metadata) {
+    g_write_metadata = metadata_.message || metadata_.tag ? &metadata_ : nullptr;
 }
-ScopedWriteMessage::~ScopedWriteMessage() { g_write_message = previous_; }
-const FeedMessage* CurrentWriteMessage() noexcept { return g_write_message; }
-ScopedWriteTag::ScopedWriteTag(const std::string& tag) noexcept : previous_(g_write_tag) {
-    g_write_tag = &tag;
-}
-ScopedWriteTag::~ScopedWriteTag() { g_write_tag = previous_; }
-const std::string* CurrentWriteTag() noexcept { return g_write_tag; }
+ScopedWriteMetadata::~ScopedWriteMetadata() { g_write_metadata = previous_; }
+const WriteMetadata* CurrentWriteMetadata() noexcept { return g_write_metadata; }
+ScopedWriteMessage::ScopedWriteMessage(const FeedMessage* message) noexcept
+    : scope_(WriteMetadata{.message = message, .tag = g_write_metadata ? g_write_metadata->tag : nullptr}) {}
+ScopedWriteMessage::~ScopedWriteMessage() = default;
 bool IsValidFeedChannel(std::string_view channel) noexcept {
     if (channel.empty() || channel.size() > kMaxFeedChannelBytes) return false;
     for (std::size_t i = 0; i < channel.size(); ++i) {
@@ -514,8 +512,8 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Decode(const RawWrite& write) const
         }
         if (frame.tag) {
             if (entry->tag) throw std::logic_error("a feed change carries more than one write tag");
-            entry->tag = std::move(frame.tag);
-            value_bytes += entry->tag->capacity();
+            entry->tag = std::make_shared<const std::string>(std::move(*frame.tag));
+            value_bytes += sizeof(std::string) + 2U * sizeof(void*) + entry->tag->capacity();
             if (EntryBytes(*entry) > budget_) return nullptr;
         }
         entry->schema_version = frame.schema_version;
