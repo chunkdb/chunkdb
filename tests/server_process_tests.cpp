@@ -672,6 +672,19 @@ void TestUnsignedNumericFlags(const std::string& binary) {
 
 #ifdef __linux__
 void TestAcceptRecoversFromDescriptorExhaustion(const std::string& binary) {
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr bool kAddressSanitizer = true;
+#elif defined(__has_feature)
+    constexpr bool kAddressSanitizer = __has_feature(address_sanitizer);
+#else
+    constexpr bool kAddressSanitizer = false;
+#endif
+    if (kAddressSanitizer) {
+        // Real EMFILE leaves no descriptors for the sanitizer's own pipes.
+        std::puts("Skipping native descriptor exhaustion under AddressSanitizer");
+        return;
+    }
+
     chunkdb::test::ScopedTempDir dir("chunkdb-process-accept-exhaustion");
     const auto log = dir.path() / "server.log";
     const auto data = dir.path() / "data";
@@ -712,7 +725,21 @@ void TestAcceptRecoversFromDescriptorExhaustion(const std::string& binary) {
         char byte;
         ssize_t result;
         do { result = recv(fd, &byte, 1U, 0); } while (result < 0 && errno == EINTR);
-        if (result != 0) std::fprintf(stderr, "%s", ReadFile(log).c_str());
+        if (result != 0) {
+            const int error = result < 0 ? errno : 0;
+            std::fprintf(stderr, "draining exhaustion peer: recv=%zd errno=%d (%s)\n",
+                result, error, std::strerror(error));
+            if (server.Alive()) {
+                std::fputs("server still running\n", stderr);
+            } else {
+                const int status = server.exit_status();
+                if (WIFEXITED(status)) std::fprintf(stderr, "server exit code: %d\n", WEXITSTATUS(status));
+                else if (WIFSIGNALED(status)) std::fprintf(stderr, "server exit signal: %d\n", WTERMSIG(status));
+            }
+            const auto output = ReadFile(log);
+            constexpr std::size_t kLogTailBytes = 4096U;
+            std::fputs(output.c_str() + (output.size() - std::min(output.size(), kLogTailBytes)), stderr);
+        }
         assert(result == 0);
         close(fd);
     }

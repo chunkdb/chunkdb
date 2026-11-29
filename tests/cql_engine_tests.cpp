@@ -1638,7 +1638,6 @@ void TestManifestSizeChecksTheOpenedFile() {
 void TestTableStatsSamplerStartupRetries() {
     if (!chunkdb::kFailpointsCompiled) return;
     Fixture f;
-    std::fprintf(stderr, "cql_engine: injecting a table stats sampler startup failure\n");
     chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_STATS_THREAD_START_FAIL_ONCE", "1");
     assert(Contains(f.Run("SHOW METRICS"), "\nchunkdb_table_present_blocks{table=\"plain\"} 0\n"));
     assert(!chunkdb::TableStatsTestAccess::Running(*f.catalog));
@@ -1653,7 +1652,6 @@ void TestTableStatsSamplerStartupRetries() {
     } poll;
     auto ready = poll.reached.get_future();
     chunkdb::SetStoreManifestReadHookForTests(&poll);
-    std::fprintf(stderr, "cql_engine: retrying table stats sampler startup\n");
     assert(Contains(f.Run("SHOW METRICS"), "\nchunkdb_table_present_blocks{table=\"plain\"} 0\n"));
     assert(chunkdb::TableStatsTestAccess::Running(*f.catalog));
     assert(ready.wait_for(std::chrono::seconds(30)) == std::future_status::ready);

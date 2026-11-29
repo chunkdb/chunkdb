@@ -1439,7 +1439,10 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     (void)platform;
     struct Owner {
         SocketHandle fd = kInvalidSocket;
-        ~Owner() { if (fd != kInvalidSocket) CloseSocket(fd); }
+        void Close() {
+            if (fd != kInvalidSocket) CloseSocket(std::exchange(fd, kInvalidSocket));
+        }
+        ~Owner() { Close(); }
     } listener{socket(AF_INET, SOCK_STREAM, 0)};
     assert(listener.fd != kInvalidSocket);
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -1505,9 +1508,12 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             throw std::runtime_error("TestScriptedWatch: expected exclusive slot creation");
         return line.substr(prefix.size(), end - prefix.size());
     };
-    const auto expect_closed = [](SocketHandle fd) {
+    const auto expect_closed = [](Owner& peer) {
         char byte;
-        if (recv(fd, &byte, 1, 0) != 0) throw std::runtime_error("TestScriptedWatch: expected watch socket closed");
+        if (recv(peer.fd, &byte, 1, 0) != 0) throw std::runtime_error("TestScriptedWatch: expected socket EOF");
+        // EOF only closes the client's write side. Close our side too so
+        // the watch reader can exit before the client starts slot cleanup.
+        peer.Close();
     };
     auto send_reply = [](SocketHandle fd, const std::string& bytes) {
         std::size_t offset = 0;
@@ -1583,7 +1589,7 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             read(next.fd, "WATCH default SLOT '" + slot + "' TAKEOVER"); send_reply(next.fd, start);
             if (slow_phase == "old") slow_fragment(old.fd, epoch);
             else if (!terminal.empty()) send_reply(old.fd, terminal);
-            CloseSocket(old.fd); old.fd = kInvalidSocket;
+            old.Close();
             if (run_fails && slow_phase != "cleanup" && cleanup.empty()) return;
             read(next.fd, "UNWATCH");
             if (slow_phase == "cleanup") { slow_fragment(next.fd, epoch); return; }
@@ -1607,7 +1613,7 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             };
             drop_slot(first);
             if (!second.empty()) drop_slot(second);
-            expect_closed(admin.fd);
+            expect_closed(admin);
         };
         Owner watch{accept_peer("first watcher")}; read(watch.fd, "HELLO 3"); send_reply(watch.fd, hello);
         std::string first_slot;
@@ -1631,16 +1637,15 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             if (lost_create_reply) {
                 // Model publication before the peer loses the CREATE reply.
                 unverified_slot = second_slot;
-                CloseSocket(second_watch.fd);
-                second_watch.fd = kInvalidSocket;
-                expect_closed(watch.fd);
+                second_watch.Close();
+                expect_closed(watch);
                 drop(first_slot, "");
                 return;
             }
             if (reject_create) {
                 send_reply(second_watch.fd, "-ERR INVALID_ARGUMENT slot already exists\r\n");
-                expect_closed(watch.fd);
-                expect_closed(second_watch.fd);
+                expect_closed(watch);
+                expect_closed(second_watch);
                 drop(first_slot, "");
                 return;
             }
@@ -1653,10 +1658,9 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
         if (slot_case) {
             // An already-unwatched connection can close before a slower
             // watch finishes. Cleanup must still reach both slots.
-            CloseSocket(watch.fd);
-            watch.fd = kInvalidSocket;
+            watch.Close();
             reply_unwatch(second_watch.fd, 1, reject_unwatch ? "-ERR KILLED watch stopped\r\n" : "+OK\r\n");
-            expect_closed(second_watch.fd);
+            expect_closed(second_watch);
             drop(first_slot, second_slot);
         }
     });
@@ -1690,13 +1694,15 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     }
     assert(failed == run_fails);
     assert(run_fails == !expected_error.empty());
-    if (run_fails && failure.find(expected_error) == std::string::npos) {
+    const bool matches_error = reject_create || reject_unwatch ? failure == expected_error :
+        failure.find(expected_error) != std::string::npos;
+    if (run_fails && !matches_error) {
         throw std::runtime_error("scripted watch expected '" + expected_error + "', got '" + failure + "'");
     }
     if (lost_create_reply) {
         assert(!unverified_slot.empty());
-        assert(failure.find("slot '" + unverified_slot + "' on table 'default' at epoch '" + slot_epoch +
-            "' remains unverified: CREATE SLOT outcome unknown") != std::string::npos);
+        assert(failure.ends_with("; slot cleanup failed: slot '" + unverified_slot +
+            "' on table 'default' at epoch '" + slot_epoch + "' remains unverified: CREATE SLOT outcome unknown"));
     }
     return result;
 }
@@ -1836,9 +1842,11 @@ void TestWatchDurationStopsBeforeSlotCleanup() {
 void TestSlotCleanupOnWatchFailure() {
     const std::string epoch(32, 'a');
     const std::string start = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
-    TestScriptedWatch(start, false, true, false, "", "", "slot already exists", "slot-create-rejected");
+    TestScriptedWatch(start, false, true, false, "", "",
+        "server error response: -ERR INVALID_ARGUMENT slot already exists", "slot-create-rejected");
     TestScriptedWatch(start, false, true, false, "", "", "CREATE SLOT outcome unknown", "slot-create-lost-reply");
-    TestScriptedWatch(start, false, true, false, "", "", "watch stopped", "slot-unwatch-error");
+    TestScriptedWatch(start, false, true, false, "", "",
+        "server error response: -ERR KILLED watch stopped", "slot-unwatch-error");
 }
 
 void TestExistingDetachedSlotSurvivesBenchmark() {
