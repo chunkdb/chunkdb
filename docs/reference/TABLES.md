@@ -96,11 +96,11 @@ ENABLE FEATURE (name | 'name')
 - CQL table names match `[a-z][a-z0-9_]*` and are at most 64 bytes. See the reserved names below.
 - `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 - `NULL`: the column accepts a missing value, distinct from an absent block.
-- `REQUIRED` means a newly created block or chunk must supply that domain's column unless it has a default. NULL and REQUIRED are mutually exclusive.
-- `DEFAULT`: the value used for an omitted column in a new block.
+- `REQUIRED`: SET BLOCK must supply a REQUIRED block column when creating a block, even if it has a default. The first write to a chunk must supply a REQUIRED chunk column only if it has no default. NULL and REQUIRED are mutually exclusive.
+- `DEFAULT`: the value used when a column may be omitted while creating a block or initializing a chunk.
 - `DEFAULT COMMIT_TIME`: a `u64` column that is not NULL takes, in Unix milliseconds, the time of each commit that creates the block or changes another of its values; see [Commit time](#commit-time).
 - `CHUNK`: blocks per chunk, default `16 x 16`; a third side selects a three-dimensional table, and geometry is fixed after creation.
-- `LARGE`: chunks per disk file group, default 8 on each active axis; its dimensions must match CHUNK.
+- `LARGE`: chunks per disk file group. The default is `8 x 8` for 2D and `8 x 8 x 1` for 3D. An explicit LARGE must have the same number of dimensions as CHUNK.
 - `CHUNK COLUMNS`: one metadata row per chunk, with an independent column namespace and stable IDs.
 - CREATE TABLE accepts CHUNK, LARGE, CHUNK COLUMNS and WITH in any order, once each, and can also take multiple table-level CHECK clauses. Column attributes NULL, REQUIRED and DEFAULT can appear in any order.
 - `IF NOT EXISTS` and `IF EXISTS`: skip an existing or absent object without comparing its definition; usual rights still apply.
@@ -262,7 +262,9 @@ A failed feed cleanup fences its table, whose statements return INTERNAL `feed c
 A column narrowing whose last manifest change fails before it is written fences its table; a refused narrowing still returns its refusal.
 DESCRIBE of a fenced table shows the definition it served last; the change that fenced it may already be in its files.
 RECOVER TABLE does for one fenced table what a server start does for every table.
-It waits for the table's running statements and running backups, closes it, removes its interrupted creates and drops, drops an interrupted narrowing, DROP NULL or ADD CHECK, and opens it from its files; a RESTORE TABLE still copying into the name keeps its copy.
+It waits for the table's running statements and running backups, closes it, drops an interrupted narrowing, DROP NULL or ADD CHECK, and opens it from its files.
+It removes interrupted creates, restores and drops for that name only with the exclusive catalog writer lock. A RESTORE TABLE still copying into the name keeps its copy.
+A catalog opened with the multiple-process option can share the writer lock with other shared-mode catalogs. An exclusive catalog open is refused while any shared writer holds the lock, and shared-mode opens are refused while an exclusive writer holds it. This exclusion requires each shared writer to run a version that takes the shared lock.
 Watches of a table that leaves service end with INTERNAL; watch it again after RECOVER TABLE to resume.
 A table whose recovery fails stays fenced and out of service; a restart also recovers it.
 A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.

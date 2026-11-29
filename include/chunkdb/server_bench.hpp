@@ -41,6 +41,7 @@ struct Args {
     std::uint16_t port = 4242;
     std::size_t clients = 50;
     std::size_t pipeline = 1;
+    bool pipeline_burst = false;
     std::size_t requests = 5000;
     std::vector<Scenario> tests;
     std::size_t keyspace = 512;
@@ -158,6 +159,7 @@ struct ScenarioResult {
     std::size_t payload_bytes = 0;
     std::string payload_label;
     std::size_t max_in_flight = 0;
+    std::size_t request_bursts = 0;
     bool keepalive = true;
 };
 
@@ -169,6 +171,7 @@ struct BenchmarkReport {
     std::size_t requested_clients = 0;
     std::size_t active_clients = 0;
     std::size_t pipeline = 0;
+    bool pipeline_burst = false;
     std::size_t io_timeout_ms = 5000;
     std::size_t requests = 0;
     std::size_t keyspace = 0;

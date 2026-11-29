@@ -59,7 +59,7 @@ SHOW MIGRATIONS
 - `name`: quoted `[a-z_][a-z0-9_]*`, from 1 through 63 bytes.
 - `statement` can be CREATE TABLE, ALTER TABLE, DROP TABLE, GRANT, REVOKE, CREATE SLOT or DROP SLOT. The inner syntax excludes parameters and ALTER TABLE ... RENAME TO. Follower creation uses standalone CREATE TABLE. Use standalone CREATE SLOT for a PARTITIONS clause.
 - Several statements separated by `;`, at most 64, are the steps of one migration on one table or grant target; see [Steps](#steps).
-- Conditional IF NOT EXISTS and IF EXISTS forms are supported inside a migration.
+- Conditional IF NOT EXISTS and IF EXISTS forms are supported inside a migration. Use standalone CREATE SLOT or DROP SLOT for an IF EPOCH clause.
 
 ## Returns
 

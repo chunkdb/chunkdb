@@ -1027,7 +1027,9 @@ std::filesystem::path ResolveBackupTarget(const std::filesystem::path& directory
     return ResolveBackupPath(directory, requested, true, hook);
 }
 std::filesystem::path ResolveBackupSource(const std::filesystem::path& directory, const std::filesystem::path& requested) {
-    return ResolveBackupPath(directory, requested, false, nullptr);
+    const auto target = ResolveBackupPath(directory, requested, false, nullptr);
+    if (!Present(target)) throw std::invalid_argument("backup '" + requested.string() + "' does not exist under --backup-dir");
+    return target;
 }
 void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
     if (target.empty()) throw std::invalid_argument("backup target is empty");

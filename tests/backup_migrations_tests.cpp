@@ -9,6 +9,7 @@
 #include <variant>
 
 #include "migrations_test_utils.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "catalog_test_utils.hpp"
 #include "../src/backup.hpp"
 #include "../src/checkpoint.hpp"
@@ -16,38 +17,6 @@
 #include "../src/store_manifest.hpp"
 #include "../src/verify.hpp"
 
-namespace chunkdb {
-struct BackupTestAccess {
-    static void WaitMetadata(TableCatalog& catalog, bool shared, const std::exception_ptr* failure = nullptr) {
-        auto& gate = catalog.backup_metadata_gate_;
-        std::unique_lock lock(gate.mutex_);
-        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] {
-            return (failure && *failure) || (shared ? gate.shared_waiters_ != 0U : gate.exclusive_waiters_ != 0U);
-        }));
-        if (failure && *failure) std::rethrow_exception(*failure);
-    }
-    static void NoteMetadataFailure(TableCatalog& catalog, std::exception_ptr& failure) {
-        auto& gate = catalog.backup_metadata_gate_;
-        std::lock_guard lock(gate.mutex_);
-        failure = std::current_exception();
-        gate.cv_.notify_all();
-    }
-    // Runs `while_held` while `table` is pinned for a backup, or while its
-    // admission is paused, and releases it afterwards.
-    static void WhilePinned(Table& table, const std::function<void()>& while_held) {
-        const auto pin = table.PinForBackup({});
-        while_held();
-    }
-    static void WhilePaused(Table& table, const std::function<void()>& while_held) {
-        const auto pause = table.PauseAdmission({});
-        while_held();
-    }
-    static std::shared_ptr<ChunkStore> BeginExclusive(Table& table) { return table.BeginExclusive(); }
-    static void EndExclusive(Table& table, std::shared_ptr<ChunkStore> store, const TableOptions& options) {
-        table.EndExclusive(std::move(store), options);
-    }
-};
-}
 namespace {
 using namespace chunkdb;
 using namespace chunkdb::migration_test;
@@ -243,7 +212,6 @@ void PendingDecisionWhileBackupWaits() {
         restored("chunkdb-backup-pending-migration-restored");
     StoreId source_id;
     std::vector<MigrationRecord> records;
-    std::string recovered_block;
     {
         MigrationPause prepared(MigrationTestHook::Point::kPrepared, "pending");
         struct CaptureCount final : BackupTestHook {
@@ -322,7 +290,7 @@ void PendingDecisionWhileBackupWaits() {
         assert(records.size() == 2U && records.back().name == "pending");
         const auto table = reopened.catalog->Find("realm");
         assert(table->Info().schema.version == 2U && table->Info().schema.columns.back().name == "extra");
-        recovered_block = reopened.Run("GET BLOCK 0 0 IN realm");
+        Reply(reopened.Run("GET BLOCK 0 0 FROM realm"), "*2\r\n:300\r\n_\r\n");
         {
             auto lease = table->Acquire();
             const auto row = lease->store().GetBlock(0, 0);
@@ -342,7 +310,7 @@ void PendingDecisionWhileBackupWaits() {
     Reply(copy.Run("MIGRATE 'pending' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+skipped\r\n");
     assert(copy.catalog->Find("realm")->Info().schema.version == 2U);
     assert(copy.catalog->Migrations() == records);
-    assert(copy.Run("GET BLOCK 0 0 IN realm") == recovered_block);
+    Reply(copy.Run("GET BLOCK 0 0 FROM realm"), "*2\r\n:300\r\n_\r\n");
 }
 
 class PoisonAdmission final : public MigrationTestHook {

@@ -283,6 +283,28 @@ void TestResetPasswordRecoversMigration() {
     assert(rejected && LoadFile(bad.path()/kUsersFileName) == users_before);
 }
 
+void TestCachedReadRightFollowsGrants() {
+    using namespace chunkdb;
+    using namespace chunkdb::migration_test;
+    test::ScopedTempDir dir("chunkdb-cached-read-right");
+    Engine e(dir.path(), true);
+    Reply(e.Run(kCreate), "+OK\r\n");
+    Reply(e.Run("CREATE TABLE hidden (v u16 REQUIRED) CHUNK 2 x 2 LARGE 1 x 1"), "+OK\r\n");
+    e.users->Create("reader", VerifierOf("secret"), false);
+    e.users->Grant("reader", "rea*", Right::kRead);
+    SessionState reader;
+    assert(test::LoginOnEngine(*e.engine, reader, "reader", "secret").starts_with("%"));
+    const auto read = [&](std::string_view line) { return e.engine->Execute(reader, line); };
+    Reply(read("GET BLOCK 0 0 FROM realm"), "_\r\n");
+    Reply(read("GET CHUNK 0 0 FROM realm"), "_\r\n");
+    Error(read("GET BLOCK 0 0 FROM hidden"), "NO_TABLE");
+    Reply(read("GET BLOCK 0 0 FROM realm"), "_\r\n");
+    e.users->Revoke("reader", "rea*", Right::kRead);
+    Error(read("GET BLOCK 0 0 FROM realm"), "NO_TABLE");
+    e.users->Grant("reader", "realm", Right::kRead);
+    Reply(read("GET BLOCK 0 0 FROM realm"), "_\r\n");
+}
+
 void TestFormatRefusalPrecedesBookkeeping() {
     using namespace chunkdb;
     test::ScopedTempDir dir("chunkdb-users-admission");
@@ -419,6 +441,7 @@ int main() {
     TestConcurrentConditionalCreate();
     TestResetPassword();
     TestResetPasswordRecoversMigration();
+    TestCachedReadRightFollowsGrants();
     TestFormatRefusalPrecedesBookkeeping();
     TestPublishedReadsDoNotWaitForWriter();
     return 0;

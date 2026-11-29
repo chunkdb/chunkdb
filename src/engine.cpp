@@ -42,6 +42,16 @@
 namespace chunkdb {
 
 namespace {
+#ifdef CHUNKDB_FAILPOINTS
+thread_local const std::chrono::steady_clock::time_point* auth_clock_for_tests = nullptr;
+#endif
+
+[[nodiscard]] std::chrono::steady_clock::time_point AuthNow() noexcept {
+#ifdef CHUNKDB_FAILPOINTS
+    if (auth_clock_for_tests != nullptr) return *auth_clock_for_tests;
+#endif
+    return std::chrono::steady_clock::now();
+}
 
 // Hard bound on distinct tracked auth-failure sources. When the table is
 // full, the least-recently-updated entry is evicted so an address spray
@@ -639,12 +649,18 @@ void CommandEngine::ObserveReply(
     }
 }
 
+#ifdef CHUNKDB_FAILPOINTS
+void SetAuthClockForTests(const std::chrono::steady_clock::time_point* now) noexcept {
+    auth_clock_for_tests = now;
+}
+#endif
+
 std::string CommandEngine::AuthBanReply(SessionState& session) {
     if (session.remote_address.empty() || config_.max_auth_failures_per_ip == 0) {
         return {};
     }
     const std::string failure_key = SourceAddressKey(session.remote_address);
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = AuthNow();
     std::chrono::steady_clock::time_point until;
     {
         std::lock_guard lock(auth_failures_mutex_);
@@ -656,11 +672,11 @@ std::string CommandEngine::AuthBanReply(SessionState& session) {
     }
     session.close_after_reply = true;
     if (config_.auth_failure_delay_ms > 0) {
-        session.reply_not_before = std::chrono::steady_clock::now() +
+        session.reply_not_before = AuthNow() +
             std::chrono::milliseconds(config_.auth_failure_delay_ms);
     }
     const auto remaining = std::max<std::int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(
-        until - std::max(std::chrono::steady_clock::now(), session.reply_not_before)).count());
+        until - std::max(AuthNow(), session.reply_not_before)).count());
     return Protocol::Error("RATE_LIMITED", "temporary auth ban", {
         {"reason", "auth_ban"}, {"retry_after_ms", std::to_string(remaining)}});
 }
@@ -680,7 +696,7 @@ void CommandEngine::RecordAuthSuccess(SessionState& session, std::string_view us
         if (own == by_user.end()) return;
         it->second.failures -= own->second;
         by_user.erase(own);
-        if (it->second.failures == 0 && it->second.banned_until <= std::chrono::steady_clock::now())
+        if (it->second.failures == 0 && it->second.banned_until <= AuthNow())
             auth_failures_by_ip_.erase(it);
     }
 }
@@ -688,7 +704,7 @@ void CommandEngine::RecordAuthSuccess(SessionState& session, std::string_view us
 std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_view user, bool channel_mismatch) {
     const bool track_remote_ip = !session.remote_address.empty() && config_.max_auth_failures_per_ip > 0;
     const std::string failure_key = track_remote_ip ? SourceAddressKey(session.remote_address) : std::string();
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = AuthNow();
     std::chrono::milliseconds auth_failure_delay{0};
     ++session.failed_auth_attempts;
     if (session.failed_auth_attempts >= config_.max_auth_failures) {
@@ -759,7 +775,7 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
         }
     }
     if (auth_failure_delay.count() > 0) {
-        session.reply_not_before = std::chrono::steady_clock::now() + auth_failure_delay;
+        session.reply_not_before = AuthNow() + auth_failure_delay;
     }
     if (channel_mismatch) {
         return Protocol::Error(
@@ -1177,12 +1193,14 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         {"scan_area", 16},
         {"slot_areas", 15},
         {"slot_filters", 4},
+        {"slot_members", 24},
         {"slot_partitions", 21},
         {"slot_takeover", 5},
         {"statement_timeout", 8},
         {"watch_area_replace", 17},
         {"watch_catalog", 14},
-        {"watch_channel"},
+        {"watch_channel", 23},
+        {"block_batches"},
     }));
     static_assert([] {
         for (std::size_t i = 0; i < kFeatures.size(); ++i) {
