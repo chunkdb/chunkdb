@@ -33,7 +33,7 @@ kind = 1
 name = 'grass'
 ```
 
-The write returns the containing chunk's version. Use `GET BLOCK ... WITH VERSION` to read the row and version together and `IF VERSION` to make a conditional write.
+The write returns the containing chunk's **version**. Use `GET BLOCK ... WITH VERSION` to read a block and its version together, then use `IF VERSION` to make a conditional write.
 
 ## Documentation
 

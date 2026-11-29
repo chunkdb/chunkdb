@@ -4,7 +4,7 @@
 
 - Queries address a table by coordinates. WHERE filters a coordinate selection. Value lookups have no secondary index, and CQL has no joins or query planner. See [Related data](RELATED_DATA.md) for ways to organize related values.
 - AGGREGATE can summarize a selection as a whole or group it by chunk. Area size and reply size are bounded by `--max-area-chunks` and `--max-area-response-bytes`. See [Aggregates](reference/AGGREGATE.md).
-- A transaction covers one table. Its duration, chunk counts, private memory, and retained history are bounded. A read-only transaction has no read-set limit. Plain area reads and scan pages can observe changes made concurrently. See [Transactions](TRANSACTIONS.md).
+- A transaction can read several tables at one snapshot and write to one table. By default it can write 1,024 chunks and read 8,192 distinct table and chunk-coordinate pairs. A read-only transaction has no chunk read-set limit. Duration, snapshot bookkeeping, private state, and retained history are bounded. Plain area reads and scan pages can observe concurrent changes. See [Transactions](TRANSACTIONS.md).
 - The table's dimensionality and its chunk and large-chunk shapes are fixed at creation. Permissions apply to tables, with no coordinate-level grants. See [Table definitions](reference/TABLES.md) and [Users and rights](USERS.md).
 
 ## Filesystem and durability
@@ -13,7 +13,7 @@
 - In relaxed mode, a crash or power loss can lose acknowledged ordinary writes. A successful FLUSH WAL makes earlier acknowledged writes durable, and a successful transaction COMMIT is durable in every mode. The filesystem and device must honor the required sync and atomic publication operations. See [Durability](DURABILITY_CONTRACT.md).
 - A `--read-only` server loads the tables, schemas, and users at startup. Its reads can fail while a writer is changing a table. Restart it to pick up metadata changes. See [Read-only mode](SERVER_FLAGS.md#read-only).
 - SWAP TABLES requires atomic directory exchange on Linux and macOS. On Windows it requires the exclusive writer lock, and a writer restart finishes an interrupted swap before serving either name. See [Tables](reference/TABLES.md).
-- Backups cut each table independently. Full restore runs offline into a new directory. RESTORE TABLE restores one table online. See [Backup and restore](BACKUP.md).
+- A multi-table backup captures one cut across its tables. Full restore runs offline into a new directory. RESTORE TABLE restores one table online. See [Backup and restore](BACKUP.md).
 - Recovery can repair an incomplete WAL tail left by a crash. It rejects malformed headers and corrupt interior records. If both `chunkdb.version` and `.chunkdb.initialized` are missing, chunk artifacts or a capped or unavailable startup inventory prevent fresh initialization. A missing clock beside a valid marker also prevents writer startup. A valid clock can recreate a missing marker. See [Storage format](STORAGE_FORMAT.md) and [Rebuild a lost version clock](REBUILD_VERSION_CLOCK.md).
 - The server refuses unsupported storage layouts. See [Compatibility](COMPATIBILITY.md).
 - The chunk cache's count limit is soft. Chunks in use can temporarily keep the count above it, and memory per chunk depends on geometry and values. As a table grows, so do its filesystem entries and in-memory coordinate index. See [Directory and shared resources](SERVER_FLAGS.md#directory-and-shared-resources).
@@ -23,7 +23,7 @@
 
 - Live watches retain bounded history and can require a resync. Durable slots also have a retention limit, 1 GiB per slot by default. A lost slot requires rebuilding consumer state and recreating the slot. See [Change feed](CHANGE_FEED.md).
 - Compacting tombstones forgets retained empty chunk identities and raises the deletion floor. `SCAN CHUNKS SINCE` below that floor returns `RESYNC_REQUIRED`, and the scan consumer must rebuild its view. Resume from a durable slot depends on the slot's retained history, which compaction leaves intact. See [Tombstones](reference/CHUNKS.md#tombstones).
-- APPLY accepts data and progress pushes for a single follower table. Applications supply those pushes. chunkdb provides no built-in primary-to-follower stream, distributed commit, or cross-machine durability guarantee. See [APPLY](reference/FEED.md#apply).
+- `WATCH table REPLICATION` streams one table from live history. Applications forward commit and progress pushes to a single follower table with APPLY and handle schema and maintenance events separately. Each server provides its own durability guarantees. See [WATCH REPLICATION](reference/FEED.md#watch-replication) and [APPLY](reference/FEED.md#apply).
 
 ## Connections and logging
 

@@ -1,5 +1,6 @@
 #include <array>
 #include <barrier>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 
@@ -16,13 +17,26 @@ void Result(const Reply& reply, std::string_view expected) {
 std::string Command(std::string_view name, std::string_view statement) {
     return "MIGRATE '" + std::string(name) + "' " + std::string(statement);
 }
-void Record(const Reply& record, std::string_view name, std::optional<std::string_view> user, std::string_view statement) {
-    assert(record.type == '%' && record.items.size() == 8U);
+void Record(const Reply& record, std::string_view name, std::optional<std::string_view> user, std::string_view statement,
+            std::initializer_list<std::string_view> expected_steps = {}) {
+    assert(record.type == '%' && record.items.size() == 12U);
     assert(Field(record, "name").type == '$' && Field(record, "name").value == name);
     assert(Number(Field(record, "applied_ms")) > 0U);
     if (user) assert(Field(record, "user").type == '$' && Field(record, "user").value == *user);
     else assert(Field(record, "user").type == '_'); // Shown only with MANAGES USERS.
     assert(Field(record, "statement").type == '$' && Field(record, "statement").value == statement);
+    assert(Field(record, "outcome").type == '$' && Field(record, "outcome").value == "applied");
+    const auto& steps = Field(record, "steps");
+    assert(steps.type == '*' && steps.items.size() == (expected_steps.size() == 0U ? 1U : expected_steps.size()));
+    if (expected_steps.size() == 0U) {
+        assert(steps.items[0].type == '$' && steps.items[0].value == statement);
+    } else {
+        std::size_t i = 0U;
+        for (const auto text : expected_steps) {
+            assert(steps.items[i].type == '$' && steps.items[i].value == text);
+            ++i;
+        }
+    }
 }
 void CreateUser(Client& admin, std::string_view name) {
     const std::array<std::uint8_t, 16> salt{};
@@ -92,6 +106,35 @@ void SupportedStatements(bool tls) {
     const auto listed = admin->Command("SHOW MIGRATIONS");
     assert(listed.type == '*' && listed.items.size() == steps.size());
     for (std::size_t i = 0; i != steps.size(); ++i) Record(listed.items[i], steps[i].first, "admin", steps[i].second);
+}
+void UnitListing(bool tls) {
+    Harness harness(tls, true);
+    auto admin = harness.Connect();
+    admin->Ok("CREATE TABLE realm (n u8) CHUNK 4 x 4");
+    CreateUser(*admin, "limited");
+    admin->Ok("GRANT ADMIN ON realm TO limited");
+    Client limited(harness.port, tls); limited.Login("limited", "pw");
+    constexpr std::string_view alter = "ALTER TABLE realm ADD COLUMN label text(16) DEFAULT 'it''s;ok'";
+    constexpr std::string_view slot = "CREATE SLOT 'consumer' ON realm COLUMNS (label)";
+    constexpr std::string_view grant = "GRANT READ ON realm TO limited";
+    const std::string unit = std::string(alter) + " \t;  " + std::string(slot) + ";" + std::string(grant);
+    const auto empty = admin->Command("SHOW MIGRATIONS");
+    assert(empty.type == '*' && empty.items.empty());
+    const auto failed = admin->Command(Command("unit", std::string(alter) + "; CREATE SLOT 'bad' ON realm COLUMNS (missing)"));
+    Error(failed, "INVALID_ARGUMENT");
+    assert(admin->Command("SHOW MIGRATIONS") == empty);
+    assert(Field(admin->Command("DESCRIBE realm"), "columns").items.size() == 1U);
+    Result(admin->Command(Command("unit", unit)), "applied");
+    const auto listed = admin->Command("SHOW MIGRATIONS");
+    assert(listed.type == '*' && listed.items.size() == 1U);
+    Record(listed.items[0], "unit", "admin", unit, {alter, slot, grant});
+    assert(limited.Command("SHOW MIGRATIONS") == empty);
+    admin->Ok("ALTER USER limited MANAGES USERS");
+    assert(limited.Command("SHOW MIGRATIONS") == listed);
+    admin->Ok("REVOKE ADMIN ON realm FROM limited");
+    assert(limited.Command("SHOW MIGRATIONS") == empty);
+    Result(admin->Command(Command("unit", unit)), "skipped");
+    assert(admin->Command("SHOW MIGRATIONS") == listed);
 }
 void RightsAndTransactions(bool tls) {
     Harness harness(tls, true);
@@ -264,7 +307,7 @@ void RestartPersistence(bool tls) {
     }
 }
 void Run(bool tls) {
-    AppliedSkippedConflict(tls); SupportedStatements(tls); RightsAndTransactions(tls);
+    AppliedSkippedConflict(tls); SupportedStatements(tls); UnitListing(tls); RightsAndTransactions(tls);
     ConcurrentRequests(tls); RestartPersistence(tls);
     NoAuthentication(tls);
 }
@@ -273,8 +316,8 @@ int main() {
     Run(false);
 #ifdef CHUNKDB_WITH_OPENSSL
     Run(true);
-    std::cout << "12 migration protocol groups passed (plain and TLS)\n";
+    std::cout << "14 migration protocol groups passed (plain and TLS)\n";
 #else
-    std::cout << "6 migration protocol groups passed (plain)\n";
+    std::cout << "7 migration protocol groups passed (plain)\n";
 #endif
 }
