@@ -319,7 +319,7 @@ WATCH AREA receives INVALID_ARGUMENT and leaves the catalog stream open.
 `APPLY $1` writes one replication push into the follower table whose epoch the push names, keeping the supplied epoch, revision, chunk versions and commit time.
 The WAL frames and live WATCH event carry the user supplied in the push.
 APPLY needs REPLICATION and is refused inside a transaction and on a `--read-only` server.
-The application supplies `$1` as the RESP3 bytes of a `replication` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. The server has no replication WATCH producer for this input stream.
+The application supplies `$1` as the RESP3 bytes of a `replication` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. An application can obtain these pushes from [WATCH REPLICATION](#watch-replication). Schema and maintenance pushes are handled separately.
 A `replication` push is `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`, with `tag` and `txn` null.
 APPLY accepts the nine-field single-table form with `txn_tables` omitted.
 When present, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.

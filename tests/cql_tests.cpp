@@ -216,6 +216,7 @@ void TestConditionalObjects() {
     }
     ExpectError("CREATE TABLE IF NOT UNKNOWN t (a u8) CHUNK 4 x 4", "expected EXISTS");
     ExpectError("DROP TABLE IF NOT EXISTS t", "expected EXISTS");
+    ExpectError("CREATE SLOT 's' ON t IF NOT EXISTS", "expected the end of the statement");
     const auto migration = Get<cql::Migrate>("MIGRATE 'init' CREATE TABLE IF NOT EXISTS t (a u8) CHUNK 4 x 4");
     assert(std::get<cql::CreateTable>(migration.statement).if_not_exists);
     ExpectError("CREATE TABLE IF EXISTS t (a u8) CHUNK 4 x 4", "expected NOT, got 'EXISTS'");

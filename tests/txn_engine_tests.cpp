@@ -143,6 +143,20 @@ void TestCommitAppliesTogether() {
     assert(f.RegisteredSnapshots() == 0);
 }
 
+void TestNewTableWritesUseDirectoryVersionFloor() {
+    Fixture f;
+    const auto previous = VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"));
+    ExpectReply(f.Run(f.a, "DROP TABLE t"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+    const auto initial = VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN fresh n = 100"));
+    assert(initial > previous);
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN fresh n = 90"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 4 0 IN fresh n = 110"), "_\r\n");
+    assert(VersionOf(f.Run(f.a, "COMMIT")) > initial);
+}
+
 // Reads see the table as of the first statement, also chunks first read
 // after another session changed them.
 void TestSnapshotReads() {
@@ -1096,6 +1110,7 @@ int main() {
     TestEmptySnapshotVector();
     TestRefusedReadDoesNotJoinCommit();
     TestFalseConditionJoinsCommit();
+    TestNewTableWritesUseDirectoryVersionFloor();
     std::puts("txn engine tests passed");
     return 0;
 }

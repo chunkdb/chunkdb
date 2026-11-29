@@ -108,6 +108,7 @@ Block reads and writes depend on the block's original presence and exact stored 
 Changing a block and restoring its original presence and values, including floating-point bit patterns, passes that check.
 GET CHUNK, SET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, and expressions that read chunk columns make the affected chunks depend on their snapshot producing revisions. Pending block edits in those chunks remain visible to the transaction.
 Adding a block to a never-written chunk and deleting it before COMMIT can still produce an empty chunk at the commit revision.
+A failed block condition can retain an observation of the block. A condition or expression that reads chunk columns can register a whole-chunk dependency before a write limit refuses the write. Changes to those dependencies can make COMMIT with staged writes conflict.
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](BLOCKS.md#publish) stages its message, and COMMIT publishes it in the transaction's change; a second PUBLISH is refused and leaves the transaction open, and a transaction that publishes commits even when it changes nothing.
 A conflict ends its work and writes nothing.

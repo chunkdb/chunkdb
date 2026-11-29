@@ -328,9 +328,9 @@ void TestCopyCostMetrics() {
 
     ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
     // BEGIN alone registers nothing, so writes still copy nothing.
-    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
+    const auto version = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
     assert(Metric(f.Metrics(), "chunkdb_txn_history_copies_total") == 0U);
-    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(2));
+    ExpectContains(f.Run(f.a, "SCAN CHUNKS FROM t"), Row(0, 0, version));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 3"));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 4 0 IN t n = 3"));
     // A second write to a chunk already kept for the snapshot copies again.
