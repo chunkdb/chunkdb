@@ -911,7 +911,7 @@ std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
         for (const auto& segment : Segments(store_.data_dir_, store_.geometry_.dims())) {
             auto name = segment.wal.filename().string();
             if (staged_.contains(name)) continue;
-            if (names.empty()) (void)EnsureDirectoryPathExists(directory, true);
+            if (names.empty()) (void)EnsureDirectoryPathExists(directory, false);
             if (std::filesystem::exists(segment.descriptor))
                 LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
             if (std::filesystem::exists(segment.base))
@@ -925,6 +925,9 @@ std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
     // archive name until its staged name is durable. The sync runs without
     // the publish lock, so checkpoints do not wait for it.
     SyncDirectoryPath(directory);
+    // The name may have survived an earlier failed parent sync. Retention
+    // can unlink the feed's only durable copy only after both syncs succeed.
+    SyncParentDirectory(directory);
     std::lock_guard lock(mutex_);
     staged_.insert(names.begin(), names.end());
     return names.size();

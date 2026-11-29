@@ -63,6 +63,12 @@ CatalogConfig ArchiveConfig(const std::filesystem::path& data, const std::filesy
     return config;
 }
 
+CatalogConfig TimeArchiveConfig(const std::filesystem::path& data, const std::filesystem::path& archive) {
+    TableCatalog catalog(Config(data));
+    assert(catalog.EnableFeature("wal_archive_time"));
+    return ArchiveConfig(data, archive);
+}
+
 std::vector<std::filesystem::path> Files(const std::filesystem::path& directory, std::string_view suffix) {
     std::vector<std::filesystem::path> files;
     if (!std::filesystem::exists(directory)) return files;
@@ -168,6 +174,12 @@ void RecordFormat() {
     auto damaged_chain = chain;
     damaged_chain[24] ^= 1U;
     Throws([&] { (void)ParseWalArchiveChain(damaged_chain, directory); });
+    auto timed_chain = SerializeWalArchiveChain(directory, 42U, 100U);
+    std::uint64_t certified_floor = 0U;
+    assert(timed_chain.size() == 44U && ParseWalArchiveChain(timed_chain, directory, &certified_floor) == 42U &&
+        certified_floor == 100U);
+    timed_chain[32U] ^= 1U;
+    Throws([&] { (void)ParseWalArchiveChain(timed_chain, directory); });
     assert(WalArchiveContentName("users", {1U, 2U}).starts_with("users.") && WalArchiveContentName("users", {1U, 2U}).size() == 70U);
 
     assert(WalArchiveRecordName(42U) == "seal.00000000000000000042");
@@ -659,11 +671,12 @@ struct RevisionArchiveFixture {
     test::ScopedTempDir temporary{"chunkdb-wal-archive-revision"};
     std::filesystem::path root = std::filesystem::canonical(temporary.path());
     std::filesystem::path data = root / "data", archive = root / "archive", backup = root / "backup";
-    TableCatalog catalog{ArchiveConfig(data, archive)};
+    TableCatalog catalog;
     std::shared_ptr<Table> table{};
     StoreId directory{};
 
-    RevisionArchiveFixture() {
+    explicit RevisionArchiveFixture(bool time = false)
+        : catalog(time ? TimeArchiveConfig(data, archive) : ArchiveConfig(data, archive)) {
         WalArchiveTestAccess::Stop(catalog);
         table = CreateDefault(catalog);
         directory = ReadDataDirManifest(data)->data_dir_id;
@@ -671,6 +684,65 @@ struct RevisionArchiveFixture {
         catalog.RunArchivePass();
     }
 };
+
+void ArchiveStagingRetryKeepsOriginalsUntilParentSync() {
+    RevisionArchiveFixture fixture;
+    (void)fixture.catalog.BackupTo(fixture.backup, {});
+    const auto held = fixture.root / "offline-archive";
+    std::filesystem::rename(fixture.archive, held);
+    Write(*fixture.table, 0, 0, 2U);
+    const auto staging = fixture.data / kWalArchiveStagingName;
+    const auto staged_table = staging / WalArchiveTableDirName(fixture.table->store_id());
+    const auto feed = fixture.data / "tables/default" / kFeedArchiveDirName;
+    unsigned interrupted = 0U;
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == staging && std::filesystem::exists(staged_table)) {
+            ++interrupted;
+            throw std::runtime_error("interrupt WAL staging parent sync");
+        }
+    });
+    for (const auto attempt : {1U, 2U}) {
+        Throws([&] { fixture.catalog.RunArchivePass(); });
+        assert(interrupted == attempt);
+        for (const auto suffix : {".wal", ".base", ".chk"}) assert(Files(feed, suffix).size() == 1U);
+    }
+    SetDirectorySyncObserverForTests({});
+    Throws([&] { fixture.catalog.RunArchivePass(); }); // Destination remains unavailable.
+    assert(Files(feed, ".wal").empty() && Files(staged_table, ".wal").size() == 1U);
+    std::filesystem::rename(held, fixture.archive);
+    fixture.catalog.RunArchivePass();
+    const auto target = fixture.root / "restored";
+    const auto latest = Completed(*fixture.table);
+    assert(RestoreArchiveRevision(fixture.backup, target, fixture.archive, latest).revision == latest);
+    TableCatalog restored(Config(target));
+    assert(restored.Require("default")->Acquire()->store().GetBlockBits(0, 0) == Bits(2U));
+}
+
+void RestoreLegacyArchiveSealWithoutPinnedImages() {
+    RevisionArchiveFixture fixture;
+    (void)fixture.catalog.BackupTo(fixture.backup, {});
+    Write(*fixture.table, 0, 0, 2U);
+    fixture.catalog.RunArchivePass();
+    const auto records = Records(fixture.archive, fixture.directory);
+    bool removed_image = false;
+    for (auto record : records) {
+        record.coverage.reset();
+        for (auto& table : record.tables) {
+            std::erase_if(table.files, [&](const auto& file) {
+                if (!file.name.ends_with(".chk")) return false;
+                removed_image |= std::filesystem::remove(fixture.archive / WalArchiveTableDirName(table.epoch) / file.name);
+                return true;
+            });
+        }
+        AtomicWrite(fixture.archive / WalArchiveDirectoryDirName(fixture.directory) / WalArchiveRecordName(record.captured_ms),
+            SerializeWalArchiveRecord(record), true, true);
+    }
+    assert(removed_image);
+    const auto target = fixture.root / "legacy-restore";
+    assert(RestoreArchiveSeal(fixture.backup, target, fixture.archive, records.back().captured_ms).empty());
+    TableCatalog restored(Config(target));
+    assert(restored.Require("default")->Acquire()->store().GetBlockBits(0, 0) == Bits(2U));
+}
 
 void RestoreRevisionMatchesModel() {
     RevisionArchiveFixture fixture;
@@ -743,7 +815,7 @@ struct ArchiveTestClock {
 
 void RestoreTimeMatchesModel() {
     const ArchiveTestClock clock(1000U);
-    RevisionArchiveFixture fixture;
+    RevisionArchiveFixture fixture(true);
     const auto idle = fixture.catalog.Create("idle", txn_test::Config({}).geometry, {});
     Write(*idle, 0, 0, 8U);
     clock.Set(1025U);
@@ -845,7 +917,7 @@ void RestoreTimeMatchesModel() {
 
 void RestoreTimeWaitsForAQuietCut() {
     const ArchiveTestClock clock(1000U);
-    RevisionArchiveFixture fixture;
+    RevisionArchiveFixture fixture(true);
     clock.Set(1050U);
     (void)fixture.catalog.BackupTo(fixture.backup, {});
     clock.Set(1100U);
@@ -914,18 +986,29 @@ void ArchiveTimeFloorSurvivesRestart() {
     StoreId directory{};
     std::uint64_t bound = 0U;
     {
-        TableCatalog unarchived(Config(data));
-        Throws([&] { (void)unarchived.EnableFeature("wal_archive_time"); });
+        TableCatalog catalog(ArchiveConfig(data, archive));
+        WalArchiveTestAccess::Stop(catalog);
+        (void)CreateDefault(catalog);
+        directory = ReadDataDirManifest(data)->data_dir_id;
+        catalog.RunArchivePass();
+        assert(!Records(archive, directory).back().certified_time_bounds);
         assert((ReadDataDirManifest(data)->features.incompat & kFeatureWalArchiveTime) == 0U);
+        assert(catalog.EnableFeature("wal_archive_time"));
+        catalog.RunArchivePass();
+        assert(!Records(archive, directory).back().certified_time_bounds);
+        const auto legacy_backup = root / "legacy-backup";
+        (void)catalog.BackupTo(legacy_backup, {});
+        const auto anchor = ReadBackupRecord(legacy_backup).archive_anchor;
+        assert(anchor && anchor->captured_through_ms == 0U);
     }
     {
         TableCatalog catalog(ArchiveConfig(data, archive));
         WalArchiveTestAccess::Stop(catalog);
-        const auto table = CreateDefault(catalog);
-        directory = ReadDataDirManifest(data)->data_dir_id;
+        const auto table = catalog.Require("default");
         clock.Set(2000U);
         catalog.RunArchivePass();
         const auto record = Records(archive, directory).back();
+        assert(record.certified_time_bounds);
         bound = Entry(record, table->store_id())->time_bound_ms;
         assert(bound == 2000U);
     }
@@ -937,14 +1020,30 @@ void ArchiveTimeFloorSurvivesRestart() {
         Write(*table, 0, 0, 1U);
         assert(table->Acquire()->store().ReadChunkState(0, 0).commit_time_ms == bound);
     }
-    const auto floor_path = data / kWalArchiveStagingName / "time-floor";
+    const auto floor_path = data / kWalArchiveStagingName / kWalArchiveTimeFloorName;
+    const auto refuse_floor = [&](std::string_view message) {
+        try {
+            TableCatalog damaged(ArchiveConfig(data, archive));
+            assert(false);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).find(message) != std::string_view::npos);
+        }
+    };
+    AtomicWrite(floor_path, SerializeVersionClockRecord(1000U), true, true);
+    refuse_floor("below the published certificate");
+    AtomicWrite(floor_path, SerializeVersionClockRecord(bound), true, true);
+    auto pending = Records(archive, directory).back();
+    pending.predecessor_ms = pending.captured_ms;
+    ++pending.captured_ms;
+    pending.tables.front().time_bound_ms = bound + 1U;
+    SetWalArchiveCoverage(pending);
+    const auto staged = floor_path.parent_path() / WalArchiveDirectoryDirName(directory) / WalArchiveRecordName(pending.captured_ms);
+    EnsureDirectoryPathExists(staged.parent_path(), true);
+    AtomicWrite(staged, SerializeWalArchiveRecord(pending), true, true);
+    refuse_floor("below a staged certificate");
+    assert(std::filesystem::remove(staged));
     assert(std::filesystem::remove(floor_path));
-    try {
-        TableCatalog damaged(ArchiveConfig(data, archive));
-        assert(false);
-    } catch (const std::runtime_error& error) {
-        assert(std::string_view(error.what()).find("WAL archive time floor is missing") != std::string_view::npos);
-    }
+    refuse_floor("WAL archive time floor is missing");
 }
 #endif
 
@@ -1163,7 +1262,7 @@ void RestoreRevisionRejectsDivergentBackupBase() {
         if (mode != 0U) Write(*fixture.table, 0, 0, 2U);
         const auto backup_cut = fixture.catalog.BackupTo(fixture.backup, {}).tables.front().revision;
         const auto original_state = fixture.table->Acquire()->store().ReadChunkState(0, 0);
-        assert(original_state.version == backup_cut);
+        assert(original_state.written && original_state.version <= backup_cut);
         // Mode 1 crosses the backup cut inside the first segment. Mode 2
         // checkpoints the backed-up WAL before building the continuation.
         if (mode == 2U) fixture.catalog.RunArchivePass();
@@ -1205,12 +1304,57 @@ void RestoreRevisionRejectsDivergentBackupBase() {
         std::string error;
         try { (void)RestoreArchiveRevision(fixture.backup, target, fixture.archive, revision); }
         catch (const std::runtime_error& failure) { error = failure.what(); }
-        assert(error.find(mode == 0U ? "base image digest differs" : "chunk state differs at the replay boundary") != std::string::npos);
+        assert(error.find("chunk state differs at the replay boundary") != std::string::npos);
         backup_test::RefusesOpen(target);
         AtomicWrite(path, original, true, true);
         mark();
         assert(RestoreArchiveRevision(fixture.backup, target, fixture.archive, revision).revision == revision);
     }
+}
+
+void RestoreRevisionAcceptsRewrittenSchemaImage() {
+    RevisionArchiveFixture fixture;
+    const auto first = fixture.table->Acquire()->store().GetChunkVersion(0, 0);
+    Write(*fixture.table, 0, 0, 2U);
+    assert(fixture.catalog.CompactTombstones("default", first + 1U) == first);
+    fixture.catalog.RunArchivePass();
+    const auto backup_cut = fixture.catalog.BackupTo(fixture.backup, {}).tables.front().revision;
+    const auto table = fixture.catalog.Require("default");
+    const auto coord = ChunkCoord{0, 0};
+    const auto original = LoadFile(ChunkDataPath(fixture.backup / "tables/default", table->geometry(), coord));
+    fixture.catalog.ChangeColumns("default", [](const TableSchema& schema) {
+        return AddColumn(schema, {.id = 0U, .name = "note", .type = {ColumnKind::kBytes, 16U},
+            .nullable = true, .default_value = {}});
+    });
+    assert(fixture.catalog.CompactTombstones("default", first + 1U) == first);
+    std::vector<std::uint8_t> rewritten;
+    std::uint64_t continuation = 0U;
+    {
+        const auto lease = table->Acquire();
+        auto& store = lease->store();
+        const auto& geometry = store.geometry();
+        rewritten = LoadFile(ChunkDataPath(store.data_dir(), geometry, coord));
+        const auto old_image = ParseChunkImage(original, geometry, coord, table->store_id(), store.features());
+        const auto new_image = ParseChunkImage(rewritten, geometry, coord, table->store_id(), store.features());
+        // Compaction reopens the store, so the backup cut includes reserved
+        // revisions beyond the last write to this chunk.
+        assert(old_image.revision < backup_cut && new_image.revision == old_image.revision);
+        assert(new_image.commit_time_ms == old_image.commit_time_ms);
+        assert(new_image.schema_version > old_image.schema_version && rewritten != original);
+        const auto update = store.SetBlock(0, 0, {{"note", BytesValue{{7U}}}}, std::nullopt);
+        assert(update.ok && update.version > backup_cut);
+        continuation = update.version;
+    }
+    fixture.catalog.RunArchivePass();
+    auto pinned = std::filesystem::path(ArchiveBaseFileName(coord, table->geometry().dims(), continuation));
+    pinned.replace_extension(".chk");
+    assert(LoadFile(fixture.archive / WalArchiveTableDirName(table->store_id()) / pinned) == rewritten);
+    const auto target = fixture.root / "schema-rewrite";
+    assert(RestoreArchiveRevision(fixture.backup, target, fixture.archive, continuation).revision == continuation);
+    TableCatalog restored(Config(target));
+    const auto values = restored.Require("default")->Acquire()->store().GetBlock(0, 0);
+    assert(values && values->size() == 2U && (*values)[0] == ColumnValue{BitsValue{Bits(2U)}} &&
+        (*values)[1] == ColumnValue{BytesValue{{7U}}});
 }
 
 void TombstoneCompactionEndsRevisionCoverage() {
@@ -1416,7 +1560,7 @@ void FencedTableLeavesHealthySealsAndRetention() {
 void ArchiveShowStatus() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-show-status");
     const auto root = std::filesystem::canonical(temporary.path());
-    const auto catalog = std::make_shared<TableCatalog>(ArchiveConfig(root / "data", root / "archive"));
+    const auto catalog = std::make_shared<TableCatalog>(TimeArchiveConfig(root / "data", root / "archive"));
     CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
     SessionState session;
     (void)engine.Execute(session, "HELLO 3\r\n");
@@ -1465,7 +1609,7 @@ void FollowerSealHasNoLocalTimeBound() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-follower");
     const auto root = std::filesystem::canonical(temporary.path());
     const auto data = root / "data", archive = root / "archive";
-    TableCatalog catalog(ArchiveConfig(data, archive));
+    TableCatalog catalog(TimeArchiveConfig(data, archive));
     AwaitFirstPass(catalog);
     const auto local = CreateDefault(catalog);
     const auto follower = catalog.Create("follower", [&] {
@@ -1584,6 +1728,7 @@ void ChainAndTimeBound() {
         TableCatalog catalog(Config(data));
         (void)CreateDefault(catalog);
         WriteUsersFile(data, users);
+        assert(catalog.EnableFeature("wal_archive_time"));
     }
     StoreId directory{};
     {
@@ -1651,7 +1796,7 @@ void BackupCannotCrossNewChain() {
         const auto manifest = ReadDataDirManifest(data);
         directory = manifest->data_dir_id;
         // An older writer's known mask cannot admit this manifest.
-        assert((manifest->features.incompat & ~kDefaultFeatures.incompat) == (kFeatureWalArchive | kFeatureWalArchiveTime));
+        assert((manifest->features.incompat & ~kDefaultFeatures.incompat) == kFeatureWalArchive);
         (void)catalog.BackupTo(backup, {});
         old_capture = ReadBackupRecord(backup).created_at_ms;
         assert(ReadBackupRecord(backup).archive_anchor);
@@ -1858,8 +2003,10 @@ int main() {
     ChangedMetadata();
     ExistingArchiveFileMustMatch();
     RetrySyncsExistingArchiveFiles();
+    ArchiveStagingRetryKeepsOriginalsUntilParentSync();
     RestoreTableCreatedAfterBackupWithOwner();
     RestoreChainSelection();
+    RestoreLegacyArchiveSealWithoutPinnedImages();
     RestoreRevisionSelection();
     RestoreRevisionMatchesModel();
 #ifdef CHUNKDB_FAILPOINTS
@@ -1871,6 +2018,7 @@ int main() {
     RestoreRevisionRejectsBrokenChains();
     RestoreRevisionRejectsMissingTransactionMember();
     RestoreRevisionRejectsDivergentBackupBase();
+    RestoreRevisionAcceptsRewrittenSchemaImage();
     TombstoneCompactionEndsRevisionCoverage();
     ArchiveRestoreRefusesIncompleteBaseline();
     BusyTableLeavesHealthySeals();

@@ -9,6 +9,7 @@
 #include "backup_restore_test_utils.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
+#include "login_helpers.hpp"
 #include "txn_test_utils.hpp"
 #include "wal_archive.hpp"
 
@@ -205,12 +206,14 @@ void RestoreRevisionTool(const std::string& executable) {
     test::ScopedTempDir temporary("chunkdb-restore-revision-crash");
     const auto root = std::filesystem::canonical(temporary.path());
     const auto backup = root / "backup", archive = root / "archive";
+    const auto granted = root / "granted", revoked = root / "revoked";
     auto config = feed_test::Config(root / "source");
     config.wal_archive.directory = archive;
     config.wal_archive.interval = std::chrono::hours(24);
     std::uint64_t revision = 0U;
     {
         TableCatalog catalog(config);
+        WalArchiveTestAccess::Stop(catalog);
         const auto table = feed_test::CreateDefault(catalog);
         table->Acquire()->store().SetBlockBits(0, 0, feed_test::Bits(1U));
         catalog.RunArchivePass();
@@ -221,6 +224,14 @@ void RestoreRevisionTool(const std::string& executable) {
             revision = lease->store().GetChunkVersion(0, 0);
         }
         catalog.RunArchivePass();
+        const auto users = test::MakeUsers(config.data_dir, "admin", "restore-password");
+        users->Create("reader", users->Find("admin")->verifier, false);
+        users->Grant("reader", "default", Right::kWrite);
+        catalog.RunArchivePass();
+        assert(catalog.BackupTo(granted, {}).tables.front().revision == revision);
+        users->Revoke("reader", "default", Right::kWrite);
+        catalog.RunArchivePass();
+        assert(catalog.BackupTo(revoked, {}).tables.front().revision == revision);
     }
     const auto arguments = [&](const std::filesystem::path& target) {
         return std::vector<std::string>{backup.string(), target.string(), "--archive", archive.string(), "--until-revision",
@@ -269,6 +280,43 @@ void RestoreRevisionTool(const std::string& executable) {
         std::function<void()> fn;
         void Run(Point point, std::string_view, std::uint64_t) override { if (point == expected) fn(); }
     };
+    const auto mismatched = root / "different-backup";
+    auto original_args = arguments(mismatched);
+    original_args.front() = granted.string();
+    {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE", "1");
+        assert(Child(tool.string(), original_args) == 86);
+    }
+    auto wrong_args = original_args;
+    wrong_args.front() = revoked.string();
+    assert(Child(tool.string(), wrong_args) == 3);
+    RefusesOpen(mismatched);
+    const auto held_granted = root / "held-granted";
+    std::filesystem::rename(granted, held_granted);
+    std::filesystem::rename(revoked, granted);
+    assert(Child(tool.string(), original_args) == 3); // The path stayed the same, but the marker changed.
+    RefusesOpen(mismatched);
+    std::filesystem::rename(granted, revoked);
+    std::filesystem::rename(held_granted, granted);
+    assert(Child(tool.string(), original_args) == 0);
+    assert(RightOn(ReadUsersFile(mismatched)->users.at("reader"), "default") == Right::kWrite);
+
+    for (const auto mode : {AccessMode::kReadWrite, AccessMode::kReadOnly}) {
+        const auto target = root / (mode == AccessMode::kReadWrite ? "writer-race" : "reader-race");
+        Callback install(BackupTestHook::Point::kAfterStartupGuardCheck, [&] {
+            txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE", "1");
+            assert(Child(tool.string(), arguments(target)) == 86);
+        });
+        auto opening = feed_test::Config(target);
+        opening.access_mode = mode;
+        SetCatalogStartupBackupHookForTests(&install);
+        std::string admission_error;
+        try { TableCatalog early(opening); }
+        catch (const std::runtime_error& error) { admission_error = error.what(); }
+        SetCatalogStartupBackupHookForTests(nullptr);
+        assert(admission_error.find("backup or incomplete restore directory cannot be opened") != std::string::npos);
+        check_and_retry(target);
+    }
     const auto exposed = root / "opened-at-publication";
     std::unique_ptr<TableCatalog> reader;
     Callback open_reader(BackupTestHook::Point::kAfterRestoreGuardRemoval, [&] {
@@ -345,6 +393,10 @@ void RestoreTimeTool(const std::string& executable) {
     config.wal_archive.interval = std::chrono::hours(24);
     SetUnixMillisClockForTests(+[] { return restore_time_test_ms.load(); });
     {
+        TableCatalog catalog(feed_test::Config(config.data_dir));
+        assert(catalog.EnableFeature("wal_archive_time"));
+    }
+    {
         TableCatalog catalog(config);
         WalArchiveTestAccess::Stop(catalog);
         const auto table = feed_test::CreateDefault(catalog);
@@ -371,6 +423,7 @@ void RestoreTimeTool(const std::string& executable) {
         assert(Child(tool.string(), args) == 86);
     }
     assert(std::filesystem::exists(target / kRestoreIncompleteName));
+    assert(!std::filesystem::exists(DataDirManifestPath(target)));
     RefusesOpen(target);
     assert(Child(tool.string(), args) == 0);
     assert(!std::filesystem::exists(target / kRestoreIncompleteName));
@@ -390,6 +443,10 @@ void RestoreTimeTool(const std::string& executable) {
     different_time.back() = "1101"; // The same data revision still belongs to a different request.
     assert(Child(tool.string(), different_time) == 3);
     RefusesOpen(installed);
+    const auto marker = ReadBackupRecord(backup);
+    assert(marker.archive_anchor);
+    const auto seals = archive / WalArchiveDirectoryDirName(ReadDataDirManifest(backup)->data_dir_id);
+    assert(std::filesystem::remove(seals / WalArchiveRecordName(marker.archive_anchor->seal)));
     assert(Child(tool.string(), ready) == 0 && Verify(installed).errors == 0U);
 }
 

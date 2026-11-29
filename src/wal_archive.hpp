@@ -31,7 +31,8 @@ inline constexpr std::string_view kWalArchiveStagingName = ".chunkdb.archive";
 inline constexpr std::string_view kWalArchiveChainName = "chain";
 inline constexpr std::string_view kWalArchiveTimeFloorName = "time-floor";
 // Runs under the directory writer lock before any archived table opens.
-[[nodiscard]] std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, bool continuing_time_archive);
+[[nodiscard]] std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, const StoreId& directory,
+    bool continuing_time_archive);
 
 struct WalArchiveFile {
     std::string name;
@@ -95,9 +96,11 @@ void SetWalArchiveCoverage(WalArchiveRecord& record);
     const std::string& name, std::string_view prefix, std::string_view suffix, std::uint64_t limit);
 // The chain file: the data-directory id and the capture time of the last
 // published record.
-[[nodiscard]] std::vector<std::uint8_t> SerializeWalArchiveChain(const StoreId& directory, std::uint64_t captured_ms);
+[[nodiscard]] std::vector<std::uint8_t> SerializeWalArchiveChain(const StoreId& directory, std::uint64_t captured_ms,
+    std::uint64_t certified_floor_ms = 0U);
 // The capture time a chain file of `directory` holds.
-[[nodiscard]] std::uint64_t ParseWalArchiveChain(const std::vector<std::uint8_t>& bytes, const StoreId& directory);
+[[nodiscard]] std::uint64_t ParseWalArchiveChain(const std::vector<std::uint8_t>& bytes, const StoreId& directory,
+    std::uint64_t* certified_floor_ms = nullptr);
 // `table.<epoch hex32>`, the directory of one table's archive files.
 [[nodiscard]] std::string WalArchiveTableDirName(const StoreId& epoch);
 // `directory.<data-directory id hex32>`, the directory of its seal records.
@@ -158,7 +161,7 @@ class WalArchiver {
     // backup metadata gate.
     void RunPass(std::stop_token cancel = {});
     [[nodiscard]] WalArchiveStatus Status() const;
-    [[nodiscard]] std::uint64_t BackupSeal() const;
+    [[nodiscard]] std::uint64_t BackupSeal(bool* time_certified) const;
     [[nodiscard]] const StoreId& ChainId() const noexcept { return chain_id_; }
 
   private:
@@ -222,6 +225,7 @@ class WalArchiver {
     // The capture time of the last record this process tried to publish.
     std::uint64_t last_attempt_ms_ = 0U;
     std::uint64_t persisted_time_floor_ms_ = 0U;
+    const bool time_enabled_;
     // Names already shipped by this process, so unchanged manifests, users
     // and ledger files are not shipped again each pass. Under pass_mutex_.
     std::map<StoreId, std::string> shipped_manifests_;

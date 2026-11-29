@@ -79,7 +79,7 @@ Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table
 
 Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
 Take the backup after the first successful seal with archiving enabled.
-For an archive created with format-3 seals, let the upgraded writer publish a new seal and take a fresh directory backup. Archive restore needs the coverage recorded starting in format 4.
+`--seal-ms` can restore existing format-3 archives using their recorded file checksums and replay boundaries. For `--until-revision`, take a fresh directory backup after the writer publishes a format-4 or newer seal.
 The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
 Starting a new chain requires a new backup for roll-forward.
 
@@ -134,11 +134,17 @@ chunkdb_restore ./backups/snapshot ./restored --archive ./archive --until-revisi
 
 An out-of-range error reports the available range for the table. If tombstone compaction advances the deletion floor, or a follower restart moves its sealed revision backwards, earlier covered cuts remain available. Take a fresh backup to restore from after that boundary.
 
-A broken chain, missing archive file or mismatched chunk base stops the restore. The server refuses an incomplete destination. After correcting the error or after an interruption, rerun the same command to recover the guarded destination. If restore reports an unknown publication outcome after removing the guard, it preserves the installed files. See the [offline restore options](reference/SERVER.md#offline-restore-with-a-wal-archive).
+A broken chain, missing archive file or mismatched chunk base stops the restore. The server refuses an incomplete destination. After correcting the error or after an interruption, rerun the same command to recover it. If the generation was already installed and synced, a matching retry can finish publication after retention prunes the seal chain. Keep the original backup marker for that retry. If restore reports an unknown publication outcome after removing the guard, it preserves the installed files. See the [offline restore options](reference/SERVER.md#offline-restore-with-a-wal-archive).
 
 ### Restore an incremental backup by commit time
 
-Use the same full backup plus archived WAL. For timestamp restore, take the `BACKUP TO` snapshot after the first format-5 seal. Choose a UTC Unix timestamp in **milliseconds** at or after the backup cut. Wait until `SHOW STATUS` reports `archive.last_seal_ms` at or after the request and a `time_bound_ms` strictly greater than the request for each table you want to restore. A pass can leave a table without a time bound while requests are active.
+Use the same full backup plus archived WAL. Enable time certification as an administrator on `*`, then restart the writer with the same archive configuration.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" "ENABLE FEATURE 'wal_archive_time'"
+```
+
+Take a fresh `BACKUP TO` snapshot after the restarted writer publishes its first format-5 seal. Choose a UTC Unix timestamp in **milliseconds** at or after the backup cut. Wait until `SHOW STATUS` reports `archive.last_seal_ms` at or after the request and a `time_bound_ms` strictly greater than the request for each table you want to restore. A pass can leave a table without a time bound while requests are active.
 
 ```sh
 chunk-cli --uri "$CHUNKDB_URI" 'SHOW STATUS'

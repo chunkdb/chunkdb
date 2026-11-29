@@ -33,7 +33,7 @@ An older binary is not required to open data that uses a newer feature it does n
 
 Upgrade the binary before enabling such a feature.
 Use `ENABLE FEATURE '<name>'` with ADMIN on `*`; activation never clears existing bits.
-Starting a writer with WAL archiving also enables the directory's `wal_archive` and `wal_archive_time` bits. The writer initializes the time floor as part of enabling `wal_archive_time`.
+Starting a writer with WAL archiving enables the existing `wal_archive` bit. Run `ENABLE FEATURE 'wal_archive_time'` explicitly and restart with the same archive configuration to start publishing time certificates.
 ENABLE FEATURE refuses any other feature while the directory lacks `feature_activation`; every directory a 2.0 build creates has it.
 A durable activation decision finishes during writer startup; read-only opening refuses a pending decision.
 An uncertain activation publication returns OUTCOME_UNKNOWN and fences serving until recovery.
@@ -63,12 +63,12 @@ Use a restore tool that supports that backup's recorded features; restore refuse
 Dropping records or manually clearing masks does not establish a supported rollback.
 In a directory with `commit_groups`, an entry of `tables/` with a table name that is a symlink or junction refuses opening; a directory without the feature still skips it with a warning.
 A directory or standalone store that has no manifest and holds `chunkdb.manifest.tmp.*`, `table.manifest.tmp.*` or `chunkdb.index.tmp.*` files without a creation decision, such as those left by a crash of an earlier build, refuses opening and keeps them; remove them, or the whole directory, to create it again.
-New directories enable the baseline features at creation and enable archive features when started with archiving.
+New directories enable the baseline features at creation.
 
 Restore records the immediate parent epoch and completed backup cut, preserving committed revision values within a new epoch.
 A parent position continues only when its required prefix survives or a proven exact-fork boundary needs no missing changes.
 Backups contain state at their cuts, without archived catch-up history.
-Archive roll-forward by seal or revision requires a backup anchored to a format-4 or newer seal. The upgraded writer continues existing chains and writes format 5 on its next successful pass. Take a new directory backup after a format-5 seal to restore by commit time. A tool that lacks `wal_archive_time` cannot open directories or backups that record it.
+Archive roll-forward by exact seal accepts format 3 and newer. Revision restore requires a format-4 or newer anchor. The writer continues publishing format-4 seals until it restarts with `wal_archive_time` enabled, then publishes format 5. Take a new directory backup after a format-5 seal to restore by commit time. A tool that lacks `wal_archive_time` cannot open directories or backups that record it.
 After later crashes or restarts, absent chunks cannot prove no history was lost; requests without durable proof receive lineage-bearing resync.
 
 Table geometry is immutable and validated against its manifest.
