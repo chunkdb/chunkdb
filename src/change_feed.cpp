@@ -207,7 +207,8 @@ bool FeedProducerRegistry::Completed(std::atomic<std::uint64_t>& clock, std::uin
     return true;
 }
 bool FeedProducerRegistry::WaitCompleted(std::atomic<std::uint64_t>& clock, std::uint64_t through,
-    std::chrono::steady_clock::time_point deadline, std::stop_token stopped) {
+    std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stopped,
+    const std::function<void()>& on_wait_for_tests) {
     // Counted before the first check: a producer that clears its bound after
     // that check then loads the count and wakes this wait (both SC).
     completion_waiters_.fetch_add(1U, std::memory_order_seq_cst);
@@ -216,7 +217,19 @@ bool FeedProducerRegistry::WaitCompleted(std::atomic<std::uint64_t>& clock, std:
         ~Leave() { waiters.fetch_sub(1U, std::memory_order_seq_cst); }
     } leave{completion_waiters_};
     std::unique_lock lock(completion_mutex_);
-    return completion_cv_.wait_until(lock, stopped, deadline, [&] { return Completed(clock, through); });
+    bool reported_wait = false;
+    const auto completed = [&] {
+        if (Completed(clock, through)) return true;
+        if (!reported_wait) {
+            reported_wait = true;
+            if (on_wait_for_tests) on_wait_for_tests();
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedTestHook::Point::kBeforeCompletionWait, through);
+        }
+        return false;
+    };
+    if (deadline) return completion_cv_.wait_until(lock, stopped, *deadline, completed);
+    return completion_cv_.wait(lock, stopped, completed);
 }
 void FeedProducerRegistry::NotifyCompletionWaiters() noexcept {
     if (completion_waiters_.load(std::memory_order_seq_cst) == 0U) return;
@@ -1062,8 +1075,9 @@ std::string FeedSubscription::ResyncFrame() {
     return EncodeFeedResync(Resync(), feed_->lineage_);
 }
 
-FeedSubscription::FeedSubscription(std::shared_ptr<ChangeFeed> feed, std::weak_ptr<Table> table, const FeedOptions& options)
-    : feed_(std::move(feed)), table_(std::move(table)), areas_(options.areas), column_ids_(options.column_ids), no_before_(options.no_before) {
+FeedSubscription::FeedSubscription(std::shared_ptr<ChangeFeed> feed, const FeedOptions& options, std::vector<std::string> channels)
+    : feed_(std::move(feed)), areas_(options.areas), channels_(std::move(channels)),
+      column_ids_(options.column_ids), no_before_(options.no_before) {
     SortFeedAreas(areas_);
 }
 void FeedSubscription::Track(std::uint64_t revision) {
@@ -1101,8 +1115,12 @@ std::optional<FeedPosition> FeedSubscription::Progress() {
 std::shared_ptr<const FeedEntry> FeedSubscription::Next(std::chrono::milliseconds timeout) {
     return feed_->Next(*this, timeout);
 }
-std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> table, const FeedOptions& options, bool slot) {
-    auto result = std::unique_ptr<FeedSubscription>(new FeedSubscription(shared_from_this(), {}, options));
+std::shared_ptr<const FeedEntry> FeedSubscription::NextAvailable(std::size_t& scan_budget) {
+    return feed_->Next(*this, std::chrono::milliseconds{0}, &scan_budget);
+}
+std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
+    std::vector<std::string> channels, bool slot) {
+    auto result = std::unique_ptr<FeedSubscription>(new FeedSubscription(shared_from_this(), options, std::move(channels)));
     // Trimmed group items are freed after mutex_ is released.
     FeedProjectionGroup::Released released;
     std::lock_guard lock(mutex_);
@@ -1133,8 +1151,8 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     return result;
 }
 void ChangeFeed::JoinGroup(FeedSubscription& sub, bool chunks, FeedProjectionGroup::Released& released) {
-    if (sub.slot_ || (sub.areas_.empty() && !sub.column_ids_ && !sub.no_before_ && !chunks)) return;
-    FeedProjectionGroup::Key key{sub.areas_, sub.column_ids_, sub.no_before_, chunks};
+    if (sub.slot_ || (sub.areas_.empty() && !sub.column_ids_ && !sub.no_before_ && !chunks && sub.channels_.empty())) return;
+    FeedProjectionGroup::Key key{sub.areas_, sub.column_ids_, sub.no_before_, chunks, sub.channels_};
     std::erase_if(groups_, [](const auto& group) { return group.expired(); });
     std::shared_ptr<FeedProjectionGroup> group;
     for (const auto& weak : groups_) {
@@ -1192,10 +1210,11 @@ FeedPosition FeedSubscription::SetAreas(std::vector<FeedArea> areas) {
     }
     return position_;
 }
-std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::chrono::milliseconds timeout) {
+std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::chrono::milliseconds timeout,
+    std::size_t* scan_budget) {
     if (sub.ended_) return nullptr;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    for (;;) {
+    while (!scan_budget || *scan_budget != 0U) {
         // Group items pruned under mutex_ are freed after it is released.
         FeedProjectionGroup::Released released;
         std::unique_lock lock(mutex_);
@@ -1241,24 +1260,26 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
                 return revision < retained.entry->position.revision;
             });
         if (next == history.entries.end()) return nullptr;
+        if (scan_budget) --*scan_budget;
         auto entry = next->entry;
         if (sub.replication_) {
             sub.position_ = entry->position;
             return entry;
         }
-        if (sub.chunks_ && entry->kind == FeedEntry::Kind::kChange && !entry->chunk_forms_complete) {
+        // Another member of the projection group may already have projected it.
+        auto shared = sub.group_ ? sub.group_->Find(entry, history.floor, released) : std::nullopt;
+        const bool project = !shared && (sub.channels_.empty() || FeedEntryMatchesChannels(*entry, sub.channels_));
+        if (project && sub.chunks_ && entry->kind == FeedEntry::Kind::kChange && !entry->chunk_forms_complete) {
             // Earlier ordinary-only captures contain one row, not a whole chunk.
             // Force a truthful rebuild instead of inventing the missing image.
             sub.invalid_ = true;
             continue;
         }
-        // Another member of the projection group may already have projected it.
-        auto shared = sub.group_ ? sub.group_->Find(entry, history.floor, released) : std::nullopt;
         // Snapshot the historical schema under the sender's ring lock, then
         // project outside it. Ordinary unfiltered reads allocate no schema copy.
         std::vector<Column> columns;
         std::optional<Geometry> chunk_geometry;
-        if (!shared) {
+        if (project) {
             if (sub.column_ids_) columns = geometry_->LayoutAt(entry->schema_version).schema().columns;
             if (sub.chunks_ && !sub.slot_) chunk_geometry = geometry_;
         }
@@ -1266,9 +1287,11 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
         std::shared_ptr<const FeedEntry> filtered;
         if (shared) filtered = std::move(*shared);
         else {
-            filtered = sub.chunks_ && !sub.slot_ && entry->kind == FeedEntry::Kind::kChange
-                ? ChunkFeedEntry(entry, *chunk_geometry, sub.areas_, sub.column_ids_)
-                : FilterFeedEntry(entry, sub.areas_, sub.column_ids_, sub.no_before_, columns);
+            if (project) {
+                filtered = sub.chunks_ && !sub.slot_ && entry->kind == FeedEntry::Kind::kChange
+                    ? ChunkFeedEntry(entry, *chunk_geometry, sub.areas_, sub.column_ids_)
+                    : FilterFeedEntry(entry, sub.areas_, sub.column_ids_, sub.no_before_, columns);
+            }
             // Each group shares at most an equal part of the feed budget.
             if (sub.group_) sub.group_->Add(entry, filtered, budget(), group_count_);
         }
@@ -1276,6 +1299,7 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
         sub.position_ = entry->position;
         if (filtered) return filtered;
     }
+    return nullptr;
 }
 
 FeedWriteGuard::FeedWriteGuard(ChunkStore& store) {

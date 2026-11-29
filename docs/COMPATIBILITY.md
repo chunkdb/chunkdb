@@ -1,98 +1,63 @@
-# Compatibility
+# Compatibility within 2.x
 
-This policy covers chunkdb 2.0's [protocol 3](PROTOCOL.md), [CQL](CQL.md), [on-disk format](STORAGE_FORMAT.md) and [durability contract](DURABILITY_CONTRACT.md).
-Within 2.x, protocol and storage changes are additive.
-Clients that use the 2.0 surface and data written by 2.0 work with every later 2.x server.
-Removing or incompatibly changing that surface requires 3.0.
+The 2.0 protocol, CQL statements, on-disk format and durability guarantees grow additively throughout 2.x. A later 2.x server supports the 2.0 client surface and reads valid 2.0 data. An incompatible change requires 3.0.
 
-## Protocol and clients
+## Connect a client
 
-Existing statements, parameters, response types and meanings remain compatible.
-Later 2.x servers may add commands, optional clauses and map keys; clients must ignore unfamiliar map keys.
-A connection begins with `HELLO 3`; another version is refused without executing statements.
-Producing revisions are ordered within a table epoch. Chunk versions may reflect a name floor after SWAP TABLES, RENAME TO or RESTORE TABLE. Use returned chunk versions as equality tokens for conditional writes.
-DESCRIBE exposes that epoch and a completed revision frontier; read-only mode returns null for an unknown frontier.
-GET BLOCK WITH VERSION returns null when no committed version remains retained, including identities forgotten by tombstone compaction.
-Collection retains an empty chunk's producing version and time across eviction and restart.
-Versions retain their meaning across eviction and restart while their committed state remains retained.
+Begin with `HELLO 3`. A server rejects an unsupported protocol version before executing statements. Protocol 3 keeps existing statements, parameter and reply types, and their meanings. Clients should ignore unfamiliar map keys and check the HELLO feature list before using optional capabilities. See [Protocol](PROTOCOL.md) and [CQL](CQL.md).
 
-The Go, JavaScript and CLI packages version independently.
-Use a package that supports protocol 3 and the APIs your application needs; package version numbers need not equal the server's version.
-This promise does not make new 2.x commands available on a 2.0 server.
+The Go, JavaScript and CLI packages version independently. Use a client that speaks protocol 3 and supports the statements and reply forms your application needs. A 2.0 server only understands capabilities it implements.
 
-## Stored data
+Use an epoch and producing revision for a feed or scan position. Use the chunk version returned by a read as an equality token for a conditional write. Versions can reflect a name floor after SWAP TABLES, RENAME TO or RESTORE TABLE. DESCRIBE reports the table epoch and completed frontier, which can be null in read-only mode. GET BLOCK WITH VERSION returns null when there is no retained version, including after tombstone compaction. Collection preserves an empty chunk's version and commit time while that identity is retained, across eviction and restart.
 
-Every later 2.x server reads valid data written by 2.0, preserving existing fields and their meanings.
-Manifests record feature flags; sections, options and WAL records can grow behind those flags.
+## Open stored data
 
-Unknown incompatible features prevent opening.
-Unknown read-only-compatible features permit only read-only opening.
-Compatible features may be ignored.
+The server checks a data directory's manifests, feature masks, geometry and owned metadata before serving it. Keep the manifests, version clocks, initialized markers and other required artifacts together. Table geometry is fixed. Use [backup and restore](BACKUP.md) to move a complete data set. See [Storage format](STORAGE_FORMAT.md) for the supported layouts.
 
-An older binary is not required to open data that uses a newer feature it does not implement.
+| Unknown feature bit | What the server allows |
+| --- | --- |
+| `incompat` | Opening is refused, even if the feature's records are absent. |
+| `ro_compat` | Only read-only opening. |
+| `compat` | Opening is allowed. A writer that does not understand the extension can discard it. |
 
-Upgrade the binary before enabling such a feature.
-Use `ENABLE FEATURE '<name>'` with ADMIN on `*`; activation never clears existing bits.
-Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
-ENABLE FEATURE refuses any other feature while the directory lacks `feature_activation`; every directory a 2.0 build creates has it.
-A durable activation decision finishes during writer startup; read-only opening refuses a pending decision.
-An uncertain activation publication returns OUTCOME_UNKNOWN and fences serving until recovery.
-`SHOW STATUS` reports recorded directory and table masks, known enabled names, and protected activation state.
-Later 2.x servers still open valid 2.0 data.
+New directories enable the registered baseline features. Older layouts outside the supported format are rejected. To move their data, read it with a server that supports the source format and write it to 2.0 through a client. Users files of version 2 are supported and the next users change saves version 3. Earlier users files are refused.
+
+## Enable a feature
+
+Use SHOW STATUS to inspect recorded directory and table masks, enabled names and protected activation state. Use `ENABLE FEATURE 'name'` with ADMIN on `*` to add a registered feature. A directory needs `feature_activation` before enabling other features. Activation only adds bits.
+
+Upgrade binaries that access the directory before enabling a bit they lack. To return to a binary that lacks the bit, restore a whole consistent backup from before activation with a tool that supports that backup's features. Removing records or manually clearing bits is unsafe. Restore requires `table_lineage` on backed-up tables.
+
+Starting a writer with `--archive-dir` or `--archive-command` durably enables the opt-in `wal_archive` bit at startup without a separate CQL command. The bit remains set when archiving stops. Take the rollback backup before the first startup with either flag if you need to return to a binary without archive support. See [WAL archive](SERVER_FLAGS.md#wal-archive).
 
 <!-- Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes). -->
 
 | Bit mask | Feature | Scope and owned metadata | Rollback backup |
 |---|---|---|---|
-| `0x1` | `feed_slots` | Tables: slots, archive, writer identity and collection records. | Before the feature was enabled. |
+| `0x1` | `feed_slots` | Tables: slots, feed archive, writer identity and collection records. | Before the feature was enabled. |
 | `0x2` | `migrations` | Directory: migration ledger and redo decisions. | Before the feature was enabled. |
 | `0x4` | `table_lineage` | Tables: parent epoch and fork revision. | Before the feature was enabled. |
-| `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before any multi-area slots were created for a binary that lacks multi-area slot support. |
+| `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before slots using multi-area or channel filters were created for a binary that lacks support for those filters. |
 | `0x10` | `feature_activation` | Directory: checked activation decisions. | Before the feature was enabled. |
 | `0x20` | `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | A reader must support bit `0x20` to open the current layout. |
 | `0x40` | `commit_groups` | Directory and tables: the commit owner scope and its canonical owner root, created INACTIVE. | Before the feature was enabled. |
 | `0x80` | `catalog_revision` | Directory: `chunkdb.catalog`, the catalog epoch and revision of WATCH CATALOG. | Before the feature was enabled. |
-| `0x100` | `slot_partitions` | Tables: partitioned slot records and per-partition positions (slot header flag `0x4`). | Before the feature was enabled. |
+| `0x100` | `slot_partitions` | Directory and tables: partitioned slot records and per-partition positions (slot header flag `0x4`). | Before the feature was enabled. |
 | `0x200` | `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before the feature was enabled. |
 | `0x800` | `wal_archive` | Directory: continuous WAL archive chains. | Before the feature was enabled. |
 
-A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
-A binary with `slot_filters` also needs multi-area slot support to open tables whose [`chunkdb.slots`](STORAGE_FORMAT.md#feed-slots-and-archives) header carries flag `0x2`.
-A binary needs partitioned slot support to open a slot record file with header flag `0x4`, independently of the area-count flag. A reader that recognizes only one of these flags refuses files carrying the other flag.
-To use a binary lacking a feature, restore the whole consistent backup identified above.
-Use a restore tool that supports that backup's recorded features; restore refuses backed-up tables without `table_lineage`, which every table a 2.0 build creates has.
-Dropping records or manually clearing masks does not establish a supported rollback.
-In a directory with `commit_groups`, an entry of `tables/` with a table name that is a symlink or junction refuses opening; a directory without the feature still skips it with a warning.
-A directory or standalone store that has no manifest and holds `chunkdb.manifest.tmp.*`, `table.manifest.tmp.*` or `chunkdb.index.tmp.*` files without a creation decision, such as those left by a crash of an earlier build, refuses opening and keeps them; remove them, or the whole directory, to create it again.
-New directories enable the baseline features at creation and enable `wal_archive` when explicitly enabled.
+The [slot file header](STORAGE_FORMAT.md#feed-slots-and-archives) requires support for each recorded flag. Flag `0x2` marks multi-area slots, `0x4` marks partition records, and `0x8` marks channel filters. The partition flag stays set after it is first written. Clients check HELLO for `slot_partitions` before using PARTITIONS or PARTITION, and for `watch_channel` before using CHANNEL. Use a backup predating any feature or flag the target binary lacks. With `commit_groups`, a named table entry that is a symlink or junction refuses opening. Without that feature, the server skips such an entry with a warning.
 
-Restore records the immediate parent epoch and completed backup cut, preserving committed revision values within a new epoch.
-A parent position continues only when its required prefix survives or a proven exact-fork boundary needs no missing changes.
-Backups contain state at their cuts, without archived catch-up history.
-After later crashes or restarts, absent chunks cannot prove no history was lost; requests without durable proof receive lineage-bearing resync.
+The directory records the enabled features and each table manifest records its table features. Writer startup completes a surviving activation decision. Read-only startup refuses a pending decision. If publication is uncertain, the server returns OUTCOME_UNKNOWN and fences serving until recovery. A directory without a manifest that has undecided creation temporary files is refused and those files are kept. Use an empty directory for a fresh store.
 
-Table geometry is immutable and validated against its manifest.
-Keep manifests, revision clocks, initialized markers and all other required artifacts together in a consistent backup.
-2.0 accepts only its documented directory and file layouts and never converts another layout in place.
+## Restore and resume
 
-## Data and clients of 1.x
+Restore keeps committed revisions and creates new table epochs with the backed-up epoch and cut as their immediate lineage. A parent position can continue only when the server can prove the required replay prefix, including an exact fork with no missing changes. A backup holds state at its cut. It excludes archived catch-up history. After a later crash or restart, the absence of chunk files cannot prove the prefix is complete. A watch without sufficient history receives resync with the lineage.
 
-chunkdb 2.0 requires its supported manifest and storage layout. It rejects older layouts it cannot read and has no in-place conversion tool.
-To keep data in an incompatible directory, read it with a server that supports its format and write it to a 2.0 server with a client.
-A 1.x client does not send `HELLO 3`, so its first statement receives PROTOCOL and the connection closes.
-Users files of version 2 are read and rewritten as version 3 on the next user change; earlier users files are refused.
+## Stable boundaries
 
-## Boundaries
+The [durability contract](DURABILITY_CONTRACT.md) applies throughout 2.x. The server supports one writer per data directory, [WATCH REPLICATION](reference/FEED.md#watch-replication) and single-table [follower APPLY](reference/FEED.md#apply). Transactions can read several tables and write one. Distributed commits and shared multi-writer operation are outside the contract.
 
-The durability modes and `FLUSH WAL` preserve their documented guarantees throughout 2.x.
+Native platforms are Linux, macOS and Windows 10 or later. Native Windows TLS uses [MSYS2 UCRT64 and OpenSSL](WINDOWS_NATIVE.md). The filesystem and devices must support the required durability operations.
 
-Supported native platforms are Linux, macOS, and Windows 10 or later.
-Native Windows TLS uses MSYS2 UCRT64 and its OpenSSL package.
-MSVC and other Windows TLS distributions are outside the validated toolchain boundary.
-Filesystem and device sync semantics remain prerequisites for durability.
-
-Metric names, types and label names are fixed for 2.x; see [Metrics](EXPORTER.md#metrics).
-Internal C++ symbols, diagnostic log text and benchmark results are not protocol or storage compatibility guarantees.
-Only one server writes a data directory.
-[APPLY](reference/FEED.md#apply) accepts single-table replication pushes into followers. Shared multi-writer operation and distributed commits are unavailable.
-See [known limitations](KNOWN_LIMITATIONS.md) before selecting runtime options.
+[Metric names, types and label names](EXPORTER.md#metrics) are stable within 2.x. Internal C++ symbols, diagnostic log text and benchmark results are outside this policy.

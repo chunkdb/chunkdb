@@ -215,8 +215,8 @@ With `--auth scram` the directory must already have users, because `--read-only`
 | `--max-area-response-bytes` | `67108864` | Complete encoded GET AREA, GET BLOCKS or AGGREGATE reply, including page headers and cursor. Also bounds RETURNING. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
 | `--txn-max-read-chunks` | `8192` | Distinct chunks read by one transaction; a BEGIN READ ONLY transaction keeps no read set and has no such limit. |
-| `--txn-max-bytes` | `16777216` | Private written-chunk bytes for one transaction. |
-| `--txn-total-bytes` | `268435456` | Private written-chunk bytes for all open transactions; a write that finds it full first ends the transactions past `--txn-max-duration-ms`. |
+| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state, block observations and edits, and block commit staging for one transaction. |
+| `--txn-total-bytes` | `268435456` | The same memory across transactions. Snapshot capture and statements that need private state can reclaim budget from idle transactions past `--txn-max-duration-ms`. |
 | `--txn-history-bytes` | `67108864` | Earlier chunk states retained per table for open snapshots, also of BEGIN READ ONLY; overflow cancels oldest transactions. `chunkdb_txn_history_bytes` reports the retained bytes. |
 | `--txn-history-total-bytes` | `0` | Earlier chunk states retained across all tables; `0` sets no limit beyond `--txn-history-bytes`. |
 | `--feed-buffer-bytes` | `67108864` | Default live feed budget for tables without an explicit `feed_buffer_bytes` option, shared among watches. |
@@ -252,7 +252,7 @@ An explicitly supplied option flag must also match every existing table's stored
 Omit flags to use different stored options, or change a table with `ALTER TABLE ... SET`.
 The var_max_chunk_bytes option has no flag; its default is 1048576 bytes.
 Set it through CQL, from 13 through 67108864 bytes.
-See the [Durability](DURABILITY_CONTRACT.md).
+See [Operations](OPERATIONS.md) for setup and recovery and the [durability contract](DURABILITY_CONTRACT.md) for acknowledgement guarantees.
 
 ## Table geometry
 

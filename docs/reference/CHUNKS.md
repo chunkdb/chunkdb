@@ -183,7 +183,7 @@ SHOW TABLE STATS needs READ on the table, or MONITOR.
 `cache_bytes` estimates the memory of loaded chunk objects and their retained payload, presence, text and bytes values and offsets, chunk columns, WAL batch, and write scratch buffers.
 Shared chunk-column state is counted for each loaded chunk that references it.
 The server's cache byte limit uses this estimate at each load and checkpoint, while SHOW TABLE STATS measures the current buffers.
-`history_bytes` counts the chunk states kept for open transactions; `open_transactions` counts the open transactions that have used the table; one that a limit ended no longer counts.
+`history_bytes` counts the chunk states kept for open transactions. `open_transactions` counts the snapshots still registered for the table, including transactions that have yet to read it.
 `files` and `disk_bytes` count the regular files under the table's directory and their sizes, WAL, images, feed archive and index files included.
 Of `disk_bytes`, `image_bytes` and `wal_bytes` count live chunk images and WALs at their canonical coordinate paths.
 `archive_bytes` counts regular files under `.chunkdb.feed/`, including retained WALs, pinned base images, and base descriptors.
@@ -229,6 +229,7 @@ BEFORE n forgets eligible retained tombstones through `min(n - 1, completed_revi
 Forgetting a tombstone removes its version token and permanently raises the cumulative deletion floor.
 Requests below that floor receive `RESYNC_REQUIRED` with `floor`, `epoch`, and a known current frontier.
 Compaction does not discard a durable slot's independently retained history.
+A failure during publication, including a checkpoint failure, fences the table before the server logs the cause. Use RECOVER TABLE or restart the writer to bring the table back into service.
 
 ## Filter a scan
 

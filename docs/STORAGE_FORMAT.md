@@ -74,13 +74,16 @@ Entries in `tables/` with invalid names are ignored; a table directory with a va
 Creation prepares a complete table under `.chunkdb.staging/`, publishes it by a rename that cannot replace an existing table, then syncs both parents.
 RESTORE TABLE builds its table the same way: it copies the backed-up table under `.chunkdb.staging/`, rebinds it to a new epoch and syncs it before that rename.
 `chunkdb_restore --table` does the same offline; with `--area` it first removes from the copy the images, WALs and coordinate-index records of chunks outside the area, rewriting each changed log and the inventory with synced atomic replacement.
+When the named backup path is missing at source resolution, RESTORE TABLE returns INVALID_ARGUMENT before creating a staged table.
 SWAP TABLES syncs both tables' WALs, closes them, and marks their slots to resync.
 Linux and macOS exchange the directories atomically and sync `tables/`. Windows uses the [swap guard](#swap-guard).
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
 DROP raises and syncs the root version floor before moving the closed table into `.chunkdb.dropped/`.
-The rename commits the drop; deletion can finish at startup.
+The rename commits the drop. A writer with the exclusive lock can finish deletion at startup.
 Writer startup recovers decided migrations and then a pending swap before interrupted-table cleanup and table opening.
-RECOVER TABLE finishes a pending swap that names the table, removes that table's interrupted entries in `.chunkdb.staging/` and `.chunkdb.dropped/`, then opens `tables/<name>/` when it exists.
+Startup and RECOVER TABLE only remove interrupted entries from `.chunkdb.staging/` and `.chunkdb.dropped/` while holding the catalog's exclusive writer lock.
+Catalogs using the multiple-process option hold a shared OS lock on the same `.chunkdb.lock/writer.lock` for their writable session after manifest initialization. Shared catalog writers can coexist, leave interrupted entries in place, and exclude an exclusive writer that would clean them up.
+RECOVER TABLE finishes a pending swap that names the table, cleans up that table's entries when it holds the writer lock, then opens `tables/<name>/` when it exists.
 It never completes a decided migration; a pending decision fences the catalog until writer startup.
 A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
@@ -181,7 +184,7 @@ Read-only opening never initializes the directory.
 | 1 | `CKCR` (4 bytes), format `1` (`u16`), flags (`u16`): bit 0 in progress, other bits zero |
 | 2 | nonzero catalog epoch (16 bytes) |
 | 3 | revision (`u64`) |
-| 4 | startup digest (16 bytes): the first 16 bytes of SHA-256 over the ASCII bytes `slot_areas` with no terminator, then `--feed-buffer-bytes` and `--slot-max-bytes` defaults in that order (each a little-endian `u64`), followed by the wire-encoded user record maps WATCH CATALOG shows, in name order |
+| 4 | startup digest (16 bytes), the first 16 bytes of SHA-256 over the ASCII bytes `slot_areas` followed immediately by `watch_channel`, both without terminators, then the defaults for `--feed-buffer-bytes` and `--slot-max-bytes` in that order (each a little-endian `u64`), then the wire-encoded user record maps WATCH CATALOG shows, in name order |
 | 5 | reserved zero (`u32`) |
 | 6 | CRC32 of all preceding bytes (`u32`) |
 
@@ -446,7 +449,7 @@ TLVs fill their declared area exactly; each known type appears at most once:
 | 1 TAG | nonempty opaque bytes |
 | 2 SCHEMA | schema version `u64`; absent means version 1 |
 | 3 USER | nonempty writer-identity bytes, requiring the feed-slots feature; absent for anonymous writes |
-| 4 GROUP | reserved for commit groups: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal; this build refuses a frame that carries it, also in a table with `commit_groups` |
+| 4 GROUP | reserved for commit groups: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal. Serving replay refuses GROUP frames, including in a table with `commit_groups`. |
 | 5 MESSAGE | channel length `u8` (1–63), the channel (`[a-z_][a-z0-9_.]*`), then 0–16384 message bytes, requiring the `messages` feature; never in a collection frame |
 
 All TLVs including their four-byte headers must fit the 65535-byte area; TAG's usable size therefore depends on other metadata in the frame.
@@ -495,7 +498,9 @@ Feature-byte differences are ignored.
 Incomplete CRC bytes are allowed after the first `44 + 8 * dims` header bytes, everything before the checksum, match.
 
 Other invalid headers are damage; interrupted creation contributes no frames and can be removed.
-A trailing incomplete/bad-checksum frame can be discarded only when no later checksum-valid frame header exists.
+A trailing incomplete or bad-checksum frame can be discarded if it has the shape of an interrupted append.
+Ordinary replay treats an incomplete TLV header at the end as a crash tail. Binary TLV values can themselves contain checksum-valid frame headers.
+For an incomplete TLV header, group discovery checks for a separate boundary by requiring a complete TLV prefix, the original header CRC under its corrected length, the body CRC and a checked header at the resulting frame end.
 A checksum-valid malformed frame or evidence of later framing is damage and is not repaired.
 Accepted frames are atomic even when their bodies are large; a discarded frame contributes no records.
 
@@ -521,7 +526,7 @@ When no further range fits below 2^64, every later write is refused with `chunk 
 Clock reservations sync their complete record and directory entry before tokens are issued; first initialization publishes the clock before the initialized marker.
 A valid initialized marker with missing, unreadable, or malformed clock is damage and refuses writer opening.
 Offline, `chunkdb_admin rebuild-version-clock` replaces a missing or malformed clock and marker above every revision on disk; see [Rebuild a lost version clock](REBUILD_VERSION_CLOCK.md).
-Missing both records with chunk artifacts or a capped startup inventory refuses writer opening before publishing recovery records.
+With both records missing, chunk artifacts or a capped or unavailable startup inventory prevent writer opening before it publishes any recovery records. `chunkdb_verify` uses the same bounded inventory to report an error in those cases.
 Manifest-only and empty initialization remain valid; read-only inspection can still read retained committed versions without creating these records.
 
 The checked snapshot record is a writer-session crash fence; a missing record is implicit stable zero.
@@ -614,8 +619,9 @@ A flush that would make more than 8 runs merges instead; flushes and merges drop
 ## Conditional and transaction intents
 
 Intents live under `.chunkdb.intents/`; their publication and removal are file/directory synced in every durability mode.
-A conditional intent is named from its WAL's relative path with `/` replaced by `__`, plus `.rollback`, for example `L_0_0__C_0_0.wal.rollback`.
-Its exact 16-byte record is `CKRB` (rollback) or `CKRC` (committed), pre-command WAL byte length `u64`, then CRC32 over the first 12 bytes.
+A conditional intent is named from its canonical WAL path relative to the table, with `/` replaced by `__`, plus `.rollback`. For example, `L_0_0__C_0_0.wal.rollback` names the WAL at `L_0_0/C_0_0.wal`.
+Recovery, offline verification and feed archive scans require the table's coordinate dimensions, canonical signed decimal coordinates, and the large-chunk directory that owns those coordinates.
+Its exact 16-byte record is `CKRB` (rollback) or `CKRC` (committed), pre-command WAL byte length `u64`, then CRC32 over the first 12 bytes. Recovery, conditional writes, read-only chunk snapshots, and disk-scanning feed replay use a bounded read and check that the record is exactly 16 bytes.
 A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and has `40 + (8 * dims + 8) * count` bytes:
 
 1. `CKTI`, format `u16` equal to 2, state `u8` (0 rollback, 1 committed), and table dimension count `u8`.
@@ -626,12 +632,17 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 Before mutation, writers establish a durable baseline and publish the rollback intent.
 After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
 Every changed transaction chunk uses the same revision and commit time.
+The transaction's authorized snapshot vector, bookkeeping and chunk read dependencies are held in memory. When a transaction reads other tables and writes one, the intent and its WAL frames belong to the written table and contain only its written chunks.
+For rebased block writes, existing SPAN, VAR_PUT and VAR_DEL records describe the changes from the locked current chunk. First-write chunk columns use the existing chunk-column record.
+Read-only transactions use retained in-memory chunk states and create no transaction intent.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.
-Overlapping rollback decisions for one coordinate must agree on the committed cut; conflicting cuts refuse recovery before mutation.
+Overlapping rollback decisions for one coordinate must agree on the committed cut. A nonzero cut must end at the end of the WAL header or a complete valid frame. Writer recovery checks cuts before mutation, and disk-scanning feed replay checks every cut before returning any revisions.
 It resolves conditional intents first, then transaction intents.
 
-Rollback truncates/removes each WAL to its recorded boundary; a missing or shorter nonzero prefix is damage.
+Rollback truncates or removes each WAL to its recorded boundary. A missing or shorter nonzero prefix is damage.
+For a zero cut, recovery syncs the WAL directory if it exists before clearing the intent, including when a previous attempt already unlinked the WAL.
+If the live WAL also has an archived name, recovery and disk-scanning feed replay refuse an archived extent past the rollback cut, including a zero cut.
 Committed intents preserve WAL effects, including WALs subsequently checkpointed away; removal and directory sync finish recovery idempotently.
 Failure repairing an uncommitted operation fences the affected store until recovery; post-commit cleanup does not turn a committed operation into a rejected one.
 
@@ -650,6 +661,7 @@ That rule shares the live-WAL limit: a crash that loses an earlier unsynced reco
 A checksum-valid record with an invalid structure, a seal record, conflicting decisions and a receipt without its matching decision are damage.
 No path truncates a journal tail in this build.
 The internal coordinator can stage a generation-two ACTIVE root object that names an empty journal generation, but it never replaces the canonical INACTIVE root.
+Internal discovery checks the managed live WAL namespace and streams complete GROUP frames from each pinned generation. A companion check binds each discovered frame to its exact changed member in a checked decision. Ordinary WAL replay still refuses those frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
 Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 ## Feed slots and archives
@@ -666,6 +678,7 @@ The replication stream adds no on-disk records or flags, and slot archives conta
    - Name length `u8` (1 to 63), slot flags `u8`, projection count `u16` (0 to 1024), written revision `u64`, and name bytes.
    - If the slot's area flag is set, area count `u8` (1 to 64) when header flag `0x2` is set, followed by the areas (one area when the count is omitted), with each coordinate an `i64`.
    - Projection IDs (`u32` each), using the count in the slot prefix.
+   - If header flag `0x8` is set, a channel list.
    - If the slot's owner flag is set, owner length `u8` (1 to 63) and owner bytes.
    - If header flag `0x4` is set, partition count `u16` (1 to 256), followed for counts of 2 or more by each partition's position `u64` and flags `u8`, in partition number order.
 4. CRC32 over all preceding bytes.
@@ -677,12 +690,17 @@ Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10`
 Header flag `0x1` is the filter format; it permits the filter flags `0x2` through `0x20`, requires `slot_filters`, and stays set once written.
 Header flag `0x2` requires `0x1`; a writer sets it only when a slot has several areas.
 Header flag `0x4` is the partition format; it requires `slot_partitions` and stays set once written.
-With both flags set, the area count stays with the area section and the partition section still follows the owner at the end of every slot.
+Header flag `0x8` adds a channel list to every slot and requires `0x1`. It is set when at least one slot has a channel filter.
+The list has a count `u8` (0 to 64, zero for a slot without CHANNEL) followed by that many entries, each a length `u8` (1 to 63) and a channel name matching `[a-z_][a-z0-9_.]*`. Names are distinct and in lexical order.
+With header flag `0x8` clear, every slot accepts all channels and no channel list bytes are stored.
+When these flags are combined, the partition section still follows the owner at the end of every slot.
 A partition count of 1 stores no positions in the partition section; partition flag `0x1` is resync and the other bits are zero.
 CREATE SLOT refuses, with OUT_OF_RANGE, a slot that would take the file past 1024 slots or 1 MiB.
 Slot creation counts 64 bytes of owner space for every ownerless record, including the new one. The reservation covers the owner length byte and a 63-byte user name and occupies no bytes in the file until binding.
+Admission also counts the channel lists, including the zero count for any slot without CHANNEL when the file uses header flag `0x8`.
 A first authenticated attach to an older file returns OUT_OF_RANGE if its owner would exceed 1 MiB. The slot remains unowned.
 A partitioned slot's written revision is the lowest partition position and its resync flag is set exactly when a partition's is; every position is at or below the watermark.
+Member names, assignments, ACK generations and timeout reservations are process-local. A handoff uses the partition positions and flags in this record. Reopening starts with an empty group, fresh generation tokens, and the saved partition positions.
 Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.
 The owner flag needs no header flag or feature bit.
 The dimensions byte is 2 or 3 and must match the owning table.
@@ -691,10 +709,12 @@ Readers refuse other format tags and any header flags they do not recognize. Wri
 
 Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`; every written revision is at or below the watermark, and epoch matches the table StoreId.
 Owners are user names with the same rule. A slot without an owner records the user of its first authenticated attachment before the watch starts.
+Live watch attachments and takeover reservations are held in memory.
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
 Checkpoint archives use `.chunkdb.feed/C_<cx>_<cy>.<first>.chk` for the hard-linked old base image, when one existed, and `C_<cx>_<cy>.<first>-<last>.wal` for a closed WAL range.
-Three-dimensional archive stems include the z coordinate.
+Three-dimensional archive stems include the z coordinate. The first and last revisions are nonzero decimal integers without leading zeroes, and the last is at least the first.
+Startup, replay, retention, and verification use the same WAL filename grammar. They ignore `.wal` entries without a `C_` prefix and refuse malformed names with that prefix.
 Each WAL range retains a checked `C_<coordinates>.<first>.base` descriptor with magic `CKFB`, format tag `2:u16`, dimensions `u8`, base kind `u8`, table epoch, active chunk coordinates, first revision, base revision, base time, base schema, image length, image SHA-256, and final CRC32.
 Its base kind is 0 never written, 1 image, or 2 retained empty; the base revision is strictly below the first segment revision.
 Image bases require matching complete image identity, byte length, and digest; nonimage bases have zero image fields.
@@ -856,6 +876,7 @@ A backup without skipped chunks or an archive anchor keeps version 1.
 Readers refuse versions they do not support.
 
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
+New multi-table captures sample all table revisions at one common cut. Every backup record version uses the same field for each table's revision. Readers still accept earlier backups whose tables were captured separately.
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
@@ -866,7 +887,7 @@ Named migration publication and backup metadata capture exclude each other, keep
 Backup waits for an active migration to release metadata admission, then captures its completed outcome.
 A fenced catalog, a fenced table or a leftover pending decision requires recovery and refuses backup.
 RECOVER TABLE waits for backup metadata capture and pinning, so a backup copies a recovered table or refuses.
-For table enumeration, tables dropped before pinning are omitted from the record, and tables created after enumeration are outside the copy.
+The multi-table capture keeps the catalog inventory stable through its cut. Tables created after capture are outside the copy.
 
 Resident pinning flushes staged frames under chunk locks; cold chunks are hard-linked without loading payloads, and file validation/copying occurs after the pin phase.
 Accepted frames above a table's cut are excluded; a cold WAL with no such frames preserves its captured whole file, including a recoverable interrupted tail.
@@ -878,7 +899,7 @@ Backup staging names are `<data_dir_id hex32>.<nonce hex32>` under `.chunkdb.bac
 The owner record is exactly 56 bytes: `CKBS`, source ID (16 bytes), nonce (32 lowercase ASCII hex bytes), CRC32 over the first 52 bytes.
 Each backup, before it stages files, and each single-process writer start remove source-owned staging directories.
 They preserve foreign, malformed, nonce-only and symlink entries, and entries holding a backup marker or guard.
-A writer start without the writer lock leaves backup staging in place.
+A writer start without the exclusive writer lock leaves backup staging in place.
 A failed removal is logged as a warning and retried by the next backup or writer start.
 Restore validates the complete inventory before publication and gives the root and every table fresh identities.
 
@@ -889,7 +910,7 @@ Restore removes the backup marker and publishes the destination with its incompl
 
 ### Backup stream file
 
-The file is the concatenation of the nonempty [BACKUP STREAM bulk payloads](PROTOCOL.md#backup-stream), in order. Integers are little-endian.
+The file is the concatenation of the nonempty [BACKUP STREAM bulk payloads](PROTOCOL.md#backup-stream), in order. The server sends each encoded buffer under its own output progress deadline. Integers are little-endian.
 
 1. Header `CKST`, version `1:u16`, reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`, file count `u32`.
 2. One descriptor per table. Name length `u32`, name bytes, epoch (16 bytes), completed revision cut `u64`.

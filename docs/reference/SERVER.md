@@ -82,6 +82,7 @@ KILL CONNECTION id
 | INTERNAL | RELOAD TLS cannot load the certificate and key. | Fix the files. The previous certificate stays in use. |
 | INTERNAL | Required persistence or copying fails, a backed-up chunk is damaged, a restore source is incomplete, damaged or changed, or the server stops a restore before publication. | Check the error and [Durability](../DURABILITY_CONTRACT.md). For a damaged chunk, see [Repair damaged chunks](../BACKUP.md#repair-damaged-chunks). |
 | OUTCOME_UNKNOWN stage=publication_guard_reinstatement | BACKUP TO could not confirm the destination's publication state. | Inspect and verify the destination before retrying. |
+| INVALID_ARGUMENT | RESTORE TABLE names a missing backup. | Check the backup name relative to `--backup-dir`. |
 
 ## Notes
 
@@ -91,7 +92,7 @@ The expiry metrics have a `table` label and appear for each serving primary tabl
 Until a sweep completes, it counts from when expiry started on the table: the server start, the `expire_column` change, or the RENAME TO, SWAP TABLES, RESTORE TABLE or RECOVER TABLE that serves it.
 `chunkdb_expired_blocks_total` counts the blocks expiry deleted and `chunkdb_expiry_failed_passes_total` its passes that failed, which the log names; both start at zero then too.
 A read-only server runs no expiry and reports none of these metrics.
-A backup has one cut per table, rather than a shared cross-table snapshot.
+A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](TABLES.md) to put the restored table under the live name.
 CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored.
@@ -121,5 +122,5 @@ These statements also run inside an open or aborted transaction and on a read-on
 ## Limits
 
 Both backup forms require BACKUP or MANAGES USERS, the single-process writer lock and a session outside a transaction. BACKUP TO also requires a configured backup directory.
-BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL, KILL CONNECTION, a statement timeout or disconnection can stop it. An interrupted reply closes the connection.
+BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL, KILL CONNECTION, a statement timeout or disconnection can stop it. Each buffer gets a socket write deadline when it is ready to send. An interrupted reply closes the connection.
 See [Backup and restore](../BACKUP.md) for space requirements.

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -26,11 +27,14 @@ namespace chunkdb {
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
     enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
-        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait };
+        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait };
     virtual ~FeedTestHook() = default;
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };
 struct FeedTestAccess {
+#ifdef CHUNKDB_FAILPOINTS
+    static void SynchronizeCompletionWait(ChunkStore& store);
+#endif
     static void SetHook(Table& table, FeedTestHook* hook);
     // Quiescent tests only: install before starting writers, remove after joining them.
     static void SetWriteHook(Table& table, FeedTestHook* hook);
@@ -72,6 +76,7 @@ class FeedProjectionGroup {
         std::optional<std::vector<std::uint32_t>> column_ids;
         bool no_before = false;
         bool chunks = false;
+        std::vector<std::string> channels{};
         friend bool operator==(const Key&, const Key&) = default;
     };
     explicit FeedProjectionGroup(Key key) : key_(std::move(key)) {}
@@ -118,7 +123,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void NotifyDurableWatermark();
     // A slot watch's live reader (`slot`) receives ring entries unprojected and
     // joins no projection group: the watch projects each entry itself.
-    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options, bool slot = false);
+    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
+        std::vector<std::string> channels, bool slot);
     // Control only, with the table closed to writers and checkpoint publication locked.
     void EnableReplication(ChunkStore& store);
     void DisableReplication() noexcept { replication_capture_.store(false, std::memory_order_release); }
@@ -227,7 +233,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void DiscardBuffers(RawWrite& write) noexcept;
     void Recycle(Producer& producer, RawWrite* write) noexcept;
     void ClearRing();
-    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout);
+    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout,
+        std::size_t* scan_budget = nullptr);
     Decoded Decode(const RawWrite& write) const;
     void RunHook(FeedTestHook::Point point, std::uint64_t version) const;
 
@@ -290,17 +297,18 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
     ~FeedProducerRegistry();
     [[nodiscard]] bool Completed(std::atomic<std::uint64_t>& clock, std::uint64_t through) const;
     [[nodiscard]] std::uint64_t CompletedFrontier(const std::atomic<std::uint64_t>& clock) const;
-    // Waits until Completed(clock, through), `deadline` passes or `stopped`
-    // is requested; returns whether the writes completed. Writers wake it
-    // only while a waiter is counted: one load when there is none.
+    // Waits until Completed(clock, through), the optional deadline passes or
+    // stopped is requested. Returns whether the writes completed. Writers wake
+    // it only while a waiter is counted: one load when there is none.
+    // The test hook runs once with the mutex held on an incomplete predicate.
     [[nodiscard]] bool WaitCompleted(std::atomic<std::uint64_t>& clock, std::uint64_t through,
-        std::chrono::steady_clock::time_point deadline, std::stop_token stopped);
+        std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stopped,
+        const std::function<void()>& on_wait_for_tests = {});
     // After a producer cleared its bound.
     void NotifyCompletionWaiters() noexcept;
   private:
     friend class ChangeFeed;
     friend class FeedWriteGuard;
-    friend struct BackupTestAccess;
     friend struct FeedTestAccess;
     ChangeFeed::Producer& ThreadProducer();
     const std::uint64_t id_;

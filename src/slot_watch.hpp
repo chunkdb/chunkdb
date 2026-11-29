@@ -7,17 +7,20 @@
 #include <exception>
 #include <limits>
 #include <list>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
 
 #include "chunkdb/table_catalog.hpp"
 #include "feed_protocol.hpp"
+#include "feed_slot_partitions.hpp"
 
 namespace chunkdb {
 class ChunkServer;
 class ServerByteBudget;
 class StatementControl;
+class FeedSlotGroup;
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops. Transport fixtures can script received chunks and
@@ -33,12 +36,12 @@ struct FeedDeliveryTestHook {
         kBeforeQueuedStopScan, kAfterQueuedStopClaim, kBeforeStatementStart, kAfterStatementStartRefused,
         kAfterStatementQueued, kAfterFeedReplyQueue, kFeedInputBackpressure, kAfterRunningStopPublication,
         kBeforeReplyBufferWrite, kAfterReplyBufferWrite, kAfterBlockedReplyWrite, kAfterAuthReplyScheduled,
-        kBeforeTimedReplyResume,
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterStatementTrackerScan,
         kBeforeBufferedStatementPublication, kBeforeTakeoverReservation, kBeforeWorkerIdleWait, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
-        kBeforeIoPoll }; // kBeforeIoPoll passes the number of watch sockets polled.
+        kBeforeIoPoll, // Passes the number of watch sockets polled.
+        kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -55,6 +58,8 @@ struct FeedDeliveryTestAccess {
     static void SetObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static void SetPendingObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static std::shared_ptr<StatementControl> CurrentStatement(ChunkServer& server, std::uint64_t id);
+    static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);
+    static bool Kill(ChunkServer& server, std::uint64_t id);
     static bool ConnectionStillOwned(ChunkServer& server, std::uint64_t id);
     // Whether the connection's socket is nonblocking; nothing where that cannot be read.
     static std::optional<bool> SocketNonBlocking(ChunkServer& server, std::uint64_t id);
@@ -106,10 +111,62 @@ struct FeedSlotClaim {
     // Set and cleared under exclusive table admission. While set, this
     // claim blocks overlapping claims but holds no watch.
     bool takeover_reserved = false;
+    std::string member{};
+    std::weak_ptr<FeedSlotGroup> group{};
+    std::string generation{};
+    // Read and written under the group mutex. The assigned partitions
+    // themselves stay immutable after member_ready is set.
+    bool member_ready = false;
+    bool departing = false;
+    // Sticky for this generation, including after a second membership change.
+    std::atomic<bool> rebalance{false};
     FeedSlotClaim(std::string value, std::uint64_t revision, std::shared_ptr<std::atomic<std::size_t>> bytes,
         std::shared_ptr<FeedExcessPool> pool, std::string owner_user, std::string client = {})
         : name(std::move(value)), user(std::move(owner_user)), completed(revision), output_bytes(std::move(bytes)),
           excess(std::move(pool)), peer(std::move(client)) {}
+};
+
+// One partitioned slot's transient membership. Never hold its mutex across
+// table admission, record I/O, or socket I/O.
+class FeedSlotGroup {
+  public:
+    using Clock = std::chrono::steady_clock;
+    enum class End { kAbandon, kLeave, kDisconnect, kRejoin };
+    explicit FeedSlotGroup(std::uint32_t count) : count_(count) {}
+    void Reserve(const std::shared_ptr<FeedSlotClaim>& claim, std::uint64_t timeout_ms,
+        const std::function<void(std::string_view)>& authorize, bool unowned);
+    void Await(const std::shared_ptr<FeedSlotClaim>& claim);
+    [[nodiscard]] bool BeginLeave(const std::shared_ptr<FeedSlotClaim>& claim) noexcept;
+    [[nodiscard]] std::vector<std::shared_ptr<FeedSlotClaim>> ReadyClaims();
+    void Disconnect(const std::shared_ptr<FeedSlotClaim>& claim) noexcept;
+    void Finish(const std::shared_ptr<FeedSlotClaim>& claim, End end, Clock::time_point now) noexcept;
+    void Fail(std::exception_ptr error) noexcept;
+    void Invalidate() noexcept;
+    // Resolves expired reservations and publishes new targets.
+    [[nodiscard]] bool Refresh(Clock::time_point now);
+
+  private:
+    void RefreshLocked(Clock::time_point now);
+    [[nodiscard]] FeedSlotAssignments Plan(std::string_view joining = {}) const;
+    void Publish(FeedSlotAssignments assignments) noexcept;
+    struct Member {
+        std::string user{};
+        std::uint64_t timeout_ms = 0U;
+        // The plan can move ahead of the transport. Claimed partitions stay
+        // immutable until the old generation finishes its transport.
+        std::vector<std::uint16_t> target{};
+        std::shared_ptr<FeedSlotClaim> claim{};
+        std::optional<Clock::time_point> closed_at{};
+        bool disconnected = false;
+    };
+    const std::uint32_t count_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::map<std::string, Member, std::less<>> members_;
+    std::exception_ptr error_{};
+    std::optional<Clock::time_point> next_expiry_{};
+    bool dirty_ = false;
+    bool invalid_ = false;
 };
 
 // Socket operations only touch the bounded queue and control fields. A single
@@ -124,6 +181,7 @@ class SlotWatch {
         bool charged = true;
         // Charged to the table excess pool; must be written within the client I/O deadline.
         bool excess = false;
+        bool terminal = false;
     };
     // `authorize_owner` throws to refuse a user name: the slot's recorded
     // owner, and on takeover the user of the replaced watch. `user` is the
@@ -134,21 +192,27 @@ class SlotWatch {
         const std::function<void(std::string_view)>& authorize_owner = {}, std::string peer = {});
     ~SlotWatch();
     [[nodiscard]] FeedPosition position() const noexcept { return start_; }
+    [[nodiscard]] const std::string& member_generation() const noexcept { return member_generation_; }
+    [[nodiscard]] const std::vector<std::uint16_t>& member_partitions() const noexcept { return options_.partitions; }
     // Returns the recorded owner, binding or authorizing under the records
     // lock before activation. A failure releases the claim.
     [[nodiscard]] std::string BindOwner(const std::function<void(std::string_view)>& authorize_owner);
     [[nodiscard]] std::size_t budget() const noexcept { return options_.buffer_bytes.value_or(table_->FeedBufferBytes()); }
-    [[nodiscard]] std::optional<Output> Take(std::size_t room);
+    [[nodiscard]] std::optional<Output> Take(std::size_t room, bool terminal = false);
     void SetQuota(std::size_t bytes);
     void Sent(std::uint64_t revision);
     void Consumed(std::size_t bytes);
     // Accepted acknowledgements have no wire reply. A queued terminal
-    // error ends control processing without accepting another ACK.
-    enum class AckResult { kAccepted, kTerminal };
-    AckResult Ack(std::uint64_t revision);
+    // control ends ACK processing. A wrong generation leaves the watch open.
+    enum class AckResult { kAccepted, kTerminal, kStaleGeneration };
+    AckResult Ack(std::uint64_t revision, std::string_view generation = {});
     void Unwatch();
     void Cancel() noexcept;
-    // True when the watch was not active yet.
+    // The statement worker calls this before writing a successful WATCH SLOT reply.
+    void MarkTakeoverReady() noexcept;
+    // The transport has written the complete successful member WATCH reply.
+    void MemberReplySent();
+    // True when the feed I/O thread first enables delivery.
     bool Activate();
     // Only the catch-up worker calls these operations. A step returns false
     // when it changed nothing: it waits for an event that wakes the worker.
@@ -156,6 +220,7 @@ class SlotWatch {
     [[nodiscard]] bool Finished() const;
     [[nodiscard]] bool AckTimedOut() const;
     [[nodiscard]] bool TakingOver() const;
+    [[nodiscard]] bool Rebalancing() const;
     void SocketClosed() noexcept;
     [[nodiscard]] bool ReleaseConnectionForReturn();
 
@@ -165,7 +230,7 @@ class SlotWatch {
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
-    std::atomic<bool> io_ready_{false};
+    std::atomic<bool> takeover_ready_{false};
     SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
         FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors);
     // `filtered`: the source already contains only what this watch sends.
@@ -173,13 +238,15 @@ class SlotWatch {
     // True when replay needs to restrict entries before budgeting.
     [[nodiscard]] bool Filtered() const noexcept {
         return !options_.areas.empty() || options_.column_ids || options_.no_before || options_.chunks ||
-            !partition_floors_.empty();
+            !partition_floors_.empty() || !options_.channels.empty();
     }
-    void Finish(std::optional<Output> control);
+    void Finish(std::optional<Output> control, FeedSlotGroup::End end = FeedSlotGroup::End::kLeave);
+    void CancelAt(std::chrono::steady_clock::time_point now) noexcept;
+    void ReleaseMember() noexcept;
     bool Work();
     bool FlushAck(bool force);
     // True when it published a progress frame, or the merged pushes before it.
-    bool Progress(const FeedSlot& slot);
+    bool Progress(std::uint64_t durable_watermark);
     // Publishes or merges `pending_`, which the archive reader already
     // filtered when `filtered`; false when it waits for room.
     bool Deliver(bool filtered);
@@ -224,10 +291,14 @@ class SlotWatch {
     const std::shared_ptr<Table> table_;
     std::shared_ptr<FeedSlotClaim> claim_;
     const std::weak_ptr<FeedSlotClaim> generation_;
+    // The transport needs the rebalance fence even after DROP removes the
+    // group and the worker releases its claim.
+    const std::shared_ptr<FeedSlotClaim> member_claim_;
     const std::shared_ptr<std::atomic<std::size_t>> table_bytes_;
     const std::shared_ptr<FeedExcessPool> pool_;
     const FeedPosition start_;
     const FeedOptions options_;
+    const std::string member_generation_;
     // Together with options_, these scope the prepared-frame cache to this
     // watch's area set, projection and partition floors. Slot watches do
     // not join the live feed's shared projection cache.
@@ -236,6 +307,12 @@ class SlotWatch {
     std::condition_variable closed_cv_;
     std::exception_ptr takeover_error_;
     bool takeover_ = false, socket_closed_ = false;
+    // A real transport releases a member only after retiring its old output.
+    bool member_transport_ = false; // Set before publishing to the worker.
+    bool member_reply_sent_ = false;
+    bool member_finishing_ = false;
+    FeedSlotGroup::End member_end_ = FeedSlotGroup::End::kAbandon;
+    std::optional<std::chrono::steady_clock::time_point> disconnected_at_{};
     std::deque<Output> output_;
     std::size_t bytes_ = 0, unsent_ = 0;
     // The front of the unsent output charged to the pool: one frame above

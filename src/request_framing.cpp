@@ -1,4 +1,6 @@
-#include "server_io.hpp"
+#include "request_framing.hpp"
+
+#include "chunkdb/protocol.hpp"
 
 namespace chunkdb::server_detail {
 

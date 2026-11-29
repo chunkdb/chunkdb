@@ -2021,12 +2021,19 @@ class ProgressiveReplyHook : public chunkdb::FeedDeliveryTestHook {
   public:
     void Run(Point point, std::size_t bytes) override {
         if (point == Point::kBeforeReplyBufferWrite) assert(bytes <= 65536U);
-        if (point == Point::kAfterReplyBufferWrite && bytes == 65536U) {
-            std::unique_lock lock(mutex_);
-            if (entered_) return;
-            entered_ = true; changed_.notify_all();
-            changed_.wait(lock, [&] { return released_; });
+        if (point != Point::kBeforeWorkerHandle && point != Point::kAfterReplyBufferWrite) return;
+        std::unique_lock lock(mutex_);
+        const auto thread = std::this_thread::get_id();
+        if (point == Point::kBeforeWorkerHandle) {
+            worker_ = thread;
+            return;
         }
+        // Pause the worker's first successful send. The transport thread
+        // needs to keep serving controls while the rest of the reply waits.
+        if (entered_ || thread != worker_) return;
+        assert(bytes > 0U);
+        entered_ = true; changed_.notify_all();
+        changed_.wait(lock, [&] { return released_; });
     }
     void Wait() {
         std::unique_lock lock(mutex_);
@@ -2036,6 +2043,7 @@ class ProgressiveReplyHook : public chunkdb::FeedDeliveryTestHook {
   private:
     std::mutex mutex_;
     std::condition_variable changed_;
+    std::thread::id worker_{};
     bool entered_ = false, released_ = false;
 };
 
@@ -3880,23 +3888,23 @@ void CheckTrickledFramesAreBounded(std::uint16_t port, std::size_t io_timeout_ms
     const std::string set = "SET BLOCK 0 0 IN trickle c1 = $1, c2 = $2, c3 = $3, c4 = $4\r\n";
     const std::string frame = "$1\r\nx\r\n";
     // Frames a third of the timeout apart: the statement takes longer than
-    // the timeout as a whole, and still applies.
+    // the timeout as a whole. The next pipelined line survives framing.
     client.SendBytes(set);
-    for (int i = 0; i < 4; ++i) {
+    for (const auto& piece : {frame, frame, frame, frame + "PING\r\n"}) {
         std::this_thread::sleep_for(io_timeout / 3);
-        client.SendBytes(frame);
+        client.SendBytes(piece);
     }
     assert(client.ReadLine().front() == ':');
-    client.SendLine("PING");
     assert(client.ReadLine() == "+PONG\r\n");
     {
-        // A gap longer than the timeout closes the connection.
+        // A gap in the second frame body closes the connection.
         ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
         const auto start = Clock::now();
-        client.SendBytes(set + frame);
+        client.SendBytes(set + frame + "$3\r\ny");
         const bool ended = logs.WaitContains("phase=read reason=timeout", io_timeout * 5);
         const auto elapsed = Clock::now() - start;
         assert(ended);
+        assert(logs.Contains("payload deadline exceeded"));
         assert(ClosedAtDeadline(elapsed, io_timeout));
         assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol incomplete parameter frame\r\n");
     }
@@ -4492,7 +4500,7 @@ void TestPipelinedAuthenticatedAdmission(bool expire_refusal) {
     resume.Release();
     assert(client.WaitForClose(std::chrono::seconds(5)));
     assert(client.Received().empty());
-    assert(logs.Contains("reply write deadline exceeded after 0 of "));
+    assert(logs.Contains("reply progress deadline exceeded after 0 of "));
 }
 
 void TestPipelinedReplyDeadline(bool handoff) {
@@ -4525,8 +4533,8 @@ void TestPipelinedReplyDeadline(bool handoff) {
     resume.Release();
     assert(client.WaitForClose(std::chrono::seconds(5)));
     assert(client.Received() == (handoff ? "+PO" : ""));
-    assert(logs.Contains(handoff ? "reply write deadline exceeded after 3 of 14 bytes" :
-        "reply write deadline exceeded after 0 of 14 bytes"));
+    assert(logs.Contains(handoff ? "reply progress deadline exceeded after 3 of 14 bytes in the current reply buffer" :
+        "reply progress deadline exceeded after 0 of 14 bytes in the current reply buffer"));
 }
 
 void TestPipelinedSlowReader() {
@@ -5549,12 +5557,28 @@ void TestSendAfterTimedOutCloseReturnsErrorInsteadOfSigpipe() {
     stalled.SendBytes("PING");
     assert(stalled.WaitForClose(std::chrono::milliseconds(1500)));
 
-    for (int i = 0; i < 32; ++i) {
+    // Closing the local write side makes the next send fail immediately.
+    // Temporarily restore the default SIGPIPE action after the server starts
+    // so the client socket's own suppression is exercised on POSIX.
+    stalled.ShutdownWrite();
+    {
+#ifndef _WIN32
+        struct RestoreSignal {
+            struct sigaction previous {};
+            ~RestoreSignal() { assert(sigaction(SIGPIPE, &previous, nullptr) == 0); }
+        } signal;
+        struct sigaction action {};
+        action.sa_handler = SIG_DFL;
+        assert(sigemptyset(&action.sa_mask) == 0);
+        assert(sigaction(SIGPIPE, &action, &signal.previous) == 0);
+#endif
+        bool rejected = false;
         try {
             stalled.SendBytes("X");
-        } catch (const std::runtime_error&) {
-            break;
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).starts_with("failed to send client bytes");
         }
+        assert(rejected);
     }
 
     RawClient ok("127.0.0.1", harness.port);
@@ -5851,12 +5875,70 @@ void TestServerDefaultStatementTimeout() {
     // The defaulted statement times out in the queue; the two queued before it
     // have waited longer and are still queued.
     assert(defaulted.ReadLine().starts_with("-ERR TIMEOUT applied=false"));
-    assert(disabled.Received().empty() && replaced.Received().empty());
+    assert(disabled_statement->phase() == chunkdb::StatementControl::Phase::kQueued);
+    assert(replaced_statement->phase() == chunkdb::StatementControl::Phase::kQueued);
     hook.Release();
     assert(worker.ReadLine() == "+PONG\r\n");
     assert(disabled.ReadLine() == "+PONG\r\n");
     assert(replaced.ReadLine() == "+PONG\r\n");
     defaulted.SendLine("PING"); assert(defaulted.ReadLine() == "+PONG\r\n");
+}
+
+void TestReadRelatedChunksAtOneCut() {
+    auto store = BaseStoreConfig();
+    store.query_limits.txn_max_read_chunks = 1U;
+    store.query_limits.max_area_chunks = 1U;
+    ServerHarness harness("read-related-chunks", store,
+        chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = std::chrono::seconds(60)}, BaseServerConfig());
+    RawClient reader("127.0.0.1", harness.port);
+    RawClient terrain_writer("127.0.0.1", harness.port);
+    RawClient entities_writer("127.0.0.1", harness.port);
+    for (auto* client : {&reader, &terrain_writer, &entities_writer}) {
+        client->SetReadDeadline(std::chrono::seconds(10));
+        client->Hello();
+    }
+    const auto run = [](RawClient& client, const char* statement) {
+        client.SendLine(statement);
+        return client.ReadReply();
+    };
+    assert(run(terrain_writer, "CREATE TABLE terrain (height i16) CHUNK 4 x 4") == "+OK\r\n");
+    assert(run(entities_writer, "CREATE TABLE entities (units u16) CHUNK 4 x 4") == "+OK\r\n");
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN terrain height = 10").starts_with(':'));
+    assert(run(entities_writer, "SET BLOCK 4 -4 IN entities units = 1").starts_with(':'));
+
+    constexpr auto terrain_read = "GET CHUNK 1 -1 FROM terrain";
+    constexpr auto entities_read = "GET CHUNK 1 -1 FROM entities";
+    const auto terrain_before = run(terrain_writer, terrain_read);
+    const auto entities_before = run(entities_writer, entities_read);
+    assert(terrain_before.starts_with('$') && entities_before.starts_with('$'));
+
+    assert(run(reader, "BEGIN") == "+OK\r\n");
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(reader, entities_read) == "-ERR INVALID_ARGUMENT reason=invalid_argument a transaction reads at most 1 chunks\r\n");
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(reader, "COMMIT") == "_\r\n");
+
+    // Wait for both writes to be acknowledged between the two reads.
+    // Reading the second table at its live revision would mix the cuts.
+    assert(run(reader, "BEGIN READ ONLY") == "+OK\r\n");
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN terrain height = 20").starts_with(':'));
+    assert(run(entities_writer, "SET BLOCK 4 -4 IN entities units = 2").starts_with(':'));
+    assert(run(reader, entities_read) == entities_before);
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument area exceeds its requested-chunk limit; use LIMIT\r\n");
+    const auto page = run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities LIMIT 1");
+    assert(page.find("*3\r\n:1\r\n:-1\r\n" + entities_before) != std::string::npos);
+    assert(run(reader, "AGGREGATE AREA 1 -1 TO 2 -1 FROM entities COUNT(*)") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument AGGREGATE covers at most 1 chunks; aggregate smaller areas and combine their results\r\n");
+    assert(run(reader, "SCAN CHUNKS FROM entities LIMIT 1025") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument LIMIT must be between 1 and 1024\r\n");
+    assert(run(reader, "SCAN CHUNKS FROM entities SINCE 0") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument SCAN CHUNKS SINCE does not run inside a transaction\r\n");
+    assert(run(reader, "COMMIT") == "_\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:20\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:2\r\n");
 }
 
 // A transaction past --txn-max-duration-ms whose client sends nothing does
@@ -5869,7 +5951,8 @@ void TestExpiredTransactionReleasesBudget() {
         .require_auth = false,
         .max_auth_failures = 5,
         .txn_max_duration = std::chrono::milliseconds(500),
-        .txn_total_bytes = 50,
+        .txn_total_bytes = 2U * (chunkdb::SessionTransaction::SnapshotTableBytes("t") +
+            chunkdb::SessionTransaction::SnapshotTableBytes("default")) + 50U,
     };
     {
         ServerHarness harness("txn-expired-budget", BaseStoreConfig(), engine_cfg, BaseServerConfig());
@@ -5879,6 +5962,8 @@ void TestExpiredTransactionReleasesBudget() {
         assert(holder.ReadLine() == "+OK\r\n");
         holder.SendLine("BEGIN");
         assert(holder.ReadLine() == "+OK\r\n");
+        holder.SendLine("GET CHUNK 0 0 FROM t");
+        assert(holder.ReadLine() == "_\r\n");
         holder.SendLine("SET BLOCK 0 0 IN t n = 1");
         assert(holder.ReadLine() == "_\r\n");
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
@@ -5887,6 +5972,8 @@ void TestExpiredTransactionReleasesBudget() {
         other.Hello();
         other.SendLine("BEGIN");
         assert(other.ReadLine() == "+OK\r\n");
+        other.SendLine("GET CHUNK 1 0 FROM t");
+        assert(other.ReadLine() == "_\r\n");
         other.SendLine("SET BLOCK 4 0 IN t n = 2");
         assert(other.ReadLine() == "_\r\n");
         holder.SendLine("PING");
@@ -5908,6 +5995,8 @@ void TestExpiredTransactionReleasesBudget() {
     assert(idle.ReadLine() == "+OK\r\n");
     idle.SendLine("BEGIN");
     assert(idle.ReadLine() == "+OK\r\n");
+    idle.SendLine("GET CHUNK 0 0 FROM t");
+    assert(idle.ReadLine() == "_\r\n");
     idle.SendLine("SET BLOCK 0 0 IN t n = 1");
     assert(idle.ReadLine() == "_\r\n");
     assert(idle.WaitForClose(std::chrono::milliseconds(5000)));
@@ -5915,6 +6004,8 @@ void TestExpiredTransactionReleasesBudget() {
     other.Hello();
     other.SendLine("BEGIN");
     assert(other.ReadLine() == "+OK\r\n");
+    other.SendLine("GET CHUNK 1 0 FROM t");
+    assert(other.ReadLine() == "_\r\n");
     other.SendLine("SET BLOCK 4 0 IN t n = 2");
     assert(other.ReadLine() == "_\r\n");
 }
@@ -5970,7 +6061,7 @@ void TestSlowResponseDrainDeadlineReleasesWorker() {
     assert(logs.WaitContains("connection terminated", std::chrono::seconds(5)));
     assert(logs.Contains("phase=write") || logs.Contains("phase=read"));
     assert(logs.Contains("reason=timeout"));
-    // A write deadline says how much of the reply the socket took.
+    // A write deadline reports progress within the current reply buffer.
     assert(!logs.Contains("phase=write") || logs.Contains("reply progress deadline exceeded"));
 
     // After the slow connection is terminated, the single worker must be able
@@ -6491,11 +6582,18 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         std::condition_variable changed;
         bool ready = false, released = false;
         std::size_t filled = 0U, reads = 0U, prefills = 0U;
-        std::atomic<std::size_t> largest_write{0U}, writes{0U};
+        std::size_t blocked_size = 0U, blocked_at = 0U;
+        std::atomic<std::size_t> current_write{0U}, largest_write{0U}, writes{0U};
         void Run(Point point, std::size_t completed) override {
             if (point == Point::kBeforeReplyBufferWrite) {
+                current_write.store(completed);
                 largest_write.store(std::max(largest_write.load(), completed));
                 writes.fetch_add(1U);
+            }
+            if (point == Point::kAfterBlockedReplyWrite) {
+                std::lock_guard lock(mutex);
+                blocked_size = current_write.load();
+                blocked_at = completed;
             }
             if (point != Point::kAfterClientRead || completed != 1U) return;
             std::unique_lock lock(mutex);
@@ -6520,6 +6618,12 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         void Release() {
             { std::lock_guard lock(mutex); released = true; }
             changed.notify_all();
+        }
+        std::string TimeoutMessage() {
+            std::lock_guard lock(mutex);
+            assert(blocked_size > blocked_at);
+            return "reply progress deadline exceeded after " + std::to_string(blocked_at) +
+                " of " + std::to_string(blocked_size) + " bytes in the current reply buffer";
         }
     } hook;
 
@@ -6588,9 +6692,10 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         if (logs.Contains("connection terminated")) throw std::runtime_error(logs.Text());
     }
     // No further reads return window credit, so output must now stop progressing.
-    assert(logs.WaitContains("reply progress deadline exceeded", std::chrono::seconds(6)));
+    assert(logs.WaitContains("reply progress deadline exceeded after ", std::chrono::seconds(6)));
     assert(logs.Contains("phase=write"));
     assert(logs.Contains("reason=timeout"));
+    assert(logs.Contains(hook.TimeoutMessage()));
     // The reply was written from its continuation, not from one encoded buffer.
     assert(hook.largest_write.load() <= 65536U && hook.writes.load() >= 64U);
 }
@@ -7999,7 +8104,7 @@ void TestUnwatchListsIdle() {
     const auto listing = controller.ReadReply();
     const auto at = listing.find("$2\r\nid\r\n:" + std::to_string(id) + "\r\n");
     assert(at != std::string::npos);
-    const auto end = listing.find("%5\r\n", at);
+    const auto end = listing.find("%6\r\n", at);
     const auto entry = listing.substr(at, end == std::string::npos ? std::string::npos : end - at);
     assert(entry.find("$5\r\nstate\r\n$4\r\nidle\r\n") != std::string::npos);
 }
@@ -9253,9 +9358,8 @@ void TestProxyProtocolRefusesBadHeaders() {
         assert(client.Received().empty());
     }
     RawClient good("127.0.0.1", harness.port);
-    good.SendBytes(ProxyV2Header("198.51.100.7") + "HELLO 3\r\n");
+    good.SendBytes(ProxyV2Header("198.51.100.7") + "HELLO 3\r\nPING\r\n");
     assert(ReadHelloReply(good).at("protocol") == "3");
-    good.SendLine("PING");
     assert(good.ReadLine() == "+PONG\r\n");
 }
 
@@ -9488,17 +9592,6 @@ int main(int argc, char** argv) {
         run("TestChunkPutRequiresHelloBeforePayload", TestChunkPutRequiresHelloBeforePayload);
         run("TestChunkPutIfLargestGeometry", TestChunkPutIfLargestGeometry);
         run("TestPipelinedCommandsSinglePacket", TestPipelinedCommandsSinglePacket);
-        run("TestPipelinedReplyGathering", [] { TestPipelinedReplyGathering<RawClient>(false); });
-#ifdef CHUNKDB_WITH_OPENSSL
-        run("TestPipelinedReplyGatheringTls", [] { TestPipelinedReplyGathering<TlsClient>(true); });
-#endif
-        run("TestPipelinedRequestsSplitAtEveryByte", TestPipelinedRequestsSplitAtEveryByte);
-        run("TestPipelinedTransactionBoundary", TestPipelinedTransactionBoundary);
-        run("TestPipelinedAuthenticatedReplyPrecedesAdmissionWait", [] { TestPipelinedAuthenticatedAdmission(false); });
-        run("TestPipelinedAdmissionRefusalChecksDeadlineAfterHandoff", [] { TestPipelinedAuthenticatedAdmission(true); });
-        run("TestPipelinedReplyKeepsFirstDeadline", [] { TestPipelinedReplyDeadline(false); });
-        run("TestPipelinedReplyChecksDeadlineAfterHandoff", [] { TestPipelinedReplyDeadline(true); });
-        run("TestPipelinedSlowReader", TestPipelinedSlowReader);
         run("TestExtremeChunkRangeKeepsConnectionUsable", TestExtremeChunkRangeKeepsConnectionUsable);
         run("TestQuitClosesConnection", TestQuitClosesConnection);
         run("TestMaxLineOverflowDisconnects", TestMaxLineOverflowDisconnects);
@@ -9616,6 +9709,18 @@ int main(int argc, char** argv) {
         run("TestStartupLogOrder", TestStartupLogOrder);
         run("TestTablesOverProtocol", TestTablesOverProtocol);
         run("TestTableCommandsRequireAuth", TestTableCommandsRequireAuth);
+        run("TestReadRelatedChunksAtOneCut", TestReadRelatedChunksAtOneCut);
+        run("TestPipelinedReplyGathering", [] { TestPipelinedReplyGathering<RawClient>(false); });
+#ifdef CHUNKDB_WITH_OPENSSL
+        run("TestPipelinedReplyGatheringTls", [] { TestPipelinedReplyGathering<TlsClient>(true); });
+#endif
+        run("TestPipelinedRequestsSplitAtEveryByte", TestPipelinedRequestsSplitAtEveryByte);
+        run("TestPipelinedTransactionBoundary", TestPipelinedTransactionBoundary);
+        run("TestPipelinedAuthenticatedReplyPrecedesAdmissionWait", [] { TestPipelinedAuthenticatedAdmission(false); });
+        run("TestPipelinedAdmissionRefusalChecksDeadlineAfterHandoff", [] { TestPipelinedAuthenticatedAdmission(true); });
+        run("TestPipelinedReplyKeepsFirstDeadline", [] { TestPipelinedReplyDeadline(false); });
+        run("TestPipelinedReplyChecksDeadlineAfterHandoff", [] { TestPipelinedReplyDeadline(true); });
+        run("TestPipelinedSlowReader", TestPipelinedSlowReader);
     }
     std::cerr << passed << '/' << total << " integration cases passed\n";
     if (total == 0) return 2;

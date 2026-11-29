@@ -137,6 +137,7 @@ CatalogKey SlotKey(const std::string& table, const std::string& name) {
 struct FakeCatalog {
     std::map<CatalogKey, CatalogValue> records;
     std::set<std::string, std::less<>> unknown;
+    std::set<std::string, std::less<>> unreadable_slots;
     std::size_t reads = 0U;
     bool fail = false;
     // Runs inside a whole-catalog read, as a statement running meanwhile would.
@@ -149,10 +150,12 @@ struct FakeCatalog {
         CatalogState state;
         state.unknown_tables = unknown;
         state.unknown_slots = unknown;
+        state.unknown_slots.insert(unreadable_slots.begin(), unreadable_slots.end());
         for (const auto& [key, value] : records) {
             if (key.kind != CatalogKind::kUser && !scope.all_tables &&
                 std::find(scope.tables.begin(), scope.tables.end(), key.table) == scope.tables.end()) continue;
             if (key.kind != CatalogKind::kUser && unknown.contains(key.table)) continue;
+            if (key.kind == CatalogKind::kSlot && unreadable_slots.contains(key.table)) continue;
             state.records.emplace(key, value);
         }
         return state;
@@ -326,6 +329,23 @@ void TestUnknownTableKeepsRecords() {
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     const auto dropped = CatalogPush(NextBytes(*watch));
     assert(Render(dropped.events) == "table drop t . .");
+}
+
+void TestInitialCatalogDefersUnreadableSlots() {
+    FakeCatalog catalog;
+    catalog.SetTable("t", "one");
+    catalog.SetSlot("t", "s", "u");
+    catalog.unreadable_slots.insert("t");
+    auto feed = MakeFeed(catalog);
+    auto watch = feed->Subscribe(true, {});
+    const auto initial = CatalogPush(NextBytes(*watch));
+    assert(initial.whole && Render(initial.events) == "table create t . one");
+
+    catalog.unreadable_slots.clear();
+    // Even a refresh for a different table reads previously deferred records.
+    Change(*feed, CatalogScope{.tables = {"other"}, .all_tables = false}, "admin");
+    const auto change = CatalogPush(NextBytes(*watch));
+    assert(!change.whole && Render(change.events) == "slot create s t owner u");
 }
 
 void TestOverflowSendsResyncAndWholeCatalog() {
@@ -875,8 +895,15 @@ void TestCatalogSlotRecordUpgrade() {
     }
     auto record = ReadCatalogRevision(dir.path()).value();
     assert(!record.in_progress);
-    // Simulate a complete position from before slot filter maps included areas.
-    std::vector<std::uint8_t> old_inputs;
+    const std::string_view format = "slot_areaswatch_channel";
+    std::vector<std::uint8_t> inputs(format.begin(), format.end());
+    WriteLe64(inputs, config.feed_buffer_bytes);
+    WriteLe64(inputs, config.slot_max_bytes);
+    const auto digest = crypto::Sha256Of(inputs);
+    assert(std::equal(record.digest.begin(), record.digest.end(), digest.begin()));
+    // Simulate a complete position from before slot filter maps included channels.
+    const std::string_view old_format = "slot_areas";
+    std::vector<std::uint8_t> old_inputs(old_format.begin(), old_format.end());
     WriteLe64(old_inputs, config.feed_buffer_bytes);
     WriteLe64(old_inputs, config.slot_max_bytes);
     const auto old_digest = crypto::Sha256Of(old_inputs);
@@ -906,6 +933,18 @@ void TestCatalogSlotRecordUpgrade() {
     const auto& filters = Field(Field(*slot, "data"), "filters");
     const auto& areas = Field(filters, "areas");
     assert(areas.type == '*' && areas.items.size() == 1U);
+    assert(Field(filters, "channels").type == '_');
+
+    SessionState writer;
+    assert(engine.Execute(writer, "HELLO 3").starts_with("%"));
+    assert(engine.Execute(writer, "CREATE SLOT 'new_slot' ON realm CHANNEL 'orders', 'audit', 'orders'") == "+OK\r\n");
+    const auto update = Parse(NextBytes(*session.catalog_watch));
+    assert(update.items.at(0).value == "catalog" && update.items.at(5).items.size() == 1U);
+    const auto& created = update.items.at(5).items.front();
+    assert(Field(created, "kind").value == "slot" && Field(created, "name").value == "new_slot");
+    const auto& channels = Field(Field(Field(created, "data"), "filters"), "channels");
+    assert(channels.type == '*' && channels.items.size() == 2U);
+    assert(channels.items[0].value == "audit" && channels.items[1].value == "orders");
 }
 
 void ArmFailpoint(const char* name) {
@@ -1034,6 +1073,7 @@ int main() {
     TestWholeCatalogThenChanges();
     TestUsersHiddenWithoutManagesUsers();
     TestUnknownTableKeepsRecords();
+    TestInitialCatalogDefersUnreadableSlots();
     TestOverflowSendsResyncAndWholeCatalog();
     TestFailureEndsWatches();
     TestRefusedStatementTakesNoRevision();

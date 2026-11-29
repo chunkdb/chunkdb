@@ -922,6 +922,17 @@ int main() {
         assert(replay.tail_truncated_or_corrupt);
         assert(replay.stop_reason == "frame_magic_mismatch");
         assert(replay.applied_frames == 0U);
+        assert(!replay.stopped_at_crash_tail);
+        WriteBytes(wal_path, duplicated);
+        bool refused = false;
+        try {
+            chunkdb::ChunkStore store(config);
+            (void)store.GetBlockBits(0, 0);
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("damaged before its end (frame_magic_mismatch") !=
+                std::string_view::npos;
+        }
+        assert(refused && ReadBytes(wal_path) == duplicated);
 
         std::filesystem::remove_all(data_dir);
     }

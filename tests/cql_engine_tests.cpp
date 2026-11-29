@@ -24,6 +24,7 @@
 
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/protocol.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
@@ -341,6 +342,8 @@ void TestHello() {
         "statement_timeout",
         "watch_area_replace",
         "watch_catalog",
+        "watch_channel",
+        "slot_members",
     };
     constexpr std::string_view kWirePrefix[]{
         "protocol_foundation",
@@ -366,6 +369,7 @@ void TestHello() {
         "messages",
         "slot_partitions",
         "replication_watch",
+        "watch_channel",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
     const auto features_at = hello.find(kFeaturesKey);
@@ -388,6 +392,7 @@ void TestHello() {
         const auto erased = remaining_features.erase(name);
         assert(erased == 1U);
         if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
+        else if (wire_position == std::size(kWirePrefix)) assert(name == "slot_members");
         ++wire_position;
     }
     assert(wire_position >= std::size(kWirePrefix));
@@ -500,6 +505,19 @@ void TestBitStringTable() {
     ExpectError(f.Run("DELETE BLOCK 5 5 FROM plain IF VERSION " + std::to_string(version + 1)), "VERSION_MISMATCH");
     (void)VersionOf(f.Run("DELETE BLOCK 5 5 FROM plain IF VERSION " + std::to_string(version)));
     ExpectReply(f.Run("GET BLOCK 5 5 FROM plain"), "_\r\n");
+}
+
+void TestPackedBlockReadValues() {
+    Fixture f;
+    ExpectReply(f.Run("CREATE TABLE packed (aligned u8 DEFAULT 0, small bits(3) NULL, wide bits(65) NULL) CHUNK 2 x 2"),
+        "+OK\r\n");
+    const std::string wide = "1" + std::string(63U, '0') + "1";
+    (void)VersionOf(f.Run("SET BLOCK 1 1 IN packed aligned=200, small=b'101', wide=b'" + wide + "'"));
+    const std::string wide_bytes = "\x01" + std::string(7U, '\0') + "\x01";
+    const auto small = chunkdb::Protocol::Bulk("\x05");
+    const auto bulk = chunkdb::Protocol::Bulk(wide_bytes);
+    ExpectReply(f.Run("GET BLOCK 1 1 FROM packed"), "*3\r\n:200\r\n" + small + bulk);
+    ExpectReply(f.Run("GET BLOCK 1 1 FROM packed COLUMNS wide, small"), "*2\r\n" + bulk + small);
 }
 
 void TestPlanParameters() {
@@ -1272,7 +1290,7 @@ void TestSlotStatements() {
     expected += "\r\n$8\r\nrevision\r\n:" + std::to_string(world.durable_watermark);
     expected += "\r\n$13\r\nlag_revisions\r\n:" + std::to_string(world.durable_watermark - world.position.revision);
     expected += "\r\n$14\r\nretained_bytes\r\n:0\r\n$8\r\nattached\r\n#f\r\n$4\r\npeer\r\n_\r\n$11\r\nlast_ack_ms\r\n_\r\n$4\r\nlost\r\n#f\r\n";
-    expected += "$11\r\nlost_reason\r\n_\r\n$7\r\nfilters\r\n%6\r\n$4\r\narea\r\n_\r\n$5\r\nareas\r\n_\r\n$10\r\ncolumn_ids\r\n_\r\n$7\r\ncolumns\r\n_\r\n$9\r\nno_before\r\n#f\r\n$6\r\nchunks\r\n#f\r\n$5\r\nowner\r\n_\r\n";
+    expected += "$11\r\nlost_reason\r\n_\r\n$7\r\nfilters\r\n%7\r\n$4\r\narea\r\n_\r\n$5\r\nareas\r\n_\r\n$10\r\ncolumn_ids\r\n_\r\n$7\r\ncolumns\r\n_\r\n$9\r\nno_before\r\n#f\r\n$6\r\nchunks\r\n#f\r\n$8\r\nchannels\r\n_\r\n$5\r\nowner\r\n_\r\n";
     // A slot without partitions lists its one partition.
     expected += "$10\r\npartitions\r\n*1\r\n%5\r\n$9\r\npartition\r\n:0\r\n$5\r\nacked\r\n:" + std::to_string(world.position.revision);
     expected += "\r\n$8\r\nattached\r\n#f\r\n$4\r\npeer\r\n_\r\n$11\r\nlast_ack_ms\r\n_\r\n";
@@ -1423,6 +1441,7 @@ int main(int argc, char** argv) {
     TestParameters();
     TestErrors();
     TestBitStringTable();
+    TestPackedBlockReadValues();
     TestPlanParameters();
     TestPlanParametersBoundsTheirTotal();
     TestDistinctLargeMaximumParameters();

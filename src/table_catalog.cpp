@@ -25,6 +25,7 @@
 #include "feature_activation_records.hpp"
 #include "feed_slot_partitions.hpp"
 #include "feed_slots.hpp"
+#include "feed_protocol.hpp"
 #include "backup.hpp"
 #include "slot_watch.hpp"
 #include "snapshot_generation.hpp"
@@ -63,11 +64,6 @@ constexpr const char* kFenceNarrowing = "a column narrowing could not be ended";
 // How watches of a table that left service end.
 constexpr const char* kWatchFenced = "watched table is fenced; watch it again after RECOVER TABLE";
 constexpr const char* kWatchRecovered = "watched table was recovered; watch it again to resume";
-
-[[nodiscard]] std::string FencedMessage(std::string_view table, std::string_view reason) {
-    return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
-           "; run RECOVER TABLE " + std::string(table);
-}
 
 [[nodiscard]] std::string OptionMismatchMessage(const std::string& mismatches) {
     return "server option flags differ from the options tables store:" + mismatches +
@@ -454,11 +450,14 @@ std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& option
 std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& options, bool slot) {
     if (options.ack_timeout_ms) throw std::invalid_argument("ACK TIMEOUT requires a slot watch");
     if (options.replication && (slot || !options.areas.empty() || options.column_ids || options.no_before ||
-            options.chunks || !options.partitions.empty()))
+            options.chunks || !options.partitions.empty() || !options.channels.empty()))
         throw std::invalid_argument("WATCH REPLICATION takes only AFTER");
+    if (options.member) throw std::invalid_argument("MEMBER requires a slot watch");
     if (options.areas.size() > kMaxFeedAreas) throw std::invalid_argument("a watch takes at most 64 areas");
     for (const auto& area : options.areas)
         if (area.first.x > area.last.x || area.first.y > area.last.y) throw std::invalid_argument("feed area bounds are reversed");
+    auto channels = options.channels;
+    NormalizeFeedChannels(channels);
     std::lock_guard timer_control(feed_timer_control_mutex_);
     if (feed_timer_finished_.load(std::memory_order_acquire)) StopFeedLingerTimer();
     auto store = BeginExclusive();
@@ -509,7 +508,7 @@ std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& option
     if (feed_linger_.count() > 0 && !feed_linger_timer_.joinable()) StartFeedLingerTimer();
     SetReplicationCapture(*store, options.replication || feed_->has_replication_watchers());
     feed_->Resume(*store, !options.replication || feed_->has_ordinary_watchers());
-    auto subscription = feed_->Subscribe(weak_from_this(), options, slot);
+    auto subscription = feed_->Subscribe(weak_from_this(), options, std::move(channels), slot);
     ++feed_subscriptions_;
     store->feed_watchers_active_.store(true, std::memory_order_release);
     unused_feed.Dismiss();
@@ -595,9 +594,10 @@ void Table::StopFeed() {
 FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const FeedSlotFilters& given,
     std::optional<std::string> owner, bool owner_given, std::uint32_t partitions) {
     RequireValidFeedSlotName(name);
-    // A slot records its areas in one order, so equal sets compare equal.
+    // A slot records each area and channel set in one order.
     auto filters = given;
     SortFeedAreas(filters.areas);
+    NormalizeFeedChannels(filters.channels);
     if (filters.areas.size() > kMaxFeedAreas) throw std::invalid_argument("a slot takes at most 64 areas");
     if (owner) RequireValidFeedSlotOwner(*owner);
     if (partitions == 0U || partitions > kMaxFeedSlotPartitions) throw std::invalid_argument("PARTITIONS must be between 1 and 256");
@@ -742,17 +742,25 @@ void Table::DropFeedSlot(std::string_view name, bool if_exists) {
     if (store->access_mode_ != AccessMode::kReadWrite || store->allow_multiple_processes_)
         throw std::invalid_argument("feed slots require a single-process read-write table");
     store->ThrowIfDurabilityPoisoned();
-    const auto claimed = slot_claims_.find(std::string(name));
+    const std::string key(name);
     store->feed_slots_->Drop(name);
-    if (claimed != slot_claims_.end()) {
-        for (const auto& held : claimed->second)
-            if (auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
-        slot_claims_.erase(claimed);
-    }
+    InvalidateFeedSlotClaims(key);
     store->feed_slots_->Retain();
     if (!store->feed_slots_->active() && feed_subscriptions_ == 0U && feed_ && !RetainIdleFeed()) {
         feed_->End();
         feed_.reset();
+    }
+}
+
+void Table::InvalidateFeedSlotClaims(const std::string& name) {
+    if (const auto claimed = slot_claims_.find(name); claimed != slot_claims_.end()) {
+        for (const auto& held : claimed->second)
+            if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
+        slot_claims_.erase(claimed);
+    }
+    if (const auto group = slot_groups_.find(name); group != slot_groups_.end()) {
+        group->second->Invalidate();
+        slot_groups_.erase(group);
     }
 }
 
@@ -776,32 +784,39 @@ std::vector<FeedSlot> Table::ListFeedSlots(const Lease& lease, bool include_lost
     const auto& columns = lease.store().geometry().layout().schema().columns;
     for (auto& slot : slots) {
         slot.partition_holders.resize(FeedSlotPartitionCount(slot.partitions));
-        if (const auto claimed = slot_claims_.find(slot.name); claimed != slot_claims_.end()) {
-            auto latest_ack = FeedSlotClaim::kNoAck;
-            for (const auto& held : claimed->second) {
-                const auto claim = held.lock();
-                if (!claim || !claim->valid.load(std::memory_order_acquire) || claim->takeover_reserved) continue;
-                const auto ack = claim->last_ack.load(std::memory_order_acquire);
-                const auto holder = std::make_shared<const FeedSlotHolder>(FeedSlotHolder{
-                    .user = claim->user, .peer = claim->peer,
-                    .last_ack = ack == FeedSlotClaim::kNoAck ? std::nullopt :
-                        std::optional{std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ack))}});
-                if (!slot.attached) {
-                    slot.watch_user = claim->user;
-                    slot.peer = claim->peer;
-                } else {
-                    // A slot-level peer can name only a single connection.
-                    slot.watch_user.clear();
-                    slot.peer.clear();
-                }
-                slot.attached = true;
-                latest_ack = std::max(latest_ack, ack);
-                if (claim->partitions.empty()) std::fill(slot.partition_holders.begin(), slot.partition_holders.end(), holder);
-                else for (const auto partition : claim->partitions) slot.partition_holders.at(partition) = holder;
+        auto latest_ack = FeedSlotClaim::kNoAck;
+        const auto attach = [&](const FeedSlotClaim& claim) {
+            const auto ack = claim.last_ack.load(std::memory_order_acquire);
+            const auto holder = std::make_shared<const FeedSlotHolder>(FeedSlotHolder{
+                .user = claim.user, .peer = claim.peer,
+                .last_ack = ack == FeedSlotClaim::kNoAck ? std::nullopt :
+                    std::optional{std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ack))}});
+            if (!slot.attached) {
+                slot.watch_user = claim.user;
+                slot.peer = claim.peer;
+            } else {
+                // A slot-level peer can name only a single connection.
+                slot.watch_user.clear();
+                slot.peer.clear();
             }
-            if (latest_ack != FeedSlotClaim::kNoAck)
-                slot.last_ack = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(latest_ack));
+            slot.attached = true;
+            latest_ack = std::max(latest_ack, ack);
+            if (claim.partitions.empty()) std::fill(slot.partition_holders.begin(), slot.partition_holders.end(), holder);
+            else for (const auto partition : claim.partitions) slot.partition_holders.at(partition) = holder;
+        };
+        if (const auto group = slot_groups_.find(slot.name); group != slot_groups_.end()) {
+            for (const auto& claim : group->second->ReadyClaims()) {
+                attach(*claim);
+                if (auto* hook = lease.store().feed_slots_->hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedSlotTestHook::Point::kAfterMemberHolder, 0U);
+            }
+        } else if (const auto claimed = slot_claims_.find(slot.name); claimed != slot_claims_.end()) {
+            for (const auto& held : claimed->second)
+                if (const auto claim = held.lock(); claim && claim->valid.load(std::memory_order_acquire) &&
+                    !claim->takeover_reserved) attach(*claim);
         }
+        if (latest_ack != FeedSlotClaim::kNoAck)
+            slot.last_ack = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(latest_ack));
         if (!slot.filters.column_ids) continue;
         for (const auto id : *slot.filters.column_ids) {
             const auto at = std::find_if(columns.begin(), columns.end(), [&](const auto& column) { return column.id == id; });
@@ -848,6 +863,8 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     std::shared_ptr<FeedSlotClaim> old;
     std::shared_ptr<FeedSlotClaim> replacement;
     std::shared_ptr<SlotWatch> owner;
+    auto channels = options.channels;
+    NormalizeFeedChannels(channels);
     std::vector<std::uint16_t> partitions;
     const auto validate = [&](ChunkStore& store) {
         if (store.access_mode_ != AccessMode::kReadWrite || store.allow_multiple_processes_)
@@ -861,6 +878,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         auto areas = options.areas;
         SortFeedAreas(areas);
         if ((!areas.empty() && areas != slot.filters.areas) ||
+            (!channels.empty() && channels != slot.filters.channels) ||
             (options.column_ids && options.column_ids != slot.filters.column_ids) ||
             (options.no_before && !slot.filters.no_before) || (options.chunks && !slot.filters.chunks))
             throw FeedSlotFiltersError("feed slot filters differ from WATCH filters");
@@ -868,8 +886,8 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         partitions = NormalizeFeedSlotPartitions(options.partitions, FeedSlotPartitionCount(slot.partitions));
         return slot;
     };
-    // The watches holding a partition this one asks for. A claim that is
-    // gone or no longer valid holds nothing and leaves the list.
+    // The manual watches holding a partition this one asks for. The group
+    // coordinator arbitrates member claims. A stale claim leaves the list.
     const auto holders = [&](std::vector<std::weak_ptr<FeedSlotClaim>>& claims) {
         std::erase_if(claims, [](const auto& held) {
             const auto claim = held.lock();
@@ -886,11 +904,65 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         claim->partitions = partitions;
         return claim;
     };
+    if (options.member) {
+        RequireValidFeedSlotName(*options.member);
+        if (!options.ack_timeout_ms || takeover || options.after || !options.partitions.empty())
+            throw std::invalid_argument("MEMBER requires ACK TIMEOUT and disallows TAKEOVER, AFTER and PARTITION");
+        if (*options.ack_timeout_ms > INT32_MAX)
+            throw std::invalid_argument("member ACK TIMEOUT must be at most 2147483647 milliseconds");
+        std::shared_ptr<FeedSlotGroup> group;
+        std::shared_ptr<FeedSlotClaim> claim;
+        bool reserved = false;
+        ScopeExit abandon([&] {
+            if (!reserved) return;
+            group->Finish(claim, FeedSlotGroup::End::kAbandon, FeedSlotGroup::Clock::now());
+            if (options.notify) options.notify();
+        });
+        {
+            auto store = BeginExclusive();
+            if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+            ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
+            const auto slot = validate(*store);
+            if (slot.partitions.empty()) throw std::invalid_argument("MEMBER requires a partitioned slot");
+            if (const auto claims = slot_claims_.find(std::string(name));
+                claims != slot_claims_.end() && !holders(claims->second).empty())
+                throw FeedSlotBusyError("feed slot already has a manual watch");
+            if (const auto found = slot_groups_.find(name); found != slot_groups_.end()) group = found->second;
+            else {
+                if (auto* hook = store->feed_slots_->hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedSlotTestHook::Point::kBeforeMemberGroupCreate, 0U);
+                group = std::make_shared<FeedSlotGroup>(FeedSlotPartitionCount(slot.partitions));
+                slot_groups_.emplace(name, group);
+            }
+            claim = make_claim(*store);
+            claim->group = group;
+            claim->member = *options.member;
+            if (!slot_member_incarnation_) slot_member_incarnation_ = NewStoreId();
+            if (next_slot_member_generation_ == 0U) throw std::length_error("slot member generations exhausted");
+            claim->generation = StoreIdHex(*slot_member_incarnation_) + "-" + std::to_string(next_slot_member_generation_++);
+            group->Reserve(claim, *options.ack_timeout_ms, authorize_owner, !slot.owner);
+            reserved = true;
+        }
+        // The old generations need both table admission and I/O to finish.
+        // Neither is held while we wait for them.
+        if (options.notify) options.notify();
+        group->Await(claim);
+        auto slot = ReadClaimedMemberSlot(claim);
+        abandon.Dismiss();
+        return {std::move(slot), std::move(claim)};
+    }
     {
         auto store = BeginExclusive();
         if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
         ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
         auto slot = validate(*store);
+        if (!slot.partitions.empty()) {
+            if (const auto group = slot_groups_.find(name); group != slot_groups_.end()) {
+                if (group->second->Refresh(FeedSlotGroup::Clock::now()))
+                    throw FeedSlotBusyError("feed slot has a member group", "group_active");
+                slot_groups_.erase(group);
+            }
+        }
         auto& claims = slot_claims_[std::string(name)];
         const auto held = holders(claims);
         if (std::any_of(held.begin(), held.end(), [](const auto& claim) {
@@ -910,7 +982,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         {
             std::lock_guard lock(old->owner_mutex);
             owner = old->owner.lock();
-            if (!owner || !owner->io_ready_.load(std::memory_order_acquire))
+            if (!owner || !owner->takeover_ready_.load(std::memory_order_acquire))
                 throw FeedSlotBusyError("feed slot owner is attaching or returning", "takeover_pending");
             if (auto* hook = owner->hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeTakeoverReservation, 0U);
@@ -936,9 +1008,9 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     std::uint64_t acknowledged;
     { std::lock_guard lock(owner->mutex_); acknowledged = owner->acknowledged_; }
     StageClaimedFeedSlotAck(old, {store_id_, acknowledged});
-    if (ReadClaimedFeedSlot(old).durable_watermark < acknowledged) SyncClaimedFeedSlot(old);
+    if (ReadClaimedFeedSlotStatus(old).durable_watermark < acknowledged) SyncClaimedFeedSlot(old);
     FlushClaimedFeedSlotAcks(old, true);
-    if (ReadClaimedFeedSlot(old).position.revision < acknowledged)
+    if (ReadClaimedFeedSlotStatus(old).position.revision < acknowledged)
         throw std::logic_error("takeover did not persist the accepted ACK");
     auto store = BeginExclusive();
     if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
@@ -963,11 +1035,21 @@ std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>
     return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
 
-FeedSlot Table::ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
+FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    const auto slot = lease->store().feed_slots_->Get(claim->name);
+    return lease->store().feed_slots_->GetStatus(claim->name, claim->partitions);
+}
+
+FeedSlot Table::ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
+    auto lease = Acquire();
+    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    auto& slots = *lease->store().feed_slots_;
+    if (auto* hook = slots.hook_.load(std::memory_order_acquire))
+        hook->Run(FeedSlotTestHook::Point::kAfterMemberClaim, 0U);
+    const auto slot = slots.Get(claim->name);
     if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
         slot.schema_filter_lost ? "schema_filter" : "retention_limit");
     return FeedSlotPartitionView(slot, claim->partitions);
@@ -978,9 +1060,7 @@ void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& store = lease->store();
-    const auto slot = store.feed_slots_->Get(claim->name);
-    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
+    (void)store.feed_slots_->GetStatus(claim->name);
     store.feed_slots_->Sync(feed_->CompletedWatermark());
 }
 
@@ -988,9 +1068,7 @@ FeedArchiveReader Table::ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotCl
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    const auto slot = lease->store().feed_slots_->Get(claim->name);
-    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
+    (void)lease->store().feed_slots_->GetStatus(claim->name);
     return lease->store().feed_slots_->ReaderCompletedPrefix(claim->name, after);
 }
 
@@ -1001,14 +1079,25 @@ void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim,
     lease->store().feed_slots_->StageAck(claim->name, position, claim->partitions);
 }
 
+void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written) {
+    auto lease = Acquire();
+    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    auto& slots = *lease->store().feed_slots_;
+    if (slots.PersistMemberAck(claim->name, position, claim->partitions)) {
+        // The records already cover this ACK. A later archive-cleanup
+        // exception must not be reported as a failed ACK to the group.
+        written = position.revision;
+        slots.Retain();
+    }
+}
+
 void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& slots = *lease->store().feed_slots_;
-    const auto slot = slots.Get(claim->name);
-    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
+    (void)slots.GetStatus(claim->name);
     if (slots.FlushAcks(force)) slots.Retain();
 }
 
@@ -1276,6 +1365,10 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
         else if (!feed_->attached()) feed_->Resume(*store, feed_->has_ordinary_watchers() || !feed_->capturing_replication());
         if (store && check_feed_error) feed_->RethrowError();
     }
+    if (!store) {
+        for (const auto& item : slot_groups_) item.second->Invalidate();
+        slot_groups_.clear();
+    }
     if (store) {
         store->feed_slots_->UseAckState(slot_ack_state_);
         store->feed_watchers_active_.store(feed_subscriptions_ != 0U || RetainIdleFeed(), std::memory_order_release);
@@ -1351,15 +1444,25 @@ TableCatalog::TableCatalog(CatalogConfig config)
             ThrowUnconvertedDataDir(config_.data_dir, *entry);
         }
     }
-    process_lock_ = AcquireWriterLock(
+    const bool shared_writer = writable && config_.allow_multiple_processes;
+    if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
 
-    if (!process_lock_ && TableSwapPending(config_.data_dir))
-        throw std::runtime_error("pending swap recovery requires the exclusive writer lock: " +
-            (config_.data_dir / kTableSwapPendingFileName).string());
-    if (config_.allow_multiple_processes && std::filesystem::exists(config_.data_dir / kMigrationPendingFileName))
-        throw MigrationRecoveryRequiredError("pending migration recovery requires the exclusive writer lock");
+    const auto require_recovery_lock = [&] {
+        if (!process_lock_ && TableSwapPending(config_.data_dir))
+            throw std::runtime_error("pending swap recovery requires the exclusive writer lock: " +
+                (config_.data_dir / kTableSwapPendingFileName).string());
+        if (config_.allow_multiple_processes && std::filesystem::exists(config_.data_dir / kMigrationPendingFileName))
+            throw MigrationRecoveryRequiredError("pending migration recovery requires the exclusive writer lock");
+    };
+    require_recovery_lock();
     OpenDataDirManifest();
+    if (shared_writer) {
+        // First open can need a temporary exclusive lock to publish the
+        // manifest. Now exclude exclusive writers for the catalog lifetime.
+        shared_process_lock_ = std::make_unique<ProcessLock>(config_.data_dir, ProcessLock::Mode::kShared);
+        require_recovery_lock();
+    }
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
         throw std::runtime_error("pending feature activation requires the exclusive writer lock");
@@ -1439,6 +1542,7 @@ TableCatalog::~TableCatalog() {
         table->EndExclusive(nullptr, options);
     }
     process_lock_.reset();
+    shared_process_lock_.reset();
 }
 
 std::filesystem::path TableCatalog::TablesDir() const {
@@ -1542,6 +1646,8 @@ void TableCatalog::RecordNameFloor(const std::filesystem::path& dir, bool* uncer
 }
 
 void TableCatalog::RemoveInterruptedOperations(std::string_view table) {
+    // Without exclusive ownership, another process may still be using staging.
+    if (!process_lock_) return;
     // Operation directories are named `<table>.<suffix>`; table names hold no dot.
     const std::string prefix = table.empty() ? std::string{} : std::string(table) + ".";
     for (const auto& dir : {StagingDir(), DroppedDir()}) {
@@ -1574,9 +1680,7 @@ void TableCatalog::RemoveInterruptedOperations(std::string_view table) {
         }
     }
     // Backups belong to no table, so recovering one table leaves their staging.
-    // Without the writer lock another process may be running a backup of
-    // this data directory, so its staging waits for a single-process start.
-    if (!table.empty() || process_lock_ == nullptr) return;
+    if (!table.empty()) return;
     const auto manifest = ReadDataDirManifest(config_.data_dir);
     if (!manifest) throw std::runtime_error("backup staging catalog manifest disappeared");
     RemoveOrphanedBackupStaging(config_.data_dir, manifest->data_dir_id);
@@ -1838,6 +1942,11 @@ std::vector<CatalogTableView> TableCatalog::CatalogTables(std::span<const std::s
 std::size_t TableCatalog::TableCount() const {
     std::shared_lock lock(tables_mutex_);
     return tables_.size();
+}
+
+std::string TableCatalog::FencedMessage(std::string_view table, std::string_view reason) {
+    return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
+           "; run RECOVER TABLE " + std::string(table);
 }
 
 std::shared_ptr<Table> TableCatalog::Require(std::string_view name) const {

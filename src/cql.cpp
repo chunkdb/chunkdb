@@ -626,6 +626,13 @@ class Parser {
         if (enclosed) ExpectToken(TokenKind::kClose, ")");
         return columns;
     }
+    [[nodiscard]] std::string FeedChannel() {
+        const Token& channel = Peek();
+        if (channel.kind != TokenKind::kText) Fail(channel.column, "expected a quoted channel name, got " + Quote(channel));
+        if (!IsValidFeedChannel(channel.text))
+            Fail(channel.column, "channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
+        return Take().text;
+    }
     template<class Filters>
     bool FeedFilter(Filters& filters) {
         const auto column = Peek().column;
@@ -648,6 +655,12 @@ class Parser {
         } else if (Accept("chunks")) {
             if (filters.chunks) Fail(column, "CHUNKS is given twice");
             filters.chunks = true;
+        } else if (Accept("channel")) {
+            if (!filters.channels.empty()) Fail(column, "CHANNEL is given twice");
+            do {
+                if (filters.channels.size() == kMaxFeedChannels) Fail(Peek().column, "a watch or slot takes at most 64 channels");
+                filters.channels.push_back(FeedChannel());
+            } while (AcceptToken(TokenKind::kComma));
         } else return false;
         return true;
     }
@@ -754,11 +767,7 @@ class Parser {
     [[nodiscard]] std::shared_ptr<const Publish> PublishClause() {
         if (!Accept("publish")) return nullptr;
         auto publish = std::make_shared<Publish>();
-        const Token& channel = Peek();
-        if (channel.kind != TokenKind::kText) Fail(channel.column, "expected a quoted channel name, got " + Quote(channel));
-        if (!IsValidFeedChannel(channel.text))
-            Fail(channel.column, "channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
-        publish->channel = Take().text;
+        publish->channel = FeedChannel();
         const std::size_t column = Peek().column;
         publish->payload = Value(true);
         const auto* text = std::get_if<Text>(&publish->payload);
@@ -1638,7 +1647,16 @@ class Parser {
             return Rollback{};
         }
         if (Accept("unwatch")) return Unwatch{};
-        if (Accept("ack")) return Ack{.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max())};
+        if (Accept("ack")) {
+            Ack ack{.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max())};
+            if (Accept("generation")) {
+                const auto& token = Peek();
+                if (token.kind != TokenKind::kText || token.text.empty())
+                    Fail(token.column, "expected a nonempty quoted ACK generation");
+                ack.generation = Take().text;
+            }
+            return ack;
+        }
         if (Accept("watch")) {
             Watch watch;
             // CATALOG is a keyword here: a table named catalog cannot be watched.
@@ -1666,6 +1684,9 @@ class Parser {
                 } else if (Accept("takeover")) {
                     if (watch.takeover) Fail(column, "TAKEOVER is given twice");
                     watch.takeover = true;
+                } else if (Accept("member")) {
+                    if (watch.member) Fail(column, "MEMBER is given twice");
+                    watch.member = SlotName();
                 } else if (Accept("partition")) {
                     if (!watch.partitions.empty()) Fail(column, "PARTITION is given twice");
                     do {
@@ -1686,11 +1707,16 @@ class Parser {
                 } else break;
             }
             if (watch.replication && (watch.slot || !watch.areas.empty() || watch.columns || watch.no_before ||
-                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty()))
+                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty() ||
+                    !watch.channels.empty() || watch.member))
                 Fail(1, "WATCH REPLICATION takes only AFTER");
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
             if (watch.takeover && !watch.slot) Fail(1, "TAKEOVER requires SLOT");
             if (!watch.partitions.empty() && !watch.slot) Fail(1, "PARTITION requires SLOT");
+            if (watch.member && (!watch.slot || !watch.ack_timeout_ms))
+                Fail(1, "MEMBER requires SLOT and ACK TIMEOUT");
+            if (watch.member && (watch.takeover || watch.after || !watch.partitions.empty()))
+                Fail(1, "MEMBER cannot be combined with TAKEOVER, AFTER or PARTITION");
             return watch;
         }
         if (Accept("scan")) {

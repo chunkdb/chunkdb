@@ -28,14 +28,13 @@ On Linux and macOS, `--backup-dir` itself, every existing directory below it and
 Such a directory is refused, not changed; directories above `--backup-dir` are not checked.
 The configured backup and data directories themselves may use symbolic links, Windows directory junctions or extended-length (`\\?\`) paths.
 
-Writes continue during copying.
-Each table has its own cut, a revision through which all its committed changes are included.
-Transactions are included whole, but table cuts need not share one instant.
-Tables created after capture or dropped before capture completes can be omitted.
+The backup records a revision for each captured table. In a multi-table backup those revisions represent one cut of the catalog's table data, with each committed transaction included whole.
+For a multi-table backup, the server pauses table admission to capture the revisions. Ordinary writes can continue while it links and copies the files.
+Tables created after capture are outside the backup.
 
 ### Download a backup
 
-Run `BACKUP STREAM` on a connection whose client implements the [stream reply](PROTOCOL.md#backup-stream). It sends the full catalog and uses the same per-table cuts and inventory as BACKUP TO.
+Run `BACKUP STREAM` on a connection whose client implements the [stream reply](PROTOCOL.md#backup-stream). It sends the full catalog using the same common-cut rules and inventory as BACKUP TO.
 Write the nonempty bulk payloads in order to a private file, validate the container, and only publish the file after receiving the empty terminator. Protect the file as you would a directory backup.
 
 ```sh
@@ -234,6 +233,7 @@ The server logs a warning for anything it cannot remove.
 - RESTORE TABLE `TABLE_EXISTS`: restore under another name with AS.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
 - `chunkdb_restore --area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
+- RESTORE TABLE `INVALID_ARGUMENT` for a missing backup names the backup. Check its name relative to `--backup-dir`.
 
 Stopping the server aborts unfinished backups. BACKUP TO continues after a client disconnect.
 See [Server statements](reference/SERVER.md), [Storage format](STORAGE_FORMAT.md), and [Durability](DURABILITY_CONTRACT.md).

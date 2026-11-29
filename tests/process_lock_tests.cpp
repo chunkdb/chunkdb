@@ -6,18 +6,26 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
+#include "../src/shared_file_input.hpp"
 #include "test_utils.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <csignal>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -66,12 +74,10 @@ std::filesystem::path WriterMetaPath(const std::filesystem::path& data_dir) {
     return LockDir(data_dir) / "writer.meta";
 }
 
-std::unordered_map<std::string, std::string> ReadKvFile(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        throw std::runtime_error("failed to open metadata file: " + path.string());
-    }
-
+std::optional<std::unordered_map<std::string, std::string>> ReadKvFile(const std::filesystem::path& path) try {
+    // Allow the heartbeat to replace the name while this handle reads it.
+    chunkdb::SharedFileInput in(path);
+    in.exceptions(std::ios::badbit);
     std::unordered_map<std::string, std::string> map;
     std::string line;
     while (std::getline(in, line)) {
@@ -85,6 +91,15 @@ std::unordered_map<std::string, std::string> ReadKvFile(const std::filesystem::p
         map.emplace(line.substr(0, eq), line.substr(eq + 1));
     }
     return map;
+} catch (const std::system_error& error) {
+    if (error.code() == std::errc::no_such_file_or_directory) return std::nullopt;
+#ifdef _WIN32
+    if (error.code().category() == std::system_category() &&
+        (error.code().value() == ERROR_FILE_NOT_FOUND || error.code().value() == ERROR_PATH_NOT_FOUND ||
+         error.code().value() == ERROR_SHARING_VIOLATION || error.code().value() == ERROR_DELETE_PENDING))
+        return std::nullopt;
+#endif
+    throw;
 }
 
 std::unordered_map<std::string, std::string> WaitReadMeta(
@@ -94,13 +109,9 @@ std::unordered_map<std::string, std::string> WaitReadMeta(
     const auto meta_path = WriterMetaPath(data_dir);
 
     while (Clock::now() < deadline) {
-        std::error_code ec;
-        if (std::filesystem::exists(meta_path, ec) && !ec) {
-            const auto map = ReadKvFile(meta_path);
-            if (!map.empty() && map.contains("session_id") && map.contains("pid") && map.contains("heartbeat_ms")) {
-                return map;
-            }
-        }
+        auto map = ReadKvFile(meta_path);
+        if (map && map->contains("session_id") && map->contains("pid") && map->contains("heartbeat_ms"))
+            return std::move(*map);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
@@ -351,14 +362,10 @@ void TestHeartbeatDoesNotConsumeAtomicWriteFailpoints() {
     std::string last_seen = heartbeat_before;
     while (advanced < 2 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        std::unordered_map<std::string, std::string> meta;
-        try {
-            meta = ReadKvFile(WriterMetaPath(data_dir));
-        } catch (const std::exception&) {
-            continue;  // mid-replace; retry
-        }
-        const auto it = meta.find("heartbeat_ms");
-        if (it != meta.end() && it->second != last_seen) {
+        const auto meta = ReadKvFile(WriterMetaPath(data_dir));
+        if (!meta) continue;
+        const auto it = meta->find("heartbeat_ms");
+        if (it != meta->end() && it->second != last_seen) {
             last_seen = it->second;
             ++advanced;
         }

@@ -1486,8 +1486,12 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     try { const auto report = chunkdb::server_bench::Run(args); result = report; if (takeover) assert(report.results.front().ownership_cycles == 1U && report.results.front().completed_requests == 2U);
           else assert(report.results.front().watch_bytes >= 5U); }
     catch (const std::runtime_error& error) { failed = true; failure = error.what(); }
-    peer.get(); assert(failed == run_fails);
-    if (!expected_error.empty()) assert(failure.find(expected_error) != std::string::npos);
+    peer.get();
+    assert(failed == run_fails);
+    assert(run_fails == !expected_error.empty());
+    if (run_fails && failure.find(expected_error) == std::string::npos) {
+        throw std::runtime_error("scripted watch expected '" + expected_error + "', got '" + failure + "'");
+    }
     return result;
 }
 
@@ -1558,33 +1562,40 @@ void TestCompatibleWatchReplies() {
     TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=slot_takeover replaced\n", "", "line terminator");
     TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=slot_takeover reason=slot_takeover replaced\r\n", "", "error fields");
     TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=slot_takeover future=bad% replaced\r\n", "", "error fields");
-    TestScriptedWatch(map, false, true, true, ">3\r\n+progress\r\n$32\r\n" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, ">3\r\n$8\r\nprogress\r\n+" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, "", ">3\r\n+progress\r\n$32\r\n" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, "", ">3\r\n$8\r\nprogress\r\n+" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=other replaced\r\n");
-    TestScriptedWatch(map, false, true, true, ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n");
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + std::string(32, 'b') + "\r\n$8\r\nrevision\r\n:0\r\n", false, true, true);
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n", false, true, true);
+    for (const auto& push : {">3\r\n+progress\r\n$32\r\n" + epoch + "\r\n:0\r\n",
+                            ">3\r\n$8\r\nprogress\r\n+" + epoch + "\r\n:0\r\n"}) {
+        TestScriptedWatch(map, false, true, true, push, "", "unexpected idle takeover terminal event");
+        TestScriptedWatch(map, false, true, true, "", push, "takeover cleanup received an unexpected event");
+    }
+    TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=other replaced\r\n", "", "error fields");
+    TestScriptedWatch(map, false, true, true, ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n", "", "truncated a reply aggregate");
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + std::string(32, 'b') + "\r\n$8\r\nrevision\r\n:0\r\n",
+        false, true, true, "", "", "changed the slot frontier");
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n",
+        false, true, true, "", "", "changed the slot frontier");
     TestScriptedWatch(map + ">4\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:0\r\n(184467440737095516160000\r\n", false, false);
     TestScriptedWatch(map + ">2\r\n$7\r\nunknown\r\n%1\r\n$6\r\nfuture\r\n*2\r\n"
         "(184467440737095516160000\r\n*-1\r\n", false, false);
     TestScriptedWatch("%3\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551615\r\n"
         "$7\r\nunknown\r\n*2\r\n*-1\r\n$-1\r\n", false, false);
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n", true, true);
-    TestScriptedWatch("*1048577\r\n", true, true);
-    TestScriptedWatch("$67108865\r\n", true, true);
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch.substr(0, 16), true, true);
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n",
+        true, true, false, "", "", "invalid unsigned reply value");
+    TestScriptedWatch("*1048577\r\n", true, true, false, "", "", "reply item count exceeds limit");
+    TestScriptedWatch("$67108865\r\n", true, true, false, "", "", "reply bulk exceeds limit");
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch.substr(0, 16),
+        true, true, false, "", "", "recv while reading exact bytes");
     std::string deep;
     for (std::size_t i = 0; i < 66U; ++i) deep += "*1\r\n";
-    TestScriptedWatch(deep + "_\r\n", true, true);
-    TestScriptedWatch("+OK " + epoch + " 0\n", true, true);
-    TestScriptedWatch("+OK " + epoch + " -1\r\n", true, true);
-    TestScriptedWatch("+OK " + epoch + " 0 trailing\r\n", true, true);
-    TestScriptedWatch("%1\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n", true, true);
-    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + std::string(32, 'b') + "\r\n:1\r\n", false, true);
-    TestScriptedWatch(map + "-ERR KILLED reason=unexpected wrong terminal\r\n", false, true);
-    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:-1\r\n", false, true);
+    TestScriptedWatch(deep + "_\r\n", true, true, false, "", "", "reply nesting exceeds limit");
+    TestScriptedWatch("+OK " + epoch + " 0\n", true, true, false, "", "", "invalid reply line terminator");
+    TestScriptedWatch("+OK " + epoch + " -1\r\n", true, true, false, "", "", "invalid unsigned reply value");
+    TestScriptedWatch("+OK " + epoch + " 0 trailing\r\n", true, true, false, "", "", "invalid legacy WATCH start");
+    TestScriptedWatch("%1\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n", true, true, false, "", "", "missing reply field revision");
+    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + std::string(32, 'b') + "\r\n:1\r\n",
+        false, true, false, "", "", "watch epoch changed");
+    TestScriptedWatch(map + "-ERR KILLED reason=unexpected wrong terminal\r\n", false, true, false, "", "", "reason=unexpected wrong terminal");
+    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:-1\r\n",
+        false, true, false, "", "", "invalid unsigned reply value");
 }
 
 int main(int argc, char** argv) {
