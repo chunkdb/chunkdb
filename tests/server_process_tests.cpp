@@ -2,17 +2,20 @@
 // such as the default action of SIGPIPE when a peer resets a connection.
 // Usage: chunkdb_server_process_test <chunkdb_server>
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -98,6 +101,7 @@ void SendAll(int fd, const std::string& data) {
     std::size_t sent = 0;
     while (sent < data.size()) {
         const ssize_t n = send(fd, data.data() + sent, data.size() - sent, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             return;  // the server may already have closed: what the caller tests
         }
@@ -105,9 +109,11 @@ void SendAll(int fd, const std::string& data) {
     }
 }
 
+constexpr std::string_view kHelloMapHeader = "%15\r\n";
+
 // Consume one complete HELLO map, including future nested values.
 std::size_t HelloReplySize(const std::string& all) {
-    assert(all.rfind("%15\r\n", 0) == 0);
+    assert(all.starts_with(kHelloMapHeader));
     std::size_t cursor = 0;
     const auto consume = [&](auto&& self) -> void {
         const auto line_end = all.find("\r\n", cursor);
@@ -131,21 +137,32 @@ std::size_t HelloReplySize(const std::string& all) {
 // The reply to one statement on a fresh connection: the client sends HELLO 3
 // and the statement, then closes its side, and the server closes after
 // answering.
-std::string Command(int port, const std::string& line, std::string* hello = nullptr) {
+std::string Command(int port, const std::string& line, std::string* hello = nullptr,
+                    const std::source_location& caller = std::source_location::current()) {
     const int fd = Connect(port);
     assert(fd >= 0);
     SendAll(fd, "HELLO 3\r\n" + line + "\r\n");
     assert(shutdown(fd, SHUT_WR) == 0);
     std::string all;
     char buffer[4096];
+    int receive_error = 0;
     for (;;) {
         const ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
-        if (n <= 0) {
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            receive_error = errno;
             break;
         }
         all.append(buffer, static_cast<std::size_t>(n));
     }
     close(fd);
+    if (!all.starts_with(kHelloMapHeader)) {
+        const auto header_bytes = std::min({all.size(), all.find("\r\n"), std::size_t{160U}});
+        std::fprintf(stderr, "%s:%u: %s on port %d: received %zu bytes before %s; first line: %.*s\n",
+            caller.file_name(), static_cast<unsigned>(caller.line()), line.c_str(), port, all.size(),
+            receive_error == 0 ? "EOF" : std::strerror(receive_error), static_cast<int>(header_bytes), all.data());
+    }
     const auto hello_size = HelloReplySize(all);
     if (hello != nullptr) *hello = all.substr(0U, hello_size);
     return all.substr(hello_size);

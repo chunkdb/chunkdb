@@ -9,10 +9,12 @@ Restore a consistent [backup](BACKUP.md) when you have one; rebuild the clock wh
 ## Docker
 
 These commands use the container and volume from [Quick start](QUICK_START.md).
+The rebuild container uses the stopped server's hostname so it can acquire the writer lock for that volume.
 
 ```sh
 docker stop chunkdb-quickstart
-docker run --rm --entrypoint chunkdb_admin \
+server_hostname=$(docker inspect --format '{{.Config.Hostname}}' chunkdb-quickstart)
+docker run --rm --hostname "$server_hostname" --entrypoint chunkdb_admin \
   -v chunkdb-quickstart-data:/var/lib/chunkdb ghcr.io/chunkdb/chunkdb:2 \
   --data-dir /var/lib/chunkdb/data rebuild-version-clock
 docker start chunkdb-quickstart

@@ -91,6 +91,7 @@ healthy
 ```
 
 Removing a container retains the named volume; deleting the volume deletes the database and its backups.
+When recreating a container on the same Docker host with the same volume, get its hostname with `docker inspect --format '{{.Config.Hostname}}' chunkdb` before removing it and pass that value to `docker run --hostname`.
 Keep the loopback binding for local use.
 For TLS, mount certificate/key files and use a chunks:// listen URI; see [Server flags](SERVER_FLAGS.md).
 

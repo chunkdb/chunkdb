@@ -331,6 +331,9 @@ void FixtureChangesOnlyEnvironment(const fs::path& source) {
     assert(QuickStartCode(fixture, "start").find("127.0.0.1::4242") != std::string::npos);
     assert(QuickStartCode(fixture, "start").find("chunkdb-page-0123456789ab-data") != std::string::npos);
     assert(QuickStartCode(fixture, "start").find("chunkdb:local-check") != std::string::npos);
+    const auto reset = QuickStartCode(fixture, "reset");
+    assert(reset.find("docker inspect --format '{{.Config.Hostname}}' chunkdb-page-0123456789ab") != std::string::npos);
+    assert(reset.find("--hostname \"$server_hostname\" --entrypoint chunkdb_admin") != std::string::npos);
     assert(QuickStartBlock(fixture, "login").rfind("set -eu\n", 0) == 0);
     assert(QuickStartBlock(fixture, "login").find("printf 'PING\\nexit\\n' | chunk-cli --uri \"$CHUNKDB_URI\" shell") !=
            std::string::npos);
