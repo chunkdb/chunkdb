@@ -83,6 +83,12 @@ Each store directory is checked and cleaned independently. The outer workspace i
 
 Large-world repeats close their stores before cleanup, after the measured work. In `sparse-writes`, `--close-store` includes the close time in the report.
 
+For `chunkdb_large_world_bench --scenario sparse-writes`, `--system-stats` prints one `sparse_system` line per repeat and phase to stderr. Match `phase=warmup` and `phase=write` by `run` to the same stdout row. The diagnostics use the process, host, sampler and engine counters described above, plus eviction probe, recency skip, candidate refill and no-progress deltas. Store open, close and workspace cleanup are outside both windows.
+
+On Linux, every writer samples itself at the boundaries of its own write loop. `writer_cpu_s`, `writer_runqueue_s`, `writer_off_cpu_s` and `writer_blkio_s` sum the writers counted in `writers_measured`. Off-CPU time here is elapsed thread time less on-CPU and runnable delay. Block I/O delay can overlap off-CPU time. Check `kernel.sched_schedstats` for runnable delay and `threads_delayacct_start` for block I/O delay. A zero delay with its accounting disabled carries no evidence about that delay. The inherited `threads_*` totals cover threads present at both process snapshots. On other platforms use the available process and engine counters.
+
+The sampler and writer boundary reads add overhead to an instrumented run. Keep uninstrumented repeats for the throughput record. See the [writer scaling investigation](../docs/releases/PERFORMANCE_HISTORY.md#writer-scaling-investigation-326) for commands and interpretation.
+
 Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
 
 `chunkdb_compression_bench` accepts raw states up to 64 MiB and at most 8,388,608 iterations. The iteration limit bounds both latency sample buffers to 128 MiB together.

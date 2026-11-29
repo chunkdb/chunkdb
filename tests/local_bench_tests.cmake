@@ -43,11 +43,45 @@ set(large "${fixture}/large")
 file(MAKE_DIRECTORY "${large}/run-1-t1")
 file(WRITE "${large}/run-1-t1/other.txt" "run contents\n")
 file(WRITE "${large}/chunkdb-sync-probe.tmp" "probe contents\n")
-execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1
+execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1 --output csv
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
 if(NOT status STREQUAL "0")
     message(FATAL_ERROR "chunkdb_large_world_bench failed (${status}): ${error}\n${output}")
 endif()
+if(error MATCHES "sparse_system ")
+    message(FATAL_ERROR "Large-world system stats must be opt-in")
+endif()
+string(REGEX MATCH "^[^\n]+" csv_header "${output}")
+
+execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 2
+    --threads 2 --repeats 2 --output csv --system-stats
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+string(REGEX MATCH "^[^\n]+" stats_csv_header "${output}")
+string(REGEX MATCHALL "\n[12],2,16,2,relaxed," stats_csv_rows "${output}")
+list(LENGTH stats_csv_rows count)
+if(NOT status STREQUAL "0" OR NOT stats_csv_header STREQUAL csv_header
+   OR NOT count EQUAL 2 OR output MATCHES "sparse_system ")
+    message(FATAL_ERROR "Large-world system stats changed CSV output (${status}): ${error}\n${output}")
+endif()
+foreach(run RANGE 1 2)
+    if(NOT error MATCHES "sparse_system run=${run} phase=warmup [^\n]*engine_version_clock_extensions=1 [^\n]*eviction_probes=0 "
+       OR NOT error MATCHES "sparse_system run=${run} phase=write [^\n]*engine_version_clock_extensions=0 [^\n]*eviction_probes=[1-9][0-9]* ")
+        message(FATAL_ERROR "Expected separate warm-up and measured counter deltas for repeat ${run}: ${error}")
+    endif()
+    if(EXISTS "/proc/thread-self/schedstat" AND EXISTS "/proc/thread-self/stat")
+        if(NOT error MATCHES "sparse_system run=${run} phase=warmup [^\n]*writers_measured=1 writer_cpu_s="
+           OR NOT error MATCHES "sparse_system run=${run} phase=write [^\n]*writers_measured=2 writer_cpu_s=")
+            message(FATAL_ERROR "Expected all writer threads to be sampled in repeat ${run}: ${error}")
+        endif()
+    endif()
+endforeach()
+
+execute_process(COMMAND "${LARGE_BENCH}" --scenario flush --system-stats
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "--system-stats requires the sparse-writes scenario")
+    message(FATAL_ERROR "Expected --system-stats to reject other large-world scenarios (${status}): ${error}")
+endif()
+
 file(READ "${large}/run-1-t1/other.txt" run_contents)
 file(READ "${large}/chunkdb-sync-probe.tmp" probe_contents)
 file(GLOB large_contents RELATIVE "${large}" "${large}/*")

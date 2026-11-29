@@ -39,6 +39,9 @@ struct SystemSample {
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
     const SystemSample& start, const SystemSample& end);
 
+// A worker that exits before the final process snapshot can sample itself.
+[[nodiscard]] std::optional<SystemSample::Thread> ReadCurrentThreadTiming();
+
 class SystemSamplerGaps {
   public:
     explicit SystemSamplerGaps(std::chrono::steady_clock::time_point start) : last_(start) {}

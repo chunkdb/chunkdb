@@ -26,7 +26,7 @@
 // The store configuration is pinned (geometry, checkpoint thresholds, group
 // commit, background maintenance) so that runs on different hosts and dates
 // stay comparable; only `--cache`, `--chunks`, `--threads` and `--durability`
-// are variable.
+// change the sparse-write workload.
 //
 // A second scenario (`--scenario chunkscan`) measures full `CHUNKSCAN`
 // enumeration of a large world, once against a cold cache and once against a
@@ -57,6 +57,7 @@
 #include "bench_data_dir.hpp"
 #include "bench_statistics.hpp"
 #include "bench_workers.hpp"
+#include "server_bench_system.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +73,8 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -291,6 +294,7 @@ struct Args {
     bool csv = false;
     bool close_store = false;
     bool keep_data = false;
+    bool system_stats = false;
     chunkdb::LogLevel log_level = chunkdb::LogLevel::kWarn;
 };
 
@@ -322,6 +326,7 @@ constexpr char kUsage[] =
     "  --durability M   relaxed | fsync-wal | fsync-checkpoint (default relaxed)\n"
     "  --output MODE    human | csv (default human)\n"
     "  --close-store    report the store close time for sparse-writes\n"
+    "  --system-stats   report warm-up and measured sparse-writes counters on stderr\n"
     "  --log-level M    info | warn | error (default warn; store logs go to stdout)\n"
     "  --keep-data      do not delete the data directories afterwards\n";
 
@@ -408,6 +413,8 @@ Args ParseArgs(int argc, char** argv) {
             args.close_store = true;
         } else if (arg == "--keep-data") {
             args.keep_data = true;
+        } else if (arg == "--system-stats") {
+            args.system_stats = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << kUsage;
             std::exit(0);
@@ -416,6 +423,9 @@ Args ParseArgs(int argc, char** argv) {
         }
     }
 
+    if (args.system_stats && args.scenario != Scenario::kSparseWrites) {
+        throw std::invalid_argument("--system-stats requires the sparse-writes scenario");
+    }
     return args;
 }
 
@@ -479,6 +489,65 @@ struct RepeatResult {
     std::uint64_t cache_charge_after_bytes = 0U;
 };
 
+struct WriterTiming {
+    bool sampled = false;
+    double cpu_s = 0.0;
+    double runqueue_s = 0.0;
+    double off_cpu_s = 0.0;
+    double blkio_s = 0.0;
+};
+
+template <typename Work>
+WriterTiming MeasureWriter(Work work) {
+    using chunkdb::server_bench::ReadCurrentThreadTiming;
+    const auto before = ReadCurrentThreadTiming();
+    const auto started = Clock::now();
+    work();
+    const double elapsed_s = Secs(started, Clock::now());
+    if (!before) return {};
+    const auto after = ReadCurrentThreadTiming();
+    if (!after) return {};
+    const double cpu_s = after->cpu_s - before->cpu_s;
+    const double runqueue_s = after->runqueue_s - before->runqueue_s;
+    return WriterTiming{
+        .sampled = true,
+        .cpu_s = cpu_s,
+        .runqueue_s = runqueue_s,
+        .off_cpu_s = std::max(0.0, elapsed_s - cpu_s - runqueue_s),
+        .blkio_s = after->blkio_s - before->blkio_s,
+    };
+}
+
+void ReportSparseStats(std::size_t run, std::string_view phase, chunkdb::server_bench::SystemWindow& window,
+    std::span<const WriterTiming> writers, const chunkdb::StoreRuntimeStats& before,
+    const chunkdb::StoreRuntimeStats& after) {
+    const auto stats = window.Finish();
+    std::ostringstream out;
+    out << "sparse_system run=" << run << " phase=" << phase;
+    for (const auto& [name, value] : stats) out << ' ' << name << '=' << value;
+    out << " eviction_probes=" << after.eviction_probes - before.eviction_probes
+        << " eviction_recency_skips=" << after.eviction_recency_skips - before.eviction_recency_skips
+        << " eviction_snapshot_builds=" << after.eviction_snapshot_builds - before.eviction_snapshot_builds
+        << " eviction_no_progress_cycles=" << after.eviction_no_progress_cycles - before.eviction_no_progress_cycles;
+
+    std::size_t sampled = 0;
+    WriterTiming sum;
+    for (const auto& writer : writers) {
+        if (writer.sampled) ++sampled;
+        sum.cpu_s += writer.cpu_s;
+        sum.runqueue_s += writer.runqueue_s;
+        sum.off_cpu_s += writer.off_cpu_s;
+        sum.blkio_s += writer.blkio_s;
+    }
+    out << " writers_measured=" << sampled;
+    if (sampled != 0U) {
+        out << std::fixed << std::setprecision(6)
+            << " writer_cpu_s=" << sum.cpu_s << " writer_runqueue_s=" << sum.runqueue_s
+            << " writer_off_cpu_s=" << sum.off_cpu_s << " writer_blkio_s=" << sum.blkio_s;
+    }
+    std::cerr << out.str() << '\n';
+}
+
 RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
     const chunkdb::bench::OwnedDataDir run_dir(
         args.data_dir / ("run-" + std::to_string(run_index) + "-t" + std::to_string(args.threads)), args.keep_data);
@@ -492,16 +561,33 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
         BuildStoreConfig(dir, args.cache, args.durability));
 
     const std::string bits = "1111000011110000";
+    std::optional<chunkdb::server_bench::SystemWindow> system_window;
+    const auto engine_stats = [&] { return store->RuntimeStats(); };
 
     // ---- warm-up: fill the cache to exactly `cache` resident chunks -------
     // Not measured. These writes hit no eviction, so including them is what
     // dilutes an averaged sparse throughput number.
-    const auto warmup_started = Clock::now();
-    for (std::size_t i = 0; i < args.cache; ++i) {
-        const auto [cx, cy] = ChunkOf(i);
-        store->SetBlockBits(cx * 16, cy * 16, bits);
+    const auto warm = [&] {
+        for (std::size_t i = 0; i < args.cache; ++i) {
+            const auto [cx, cy] = ChunkOf(i);
+            store->SetBlockBits(cx * 16, cy * 16, bits);
+        }
+    };
+    chunkdb::StoreRuntimeStats warmup_before;
+    if (args.system_stats) {
+        warmup_before = store->RuntimeStats();
+        system_window.emplace(engine_stats);
     }
+    WriterTiming warmup_timing;
+    const auto warmup_started = Clock::now();
+    if (system_window) warmup_timing = MeasureWriter(warm);
+    else warm();
     result.warmup_seconds = Secs(warmup_started, Clock::now());
+    if (system_window) {
+        ReportSparseStats(run_index, "warmup", *system_window, std::span(&warmup_timing, 1),
+            warmup_before, store->RuntimeStats());
+        system_window.reset();
+    }
 
     // Cache is now exactly full and no chunk has been evicted yet: this is the
     // cleanest point to price a resident chunk, before eviction churn adds
@@ -515,25 +601,34 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
             static_cast<double>(result.loaded_after_warmup);
     }
 
-    // ---- measured window: every fresh chunk now costs one eviction -------
+    // ---- measured window: fresh chunks trigger batched inline eviction ---
     const chunkdb::StoreRuntimeStats before = store->RuntimeStats();
     result.cache_charge_before_bytes = store->LoadedChunkBytes();
     std::atomic<std::size_t> next_index{args.cache};
     const std::size_t end_index = args.cache + args.chunks;
+    std::vector<WriterTiming> write_timings;
+    if (args.system_stats) {
+        write_timings.resize(args.threads);
+        system_window.emplace(engine_stats);
+    }
 
     const auto started = Clock::now();
     {
         chunkdb::bench::WorkerPool pool(args.threads);
         for (unsigned t = 0; t < args.threads; ++t) {
-            pool.Start([&](std::stop_token stop) {
-                while (!stop.stop_requested()) {
-                    const std::size_t i = next_index.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end_index) {
-                        return;
+            pool.Start([&, t](std::stop_token stop) {
+                const auto write = [&] {
+                    while (!stop.stop_requested()) {
+                        const std::size_t i = next_index.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= end_index) {
+                            return;
+                        }
+                        const auto [cx, cy] = ChunkOf(i);
+                        store->SetBlockBits(cx * 16, cy * 16, bits);
                     }
-                    const auto [cx, cy] = ChunkOf(i);
-                    store->SetBlockBits(cx * 16, cy * 16, bits);
-                }
+                };
+                if (args.system_stats) write_timings[t] = MeasureWriter(write);
+                else write();
             });
         }
         pool.Wait();
@@ -542,6 +637,10 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
     result.cache_charge_after_bytes = store->LoadedChunkBytes();
 
     const chunkdb::StoreRuntimeStats after = store->RuntimeStats();
+    if (system_window) {
+        ReportSparseStats(run_index, "write", *system_window, write_timings, before, after);
+        system_window.reset();
+    }
     result.evictions = after.evictions - before.evictions;
     result.eviction_forced_wal_flushes =
         after.eviction_forced_wal_flushes - before.eviction_forced_wal_flushes;

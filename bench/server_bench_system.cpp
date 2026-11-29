@@ -127,28 +127,33 @@ std::optional<ThreadStat> ReadThreadStat(const std::filesystem::path& path, doub
     return result;
 }
 
+std::optional<SystemSample::Thread> ReadThreadTiming(const std::filesystem::path& dir, double ticks) {
+    const auto stat_path = dir / "stat";
+    const auto before = ReadThreadStat(stat_path, ticks);
+    if (!before) return std::nullopt;
+    // schedstat reports on-CPU and run-queue nanoseconds. Verify the
+    // thread's identity on both sides of that read in case its TID is reused.
+    const auto schedstat = ReadText(dir / "schedstat");
+    if (!schedstat) return std::nullopt;
+    const auto after = ReadThreadStat(stat_path, ticks);
+    if (!after || before->start_ticks != after->start_ticks) return std::nullopt;
+    const auto times = Words(*schedstat);
+    if (times.size() < 2U) return std::nullopt;
+    return SystemSample::Thread{
+        .cpu_s = Number(times[0]) / 1e9,
+        .runqueue_s = Number(times[1]) / 1e9,
+        .blkio_s = after->blkio_s,
+        .start_ticks = after->start_ticks,
+    };
+}
+
 void ReadThreads(SystemSample* sample) {
     std::error_code ec;
     const double ticks = TicksPerSecond();
     for (std::filesystem::directory_iterator it("/proc/self/task", ec), end; !ec && it != end; it.increment(ec)) {
-        const auto stat_path = it->path() / "stat";
-        const auto before = ReadThreadStat(stat_path, ticks);
-        if (!before) continue;
-        // schedstat reports on-CPU and run-queue nanoseconds. Verify the
-        // thread's identity on both sides of that read in case its TID is reused.
-        const auto schedstat = ReadText(it->path() / "schedstat");
-        if (!schedstat) continue;
-        const auto after = ReadThreadStat(stat_path, ticks);
-        if (!after || before->start_ticks != after->start_ticks) continue;
-        const auto times = Words(*schedstat);
-        if (times.size() < 2U) continue;
-        SystemSample::Thread thread{
-            .cpu_s = Number(times[0]) / 1e9,
-            .runqueue_s = Number(times[1]) / 1e9,
-            .blkio_s = after->blkio_s,
-            .start_ticks = after->start_ticks,
-        };
-        sample->threads.emplace_back(it->path().filename().string(), thread);
+        if (auto thread = ReadThreadTiming(it->path(), ticks)) {
+            sample->threads.emplace_back(it->path().filename().string(), *thread);
+        }
     }
 }
 
@@ -273,6 +278,14 @@ SystemSample Read(const SystemWindow::EngineStats& engine) {
 }
 
 }  // namespace
+
+std::optional<SystemSample::Thread> ReadCurrentThreadTiming() {
+#ifdef __linux__
+    return ReadThreadTiming("/proc/thread-self", TicksPerSecond());
+#else
+    return std::nullopt;
+#endif
+}
 
 void SystemSamplerGaps::Observe(Clock::time_point at) {
     const double gap_ms = std::chrono::duration<double, std::milli>(at - last_).count();
