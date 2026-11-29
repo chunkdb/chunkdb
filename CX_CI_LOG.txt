@@ -1,6 +1,0 @@
-Compile gate (GCC 15, -Werror, Release, all targets, Linux) failed on your last turn before it was pushed. Compiler output:
-
-BUILD FAILED (GCC 15, -Werror)
-src/engine_cql.cpp:313:6: error: ‘void chunkdb::{anonymous}::AppendValue(std::string&, const chunkdb::Column&, const chunkdb::ColumnValue&)’ defined but not used [-Werror=unused-function]
-Call sites named by the diagnostics:
-build 637s
