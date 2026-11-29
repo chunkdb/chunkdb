@@ -378,7 +378,7 @@ void TestServerRights() {
 
     // MONITOR: status statements over every table, without data or changes.
     assert(server.Run(mon, "SHOW METRICS").rfind("-ERR", 0) != 0);
-    assert(server.Run(mon, "SHOW STATUS").starts_with("%7\r\n"));
+    assert(server.Run(mon, "SHOW STATUS").starts_with("%8\r\n"));
     assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%19\r\n"));
     ExpectError(server.Run(mon, "SHOW TABLE STATS absent"), "NO_TABLE");
     const auto slots = server.Run(mon, "SHOW SLOTS");
@@ -446,8 +446,19 @@ void TestServerRights() {
     ExpectError(server.Run(rep, "SHOW METRICS"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "BACKUP TO 'b2'"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "GET BLOCK 0 0 FROM world"), "NO_TABLE");
-    for (auto* session : {&admin, &mon, &bk})
+    const std::string epoch(32U, 'a');
+    const std::string catalog = ">8\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n:1\r\n:1\r\n_\r\n*0\r\n_\r\n$8\r\nsnapshot\r\n";
+    for (auto* session : {&admin, &mon, &bk}) {
         ExpectError(server.Run(*session, "APPLY $1", {std::string("_\r\n")}), "PERMISSION_DENIED REPLICATION");
+        ExpectError(server.Run(*session, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
+        ExpectError(server.Run(*session, "SHOW APPLIED CATALOG"), "PERMISSION_DENIED REPLICATION");
+    }
+    ExpectReply(server.Run(rep, "SHOW APPLIED CATALOG"), "_\r\n");
+    const auto position = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n";
+    ExpectReply(server.Run(rep, "APPLY CATALOG $1", {catalog}), position);
+    auto reconnected = server.LoggedIn("rep", "pw");
+    ExpectReply(server.Run(reconnected, "SHOW APPLIED CATALOG"), position);
+    ExpectError(server.Run(reconnected, "SHOW STATUS"), "PERMISSION_DENIED MONITOR or ADMIN on *");
     ExpectError(server.Run(rep, "APPLY $1", {std::string("_\r\n")}), "INVALID_ARGUMENT");
     const std::string follower = "CREATE TABLE copy (bits bits(4)) CHUNK 4 x 4 WITH follower = '" + std::string(32U, 'b') + "'";
     ExpectError(server.Run(admin, follower), "PERMISSION_DENIED REPLICATION");

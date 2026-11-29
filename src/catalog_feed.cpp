@@ -36,8 +36,8 @@ CatalogFeed::CatalogFeed(Reader reader, std::size_t buffer_bytes, std::unique_pt
 
 void CatalogFeed::Begin() { clock_->Begin(); }
 
-std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events) const {
-    std::string out = ">7\r\n";
+std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events, bool whole) const {
+    std::string out = ">8\r\n";
     Protocol::AppendBulk(out, "catalog");
     Protocol::AppendBulk(out, StoreIdHex(clock_->epoch()));
     Protocol::AppendInteger(out, revision);
@@ -62,6 +62,7 @@ std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, con
     }
     // Catalog changes belong to no transaction.
     Protocol::AppendNull(out);
+    Protocol::AppendBulk(out, whole ? (whole_complete_ ? "snapshot" : "incomplete") : "delta");
     return out;
 }
 
@@ -72,8 +73,8 @@ std::shared_ptr<const std::string> CatalogFeed::Whole(bool users) {
             full.push_back(Event{.key = &key, .action = "create", .data = &value.full});
             if (value.limited) limited.push_back(Event{.key = &key, .action = "create", .data = &*value.limited});
         }
-        whole_full_ = std::make_shared<const std::string>(Push(revision_, {}, full));
-        whole_limited_ = std::make_shared<const std::string>(Push(revision_, {}, limited));
+        whole_full_ = std::make_shared<const std::string>(Push(revision_, {}, full, true));
+        whole_limited_ = std::make_shared<const std::string>(Push(revision_, {}, limited, true));
         whole_revision_ = revision_;
     }
     return users ? whole_full_ : whole_limited_;
@@ -81,6 +82,8 @@ std::shared_ptr<const std::string> CatalogFeed::Whole(bool users) {
 
 void CatalogFeed::ClearLocked() noexcept {
     built_ = false;
+    whole_complete_ = false;
+    whole_tables_read_ = false;
     known_ = revision_;
     records_.clear();
     history_.clear();
@@ -107,6 +110,13 @@ void CatalogFeed::RetryLocked(const CatalogState& state) {
     retry_.insert(state.unknown_slots.begin(), state.unknown_slots.end());
 }
 
+void CatalogFeed::SetWholeCompleteLocked(bool complete) {
+    if (whole_complete_ == complete) return;
+    whole_complete_ = complete;
+    whole_full_.reset();
+    whole_limited_.reset();
+}
+
 std::vector<std::function<void()>> CatalogFeed::NotifiesLocked() const {
     std::vector<std::function<void()>> notifies;
     notifies.reserve(subscriptions_.size());
@@ -124,18 +134,46 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
           const auto publish = [&] {
             // Under refresh_mutex_: revisions are published in the order they are taken.
             const std::uint64_t revision = clock_->End(decided);
-            if (!decided) return;
+            if (!decided && !pending_all_) {
+                // A provisional decision can overlap a read and then be
+                // cancelled. Once it ends, the snapshot can be used if no
+                // table record was missing and no other decision overlaps it.
+                const bool settled = !clock_->HasRunning();
+                std::lock_guard lock(mutex_);
+                if (settled && built_) SetWholeCompleteLocked(whole_tables_read_);
+                return;
+            }
             {
                 std::lock_guard lock(mutex_);
                 if (!built_) return;
             }
+            const auto defer = [&] {
+                clock_->Hold(true);
+                pending_all_ = true;
+                std::lock_guard lock(mutex_);
+                SetWholeCompleteLocked(false);
+            };
+            // End and Subscribe serialize on refresh_mutex_. If any other
+            // decision could have changed the records during our read, fold
+            // both scopes into a later read of the settled catalog.
+            if (clock_->HasRunning()) {
+                defer();
+                return;
+            }
+            const bool combined = pending_all_;
             // Tables a previous read could not read are read again.
-            CatalogScope read = scope;
+            CatalogScope read = combined ? CatalogScope{.tables = {}, .all_tables = true} : scope;
             if (!read.all_tables) read.tables.insert(read.tables.end(), retry_.begin(), retry_.end());
             CatalogState state = reader_(read);
+            if (state.topology_unresolved || clock_->HasRunning()) {
+                defer();
+                return;
+            }
+            pending_all_ = false;
             // Before anything is published under this revision: a start must not
             // let a consumer resume where tables could not be read.
             const bool unread = !state.unknown_tables.empty() || !state.unknown_slots.empty();
+            const bool complete = state.unknown_tables.empty();
             clock_->Hold(unread);
             if (!unread) clock_->Settle(revision);
             std::lock_guard lock(mutex_);
@@ -172,6 +210,8 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
                     limited.push_back(Event{.key = &key, .action = "alter", .data = &*value.limited});
             }
             RetryLocked(state);
+            whole_tables_read_ = state.unknown_tables.empty();
+            SetWholeCompleteLocked(complete);
             // Watches told of an earlier revision receive it as progress, or
             // the push under it: known_ moves with the history, never ahead.
             notifies = NotifiesLocked();
@@ -179,7 +219,7 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
                 known_ = revision;
                 return;
             }
-            auto full_frame = std::make_shared<const std::string>(Push(revision, user, full));
+            auto full_frame = std::make_shared<const std::string>(Push(revision, combined ? std::string_view{} : user, full));
             // Who ran a statement is user information: only MANAGES USERS sees it.
             std::shared_ptr<const std::string> limited_frame =
                 limited.empty() ? nullptr : std::make_shared<const std::string>(Push(revision, {}, limited));
@@ -204,6 +244,7 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
                     for (auto* subscription : subscriptions_) subscription->failed_ = true;
                     ClearLocked();
                     retry_.clear();
+                    pending_all_ = false;
                     notifies = NotifiesLocked();
                 }
                 LogMessage(LogLevel::kError, LogComponent::kServer, "catalog feed failed", {{"error", error.what()}});
@@ -221,6 +262,7 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
     std::lock_guard refresh(refresh_mutex_);
     std::optional<CatalogState> state;
     std::uint64_t revision = 0U;
+    bool complete = false;
     {
         std::lock_guard lock(mutex_);
         // Meanwhile only the last Unsubscribe can change built_, to false.
@@ -228,11 +270,12 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
     }
     if (state) {
         *state = reader_(CatalogScope{.tables = {}, .all_tables = true});
-        clock_->Hold(!state->unknown_tables.empty() || !state->unknown_slots.empty());
+        clock_->Hold(state->topology_unresolved || !state->unknown_tables.empty() || !state->unknown_slots.empty());
         // Taken after the read. A statement ends only under refresh_mutex_, so
         // none ended during it; with none running the read saw the catalog of
         // the current revision, else the clock gives a new one.
         revision = clock_->Snapshot();
+        complete = !state->topology_unresolved && state->unknown_tables.empty() && !clock_->HasRunning();
     }
     std::lock_guard lock(mutex_);
     if (state && !built_) {
@@ -241,6 +284,9 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
         ClearLocked();
         records_ = std::move(state->records);
         RetryLocked(*state);
+        pending_all_ = state->topology_unresolved;
+        whole_tables_read_ = !state->topology_unresolved && state->unknown_tables.empty();
+        SetWholeCompleteLocked(complete);
         built_ = true;
     }
     // A consumer at a revision of this epoch the history covers continues

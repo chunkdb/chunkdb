@@ -1,0 +1,4 @@
+Compile gate (GCC 15, -Werror, Release, all targets, Linux) failed on your last turn before it was pushed. Compiler output:
+
+macOS build (Apple clang, -Werror):
+/Users/yeskendirtemiralinov/chunk/tools/srvtest/macbuild.sh: line 17: 39828 Terminated: 15          nice -n 5 cmake --build "$build" -j6 -- -k 0 > "$base/build.log" 2>&1

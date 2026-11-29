@@ -85,7 +85,7 @@ The `slot_areas` feature permits several areas in CREATE SLOT and adds `areas` t
 The `scan_area` feature permits SCAN CHUNKS with AREA or AREA AROUND.
 The `watch_area_replace` feature permits WATCH AREA on a streaming table watch without SLOT.
 The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS.
-The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply).
+The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply). [APPLY CATALOG](reference/FEED.md#apply-catalog) takes one WATCH CATALOG push as a bulk parameter frame and returns `{epoch, revision}`. SHOW APPLIED CATALOG returns the same position under REPLICATION. The reply is null before the first successful apply and on read-only and shared servers. SHOW STATUS includes it as `applied_catalog`.
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
@@ -287,7 +287,7 @@ The following list notation describes push elements, rather than literal wire by
 - `[schema, {epoch, revision, schema_version, dims, columns, chunk_columns}]`, using DESCRIBE column maps.
 - `[resync, epoch, revision, parent_epoch, fork_revision]`, requesting consumer state reconstruction.
 - `[progress, epoch, revision]`, marking a sender-drained cut during idle or filtered periods.
-- `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, from WATCH CATALOG [AFTER epoch revision], with an event map of `kind`, `action`, `name`, `table` and `data` for each visible change.
+- `[catalog, epoch, revision, commit_time_ms, user, events, txn, marker]`, from WATCH CATALOG [AFTER epoch revision], with an event map of `kind`, `action`, `name`, `table` and `data` for each visible change. The marker is a bulk string `snapshot`, `incomplete`, or `delta`.
 
 When no catalog change is pending for a watch, `progress` can advance it past one or more invisible revisions, as described in [WATCH CATALOG](reference/FEED.md#watch-catalog).
 

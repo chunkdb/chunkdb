@@ -9,9 +9,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <latch>
 #include <thread>
+#include <tuple>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,6 +25,9 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "catalog_apply.hpp"
+#include "catalog_feed.hpp"
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feature_flags.hpp"
 #include "feed_archive.hpp"
@@ -34,6 +40,15 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
+
+namespace chunkdb {
+struct CatalogApplyTestAccess {
+    static bool TryAdmitTopology(TableCatalog& catalog) {
+        std::shared_lock guard(catalog.topology_gate_, std::try_to_lock);
+        return guard.owns_lock();
+    }
+};
+}  // namespace chunkdb
 
 namespace {
 using namespace chunkdb;
@@ -74,18 +89,24 @@ struct Server {
     test::ScopedTempDir dir;
     std::filesystem::path backups;
     std::size_t written_chunk_limit = kMaxTxnWrittenChunks;
+    std::optional<std::size_t> enforced_checkpoint_updates{};
     std::shared_ptr<TableCatalog> catalog;
     std::unique_ptr<CommandEngine> engine;
     std::unique_ptr<SessionState> session;
 
     explicit Server(const std::string& prefix, std::filesystem::path backup_dir = {},
-                    std::size_t chunk_limit = kMaxTxnWrittenChunks)
-        : dir(prefix), backups(std::move(backup_dir)), written_chunk_limit(chunk_limit) { Open(); }
+                    std::size_t chunk_limit = kMaxTxnWrittenChunks, std::optional<std::size_t> checkpoint_updates = {})
+        : dir(prefix), backups(std::move(backup_dir)), written_chunk_limit(chunk_limit),
+          enforced_checkpoint_updates(checkpoint_updates) { Open(); }
 
     void Open() {
         CatalogConfig config;
         config.data_dir = dir.path();
         config.query_limits.txn_max_written_chunks = written_chunk_limit;
+        if (enforced_checkpoint_updates) {
+            config.default_option_fields |= kOptionFieldCheckpointUpdates;
+            config.default_options.checkpoint_update_interval = *enforced_checkpoint_updates;
+        }
         catalog = std::make_shared<TableCatalog>(config);
         engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false, .backup_dir = backups}, catalog);
         session = Greeted(*engine);
@@ -106,6 +127,7 @@ struct Server {
         return engine->Execute(*session, line + "\r\n", parameters);
     }
     std::string Apply(const std::string& push) { return Run("APPLY $1", Parameters{push}); }
+    std::string ApplyCatalog(const std::string& push) { return Run("APPLY CATALOG $1", Parameters{push}); }
 };
 
 bool StartsWith(std::string_view text, std::string_view prefix) { return text.substr(0, prefix.size()) == prefix; }
@@ -209,6 +231,308 @@ std::string CommitPush(const std::string& epoch, std::uint64_t revision, std::ui
 
 std::string ProgressPush(const std::string& epoch, std::uint64_t revision) {
     return ">3\r\n" + Bulk("progress") + Bulk(epoch) + UInt(revision);
+}
+
+std::string CatalogPosition(const std::string& epoch, std::uint64_t revision) {
+    return "%2\r\n" + Bulk("epoch") + Bulk(epoch) + Bulk("revision") + UInt(revision);
+}
+
+std::string CatalogEvent(std::string_view kind, std::string_view action, std::string_view name,
+    std::string_view table, std::string_view data) {
+    return "%5\r\n" + Bulk("kind") + Bulk(kind) + Bulk("action") + Bulk(action) + Bulk("name") + Bulk(name) +
+        Bulk("table") + (table.empty() ? Null() : Bulk(table)) + Bulk("data") + std::string(data);
+}
+
+std::string CatalogFrame(const std::string& epoch, std::uint64_t revision, const std::vector<std::string>& events,
+    std::string_view marker = "$5\r\ndelta\r\n") {
+    std::string frame = (marker.empty() ? ">7\r\n" : ">8\r\n") + Bulk("catalog") + Bulk(epoch) + UInt(revision) + UInt(1U) +
+        Null() + "*" + std::to_string(events.size()) + "\r\n";
+    for (const auto& event : events) frame += event;
+    return frame + Null() + std::string(marker);
+}
+
+// The same DESCRIBE map the catalog producer sends, without its data revision.
+std::string CatalogTable(Server& primary, const std::string& name, std::string_view action = "create") {
+    std::string data = primary.Run("DESCRIBE " + name);
+    const auto key = Bulk("revision");
+    const auto at = data.find(key);
+    assert(at != std::string::npos);
+    const auto end = data.find("\r\n", at + key.size());
+    data.erase(at, end + 2U - at);
+    const auto header = data.find("\r\n");
+    const auto fields = std::stoull(data.substr(1U, header - 1U));
+    data.replace(1U, header - 1U, std::to_string(fields - 1U));
+    return CatalogEvent("table", action, name, {}, data);
+}
+
+std::string NextCatalogFrame(SessionState& watcher) {
+    const auto frame = watcher.catalog_watch->Next();
+    assert(frame && frame->bytes && !frame->close);
+    return *frame->bytes;
+}
+
+std::string ForwardCatalogFrame(Server& follower, SessionState& watcher) {
+    const auto bytes = NextCatalogFrame(watcher);
+    const auto frame = DecodeReplicationValue(bytes);
+    assert(frame.items[0].text == "catalog");
+    const auto expected = CatalogPosition(std::string(frame.items[1].text), frame.items[2].unsigned_value);
+    assert(follower.ApplyCatalog(bytes) == expected);
+    return expected;
+}
+
+void TestCatalogOverlapKeepsRenameTogether() {
+    Server primary("chunkdb-catalog-overlap-source");
+    Server follower("chunkdb-catalog-overlap-follower");
+    assert(primary.Run(std::string("CREATE TABLE a ") + kColumns) == "+OK\r\n");
+    auto watcher = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*watcher, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
+    ForwardCatalogFrame(follower, *watcher);
+    assert(primary.Run("SET BLOCK 0 0 IN a n = 9").front() == ':');
+    const auto form = Form(primary.Run("GET CHUNK 0 0 FROM a"));
+    const auto epoch = StoreIdHex(primary.catalog->Require("a")->store_id());
+    assert(follower.Apply(CommitPush(epoch, FormVersion(form), FormTime(form), std::nullopt,
+        FormSchema(form), {FormChunk(0, 0, FormVersion(form), form)})) == "+applied\r\n");
+
+    struct PauseRefresh final : CommandEngineTestHook {
+        std::atomic<bool> first{true};
+        std::latch arrived_first{1}, arrived_second{1}, release_first{1}, release_second{1};
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kBeforeCatalogRefresh) return;
+            if (first.exchange(false)) {
+                arrived_first.count_down();
+                release_first.wait();
+            } else {
+                arrived_second.count_down();
+                release_second.wait();
+            }
+        }
+    } pause;
+    primary.engine->SetHookForTests(&pause);
+    std::thread alter([&] {
+        auto session = Greeted(*primary.engine);
+        assert(primary.engine->Execute(*session, "ALTER TABLE a SET checkpoint_updates = 32\r\n") == "+OK\r\n");
+    });
+    pause.arrived_first.wait();
+    std::thread rename([&] {
+        auto session = Greeted(*primary.engine);
+        assert(primary.engine->Execute(*session, "ALTER TABLE a RENAME TO b\r\n") == "+OK\r\n");
+    });
+    pause.arrived_second.wait();
+    pause.release_first.count_down();
+    alter.join();
+    assert(!watcher->catalog_watch->Next());
+    pause.release_second.count_down();
+    rename.join();
+    primary.engine->SetHookForTests(nullptr);
+    ForwardCatalogFrame(follower, *watcher);
+    assert(!follower.catalog->Find("a") && !watcher->catalog_watch->Next());
+    assert(Form(follower.Run("GET CHUNK 0 0 FROM b")) == form);
+}
+
+void TestCatalogWaitsForDropRecovery() {
+    Server primary("chunkdb-catalog-drop-source");
+    Server follower("chunkdb-catalog-drop-follower");
+    assert(primary.Run(std::string("CREATE TABLE t ") + kColumns) == "+OK\r\n");
+    auto watcher = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*watcher, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
+    const auto position = ForwardCatalogFrame(follower, *watcher);
+    {
+        const ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_SYNC_FAIL_ONCE", "1");
+        ExpectError(primary.Run("DROP TABLE t"), "INTERNAL ");
+    }
+    assert(primary.catalog->Fence("t") && !watcher->catalog_watch->Next());
+    auto resuming = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*resuming, "WATCH CATALOG AFTER " + std::string(32U, 'f') + " 0\r\n").starts_with("%2\r\n"));
+    const auto resync = NextCatalogFrame(*resuming);
+    assert(DecodeReplicationValue(resync).items[0].text == "resync");
+    const auto incomplete = NextCatalogFrame(*resuming);
+    assert(DecodeReplicationValue(incomplete).items[7].text == "incomplete");
+    ExpectError(follower.ApplyCatalog(incomplete), "INVALID_ARGUMENT reason=catalog_snapshot_required ");
+    assert(follower.catalog->Find("t") && follower.Run("SHOW APPLIED CATALOG") == position);
+
+    const auto tables = primary.catalog->data_dir() / "tables";
+    std::atomic<bool> synced{false};
+    {
+        struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
+        SetDirectorySyncObserverForTests([&](const auto& path) { if (path == tables) synced.store(true); });
+        assert(primary.Run("RECOVER TABLE t") == "+OK\r\n");
+    }
+    assert(synced.load());
+    assert(ForwardCatalogFrame(follower, *watcher) != position);
+    assert(!follower.catalog->Find("t"));
+}
+
+void TestCatalogChecksExplicitOptionsBeforeChangingNames() {
+    Server primary("chunkdb-catalog-options-source");
+    Server follower("chunkdb-catalog-options-follower", {}, kMaxTxnWrittenChunks, 32U);
+    const std::string epoch(32U, 'e');
+    assert(primary.Run(std::string("CREATE TABLE old ") + kColumns + " WITH checkpoint_updates = 32") == "+OK\r\n");
+    assert(primary.Run(std::string("CREATE TABLE new ") + kColumns + " WITH checkpoint_updates = 64") == "+OK\r\n");
+    const auto snapshot = CatalogFrame(epoch, 1U, {CatalogTable(primary, "old")}, Bulk("snapshot"));
+    assert(follower.ApplyCatalog(snapshot) == CatalogPosition(epoch, 1U));
+    const auto replacement = CatalogFrame(epoch, 2U, {CatalogTable(primary, "new")}, Bulk("snapshot"));
+    ExpectError(follower.ApplyCatalog(replacement), "INVALID_ARGUMENT reason=invalid_argument server option flags differ");
+    assert(follower.catalog->Find("old") && !follower.catalog->Find("new"));
+    follower.Restart();
+    assert(follower.Run("SHOW APPLIED CATALOG") == CatalogPosition(epoch, 1U));
+}
+
+void TestCatalogHoldsTopologyThroughPositionPublication() {
+    Server primary("chunkdb-catalog-admission-source");
+    Server follower("chunkdb-catalog-admission-follower");
+    const std::string epoch(32U, 'e');
+    assert(primary.Run(std::string("CREATE TABLE t ") + kColumns) == "+OK\r\n");
+    const auto event = CatalogTable(primary, "t");
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 1U, {event}, Bulk("snapshot"))) == CatalogPosition(epoch, 1U));
+    const auto root = follower.catalog->data_dir();
+    std::atomic<bool> observed{false};
+    {
+        struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
+        SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (path != root) return;
+            const auto position = ReadAppliedCatalog(root);
+            if (!position || position->revision != 2U) return;
+            // Local rename takes this admission before its normal DDL locks.
+            assert(!CatalogApplyTestAccess::TryAdmitTopology(*follower.catalog));
+            observed.store(true);
+        });
+        assert(follower.ApplyCatalog(CatalogFrame(epoch, 2U, {event}, Bulk("snapshot"))) == CatalogPosition(epoch, 2U));
+    }
+    assert(observed.load());
+    assert(follower.Run("ALTER TABLE t RENAME TO moved") == "+OK\r\n");
+}
+
+void TestCatalogExcludesLegacyNameAndRejectsBooleanMarker() {
+    Server primary("chunkdb-catalog-legacy-source");
+    Server follower("chunkdb-catalog-legacy-follower");
+    const std::string epoch(32U, 'e');
+    assert(primary.Run(std::string("CREATE TABLE t ") + kColumns) == "+OK\r\n");
+    const auto legacy = CatalogEvent("table", "create", "catalog", {}, "%0\r\n");
+    const auto snapshot = CatalogFrame(epoch, 1U, {CatalogTable(primary, "t"), legacy}, Bulk("snapshot"));
+    assert(follower.ApplyCatalog(snapshot) == CatalogPosition(epoch, 1U));
+    assert(follower.catalog->Find("t") && !follower.catalog->Find("catalog"));
+    ExpectError(follower.ApplyCatalog(CatalogFrame(epoch, 2U, {}, "#f\r\n")), "INVALID_ARGUMENT ");
+    assert(follower.Run("SHOW APPLIED CATALOG") == CatalogPosition(epoch, 1U));
+    const auto drops = CatalogFrame(epoch, 2U, {CatalogEvent("table", "drop", "catalog", {}, Null()),
+        CatalogEvent("table", "drop", "t", {}, Null())});
+    assert(follower.ApplyCatalog(drops) == CatalogPosition(epoch, 2U));
+    assert(!follower.catalog->Find("t"));
+}
+
+void TestCatalogReplacesEpochInCoalescedAlter() {
+    Server primary("chunkdb-catalog-recreate-source");
+    Server follower("chunkdb-catalog-recreate-follower");
+    const std::string epoch(32U, 'e');
+    const auto create = std::string("CREATE TABLE t ") + kColumns;
+    assert(primary.Run(create) == "+OK\r\n");
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 1U, {CatalogTable(primary, "t")}, Bulk("snapshot"))) ==
+        CatalogPosition(epoch, 1U));
+    const auto previous = follower.catalog->Require("t")->store_id();
+    assert(primary.Run("DROP TABLE t") == "+OK\r\n");
+    assert(primary.Run(create) == "+OK\r\n");
+    const auto replacement = CatalogFrame(epoch, 3U, {CatalogTable(primary, "t", "alter")});
+    assert(follower.ApplyCatalog(replacement) == CatalogPosition(epoch, 3U));
+    assert(follower.catalog->Require("t")->store_id() == primary.catalog->Require("t")->store_id());
+    assert(follower.catalog->Require("t")->store_id() != previous);
+}
+
+void TestApplyCatalog() {
+    Server primary("chunkdb-catalog-source");
+    Server follower("chunkdb-catalog-target");
+    const std::string epoch(32U, '7');
+    const std::string another(32U, '8');
+    const auto create = "CREATE TABLE t (n u8 DEFAULT 3 CHECK (n < 10), at u64 DEFAULT COMMIT_TIME, "
+        "label text(12) DEFAULT 'COMMIT_TIME', scale f32 DEFAULT -0.25, mask bits(5) DEFAULT b'10101') "
+        "CHUNK 2 x 3 x 4 LARGE 4 x 4 x 2 CHUNK COLUMNS (tag bytes(4) NULL, on_flag bool DEFAULT true) "
+        "WITH durability_mode = 'fsync-wal', checkpoint_updates = 32, expire_column = at";
+    assert(primary.Run(create) == "+OK\r\n");
+    assert(primary.Run(std::string("CREATE TABLE b ") + kColumns) == "+OK\r\n");
+    assert(follower.Run(std::string("CREATE TABLE local ") + kColumns) == "+OK\r\n");
+    const auto t = primary.catalog->Require("t")->Info();
+    const auto b = primary.catalog->Require("b")->Info();
+    const auto user = "%6\r\n" + Bulk("name") + Bulk("foreign") + Bulk("manages_users") + "#f\r\n" +
+        Bulk("requires_channel_binding") + "#f\r\n" + Bulk("verifiers") + UInt(1U) + Bulk("grants") + "%0\r\n" +
+        Bulk("server_rights") + "*0\r\n";
+    const auto slot = "%2\r\n" + Bulk("owner") + Null() + Bulk("filters") + "%6\r\n" +
+        Bulk("area") + Null() + Bulk("areas") + Null() + Bulk("column_ids") + Null() + Bulk("columns") + Null() +
+        Bulk("no_before") + "#f\r\n" + Bulk("chunks") + "#f\r\n";
+    const auto first = CatalogFrame(epoch, 0U, {CatalogTable(primary, "t"), CatalogTable(primary, "b"),
+        CatalogEvent("user", "create", "foreign", {}, user), CatalogEvent("slot", "create", "foreign", "t", slot)}, Bulk("snapshot"));
+    ExpectError(follower.ApplyCatalog(ProgressPush(epoch, 1U)), "INVALID_ARGUMENT reason=catalog_snapshot_required ");
+    ExpectError(follower.ApplyCatalog(CatalogFrame(epoch, 0U, {}, Bulk("incomplete"))), "INVALID_ARGUMENT reason=catalog_snapshot_required ");
+    assert(follower.ApplyCatalog(first) == CatalogPosition(epoch, 0U));
+    const auto mirrored = follower.catalog->Require("t")->Info();
+    assert(mirrored.follower && mirrored.store_id == t.store_id && mirrored.schema == t.schema && mirrored.chunk_schema == t.chunk_schema);
+    assert(mirrored.geometry.dims == 3U && mirrored.geometry.chunk_height_blocks == 3U && mirrored.geometry.chunk_depth_blocks == 4U);
+    assert(mirrored.options.durability_mode == t.options.durability_mode && mirrored.options.checkpoint_update_interval == 32U &&
+        mirrored.options.expire_column == t.options.expire_column);
+    assert(follower.Run("SHOW SLOTS ON t") == "*0\r\n");
+    ExpectError(follower.Run("SET BLOCK 0 0 0 IN t n = 1"), "INVALID_ARGUMENT reason=follower ");
+    assert(primary.Run("SET BLOCK 0 0 IN b n = 9").front() == ':');
+    const auto form = Form(primary.Run("GET CHUNK 0 0 FROM b"));
+    assert(follower.Apply(CommitPush(StoreIdHex(b.store_id), FormVersion(form), FormTime(form), std::nullopt,
+        FormSchema(form), {FormChunk(0, 0, FormVersion(form), form)})) == "+applied\r\n");
+
+    assert(primary.Run("ALTER TABLE t RENAME TO moved") == "+OK\r\n");
+    const auto rename = CatalogFrame(epoch, 4U, {CatalogEvent("table", "drop", "t", {}, Null()), CatalogTable(primary, "moved")});
+    assert(follower.ApplyCatalog(rename) == CatalogPosition(epoch, 4U));
+    assert(!follower.catalog->Find("t") && follower.catalog->Require("moved")->store_id() == t.store_id);
+    assert(primary.Run("SWAP TABLES b, moved") == "+OK\r\n");
+    const auto swap = CatalogFrame(epoch, 7U, {CatalogTable(primary, "b", "alter"), CatalogTable(primary, "moved", "alter")});
+    assert(follower.ApplyCatalog(swap) == CatalogPosition(epoch, 7U));
+    assert(follower.catalog->Require("b")->store_id() == t.store_id && follower.catalog->Require("moved")->store_id() == b.store_id);
+    assert(Form(follower.Run("GET CHUNK 0 0 FROM moved")) == form);
+    assert(follower.ApplyCatalog(rename) == CatalogPosition(epoch, 7U));
+    assert(follower.ApplyCatalog(swap) == CatalogPosition(epoch, 7U));
+
+    assert(primary.Run("ALTER TABLE b ADD COLUMN extra u8 NULL") == "+OK\r\n");
+    assert(primary.Run("ALTER TABLE b ADD CHECK limit_extra (extra < 9)") == "+OK\r\n");
+    assert(follower.Run("ALTER TABLE b SET checkpoint_updates = 34") == "+OK\r\n");
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 8U, {CatalogTable(primary, "b", "alter")})) == CatalogPosition(epoch, 8U));
+    assert(follower.catalog->Require("b")->Info().schema.version == 1U);
+    assert(follower.catalog->Require("b")->Info().options.checkpoint_update_interval == 34U);
+    assert(follower.ApplyCatalog(ProgressPush(epoch, 11U)) == CatalogPosition(epoch, 11U));
+    follower.Restart();
+    assert(follower.Run("SHOW STATUS").ends_with(Bulk("applied_catalog") + CatalogPosition(epoch, 11U)));
+    ExpectError(follower.ApplyCatalog(ProgressPush(another, 12U)), "INVALID_ARGUMENT reason=catalog_snapshot_required ");
+    assert(follower.ApplyCatalog(CatalogFrame(another, 1U, {CatalogTable(primary, "b")}, Bulk("snapshot"))) == CatalogPosition(another, 1U));
+    assert(!follower.catalog->Find("moved") && follower.catalog->Find("local") && follower.catalog->Require("b")->store_id() == t.store_id);
+    const auto drop = CatalogFrame(another, 2U, {CatalogEvent("table", "drop", "b", {}, Null()),
+        CatalogEvent("table", "drop", "local", {}, Null())});
+    assert(follower.ApplyCatalog(drop) == CatalogPosition(another, 2U));
+    assert(!follower.catalog->Find("b") && follower.catalog->Find("local"));
+}
+
+void TestApplyCatalogRefusals() {
+    Server source("chunkdb-catalog-source");
+    Server follower("chunkdb-catalog-target");
+    const std::string epoch(32U, 'a');
+    assert(source.Run(std::string("CREATE TABLE a ") + kColumns) == "+OK\r\n");
+    assert(source.Run(std::string("CREATE TABLE z ") + kColumns) == "+OK\r\n");
+    assert(source.Run("ALTER TABLE z ADD COLUMN extra u8 NULL") == "+OK\r\n");
+    ExpectError(follower.ApplyCatalog(CatalogFrame(epoch, 0U, {CatalogTable(source, "a"), CatalogTable(source, "z")}, Bulk("snapshot"))),
+        "INVALID_ARGUMENT reason=catalog_seed_required ");
+    assert(!follower.catalog->Find("a") && !follower.catalog->AppliedCatalog());
+    assert(follower.Run(std::string("CREATE TABLE a ") + kColumns) == "+OK\r\n");
+    const auto push = CatalogFrame(epoch, 0U, {CatalogTable(source, "a")}, Bulk("snapshot"));
+    ExpectError(follower.ApplyCatalog(CatalogFrame(epoch, 0U, {}, {})), "INVALID_ARGUMENT ");
+    ExpectError(follower.ApplyCatalog(push), "INVALID_ARGUMENT reason=catalog_conflict ");
+    ExpectError(follower.ApplyCatalog(push + Null()), "INVALID_ARGUMENT ");
+    ExpectError(follower.Run("APPLY GROUP $1 $2", Parameters{push, push}), "INVALID_ARGUMENT reason=invalid_argument APPLY GROUP requires commit group replication");
+    assert(follower.Run("BEGIN") == "+OK\r\n");
+    ExpectError(follower.ApplyCatalog(push), "INVALID_ARGUMENT ");
+    assert(follower.Run("ROLLBACK") == "+OK\r\n");
+    assert(!follower.catalog->AppliedCatalog());
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 0U, {}, Bulk("snapshot"))) == CatalogPosition(epoch, 0U));
+    follower.Close();
+    const auto position_file = follower.dir.path() / kAppliedCatalogFileName;
+    auto damaged = LoadFile(position_file);
+    // Change the saved revision without changing its checksum.
+    damaged.at(24U) ^= 1U;
+    SaveBytes(position_file, damaged);
+    follower.Open();
+    ExpectError(follower.ApplyCatalog(CatalogFrame(epoch, 0U, {}, Bulk("snapshot"))), "INTERNAL ");
+    ExpectError(follower.Run("SHOW STATUS"), "INTERNAL ");
 }
 
 // A primary with table t and a follower with table f of t's epoch.
@@ -818,7 +1142,7 @@ int RunChild(const std::string& executable, const std::vector<std::string>& args
 // Child: APPLY of the push in `push_file` into the catalog at `dir` with a
 // crash failpoint armed; returns only when it did not crash.
 int RunApplyCrashChild(const std::filesystem::path& dir, const std::filesystem::path& push_file,
-    const char* failpoint, const char* value) {
+    const char* failpoint, const char* value, bool catalog_push) {
     std::ifstream input(push_file, std::ios::binary);
     const std::string push{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     CatalogConfig config;
@@ -829,8 +1153,53 @@ int RunApplyCrashChild(const std::filesystem::path& dir, const std::filesystem::
     auto session = Greeted(engine);
     const ScopedEnv armed(failpoint, value);
     const Parameters parameters{push};
-    (void)engine.Execute(*session, "APPLY $1\r\n", parameters);
+    (void)engine.Execute(*session, catalog_push ? "APPLY CATALOG $1\r\n" : "APPLY $1\r\n", parameters);
     return 3;
+}
+
+void TestCrashDuringApplyCatalog(const std::string& executable) {
+    Server source("chunkdb-catalog-crash-source");
+    assert(source.Run(std::string("CREATE TABLE a ") + kColumns) == "+OK\r\n");
+    assert(source.Run(std::string("CREATE TABLE b ") + kColumns) == "+OK\r\n");
+    const std::string epoch(32U, 'a');
+    const auto push = CatalogFrame(epoch, 2U, {CatalogTable(source, "a"), CatalogTable(source, "b")});
+    for (const auto& [failpoint, created, committed] : std::vector<std::tuple<const char*, bool, bool>>{
+            {"CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_AFTER_PUBLISH_ONCE", false, false},
+            {"CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_BEFORE_POSITION_ONCE", true, false},
+            {"CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_REPLACE_ONCE", true, true},
+            {"CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_POSITION_ONCE", true, true}}) {
+        Server follower("chunkdb-catalog-crash-target");
+        assert(follower.ApplyCatalog(CatalogFrame(epoch, 1U, {}, Bulk("snapshot"))) == CatalogPosition(epoch, 1U));
+        test::ScopedTempDir files("chunkdb-catalog-crash-push");
+        const auto push_file = files.path() / "push";
+        {
+            std::ofstream output(push_file, std::ios::binary);
+            output.write(push.data(), static_cast<std::streamsize>(push.size()));
+            assert(output);
+        }
+        follower.Close();
+        assert(RunChild(executable, {"--catalog-apply-crash-child", follower.dir.path().string(), push_file.string(), failpoint, "1"}) == kCrashExit);
+        follower.Open();
+        assert(follower.catalog->Find("a") && static_cast<bool>(follower.catalog->Find("b")) == created);
+        // A process crash leaves the replacement visible before its directory
+        // sync. A power loss at that boundary may expose the earlier record.
+        if (std::string_view(failpoint) == "CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_REPLACE_ONCE") {
+            const auto root = follower.catalog->data_dir();
+            std::atomic<bool> synced{false};
+            struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
+            SetDirectorySyncObserverForTests([&](const auto& path) { if (path == root) synced.store(true); });
+            // The first access is a duplicate retry, with no cursor rewrite.
+            assert(follower.ApplyCatalog(push) == CatalogPosition(epoch, 2U));
+            assert(synced.load());
+        } else {
+            assert(follower.Run("SHOW STATUS").ends_with(Bulk("applied_catalog") + CatalogPosition(epoch, committed ? 2U : 1U)));
+        }
+        assert(follower.ApplyCatalog(push) == CatalogPosition(epoch, 2U));
+        follower.Restart();
+        assert(follower.catalog->Require("a")->store_id() == source.catalog->Require("a")->store_id());
+        assert(follower.catalog->Require("b")->store_id() == source.catalog->Require("b")->store_id());
+        assert(follower.Run("SHOW STATUS").ends_with(Bulk("applied_catalog") + CatalogPosition(epoch, 2U)));
+    }
 }
 
 // A process that crashes at each step of a two-chunk APPLY leaves the
@@ -938,9 +1307,12 @@ void TestManifestFollower() {
 
 int main(int argc, char** argv) {
     if (argc == 6 && std::string(argv[1]) == "--apply-crash-child")
-        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5]);
+        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], false);
+    if (argc == 6 && std::string(argv[1]) == "--catalog-apply-crash-child")
+        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], true);
     assert(argc >= 1);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
+        TestCrashDuringApplyCatalog(argv[0]);
         for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint})
             TestCrashDuringApply(argv[0], mode);
         return 0;
@@ -966,5 +1338,13 @@ int main(int argc, char** argv) {
     TestOutcomeUnknownResend();
     TestRestoreFollowerWritable();
     TestFollowerAfterNameMoves();
+    TestApplyCatalog();
+    TestApplyCatalogRefusals();
+    TestCatalogOverlapKeepsRenameTogether();
+    TestCatalogWaitsForDropRecovery();
+    TestCatalogChecksExplicitOptionsBeforeChangingNames();
+    TestCatalogHoldsTopologyThroughPositionPublication();
+    TestCatalogExcludesLegacyNameAndRejectsBooleanMarker();
+    TestCatalogReplacesEpochInCoalescedAlter();
     return 0;
 }

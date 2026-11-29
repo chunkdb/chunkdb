@@ -29,6 +29,7 @@
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
 #include "catalog_revision.hpp"
+#include "catalog_apply.hpp"
 #include "store_manifest.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "table_swap_guard.hpp"
@@ -50,7 +51,7 @@ constexpr std::array<std::string_view, 4> kWindowsDeviceNames = {"con", "prn", "
 // the server log.
 constexpr const char* kFenceReopen = "a change could not reopen it";
 constexpr const char* kFenceDropReopen = "a failed drop could not reopen it";
-constexpr const char* kFenceDropUnknown = "a failed drop could not tell whether it moved";
+constexpr const char* kFenceDropUnknown = "a failed drop could not confirm its directory state";
 constexpr const char* kFenceCreate = "a failed create could not remove it";
 constexpr const char* kFenceDurability = "its store is fail-closed after a durability failure";
 constexpr const char* kFenceFeed = "its feed cleanup failed";
@@ -87,7 +88,7 @@ constexpr const char* kWatchRecovered = "watched table was recovered; watch it a
         return false;
     }
     return name == kTablesDirName || name == kMigrationsFileName || name == kMigrationPendingFileName || name == kFeaturePendingFileName ||
-        name == kCatalogRevisionFileName || IsStoreEntryName(name);
+        name == kCatalogRevisionFileName || name == kAppliedCatalogFileName || IsStoreEntryName(name);
 }
 
 [[nodiscard]] std::optional<std::string> FindDataDirEntry(const std::filesystem::path& data_dir) {
@@ -1253,9 +1254,14 @@ TableCatalog::TableCatalog(CatalogConfig config)
     else RequireNoPendingTableSwap(config_.data_dir);
     commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
     if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
+    if (writable && process_lock_)
+        (void)CleanupAtomicTmpArtifacts(config_.data_dir / kAppliedCatalogFileName);
     version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
     if (writable) {
         EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
+        // A process crash can leave a visible name move before its sync.
+        // Confirm the namespace before discarding interrupted-operation evidence.
+        if (process_lock_) SyncCatalogNamespace();
         RemoveInterruptedOperations();
     }
     OpenExistingTables();
@@ -1309,6 +1315,20 @@ std::filesystem::path TableCatalog::StagingDir() const {
 
 std::filesystem::path TableCatalog::DroppedDir() const {
     return config_.data_dir / std::string(kDroppedDirName);
+}
+
+void TableCatalog::SyncCatalogNamespace() const {
+    SyncDirectoryPath(TablesDir());
+    (void)SyncDirectoryPathIfPresent(StagingDir());
+    (void)SyncDirectoryPathIfPresent(DroppedDir());
+}
+
+std::shared_lock<BackupMaintenanceGate> TableCatalog::LockTopologyShared(std::stop_token cancelled) {
+    if (!topology_gate_.lock_shared(cancelled)) {
+        CheckStatementCancellation();
+        throw std::runtime_error("catalog topology admission cancelled");
+    }
+    return std::shared_lock(topology_gate_, std::adopt_lock);
 }
 
 void TableCatalog::OpenDataDirManifest() {
@@ -1724,6 +1744,14 @@ std::optional<TableFence> TableCatalog::Fence(std::string_view name) const {
     };
 }
 
+bool TableCatalog::CatalogTopologyUnresolved() const {
+    if (migration_health_->failed.load(std::memory_order_acquire)) return true;
+    std::shared_lock lock(tables_mutex_);
+    return std::any_of(fenced_.begin(), fenced_.end(), [](const auto& entry) {
+        return entry.second.topology_unresolved;
+    });
+}
+
 TableCatalog::FenceNode TableCatalog::PrepareFence(
     std::shared_ptr<Table> table, const std::string& name, const char* reason, std::optional<StoreId> epoch) {
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
@@ -1748,6 +1776,7 @@ void TableCatalog::FenceTable(Table& table, const TableOptions& options, FenceNo
 
 void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled) {
     RequireWritable("RECOVER TABLE");
+    auto topology = LockTopologyShared(cancelled);
     RequireValidTableName(name);
     const std::string table_name(name);
     const auto not_fenced = [&] { return std::invalid_argument("table '" + table_name + "' is not fenced"); };
@@ -1794,6 +1823,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     }
     const char* reason = nullptr;
     std::optional<StoreId> fenced_epoch;
+    bool topology_unresolved = false;
     {
         std::shared_lock lock(tables_mutex_);
         const auto served = tables_.find(name);
@@ -1801,6 +1831,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         if (fenced != fenced_.end() && fenced->second.table == table) {
             reason = fenced->second.reason;
             fenced_epoch = fenced->second.epoch;
+            topology_unresolved = fenced->second.topology_unresolved;
         }
         // Another recovery finished first, or the name serves a new table.
         else if (served != tables_.end() && served->second != table) throw not_fenced();
@@ -1829,6 +1860,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     const auto recovery_reason = recovering_swap ? kFenceSwapPending : kFenceRecovery;
     auto fence = PrepareFence(table, table_name, recovery_reason);
     fence.mapped().epoch = fenced_epoch;
+    fence.mapped().topology_unresolved = topology_unresolved;
     auto entry = PrepareServed(table_name);
     EnterStatementDecision();
     serving.Dismiss();
@@ -1843,6 +1875,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         // migration decision cannot be left at this point: it fences the
         // catalog until the restart that completes it.
         if (recovering_swap) RecoverFencedTableSwap(config_.data_dir, name);
+        if (topology_unresolved) SyncCatalogNamespace();
         RemoveInterruptedOperations(table_name);
         if (recovering_swap || IsDirectory(dir)) {
             auto found = ReadTableToOpen(table_name, dir);
@@ -1922,7 +1955,11 @@ StoreManifest TableCatalog::ReadOpenableManifest(const std::filesystem::path& di
 }
 
 void TableCatalog::RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const {
-    const auto mismatches = OptionFlagMismatches(name, DecodeTableOptions(manifest.options));
+    RequireRecoverableOptions(name, DecodeTableOptions(manifest.options));
+}
+
+void TableCatalog::RequireRecoverableOptions(const std::string& name, const TableOptions& options) const {
+    const auto mismatches = OptionFlagMismatches(name, options);
     if (mismatches.empty()) return;
     // The flags belong to the server process: only a restart changes them.
     throw std::invalid_argument(
@@ -1942,6 +1979,12 @@ std::shared_ptr<Table> TableCatalog::Create(
 std::shared_ptr<Table> TableCatalog::Create(
     std::string_view name, const std::function<TableDefinition()>& definition,
     bool if_not_exists) {
+    auto topology = LockTopologyShared(StatementStopToken());
+    return CreateAdmitted(name, definition, if_not_exists);
+}
+
+std::shared_ptr<Table> TableCatalog::CreateAdmitted(
+    std::string_view name, const std::function<TableDefinition()>& definition, bool if_not_exists) {
     RequireWritable("CREATE TABLE");
     auto metadata = LockFeatureMetadataShared();
     RequireNewTableName(name);
@@ -1978,6 +2021,7 @@ std::shared_ptr<Table> TableCatalog::Create(
     // failed undo allocates once it is in tables/.
     auto entry = PrepareServed(table_name);
     auto undo_fence = PrepareFence(nullptr, table_name, kFenceCreate, epoch);
+    undo_fence.mapped().topology_unresolved = true;
 
     // Build the complete table under a private name, then publish it with
     // one rename: a crash leaves the staging directory (removed at the next
@@ -2105,6 +2149,8 @@ void TableCatalog::MoveToDropped(const std::filesystem::path& dir, const std::st
     }
     // The rename is the commit point of a drop.
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_RENAME_ONCE");
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_DROP_SYNC_FAIL_ONCE"))
+        throw std::runtime_error("injected directory sync failure after dropping a table");
     SyncDirectoryPath(TablesDir());
     SyncDirectoryPath(DroppedDir());
     RemoveDroppedTree(dropped);
@@ -2150,6 +2196,11 @@ void TableCatalog::Drop(std::string_view name, bool if_exists) {
 }
 
 void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exists) {
+    auto topology = LockTopologyShared(StatementStopToken());
+    DropAdmitted(name, users, if_exists, std::nullopt);
+}
+
+void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch) {
     RequireWritable("DROP TABLE");
     auto metadata = LockFeatureMetadataShared();
     // As RENAME TO: backup metadata capture and pinning exclude a drop, so a
@@ -2171,6 +2222,7 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     }
     if (table == nullptr) table = Require(name);
     std::lock_guard ddl(table->ddl_mutex_);
+    if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
     const TableOptions options = table->Info().options;
     auto store = table->BeginExclusive();
     if (!store) {
@@ -2210,16 +2262,13 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     // commands on it would wait forever. Unless it is served again or gone,
     // it is fenced, with a fence made now, while a failure still serves it.
     auto fence = PrepareFence(table, table->name_, kFenceDropUnknown);
+    fence.mapped().topology_unresolved = true;
     // A table created later under this name must not issue this table's
     // tokens again: the data directory keeps a floor above all of them,
     // durably before the drop. Failing here fails the drop.
     RaiseVersionFloor(store->version_clock_ceiling_.load(std::memory_order_acquire));
     admission.Dismiss();
-    bool gone = false;
-    ScopeExit retire([&] {
-        if (gone) RetireTable(*table, options);
-        else FenceTable(*table, options, std::move(fence));
-    });
+    ScopeExit retire([&] { FenceTable(*table, options, std::move(fence)); });
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
     store->HandOverUnsyncedOnClose(unsynced);
     store.reset();
@@ -2251,12 +2300,11 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
                     "table could not be dropped or reopened; it is fenced until RECOVER TABLE or a restart",
                     {{"table", table->name_}, {"error", reopen_error.what()}});
                 fence.mapped().reason = kFenceDropReopen;
+                fence.mapped().topology_unresolved = false;
             }
             throw;
         }
-        // Moved out, but a later step (directory sync) failed: the table is
-        // gone from this server; the failure is still reported.
-        gone = true;
+        // The old name stays fenced until recovery syncs the visible move.
         throw std::runtime_error(
             "table '" + table->name_ + "' was removed but the change may not be durable: " +
             e.what());

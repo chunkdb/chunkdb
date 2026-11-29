@@ -39,7 +39,7 @@ Other pushes on the same stream:
 
 ## WATCH CATALOG marker
 
-The whole-catalog event of WATCH CATALOG gains an eighth element, `whole` (true; false in every other catalog event), so APPLY CATALOG can drop followers whose epoch the whole catalog no longer lists; arrays grow at the end, so older clients ignore it.
+WATCH CATALOG carries an eighth element as a bulk string. `snapshot` authorizes APPLY CATALOG to drop followers whose epochs the inventory omits. Changes carry `delta`, and uncertain inventories carry `incomplete`. APPLY CATALOG requires a string marker so a boolean from an earlier sender cannot turn an incomplete snapshot into a delta.
 
 ## Capture
 

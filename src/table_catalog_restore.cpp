@@ -8,6 +8,7 @@
 
 #include "backup.hpp"
 #include "checkpoint.hpp"
+#include "catalog_apply.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/logging.hpp"
@@ -74,6 +75,7 @@ class RestoreProgressLog {
 
 TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request) {
     RequireWritable("RESTORE TABLE");
+    auto topology = LockTopologyShared(request.cancelled);
     RequireNewTableName(request.name);
     const auto require_name = [&] {
         migration_health_->Check();
@@ -159,6 +161,7 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         require_name();
         RequireUnusedEpoch(result.epoch);
         undo_fence = PrepareFence(nullptr, request.name, kFenceRestore, result.epoch);
+        undo_fence.mapped().topology_unresolved = true;
         entry = PrepareServed(request.name);
         // The copied chunks keep their versions, which may equal versions a
         // table dropped or renamed away under this name gave: they report the
@@ -270,6 +273,12 @@ std::optional<FeedSlotRecords> RequireSlotResync(const std::filesystem::path& di
 }  // namespace
 
 void TableCatalog::SwapTables(std::string_view first, std::string_view second, std::stop_token cancelled) {
+    auto topology = LockTopologyShared(cancelled);
+    SwapAdmitted(first, second, cancelled, std::nullopt);
+}
+
+void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
+    std::optional<std::pair<StoreId, StoreId>> follower_epochs) {
     RequireWritable("SWAP TABLES");
     RequireValidTableName(first);
     RequireValidTableName(second);
@@ -289,6 +298,11 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     const std::array<std::shared_ptr<Table>, 2U> tables{Require(names[0]), Require(names[1])};
     std::unique_lock ddl_first(tables[0]->ddl_mutex_);
     std::unique_lock ddl_second(tables[1]->ddl_mutex_);
+    if (follower_epochs) {
+        if (first != names[0]) std::swap(follower_epochs->first, follower_epochs->second);
+        RequireCatalogFollower(*tables[0], follower_epochs->first);
+        RequireCatalogFollower(*tables[1], follower_epochs->second);
+    }
     const std::array<TableOptions, 2U> options{tables[0]->Info().options, tables[1]->Info().options};
     std::array<std::shared_ptr<ChunkStore>, 2U> stores;
     ScopeExit serving([&] {
@@ -403,6 +417,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     if (failure && swap_recovery_required) {
         for (std::size_t i = 0; i < stores.size(); ++i) {
             fences[i].mapped().reason = kFenceSwapPending;
+            fences[i].mapped().topology_unresolved = true;
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
         try {
@@ -463,6 +478,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
             {{"tables", names[0] + "," + names[1]}, {"error", error.what()}});
         for (std::size_t i = 0; i < stores.size(); ++i) {
             tables[i]->ended_.store(kWatchSwapped, std::memory_order_release);
+            fences[i].mapped().topology_unresolved = true;
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
         throw;
@@ -493,6 +509,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
             tables[i]->EndExclusive(nullptr, options[i]);
         } else {
             fences[i].mapped().reason = kFenceSwapReopen;
+            fences[i].mapped().topology_unresolved = true;
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
     }
@@ -517,6 +534,12 @@ constexpr const char* kWatchRenamed = "watched table was renamed; watch it again
 }  // namespace
 
 void TableCatalog::RenameTable(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled) {
+    auto topology = LockTopologyShared(cancelled);
+    RenameAdmitted(name, new_name, users, cancelled, std::nullopt);
+}
+
+void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users,
+    std::stop_token cancelled, std::optional<StoreId> follower_epoch) {
     RequireWritable("ALTER TABLE ... RENAME TO");
     RequireValidTableName(name);
     RequireNewTableName(new_name);
@@ -530,6 +553,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     std::shared_lock backup_metadata(backup_metadata_gate_, std::adopt_lock);
     const auto table = Require(from);
     std::lock_guard ddl(table->ddl_mutex_);
+    if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
     const TableOptions options = table->Info().options;
     auto store = table->BeginExclusive(/*closing=*/false, cancelled);
     if (!store) {
@@ -558,6 +582,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     const std::filesystem::path new_dir = TablesDir() / to;
     // Made now, so that fencing and publishing do not allocate.
     auto fence = PrepareFence(table, to, kFenceRenameUnknown);
+    fence.mapped().topology_unresolved = true;
     auto old_fence = PrepareFence(table, from, kFenceRenameRefusedReopen);
     auto entry = PrepareServed(to);
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
@@ -638,6 +663,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
             {{"table", from}, {"name", to}, {"error", error.what()}});
         table->ended_.store(kWatchRenamed, std::memory_order_release);
         old_fence.mapped().reason = kFenceRenameUnknown;
+        old_fence.mapped().topology_unresolved = true;
         old_fence.mapped().epoch.reset();
         {
             std::unique_lock lock(tables_mutex_);

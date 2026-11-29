@@ -1131,6 +1131,7 @@ void TestNameFloorManifestCodec() {
 }
 
 void TestNamedFeatureRegistry() {
+    assert(chunkdb::FindFeature("catalog_apply")->incompat == 0x800U);
     std::uint32_t bits = 0U;
     for (const auto& feature : chunkdb::kFeatureRegistry) {
         assert(!feature.name.empty() && !feature.ownership.empty());
@@ -1139,7 +1140,8 @@ void TestNamedFeatureRegistry() {
         assert((bits & feature.incompat) == 0U);
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
-            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision));
+            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
+            feature.incompat != chunkdb::kFeatureCatalogApply));
     }
     assert(!chunkdb::FindFeature("unknown"));
     assert(bits == chunkdb::kKnownFeatures.incompat);

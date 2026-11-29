@@ -59,6 +59,8 @@ struct CatalogState {
     std::set<std::string, std::less<>> unknown_tables;
     // Tables whose slots cannot be listed now: their published slots stay.
     std::set<std::string, std::less<>> unknown_slots;
+    // A namespace change needs recovery before table records can be published.
+    bool topology_unresolved = false;
 };
 
 class CatalogSubscription;
@@ -111,7 +113,8 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
         // Null for a drop.
         const std::string* data = nullptr;
     };
-    [[nodiscard]] std::string Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events) const;
+    [[nodiscard]] std::string Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events,
+        bool whole = false) const;
     // The whole catalog at revision_; cached until the next push. Under mutex_.
     [[nodiscard]] std::shared_ptr<const std::string> Whole(bool users);
     // Drops the published records and the history; under mutex_.
@@ -123,6 +126,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     [[nodiscard]] std::vector<std::function<void()>> NotifiesLocked() const;
     // Tables `state` could not read, for the next Refresh to read again.
     void RetryLocked(const CatalogState& state);
+    void SetWholeCompleteLocked(bool complete);
 
     const Reader reader_;
     const std::size_t buffer_bytes_;
@@ -130,6 +134,9 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // Serializes Refresh and Subscribe: each reads the state and publishes it
     // as one step, so a later revision never shows an older state.
     std::mutex refresh_mutex_;
+    // A refresh overlapped another catalog decision or an unresolved name.
+    // Read the entire catalog on the next settled refresh.
+    bool pending_all_ = false;
     // Under refresh_mutex_: tables the last read could not read.
     std::set<std::string, std::less<>> retry_;
     mutable std::mutex mutex_;
@@ -147,6 +154,8 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // Every entry up to this revision has left history_; entries can skip revisions.
     std::uint64_t dropped_through_ = 0U;
     std::uint64_t whole_revision_ = 0U;
+    bool whole_complete_ = false;
+    bool whole_tables_read_ = false;
     std::shared_ptr<const std::string> whole_full_, whole_limited_;
 };
 

@@ -1,6 +1,6 @@
 # Replication apply
 
-`APPLY $1` accepts single-table commit and progress pushes for follower tables (DESIGN-2.0 F3, #146 box 4).
+`APPLY $1` accepts single-table commit and progress pushes for follower tables and `APPLY CATALOG $1` sets up their catalog (DESIGN-2.0 F3, #146 box 4).
 The [feed reference](../reference/FEED.md#apply) describes the implemented push format.
 `REPLICATION_FEED.md` describes the planned `WATCH t REPLICATION` sender (box 3).
 The mirror test is planned for box 5 and the follower program comes after 2.0.
@@ -71,23 +71,24 @@ That restore mode will also require the `feed_slots` table feature.
 
 ### APPLY GROUP (planned)
 
-`APPLY GROUP $1 [$2 ...]` applies the pushes of one cross-table transaction, one per follower table, all with the same `txn`, as one commit group on the follower in the strongest mode of its tables, each table at its push's revision.
-It waits for commit groups (#136). A program holds each table's stream at a group push until every member has arrived; groups take versions under their locks in one order, so two groups never wait for each other.
+`APPLY GROUP $1 [$2 ...]` currently returns INVALID_ARGUMENT. It waits for commit group replication (#136).
+The planned statement applies one cross-table transaction with the same `txn` on every member, in the strongest mode of its tables and at each table's own revision.
+A program holds each table's stream at a group push until every member has arrived. Groups take versions under their locks in one order, so two groups never wait for each other.
 
-### APPLY CATALOG (planned)
+### APPLY CATALOG
 
-`APPLY CATALOG $1` applies one WATCH CATALOG push; it needs REPLICATION and waits for the durable catalog revision (#304).
+`APPLY CATALOG $1` takes one WATCH CATALOG push or progress push. It needs REPLICATION and an exclusive writer with `catalog_revision` and `catalog_apply`.
 Table entries only:
-- `create`: a follower of the entry's epoch with its columns, chunk columns, geometry, checks and options; skipped when the name already holds a follower of that epoch, so a table seeded by RESTORE ... FOLLOWER stays.
+- `create`: a follower of the entry's epoch with its columns, chunk columns, geometry, checks and options. A matching follower keeps its data and local options. A missing table at a schema version above 1 needs a seed that carries the missing schema history.
 - `drop`: drops the follower of that name (its `data` is null); skipped when the name holds no follower.
 - A `drop` of a name and a `create` in the same event whose epoch is that follower's (RENAME TO) rename the follower; `alter` of two names that exchange epochs (SWAP TABLES) swaps them.
-- Other `alter` entries change nothing: schema changes arrive in the table's own `schema` pushes, and options stay local.
+- An `alter` naming a new epoch can represent a drop and create combined into one refresh. An `alter` of a matching epoch leaves schema and options in place. The table stream owns schema changes.
 
-Users, grants and slots are not applied: each server keeps its own.
+Users, grants, slots and indexes stay local. Replay leaves local grants on their existing names and ignores the reserved legacy name `catalog`.
 A follower made from a whole-catalog `create` is empty; when the primary table has data, its replication watch from revision 0 answers resync and the program seeds the table from a backup.
-The applied catalog position, epoch and revision, is stored in `data_dir/chunkdb.follow` (atomic replace with file and directory sync) after the entries are applied; entries are idempotent, so a crash in between applies them again.
-APPLY CATALOG answers `{epoch, revision}`, skips a push at or below the stored revision of the same epoch, and SHOW STATUS reports the position as `applied_catalog`.
-To be agreed with WATCH CATALOG: the whole-catalog event carries a marker, so APPLY CATALOG can drop followers whose epoch it no longer lists.
+The `snapshot` marker authorizes the receiver to reconcile the follower inventory, including dropping followers whose epochs the snapshot omits. The sender uses `incomplete` for a snapshot of uncertain completeness and combines overlapping deltas after the in-flight decisions settle.
+The applied catalog position, epoch and revision, is stored in `data_dir/chunkdb.follow` by atomic replace with file and directory sync after the entries are applied. Topology admission excludes concurrent local name changes through publication. An exclusive writer syncs the parent directory on first loading an existing position after restart. A crash before publication leaves the earlier position and the completed operations can be replayed by matching names and epochs.
+APPLY CATALOG answers `{epoch, revision}` and skips a push at or below the stored revision of the same epoch. SHOW APPLIED CATALOG returns the position under REPLICATION. SHOW STATUS reports it as `applied_catalog`. Send a complete snapshot for the initial position or a new epoch, and forward later pushes in stream order.
 
 ## Rights
 
@@ -99,9 +100,11 @@ HELLO adds feature `replication_apply`.
 
 Ordinary tables: statement admission checks one flag of the table it already holds; a measurement window covers this.
 Each APPLY of a commit syncs the transaction intent and each written WAL, including for one chunk.
+APPLY CATALOG serializes upstream position updates, takes existing DDL locks for name changes and syncs the position file and its directory. Plain table reads and writes take no additional locks, allocations or filesystem calls.
 
 ## Tests
 
 The engine tests use synthetic commit and progress pushes and check commit identity, retry after rollback, epoch uniqueness and restart position.
 The crash cases cover each durability mode with a commit larger than the follower's transaction chunk limit.
+Catalog tests use synthetic WATCH CATALOG pushes to test creation, name changes, drops, progress, rights and refusals. Catalog crash cases restart after a partial event, after all its table changes and after the new position is stored.
 The planned mirror test (box 5) will replay real REPLICATION pushes and compare GET CHUNK forms, SCAN SINCE identities, DESCRIBE and both WATCH streams.

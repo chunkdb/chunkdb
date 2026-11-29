@@ -164,6 +164,8 @@ void TestChunkModelScan() {
     assert(Get<cql::CompactTombstones>("COMPACT TOMBSTONES t BEFORE 0").before == 0U);
     assert(Get<cql::ShowTableStats>("SHOW TABLE STATS t").table == "t");
     assert(Get<cql::Apply>("APPLY $1", 1U).push.index == 1U);
+    assert(Get<cql::Apply>("APPLY CATALOG $1", 1U).kind == cql::Apply::Kind::kCatalog);
+    assert(Get<cql::Apply>("APPLY GROUP $1 $2", 2U).kind == cql::Apply::Kind::kGroup);
     assert(cql::Parse("apply $1").parameters == 1U);
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");
@@ -553,6 +555,7 @@ void TestAlterAndOtherStatements() {
     (void)Get<cql::ShowTables>("SHOW TABLES");
     (void)Get<cql::ShowMetrics>("show metrics");
     (void)Get<cql::ShowStatus>("SHOW STATUS");
+    (void)Get<cql::ShowAppliedCatalog>("SHOW APPLIED CATALOG");
     assert(Get<cql::EnableFeature>("ENABLE FEATURE 'feed_slots'").name == "feed_slots");
     assert(Get<cql::Describe>("DESCRIBE world").table == "world");
     assert(Get<cql::RecoverTable>("recover table world").table == "world");

@@ -85,15 +85,20 @@ struct Push {
     bool user_null = true;
     std::string user;
     std::vector<Event> events;
+    std::optional<bool> whole{};
 };
 
 Push CatalogPush(const std::string& bytes) {
     const auto reply = Parse(bytes);
-    assert(reply.type == '>' && reply.items.size() == 7U && reply.items[0].value == "catalog");
+    assert(reply.type == '>' && reply.items.size() == 8U && reply.items[0].value == "catalog");
     assert(reply.items[1].type == '$' && reply.items[1].value.size() == 32U);
     assert(reply.items[3].type == ':');
     assert(reply.items[6].type == '_');
     Push push{reply.items[1].value, std::stoull(reply.items[2].value), reply.items[4].type == '_', reply.items[4].value, {}};
+    assert(reply.items[7].type == '$');
+    const auto& marker = reply.items[7].value;
+    assert(marker == "snapshot" || marker == "delta" || marker == "incomplete");
+    if (marker != "incomplete") push.whole = marker == "snapshot";
     for (const auto& item : reply.items[5].items) {
         const auto& table = Field(item, "table");
         const auto& data = Field(item, "data");
@@ -227,7 +232,7 @@ void TestWholeCatalogThenChanges() {
     auto watch = feed->Subscribe(true, [&] { ++notified; });
     assert(watch->revision() == 0U);
     const auto whole = CatalogPush(NextBytes(*watch));
-    assert(whole.revision == 0U && whole.user_null);
+    assert(whole.revision == 0U && whole.user_null && whole.whole == true);
     assert(Render(whole.events) == "table create t . one|table create x . x1|user create u . user|slot create s t owner u");
     assert(!watch->Next());
 
@@ -239,6 +244,7 @@ void TestWholeCatalogThenChanges() {
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     assert(notified == 1U);
     const auto change = CatalogPush(NextBytes(*watch));
+    assert(change.whole == false);
     assert(change.epoch == whole.epoch && change.revision == 1U && !change.user_null && change.user == "admin");
     assert(Render(change.events) == "user drop u . .|table alter t . two|slot create s2 t owner u");
     assert(!watch->Next());
@@ -320,6 +326,29 @@ void TestUnknownTableKeepsRecords() {
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     const auto dropped = CatalogPush(NextBytes(*watch));
     assert(Render(dropped.events) == "table drop t . .");
+}
+
+void TestUnsettledCatalogSnapshot() {
+    FakeCatalog catalog;
+    catalog.SetTable("t", "one");
+    catalog.unknown.insert("t");
+    auto feed = MakeFeed(catalog);
+    auto first = feed->Subscribe(true, {});
+    assert(!CatalogPush(NextBytes(*first)).whole.has_value());
+    catalog.unknown.clear();
+    feed->Begin();
+    feed->Refresh(CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
+    auto second = feed->Subscribe(true, {});
+    assert(CatalogPush(NextBytes(*second)).whole == true);
+
+    first.reset();
+    second.reset();
+    feed->Begin();
+    auto during = feed->Subscribe(true, {});
+    assert(!CatalogPush(NextBytes(*during)).whole.has_value());
+    feed->Refresh(CatalogScope{.tables = {"t"}, .all_tables = false}, "admin", false);
+    auto settled = feed->Subscribe(true, {});
+    assert(CatalogPush(NextBytes(*settled)).whole == true);
 }
 
 void TestOverflowSendsResyncAndWholeCatalog() {
@@ -970,6 +999,7 @@ void TestUnreadTableKeepsMark() {
 int main() {
     TestNoSubscriberReadsNothing();
     TestWholeCatalogThenChanges();
+    TestUnsettledCatalogSnapshot();
     TestUsersHiddenWithoutManagesUsers();
     TestUnknownTableKeepsRecords();
     TestOverflowSendsResyncAndWholeCatalog();

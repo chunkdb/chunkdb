@@ -23,6 +23,8 @@ If that write fails, the statement fails before its change.
 End takes a revision for a statement that entered its decision and records it before publishing changes at that revision.
 A stop accepted before the decision takes no statement revision, and on an exclusive writer End can clear its provisional mark at the current revision once other statements and unread tables no longer need it.
 End runs under the feed's refresh mutex, so revisions are published in the order they are taken.
+When a refresh overlaps another catalog decision, the feed keeps its last published state and reads the whole catalog after the outstanding decisions finish. The resulting delta can contain several changes and has no statement author.
+A namespace failure leaves the table names fenced. The feed holds changes while any such fence remains, and recovery syncs the directories before removing a fence.
 A whole-catalog read takes its revision after the read and uses the current revision when the clock is settled and no statement ran during the read.
 When a statement overlaps the read, the read takes a new revision and keeps the record marked.
 Watches advance across revisions with no visible changes through progress or a later visible change.

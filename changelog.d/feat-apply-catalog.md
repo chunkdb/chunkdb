@@ -1,0 +1,2 @@
+- Add APPLY CATALOG to create, move and drop follower tables from WATCH CATALOG and resume from a durable upstream position. (#146)
+- Publish settled catalog topology changes, mark complete and incomplete WATCH CATALOG snapshots, and expose the saved position through SHOW APPLIED CATALOG and SHOW STATUS. (#146)

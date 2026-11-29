@@ -7133,7 +7133,7 @@ template <typename Client> std::string ReadWatchError(Client& client) {
 }
 // The event of a catalog push for `kind` and `name`, or null.
 const FeedReply* CatalogEvent(const FeedReply& push, std::string_view kind, std::string_view name) {
-    assert(push.type == '>' && push.items.size() == 7U && push.items[0].value == "catalog");
+    assert(push.type == '>' && push.items.size() == 8U && push.items[0].value == "catalog");
     assert(push.items[3].type == ':' && push.items[5].type == '*' && push.items[6].type == '_');
     for (const auto& event : push.items[5].items)
         if (FeedMap(event, "kind").value == kind && FeedMap(event, "name").value == name) return &event;
@@ -7218,6 +7218,7 @@ void TestWatchCatalog() {
     const auto epoch = FeedStart(start).substr(0, 32U);
     const auto whole = ReadFeedReply(full);
     assert(whole.items[1].value == epoch && whole.items[4].type == '_');
+    assert(whole.items[7].type == '$' && whole.items[7].value == "snapshot");
     const auto* table = CatalogEvent(whole, "table", "default");
     assert(table != nullptr && FeedMap(*table, "action").value == "create" && FeedMap(*table, "table").type == '_');
     assert(CatalogEvent(whole, "user", kAdminUser) != nullptr && CatalogEvent(whole, "user", "mon") != nullptr);
@@ -7232,6 +7233,7 @@ void TestWatchCatalog() {
     admin.SendLine("CREATE TABLE cat_t (n u8) CHUNK 4 x 4"); assert(admin.ReadLine() == "+OK\r\n");
     const auto created = ReadCatalogPush(full);
     assert(created.items[1].value == epoch && created.items[4].value == kAdminUser);
+    assert(created.items[7].type == '$' && created.items[7].value == "delta");
     const auto created_revision = std::stoull(created.items[2].value);
     table = CatalogEvent(created, "table", "cat_t");
     assert(table != nullptr && FeedMap(*table, "action").value == "create");

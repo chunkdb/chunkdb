@@ -359,6 +359,7 @@ struct SwapTables {
 };
 struct ShowMetrics {};
 struct ShowStatus {};
+struct ShowAppliedCatalog {};
 struct ShowConnections {};
 struct Cancel { std::uint64_t id = 0U; };
 struct KillConnection { std::uint64_t id = 0U; };
@@ -472,7 +473,11 @@ struct CompactTombstones {
 };
 struct ShowTableStats { std::string table; };
 // APPLY $1: one WATCH t REPLICATION push (docs/design/REPLICATION_APPLY.md).
-struct Apply { Parameter push; };
+struct Apply {
+    enum class Kind { kTable, kCatalog, kGroup };
+    Parameter push;
+    Kind kind = Kind::kTable;
+};
 
 using Statement = std::variant<
     GetBlock,
@@ -494,6 +499,7 @@ using Statement = std::variant<
     SwapTables,
     ShowMetrics,
     ShowStatus,
+    ShowAppliedCatalog,
     ShowConnections,
     Cancel,
     KillConnection,
@@ -536,6 +542,7 @@ struct Parsed {
 // Parses one statement (docs/CQL.md). Throws ParseError naming the
 // first token that does not fit, with its 1-based column.
 [[nodiscard]] Parsed Parse(std::string_view line);
+[[nodiscard]] ColumnType ParseColumnType(std::string_view text);
 // The steps of a recorded MIGRATE statement: one statement, or several
 // separated by `;`. Throws ParseError as MIGRATE does.
 [[nodiscard]] std::vector<Statement> ParseMigrationSteps(std::string_view text);

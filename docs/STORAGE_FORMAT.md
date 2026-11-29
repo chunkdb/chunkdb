@@ -28,6 +28,7 @@ Use the same operating-system account for later starts and offline tools.
 data_dir/
   chunkdb.manifest                    data-directory identity, features, version floor
   chunkdb.catalog                     catalog epoch and revision of WATCH CATALOG, with catalog_revision
+  chunkdb.follow                      upstream epoch and revision of APPLY CATALOG, with catalog_apply
   chunkdb.users                       user verifiers and grants, when authentication is configured
   chunkdb.migrations                  completed named migration records, when present
   chunkdb.migration.pending           decided migration awaiting completion, when present
@@ -118,6 +119,7 @@ Directory and table incompat bit 6 (`0x40`), named `commit_groups`, owns checked
 It also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`; a missing claimed owner is damage.
 Directory incompat bit 7 (`0x80`), named `catalog_revision`, owns `chunkdb.catalog`; a build without it would change the catalog without recording a revision, so it must refuse the directory.
 Directory and table incompat bit 9 (`0x200`), named `messages`, owns MESSAGE WAL TLVs.
+Directory incompat bit 11 (`0x800`), named `catalog_apply`, owns `chunkdb.follow`.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
 
 Data-directory incompat bit 1 (`0x2`) enables named migrations.
@@ -178,6 +180,21 @@ A start writes no record and advances past the stored revision if the record is 
 A whole-catalog read advances again while the record is marked or still behind the startup revision.
 A missing or unreadable record starts a new epoch at revision 0, written by the first mark or read.
 Backups do not copy it, so a restored directory starts a new epoch.
+
+### Applied catalog position
+
+`data_dir/chunkdb.follow` is 36 bytes. Its integers are little endian.
+
+| Offset | Field |
+|---|---|
+| 0 | `CKFP` (4 bytes) |
+| 4 | Format `1` (`u16`) |
+| 6 | Reserved zero (`u16`) |
+| 8 | Nonzero upstream catalog epoch (16 bytes) |
+| 24 | Upstream catalog revision (`u64`) |
+| 32 | CRC32 of bytes 0–31 (`u32`) |
+
+The exclusive writer creates or replaces this file atomically with file and directory sync after applying the event. After restart the exclusive writer syncs the parent directory on first reading a valid position. Missing means APPLY CATALOG has no upstream position. A malformed record fails APPLY CATALOG and position queries on the exclusive writer and is an error in `chunkdb_verify`. Backups leave it out.
 
 ### Table manifest
 
