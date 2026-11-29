@@ -1,7 +1,7 @@
 # Replication feed
 
-`WATCH t REPLICATION` streams everything a mirror needs to keep a copy of table `t` identical to the primary: same epoch, revisions, chunk versions, values, tombstones and schema (DESIGN-2.0 F3, #146 box 3).
-`APPLY` (box 4) consumes it; the follower program comes after 2.0.
+This is the proposed sending side of replication (DESIGN-2.0 F3, #146 box 3). `WATCH t REPLICATION`, `replication_watch`, the collect and compact pushes, and the WATCH CATALOG `whole` field are unimplemented.
+The server accepts externally supplied commit and progress pushes via [APPLY](../reference/FEED.md#apply). Existing WATCH statements emit their own documented push shapes.
 
 ## Statement
 

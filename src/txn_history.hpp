@@ -251,9 +251,9 @@ inline constexpr std::string_view kTxnIntentSuffix = ".rollback";
 [[nodiscard]] bool IsTxnIntentFileName(std::string_view name) noexcept;
 // A transaction intent's name or one of its temporary files.
 [[nodiscard]] bool IsTxnIntentArtifactName(std::string_view name) noexcept;
-// For a read-only load: the WAL boundary that pending rollback intents set for
-// `coord` (the smallest when several list it), from the intents' bytes.
-// Throws std::runtime_error for a malformed intent.
+// For a read-only load, returns the WAL boundary set by pending rollback
+// intents for `coord`, or nullopt when none names it. Throws std::runtime_error
+// for malformed intents or conflicting boundaries.
 [[nodiscard]] std::optional<std::uint64_t> TxnRollbackBoundaryForChunk(
     const std::vector<std::vector<std::uint8_t>>& intents,
     const ChunkCoord& coord, const Geometry& geometry, const StoreId& table_id);

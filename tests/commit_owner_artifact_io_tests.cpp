@@ -889,8 +889,6 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         assert(LoadFile(root / "sentinel") == Bytes{'s'});
     }
 }
-// Only a lock that pinned its root may stage, and the pin refuses a symlinked
-// root before the lock directory is created.
 // Every lock pins its root, following a link at the root itself once: a writer
 // stages through a lock taken without the explicit overload, and a lock and a
 // writer opened through a symlinked alias reach the target directory.
