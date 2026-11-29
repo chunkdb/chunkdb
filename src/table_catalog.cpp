@@ -1232,15 +1232,25 @@ TableCatalog::TableCatalog(CatalogConfig config)
             ThrowUnconvertedDataDir(config_.data_dir, *entry);
         }
     }
-    process_lock_ = AcquireWriterLock(
+    const bool shared_writer = writable && config_.allow_multiple_processes;
+    if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
 
-    if (!process_lock_ && TableSwapPending(config_.data_dir))
-        throw std::runtime_error("pending swap recovery requires the exclusive writer lock: " +
-            (config_.data_dir / kTableSwapPendingFileName).string());
-    if (config_.allow_multiple_processes && std::filesystem::exists(config_.data_dir / kMigrationPendingFileName))
-        throw MigrationRecoveryRequiredError("pending migration recovery requires the exclusive writer lock");
+    const auto require_recovery_lock = [&] {
+        if (!process_lock_ && TableSwapPending(config_.data_dir))
+            throw std::runtime_error("pending swap recovery requires the exclusive writer lock: " +
+                (config_.data_dir / kTableSwapPendingFileName).string());
+        if (config_.allow_multiple_processes && std::filesystem::exists(config_.data_dir / kMigrationPendingFileName))
+            throw MigrationRecoveryRequiredError("pending migration recovery requires the exclusive writer lock");
+    };
+    require_recovery_lock();
     OpenDataDirManifest();
+    if (shared_writer) {
+        // First open can need a temporary exclusive lock to publish the
+        // manifest. Now exclude exclusive writers for the catalog lifetime.
+        shared_process_lock_ = std::make_unique<ProcessLock>(config_.data_dir, ProcessLock::Mode::kShared);
+        require_recovery_lock();
+    }
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
         throw std::runtime_error("pending feature activation requires the exclusive writer lock");
@@ -1297,6 +1307,7 @@ TableCatalog::~TableCatalog() {
         table->EndExclusive(nullptr, options);
     }
     process_lock_.reset();
+    shared_process_lock_.reset();
 }
 
 std::filesystem::path TableCatalog::TablesDir() const {

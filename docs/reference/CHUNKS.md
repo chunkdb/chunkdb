@@ -225,7 +225,7 @@ BEFORE n forgets eligible retained tombstones through `min(n - 1, completed_revi
 Forgetting a tombstone removes its version token and permanently raises the cumulative deletion floor.
 Requests below that floor receive `RESYNC_REQUIRED` with `floor`, `epoch`, and a known current frontier.
 Compaction does not discard a durable slot's independently retained history.
-A failure during publication fences the table and logs the cause on the server. Use RECOVER TABLE or restart the writer to bring the table back into service.
+A failure during publication fences the table before the server logs the cause. Use RECOVER TABLE or restart the writer to bring the table back into service.
 
 ## Filter a scan
 

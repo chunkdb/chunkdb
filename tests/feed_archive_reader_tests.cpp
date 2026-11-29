@@ -4,6 +4,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <string_view>
 
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/crc32.hpp"
@@ -27,9 +28,12 @@ void Save(const std::filesystem::path& path, const std::vector<std::uint8_t>& by
     assert(file.good());
 }
 
-void Reject(const std::function<void()>& action) {
+void Reject(const std::function<void()>& action, std::string_view reason = {}) {
     bool rejected = false;
-    try { action(); } catch (const std::exception&) { rejected = true; }
+    try { action(); }
+    catch (const std::exception& error) {
+        rejected = reason.empty() || std::string_view(error.what()).find(reason) != std::string_view::npos;
+    }
     assert(rejected);
 }
 
@@ -189,6 +193,9 @@ void PartialAndBoundaries() {
     assert(rollback.Next()->position.revision == 2U && !rollback.Next());
     assert(LoadFile(live) == fixture.Wal(coord, {first, second}));
     Save(TxnIntentPath(fixture.directory.path(), 3U), SerializeTxnIntent(
+        {TxnIntentState::kRollback, 3U, {{coord, boundary + 1U}}}, fixture.geometry.dims(), fixture.epoch));
+    Reject([&] { (void)fixture.Reader(0U, 2U); }, "rollback WAL boundary ends inside a frame header");
+    Save(TxnIntentPath(fixture.directory.path(), 3U), SerializeTxnIntent(
         {TxnIntentState::kCommitted, 3U, {{coord, boundary}}}, fixture.geometry.dims(), fixture.epoch));
     auto committed = fixture.Reader(0U, 3U);
     assert(committed.Next()->position.revision == 2U && committed.Next()->position.revision == 3U && !committed.Next());
@@ -220,9 +227,15 @@ void ConditionalBoundaries() {
     assert(rollback.Next()->position.revision == 2U && !rollback.Next());
     Save(TxnIntentPath(fixture.directory.path(), 4U), SerializeTxnIntent(
         {TxnIntentState::kRollback, 4U, {{coord, 0U}}}, fixture.geometry.dims(), fixture.epoch));
-    auto smaller = fixture.Reader(0U, 3U);
-    assert(!smaller.Next());
+    Reject([&] { (void)fixture.Reader(0U, 3U); }, "conflicting pending rollback boundaries");
+    Save(TxnIntentPath(fixture.directory.path(), 4U), SerializeTxnIntent(
+        {TxnIntentState::kRollback, 4U, {{coord, kWalHeaderSize + a.size()}}}, fixture.geometry.dims(), fixture.epoch));
+    auto agrees = fixture.Reader(0U, 3U);
+    assert(agrees.Next()->position.revision == 2U && !agrees.Next());
     std::filesystem::remove(TxnIntentPath(fixture.directory.path(), 4U));
+    save_intent(false, kWalHeaderSize + a.size() + 1U);
+    Reject([&] { (void)fixture.Reader(0U, 2U); }, "rollback WAL boundary ends inside a frame header");
+    assert(LoadFile(live) == fixture.Wal(coord, {a, b}));
     save_intent(true, kWalHeaderSize + a.size());
     auto committed = fixture.Reader(0U, 3U);
     assert(committed.Next()->position.revision == 2U && committed.Next()->position.revision == 3U && !committed.Next());
@@ -232,6 +245,21 @@ void ConditionalBoundaries() {
     save_intent(false, 0U);
     auto missing_zero = fixture.Reader(0U, 3U);
     assert(!missing_zero.Next());
+}
+
+void OversizedConditionalIntentRefusesCatchUp() {
+    Fixture fixture;
+    const auto path = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, {});
+    std::vector<std::uint8_t> bytes{'C', 'K', 'R', 'C'};
+    WriteLe64(bytes, 0U);
+    WriteLe32(bytes, Crc32(bytes));
+    bytes.push_back(0U);
+    Save(path, bytes);
+    std::string failure;
+    try { (void)fixture.Reader(0U, 0U); }
+    catch (const std::runtime_error& error) { failure = error.what(); }
+    assert(failure.starts_with("invalid conditional rollback intent length"));
+    assert(LoadFile(path) == bytes);
 }
 
 void NoncanonicalConditionalIntentRefusesCatchUp() {
@@ -510,6 +538,7 @@ int main() {
     LinkedBaseAndRollover();
     PartialAndBoundaries();
     ConditionalBoundaries();
+    OversizedConditionalIntentRefusesCatchUp();
     NoncanonicalConditionalIntentRefusesCatchUp();
     UserCollectionAndCoordinates();
     HistoricLayout();

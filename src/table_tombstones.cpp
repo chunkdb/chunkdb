@@ -30,7 +30,7 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
     RequireWritable("COMPACT TOMBSTONES");
     auto metadata = LockFeatureMetadataShared();
     const auto table = Require(name);
-    std::lock_guard ddl(table->ddl_mutex_);
+    std::unique_lock ddl(table->ddl_mutex_);
     table->RequireLocalDdl("COMPACT TOMBSTONES");
     const auto options = table->Info().options;
     auto fence = PrepareFence(table, table->name_, kFenceTombstoneReopen);
@@ -125,6 +125,11 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
         return floor;
     } catch (const std::exception& error) {
         if (publication_started) {
+            retire.Dismiss();
+            FenceTable(*table, options, std::move(fence));
+            store.reset();
+            ddl.unlock();
+            metadata.unlock();
             try {
                 LogMessage(LogLevel::kError, LogComponent::kStore,
                     "tombstone compaction failed; the table is fenced until RECOVER TABLE or a restart",

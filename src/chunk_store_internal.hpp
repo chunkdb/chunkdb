@@ -254,6 +254,11 @@ enum class ConditionalIntentState {
     kRollback,
     kCommitted,
 };
+struct ConditionalIntentRecord {
+    ConditionalIntentState state = ConditionalIntentState::kRollback;
+    std::uint64_t wal_boundary = 0U;
+};
+[[nodiscard]] ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path);
 [[nodiscard]] bool TryParseConditionalIntent(
     const std::vector<std::uint8_t>& bytes,
     ConditionalIntentState* out_state,

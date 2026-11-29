@@ -75,6 +75,8 @@ namespace chunkdb {
 
 
 StartupRecoveryScan ScanStartupRecovery(const std::filesystem::path& data_dir, std::uint64_t file_limit) {
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_STARTUP_INVENTORY_LOW_CAP_ONCE"))
+        file_limit = std::min(file_limit, std::uint64_t{1});
     StartupRecoveryScan result;
     std::error_code exists_ec;
     if (!std::filesystem::exists(data_dir, exists_ec) || exists_ec) {

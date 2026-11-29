@@ -72,12 +72,12 @@ An ordinary rejected mutation changes nothing, except when its error explicitly 
 An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
-Recovery and offline feed replay validate the canonical WAL names in conditional intents before trusting their recorded boundaries.
+Recovery and offline feed replay validate the canonical WAL names in conditional intents and every complete nonzero rollback prefix. Conflicting cuts for a chunk refuse admission before recovery changes files or offline replay returns any revisions.
 
 Named migrations use a durable decision containing their metadata change and completion record.
 After an unknown migration outcome, restart and retry the same name and text.
 Checkpoint or collection failures do not silently weaken synced durability.
-A failure during tombstone compaction publication fences the table until RECOVER TABLE or a writer restart. The server logs the failed operation and the cause.
+A failure during tombstone compaction publication fences the table until RECOVER TABLE or a writer restart. The server publishes the fence and releases DDL and feature metadata admission before logging the cause.
 Malformed WAL headers and interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
 
 Keep `chunkdb.version` and `.chunkdb.initialized` with every table's artifacts.

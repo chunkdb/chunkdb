@@ -45,6 +45,9 @@ void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(
 
 namespace chunkdb {
 struct FeatureActivationTestAccess {
+    static bool CanLockMetadataExclusively(TableCatalog& catalog) {
+        return std::unique_lock(catalog.feature_metadata_gate_, std::try_to_lock).owns_lock();
+    }
     static void ReleaseGeometryCopyStorage(Table& table) {
         // No lease can observe this exclusive-owner storage. A later schema
         // copy must allocate just as it would with exhausted vector capacity.
@@ -127,7 +130,11 @@ void CompactionFailureFencesUntilRecovery() {
         });
         std::string failure_log;
         SetLogSinkForTests([&](const std::string& line) {
-            if (line.find("tombstone compaction failed") != std::string::npos) failure_log = line;
+            if (line.find("tombstone compaction failed") == std::string::npos) return;
+            const auto fence = catalog.Fence("t");
+            assert(fence && fence->reason == "tombstone compaction failed during publication");
+            assert(FeatureActivationTestAccess::CanLockMetadataExclusively(catalog));
+            failure_log = line;
         });
         bool failed = false;
         try { (void)catalog.CompactTombstones("t", deleted + 1U); }

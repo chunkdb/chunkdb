@@ -107,6 +107,19 @@ bool TryParseConditionalIntent(
     return TryParseIntent(bytes, out_state, out_committed_wal_size);
 }
 
+ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path) {
+    SharedFileInput input(path);
+    std::vector<std::uint8_t> bytes(kRollbackIntentRecordSize);
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (input.gcount() != static_cast<std::streamsize>(bytes.size()) ||
+        input.peek() != std::char_traits<char>::eof() || input.bad())
+        throw std::runtime_error("invalid conditional rollback intent length: " + path.string());
+    ConditionalIntentRecord record;
+    if (!TryParseIntent(bytes, &record.state, &record.wal_boundary))
+        throw std::runtime_error("invalid conditional rollback intent: " + path.string());
+    return record;
+}
+
 void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
     if (access_mode_ == AccessMode::kReadOnly) {
         return;
@@ -196,17 +209,7 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
         ChunkCoord coord;
         if (!regular || !ParseConditionalIntentFileName(intent_path.filename().string(), geometry_, &coord))
             throw std::runtime_error("invalid conditional intent name: " + intent_path.string());
-        std::uint64_t committed_size = 0;
-        ConditionalIntentState intent_state = ConditionalIntentState::kRollback;
-        SharedFileInput input(intent_path);
-        std::vector<std::uint8_t> bytes(kRollbackIntentRecordSize);
-        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (input.gcount() != static_cast<std::streamsize>(bytes.size()) || input.peek() != std::char_traits<char>::eof())
-            throw std::runtime_error("invalid conditional rollback intent length: " + intent_path.string());
-        if (!TryParseIntent(bytes, &intent_state, &committed_size)) {
-            throw std::runtime_error(
-                "invalid conditional rollback intent: " + intent_path.string());
-        }
+        const auto [intent_state, committed_size] = ReadConditionalIntent(intent_path);
         if (intent_state == ConditionalIntentState::kRollback) {
             admit_cut(coord, committed_size);
             const auto retained = coordinate_index_->EmptyBoundary(coord);

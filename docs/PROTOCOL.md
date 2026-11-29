@@ -169,7 +169,7 @@ DESCRIBE returns `epoch`, `revision`, `dims`, and `chunk_columns` with the schem
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
 DESCRIBE of a fenced table adds `fenced` with its reason and encodes its frontier as null.
-If tombstone compaction fences a table during publication, the reason is `tombstone compaction failed during publication`.
+If tombstone compaction fences a table during publication, the reason is `tombstone compaction failed during publication`. The server makes the fence visible before logging the failure.
 The frontier includes terminal reservation gaps but never crosses an unfinished producer.
 
 | GET clauses | Encoded value |

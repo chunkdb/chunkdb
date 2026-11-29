@@ -1,4 +1,5 @@
-- Preserve staged table operations when a catalog opens without the exclusive writer lock. (#353)
+- Preserve staged table operations without exclusive catalog ownership and refuse mixed exclusive and shared writer opens. (#353)
 - Reject noncanonical conditional intent names during verification and archive replay. (#353)
+- Bound conditional intent reads and reject conflicting or incomplete WAL rollback cuts before disk-scanning feed replay returns revisions. (#353)
 - Report a missing version clock and initialization marker as a verification error when the startup inventory cannot prove the store is new. (#353)
-- Report and log the failure when tombstone compaction fences a table during publication. (#353)
+- Publish a tombstone compaction fence before logging the failure. (#353)
