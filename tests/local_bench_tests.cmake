@@ -48,12 +48,31 @@ execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chun
 if(NOT status STREQUAL "0")
     message(FATAL_ERROR "chunkdb_large_world_bench failed (${status}): ${error}\n${output}")
 endif()
+if(NOT output MATCHES "wal_streams_after_warmup=0")
+    message(FATAL_ERROR "Relaxed sparse warm-up must leave the stream pool empty: ${output}")
+endif()
 file(READ "${large}/run-1-t1/other.txt" run_contents)
 file(READ "${large}/chunkdb-sync-probe.tmp" probe_contents)
 file(GLOB large_contents RELATIVE "${large}" "${large}/*")
 if(NOT large_contents STREQUAL "chunkdb-sync-probe.tmp;run-1-t1" OR
    NOT run_contents STREQUAL "run contents\n" OR NOT probe_contents STREQUAL "probe contents\n")
     message(FATAL_ERROR "chunkdb_large_world_bench modified paths it does not own or left its workspace")
+endif()
+
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1
+        --durability fsync-wal --max-open-wal-streams 1 --output csv
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+    if(NOT status STREQUAL "0" OR NOT output MATCHES "wal_streams_after_warmup\n1,[^\n]*,1\n")
+        message(FATAL_ERROR "Expected one stream after the capped fsync-wal warm-up (${status}): ${error}\n${output}")
+    endif()
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=HEAPPROFILE "${LARGE_BENCH}"
+    --data-dir "${fixture}/unprofiled" --profile-warmup
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "--profile-warmup (requires|is supported)")
+    message(FATAL_ERROR "Expected an error when requesting heap profiles without a running profiler (${status}): ${error}")
 endif()
 
 function(expect_bad_flag binary flag value expected_status)
@@ -67,6 +86,7 @@ endfunction()
 expect_bad_flag("${SMALL_BENCH}" --ops -1 1 --data-dir "${fixture}/invalid-small")
 expect_bad_flag("${LARGE_BENCH}" --threads 4294967296 1 --data-dir "${fixture}/invalid-large"
     --scenario flush --cache 1 --chunks 1 --repeats 1)
+expect_bad_flag("${LARGE_BENCH}" --max-open-wal-streams 0 1 --data-dir "${fixture}/invalid-large")
 expect_bad_flag("${COMPRESSION_BENCH}" --state-bytes 0 2)
 expect_bad_flag("${COMPRESSION_BENCH}" --state-bytes 18446744073709551615 2)
 expect_bad_flag("${COMPRESSION_BENCH}" --iterations 18446744073709551615 2)

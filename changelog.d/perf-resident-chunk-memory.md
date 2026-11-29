@@ -1,0 +1,1 @@
+- Report open WAL streams after sparse-write warm-up and allow Linux heap profiles at that boundary. Successful POSIX durability closes avoid allocating an error label (#325)

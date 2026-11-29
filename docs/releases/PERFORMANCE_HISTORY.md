@@ -305,7 +305,7 @@ Single writer, `--chunks 5000`, 5 repeats (medians):
 | `relaxed` | 17358 | 0.056 | 1380 B |
 | `fsync-wal` | 650 | 1.501 | 2390 B |
 
-For #325, later repeats in the same process added about 922–969 B per warm chunk in `relaxed` and 1420–1461 B in `fsync-wal`. The benchmark samples current RSS before opening the store and after the warm-up writes, and keeps earlier stores alive by default. Both modes use the same resident chunk structure with a WAL batch, scratch storage, and a lazily allocated stream under the open-stream cap. Live heap profiles at the end of warm-up in separate processes are still needed to attribute the RSS difference.
+For #325, later repeats in the same process added about 922–969 B per warm chunk in `relaxed` and 1420–1461 B in `fsync-wal`. The benchmark samples current RSS before opening the store and after the warm-up writes. The recorded build kept earlier stores alive by default. For the allocation paths and commands to collect live heap profiles, see [Resident chunk memory in sparse writes](../design/RESIDENT_CHUNK_MEMORY.md).
 
 Writer scaling, `relaxed`, `--chunks 15000`, 5 repeats (median, range):
 

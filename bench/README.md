@@ -83,6 +83,8 @@ Each store directory is checked and cleaned independently. The outer workspace i
 
 Large-world repeats close their stores before cleanup, after the measured work. In `sparse-writes`, `--close-store` includes the close time in the report.
 
+In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams open at the warm-up boundary. Use `--max-open-wal-streams N` to change the pool cap for this scenario. On Linux, `--profile-warmup` dumps a heap profile before store open and after warm-up when gperftools' full `libtcmalloc` is preloaded and `HEAPPROFILE` is set. See [resident chunk memory](../docs/design/RESIDENT_CHUNK_MEMORY.md#reproduce-and-attribute) for paired RSS and heap profile commands.
+
 Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
 
 `chunkdb_compression_bench` accepts raw states up to 64 MiB and at most 8,388,608 iterations. The iteration limit bounds both latency sample buffers to 128 MiB together.
