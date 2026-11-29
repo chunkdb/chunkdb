@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <system_error>
 #include <type_traits>
 #include <variant>
@@ -53,6 +54,7 @@
 #include "feed_protocol.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "table_options_text.hpp"
 #include "user_registry.hpp"
 #include "migrations.hpp"
@@ -666,7 +668,7 @@ struct FileUsage {
 // and a table directory removed before it is a dropped table; any other
 // error fails the statement. It stops when the statement is stopped.
 [[nodiscard]] FileUsage DirectoryUsage(
-    const std::filesystem::path& root, const std::string& table, const Geometry& geometry) {
+    const std::filesystem::path& root, const std::string& table, const Geometry& geometry, const StoreId& epoch) {
     namespace fs = std::filesystem;
     const auto gone = [](const std::error_code& error) { return error == std::errc::no_such_file_or_directory; };
     // Coordinate names are ASCII. Check the native spelling before narrowing
@@ -674,11 +676,17 @@ struct FileUsage {
     const auto ascii = [](const fs::path& name) {
         return std::ranges::all_of(name.native(), [](auto ch) { return static_cast<unsigned int>(ch) <= 0x7fU; });
     };
-    enum class Place { kRoot, kLarge, kArchive, kOther };
+    enum class Place { kRoot, kLarge, kArchive, kOther, kIndexRoot, kOwnedIndex };
     const auto child = [&](Place parent, const fs::path& path) {
-        if (parent != Place::kRoot) return parent == Place::kLarge ? Place::kOther : parent;
         const auto name = path.filename();
+        if (parent == Place::kIndexRoot) {
+            if (ascii(name) && OwnsTableIndexDirectory(path, epoch))
+                return Place::kOwnedIndex;
+            return Place::kOther;
+        }
+        if (parent != Place::kRoot) return parent == Place::kLarge ? Place::kOther : parent;
         if (name == kFeedArchiveDirName) return Place::kArchive;
+        if (name == kIndexesDirectoryName) return Place::kIndexRoot;
         LargeChunkCoord coord;
         return ascii(name) && ParseLargeChunkName(name.string(), geometry.dims(), &coord) ? Place::kLarge : Place::kOther;
     };
@@ -686,7 +694,8 @@ struct FileUsage {
         ++usage.files;
         usage.bytes += size;
         if (place == Place::kArchive) usage.archive_bytes += size;
-        else if ((place == Place::kRoot || place == Place::kLarge) && file.filename() == kChunkIndexFileName)
+        else if (place == Place::kOwnedIndex ||
+            ((place == Place::kRoot || place == Place::kLarge) && file.filename() == kChunkIndexFileName))
             usage.index_bytes += size;
         else if (place == Place::kLarge) {
             const auto extension = file.extension();
@@ -746,7 +755,8 @@ struct FileUsage {
         if (info.geometry.dims == 3U) Protocol::AppendInteger(reply, third);
     };
     const auto& checks = info.schema.checks;
-    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U));
+    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U) +
+        (info.indexes.empty() ? 0U : 1U));
     key("table");
     Protocol::AppendBulk(reply, info.name);
     key("version");
@@ -816,6 +826,23 @@ struct FileUsage {
             Protocol::AppendBulk(reply, check.name);
             key("expression");
             Protocol::AppendBulk(reply, check.expression);
+        }
+    }
+    if (!info.indexes.empty()) {
+        key("indexes");
+        Protocol::AppendArrayHeader(reply, info.indexes.size());
+        for (const auto& index : info.indexes) {
+            const auto column = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
+                [&](const Column& candidate) { return candidate.id == index.column_id; });
+            Protocol::AppendMapHeader(reply, 4U);
+            key("name");
+            Protocol::AppendBulk(reply, index.name);
+            key("column");
+            Protocol::AppendBulk(reply, column->name);
+            key("prefix");
+            Protocol::AppendNull(reply);
+            key("state");
+            Protocol::AppendBulk(reply, "ready");
         }
     }
     if (fenced != nullptr) {
@@ -935,6 +962,8 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
             if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change)) scope.tables.push_back(rename->new_name);
             return scope;
         },
+        [&](const cql::CreateIndex& create) -> std::optional<CatalogScope> { return tables({create.table}); },
+        [&](const cql::DropIndex& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
         [&](const cql::DropTable& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
         [&](const cql::RecoverTable& recover) -> std::optional<CatalogScope> { return tables({recover.table}); },
         [&](const cql::RestoreTable& restore) -> std::optional<CatalogScope> { return tables({restore.name}); },
@@ -1360,6 +1389,8 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
                 table_change(alter, "ALTER TABLE", "alter_table");
                 if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change)) info.table += "," + rename->new_name;
             },
+            [&](const cql::CreateIndex& create) { table_change(create, "CREATE INDEX", "create_index"); },
+            [&](const cql::DropIndex& drop) { table_change(drop, "DROP INDEX", "drop_index"); },
             [&](const cql::DropTable& drop) { table_change(drop, "DROP TABLE", "drop_table"); },
             [&](const cql::RecoverTable& recover) { table_change(recover, "RECOVER TABLE", "recover_table"); },
             [&](const cql::CompactTombstones& compact) { table_change(compact, "COMPACT TOMBSTONES", "compact_tombstones"); },
@@ -1625,7 +1656,8 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(CommandEngineTestHook::Point::kAfterCatalogTablesCaptured, {});
     }
-    for (const auto& [name, table, fenced] : tables) {
+    for (const auto& [name, table, fenced, catalog_uncertain] : tables) {
+        if (catalog_uncertain) state.unknown_tables.insert(name);
         if (!table) {
             state.unknown_tables.insert(name);
             state.unknown_slots.insert(name);
@@ -2085,12 +2117,13 @@ std::string CommandEngine::ExecuteStatement(
             const std::atomic<CommandEngineTestHook*>& hook;
             bool marked = false;
             bool decided = false;
-            ~CatalogRefresh() {
-                if (!marked) return;
+            ~CatalogRefresh() { Publish(false); }
+            void Publish(bool uncertain) noexcept {
+                if (!std::exchange(marked, false)) return;
                 if (decided) {
                     if (auto* test = hook.load(std::memory_order_acquire)) test->Run(CommandEngineTestHook::Point::kBeforeCatalogRefresh, {});
                 }
-                feed.Refresh(*scope, user, decided);
+                feed.Refresh(*scope, user, decided, uncertain);
             }
         };
         CatalogRefresh catalog_refresh{*catalog_feed_, CatalogScopeOf(parsed.statement), session.user, hook_};
@@ -3267,6 +3300,20 @@ std::string CommandEngine::ExecuteStatement(
                         alter.change);
                     return Protocol::SimpleString("OK");
                 },
+                [&](const cql::CreateIndex& create) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireRight(session, create.table, Right::kAdmin);
+                    catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
+                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
+                    return Protocol::SimpleString("OK");
+                },
+                [&](const cql::DropIndex& drop) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireRight(session, drop.table, Right::kAdmin);
+                    catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
+                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
+                    return Protocol::SimpleString("OK");
+                },
                 [&](const cql::DropTable& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, drop.table, Right::kAdmin);
@@ -3296,6 +3343,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (!HasServerRight(session, ServerRight::kMonitor)) RequireRight(session, stats.table, Right::kRead);
                     std::string reply;
                     std::filesystem::path dir;
+                    StoreId epoch{};
                     std::optional<Geometry> geometry;
                     Table::FeedCounts feeds;
                     // The directory is listed after the lease ends: an exclusive section
@@ -3305,6 +3353,7 @@ std::string CommandEngine::ExecuteStatement(
                         auto& store = lease.store();
                         feeds = session.table->CountFeeds(lease);
                         dir = store.data_dir();
+                        epoch = store.store_id();
                         geometry.emplace(store.geometry());
                         const auto revision = store.CompletedRevision();
                         const auto coordinates = store.CoordinateStats();
@@ -3335,7 +3384,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (auto* hook = hook_.load(std::memory_order_acquire))
                         hook->Run(CommandEngineTestHook::Point::kBeforeTableStatsListing, stats.table);
-                    const auto files = DirectoryUsage(dir, stats.table, *geometry);
+                    const auto files = DirectoryUsage(dir, stats.table, *geometry, epoch);
                     Protocol::AppendBulk(reply, "files");
                     Protocol::AppendInteger(reply, files.files);
                     Protocol::AppendBulk(reply, "disk_bytes");

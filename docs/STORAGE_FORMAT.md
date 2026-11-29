@@ -58,6 +58,7 @@ data_dir/
     L_<lx>_<ly>/C_<cx>_<cy>.chk         checkpoint image
     L_<lx>_<ly>/C_<cx>_<cy>.wal         live delta log
     L_<lx>_<ly>/chunkdb.index          checked coordinate decisions, when listed
+    indexes/<id>/owner                checked index directory ownership
     indexes/<id>/manifest             secondary index manifest (internal format)
     indexes/<id>/run-<generation>     secondary index run
     .chunkdb.quarantine/               chunk files chunkdb_admin quarantine set aside
@@ -135,6 +136,7 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x100` | `slot_partitions` | Directory and tables own the partition format of `chunkdb.slots`. |
 | `0x200` | `messages` | Directory and tables own MESSAGE WAL TLVs. |
 | `0x800` | `wal_archive` | Directory owns continuous WAL archive chains. Archiving must be enabled explicitly. |
+| `0x1000` | `secondary_indexes` | Directory records explicit index activation. Tables with index definitions record option 17. |
 
 `commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
@@ -242,6 +244,7 @@ Options use the same TLV layout as the root manifest:
 | 14 | follower base revision `u64`, including zero | absent |
 | 15 | name floor `u64`, positive | absent |
 | 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
+| 17 | secondary index definitions, required with table feature `secondary_indexes` (`0x1000`) | absent (no indexes) |
 
 Catalog tables repeat their directory's exact scope and require its admitted directory context when opened.
 A standalone table uses role 1 with its own `store_id` as the scope's directory identity; opening an isolated catalog table does not infer standalone ownership.
@@ -260,7 +263,7 @@ SWAP TABLES, ALTER TABLE ... RENAME TO and online RESTORE TABLE refuse an effect
 Types 10 and 11 belong to incompatibility feature `table_lineage` (`0x4`) and must appear together.
 The parent epoch differs from the table's current epoch; the fork revision preserves its exact unsigned value.
 New tables omit both fields.
-Schema and option replacements preserve lineage, the follower marker, the name floor and unknown compatible option entries.
+Schema and option replacements preserve lineage, the follower marker, the name floor, secondary index definitions and unknown compatible option entries.
 Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields, and the restored table opens at least at the directory version floor and above its name floor.
 Committed image and WAL revisions retain their numeric values; reserved tokens belonging to the parent epoch do not set the restored frontier.
 
@@ -595,25 +598,34 @@ Pending compaction refuses read-only opening, and uncertain decided failures fen
 
 ## Secondary indexes
 
-The internal secondary index component (see [Secondary indexes](design/INDEXES.md)) takes recovered chunk coordinates and revisions from its caller and rebuilds from chunk state when a file below cannot be trusted.
-Table startup and statements do not use this component yet.
+Option 17 of `table.manifest` starts with an unsigned byte count from 1 to 16, then one definition per index.
+A definition contains `id:u32`, `column_id:u32`, a `name_length:u8` and that many ASCII name bytes.
+The id is in 1 through 16. Names match `[a-z_][a-z0-9_]*` and have at most 63 bytes. Both ids and names are unique within the table.
+The column id names a fixed-width block column with an index key at most 256 bytes.
+ENABLE FEATURE 'secondary_indexes' records incompatibility bit `0x1000` in the root manifest. The option and the same bit appear together in a table manifest and are removed there when its last index is dropped. Chunk-image and WAL headers omit the bit.
+The 28-byte ownership record contains `CKXO`, the 16-byte epoch, the index id as a little-endian `u32`, and CRC32 over the first 24 bytes. The writer syncs it in a private directory before atomically publishing the numeric index slot.
+DROP INDEX syncs removal of the definition before renaming the owned slot to a private directory. Both normal cleanup and startup sync the parent before erasing a retired directory's contents or owner. Private directories use `.chunkdb-index-<epoch hex>-<id>-creating` and `.chunkdb-index-<epoch hex>-<id>-removing`. Writer startup resumes creation for defined indexes and retires unlisted slots with matching ownership.
+The default location is `indexes/<id>`. If a defined index's location exists but cannot prove ownership, the writer preserves it and records a new location before creating a replacement. The 44-byte file `indexes/.chunkdb-index-<epoch hex>-<id>-location` contains `CKXL`, the 16-byte table epoch, the slot id as a little-endian `u32`, a nonzero 16-byte location id, and CRC32 over the first 40 bytes. The location id selects `indexes/.chunkdb-index-<epoch hex>-<id>-replacement-<location hex>`. A record pointing to an absent directory is usable and can be followed by a rebuild. DROP retires the selected owned directory and leaves the mapping available for reuse of its slot.
+An oversized mutation can create `spill-<generation>-<sequence>` files and an unlisted `run-<generation>` in the owned directory. The spill files are private sort input. Only the runs listed in the index manifest are loaded on restart. Writer recovery removes the spill files and unlisted runs, retaining the run generation floor.
+
+The [secondary index component](design/INDEXES.md) uses the recovered chunk coordinates and stored revisions to refresh stale chunk entries, and rebuilds from recovered images and WAL when its files cannot be trusted.
 Integers are little-endian; coordinates are the table's active axes as two's-complement u64 values.
 
 | File | Encoding |
 | --- | --- |
 | `manifest` | `CKXM`, version `1:u16`, reserved zero `u16`, table epoch (16 bytes), dims `u8`, state `u8` (1 building, 2 ready), reserved zero `u16`, index id `u32`, column id `u32`, prefix `u32`, schema version `u64`, generation `u64`, run count `u32` (at most 8), per run newest first its generation `u64`, bytes `u64` and SHA-256 (32 bytes), CRC32 over everything before it |
 | `run-<generation>` header | `CKXR`, version `1:u16`, reserved zero `u16`, table epoch, dims `u8`, reserved zero `u8` and `u16`, index id, column id and prefix `u32`, schema version `u64`, generation `u64`, chunk count `u64`, CRC32 of the 64 bytes before it |
-| chunk table | per chunk in ascending coordinates: coordinates, revision `u64` (0 for no populated state), entry count `u32`; CRC32 of the table |
+| chunk table | per chunk in ascending coordinates: coordinates, raw producing revision `u64` (0 for no known state), entry count `u32`; CRC32 of the table |
 | entry blocks | per block: entry count `u32`, body bytes `u32`, body, CRC32 of the block before it; at most 512 entries or about 64 KiB each |
 | entry | key length `u16`, key, coordinates, block index `u32`, removal revision `u64` (0 for a current entry); entries ascend by key bytes, coordinates and block index |
 | block index | block count `u32`, per block its file offset `u64`, reserved zero `u32` and first entry, CRC32 |
 | footer | chunk table, entry blocks and block index offsets `u64`, entry count `u64`, block count `u32`, `CKXE`, CRC32 of the 40 bytes before it |
 
 A manifest larger than 448 bytes or whose epoch, dims, index id, column id or prefix differ from the table's, an index still building, or a listed run whose size, SHA-256, header, footer or chunk table does not check is rebuilt; the recorded schema version does not decide this.
-The component's verifier also checks each run's block checksums, block index and order, and every chunk's current entries against its state.
+The verifier checks each run’s block checksums, block index and order. It requires persisted coverage at or above the revision of each checkpoint image and each retained deletion boundary. It compares ordered entry digests at matching recovered revisions and validates WAL-only state by replay.
 A run is written under a temporary name, synced, renamed and its directory synced before the manifest that lists it replaces the previous one the same way.
 On writer open, the manifest records any higher generation found in an unlisted run before that run is removed.
-A read-only open writes and removes nothing and keeps its validated runs open until the index is reopened or destroyed.
+A read-only table open loads the definitions without changing index files. The verifier opens validated runs read-only.
 A run can hold entries with the same key, coordinates and block if their removal revisions differ.
 A flush that would make more than 8 runs merges instead; flushes and merges drop entries removed at or before the oldest open snapshot's revision.
 

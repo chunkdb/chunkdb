@@ -29,6 +29,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
 #include "../src/chunk_store_internal.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/feed_slot_records.hpp"
 #include "../src/populated_index_format.hpp"
 #include "../src/store_manifest.hpp"
@@ -63,7 +64,7 @@ void ExpectError(const std::string& reply, const std::string& part) {
         "PROTOCOL", "AUTH_REQUIRED", "AUTH_FAILED", "SYNTAX", "UNKNOWN_COMMAND",
         "INVALID_ARGUMENT", "OUT_OF_RANGE", "NO_TABLE", "PERMISSION_DENIED", "TABLE_EXISTS",
         "VERSION_MISMATCH", "SCHEMA_MISMATCH", "CONFLICT", "MIGRATION_MISMATCH", "SLOT_BUSY",
-        "SLOT_LOST", "BUSY", "INTERNAL", "OUTCOME_UNKNOWN", "DISK_FULL", "RATE_LIMITED"};
+        "SLOT_LOST", "BUSY", "INTERNAL", "OUTCOME_UNKNOWN", "DISK_FULL", "RATE_LIMITED", "CANCELLED"};
     const bool has_code = std::find(std::begin(known_codes), std::end(known_codes), code) != std::end(known_codes);
     const bool matches = has_code
         ? reply.starts_with("-ERR " + code + " ") &&
@@ -349,6 +350,7 @@ void TestHello() {
         "watch_channel",
         "slot_members",
         "block_batches",
+        "secondary_indexes",
     };
     constexpr std::string_view kWirePrefix[]{
         "protocol_foundation",
@@ -376,6 +378,8 @@ void TestHello() {
         "replication_watch",
         "watch_channel",
         "slot_members",
+        "block_batches",
+        "secondary_indexes",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
     const auto features_at = hello.find(kFeaturesKey);
@@ -398,7 +402,6 @@ void TestHello() {
         const auto erased = remaining_features.erase(name);
         assert(erased == 1U);
         if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
-        else if (wire_position == std::size(kWirePrefix)) assert(name == "block_batches");
         ++wire_position;
     }
     assert(wire_position >= std::size(kWirePrefix));
@@ -984,6 +987,62 @@ void TestTableStatements() {
     assert(plan.parameter_limits.at(0) == small + 14U);
 }
 
+void TestSecondaryIndexDDL() {
+    Fixture f;
+    ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "feature_disabled");
+    const auto manifest_path = f.dir.path() / "tables" / "world";
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    ExpectReply(f.Run("ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
+    assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    ExpectError(f.Run("CREATE INDEX by_name ON world (name)"), "require a fixed-width block column");
+    ExpectError(f.Run("CREATE INDEX bad ON world (missing)"), "unknown block column");
+    ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
+    const auto describe = f.Run("DESCRIBE world");
+    assert(Contains(describe, "$7\r\nindexes\r\n*1\r\n%4\r\n"));
+    assert(Contains(describe, "$6\r\ncolumn\r\n$2\r\nid\r\n"));
+    ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "index_exists");
+    ExpectReply(f.Run("CREATE INDEX IF NOT EXISTS by_id ON world (name)"), "+OK\r\n");
+    ExpectError(f.Run("ALTER TABLE world RENAME COLUMN id TO renamed"), "drop index 'by_id'");
+    ExpectError(f.Run("ALTER TABLE world DROP COLUMN id"), "drop index 'by_id'");
+    ExpectError(f.Run("ALTER TABLE world ALTER COLUMN id TYPE u16"), "drop index 'by_id'");
+    ExpectReply(f.Run("ALTER TABLE world ADD COLUMN extra u8 NULL"), "+OK\r\n");
+    assert(Contains(f.Run("DESCRIBE world"), "$5\r\nby_id\r\n"));
+    ExpectReply(f.Run("DROP INDEX by_id ON world"), "+OK\r\n");
+    assert(!Contains(f.Run("DESCRIBE world"), "$7\r\nindexes\r\n"));
+    assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
+    assert(!std::filesystem::exists(f.dir.path() / "tables" / "world" / "indexes" / "1"));
+    ExpectReply(f.Run("DROP INDEX IF EXISTS by_id ON world"), "+OK\r\n");
+    ExpectError(f.Run("DROP INDEX by_id ON world"), "index_not_found");
+    ExpectReply(f.Run("ALTER TABLE world RENAME COLUMN id TO renamed"), "+OK\r\n");
+}
+
+void TestCancelSecondaryIndexBuild() {
+    Fixture f;
+    ExpectReply(f.Run("ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    assert(VersionOf(f.Run("SET BLOCK 0 0 IN world id = 7")) != 0U);
+    chunkdb::StatementControl control(chunkdb::StatementControl::Clock::time_point{}, 0U);
+    assert(control.Start());
+    bool stopped = false;
+    chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& directory) {
+        if (stopped || directory.parent_path().filename() != "indexes") return;
+        const auto progress = control.progress();
+        // Creating the directory may sync it before the first chunk is read.
+        if (!progress || progress->chunks_done != 1U) return;
+        assert(progress->chunks_total == 1U);
+        stopped = control.RequestStop(chunkdb::StatementStopReason::kCancelled);
+    });
+    {
+        const chunkdb::ScopedStatementControl statement(&control);
+        ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "CANCELLED");
+    }
+    chunkdb::SetDirectorySyncObserverForTests({});
+    assert(stopped && f.catalog->Require("world")->Info().indexes.empty());
+    assert(!std::filesystem::exists(f.dir.path() / "tables" / "world" / "indexes" / "1"));
+    ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
+}
+
 // A column type is checked before its DEFAULT is read or encoded, in CREATE
 // TABLE, ADD COLUMN (also within MIGRATE) and ALTER COLUMN TYPE.
 void TestColumnTypeBeforeDefault() {
@@ -1495,6 +1554,8 @@ int main(int argc, char** argv) {
     TestPagedAreaInTransactionAfterEmptyingWrite();
     TestAreaFromFiles();
     TestTableStatements();
+    TestSecondaryIndexDDL();
+    TestCancelSecondaryIndexBuild();
     TestColumnTypeBeforeDefault();
     TestConditionalObjects();
     TestConcurrentConditionalCreate();

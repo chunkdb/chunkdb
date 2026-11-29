@@ -283,6 +283,18 @@ inline constexpr std::uint32_t kAllGeometryFields =
 
 // Settings of a table, recorded in its manifest and changeable after
 // creation (docs/STORAGE_FORMAT.md).
+// A table's durable definition. Runs use id and column_id as their identity.
+struct TableIndexDefinition {
+    std::string name{};
+    std::uint32_t id = 0U;
+    std::uint32_t column_id = 0U;
+    friend bool operator==(const TableIndexDefinition&, const TableIndexDefinition&) = default;
+};
+inline constexpr std::size_t kMaxTableIndexes = 16U;
+class TableSecondaryIndexes;
+class StatementMutex;
+struct StoreManifest;
+
 struct TableOptions {
     DurabilityMode durability_mode = DurabilityMode::kRelaxed;
     std::size_t checkpoint_update_interval = 256;
@@ -654,7 +666,7 @@ class ConditionFailedError : public std::runtime_error {
 // unknown (any other write error means "not applied").
 class WriteOutcomeUnknownError : public std::runtime_error {
   public:
-    enum class Stage { kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync, kSlotRecords, kFeatureActivation, kBarrierSync };
+    enum class Stage { kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync, kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest };
     explicit WriteOutcomeUnknownError(std::string message, Stage stage = Stage::kPublication)
         : std::runtime_error(std::move(message)), stage_(stage) {}
     WriteOutcomeUnknownError(const WriteOutcomeUnknownError& error, std::shared_ptr<const std::string> table) noexcept
@@ -668,6 +680,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
             case Stage::kSlotRecords: return "slot_records";
             case Stage::kFeatureActivation: return "feature_activation";
             case Stage::kBarrierSync: return "barrier_sync";
+            case Stage::kIndexManifest: return "index_manifest";
             case Stage::kPublication: return "write_publication";
         }
         return "write_publication";
@@ -676,6 +689,12 @@ class WriteOutcomeUnknownError : public std::runtime_error {
     Stage stage_;
     // Copies of a prepared outcome error after publication must never allocate.
     std::shared_ptr<const std::string> table_{};
+};
+
+class SecondaryIndexRecoveryRequiredError : public std::runtime_error {
+  public:
+    SecondaryIndexRecoveryRequiredError()
+        : std::runtime_error("secondary index needs recovery; use RECOVER TABLE or reopen the store") {}
 };
 
 // Transactions (docs/design/TRANSACTIONS_DESIGN.md).
@@ -1427,6 +1446,7 @@ class ChunkStore {
     friend struct FeatureActivationTestAccess;
     friend struct UnsyncedTestAccess;
     friend class WalArchiver;
+    friend struct TableIndexTestAccess;
 
     struct ArchiveSeal {
         // Every frame at or below it is in a sealed segment.
@@ -1993,6 +2013,7 @@ class ChunkStore {
     // force_write commits a never-written chunk even when the state equals
     // the empty one it has. The ordinary write path of every unconditional
     // whole-state SET CHUNK: no rollback boundary, no commit intent.
+    template <bool Indexed>
     std::uint64_t ApplyChunkStateLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& regular_chunk,
@@ -2019,6 +2040,22 @@ class ChunkStore {
     bool AdmitCoordinateArtifact(const std::filesystem::path& path, const ChunkCoord& coord);
     void PrepareCoordinateIndex();
     void InitializeCoordinateIndex();
+    void InitializeSecondaryIndexes(const StoreManifest& manifest);
+    void BuildSecondaryIndex(const TableIndexDefinition& definition);
+    using IndexCheckpoint = void (*)(ChunkStore&);
+    static void SkipSecondaryIndexFlush(ChunkStore&) noexcept {}
+    static void FlushSecondaryIndexes(ChunkStore& store);
+    static void FlushKnownSecondaryIndexes(ChunkStore& store);
+    [[nodiscard]] static std::unique_lock<StatementMutex> LockSecondaryIndexMutation(TableSecondaryIndexes& indexes);
+    template <typename Mutation>
+    decltype(auto) WithSecondaryIndexMutation(Mutation&& mutation, bool writes = true);
+    [[nodiscard]] bool SecondaryIndexRecoveryRequired() const noexcept;
+    static void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes);
+    template <bool Indexed, typename Visit, typename Commit>
+    IndexCheckpoint CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit);
+    std::unique_ptr<TableSecondaryIndexes> secondary_indexes_{};
+    std::shared_ptr<const std::vector<TableIndexDefinition>> index_definitions_{};
+
     [[nodiscard]] std::shared_ptr<ChunkCoordinateIndex> CoordinateIndexForScan();
     // ScanChunkIdentities, or ScanChunkIdentitiesAt with `snapshot`.
     [[nodiscard]] ChunkIdentityScanPage ScanChunkIdentitiesImpl(const TxnSnapshot* snapshot, bool has_cursor,
@@ -2150,6 +2187,11 @@ class ChunkStore {
         std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
         std::vector<TxnTableReads> other_reads = {}, const TxnBlockDeltas* deltas = nullptr,
         TxnBlockMemoryResource* block_memory = nullptr);
+    template <bool Indexed>
+    std::uint64_t CommitTransactionAdmitted(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
+        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
+        std::vector<TxnTableReads> other_reads, const TxnBlockDeltas* deltas,
+        TxnBlockMemoryResource* block_memory, bool sparse_writes);
     // Raises an ordinary writer's clock to its floors after recovery, durably
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();
@@ -2161,7 +2203,7 @@ class ChunkStore {
     void RecoverConditionalRollbackIntents(bool validate_only = false);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
-    void InitializeStoreManifest(const ProcessLock* bootstrap_owner);
+    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner);
     void InitializeSnapshotGeneration(bool store_preexisting);
     void FinishSnapshotGenerationRecovery();
     void BeginSnapshotGenerationWrite();
@@ -2187,6 +2229,7 @@ class ChunkStore {
     // transformations): a durable rollback boundary before the change and a
     // durable commit decision; in relaxed mode the frame may stay batched, so
     // the decision governs rollback, not durability (docs/design/PERSISTENCE.md).
+    template <bool Indexed>
     [[nodiscard]] bool ApplyFullChunkStateLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
@@ -2209,6 +2252,7 @@ class ChunkStore {
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
     [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord);
+    void DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept;
     void RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept;
     // Waits, releasing `lock`, while a background checkpoint owns the
     // chunk's files. Cleanup and background paths wait without a stop.
@@ -2413,7 +2457,7 @@ class ChunkStore {
     // nothing when it throws. Called with the chunk's mutex held. The write
     // issues its commit time, or takes the one a computed write read as
     // NOW() (WriteBlockDecided), given as the one value of `pinned`.
-    template <class... Pinned>
+    template <bool Indexed, class... Pinned>
     void WriteBlockColumnsLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
@@ -2424,7 +2468,7 @@ class ChunkStore {
     // Writes one block of a bit-string table (`present`) or removes it
     // (`bits` all zero), as one WAL frame. Called with the chunk's mutex
     // held. The commit time as for WriteBlockColumnsLocked.
-    template <class... Pinned>
+    template <bool Indexed, class... Pinned>
     void WriteBlockBitsLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& regular_chunk,
@@ -2451,6 +2495,7 @@ class ChunkStore {
     // history once the commit point passed. A whole-chunk write passes the
     // payload and presence it replaced: at the commit point they move into
     // `keep`, or are freed, before the inline checkpoint.
+    template <bool Indexed>
     void FinishOrdinaryMutationLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
@@ -2523,6 +2568,7 @@ class ChunkStore {
     void MaybeCheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
+        IndexCheckpoint flush_indexes,
         bool* out_image_committed = nullptr);
     // A caller that fences a table can take responsibility for the diagnostic.
     enum class CheckpointFailureLog { kCheckpoint, kCaller };
@@ -2539,7 +2585,8 @@ class ChunkStore {
         const std::shared_ptr<RegularChunk>& chunk,
         bool* out_image_committed = nullptr,
         std::unique_lock<RegularChunkMutex>* release = nullptr,
-        CheckpointFailureLog failure_log = CheckpointFailureLog::kCheckpoint);
+        CheckpointFailureLog failure_log = CheckpointFailureLog::kCheckpoint,
+        IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes);
 
     void AcquireProcessLock(bool allow_multiple_processes);
     void ReleaseProcessLock() noexcept;

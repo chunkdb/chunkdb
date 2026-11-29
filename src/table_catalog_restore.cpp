@@ -127,6 +127,11 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         metadata = std::shared_lock(feature_metadata_gate_, std::adopt_lock);
         const auto directory_manifest = ReadDataDirManifest(config_.data_dir);
         if (!directory_manifest) throw std::runtime_error("data directory manifest disappeared");
+        if (!manifest.indexes.empty()) {
+            if (config_.allow_multiple_processes)
+                throw std::invalid_argument("secondary indexes require a single writer");
+            RequireFeature(directory_manifest->features, *FindFeature("secondary_indexes"));
+        }
         // commit_groups follows the directory's owner: the rebind sets or clears it.
         auto served = TableScopedFeatures(directory_manifest->features);
         served.incompat &= ~kFeatureCommitGroups;

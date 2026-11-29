@@ -15,6 +15,7 @@
 #include "checkpoint.hpp"
 #include "durability_io.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunk_vars_storage.hpp"
@@ -403,9 +404,24 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     std::vector<TxnChunkWrite> writes,
     const ReplicatedIdentity* replicated, std::vector<TxnTableReads> other_reads,
     const TxnBlockDeltas* deltas, TxnBlockMemoryResource* block_memory) {
-    RequireOwnTxnSnapshot(snapshot);
     if ((deltas == nullptr) != (block_memory == nullptr) || (replicated && deltas))
         throw std::logic_error("invalid block transaction commit context");
+    const bool sparse_writes = deltas && std::any_of(deltas->rows().begin(), deltas->rows().end(),
+        [](const auto& entry) { return entry.second.action != TxnBlockAction::kObserve; });
+    return WithSecondaryIndexMutation([&]<bool Indexed>() {
+        return CommitTransactionAdmitted<Indexed>(snapshot, read_set, std::move(writes), replicated,
+            std::move(other_reads), deltas, block_memory, sparse_writes);
+    }, !writes.empty() || sparse_writes);
+}
+
+template <bool Indexed>
+std::uint64_t ChunkStore::CommitTransactionAdmitted(
+    TxnSnapshot& snapshot,
+    const std::vector<ChunkCoord>& read_set,
+    std::vector<TxnChunkWrite> writes,
+    const ReplicatedIdentity* replicated, std::vector<TxnTableReads> other_reads,
+    const TxnBlockDeltas* deltas, TxnBlockMemoryResource* block_memory, bool sparse_writes) {
+    RequireOwnTxnSnapshot(snapshot);
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("store is read-only");
     }
@@ -417,8 +433,6 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         throw std::invalid_argument("the push's revision is not above the follower's revision");
     // Only a local COMMIT publishes the message from the write scope.
     const FeedMessage* const message = replicated == nullptr ? WriteMessage() : nullptr;
-    const bool sparse_writes = deltas && std::any_of(deltas->rows().begin(), deltas->rows().end(),
-        [](const auto& entry) { return entry.second.action != TxnBlockAction::kObserve; });
     if (message != nullptr && writes.empty() && !sparse_writes)
         throw std::invalid_argument("a transaction's message needs a write");
 
@@ -946,6 +960,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // Before the commit point: a failure goes back to the boundaries.
     bool commit_durable = true;
     std::string commit_sync_error;
+    IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes;
     try {
         for (std::size_t i = 0; i <= changes.size(); ++i) {
             if (ConsumeFailpointAt("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", i)) {
@@ -965,30 +980,46 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
         CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
-        // Replacing the intent with its commit form is the commit point.
-        bool replaced = false;
-        try {
-            AtomicWrite(
-                intent_path,
-                commit_record,
-                /*fsync_file=*/true,
-                /*fsync_directory=*/true,
-                &replaced,
-                "CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", true, EnterStatementDecision);
-        } catch (...) {
-            if (!replaced) {
-                throw;
+        flush_indexes = CommitWithSecondaryIndexes<Indexed>(version, [&](const auto& stage) {
+            for (const auto& change : changes) {
+                const auto coord = change.target->coord;
+                if (change.write) {
+                    const auto& state = change.write->state;
+                    stage(coord, state.presence_bitmap, state.payload, state.vars);
+                } else {
+                    const auto& chunk = *change.target->chunk;
+                    block_stage->WithIndexPostImage(coord, [&](const ChunkVars& vars) {
+                        stage(coord, chunk.presence_bitmap, chunk.payload, vars);
+                    });
+                }
             }
-            // The visible commit form may survive a crash. Keep it for
-            // recovery without confirming it with a second directory sync.
-            ScopedDurabilitySync::Fail();
-            commit_durable = false;
+        }, [&](const auto& publish) {
+            // Replacing the intent with its commit form is the commit point.
+            bool replaced = false;
             try {
-                commit_sync_error = CurrentExceptionMessage();
-            } catch (const std::bad_alloc&) {
-                commit_sync_error.clear();
+                AtomicWrite(
+                    intent_path,
+                    commit_record,
+                    /*fsync_file=*/true,
+                    /*fsync_directory=*/true,
+                    &replaced,
+                    "CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", true, EnterStatementDecision);
+            } catch (...) {
+                if (!replaced) {
+                    throw;
+                }
+                // The visible commit form may survive a crash. Keep it for
+                // recovery without confirming it with a second directory sync.
+                ScopedDurabilitySync::Fail();
+                commit_durable = false;
+                try {
+                    commit_sync_error = CurrentExceptionMessage();
+                } catch (const std::bad_alloc&) {
+                    commit_sync_error.clear();
+                }
             }
-        }
+            publish();
+        });
     } catch (...) {
         const std::string error = CurrentExceptionMessage();
         // Nothing is committed: the WALs go back to their boundaries, then
@@ -1195,7 +1226,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 // Not a std::exception: whatever is thrown is contained.
                 throw 86;
             }
-            MaybeCheckpointChunk(change.target->coord, chunk);
+            MaybeCheckpointChunk(change.target->coord, chunk, flush_indexes);
         } catch (...) {
             log_contained("transaction committed in WAL but inline checkpoint failed; retaining WAL for retry", version);
         }

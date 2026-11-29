@@ -322,6 +322,18 @@ struct AlterTable {
         AddCheck, DropCheck>
         change;
 };
+struct CreateIndex {
+    std::string table{};
+    std::string name{};
+    std::string column{};
+    bool if_not_exists = false;
+};
+struct DropIndex {
+    std::string table{};
+    std::string name{};
+    bool if_exists = false;
+};
+
 struct DropTable {
     std::string table;
     bool if_exists = false;
@@ -553,7 +565,9 @@ using Statement = std::variant<
     ShowTableStats,
     Apply,
     CheckTable,
-    GetBlockPoints>;
+    GetBlockPoints,
+    CreateIndex,
+    DropIndex>;
 
 struct Parsed {
     Statement statement;

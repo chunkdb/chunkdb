@@ -91,6 +91,12 @@ class TableFencedError : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+class IndexDdlCommittedError : public std::runtime_error {
+  public:
+    IndexDdlCommittedError()
+        : std::runtime_error("index definition committed; run RECOVER TABLE before using the table") {}
+};
+
 // Bits naming TableOptions fields, for CatalogConfig::default_option_fields.
 enum TableOptionField : std::uint32_t {
     kOptionFieldDurabilityMode = 1U << 0U,
@@ -183,6 +189,7 @@ struct TableInfo {
     TableSchema chunk_schema{};
     // A follower table (docs/design/REPLICATION_APPLY.md).
     bool follower = false;
+    std::vector<TableIndexDefinition> indexes{};
 };
 
 struct CatalogTableStatus {
@@ -352,6 +359,7 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::optional<ExpiryStatus> Expiry(std::uint64_t now_ms) const;
 
   private:
+    friend struct CatalogFeedTestAccess;
     friend struct ExpiryTestAccess;
     friend class SlotWatch;
     friend class TableCatalog;
@@ -504,6 +512,7 @@ class Table : public std::enable_shared_from_this<Table> {
     // Written only while state_ is kBusy and no lease is active.
     std::shared_ptr<ChunkStore> store_;
     TableOptions options_;
+    std::shared_ptr<const std::vector<TableIndexDefinition>> indexes_{};
     // Changes to expire_column reset these under mutex_ with no leases active.
     // A sweep updates its counters and frontier while holding a lease.
     std::uint64_t expiry_generation_ = 0U;
@@ -542,6 +551,7 @@ struct TableFence {
     std::optional<TableInfo> info;
     // Requested only by metrics, for a table outside the serving catalog.
     std::optional<Table::ExpiryStatus> expiry{};
+    bool catalog_uncertain = false;
 };
 
 struct CatalogTableView {
@@ -549,6 +559,7 @@ struct CatalogTableView {
     // Pins the table's metadata and epoch even if its catalog name is retired.
     std::shared_ptr<Table> table{};
     bool fenced = false;
+    bool catalog_uncertain = false;
 };
 
 struct CatalogTxnSnapshot {
@@ -677,6 +688,10 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptionsUpdate& update);
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
+    void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
+        const std::function<void(bool)>& refresh = {});
+    void DropIndex(std::string_view table, std::string_view name, bool if_exists,
+        const std::function<void(bool)>& refresh = {});
     // Changes the table's columns (docs/design/COLUMNS_DESIGN.md): writes the next
     // schema version, which `change` makes from the current one
     // (AddColumn, DropColumn, RenameColumn of chunkdb/schema.hpp), into the
@@ -854,7 +869,7 @@ class TableCatalog {
         const TableOptions& options,
         const std::function<void(StoreManifest*)>& change,
         const char* dir_sync_failpoint,
-        const std::optional<TableSchema>& chunk_schema = std::nullopt);
+        const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr);
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps
     // writes from adding values that do not fit meanwhile. Returns the first

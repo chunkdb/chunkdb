@@ -4756,6 +4756,11 @@ void ManySubscribers(bool tls) {
         (void)Start(slots.back()->Command("WATCH t SLOT 'fan_" + std::to_string(i) + "'"));
     }
     for (std::size_t i = 0; i < kWriters; ++i) writers.push_back(harness.Connect());
+    // Capture the transaction's directory snapshot before writers can make
+    // the table unavailable for this attempt. Staging and COMMIT still overlap them.
+    admin->Ok("BEGIN");
+    const auto pong = admin->Command("PING");
+    assert(pong.type == '+' && pong.value == "PONG");
     // Each writer owns one block of its own chunk: values 1..kWrites, then a delete.
     std::vector<std::exception_ptr> errors(kWriters);
     std::vector<std::thread> threads;
@@ -4769,7 +4774,6 @@ void ManySubscribers(bool tls) {
         } catch (const std::exception&) { errors[w] = std::current_exception(); }
     });
     // One transaction changes two chunks in one change.
-    admin->Ok("BEGIN");
     assert(admin->Command("SET BLOCK 1 5 IN t n = 7, label = 'a'").type == '_');
     assert(admin->Command("SET BLOCK 9 5 IN t n = 8, label = 'b'").type == '_');
     const auto committed = Number(admin->Command("COMMIT"));

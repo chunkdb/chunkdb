@@ -302,7 +302,7 @@ Replication commit pushes are delivered individually. Ordinary and replication h
 
 ## WATCH CATALOG
 
-WATCH CATALOG streams changes to tables, columns, users, grants and slots.
+WATCH CATALOG streams changes to tables, columns, indexes, users, grants and slots.
 It needs MONITOR or ADMIN on `*`; users, grants and slot owners appear only with MANAGES USERS.
 The reply is `{epoch, revision}`: the catalog epoch, and the catalog revision the watch starts at; one revision of an epoch names one catalog state.
 Without `AFTER`, the first push is a catalog snapshot with one `create` per available visible table, user and slot.
@@ -313,7 +313,7 @@ When no visible change is pending, `[progress, epoch, revision]` advances the wa
 A progress push or a later visible change can advance past several revisions that changed nothing the watch can see.
 An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, whole]`, with `txn` null. `whole` is true when a snapshot includes every table identity. Changes and snapshots with unread table identities carry false. A snapshot captures name-to-epoch membership together, including when a rename races the read. `user` names the user whose statement sent the event, and is null in snapshots and for watches without MANAGES USERS.
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
-A table's `data` is its DESCRIBE map without `revision`, so columns, CHECK constraints and options changes appear as `alter`.
+A table's `data` is its DESCRIBE map without `revision`, so changes to columns, CHECK constraints, indexes and options appear as `alter`. CREATE INDEX adds the index to the table record and DROP INDEX removes it.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
 A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including `area`, `areas` and `channels`.
 Resuming a catalog position saved before `channels` was added sends a resync and a fresh catalog snapshot.

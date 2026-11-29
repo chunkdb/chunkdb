@@ -107,6 +107,7 @@ The HELLO reply advertises the following capabilities.
 - `watch_channel`
 - `slot_members`
 - `block_batches`
+- `secondary_indexes`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -125,6 +126,10 @@ The `replication_watch` feature permits WATCH table REPLICATION and its single-t
 The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
 The `slot_members` feature advertises WATCH SLOT MEMBER, generation-qualified ACK, and the rebalance push.
 The `block_batches` feature permits [GET BLOCKS with a point list](#block-batches) and [SET CHUNK BLOCKS](reference/CHUNKS.md#edit-several-blocks-in-one-chunk).
+The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](reference/TABLES.md#secondary-indexes) for fixed-width block columns.
+An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
+RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
+Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
@@ -155,7 +160,8 @@ An unauthenticated user or an idle statement is represented by NULL in its field
 The `state` values are `handshake`, `idle`, `queued`, `running`, `writing`, `watch`, and `closing`.
 `progress` is NULL unless the active statement reports progress. RESTORE TABLE, BACKUP STREAM and CHECK TABLE report integers `files_done`, `files_total`, `bytes_done`, and `bytes_total`, in that order.
 RESTORE TABLE reports files and bytes copied while the statement runs. BACKUP STREAM reports file contents sent to the transport, including while its state is `writing` and excluding headers, checksums and framing.
-CHECK TABLE uses the file fields for chunk counts and reports zero for both byte fields. Progress clears when the statement completes.
+CHECK TABLE uses the file fields for chunk counts and reports zero for both byte fields.
+CREATE INDEX reports `chunks_done` and `chunks_total` as unsigned integers, with all four file and byte counters set to zero. Progress clears when the statement completes.
 The reply includes every authorized connection within a 1048576-byte response limit or fails with `OUT_OF_RANGE reason=response_limit` without a partial listing.
 When the server's output reserve for listings is held by unread listings, it receives `BUSY reason=reply_budget`; logins and other replies do not draw from that reserve.
 Users control sessions belonging to their current user incarnation; ADMIN on `*` may control every session, and MONITOR may list every session.
@@ -220,7 +226,11 @@ A bounded fixed-width value of the wrong length returns INVALID_ARGUMENT and pre
 
 ## Read metadata
 
-DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by `checks` and `fenced` when present. Column maps contain `id`, `name`, `type`, `null`, `required`, and `default`, in that order.
+DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by any of `checks`, `indexes`, and `fenced` in that order. Column maps contain `id`, `name`, `type`, `null`, `required`, and `default`, in that order.
+An indexed table also returns `indexes`, an array of maps with bulk strings `name` and `column`, null `prefix`, and bulk string `state` equal to `ready`.
+In WATCH CATALOG both index statements produce a table event with `action=alter` and the updated DESCRIBE map without `revision`.
+When the server cannot confirm the table manifest replacement is durable, index DDL returns `OUTCOME_UNKNOWN stage=index_manifest`. The catalog revision remains unsettled and the table needs recovery.
+A durable definition followed by a reopen failure returns INTERNAL with `reason=index_ddl_committed`. Indexed mutations return INTERNAL with `reason=index_recovery_required` after an index layer fails closed. In both cases RECOVER TABLE reopens the table.
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
 Inside a transaction, DESCRIBE's snapshot `revision` is informational. COMMIT validates chunk observations from data statements.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
