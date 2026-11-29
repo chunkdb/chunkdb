@@ -350,6 +350,19 @@ void PresentBlockCountMatchesArtifact() {
         count(11U, 1U); fixture.Check(true, "index_present_blocks_mismatch");
         count(9U, 1U); fixture.Check();
 
+        // Collection can publish the tombstone before removing the older image.
+        const auto large = fixture.geometry.ChunkToLarge(coord);
+        const auto deleted = SerializeChunkIndexRecord({ChunkIndexKind::kDeleted, coord, 11U, 110U, 1U},
+            fixture.geometry, large);
+        for (const auto blocks : {1U, 2U}) {
+            auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, blocks);
+            bytes.insert(bytes.end(), deleted.begin(), deleted.end());
+            Save(fixture.Log(coord), bytes);
+            fixture.Inventory({{.coord = large, .committed_bytes = bytes.size()}});
+            if (blocks == 1U) fixture.Check();
+            else fixture.Check(true, "index_present_blocks_mismatch");
+        }
+
         // The old first-shard crash left a complete log outside the inventory.
         count(10U, 1U);
         fixture.Inventory({});
@@ -365,6 +378,23 @@ void PresentBlockCountMatchesArtifact() {
         Save(sidecar, orphan);
         fixture.Check(true, "index_present_blocks_mismatch");
     }
+}
+
+void CountFileNamespace() {
+    Fixture fixture(2U);
+    const auto coord = fixture.Coord();
+    const auto sidecar = ChunkCountPath(fixture.root, fixture.geometry, coord);
+    fixture.Image(coord, 10U, true);
+    Save(sidecar.parent_path() / "notes.count", Bytes{'n'});
+    fixture.Check();
+
+    const auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 1U);
+    const auto malformed = sidecar.parent_path() / "C_not_a_coordinate.count";
+    Save(malformed, bytes);
+    fixture.Check(true, "coordinate_index_invalid");
+    std::filesystem::remove(malformed);
+    Save(fixture.root / "L_0_0" / sidecar.filename(), bytes);
+    fixture.Check(true, "coordinate_index_invalid");
 }
 
 void CheckedBindings() {
@@ -496,6 +526,7 @@ int main(int argc, char** argv) {
     run("retained", RetainedOverlapAndResurrection); run("unlisted", UnlistedAndForgetBindings);
     run("compaction", CompactionDecisions); run("bindings", CheckedBindings); run("archive", ArchiveDescriptors);
     run("present-blocks", PresentBlockCountMatchesArtifact);
+    run("count-namespace", CountFileNamespace);
     run("rollback", RollbackVisibility);
     run("aliases", ManagedAliases);
     run("identity-cuts", ImageBaseTimeAndConflictingVisibilityCuts);

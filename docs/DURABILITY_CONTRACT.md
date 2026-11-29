@@ -27,7 +27,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 
 The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
-A checkpoint publishing a changed coordinate-index count syncs the image and its directory even in relaxed mode, then replaces and syncs the chunk's count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A count-file failure before replacement leaves any WAL in place and allows a later checkpoint to retry. A failure syncing the count-file replacement requires coordinate-index recovery.
+A checkpoint publishing a changed coordinate-index count syncs the image and its directory even in relaxed mode, then replaces and syncs the chunk's count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A count-file publication failure, including a directory-sync failure after replacement, leaves any WAL in place and allows the table to keep serving. The next checkpoint retries publication or collects the empty chunk.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 

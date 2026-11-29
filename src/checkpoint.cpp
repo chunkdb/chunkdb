@@ -356,8 +356,7 @@ bool ChunkStore::CheckpointChunk(
             }
             auto* const coordinate = chunk->coordinate_node;
             std::optional<ChunkIndexRecord> count_record;
-            if (coordinate && chunk->version > coordinate->checkpoint_count_revision &&
-                chunk->present_blocks != coordinate->checkpoint_blocks) {
+            if (coordinate && coordinate->NeedsCheckpointCount(chunk->version, chunk->present_blocks)) {
                 count_record.emplace(ChunkIndexRecord{.kind = ChunkIndexKind::kLive, .coord = chunk_coord,
                     .revision = chunk->version, .commit_time_ms = chunk->commit_time_ms,
                     .schema_version = geometry_.chunk_schema().version,

@@ -188,6 +188,31 @@ void DurableCutsAndOrphanAdmission() {
     assert(LoadFile(path) == damaged);
 }
 
+void CollectionValidatesLivePredecessorBeforeAppend() {
+    test::ScopedTempDir directory("chunkdb-index-live-predecessor");
+    const auto geometry = Shape();
+    const ChunkCoord coord{};
+    const auto large = geometry.ChunkToLarge(coord);
+    assert(ChunkCoordinateIndex::InitializeEmpty(directory.path(), geometry, kTable));
+    const auto path = Log(directory.path(), geometry, coord);
+    auto bytes = SerializeChunkIndexHeader({kTable, geometry.dims(), large});
+    const auto hint = SerializeChunkIndexRecord({ChunkIndexKind::kLive, coord, 2U, 20U, 1U}, geometry, large);
+    bytes.insert(bytes.end(), hint.begin(), hint.end());
+    AtomicWrite(path, bytes, true, true);
+
+    ChunkCoordinateIndex owner(directory.path(), geometry, kTable, false);
+    owner.AdmitUnlistedLog(large);
+    owner.ObserveRecovered(coord, State(geometry, 2U));
+    owner.CompleteRecovery();
+    const auto inventory = LoadFile(directory.path() / kChunkIndexFileName);
+    Reject([&] { owner.PublishTombstone({ChunkIndexKind::kDeleted, coord, 2U, 21U, 1U}); });
+    assert(!owner.failed() && !owner.EmptyBoundary(coord));
+    assert(LoadFile(path) == bytes && LoadFile(directory.path() / kChunkIndexFileName) == inventory);
+    Retain(owner, coord, 2U);
+    ChunkCoordinateIndex reopened(directory.path(), geometry, kTable, false);
+    assert(reopened.EmptyBoundary(coord)->commit_time_ms == 20U);
+}
+
 void CompactionDropsOnlyItsExactBound() {
     test::ScopedTempDir directory("chunkdb-index-compaction");
     const auto geometry = Shape();
@@ -698,6 +723,7 @@ int main(int argc, char** argv) {
     }
     ReservationsAndRetainedIdentity();
     DurableCutsAndOrphanAdmission();
+    CollectionValidatesLivePredecessorBeforeAppend();
     CompactionDropsOnlyItsExactBound();
     InventoryGenerationNeverWraps();
     ForgetRequiresItsPublishedRefusalFloor();

@@ -136,7 +136,7 @@ CoordinateReservation& CoordinateReservation::operator=(CoordinateReservation&& 
 CoordinateReservation::~CoordinateReservation() { Reset(); }
 void CoordinateReservation::Reset() noexcept { if (owner_) owner_->ReleaseReservation(*this); owner_ = nullptr; }
 void CoordinateReservation::Publish(bool populated, std::uint64_t revision, std::size_t before, std::size_t after,
-    std::int64_t* transaction_delta) noexcept {
+    CoordinateStatsDelta* transaction_delta) noexcept {
     if (owner_) owner_->PublishReservation(*this, populated, revision, before, after, transaction_delta);
     owner_ = nullptr;
 }
@@ -199,7 +199,7 @@ void ChunkCoordinateIndex::AdmitLog(const Shard& shard, const std::filesystem::p
     if (!input) throw std::runtime_error("failed to read coordinate log " + path.string());
     const auto log = ReadChunkIndexLog(input, StreamBytes(input, path), geometry_, table_id_, shard.inventory.coord, cut);
     for (const auto& [coord, record] : log.latest) {
-        if (!read_only_ && record.kind == ChunkIndexKind::kLive) recovered_live_hints_.emplace(coord, record);
+        if (!read_only_ && record.kind == ChunkIndexKind::kLive) retained_live_hints_.emplace(coord, record);
         maximum_recovered_revision_ = std::max(maximum_recovered_revision_, record.revision);
     }
     for (const auto& [coord, boundary] : log.empty_boundaries) {
@@ -350,7 +350,6 @@ void ChunkCoordinateIndex::CompleteRecovery() {
             if (std::filesystem::remove(path)) SyncDirectoryPath(path.parent_path());
         }
         count_temporaries_.clear();
-        recovered_live_hints_.clear();
         recovered_count_records_.clear();
     } catch (const std::exception&) { failed_.store(true, std::memory_order_release); throw; }
 }
@@ -365,7 +364,7 @@ void ChunkCoordinateIndex::AdmitUnlistedLog(const LargeChunkCoord& coord) {
     unlisted_.emplace(coord, Shard{.inventory = {.coord = coord, .committed_bytes = checked.valid_bytes},
         .observed_bytes = size});
     for (const auto& [chunk, record] : checked.latest) {
-        if (!read_only_ && record.kind == ChunkIndexKind::kLive) recovered_live_hints_.emplace(chunk, record);
+        if (!read_only_ && record.kind == ChunkIndexKind::kLive) retained_live_hints_.emplace(chunk, record);
         maximum_recovered_revision_ = std::max(maximum_recovered_revision_, record.revision);
     }
 }
@@ -382,7 +381,7 @@ void ChunkCoordinateIndex::ObserveRecovered(const ChunkCoord& coord, const Chunk
     if (state.written != (state.version != 0U))
         throw std::invalid_argument("recovered coordinate has an inconsistent producing identity");
     const auto count = static_cast<std::uint32_t>(PresentBlockCount(state.presence_bitmap));
-    for (const auto* records : {&recovered_live_hints_, &recovered_count_records_}) {
+    for (const auto* records : {&retained_live_hints_, &recovered_count_records_}) {
         const auto hint = records->find(coord);
         if (hint != records->end() && hint->second.present_blocks && hint->second.revision == state.version &&
             (*hint->second.present_blocks != count || hint->second.commit_time_ms != state.commit_time_ms))
@@ -401,10 +400,10 @@ void ChunkCoordinateIndex::ObserveRecoveredIdentity(const RecoveredCoordinateIde
     const auto [at, inserted] = coordinates_.try_emplace(coord);
     if (inserted) AttachRun(at);
     auto& node = at->second;
-    const auto legacy = recovered_live_hints_.find(coord);
+    const auto legacy = retained_live_hints_.find(coord);
     const auto saved = recovered_count_records_.find(coord);
     node.has_count_file = saved != recovered_count_records_.end();
-    if (legacy != recovered_live_hints_.end()) node.retained_log_live_revision = legacy->second.revision;
+    node.rewrite_count_file = node.has_count_file && saved->second.revision > revision;
     if (node.retained_empty && revision <= node.retained_empty->revision) {
         if (revision == node.retained_empty->revision && populated)
             throw std::runtime_error("committed empty boundary conflicts with a populated chunk");
@@ -414,6 +413,7 @@ void ChunkCoordinateIndex::ObserveRecoveredIdentity(const RecoveredCoordinateIde
         if (!node.retained_empty) {
             present_blocks_.fetch_sub(node.present_blocks.load(std::memory_order_relaxed), std::memory_order_relaxed);
             populated_.erase(coord);
+            populated_stats_count_ = populated_.size();
             DetachRun(node);
             coordinates_.erase(at);
         }
@@ -423,18 +423,19 @@ void ChunkCoordinateIndex::ObserveRecoveredIdentity(const RecoveredCoordinateIde
     const auto before = node.present_blocks.exchange(count, std::memory_order_relaxed);
     PublishPresentBlockDelta(static_cast<std::int64_t>(count) - before);
     const auto remember = [&](const ChunkIndexRecord& record) {
-        if (record.present_blocks && record.revision >= node.checkpoint_count_revision) {
+        if (record.present_blocks && record.revision <= revision && record.revision >= node.checkpoint_count_revision) {
             node.checkpoint_count_revision = record.revision;
             node.checkpoint_blocks = *record.present_blocks;
         }
     };
-    if (legacy != recovered_live_hints_.end()) remember(legacy->second);
+    if (legacy != retained_live_hints_.end()) remember(legacy->second);
     if (node.has_count_file) remember(saved->second);
     node.revision.store(revision, std::memory_order_release);
     RaiseRun(*node.run.load(std::memory_order_relaxed), revision);
     any_written_.store(true, std::memory_order_release);
     if (populated) populated_.insert(coord);
     else populated_.erase(coord);
+    populated_stats_count_ = populated_.size();
     maximum_recovered_revision_ = std::max(maximum_recovered_revision_, revision);
 }
 
@@ -489,6 +490,7 @@ void ChunkCoordinateIndex::RefreshReadOnly(std::span<const RecoveredCoordinateId
         }
     }
     populated_.merge(populated);
+    populated_stats_count_ = populated_.size();
     PublishPresentBlockDelta(delta);
     maximum_recovered_revision_ = highest;
     if (highest != 0U) any_written_.store(true, std::memory_order_release);
@@ -542,7 +544,7 @@ void ChunkCoordinateIndex::ReleaseReservation(CoordinateReservation& reservation
 }
 
 void ChunkCoordinateIndex::PublishReservation(CoordinateReservation& reservation, bool populated,
-    std::uint64_t revision, std::size_t before, std::size_t after, std::int64_t* transaction_delta) noexcept {
+    std::uint64_t revision, std::size_t before, std::size_t after, CoordinateStatsDelta* transaction_delta) noexcept {
     if (revision == 0U) std::terminate();
     const auto previous_revision = reservation.node_->revision.load(std::memory_order_relaxed);
     if (revision <= previous_revision) std::terminate();
@@ -559,7 +561,7 @@ void ChunkCoordinateIndex::PublishReservation(CoordinateReservation& reservation
         if (before == after) return;
         reservation.node_->present_blocks.store(static_cast<std::uint32_t>(after), std::memory_order_relaxed);
         const auto delta = static_cast<std::int64_t>(after) - static_cast<std::int64_t>(before);
-        if (transaction_delta) *transaction_delta += delta;
+        if (transaction_delta) transaction_delta->present_blocks += delta;
         else PublishPresentBlockDelta(delta);
     };
     if (previous != populated) {
@@ -570,6 +572,9 @@ void ChunkCoordinateIndex::PublishReservation(CoordinateReservation& reservation
                     std::terminate();
             } else populated_.erase(reservation.coord_);
             reservation.node_->populated.store(populated, std::memory_order_relaxed);
+            const auto delta = populated ? 1 : -1;
+            if (transaction_delta) transaction_delta->chunks += delta;
+            else populated_stats_count_ += static_cast<std::uint64_t>(delta);
             publish_count();
         }
         if (auto* hook = publication_hook.load(std::memory_order_acquire)) hook->AfterPopulationChange(reservation.coord_);
@@ -783,6 +788,7 @@ void ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
         throw std::invalid_argument("collection boundary schema is newer than the table");
     std::lock_guard publication(publication_mutex_);
     ChunkCoordinateNode* node;
+    std::optional<ChunkIndexRecord> previous;
     bool already_retained = false;
     {
         std::lock_guard lock(mutex_);
@@ -791,6 +797,7 @@ void ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
             at->second.populated.load(std::memory_order_relaxed))
             throw std::logic_error("collection boundary is not the committed empty coordinate");
         node = &at->second;
+        previous = node->retained_empty;
         if (node->retained_empty) {
             const auto& old = *node->retained_empty;
             if (old.revision > record.revision || (old.revision == record.revision &&
@@ -799,16 +806,19 @@ void ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
             already_retained = old.kind == ChunkIndexKind::kDeleted && old.revision == record.revision;
         }
     }
+    const auto live = retained_live_hints_.find(record.coord);
+    if (live != retained_live_hints_.end() && (!previous || live->second.revision > previous->revision)) {
+        previous = live->second;
+        already_retained = false;
+    }
     if (!already_retained) {
-        if (node->retained_log_live_revision > record.revision || node->checkpoint_count_revision > record.revision ||
-            (node->checkpoint_count_revision == record.revision && node->checkpoint_blocks != 0U))
-            throw std::runtime_error("collection boundary conflicts with the checkpoint count");
+        ValidateChunkIndexTransition(record, previous ? &*previous : nullptr);
         AppendRecord(record);
         {
             std::lock_guard lock(mutex_);
             node->retained_empty = record;
         }
-        node->retained_log_live_revision = 0U;
+        if (live != retained_live_hints_.end()) retained_live_hints_.erase(live);
         node->checkpoint_count_revision = record.revision;
         node->checkpoint_blocks = 0U;
     }
@@ -817,13 +827,14 @@ void ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
         std::filesystem::remove(path);
         SyncDirectoryPath(path.parent_path());
         node->has_count_file = false;
+        node->rewrite_count_file = false;
     }
 }
 
 void ChunkCoordinateIndex::PublishCheckpointCount(ChunkCoordinateNode& node, const ChunkIndexRecord& record) {
     Check();
     if (read_only_ || record.kind != ChunkIndexKind::kLive || !record.present_blocks ||
-        record.revision <= node.checkpoint_count_revision || *record.present_blocks == node.checkpoint_blocks)
+        !node.NeedsCheckpointCount(record.revision, *record.present_blocks))
         throw std::logic_error("invalid checkpoint count publication");
     const auto large = geometry_.ChunkToLarge(record.coord);
     auto bytes = SerializeChunkIndexHeader({table_id_, geometry_.dims(), large});
@@ -832,19 +843,23 @@ void ChunkCoordinateIndex::PublishCheckpointCount(ChunkCoordinateNode& node, con
     bool replaced = false;
     try {
         AtomicWrite(ChunkCountPath(root_, geometry_, record.coord), bytes, true, true, &replaced,
-            nullptr, false, [] {
+            "CHUNKDB_FAILPOINT_COUNT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", false, [] {
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_COUNT_BEFORE_REPLACE_ENOSPC_ONCE"))
                     throw std::system_error(ENOSPC, std::generic_category(), "coordinate count publication");
                 Crash("CHUNKDB_FAILPOINT_CRASH_COUNT_BEFORE_REPLACE_ONCE");
             });
         Crash("CHUNKDB_FAILPOINT_CRASH_COUNT_AFTER_PUBLISH_ONCE");
     } catch (const std::exception&) {
-        if (replaced) failed_.store(true, std::memory_order_release);
+        if (replaced) {
+            node.has_count_file = true;
+            node.rewrite_count_file = true;
+        }
         throw;
     }
     node.checkpoint_count_revision = record.revision;
     node.checkpoint_blocks = *record.present_blocks;
     node.has_count_file = true;
+    node.rewrite_count_file = false;
 }
 
 void ChunkCoordinateIndex::AppendRecord(const ChunkIndexRecord& record) {
@@ -989,13 +1004,13 @@ void ChunkCoordinateIndex::Compact(std::uint64_t before, std::uint64_t completed
 std::uint64_t ChunkCoordinateIndex::populated_count() const {
     Check();
     std::lock_guard lock(mutex_);
-    return populated_.size();
+    return populated_stats_count_;
 }
 
 StoreCoordinateStats ChunkCoordinateIndex::stats() const {
     Check();
     std::lock_guard lock(mutex_);
-    StoreCoordinateStats result{.chunks = populated_.size(), .present_blocks = present_blocks_.load(std::memory_order_relaxed),
+    StoreCoordinateStats result{.chunks = populated_stats_count_, .present_blocks = present_blocks_.load(std::memory_order_relaxed),
         .retained_deletion_floor = retained_deletion_floor()};
     for (const auto& [coord, node] : coordinates_) {
         (void)coord;
@@ -1009,6 +1024,16 @@ StoreCoordinateStats ChunkCoordinateIndex::stats() const {
 void ChunkCoordinateIndex::PublishPresentBlockDelta(std::int64_t delta) noexcept {
     // Unsigned addition applies negative deltas modulo the counter width.
     if (delta != 0) present_blocks_.fetch_add(static_cast<std::uint64_t>(delta), std::memory_order_relaxed);
+}
+
+void ChunkCoordinateIndex::PublishStatsDelta(const CoordinateStatsDelta& delta) noexcept {
+    if (delta.chunks == 0) {
+        PublishPresentBlockDelta(delta.present_blocks);
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    populated_stats_count_ += static_cast<std::uint64_t>(delta.chunks);
+    PublishPresentBlockDelta(delta.present_blocks);
 }
 
 std::uint64_t ChunkCoordinateIndex::tombstone_count() const {

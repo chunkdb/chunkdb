@@ -176,7 +176,7 @@ Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one ta
 
 SHOW TABLE STATS needs READ on the table, or MONITOR.
 `chunks` counts populated chunks, the ones SCAN CHUNKS lists; `loaded_chunks` counts the table's chunks held in the chunk cache.
-`present_blocks` counts occupied block positions, including blocks with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. A writer reads the total from its coordinate index without loading chunk data and publishes each transaction's net change to the total together. A read-only server refreshes the index from committed storage as it does for scans.
+`present_blocks` counts occupied block positions, including blocks with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. A writer reads the total from its coordinate index without loading chunk data. Each transaction publishes its changes to `chunks` and `present_blocks` together. A read-only server refreshes the index from committed storage as it does for scans.
 `cache_bytes` estimates the memory of loaded chunk objects and their retained payload, presence, text and bytes values and offsets, chunk columns, WAL batch, and write scratch buffers.
 Shared chunk-column state is counted for each loaded chunk that references it.
 The server's cache byte limit uses this estimate at each load and checkpoint, while SHOW TABLE STATS measures the current buffers.

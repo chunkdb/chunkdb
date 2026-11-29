@@ -36,6 +36,7 @@ struct ChunkIndexRecord {
 };
 
 inline constexpr std::string_view kChunkCountExtension = ".count";
+[[nodiscard]] bool IsChunkCountFileName(const std::filesystem::path& path);
 [[nodiscard]] std::filesystem::path ChunkCountPath(const std::filesystem::path& root,
     const Geometry& geometry, const ChunkCoord& coord);
 [[nodiscard]] bool ParseChunkCountPath(const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* coord);
@@ -50,6 +51,8 @@ inline constexpr std::string_view kChunkCountExtension = ".count";
     const ChunkIndexRecord& record, const Geometry& geometry, const LargeChunkCoord& large_coord);
 [[nodiscard]] ChunkIndexRecord ParseChunkIndexRecord(
     std::span<const std::uint8_t> bytes, const Geometry& geometry, const LargeChunkCoord& large_coord);
+// A collected boundary also needs committed-empty state from its caller.
+void ValidateChunkIndexTransition(const ChunkIndexRecord& record, const ChunkIndexRecord* previous);
 
 struct CheckedChunkIndexLog {
     // Includes forgotten decisions so later records cannot reuse an older identity.
@@ -64,10 +67,13 @@ struct CheckedChunkIndexLog {
 // No file is changed here. A writer may trim only an interrupted final append
 // at valid_bytes, after the remaining recovery structures have passed admission.
 // Equal live/deleted boundaries still need committed-empty artifact reconciliation.
+// The optional callback receives counted records in the admitted extent,
+// including superseded records. Stage its results until the whole log passes.
 [[nodiscard]] CheckedChunkIndexLog ReadChunkIndexLog(
     std::istream& input, std::uint64_t file_bytes, const Geometry& geometry,
     const StoreId& table_id, const LargeChunkCoord& large_coord,
-    std::optional<std::uint64_t> committed_bytes = std::nullopt);
+    std::optional<std::uint64_t> committed_bytes = std::nullopt,
+    const std::function<void(const ChunkIndexRecord&)>& counted = {});
 
 struct IndexInventoryHeader {
     StoreId table_id{};

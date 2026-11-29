@@ -67,7 +67,8 @@ void TestTransactionPublishesBlockTotalTogether() {
     ChunkStore store(Config(dir.path(), chunkdb::DurabilityMode::kFsyncWal));
     WriteCounter(store, kA, 1);
     WriteCounter(store, kB, 2);
-    assert(store.CoordinateStats().present_blocks == 2U);
+    const auto before = store.CoordinateStats();
+    assert(before.chunks == 2U && before.present_blocks == 2U);
 
     struct Pause final : chunkdb::CoordinatePublicationTestHook {
         std::promise<void> reached;
@@ -93,17 +94,20 @@ void TestTransactionPublishesBlockTotalTogether() {
             {.coord = kB, .state = std::move(second)}});
     });
     assert(reached.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
-    const auto during = store.CoordinateStats().present_blocks;
+    const auto during = store.CoordinateStats();
     resume.set_value();
     assert(commit.get() != 0U);
     chunkdb::SetCoordinatePublicationTestHook(nullptr);
-    assert(during == 2U && store.CoordinateStats().present_blocks == 2U);
+    assert(during.chunks == 2U && during.present_blocks == 2U);
+    const auto after = store.CoordinateStats();
+    assert(after.chunks == 1U && after.present_blocks == 2U);
 
     auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
     auto third = store.ReadChunkStateAt(*snapshot, kC.x, kC.y);
     SetCounter(&third, 3);
     assert(store.CommitTransaction(*snapshot, {}, {{.coord = kC, .state = std::move(third)}}) != 0U);
-    assert(store.CoordinateStats().present_blocks == 3U);
+    const auto inserted = store.CoordinateStats();
+    assert(inserted.chunks == 2U && inserted.present_blocks == 3U);
 }
 
 std::uintmax_t FileSizeOr(const std::filesystem::path& path, std::uintmax_t absent) {

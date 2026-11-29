@@ -48,10 +48,13 @@ struct ChunkCoordinateNode {
     std::atomic<bool> populated{false};
     std::atomic<std::uint32_t> present_blocks{0U};
     // Serialized by this coordinate's checkpoint file ownership.
-    std::uint64_t retained_log_live_revision = 0U;
     std::uint64_t checkpoint_count_revision = 0U;
     std::uint32_t checkpoint_blocks = 0U;
     bool has_count_file = false;
+    bool rewrite_count_file = false;
+    [[nodiscard]] bool NeedsCheckpointCount(std::uint64_t at, std::size_t count) const noexcept {
+        return rewrite_count_file || (at > checkpoint_count_revision && count != checkpoint_blocks);
+    }
     // The owning index mutex protects this independently checked boundary.
     std::optional<ChunkIndexRecord> retained_empty;
     // Set and moved under the owning index mutex; a writer reads it after
@@ -60,6 +63,11 @@ struct ChunkCoordinateNode {
 };
 
 class ChunkCoordinateIndex;
+
+struct CoordinateStatsDelta {
+    std::int64_t chunks = 0;
+    std::int64_t present_blocks = 0;
+};
 
 // The caller retains its pinned chunk and exclusive chunk lock until this
 // reservation is published or destroyed; cache_slot is borrowed for that span.
@@ -73,7 +81,7 @@ class CoordinateReservation {
     ~CoordinateReservation();
     // A transaction accumulates deltas while it publishes member identities.
     void Publish(bool populated, std::uint64_t revision, std::size_t before, std::size_t after,
-        std::int64_t* transaction_delta = nullptr) noexcept;
+        CoordinateStatsDelta* transaction_delta = nullptr) noexcept;
 
   private:
     friend class ChunkCoordinateIndex;
@@ -147,7 +155,7 @@ class ChunkCoordinateIndex {
     [[nodiscard]] std::uint64_t populated_count() const;
     [[nodiscard]] StoreCoordinateStats stats() const;
     // A transaction calls this once after publishing all its members.
-    void PublishPresentBlockDelta(std::int64_t delta) noexcept;
+    void PublishStatsDelta(const CoordinateStatsDelta& delta) noexcept;
     // The caller owns the coordinate's checkpoint files and has published
     // the image identified by the record.
     void PublishCheckpointCount(ChunkCoordinateNode& node, const ChunkIndexRecord& record);
@@ -182,8 +190,9 @@ class ChunkCoordinateIndex {
     bool WalkChanged(bool has_from, const ChunkCoord& from, bool inclusive, std::uint64_t since,
         std::size_t budget, ChunkCoord& resume, const ChunkCoord* until, Visit&& visit) const;
     void ReleaseReservation(CoordinateReservation& reservation) noexcept;
+    void PublishPresentBlockDelta(std::int64_t delta) noexcept;
     void PublishReservation(CoordinateReservation& reservation, bool populated, std::uint64_t revision,
-        std::size_t before, std::size_t after, std::int64_t* transaction_delta) noexcept;
+        std::size_t before, std::size_t after, CoordinateStatsDelta* transaction_delta) noexcept;
     // Requires publication_mutex_.
     void AppendRecord(const ChunkIndexRecord& record);
     void PublishInventory(const IndexInventoryHeader& header, std::span<const IndexInventoryEntry> entries);
@@ -198,6 +207,8 @@ class ChunkCoordinateIndex {
     mutable std::mutex mutex_;
     Coordinates coordinates_;
     std::set<ChunkCoord> populated_;
+    // Stats publish complete transaction deltas under mutex_ independently of scan membership.
+    std::uint64_t populated_stats_count_ = 0U;
     // Lower boundary -> run; the first run starts at the lowest coordinate
     // and is never removed. Runs are reused, not freed: a writer may still
     // raise the maximum of a run its node just left, which only widens it.
@@ -209,7 +220,8 @@ class ChunkCoordinateIndex {
     IndexInventoryHeader inventory_;
     std::map<LargeChunkCoord, Shard> shards_;
     std::map<LargeChunkCoord, Shard> unlisted_;
-    std::map<ChunkCoord, ChunkIndexRecord> recovered_live_hints_;
+    // Latest legacy live records, retained until a tombstone supersedes them.
+    std::map<ChunkCoord, ChunkIndexRecord> retained_live_hints_;
     std::map<ChunkCoord, ChunkIndexRecord> recovered_count_records_;
     std::vector<std::filesystem::path> count_temporaries_;
     std::uint64_t maximum_recovered_revision_ = 0U;

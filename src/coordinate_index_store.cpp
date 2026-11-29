@@ -81,7 +81,7 @@ std::vector<ChunkCoord> ChunkStore::AdmitCoordinateArtifacts(ChunkCoordinateInde
                 continue;
             }
             ChunkCoord coord;
-            if (path.extension() == kChunkCountExtension) {
+            if (IsChunkCountFileName(path)) {
                 if (access_mode_ != AccessMode::kReadOnly) {
                     if (!ParseChunkCountPath(path.lexically_relative(data_dir_), geometry_, &coord))
                         throw std::runtime_error("coordinate count has noncanonical placement: " + path.string());

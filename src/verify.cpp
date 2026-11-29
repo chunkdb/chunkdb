@@ -250,14 +250,15 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
         chunkdb::SharedFileInput input(log_path);
         if (!input) throw std::runtime_error("missing or unreadable coordinate log " + log_path.string());
         const auto size = Measure(input, log_path);
-        const auto checked = chunkdb::ReadChunkIndexLog(input, size, geometry, manifest.store_id, large, cut);
+        const auto checked = chunkdb::ReadChunkIndexLog(input, size, geometry, manifest.store_id, large, cut,
+            [&](const auto& record) { result.counted.emplace(record.coord, record); });
         if (size > checked.valid_bytes)
             Report(counters, false, "index_log_unpublished_suffix", log_path,
                 "published_bytes=" + std::to_string(checked.valid_bytes));
         for (const auto& [coord, record] : checked.latest) {
+            (void)coord;
             (void)geometry.LayoutAt(record.schema_version);
             ObserveRevision(counters, record.revision);
-            if (record.present_blocks) result.counted.emplace(coord, record);
         }
         for (const auto& [coord, boundary] : checked.empty_boundaries) {
             ObserveRevision(counters, boundary.revision);
@@ -291,7 +292,7 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
             Report(counters, false, "index_log_unlisted", log, "requires writer admission before authorizing collection");
         }
         for (const auto& file : chunkdb::backup_detail::DirectoryEntries(directory.path())) {
-            if (file.path().extension() != chunkdb::kChunkCountExtension) continue;
+            if (!chunkdb::IsChunkCountFileName(file.path())) continue;
             ++counters->checked;
             chunkdb::ChunkCoord coord;
             if (!chunkdb::ParseChunkCountPath(file.path().lexically_relative(root), geometry, &coord))
@@ -948,7 +949,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                 }
                 if (checked_coords.insert(coord).second)
                     VerifyChunkArtifacts(data_dir, geometry, *store_manifest, coord, index ? &*index : nullptr, counters);
-            } else if (ext == chunkdb::kChunkCountExtension) {
+            } else if (chunkdb::IsChunkCountFileName(file.path())) {
                 // Verified with the shard's coordinate index.
             } else if (file_name == chunkdb::kChunkIndexFileName || file_name == std::string(chunkdb::kChunkIndexFileName) + ".compact") {
                 if (file_name.ends_with(".compact") && index && !index->inventory.compaction_pending)

@@ -129,14 +129,21 @@ bool HasRecordChecksum(std::span<const std::uint8_t> bytes) noexcept {
 
 void AddRecord(CheckedChunkIndexLog* log, const ChunkIndexRecord& record) {
     const auto previous = log->latest.find(record.coord);
-    if (previous == log->latest.end()) {
+    ValidateChunkIndexTransition(record, previous == log->latest.end() ? nullptr : &previous->second);
+    if (previous == log->latest.end()) log->latest.emplace(record.coord, record);
+    else previous->second = record;
+    if (record.kind != ChunkIndexKind::kLive) log->empty_boundaries[record.coord] = record;
+}
+
+}  // namespace
+
+void ValidateChunkIndexTransition(const ChunkIndexRecord& record, const ChunkIndexRecord* previous) {
+    if (!previous) {
         if (record.kind == ChunkIndexKind::kForget)
             throw std::invalid_argument("index forget record has no deleted predecessor");
-        log->latest.emplace(record.coord, record);
-        if (record.kind != ChunkIndexKind::kLive) log->empty_boundaries[record.coord] = record;
         return;
     }
-    const auto& old = previous->second;
+    const auto& old = *previous;
     if (record.revision < old.revision || record.schema_version < old.schema_version)
         throw std::invalid_argument("index record producing identity moves backwards");
     if (record.revision == old.revision) {
@@ -144,7 +151,8 @@ void AddRecord(CheckedChunkIndexLog* log, const ChunkIndexRecord& record) {
         const bool collection = old.kind == ChunkIndexKind::kLive && record.kind == ChunkIndexKind::kDeleted;
         const bool forget = old.kind == ChunkIndexKind::kDeleted && record.kind == ChunkIndexKind::kForget;
         // Metadata can become default after a schema change without a write.
-        const bool migrated_empty = collection && old.present_blocks == 0U;
+        // Legacy live hints did not distinguish metadata-only chunks.
+        const bool migrated_empty = collection && old.present_blocks.value_or(0U) == 0U;
         if (record.commit_time_ms != old.commit_time_ms ||
             (record.schema_version != old.schema_version && !migrated_empty) ||
             (same && old.present_blocks && old.present_blocks != record.present_blocks) ||
@@ -155,11 +163,13 @@ void AddRecord(CheckedChunkIndexLog* log, const ChunkIndexRecord& record) {
     } else if (record.kind == ChunkIndexKind::kForget) {
         throw std::invalid_argument("index forget record changes the deleted version");
     }
-    previous->second = record;
-    if (record.kind != ChunkIndexKind::kLive) log->empty_boundaries[record.coord] = record;
 }
 
-}  // namespace
+bool IsChunkCountFileName(const std::filesystem::path& path) {
+    if (path.extension() != kChunkCountExtension) return false;
+    const auto name = path.filename().native();
+    return name.size() >= 2U && name[0] == 'C' && name[1] == '_';
+}
 
 std::filesystem::path ChunkCountPath(const std::filesystem::path& root, const Geometry& geometry, const ChunkCoord& coord) {
     auto path = ChunkDataPath(root, geometry, coord);
@@ -265,7 +275,8 @@ ChunkIndexRecord ParseChunkIndexRecord(
 CheckedChunkIndexLog ReadChunkIndexLog(
     std::istream& input, std::uint64_t file_bytes, const Geometry& geometry,
     const StoreId& table_id, const LargeChunkCoord& large_coord,
-    std::optional<std::uint64_t> committed_bytes) {
+    std::optional<std::uint64_t> committed_bytes,
+    const std::function<void(const ChunkIndexRecord&)>& counted) {
     const auto header_bytes = static_cast<std::size_t>(28U + 8U * geometry.dims());
     const auto record_bytes = static_cast<std::size_t>(36U + 8U * geometry.dims());
     if (file_bytes < header_bytes) throw std::invalid_argument("index log header is truncated");
@@ -293,6 +304,7 @@ CheckedChunkIndexLog ReadChunkIndexLog(
             if (parsed.schema_version > geometry.layout().schema().version)
                 throw std::invalid_argument("index record schema is newer than table schema");
             AddRecord(&log, parsed);
+            if (counted && parsed.present_blocks) counted(parsed);
             log.valid_bytes += record_bytes;
             continue;
         }
