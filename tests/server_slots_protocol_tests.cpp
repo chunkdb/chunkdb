@@ -3761,7 +3761,6 @@ int main(int argc, char** argv) {
         if (shares_only || !selected.empty()) {
             run("share-independent-delivery", ShareIndependentDelivery); run("share-metadata-delivery", ShareMetadataDelivery); run("table-budget-terminates", TableBudgetStillTerminates);
             run("filtered-archive-area", FilteredArchiveArea); run("filtered-archive-columns", FilteredArchiveColumns);
-            run("filtered-archive-channel", FilteredArchiveChannel);
             run("filtered-archive-chunks", FilteredArchiveChunks);
             run("excess-pool-bound", ExcessPoolBound); run("excess-pool-receipts", ExcessPoolReceipts);
             run("excess-stalled-holder", ExcessStalledHolder); run("TLS-write-cap", TlsWriteCap);
@@ -3769,6 +3768,7 @@ int main(int argc, char** argv) {
             run("excess-pool-FIFO", ExcessPoolFifo); run("excess-pool-control", ExcessPoolControlFrames);
             run("excess-pool-leave", ExcessPoolLeave);
             run("filtered-archive-partitions", FilteredArchivePartitions);
+            run("filtered-archive-channel", FilteredArchiveChannel);
         }
         if (shares_only) {
             std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " feed share groups passed\n";
@@ -3789,10 +3789,6 @@ int main(int argc, char** argv) {
         run("terminal-ACK", TerminalErrorBeforeAck);
         run("chunk-forms", ChunkForms);
         run("persistent-filters", PersistentFilterDelivery);
-        run("channel-slot", ChannelSlotDelivery);
-        run("channel-progress-before-undurable", ChannelProgressBeforeUndurableEntry);
-        run("channel-catch-up-backlog", ChannelCatchUpBacklog);
-        run("channel-scan-yields", ChannelScanYields);
         run("several-area-slot", SeveralAreaSlot);
         run("historical-schema", HistoricalSchemas); run("historical-schema-dimensional", HistoricalSchemasDimensional); run("held-lease", ArchiveWhileLeaseHeld);
         run("archive-diagnostics", ArchiveLogsAfterOpening);
@@ -3823,6 +3819,10 @@ int main(int argc, char** argv) {
         run("watch-admission-precedes-slot-changes", WatchAdmissionPrecedesSlotChanges);
         run("shutdown-before-slot-owner-bind", ShutdownBeforeSlotOwnerBind);
         run("slot-listing-reserves-reply", SlotListingReservesReply);
+        run("channel-slot", ChannelSlotDelivery);
+        run("channel-progress-before-undurable", ChannelProgressBeforeUndurableEntry);
+        run("channel-catch-up-backlog", ChannelCatchUpBacklog);
+        run("channel-scan-yields", ChannelScanYields);
         std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " slot protocol groups passed\n";
     }
     if (total == 0U) { std::cerr << "no matching test group\n"; return 2; }

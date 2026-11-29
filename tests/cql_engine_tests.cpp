@@ -13,9 +13,12 @@
 #include <future>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -26,6 +29,7 @@
 #include "login_helpers.hpp"
 #include "../src/chunk_store_internal.hpp"
 #include "../src/feed_slot_records.hpp"
+#include "../src/populated_index_format.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/statement_control.hpp"
@@ -313,13 +317,82 @@ void TestHello() {
     assert(session.greeted);
     assert(Contains(hello, "$14\r\nmax_scan_limit\r\n:1024\r\n"));
     assert(Contains(hello, "$16\r\nserver_signature\r\n$"));
-    assert(Contains(hello, "$8\r\nfeatures\r\n*23\r\n$19\r\nprotocol_foundation\r\n"));
-    assert(Contains(hello, "$12\r\nslot_filters\r\n$13\r\nslot_takeover\r\n$7\r\nlineage\r\n"));
-    assert(Contains(hello, "$19\r\nconnection_controls\r\n$17\r\nstatement_timeout\r\n$15\r\nchannel_binding\r\n"
-        "$11\r\narea_paging\r\n$10\r\narea_scale\r\n$22\r\nread_only_transactions\r\n$9\r\nreturning\r\n"
-        "$13\r\nwatch_catalog\r\n$10\r\nslot_areas\r\n$9\r\nscan_area\r\n$18\r\nwatch_area_replace\r\n"
-        "$15\r\nblock_selection\r\n$17\r\nreplication_apply\r\n$8\r\nmessages\r\n$15\r\nslot_partitions\r\n"));
-    assert(Contains(hello, "$13\r\nwatch_channel\r\n$7\r\noptions\r\n"));
+    std::set<std::string_view> remaining_features{
+        "area_paging",
+        "area_scale",
+        "block_selection",
+        "channel_binding",
+        "connection_controls",
+        "feed_progress",
+        "lineage",
+        "messages",
+        "ordered_versions",
+        "protocol_foundation",
+        "read_metadata",
+        "read_only_transactions",
+        "replication_apply",
+        "replication_watch",
+        "returning",
+        "scan_area",
+        "slot_areas",
+        "slot_filters",
+        "slot_partitions",
+        "slot_takeover",
+        "statement_timeout",
+        "watch_area_replace",
+        "watch_catalog",
+        "watch_channel",
+    };
+    constexpr std::string_view kWirePrefix[]{
+        "protocol_foundation",
+        "ordered_versions",
+        "read_metadata",
+        "feed_progress",
+        "slot_filters",
+        "slot_takeover",
+        "lineage",
+        "connection_controls",
+        "statement_timeout",
+        "channel_binding",
+        "area_paging",
+        "area_scale",
+        "read_only_transactions",
+        "returning",
+        "watch_catalog",
+        "slot_areas",
+        "scan_area",
+        "watch_area_replace",
+        "block_selection",
+        "replication_apply",
+        "messages",
+        "slot_partitions",
+        "replication_watch",
+    };
+    constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
+    const auto features_at = hello.find(kFeaturesKey);
+    assert(features_at != std::string::npos);
+    auto feature_bytes = std::string_view(hello).substr(features_at + kFeaturesKey.size());
+    const auto take_line = [&feature_bytes] {
+        const auto end = feature_bytes.find("\r\n");
+        assert(end != std::string_view::npos);
+        const auto line = feature_bytes.substr(0, end);
+        feature_bytes.remove_prefix(end + 2U);
+        return line;
+    };
+    const auto feature_header = take_line();
+    assert(feature_header == "*" + std::to_string(remaining_features.size()));
+    std::size_t wire_position = 0;
+    while (!remaining_features.empty()) {
+        const auto bulk_header = take_line();
+        const auto name = take_line();
+        assert(bulk_header == "$" + std::to_string(name.size()));
+        const auto erased = remaining_features.erase(name);
+        assert(erased == 1U);
+        if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
+        ++wire_position;
+    }
+    assert(wire_position >= std::size(kWirePrefix));
+    assert(feature_bytes.starts_with("$7\r\noptions\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
     assert(Contains(hello, "$17\r\nmax_message_bytes\r\n:16384\r\n"));
     ExpectError(engine.Execute(session, "HELLO 3\r\n"), "PROTOCOL HELLO was already sent");
@@ -1029,7 +1102,8 @@ std::uint64_t MapInteger(const std::string& reply, const std::string& key) {
 void TestTableStats() {
     Fixture f;
     const auto empty = f.Run("SHOW TABLE STATS plain");
-    assert(empty.starts_with("%19\r\n") && MapInteger(empty, "chunks") == 0U && MapInteger(empty, "loaded_chunks") == 0U);
+    assert(empty.starts_with("%20\r\n") && MapInteger(empty, "chunks") == 0U && MapInteger(empty, "loaded_chunks") == 0U);
+    assert(MapInteger(empty, "present_blocks") == 0U);
     assert(MapInteger(empty, "slots") == 0U && MapInteger(empty, "watches") == 0U);
     assert(MapInteger(empty, "files") >= 1U && MapInteger(empty, "disk_bytes") > 0U); // Its manifest at least.
     // No image, WAL, cached chunk, feed or transaction yet; the coordinate
@@ -1039,18 +1113,20 @@ void TestTableStats() {
     assert(MapInteger(empty, "index_bytes") > 0U && MapInteger(empty, "cache_bytes") == 0U);
     assert(MapInteger(empty, "feed_bytes") == 0U && MapInteger(empty, "history_bytes") == 0U);
     assert(MapInteger(empty, "open_transactions") == 0U);
-    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000001'"));
+    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000000'"));
     (void)VersionOf(f.Run("SET BLOCK 5 5 IN plain bits = b'000000000001'"));
     ExpectReply(f.Run("CREATE SLOT 'consumer' ON plain"), "+OK\r\n");
     auto subscription = f.catalog->Find("plain")->SubscribeFeed();
     const auto written = f.Run("SHOW TABLE STATS plain");
     assert(MapInteger(written, "chunks") == 2U && MapInteger(written, "loaded_chunks") == 2U);
+    assert(MapInteger(written, "present_blocks") == 2U);
     assert(MapInteger(written, "slots") == 1U && MapInteger(written, "watches") == 1U);
     assert(MapInteger(written, "files") > MapInteger(empty, "files") && MapInteger(written, "disk_bytes") > MapInteger(empty, "disk_bytes"));
     assert(MapInteger(written, "cache_bytes") > 0U);
     // The live feed holds a change once its reader has it.
     (void)VersionOf(f.Run("SET BLOCK 1 1 IN plain bits = b'000000000001'"));
     assert(subscription->Next(std::chrono::seconds(10)) != nullptr);
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 3U);
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "feed_bytes") > 0U);
     subscription.reset();
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "watches") == 0U);
@@ -1062,9 +1138,12 @@ void TestTableStats() {
     (void)f.engine->Execute(reader, "GET BLOCK 0 0 FROM plain\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 1U);
     (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000011'"));
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 3U);
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "history_bytes") > 0U);
     ExpectReply(f.engine->Execute(reader, "ROLLBACK\r\n"), "+OK\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 0U);
+    (void)VersionOf(f.Run("DELETE BLOCK 0 0 FROM plain"));
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 2U);
     assert(MapInteger(f.Run("SHOW TABLE STATS world"), "chunks") == 0U);
     ExpectError(f.Run("SHOW TABLE STATS absent"), "NO_TABLE");
     // The listing stops when its statement is stopped.
@@ -1110,8 +1189,7 @@ void TestTableStatsFileBytes() {
     const auto table = f.catalog->Require("plain");
     const auto root = f.dir.path() / "tables" / "plain";
     const auto geometry = table->geometry();
-    // Make a retained deletion in a different shard so both kinds of index
-    // file exist before the slot starts retaining WALs.
+    // Make a retained deletion in a different shard from the live count.
     {
         auto lease = table->Acquire();
         auto& store = lease->store();
@@ -1138,7 +1216,10 @@ void TestTableStatsFileBytes() {
     const auto wals = fs::file_size(live_wal);
     const auto archives = fs::file_size(archive / (base + "-" + revision + ".wal")) +
         fs::file_size(archive / (base + ".chk")) + fs::file_size(archive / (base + ".base"));
-    const auto indexes = fs::file_size(root / "chunkdb.index") + fs::file_size(root / "L_0_1" / "chunkdb.index");
+    const auto live_count = chunkdb::ChunkCountPath(root, geometry, {0, 0});
+    assert(fs::is_regular_file(live_count));
+    const auto indexes = fs::file_size(root / "chunkdb.index") + fs::file_size(root / "L_0_1" / "chunkdb.index") +
+        fs::file_size(live_count);
     const auto check_buckets = [&](const std::string& stats) {
         assert(MapInteger(stats, "image_bytes") == images);
         assert(MapInteger(stats, "wal_bytes") == wals);
@@ -1174,6 +1255,7 @@ void TestShowStatus() {
     const auto status = f.Run("SHOW STATUS");
     assert(status.starts_with("%7\r\n$7\r\nversion\r\n$4\r\ntest\r\n$9\r\nuptime_ms\r\n:"));
     assert(Contains(status, "\r\n$9\r\nread_only\r\n#f\r\n$9\r\ndirectory\r\n%4\r\n"));
+    assert(Contains(status, "$8\r\nmessages\r\n$15\r\nslot_partitions\r\n"));
     assert(Contains(status, "$6\r\ntables\r\n*2\r\n%7\r\n$4\r\nname\r\n$5\r\nplain\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(Contains(status, "%7\r\n$4\r\nname\r\n$5\r\nworld\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(status.ends_with("$6\r\nfenced\r\n*0\r\n$18\r\nactivation_pending\r\n#f\r\n"));

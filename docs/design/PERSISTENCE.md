@@ -49,8 +49,8 @@ Conditional SET CHUNK (IF VERSION or IF ABSENT) first durably records its previo
 In relaxed mode the new frame may stay in its group-commit batch after CKRC: the decision governs rollback, not durability, and a crash can lose the acknowledged write.
 Before commit, failure restores memory and truncates/removes the WAL to the previous boundary, synced in every mode before the intent is removed.
 Metadata and projected SET CHUNK always take this path; a whole-state SET CHUNK without a condition, a chunk's first write included, is an ordinary write.
-Transaction COMMIT records all changed chunks' durable boundaries as CKTB, appends and syncs one frame per changed chunk, then publishes synced CKTC before exposing the new states.
-Startup rolls back CKRB/CKTB boundaries and preserves CKRC/CKTC frames.
+Transaction COMMIT records all changed chunks' durable boundaries in a CKTI version 2 intent with state 0, appends and syncs one frame per changed chunk, then publishes the intent with state 1 before exposing the new states.
+Startup rolls back boundaries from CKRB and CKTI in state 0. It retains WAL frames for CKRC and CKTI in state 1. Conditional recovery validates the intent name and derives the WAL path from its chunk coordinates.
 Cleanup failure after a durable commit is logged rather than reported as a rejected mutation.
 If that failure is a sync error, the current acknowledgement stands and later writes are refused.
 

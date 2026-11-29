@@ -12,6 +12,7 @@
 #include <string>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/protocol.hpp"
@@ -37,20 +38,25 @@ struct PendingLineBuffer {
         bytes.append(data, size);
     }
 
-    bool extract_line(std::string* out, std::size_t max_line_bytes) {
+    // The view lasts until the buffer is mutated.
+    [[nodiscard]] std::optional<std::string_view> peek_line(std::size_t max_line_bytes) const {
         const auto new_line = bytes.find('\n', cursor);
         if (new_line == std::string::npos) {
-            return false;
+            return std::nullopt;
         }
 
         const std::size_t line_size = new_line - cursor + 1;
         if (line_size > max_line_bytes) {
             throw std::runtime_error("request line exceeds max_line_bytes");
         }
-        out->assign(bytes.data() + cursor, line_size);
-        cursor = new_line + 1;
-        reset_if_empty();
-        maybe_compact();
+        return std::string_view(bytes.data() + cursor, line_size);
+    }
+
+    bool extract_line(std::string* out, std::size_t max_line_bytes) {
+        const auto line = peek_line(max_line_bytes);
+        if (!line) return false;
+        out->assign(*line);
+        discard_bytes(line->size());
         return true;
     }
 
@@ -129,7 +135,8 @@ struct ParameterFrameRules {
 // immutable payload plan, which must outlive the decoder.
 class ParameterFrameDecoder {
   public:
-    explicit ParameterFrameDecoder(ParameterFrameRules rules);
+    explicit ParameterFrameDecoder(ParameterFrameRules rules,
+        std::vector<std::optional<std::string>>&& reuse = {});
     // False needs more input, without blocking or consuming a later request.
     // `charged`: the kept frame bytes the caller has charged; a kept frame's
     // body is read only once every kept length a header gave is charged.

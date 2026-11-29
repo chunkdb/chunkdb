@@ -15,12 +15,13 @@
 
 namespace chunkdb {
 class ChunkServer;
+class ServerByteBudget;
 class StatementControl;
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops; callbacks never change delivery decisions.
 struct FeedDeliveryTestHook {
-    enum class Point { kBeforeIoDrain, kBeforeIoJoin, kAfterIoJoin, kBeforeCatchUpJoin, kAfterCatchUpJoin, kBeforeCatchUpWait,
+    enum class Point { kBeforeIoDrain, kBeforeIoJoin, kAfterIoJoin, kBeforeCatchUpJoin, kAfterCatchUpJoin,
         kBeforeWorkerJoin, kAfterWorkerJoin, kBeforeClientShutdown, kAfterClientShutdown, kBeforeClientIdleRead,
         kBeforePendingWait, kBeforePendingShutdown, kAfterRunPendingStop,
         kWorkerReady, kAfterPendingWait, kBeforeWorkerHandle, kAfterWorkerHandle,
@@ -34,7 +35,8 @@ struct FeedDeliveryTestHook {
         kBeforeBufferedStatementPublication, kBeforeTakeoverReservation, kBeforeWorkerIdleWait, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
-        kBeforeIoPoll }; // kBeforeIoPoll passes the number of watch sockets polled.
+        kBeforeIoPoll, // Passes the number of watch sockets polled.
+        kBeforeCatchUpWait };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     // Only the archive open diagnostic uses this duration.
@@ -60,6 +62,7 @@ struct FeedDeliveryTestAccess {
     static std::shared_ptr<void> ReserveReplyCredit(ChunkServer& server, std::size_t bytes);
     // Holds `bytes` of the SHOW CONNECTIONS output reserve.
     static std::shared_ptr<void> ReserveListingReplyCredit(ChunkServer& server, std::size_t bytes);
+    static std::shared_ptr<ServerByteBudget> BlockSyntaxBudget(ChunkServer& server);
     // For a connection the I/O thread holds idle; nullopt when it is gone.
     static std::optional<std::size_t> RequestLineCapacity(ChunkServer& server, std::uint64_t id);
   private:

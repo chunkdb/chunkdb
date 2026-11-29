@@ -45,7 +45,7 @@ Invalid known values are `INVALID_ARGUMENT reason=option_value option=<name>`, n
 Unknown options are lexically parsed, accepted and reported as not applied; they never increment authentication-failure counters.
 Parameters in WITH follow the same framing rules as all other parameters, independently of SCRAM's authentication parameter.
 Before authentication HELLO carries at most 12 parameters, enough for `$1` of USER, every known option and eight unknown ones; more receive `PROTOCOL` and close without their frames being read.
-Unset options use server defaults; explicit per-statement TAG overrides `default_tag`, including an empty tag.
+Unset session options use server defaults where applicable.
 
 | Limit key | Value and ownership |
 | --- | --- |
@@ -58,13 +58,8 @@ Unset options use server defaults; explicit per-statement TAG overrides `default
 | `max_expression_nodes` | 256, the ceiling from E1 for the expressions of SET BLOCK and DELETE BLOCK and the WHERE of AGGREGATE and SCAN CHUNKS. |
 | `max_message_bytes` | 16384 bytes per published message. |
 
-Unavailable capabilities do not become supported merely because their numeric ceilings appear in HELLO.
-The initial capability names are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, and `lineage`.
-`statement_timeout`, `write_tags`, `returning`, `expressions`, `watch_catalog`, and `feed_coalescing` appear only when their actual implementation is available.
-Task 51 stores negotiated session options in a session structure that task 54 can move off the worker stack.
-Applying a timeout requires task 54's cancellation-before-commit rules; applying a default tag requires task 53's durable commit-group path.
-The connection model applies the statement timeout and reports its effective value in `options`.
-Stored tag values remain in `not_applied` with `reason=implementation_pending`.
+HELLO advertises the names listed in the [protocol reference](../PROTOCOL.md#transport-and-greeting). The expression grammar and CHUNKS coalescing are implemented and have no `expressions` or `feed_coalescing` capability names.
+The server reports the effective statement timeout in `options`. A requested `default_tag` remains in `not_applied` with `reason=implementation_pending`.
 
 ## Grammar-independent framing (A3)
 
@@ -162,7 +157,10 @@ A naked map would be indistinguishable from an ordinary reply, so it is not the 
 | `progress` | `[progress,epoch,revision]`. |
 | `resync` | `[resync,epoch,revision,parent_epoch,fork_revision]`. |
 | `chunks` | `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`. |
-| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn]`. |
+| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn,whole]`. |
+| `replication` | `[replication,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn,txn_tables]`. |
+| `collect` | `[collect,epoch,revision,chunks]`. |
+| `compact` | `[compact,epoch,revision,before]`. |
 
 `columns` and `chunk_columns` use the existing column-description maps; unknown map keys and type names follow A1.
 Block entries are `[x,y,before,after]` in 2D or `[x,y,z,before,after]` in 3D.
@@ -328,7 +326,7 @@ Rollback to a build lacking an enabled incompatibility feature requires an expli
 - Framing: lexical occurrence count alone determines consumption; bounded drains return one reply and never consume a pipelined request as payload.
 - Positions: published frontier never crosses an active producer, and a slot's sent/ACK frontier never crosses unsent relevant changes or durable progress.
 - Reads: schema, values and version agree on one read boundary; no allocation revision is presented as a committed version.
-- Ownership: one live claim per slot; stale claim ACKs are fenced, timeout ignores progress, and takeover cannot lose an already persisted ACK.
+- Ownership: one live claim per slot partition. Stale claim ACKs are fenced, timeout ignores progress, and takeover preserves already persisted ACKs.
 - Formats: new bits are declared before dependent bytes are visible, feature activation recovers wholly, and backup lineage describes its actual cut.
 - Extension: unknown kinds/keys/trailing fields survive in all three decoders without consuming replies or corrupting known typed columns.
 
@@ -339,7 +337,7 @@ Format/crash tests cover activation before/after each durable decision/publicati
 Verifier tests reject feature ownership contradictions and damaged records without mutating data.
 The implementation gate includes full ctest, MinGW, ASan, TSan, crash and stress jobs plus Go vet/race tests, JS build/tests, CLI tests and independent per-repository reviews.
 
-Linux measurements run only through `~/chunkdb-bench/measure.sh`, under coordinator-reserved windows, with both profiles, paired intervals and that window's noise floor.
+Record the hardware, Linux version and benchmark command for measurements of both profiles.
 Separate budgets measure unused sessions/watches, lexical framing, plain reads versus WITH clauses, ordered-frontier bookkeeping, expanded feed encoding/progress, filters and slot ownership.
 Any per-commit metadata cost is measured separately rather than hidden in an aggregate; feature-off paths keep their existing encoding/locking/worker paths.
-Pass criterion: no relaxed scenario has paired median below −5% with its 95% interval entirely below −5%; absolute results and window provenance accompany each feature.
+Pass criterion: no relaxed scenario has paired median below −5% with its 95% interval entirely below −5%.

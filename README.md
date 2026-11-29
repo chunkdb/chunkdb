@@ -1,7 +1,5 @@
 # chunkdb
 
-[![CI](https://github.com/chunkdb/chunkdb/actions/workflows/ci.yml/badge.svg)](https://github.com/chunkdb/chunkdb/actions/workflows/ci.yml)
-
 chunkdb stores grid data in tables of chunks of typed blocks.
 
 A **block** is one grid cell with named columns, such as `kind` and `name`.
@@ -24,7 +22,7 @@ kind = 1
 name = 'grass'
 ```
 
-The write returns a chunk **version**, a token you compare for equality when making conditional writes.
+The write returns the containing chunk's **version**. Use `GET BLOCK ... WITH VERSION` to read a block and its version together, then use `IF VERSION` to make a conditional write.
 
 ## Install
 

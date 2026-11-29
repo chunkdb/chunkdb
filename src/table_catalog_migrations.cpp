@@ -32,6 +32,10 @@ void CrashAtFailpoint(const char* key) {
     if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
 }
 
+void CrashAfterUnitStep(const std::string& number) {
+    CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + number + "_ONCE").c_str());
+}
+
 // The slot filters of `request` on a table of `dims` with block columns `schema`.
 FeedSlotFilters MigrationSlotFilters(const MigrationRequest& request, std::uint8_t dims, const TableSchema& schema) {
     auto filters = request.slot_filters;
@@ -63,9 +67,12 @@ std::string OperationName(const std::string& table) {
 
 }  // namespace
 
-std::vector<MigrationRecord> TableCatalog::Migrations() const {
+std::vector<MigrationRecord> TableCatalog::Migrations(const std::function<bool()>& can_list) const {
+    if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
+        hook->Run(MigrationTestHook::Point::kBeforeListingAdmission, {});
     std::lock_guard lock(operations_mutex_);
     migration_health_->Check();
+    if (can_list && !can_list()) return {};
     return ReadMigrationRecords(config_.data_dir);
 }
 
@@ -762,9 +769,13 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                         .store_id = prepared_create.table_id, .options = EncodeTableOptions(definition.options),
                         .schema = block_schema, .chunk_schema = geometry.chunk_schema(), .commit_owner = initial_root->commit_owner};
                     next_options = definition.options;
+                    CrashAfterUnitStep("1");
                     for (std::size_t i = 1U; i < steps.size(); ++i) {
                         const auto& step = *steps[i];
-                        if (step.kind == Kind::kAlter) apply_alter(step, i, staged_manifest);
+                        if (step.kind == Kind::kAlter) {
+                            apply_alter(step, i, staged_manifest);
+                            CrashAfterUnitStep(std::to_string(i + 1U));
+                        }
                         if (step.kind == Kind::kCreateSlot || step.kind == Kind::kDropSlot)
                             throw std::invalid_argument("CREATE SLOT and DROP SLOT on a table that the same migration creates run in a later migration");
                     }
@@ -1036,7 +1047,9 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 case Kind::kDrop:
                     throw std::logic_error("RequireMigrationUnit admits no DROP TABLE step");
             }
-            CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + number + "_ONCE").c_str());
+            // CREATE and ALTER for a new table already ran against the private manifest.
+            if (!created || (step.kind != Kind::kCreate && step.kind != Kind::kAlter))
+                CrashAfterUnitStep(number);
         }
         if (!created && (manifest_changed || slots_changed)) {
             // A slot change carries the manifest too, which binds redo to the

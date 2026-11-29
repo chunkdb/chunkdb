@@ -42,6 +42,7 @@
 
 namespace chunkdb {
 
+class ChangeFeed;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
 struct FeedMessage;
@@ -180,6 +181,13 @@ struct ReadOnlySnapshotPausePoint {
 [[nodiscard]] DurabilityMode ParseDurabilityMode(std::string_view text);
 [[nodiscard]] const char* DurabilityModeName(DurabilityMode mode) noexcept;
 [[nodiscard]] const char* AccessModeName(AccessMode mode) noexcept;
+
+struct StoreCoordinateStats {
+    std::uint64_t chunks = 0U;
+    std::uint64_t present_blocks = 0U;
+    std::uint64_t tombstones = 0U;
+    std::uint64_t retained_deletion_floor = 0U;
+};
 
 struct StoreRuntimeStats {
     std::uint64_t evictions = 0;
@@ -1039,6 +1047,7 @@ class ChunkStore {
     [[nodiscard]] std::optional<std::uint64_t> CompletedRevision() const;
     // Populated chunks, metadata-only chunks included.
     [[nodiscard]] std::uint64_t PopulatedChunkCount();
+    [[nodiscard]] StoreCoordinateStats CoordinateStats();
     [[nodiscard]] std::uint64_t RetainedTombstoneCount();
     [[nodiscard]] std::uint64_t RetainedDeletionFloor();
     [[nodiscard]] bool HasWrittenChunkIdentities() const;
@@ -1353,6 +1362,7 @@ class ChunkStore {
     friend class StoreResources;
     friend class TableCatalog;
     friend class Table;
+    friend class CommandEngine;
     friend class ChangeFeed;
     friend class FeedWriteGuard;
     friend struct FeedTestAccess;
@@ -1680,6 +1690,9 @@ class ChunkStore {
     // unsynced artifacts before the drain or sees the durability floor the
     // barrier sets with it and publishes durably.
     mutable std::mutex checkpoint_publish_mutex_;
+    // Checkpoints can run while table admission and its regular feed are paused.
+    // Protected by checkpoint_publish_mutex_; kept while the sender is paused.
+    std::shared_ptr<ChangeFeed> replication_checkpoint_feed_{};
 
     // Files/directories written without an fsync in relaxed paths. The WAL
     // barrier drains this set. Above unsynced_limit_ entries the files of
@@ -2221,18 +2234,29 @@ class ChunkStore {
     // restore its memory state, wal_batch, and counters.
     // The columns one block write sets (block_ops.cpp).
     struct BlockWrite;
+    // Slots resolved by CommandEngine against this store's leased layout.
+    struct BlockColumnValue {
+        std::size_t index = 0U;
+        ColumnValue value{};
+    };
+    [[nodiscard]] ChunkMutationResult SetBlockByIndex(std::int64_t x, std::int64_t y, std::int64_t z,
+        const std::vector<BlockColumnValue>& values, std::optional<std::uint64_t> expected_version);
+    void SetBlockInStateByIndex(ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z,
+        const std::vector<BlockColumnValue>& values) const;
     [[nodiscard]] bool BlockExistsAtAddress(const ChunkCoord& coord, std::size_t index);
     [[nodiscard]] std::optional<std::string> ReadBlockBitsAtAddress(const ChunkCoord& coord, std::size_t index);
     void SetBlockBitsAtAddress(const ChunkCoord& coord, std::size_t index, std::string_view bits);
     [[nodiscard]] ChunkMutationResult UnsetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
         std::optional<std::uint64_t> expected_version);
+    template <typename Assignment>
     [[nodiscard]] ChunkMutationResult SetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
-        const std::vector<ColumnAssignment>& values, std::optional<std::uint64_t> expected_version);
+        const std::vector<Assignment>& values, std::optional<std::uint64_t> expected_version);
     [[nodiscard]] std::optional<std::vector<ColumnValue>> GetBlockAtAddress(const ChunkCoord& coord, std::size_t index);
     [[nodiscard]] BlockReadMetadata GetBlockWithVersionAtAddress(const ChunkCoord& coord, std::size_t index);
     // With `coord`, the table has checks: the block must pass them, and a
     // block that fails leaves `state` as it was.
-    void SetBlockInStateAtIndex(ChunkState& state, std::size_t index, const std::vector<ColumnAssignment>& values,
+    template <typename Assignment>
+    void SetBlockInStateAtIndex(ChunkState& state, std::size_t index, const std::vector<Assignment>& values,
         const std::optional<ChunkCoord>& coord) const;
     void UnsetBlockInStateAtIndex(ChunkState& state, std::size_t index) const;
     [[nodiscard]] std::optional<std::vector<ColumnValue>> BlockInStateAtIndex(const ChunkState& state, std::size_t index) const;
@@ -2240,7 +2264,8 @@ class ChunkStore {
     static BlockWrite& ThreadBlockWrite();
     // SET BLOCK's values of block `block_index`, checked and encoded, in this
     // thread's BlockWrite.
-    BlockWrite& PrepareSetBlockWrite(const std::vector<ColumnAssignment>& values, std::size_t block_index) const;
+    template <typename Assignment>
+    BlockWrite& PrepareSetBlockWrite(const std::vector<Assignment>& values, std::size_t block_index) const;
     // Adds the columns a new block takes when not given (DEFAULT, NULL or
     // zero); throws for a REQUIRED one.
     void AddNewBlockColumns(BlockWrite& write, std::size_t block_index) const;

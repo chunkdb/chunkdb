@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <cassert>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "catalog_feed.hpp"
@@ -85,15 +87,18 @@ struct Push {
     bool user_null = true;
     std::string user;
     std::vector<Event> events;
+    bool whole = false;
 };
 
 Push CatalogPush(const std::string& bytes) {
     const auto reply = Parse(bytes);
-    assert(reply.type == '>' && reply.items.size() == 7U && reply.items[0].value == "catalog");
+    assert(reply.type == '>' && reply.items.size() == 8U && reply.items[0].value == "catalog");
     assert(reply.items[1].type == '$' && reply.items[1].value.size() == 32U);
     assert(reply.items[3].type == ':');
     assert(reply.items[6].type == '_');
-    Push push{reply.items[1].value, std::stoull(reply.items[2].value), reply.items[4].type == '_', reply.items[4].value, {}};
+    assert(reply.items[7].type == '#' && (reply.items[7].value == "t" || reply.items[7].value == "f"));
+    Push push{reply.items[1].value, std::stoull(reply.items[2].value), reply.items[4].type == '_', reply.items[4].value,
+        {}, reply.items[7].value == "t"};
     for (const auto& item : reply.items[5].items) {
         const auto& table = Field(item, "table");
         const auto& data = Field(item, "data");
@@ -239,6 +244,7 @@ void TestWholeCatalogThenChanges() {
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     assert(notified == 1U);
     const auto change = CatalogPush(NextBytes(*watch));
+    assert(whole.whole && !change.whole);
     assert(change.epoch == whole.epoch && change.revision == 1U && !change.user_null && change.user == "admin");
     assert(Render(change.events) == "user drop u . .|table alter t . two|slot create s2 t owner u");
     assert(!watch->Next());
@@ -402,6 +408,62 @@ bool HasEvent(const Push& push, std::string_view kind, std::string_view action, 
     return std::any_of(push.events.begin(), push.events.end(), [&](const Event& event) {
         return event.kind == kind && event.action == action && event.name == name;
     });
+}
+
+void TestRenameDuringFirstCatalogRead() {
+    using namespace std::chrono_literals;
+    EngineFixture fixture;
+    const auto epoch = fixture.catalog->Require("default")->store_id();
+    struct InterleaveRename final : CommandEngineTestHook {
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kAfterCatalogTablesCaptured) {
+                captured.set_value();
+                assert(renamed.get_future().wait_for(10s) == std::future_status::ready);
+            } else if (point == Point::kBeforeCatalogRefresh) {
+                renamed.set_value();
+                assert(snapshot_read.get_future().wait_for(10s) == std::future_status::ready);
+            }
+        }
+        std::promise<void> captured, renamed, snapshot_read;
+    } hook;
+    auto writer = fixture.Session();
+    auto captured = hook.captured.get_future();
+    fixture.engine->SetHookForTests(&hook);
+    auto reading = std::async(std::launch::async, [&] {
+        auto watcher = fixture.Watcher();
+        auto frame = Parse(NextBytes(*watcher->catalog_watch));
+        hook.snapshot_read.set_value();
+        return std::pair{std::move(watcher), std::move(frame)};
+    });
+    assert(captured.wait_for(10s) == std::future_status::ready);
+    assert(fixture.Run(*writer, "ALTER TABLE default RENAME TO renamed") == "+OK\r\n");
+    auto [watcher, frame] = reading.get();
+    fixture.engine->SetHookForTests(nullptr);
+    assert(!fixture.catalog->Find("default"));
+    assert(fixture.catalog->Require("renamed")->store_id() == epoch);
+    assert(frame.items.at(7).value == "t");
+    const auto& events = frame.items.at(5).items;
+    assert(events.size() == 1U && Field(events.front(), "name").value == "default");
+    assert(Field(Field(events.front(), "data"), "epoch").value == StoreIdHex(epoch));
+    const auto change = CatalogPush(NextBytes(*watcher->catalog_watch));
+    assert(!change.whole && HasEvent(change, "table", "drop", "default"));
+    assert(HasEvent(change, "table", "create", "renamed"));
+}
+
+void TestUnreadIdentityIsNotWhole() {
+    FakeCatalog catalog;
+    catalog.SetTable("readable", "one");
+    catalog.SetTable("unreadable", "two");
+    catalog.unknown.insert("unreadable");
+    auto feed = MakeFeed(catalog);
+    auto first = feed->Subscribe(true, {});
+    const auto incomplete = CatalogPush(NextBytes(*first));
+    assert(!incomplete.whole && HasEvent(incomplete, "table", "create", "readable"));
+    catalog.unknown.clear();
+    Change(*feed, CatalogScope{.tables = {}, .all_tables = false}, "admin");
+    auto second = feed->Subscribe(true, {});
+    const auto complete = CatalogPush(NextBytes(*second));
+    assert(complete.whole && HasEvent(complete, "table", "create", "unreadable"));
 }
 
 void TestRefusedStatementTakesNoRevision() {
@@ -995,6 +1057,8 @@ int main() {
     TestFailureEndsWatches();
     TestRefusedStatementTakesNoRevision();
     TestCancelAfterCatalogMark();
+    TestRenameDuringFirstCatalogRead();
+    TestUnreadIdentityIsNotWhole();
     TestTableNeedingRecoveryKeepsWatch();
     TestConcurrentStatements();
     TestRenameAndSwap();
