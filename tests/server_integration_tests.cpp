@@ -2021,12 +2021,19 @@ class ProgressiveReplyHook : public chunkdb::FeedDeliveryTestHook {
   public:
     void Run(Point point, std::size_t bytes) override {
         if (point == Point::kBeforeReplyBufferWrite) assert(bytes <= 65536U);
-        if (point == Point::kAfterReplyBufferWrite && bytes == 65536U) {
-            std::unique_lock lock(mutex_);
-            if (entered_) return;
-            entered_ = true; changed_.notify_all();
-            changed_.wait(lock, [&] { return released_; });
+        if (point != Point::kBeforeWorkerHandle && point != Point::kAfterReplyBufferWrite) return;
+        std::unique_lock lock(mutex_);
+        const auto thread = std::this_thread::get_id();
+        if (point == Point::kBeforeWorkerHandle) {
+            worker_ = thread;
+            return;
         }
+        // Pause the worker's first successful send. The transport thread
+        // needs to keep serving controls while the rest of the reply waits.
+        if (entered_ || thread != worker_) return;
+        assert(bytes > 0U);
+        entered_ = true; changed_.notify_all();
+        changed_.wait(lock, [&] { return released_; });
     }
     void Wait() {
         std::unique_lock lock(mutex_);
@@ -2036,6 +2043,7 @@ class ProgressiveReplyHook : public chunkdb::FeedDeliveryTestHook {
   private:
     std::mutex mutex_;
     std::condition_variable changed_;
+    std::thread::id worker_{};
     bool entered_ = false, released_ = false;
 };
 
@@ -3880,23 +3888,23 @@ void CheckTrickledFramesAreBounded(std::uint16_t port, std::size_t io_timeout_ms
     const std::string set = "SET BLOCK 0 0 IN trickle c1 = $1, c2 = $2, c3 = $3, c4 = $4\r\n";
     const std::string frame = "$1\r\nx\r\n";
     // Frames a third of the timeout apart: the statement takes longer than
-    // the timeout as a whole, and still applies.
+    // the timeout as a whole. The next pipelined line survives framing.
     client.SendBytes(set);
-    for (int i = 0; i < 4; ++i) {
+    for (const auto& piece : {frame, frame, frame, frame + "PING\r\n"}) {
         std::this_thread::sleep_for(io_timeout / 3);
-        client.SendBytes(frame);
+        client.SendBytes(piece);
     }
     assert(client.ReadLine().front() == ':');
-    client.SendLine("PING");
     assert(client.ReadLine() == "+PONG\r\n");
     {
-        // A gap longer than the timeout closes the connection.
+        // A gap in the second frame body closes the connection.
         ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
         const auto start = Clock::now();
-        client.SendBytes(set + frame);
+        client.SendBytes(set + frame + "$3\r\ny");
         const bool ended = logs.WaitContains("phase=read reason=timeout", io_timeout * 5);
         const auto elapsed = Clock::now() - start;
         assert(ended);
+        assert(logs.Contains("payload deadline exceeded"));
         assert(ClosedAtDeadline(elapsed, io_timeout));
         assert(client.ReadLine() == "-ERR PROTOCOL reason=protocol incomplete parameter frame\r\n");
     }
@@ -5673,7 +5681,7 @@ void TestSlowResponseDrainDeadlineReleasesWorker() {
     assert(logs.WaitContains("connection terminated", std::chrono::seconds(5)));
     assert(logs.Contains("phase=write") || logs.Contains("phase=read"));
     assert(logs.Contains("reason=timeout"));
-    // A write deadline says how much of the reply the socket took.
+    // A write deadline reports progress within the current reply buffer.
     assert(!logs.Contains("phase=write") || logs.Contains("reply progress deadline exceeded"));
 
     // After the slow connection is terminated, the single worker must be able
@@ -6194,11 +6202,18 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         std::condition_variable changed;
         bool ready = false, released = false;
         std::size_t filled = 0U, reads = 0U, prefills = 0U;
-        std::atomic<std::size_t> largest_write{0U}, writes{0U};
+        std::size_t blocked_size = 0U, blocked_at = 0U;
+        std::atomic<std::size_t> current_write{0U}, largest_write{0U}, writes{0U};
         void Run(Point point, std::size_t completed) override {
             if (point == Point::kBeforeReplyBufferWrite) {
+                current_write.store(completed);
                 largest_write.store(std::max(largest_write.load(), completed));
                 writes.fetch_add(1U);
+            }
+            if (point == Point::kAfterBlockedReplyWrite) {
+                std::lock_guard lock(mutex);
+                blocked_size = current_write.load();
+                blocked_at = completed;
             }
             if (point != Point::kAfterClientRead || completed != 1U) return;
             std::unique_lock lock(mutex);
@@ -6223,6 +6238,12 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         void Release() {
             { std::lock_guard lock(mutex); released = true; }
             changed.notify_all();
+        }
+        std::string TimeoutMessage() {
+            std::lock_guard lock(mutex);
+            assert(blocked_size > blocked_at);
+            return "reply progress deadline exceeded after " + std::to_string(blocked_at) +
+                " of " + std::to_string(blocked_size) + " bytes in the current reply buffer";
         }
     } hook;
 
@@ -6291,9 +6312,10 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         if (logs.Contains("connection terminated")) throw std::runtime_error(logs.Text());
     }
     // No further reads return window credit, so output must now stop progressing.
-    assert(logs.WaitContains("reply progress deadline exceeded", std::chrono::seconds(6)));
+    assert(logs.WaitContains("reply progress deadline exceeded after ", std::chrono::seconds(6)));
     assert(logs.Contains("phase=write"));
     assert(logs.Contains("reason=timeout"));
+    assert(logs.Contains(hook.TimeoutMessage()));
     // The reply was written from its continuation, not from one encoded buffer.
     assert(hook.largest_write.load() <= 65536U && hook.writes.load() >= 64U);
 }
@@ -8955,9 +8977,8 @@ void TestProxyProtocolRefusesBadHeaders() {
         assert(client.Received().empty());
     }
     RawClient good("127.0.0.1", harness.port);
-    good.SendBytes(ProxyV2Header("198.51.100.7") + "HELLO 3\r\n");
+    good.SendBytes(ProxyV2Header("198.51.100.7") + "HELLO 3\r\nPING\r\n");
     assert(ReadHelloReply(good).at("protocol") == "3");
-    good.SendLine("PING");
     assert(good.ReadLine() == "+PONG\r\n");
 }
 

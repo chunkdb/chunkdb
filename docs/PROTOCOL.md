@@ -15,6 +15,7 @@ Binary parameter frames do not count toward that line limit.
 A PROXY protocol v2 header and the TLS handshake each have their own `--client-io-timeout-ms`, in that order, before the HELLO deadline starts.
 Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start; later ones receive PROTOCOL and close.
 After authentication, each request line must arrive within `--client-io-timeout-ms` of its first byte, each frame header within it of the end of the line or of the previous frame, and each frame body, kept or drained, within it of the end of its header. A stalled line closes the connection. A stalled frame receives `PROTOCOL reason=protocol` with `incomplete parameter frame` before closure.
+The server checks the frame deadline before decoding buffered or newly readable bytes that could finish the frame.
 Waiting for the server's input credit does not count: a request's frame deadline starts again when the credit is granted, and a wait longer than `--client-io-timeout-ms` receives `BUSY reason=input_budget` and the connection closes.
 Before authentication a request does not wait for input credit: each kept frame is charged the length its header gives when the header arrives, and a frame the server's login input credit cannot hold receives `BUSY reason=input_budget` and the connection closes.
 
@@ -130,6 +131,7 @@ An operation admitted to its irreversible decision completes with its real resul
 Transport timeouts remain independent and close the connection.
 Large chunk, area and RETURNING replies retain their schema, projection and immutable state while bounded output continuations drain.
 Output progress renews the reply deadline; a stalled writer closes the connection.
+TLS replies are written in slices of up to 16 KiB, and each successful write renews the deadline while output remains.
 
 ## Session controls
 
@@ -160,7 +162,8 @@ A success starts with `+BACKUP STREAM\r\n`. One or more nonempty bulk frames fol
 The sequence ends with an empty bulk frame, `$0\r\n\r\n`. The nonempty payloads concatenate in order to form one [backup stream file](STORAGE_FORMAT.md#backup-stream-file).
 The client must receive the terminator and validate the container before treating it as complete. Once it receives the terminator it may send the next request.
 
-The statement timeout includes preparation and transfer up to admission of the terminal frame. CANCEL and statement timeout after the start line close the connection without a terminator. KILL, peer close and unexpected input can also stop the stream. A stalled transfer closes at the output progress deadline even after the terminal frame is admitted.
+The statement timeout includes preparation and transfer up to admission of the terminal frame. CANCEL and statement timeout after the start line close the connection without a terminator. KILL, peer close and unexpected input can also stop the stream.
+Each encoded buffer starts its output progress deadline when it is ready to send. Successful writes renew that deadline while bytes remain. A stalled buffer closes the connection even after the terminal frame is admitted.
 Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.
 
 ## Parameters

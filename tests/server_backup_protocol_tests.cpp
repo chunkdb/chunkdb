@@ -261,17 +261,65 @@ void StreamStopped(bool tls, StopStream stop) {
     (void)ReadBackupStream(*admin);
 }
 
+void SlowStreamProducerDoesNotSpendWriteDeadline() {
+    constexpr auto io_timeout = 1000ms;
+    struct Pause : CommandEngineTestHook {
+        explicit Pause(std::chrono::milliseconds timeout) : delay(timeout + 100ms) {}
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kAfterBackupStreamProgress || ++reports != 2U) return;
+            // The previous data buffer has been sent. Hold the producer here
+            // longer than the socket interval while the client keeps reading.
+            std::mutex mutex;
+            std::condition_variable_any changed;
+            std::unique_lock lock(mutex);
+            (void)changed.wait_for(lock, StatementStopToken(), delay, [] { return false; });
+            paused.store(true);
+        }
+        const std::chrono::milliseconds delay;
+        std::size_t reports = 0U;
+        std::atomic<bool> paused{false};
+    } pause(io_timeout);
+    Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, io_timeout);
+    auto reader = harness.Connect();
+    reader->Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    (void)reader->Command("SET BLOCK 0 0 IN t n = 1");
+    harness.engine().SetHookForTests(&pause);
+    reader->Line("BACKUP STREAM");
+    (void)ReadBackupStream(*reader);
+    harness.engine().SetHookForTests(nullptr);
+    assert(pause.paused.load());
+    assert(reader->Command("PING").value == "PONG");
+}
+
 void StreamOutputDeadline() {
-    struct DeadlineLog {
+    struct DeadlineLog : FeedDeliveryTestHook {
         DeadlineLog() {
             SetLogLevel(LogLevel::kWarn);
             SetLogSinkForTests([this](const std::string& line) {
-                if (line.find("reply progress deadline exceeded") != std::string::npos) seen.store(true);
+                if (line.find("phase=write reason=timeout") == std::string::npos) return;
+                std::lock_guard lock(mutex);
+                const auto expected = "reply progress deadline exceeded after " + std::to_string(offset) +
+                    " of " + std::to_string(size) + " bytes in the current reply buffer";
+                if (blocked && size > offset && line.find(expected) != std::string::npos) seen.store(true);
             });
         }
         ~DeadlineLog() { ResetLogSinkForTests(); SetLogLevel(previous); }
+        void Run(Point point, std::size_t bytes) override {
+            if (point == Point::kBeforeReplyBufferWrite) {
+                std::lock_guard lock(mutex);
+                size = bytes;
+                blocked = false;
+            } else if (point == Point::kAfterBlockedReplyWrite) {
+                std::lock_guard lock(mutex);
+                offset = bytes;
+                blocked = true;
+            }
+        }
         const LogLevel previous = GetLogLevel();
         std::atomic<bool> seen{false};
+        std::mutex mutex;
+        std::size_t size = 0U, offset = 0U;
+        bool blocked = false;
     } log;
     AbortNotice notice;
     Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
@@ -286,12 +334,14 @@ void StreamOutputDeadline() {
     Client slow(harness.port, false);
     slow.SetReceiveBuffer(1024);
     slow.Hello();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &log);
     harness.engine().SetHookForTests(&notice);
     slow.Line("BACKUP STREAM");
     assert(slow.Read().value == "BACKUP STREAM");
     // Leave the peer open and do not drain its receive buffer.
     notice.Wait();
     harness.engine().SetHookForTests(nullptr);
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
     assert(log.seen.load() && std::filesystem::is_empty(harness.directory.path() / kBackupStagingName));
     assert(admin->Command("PING").value == "PONG");
 }
@@ -766,6 +816,7 @@ int main() {
     RenameStatement();
     std::cout << "restore, swap and rename protocol groups passed\n";
     StreamStopped(false, StopStream::kTimeout);
+    SlowStreamProducerDoesNotSpendWriteDeadline();
     StreamOutputDeadline();
     for (const bool tls : {false, true}) {
 #ifndef CHUNKDB_WITH_OPENSSL

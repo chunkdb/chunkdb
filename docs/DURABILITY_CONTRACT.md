@@ -87,7 +87,7 @@ A writer start without archiving ends the chain.
 
 ## Failures
 
-An interrupted BACKUP STREAM without its complete trailer is unusable for restore. A complete input is validated before offline restore publishes its guarded destination.
+An interrupted BACKUP STREAM without its complete trailer is unusable for restore. A stalled buffer can end the stream at its write deadline even after the terminal frame was admitted. A complete input is validated before offline restore publishes its guarded destination.
 
 An ordinary rejected mutation changes nothing, except when its error explicitly reports an unknown write outcome.
 An unknown outcome means the durable decision could not be confirmed.
