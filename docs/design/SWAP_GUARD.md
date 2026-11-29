@@ -64,7 +64,7 @@ Any other combination, a missing manifest or an identity the record does not nam
 ## Recovery
 
 Writer startup finishes a recorded swap after migration recovery and before interrupted-operation cleanup and table opening.
-It validates the record and the directory identity, reads the three entries, syncs the decision, runs the remaining steps and removes the record. A crash during recovery repeats it from the state it finds.
+It validates the record and the directory identity, reads the three entries, writes and syncs a fresh copy of the decision, runs the remaining steps and removes the record. A crash during recovery repeats it from the state it finds.
 Read-only opening refuses a directory with a record, as it refuses a pending migration; a catalog opened by several processes refuses it without the exclusive writer lock.
 `chunkdb_verify` reports the record as recovery pending and checks its structure.
 ENABLE FEATURE refuses while a record exists, because its table inventory would miss a parked table, as it refuses beside a migration decision.

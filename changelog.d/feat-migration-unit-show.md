@@ -1,0 +1,1 @@
+- Show each visible completed migration as one applied record with its ordered steps, using rights from the same catalog snapshot, and check recovery at each step and publication boundary (#161)

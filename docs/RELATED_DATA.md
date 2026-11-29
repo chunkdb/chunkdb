@@ -70,7 +70,7 @@ Each table has its own revision. If two independent writes happen on either side
 For larger regions, use [GET AREA or GET BLOCKS](reference/CHUNKS.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and read-only SCAN CHUNKS pages also use the cut.
 READ ONLY skips the transaction's chunk-count limit. Per-statement limits and the transaction's duration and history budgets still apply. [Transaction limits](TRANSACTIONS.md#limits)
 Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction limits and errors](reference/TRANSACTION_STATEMENTS.md#errors).
-To write a result based on both tables, use ordinary BEGIN. COMMIT validates the chunks read from both tables before publishing writes to one table. CQL cannot atomically write both tables in one transaction.
+To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing writes to one table. CQL cannot atomically write both tables in one transaction.
 
 ## Keep a derived table up to date
 

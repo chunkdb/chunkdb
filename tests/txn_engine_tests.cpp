@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include "chunkdb/engine.hpp"
@@ -91,10 +93,12 @@ struct Fixture {
     chunkdb::SessionState a;
     chunkdb::SessionState b;
 
-    explicit Fixture(chunkdb::EngineConfig config = {}, chunkdb::QueryLimits limits = {}) {
+    explicit Fixture(chunkdb::EngineConfig config = {}, chunkdb::QueryLimits limits = {},
+        std::size_t history_bytes = chunkdb::kDefaultTxnHistoryBytes) {
         chunkdb::CatalogConfig catalog_config;
         catalog_config.data_dir = dir.path();
         catalog_config.query_limits = limits;
+        catalog_config.txn_history_bytes = history_bytes;
         catalog = std::make_shared<chunkdb::TableCatalog>(catalog_config);
         config.require_auth = false;
         config.server_version = "test";
@@ -139,6 +143,20 @@ void TestCommitAppliesTogether() {
     // The session is out of the transaction: a write answers its version.
     (void)VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN t n = 3"));
     assert(f.RegisteredSnapshots() == 0);
+}
+
+void TestNewTableWritesUseDirectoryVersionFloor() {
+    Fixture f;
+    const auto previous = VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"));
+    ExpectReply(f.Run(f.a, "DROP TABLE t"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+    const auto initial = VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN fresh n = 100"));
+    assert(initial > previous);
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN fresh n = 90"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 4 0 IN fresh n = 110"), "_\r\n");
+    assert(VersionOf(f.Run(f.a, "COMMIT")) > initial);
 }
 
 // Reads see the table as of the first statement, also chunks first read
@@ -189,8 +207,8 @@ void TestSnapshotReadMetadata() {
     ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t WITH VERSION WITH SCHEMA"), wrapped(second, Value(2)));
 }
 
-// A chunk read or written that another session changed after the snapshot
-// makes COMMIT answer CONFLICT and change nothing.
+// A block read or written that differs from its snapshot makes COMMIT
+// answer CONFLICT and change nothing.
 void TestConflict() {
     Fixture f;
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
@@ -213,6 +231,266 @@ void TestConflict() {
     ExpectError(f.Run(f.b, "COMMIT"), "CONFLICT reason=chunk_changed");
     ExpectReply(f.Run(f.b, "GET BLOCK 1 1 FROM t"), Value(10));
     assert(f.RegisteredSnapshots() == 0);
+}
+
+void TestBlockRebase() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "CREATE TABLE rows (n u16 REQUIRED, note text(12) NULL) CHUNK 4 x 4 "
+        "CHUNK COLUMNS (label text(12) DEFAULT 'old')"), "+OK\r\n");
+    (void)VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN rows n = 1, note = 'a'"));
+    (void)VersionOf(f.Run(f.a, "SET BLOCK 1 0 IN rows n = 2, note = 'b'"));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN rows n = 3, note = 'first'"), "_\r\n");
+    ExpectReply(f.Run(f.b, "SET BLOCK 1 0 IN rows n = 4, note = 'second'"), "_\r\n");
+    const auto first = VersionOf(f.Run(f.a, "COMMIT"));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM rows"), "*2\r\n:1\r\n$1\r\na\r\n");
+    // The snapshot row above is a dependency. Roll it back and repeat with
+    // only the independent edit in its next snapshot.
+    ExpectError(f.Run(f.b, "COMMIT"), "CONFLICT reason=chunk_changed");
+    ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "SET BLOCK 1 0 IN rows n = 4, note = 'second'"), "_\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN rows n = 5"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET CHUNK 0 0 IN rows META label = 'new'"), "_\r\n");
+    const auto whole = VersionOf(f.Run(f.a, "COMMIT"));
+    const auto second = VersionOf(f.Run(f.b, "COMMIT"));
+    assert(first < whole && whole < second);
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM rows"), "*2\r\n:5\r\n$5\r\nfirst\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 1 0 FROM rows"), "*2\r\n:4\r\n$6\r\nsecond\r\n");
+    assert(Contains(f.Run(f.b, "GET CHUNK 0 0 FROM rows"), "new"));
+
+    // Both transactions can add rows to a previously unwritten chunk.
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 4 0 IN rows n = 6"), "_\r\n");
+    ExpectReply(f.Run(f.b, "SET BLOCK 5 0 IN rows n = 7"), "_\r\n");
+    const auto created = VersionOf(f.Run(f.a, "COMMIT"));
+    assert(VersionOf(f.Run(f.b, "COMMIT")) > created);
+    ExpectReply(f.Run(f.a, "GET BLOCK 4 0 FROM rows COLUMNS n"), Value(6));
+    ExpectReply(f.Run(f.a, "GET BLOCK 5 0 FROM rows COLUMNS n"), Value(7));
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET CHUNK 0 0 IN rows META label = 'refused'"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 1 0 IN rows n = 8"));
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+    assert(Contains(f.Run(f.b, "GET CHUNK 0 0 FROM rows"), "new"));
+}
+
+void TestBlockRebase3D() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "CREATE TABLE volume (n u8) CHUNK 4 x 4 x 4"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK -1 0 0 IN volume n = 1"), "_\r\n");
+    ExpectReply(f.Run(f.b, "SET BLOCK -1 0 1 IN volume n = 2"), "_\r\n");
+    const auto first = VersionOf(f.Run(f.a, "COMMIT"));
+    assert(VersionOf(f.Run(f.b, "COMMIT")) > first);
+    ExpectReply(f.Run(f.a, "GET BLOCK -1 0 0 FROM volume"), Value(1));
+    ExpectReply(f.Run(f.a, "GET BLOCK -1 0 1 FROM volume"), Value(2));
+}
+
+void TestBlockAbaAndDelete() {
+    Fixture f;
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 3"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(3));
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "DELETE BLOCK 0 0 FROM t"), "_\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 4"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "DELETE BLOCK 0 0 FROM t"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 3"));
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(4));
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "DELETE BLOCK 0 0 FROM t"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "DELETE BLOCK 0 0 FROM t"));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 5"));
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(5));
+}
+
+void TestBlockNanBits() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "CREATE TABLE floats (n f32 REQUIRED, m u8) CHUNK 4 x 4"), "+OK\r\n");
+    const Parameters nan_a{std::string("\x34\x12\xc0\x7f", 4U)};
+    const Parameters nan_b{std::string("\x35\x12\xc0\x7f", 4U)};
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN floats n = $1", nan_a));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN floats m = 2"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN floats n = $1", nan_b));
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN floats m = 3"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN floats n = $1", nan_a));
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN floats n = $1", nan_b));
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+    const auto lease = f.catalog->Find("floats")->Acquire();
+    const auto row = lease->store().GetBlock(0, 0);
+    assert(row && std::bit_cast<std::uint32_t>(std::get<float>((*row)[0])) == 0x7fc01235U);
+    assert(std::get<std::uint64_t>((*row)[1]) == 3U);
+}
+
+void TestChunkPromotion() {
+    Fixture f;
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+    for (const auto* whole : {"GET CHUNK 0 0 FROM t", "GET AREA 0 0 TO 0 0 FROM t",
+                             "AGGREGATE AREA 0 0 TO 0 0 FROM t SUM(n)"}) {
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 2"), "_\r\n");
+        assert(!f.Run(f.a, whole).starts_with("-ERR"));
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(2));
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 3"), "_\r\n");
+        // Even whole-chunk ABA conflicts against the producing revision.
+        (void)VersionOf(f.Run(f.b, "SET BLOCK 1 0 IN t n = 4"));
+        (void)VersionOf(f.Run(f.b, "DELETE BLOCK 1 0 FROM t"));
+        ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(1));
+    }
+}
+
+void TestSparseByteBudgets() {
+    for (const bool global : {false, true}) {
+        constexpr std::size_t limit = 64U * 1024U;
+        chunkdb::EngineConfig config;
+        if (global) config.txn_total_bytes = limit;
+        else config.txn_max_bytes = limit;
+        Fixture f(config);
+        ExpectReply(f.Run(f.a, "CREATE TABLE wide (n u16 REQUIRED, note text(131072) NULL) CHUNK 256 x 256"), "+OK\r\n");
+        (void)VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN wide n = 1"));
+        const auto bound = global ? "--txn-total-bytes" : "--txn-max-bytes";
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN wide n = 2"), "_\r\n");
+        const auto staged = f.a.transaction->bytes;
+        ExpectError(f.Run(f.a, "SET BLOCK 0 0 IN wide note = $1", {std::string(limit + 1U, 'x')}),
+            std::string("INVALID_ARGUMENT ") + bound);
+        assert(f.a.transaction->bytes == staged);
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM wide"), "*2\r\n:2\r\n_\r\n");
+        // A full history copy is wider than the transaction budget.
+        ExpectReply(f.Run(f.b, "BEGIN READ ONLY"), "+OK\r\n");
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM wide COLUMNS n"), Value(1));
+        ExpectError(f.Run(f.a, "COMMIT"), std::string("INVALID_ARGUMENT ") + bound);
+        assert(!f.a.transaction);
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM wide COLUMNS n"), Value(1));
+        ExpectReply(f.Run(f.b, "COMMIT"), "_\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM wide COLUMNS n"), Value(1));
+        // A fixed-row commit without older snapshots needs no full history copy.
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN wide n = 3"), "_\r\n");
+        (void)VersionOf(f.Run(f.a, "COMMIT"));
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM wide COLUMNS n"), Value(3));
+    }
+}
+
+void TestRebaseCombinedVariableBound() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "CREATE TABLE sized (n u8, note text(8) NULL) CHUNK 4 x 4 WITH var_max_chunk_bytes = 28"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN sized note = 'abc'"), "_\r\n");
+    ExpectReply(f.Run(f.b, "SET BLOCK 1 0 IN sized note = 'def'"), "_\r\n");
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+    ExpectError(f.Run(f.b, "COMMIT"), "INVALID_ARGUMENT variable-byte limit");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM sized COLUMNS note"), "*1\r\n$3\r\nabc\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 1 0 FROM sized"), "_\r\n");
+
+    ExpectReply(f.Run(f.a, "CREATE TABLE defaults (n u8) CHUNK 4 x 4 "
+        "CHUNK COLUMNS (label text(20) DEFAULT 'abcdefghijklmnopqrst') WITH var_max_chunk_bytes = 28"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "DELETE BLOCK 0 0 FROM defaults PUBLISH 'audit' 'refused'"), "_\r\n");
+    ExpectError(f.Run(f.a, "COMMIT"), "INVALID_ARGUMENT variable-byte limit");
+    ExpectReply(f.Run(f.b, "GET CHUNK 0 0 FROM defaults"), "_\r\n");
+}
+
+void TestPromotionChargesVariableOffsets() {
+    for (const bool global : {false, true}) {
+        constexpr std::size_t limit = 1U << 20U;
+        chunkdb::EngineConfig config;
+        if (global) config.txn_total_bytes = limit;
+        else config.txn_max_bytes = limit;
+        Fixture f(config);
+        ExpectReply(f.Run(f.a, "CREATE TABLE dense (n u8, a text(1) NULL, b text(1) NULL) CHUNK 256 x 256"), "+OK\r\n");
+        {
+            const auto lease = f.catalog->Find("dense")->Acquire();
+            auto& store = lease->store();
+            auto state = store.ReadChunkState(chunkdb::ChunkCoord{});
+            constexpr std::uint32_t present = 35000U;
+            std::fill_n(state.presence_bitmap.begin(), present / 8U, std::uint8_t{0xFFU});
+            const std::uint8_t value[] = {'x'};
+            state.vars.reserve(2U * present, 2U * present * (chunkdb::kVarEntryHeaderBytes + 1U));
+            const auto& columns = store.geometry().layout().schema().columns;
+            for (const auto id : {columns[1].id, columns[2].id})
+                for (std::uint32_t index = 0U; index < present; ++index)
+                    state.vars.Assign({id, index}, value);
+            assert(state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() < limit);
+            assert(state.vars.encoded_size() + state.vars.size() * sizeof(std::uint32_t) > limit);
+            (void)store.WriteChunkState({}, std::move(state), std::nullopt);
+        }
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN dense n = 7"), "_\r\n");
+        const auto sparse_bytes = f.a.transaction->bytes;
+        ExpectError(f.Run(f.a, "GET CHUNK 0 0 FROM dense"),
+            global ? "INVALID_ARGUMENT --txn-total-bytes" : "INVALID_ARGUMENT --txn-max-bytes");
+        assert(f.a.transaction->bytes == sparse_bytes);
+        assert(f.a.transaction->tables.at("dense").writes.empty());
+        (void)VersionOf(f.Run(f.a, "COMMIT"));
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM dense COLUMNS n"), Value(7));
+    }
+}
+
+void TestPromotionKeepsVariableCapacityCharged() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "CREATE TABLE capacity (n u8, note text(4096) NULL) CHUNK 4 x 4"), "+OK\r\n");
+    (void)VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN capacity note = $1", {std::string(4096U, 'x')}));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "DELETE BLOCK 0 0 FROM capacity"), "_\r\n");
+    assert(ChunkHeaderOf(f.Run(f.a, "GET CHUNK 0 0 FROM capacity")).flags == chunkdb::kChunkFormPrivate);
+    const auto& state = f.a.transaction->tables.at("capacity").writes.at(chunkdb::ChunkCoord{});
+    assert(state.vars.empty() && state.vars.Encode().capacity() >= 4096U);
+    assert(f.a.transaction->bytes >= state.payload.size() + state.presence_bitmap.size() + state.vars.Encode().capacity());
+    auto& charged = f.a.transaction->budget->bytes;
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+    assert(charged.load() == 0U);
+}
+
+void TestCachedBlockChecksSnapshotRegistration() {
+    Fixture f({}, {}, 1U);
+    for (const auto* cached_statement : {"GET BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 3"}) {
+        (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+        (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
+        assert(f.RegisteredSnapshots() == 0U);
+        ExpectError(f.Run(f.a, cached_statement), "CONFLICT reason=history_limit");
+        assert(f.a.transaction->bytes == 0U);
+        ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(2));
+    }
+}
+
+void TestFirstWriteThenDelete() {
+    Fixture f;
+    for (const int promotion : {0, 1, 2}) {
+        const auto chunk = std::to_string(promotion);
+        const auto block = std::to_string(promotion * 4);
+        const auto get = "GET CHUNK " + chunk + " 0 FROM t";
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK " + block + " 0 IN t n = 1"), "_\r\n");
+        if (promotion == 1) assert(ChunkHeaderOf(f.Run(f.a, get)).flags == chunkdb::kChunkFormPrivate);
+        ExpectReply(f.Run(f.a, "DELETE BLOCK " + block + " 0 FROM t"), "_\r\n");
+        if (promotion == 2) assert(ChunkHeaderOf(f.Run(f.a, get)).flags == chunkdb::kChunkFormPrivate);
+        const auto committed = VersionOf(f.Run(f.a, "COMMIT"));
+        assert(ChunkVersionOf(f.Run(f.b, get)) == committed);
+        ExpectReply(f.Run(f.b, "GET BLOCK " + block + " 0 FROM t"), "_\r\n");
+    }
 }
 
 void TestRollbackAndStatements() {
@@ -344,8 +622,10 @@ struct CountReclaims final : chunkdb::CommandEngineTestHook {
 void TestUnexpiredTransactionKeepsBudget() {
     Fixture f(OneCopyBudget(std::chrono::milliseconds(std::numeric_limits<std::int64_t>::max())));
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
     ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "GET CHUNK 1 0 FROM t"), "_\r\n");
     ExpectError(f.Run(f.b, "SET BLOCK 4 0 IN t n = 2"), "INVALID_ARGUMENT open transactions hold more than --txn-total-bytes");
     ExpectReply(f.Run(f.b, "ROLLBACK"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
@@ -358,10 +638,12 @@ void TestUnexpiredTransactionKeepsBudget() {
 void TestExpiredTransactionReleasesBudget() {
     Fixture f(OneCopyBudget());
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
     // a sends nothing after its duration; b's write ends a's transaction.
     std::this_thread::sleep_for(kPastShortDuration);
     ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "GET CHUNK 1 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.b, "SET BLOCK 4 0 IN t n = 2"), "_\r\n");
     assert(f.RegisteredSnapshots() == 1);
     ExpectError(f.Run(f.a, "PING"), "CONFLICT reason=duration");
@@ -376,11 +658,13 @@ void TestExpiredTransactionReleasesBudget() {
     f.engine->SetHookForTests(&hook);
     for (const char* statement : {"PING", "DESCRIBE t", "BEGIN", "ACK 1"}) {
         ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
         ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 3"), "_\r\n");
         std::this_thread::sleep_for(kPastShortDuration);
         ExpectError(f.Run(f.a, statement), "CONFLICT reason=duration");
         assert(f.RegisteredSnapshots() == 0);
         ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.b, "GET CHUNK 1 0 FROM t"), "_\r\n");
         ExpectReply(f.Run(f.b, "SET BLOCK 4 0 IN t n = 4"), "_\r\n");
         assert(hook.reclaims == 0);
         ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=duration");
@@ -394,12 +678,14 @@ void TestExpiredTransactionReleasesMessage() {
     constexpr std::chrono::seconds duration{60};
     Fixture f(OneCopyBudget(duration));
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1 PUBLISH 'audit' 'staged'"), "_\r\n");
     assert(f.a.transaction && f.a.transaction->message);
     f.a.transaction->started -= duration;
 
     // The other session's write needs the private chunk budget and expires a.
     ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "GET CHUNK 1 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.b, "SET BLOCK 4 0 IN t n = 2"), "_\r\n");
     assert(f.a.transaction && f.a.transaction->aborted && !f.a.transaction->message);
     ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=duration");
@@ -465,6 +751,7 @@ void TestExpiredTransactionEndsDuringSessionClose() {
         std::optional<chunkdb::SessionState> holder(std::in_place);
         assert(f.engine->Execute(*holder, "HELLO 3\r\n").rfind("%14\r\n", 0) == 0);
         ExpectReply(f.Run(*holder, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(*holder, "GET CHUNK 0 0 FROM t"), "_\r\n");
         ExpectReply(f.Run(*holder, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
         std::this_thread::sleep_for(kPastShortDuration);
 
@@ -474,6 +761,7 @@ void TestExpiredTransactionEndsDuringSessionClose() {
         hook.holder = &holder;
         f.engine->SetHookForTests(&hook);
         ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.b, "GET CHUNK 1 0 FROM t"), "_\r\n");
         ExpectReply(f.Run(f.b, "SET BLOCK 4 0 IN t n = 2"), "_\r\n");
         if (hook.other.joinable()) hook.other.join();
         f.engine->SetHookForTests(nullptr);
@@ -495,8 +783,11 @@ void TestByteAndChunkLimits() {
     constexpr auto vector_bytes = SessionTransaction::SnapshotTableBytes("t") + SessionTransaction::SnapshotTableBytes("other");
     Fixture f(chunkdb::EngineConfig{.txn_max_bytes = vector_bytes + 100U});
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+    ExpectReply(f.Run(f.a, "GET CHUNK 1 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 4 0 IN t n = 1"), "_\r\n");
+    ExpectReply(f.Run(f.a, "GET CHUNK 2 0 FROM t"), "_\r\n");
     ExpectError(f.Run(f.a, "SET BLOCK 8 0 IN t n = 1"), "INVALID_ARGUMENT the transaction would take");
     // The transaction stays open, without the refused write.
     ExpectReply(f.Run(f.a, "GET BLOCK 8 0 FROM t"), "_\r\n");
@@ -586,6 +877,29 @@ void TestCrossTableCommit() {
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(9));
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(7));
     assert(f.RegisteredSnapshots() == 0 && f.RegisteredSnapshots("other") == 0);
+}
+
+void TestCrossTableBlockDependencies() {
+    Fixture f;
+    const auto writer = f.catalog->Require("t");
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 7"));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 9"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 1 0 IN other n = 8"));
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(9));
+    ExpectReply(f.Run(f.b, "GET BLOCK 1 0 FROM other"), Value(8));
+    assert(writer->Acquire()->store().CoordinateStats().present_blocks == 1U);
+
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 10"), "_\r\n");
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 11"));
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(9));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(11));
+    assert(writer->Acquire()->store().CoordinateStats().present_blocks == 1U);
 }
 
 void TestLateReadConflicts() {
@@ -866,6 +1180,17 @@ int main() {
     TestSnapshotReads();
     TestSnapshotReadMetadata();
     TestConflict();
+    TestBlockRebase();
+    TestBlockRebase3D();
+    TestBlockAbaAndDelete();
+    TestBlockNanBits();
+    TestChunkPromotion();
+    TestSparseByteBudgets();
+    TestRebaseCombinedVariableBound();
+    TestPromotionChargesVariableOffsets();
+    TestPromotionKeepsVariableCapacityCharged();
+    TestCachedBlockChecksSnapshotRegistration();
+    TestFirstWriteThenDelete();
     TestRollbackAndStatements();
     TestChunkStatements();
     TestDurationLimit();
@@ -877,10 +1202,9 @@ int main() {
     TestByteAndChunkLimits();
     TestTableChanged();
     TestCrossTableCommit();
+    TestCrossTableBlockDependencies();
     TestLateReadConflicts();
     TestCrossTableReadLimit();
-    TestReadRelatedChunksAtOneCut();
-    TestCaptureRefusesImpossibleChunkPair();
     TestDescribeRevisionIsInformational();
     TestSnapshotCaptureUsesCurrentGrants();
     TestSnapshotCaptureReservesBudget();
@@ -889,6 +1213,9 @@ int main() {
     TestEmptySnapshotVector();
     TestRefusedReadDoesNotJoinCommit();
     TestFalseConditionJoinsCommit();
+    TestNewTableWritesUseDirectoryVersionFloor();
+    TestReadRelatedChunksAtOneCut();
+    TestCaptureRefusesImpossibleChunkPair();
     std::puts("txn engine tests passed");
     return 0;
 }

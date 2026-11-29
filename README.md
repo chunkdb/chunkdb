@@ -1,15 +1,24 @@
-# chunkdb
+# chunkdb 2.0
 
-[![CI](https://github.com/chunkdb/chunkdb/actions/workflows/ci.yml/badge.svg)](https://github.com/chunkdb/chunkdb/actions/workflows/ci.yml)
+chunkdb stores two- and three-dimensional grids, such as tile maps and voxel worlds. A table defines the grid's columns and divides it into fixed-size chunks. Each grid cell is a block with typed values. CQL statements address a block, a chunk, or an area by coordinates.
 
-chunkdb stores grid data in tables of chunks of typed blocks.
+## Install
 
-A **block** is one grid cell with named columns, such as `kind` and `name`.
-A **chunk** groups a fixed rectangle or cuboid of blocks and can carry its own typed metadata.
-A **table** defines their column types and chunk size.
-An **area** selects a rectangle or cuboid of chunks.
+Run the [Docker image](docs/DOCKER.md), [download or build the server](docs/INSTALL.md), or follow the [native Windows instructions](docs/WINDOWS_NATIVE.md). Use [chunk-cli](https://github.com/chunkdb/chunk-cli) for the interactive shell and scripts. Application clients are available for [Go](https://github.com/chunkdb/chunkdb-go) and [Node.js and TypeScript](https://github.com/chunkdb/chunkdb-js).
 
-After [Quick start](docs/QUICK_START.md), use your CLI shell to create a separate example table:
+## Quick start
+
+Follow the [Docker startup steps](docs/QUICK_START.md#1-start-the-server) to start a local server and check its health. The walkthrough uses Docker and Go 1.25.6 or later.
+
+With a fresh volume, [install chunk-cli and connect using the generated password](docs/QUICK_START.md#2-connect-the-shell).
+
+With an existing volume, export `CHUNKDB_PASSWORD` with your existing administrator password. Replace `admin` in the URI with your existing administrator username if you chose a different one.
+
+```sh
+chunk-cli --uri 'chunk://admin@127.0.0.1:4242/' shell
+```
+
+Enter these statements at the `chunk>` prompt on a server where `example_grid` does not exist. The output shows versions from a fresh data directory. An existing volume can return higher versions.
 
 ```cql docs-check session=main
 CREATE TABLE example_grid (kind u8, name text(16) NULL) CHUNK 2 x 2
@@ -24,27 +33,17 @@ kind = 1
 name = 'grass'
 ```
 
-The write returns a chunk **version**, a token you compare for equality when making conditional writes.
-
-## Install
-
-Use [Docker](docs/DOCKER.md), [Install the server](docs/INSTALL.md), or [Windows native](docs/WINDOWS_NATIVE.md).
-Native Windows builds use MSYS2 UCRT64 and require Windows 10 or later.
-Application clients are available for [Go](https://github.com/chunkdb/chunkdb-go) and [Node.js/TypeScript](https://github.com/chunkdb/chunkdb-js).
-Use [chunk-cli](https://github.com/chunkdb/chunk-cli) for a shell and scripts.
-Each has a world example: [Go](https://github.com/chunkdb/chunkdb-go/tree/main/examples/world), [Node.js](https://github.com/chunkdb/chunkdb-js/blob/main/examples/world.ts), and [chunk-cli](https://github.com/chunkdb/chunk-cli/blob/main/examples/world.sh).
+The write returns the containing chunk's **version**. Use `GET BLOCK ... WITH VERSION` to read a block and its version together, then use `IF VERSION` to make a conditional write.
 
 ## Documentation
 
-- [Quick start](docs/QUICK_START.md): start, connect, write, read, and watch.
-- [CQL reference](docs/CQL.md): statements, arguments, results, and errors.
-- [Related data](docs/RELATED_DATA.md): read chunks across tables at one snapshot, store related values together, and maintain derived tables.
-- [Transactions](docs/TRANSACTIONS.md): change several chunks together.
-- [Change feed](docs/CHANGE_FEED.md): consume committed changes.
-- [Users and rights](docs/USERS.md): control access to tables.
-- [Backup and restore](docs/BACKUP.md): copy and recover data.
-- [Durability](docs/DURABILITY_CONTRACT.md), [Compatibility](docs/COMPATIBILITY.md), and [Limitations](docs/KNOWN_LIMITATIONS.md): guarantees and boundaries.
-- [Server flags](docs/SERVER_FLAGS.md), [Protocol](docs/PROTOCOL.md), and [Storage format](docs/STORAGE_FORMAT.md): detailed references.
+- [Data model](docs/DATA_MODEL.md) explains coordinates, types, and schema changes.
+- [CQL](docs/CQL.md) introduces the language and links to each statement family.
+- [Transactions](docs/TRANSACTIONS.md) shows how to read a consistent snapshot and commit several changes together.
+- [Quick start](docs/QUICK_START.md) walks through connecting, writing, reading, and watching a table.
+- [Change feed](docs/CHANGE_FEED.md), [Users and rights](docs/USERS.md), and [Backup and restore](docs/BACKUP.md) cover subscriptions and operation.
+- [Durability](docs/DURABILITY_CONTRACT.md), [Compatibility](docs/COMPATIBILITY.md), and [Known limitations](docs/KNOWN_LIMITATIONS.md) describe runtime guarantees and boundaries.
+- [Server flags](docs/SERVER_FLAGS.md), [Protocol](docs/PROTOCOL.md), and [Storage format](docs/STORAGE_FORMAT.md) are the detailed references.
+- [Related data](docs/RELATED_DATA.md) shows how to read chunks across tables at one snapshot, store related values together, and maintain derived tables.
 
-Report reproducible problems through [Issues](https://github.com/chunkdb/chunkdb/issues).
 chunkdb uses the [MIT license](LICENSE).

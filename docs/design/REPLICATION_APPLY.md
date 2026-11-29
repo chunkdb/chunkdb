@@ -2,7 +2,7 @@
 
 `APPLY $1` accepts single-table commit and progress pushes for follower tables (DESIGN-2.0 F3, #146 box 4).
 The [feed reference](../reference/FEED.md#apply) describes the implemented push format.
-`REPLICATION_FEED.md` describes the planned `WATCH t REPLICATION` sender (box 3).
+[Replication feed](REPLICATION_FEED.md) describes the `WATCH t REPLICATION` sender (box 3).
 The mirror test is planned for box 5 and the follower program comes after 2.0.
 
 ## Follower tables
@@ -40,7 +40,7 @@ The reply is `applied`, or `skipped` when the follower already holds the push.
 The WAL frames and live WATCH pushes carry the supplied user.
 The decoder bounds every length before allocating and refuses malformed pushes with INVALID_ARGUMENT.
 
-## Planned sender requirements
+## Sender requirements
 
 - Exact values: `rows` entries and `chunk_row` carry each value as a bulk string in its [parameter encoding](../PROTOCOL.md#parameters), null for NULL, in schema order. A RESP3 double loses a NaN's sign and payload, and a follower must hold the primary's bytes; forms are exact already.
 - The epoch in schema pushes: a REPLICATION watch's `schema` map carries `epoch`, so APPLY finds the table without a name.
@@ -87,7 +87,7 @@ Users, grants and slots are not applied: each server keeps its own.
 A follower made from a whole-catalog `create` is empty; when the primary table has data, its replication watch from revision 0 answers resync and the program seeds the table from a backup.
 The applied catalog position, epoch and revision, is stored in `data_dir/chunkdb.follow` (atomic replace with file and directory sync) after the entries are applied; entries are idempotent, so a crash in between applies them again.
 APPLY CATALOG answers `{epoch, revision}`, skips a push at or below the stored revision of the same epoch, and SHOW STATUS reports the position as `applied_catalog`.
-To be agreed with WATCH CATALOG: the whole-catalog event carries a marker, so APPLY CATALOG can drop followers whose epoch it no longer lists.
+The WATCH CATALOG `whole` marker identifies a snapshot with complete table membership. APPLY CATALOG can drop followers whose epoch is absent from that snapshot.
 
 ## Rights
 

@@ -245,17 +245,17 @@ void TxnHistory::End(TxnSnapshot& snapshot) noexcept {
     }
 }
 
-void TxnHistory::RequireRegistered(const TxnSnapshot& snapshot) {
-    std::lock_guard lock(mutex_);
-    ExpireLocked(std::chrono::steady_clock::now());
-    RequireRegisteredLocked(snapshot);
-}
-
 bool TxnHistory::ChangedSince(const TxnSnapshot& snapshot, const ChunkCoord& coord) {
     std::lock_guard lock(mutex_);
     ExpireLocked(std::chrono::steady_clock::now());
     RequireRegisteredLocked(snapshot);
     return OldestAboveLocked(coord, snapshot.version_) != nullptr;
+}
+
+void TxnHistory::RequireRegistered(const TxnSnapshot& snapshot) {
+    std::lock_guard lock(mutex_);
+    ExpireLocked(std::chrono::steady_clock::now());
+    RequireRegisteredLocked(snapshot);
 }
 
 void TxnHistory::ValidateAndEnd(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& coords) {

@@ -5,7 +5,6 @@
 #include "area_cursor.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "statement_control.hpp"
-#include "txn_history.hpp"
 
 namespace chunkdb {
 namespace {
@@ -61,7 +60,7 @@ ChunkIdentityScanPage ChunkStore::ScanChunkIdentitiesImpl(const TxnSnapshot* sna
     require_history(page.retained_deletion_floor);
     const auto finish = [&]() {
         // An empty page may have made no history lookup at all.
-        if (snapshot != nullptr) txn_history_->RequireRegistered(*snapshot);
+        if (snapshot != nullptr) RequireRegisteredTxnSnapshot(*snapshot);
         if (access_mode_ == AccessMode::kReadOnly) {
             RequireStoreStillOnDisk();
             const auto retained = RetainedIndexForSnapshot();

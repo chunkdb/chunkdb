@@ -1,4 +1,4 @@
-#include "server_io.hpp"
+#include "request_framing.hpp"
 #include "server_credit.hpp"
 
 #include <array>
@@ -6,6 +6,7 @@
 #include <functional>
 #include <atomic>
 #include <barrier>
+#include <string_view>
 #include <thread>
 #include <stdexcept>
 
@@ -75,6 +76,24 @@ void BodyBufferFollowsArrivedBytes() {
     assert(decoder.complete() && decoder.TakeParameters()[0] == std::string(length, 'x'));
 }
 
+void RetainedFramesWaitForCumulativeCredit() {
+    const std::array<std::size_t, 2> limits{3U, 2U};
+    ParameterFrameDecoder decoder({.frame_count = limits.size(), .limits = limits});
+    PendingLineBuffer pending;
+    const std::string bytes = "$3\r\nabc\r\n$2\r\nde\r\nPING\r\n";
+    pending.append(bytes.data(), bytes.size());
+
+    assert(!decoder.Consume(pending, 1024U, 2U));
+    assert(decoder.kept_bytes() == 3U && pending.unconsumed_size() == bytes.size() - 4U);
+    assert(!decoder.Consume(pending, 1024U, 4U));
+    assert(decoder.kept_bytes() == 5U && pending.unconsumed_size() == std::string_view("de\r\nPING\r\n").size());
+    assert(decoder.Consume(pending, 1024U, 5U));
+    const auto parameters = decoder.TakeParameters();
+    assert(parameters.size() == 2U && parameters[0] == "abc" && parameters[1] == "de");
+    std::string next;
+    assert(pending.extract_line(&next, 1024U) && next == "PING\r\n");
+}
+
 void Reject(const std::function<void()>& operation) {
     bool refused = false;
     try { operation(); }
@@ -113,6 +132,12 @@ void BoundsAndDiscard() {
         Feed(bounded, input, "$3\r\n", 1U);
     });
     Reject([&] { ParameterFrameDecoder invalid({.frame_count = 1U}); });
+    const std::vector<bool> opaque{true};
+    const std::vector<std::string> rejections{"option is too long"};
+    Reject([&] { ParameterFrameDecoder invalid({.frame_count = limits.size(), .limits = limits, .opaque = &opaque}); });
+    Reject([&] {
+        ParameterFrameDecoder invalid({.frame_count = limits.size(), .limits = limits, .rejections = &rejections});
+    });
 }
 
 void RejectedOptionsDrainWithoutLosingFollowingFrames() {
@@ -212,6 +237,7 @@ int main() {
     FragmentedFramesKeepRequestBoundary();
     TruncatedInputStaysIncomplete();
     BodyBufferFollowsArrivedBytes();
+    RetainedFramesWaitForCumulativeCredit();
     BoundsAndDiscard();
     RejectedOptionsDrainWithoutLosingFollowingFrames();
     AggregateCreditIsBoundedAndReturnedOnce();
