@@ -89,7 +89,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // `scope` that differ from the published ones. Without a decision it only
     // releases the mark. A write or read failure ends watches with INTERNAL.
     void Refresh(const CatalogScope& scope, std::string_view user, bool decided = true) noexcept;
-    // Starts at the current revision; the first push holds the whole catalog.
+    // Starts at the current revision; the inventory waits until it is complete.
     // With `after` of this epoch at a revision the history still holds, or at
     // the current one, it starts there instead; with another `after` the first
     // pushes are resync and the whole catalog.
@@ -155,7 +155,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     std::uint64_t dropped_through_ = 0U;
     std::uint64_t whole_revision_ = 0U;
     bool whole_complete_ = false;
-    bool whole_tables_read_ = false;
+    bool whole_inventory_read_ = false;
     std::shared_ptr<const std::string> whole_full_, whole_limited_;
 };
 

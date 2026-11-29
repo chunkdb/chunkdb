@@ -94,6 +94,7 @@ CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0
 DROP SLOT [IF EXISTS] 'name' ON table
 SHOW SLOTS [ON table] [PREFIX 'name']
 WATCH table [SLOT 'name'] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
+WATCH table REPLICATION [AFTER epoch revision]
 WATCH CATALOG [AFTER epoch revision]
 WATCH AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]
 ACK revision
@@ -199,6 +200,41 @@ A merged push stays within the watch's share and never spans a schema event; a w
 A push whose commit [published a message](BLOCKS.md#publish) is never merged, so each message arrives in its own commit's push.
 For a slot, ACK of the merged revision acknowledges every merged change; after a reconnect from an earlier ACK, the slot sends those changes again.
 
+## WATCH REPLICATION
+
+`WATCH t REPLICATION [AFTER epoch revision]` streams one table in commit order with the bytes and identities needed by a mirror.
+The watch requires REPLICATION on `*`, independent of table rights. Revoking REPLICATION ends the watch.
+HELLO advertises `replication_watch`. The only option is AFTER. Replication uses live history and the configured watch linger interval.
+
+The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER at revision 0 in the same epoch also works when capture started before the table's first commit or schema change, including tables created above revision 0.
+Start the watch before BACKUP to retain the live history around its cut. Resume the seeded mirror with that epoch and cut.
+A position outside retained replication history produces `resync`. Rebuild the mirror from a new copy.
+Starting a new replication capture on a populated primary establishes a fresh cut, including when ordinary watches kept their own history. On a follower, capture starts at its current revision.
+
+| Push | Payload |
+| --- | --- |
+| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag`, `txn` and `txn_tables` are null for these single-table commits. |
+| `[schema, map]` | The ordinary schema map plus `checks` and `step`, before commits at that schema version. |
+| `[collect, epoch, revision, chunks]` | The empty chunk boundary recorded by checkpoint collection. Each item is `[cx, cy, version, commit_time_ms]` in 2D and `[cx, cy, cz, version, commit_time_ms]` in 3D. |
+| `[compact, epoch, revision, before]` | Tombstone compaction's effective exclusive version bound. |
+| `[progress, epoch, revision]` and `[resync, epoch, revision, parent_epoch, fork_revision]` | Standard WATCH progress and resync. |
+
+Each commit chunk is `[cx, cy, version, kind, data]` in 2D and `[cx, cy, cz, version, kind, data]` in 3D. Its version equals the commit revision.
+`form` carries the complete GET CHUNK form for writes captured with a whole-chunk preimage, including transactions. A null form means the write left the chunk empty.
+`rows` carries `[blocks, chunk_row]` for writes captured with a one-row preimage. Each block is `[x, y, after]` or `[x, y, z, after]`, with signed absolute coordinates and a full row or null on deletion.
+`chunk_row` is the full chunk-column row on change, including initialization, or null when unchanged.
+Each value in a row is a bulk string in [parameter encoding](../PROTOCOL.md#parameters), or RESP3 null. Rows follow schema order.
+
+`checks` lists the current check names and expressions. `step` is the array of changes that produced this version, in history order within each column domain.
+Column changes carry `kind`, `column_id` and `default`. The default uses parameter bytes when present and null otherwise. `retype` also carries `conversion` (`exact`, `clamp`, `default` or `truncate`).
+Kinds are `add`, `drop`, `rename`, `retype`, `attributes`, `add_check`, `drop_check`, and the chunk-column forms of column changes prefixed with `chunk_`.
+Check changes carry `kind` and a `check` map with `name` and `expression`.
+
+Collection and compaction have their own ordered feed revisions. The collected chunk's `version` and `commit_time_ms` remain those of the write that emptied it.
+Collection is visible when the durable deletion boundary is published. The `compact` bound is clamped to at most one past the completed revision sampled for the compaction.
+If collection or compaction succeeds but its feed entry cannot be recorded, replication watches receive `resync`. An AFTER at or below the affected cut also receives `resync`.
+Replication commit pushes are delivered individually. Ordinary and replication history share the table's feed memory budget and count toward the server-wide `--feed-total-bytes` limit when set. An entry can exceed the budget for one representation while the other is retained. A watch that exceeds its available history or output budget may receive `resync`.
+
 ## WATCH CATALOG
 
 WATCH CATALOG streams changes to tables, columns, users, grants and slots.
@@ -210,7 +246,7 @@ A statement refused or cancelled before its decision takes no statement revision
 An event carries what a statement changed, under its revision. When statements overlap, the feed waits for them to settle and can publish their combined changes at a later revision.
 When no visible change is pending, `[progress, epoch, revision]` advances the watch to the latest known revision.
 A progress push or a later visible change can advance past several revisions that changed nothing the watch can see.
-An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, marker]`, with `txn` null. `user` names the user whose statement sent the event and is null for snapshots, combined refreshes and watches without MANAGES USERS. `marker` is the bulk string `delta` for changes, `snapshot` for a complete inventory, or `incomplete` when the read overlapped a catalog decision, a table record was unavailable, or recovery must resolve a namespace change.
+An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, marker]`, with `txn` null. `user` names the user whose statement sent the event and is null for snapshots, combined refreshes and watches without MANAGES USERS. `marker` is the bulk string `delta` for changes or `snapshot` for a complete inventory of the records visible to the watch.
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
 A table's `data` is its DESCRIBE map without `revision`, so columns, CHECK constraints and options changes appear as `alter`.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
@@ -220,6 +256,7 @@ RENAME TO appears as `drop` of the old name and `create` of the new one, SWAP TA
 A combined refresh can report replacement of a table at the same name as an `alter` with a new epoch.
 A namespace change that failed to become durable holds deltas until RECOVER TABLE or a restart settles it.
 A table that cannot be read without waiting, such as one ALTER TABLE is reopening or one that is fenced, keeps its published records; its changes follow in a later event.
+The initial or replacement inventory waits for a settled catalog read with both table and slot records. Recovery or a later catalog refresh can make a waiting inventory available.
 The server keeps at most `--feed-buffer-bytes` (default 67108864) of catalog events for all catalog watches together; a table's `feed_buffer_bytes` does not apply.
 A watch further behind receives `[resync, epoch, revision, null, null]` and then the whole catalog again; start your catalog over from it.
 Catalog watches count against `--max-watches`, and a connection that already watches cannot start another watch.
@@ -278,21 +315,26 @@ A refused push changes nothing.
 Retry a commit after a confirmed rollback using the same push.
 After OUTCOME_UNKNOWN, recover the table or restart before retrying.
 
+### APPLY GROUP availability
+
+`APPLY GROUP $1 $2 ...` requires REPLICATION and currently returns `INVALID_ARGUMENT reason=invalid_argument`. A replication push with a transaction id also receives INVALID_ARGUMENT through `APPLY $1`.
+
 ## APPLY CATALOG
 
 `APPLY CATALOG $1` takes the RESP3 bytes of one [WATCH CATALOG](#watch-catalog) `catalog` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. It needs REPLICATION and an exclusive writer with the `catalog_revision` and `catalog_apply` directory features. Run it outside transactions.
 An existing directory can add a missing feature with [ENABLE FEATURE](TABLES.md#feature-activation). Restart after enabling `catalog_revision` to start its durable WATCH CATALOG clock.
 
-Send a `snapshot` to initialize a receiver or start a different catalog epoch. Send later deltas and progress in stream order. Gaps between revisions are allowed, and every catalog push requires the string marker. On `resync`, send the complete snapshot that follows. If it is marked `incomplete`, watch again for a complete snapshot.
+Send a `snapshot` to initialize a receiver or start a different catalog epoch. Send later deltas and progress in stream order. Gaps between revisions are allowed, and every catalog push requires the string marker. On `resync`, wait for the complete snapshot that follows. APPLY CATALOG refuses an `incomplete` inventory from an earlier sender.
 
 - A table create makes an empty follower with the primary's epoch, block and chunk columns, geometry, checks and table options. An unfollowed epoch in an `alter` can also create a follower. Creation requires schema version 1, the `feed_slots` feature, and options that agree with the receiver's explicit flags. A missing follower whose entry has a later schema version requires a seed that carries schema history.
 - A table drop removes a follower of that name. A drop and create of the same epoch move the existing follower, as does a swap expressed by the two table alters. The epoch and data move together.
 - A complete snapshot reconciles the follower names and drops followers whose epochs are absent. Use one primary per follower directory. A local writable table at a desired name is a conflict. Catalog replay ignores the reserved legacy table name `catalog`.
+- Before changing names or saving the cursor, replay checks that a follower of a matching epoch has the same chunk geometry and, at the same schema version, the same column and check descriptors. It also checks filesystem destinations that the replay plan does not vacate.
 - An alter at the same name and epoch leaves the follower's schema and options in place. User, grant, slot and index changes leave local state in place. Replay keeps grants attached to their local names.
 
 The response is the saved `{epoch, revision}`. A push at or below the saved revision in the same epoch returns the saved position. Use `SHOW APPLIED CATALOG` with REPLICATION to retrieve it after reconnecting to the exclusive writer. That query returns null before the first successful apply and on read-only and shared servers. SHOW STATUS also includes it under `applied_catalog`. Use the position in `WATCH CATALOG AFTER epoch revision` on the primary. If APPLY CATALOG fails, stop forwarding later pushes and resume from the stored position. Changes before the failure may already be visible and replay keeps matching epochs.
 
-Catalog replay sets up tables for an independent table replication stream. Table APPLY currently accepts commit and progress pushes. Table `schema`, `collect`, and `compact` pushes still receive INVALID_ARGUMENT. `APPLY GROUP $1 [$2 ...]` receives INVALID_ARGUMENT until commit group replication is available.
+Catalog replay sets up tables for an independent table replication stream. Table APPLY currently accepts single-table commit and progress pushes. Table `schema`, `collect`, and `compact` pushes receive INVALID_ARGUMENT.
 
 ## Limits
 

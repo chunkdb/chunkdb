@@ -20,6 +20,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | Ordinary write, fsync-checkpoint | The same as fsync-wal. |
 | FLUSH WAL, every mode | All writes acknowledged before its arrival are durable in every table. |
 | Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
+| APPLY of a single-table commit, every mode | All changed chunks commit at the supplied revision and are durable when APPLY succeeds. |
 | BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
 | RESTORE TABLE | The restored table is durable and complete under its name, or nothing is published. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
@@ -90,11 +91,13 @@ With `catalog_revision`, the catalog revision record is synced before a catalog 
 A crash between the two moves the next start to a new revision, so a published revision never names two catalog states; see [catalog revision](design/CATALOG_REVISION.md).
 A filesystem rollback or a cold copy of the data directory keeps the catalog epoch, so a consumer must not resume against it with AFTER.
 
-WATCH CATALOG waits for overlapping decisions to settle before publishing their combined delta. A namespace operation whose durability or final names are unresolved stays fenced, and snapshot pushes are marked `incomplete`. Recovery syncs the visible namespace and the feed publishes the settled inventory after the affected names have recovered.
+WATCH CATALOG waits for overlapping decisions to settle before publishing their combined delta. A namespace operation whose durability or final names are unresolved stays fenced. Initial and replacement inventories wait for readable table and slot records. Recovery syncs the visible namespace and the feed publishes the settled inventory after the affected names have recovered.
 
 APPLY CATALOG commits each table creation, rename, swap or drop at its ordinary DDL boundary. It excludes concurrent local name changes from reconciliation through position publication. The server syncs changed names before storing the upstream position in `chunkdb.follow` by atomic replace with file and directory sync. It returns that position after both syncs. Catalog progress pushes also store their position durably. An exclusive writer syncs the directory before treating a position recovered after a process restart as saved.
 
 A crash or I/O failure can leave a prefix of the table changes visible at the previous applied position. Resume from that position and replay the event. The receiver matches by epoch, so it preserves tables already created or moved by that event. The receiver refuses further replay if it cannot read a valid position record.
+
+Cross-table data commits through APPLY GROUP depend on an active commit-group owner and grouped WAL recovery. This build refuses APPLY GROUP before modifying any table.
 
 ## Disk full
 
@@ -122,6 +125,12 @@ SWAP TABLES stops at its first failed barrier before exchanging the names and re
 
 Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the table option `max_disk_bytes` to bound one table; see [Server flags](SERVER_FLAGS.md#disk-space).
 
+## Replication watch
+
+WATCH REPLICATION delivers commits at the live completed frontier, with the producing operation's durability. Collection and compaction pushes follow publication of their coordinate-index decisions and have separate live revisions for AFTER.
+If a published maintenance decision cannot be assigned a replication entry, the replication watch requires a resync. The durable decision and ordinary feed frontier keep their existing guarantees.
+Replication history is in memory. A requested position outside that history requires rebuilding from a copy. APPLY makes each received single-table commit durable on success.
+
 ## Platforms and scope
 
 - Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
@@ -130,7 +139,6 @@ Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the tabl
 - Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
 - On Linux and macOS, SWAP TABLES requires an atomic directory exchange and syncs `tables/` before acknowledging success.
 - On Windows, SWAP TABLES requires the exclusive writer lock. It syncs a guard record before moving either table, syncs the completed moves, then removes the record and syncs its removal before acknowledging success.
-- Replication and durability across machines are unavailable.
 
 On Windows, a crash before guard publication leaves both names as they were. A guard that survives a crash tells the next writer to finish the swap by table identity before it opens any tables.
 An error before publication or a failed first move whose guard was durably removed leaves the tables under their old names. A failure that leaves the outcome unresolved fences both names. RECOVER TABLE on either name finishes a retained guard and opens that name. Restarting opens both.

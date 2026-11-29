@@ -38,7 +38,7 @@ inline constexpr std::uint32_t kFeatureCatalogRevision = 128U;
 // would read the TLV as damage.
 inline constexpr std::uint32_t kFeatureMessages = 512U;
 // The upstream catalog position in chunkdb.follow, owned by the directory.
-inline constexpr std::uint32_t kFeatureCatalogApply = 0x800U;
+inline constexpr std::uint32_t kFeatureCatalogApply = 0x2000U;
 
 struct FeatureDefinition {
     std::string_view name;

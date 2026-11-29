@@ -46,7 +46,7 @@ No record, or one that cannot be read: a new random epoch at revision 0. Consume
 ## Consumers
 
 `WATCH CATALOG AFTER epoch revision` continues from that revision when the epoch matches and the revision is the current one or one the history still holds.
-Otherwise the watch sends `resync` and the whole catalog, as without AFTER after a history overflow.
+Otherwise the watch sends `resync` and the whole catalog, as without AFTER after a history overflow. Initial and replacement inventories wait for a settled read of both the table and slot records.
 After a restart the history is empty: only a consumer at the current revision continues.
 
 ## Modes

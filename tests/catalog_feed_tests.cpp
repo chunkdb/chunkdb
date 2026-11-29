@@ -85,7 +85,7 @@ struct Push {
     bool user_null = true;
     std::string user;
     std::vector<Event> events;
-    std::optional<bool> whole{};
+    bool whole = false;
 };
 
 Push CatalogPush(const std::string& bytes) {
@@ -97,8 +97,8 @@ Push CatalogPush(const std::string& bytes) {
     Push push{reply.items[1].value, std::stoull(reply.items[2].value), reply.items[4].type == '_', reply.items[4].value, {}};
     assert(reply.items[7].type == '$');
     const auto& marker = reply.items[7].value;
-    assert(marker == "snapshot" || marker == "delta" || marker == "incomplete");
-    if (marker != "incomplete") push.whole = marker == "snapshot";
+    assert(marker == "snapshot" || marker == "delta");
+    push.whole = marker == "snapshot";
     for (const auto& item : reply.items[5].items) {
         const auto& table = Field(item, "table");
         const auto& data = Field(item, "data");
@@ -137,6 +137,7 @@ CatalogKey SlotKey(const std::string& table, const std::string& name) {
 struct FakeCatalog {
     std::map<CatalogKey, CatalogValue> records;
     std::set<std::string, std::less<>> unknown;
+    std::set<std::string, std::less<>> unread_slots;
     std::size_t reads = 0U;
     bool fail = false;
     // Runs inside a whole-catalog read, as a statement running meanwhile would.
@@ -149,10 +150,12 @@ struct FakeCatalog {
         CatalogState state;
         state.unknown_tables = unknown;
         state.unknown_slots = unknown;
+        state.unknown_slots.insert(unread_slots.begin(), unread_slots.end());
         for (const auto& [key, value] : records) {
             if (key.kind != CatalogKind::kUser && !scope.all_tables &&
                 std::find(scope.tables.begin(), scope.tables.end(), key.table) == scope.tables.end()) continue;
             if (key.kind != CatalogKind::kUser && unknown.contains(key.table)) continue;
+            if (key.kind == CatalogKind::kSlot && unread_slots.contains(key.table)) continue;
             state.records.emplace(key, value);
         }
         return state;
@@ -334,21 +337,39 @@ void TestUnsettledCatalogSnapshot() {
     catalog.unknown.insert("t");
     auto feed = MakeFeed(catalog);
     auto first = feed->Subscribe(true, {});
-    assert(!CatalogPush(NextBytes(*first)).whole.has_value());
+    assert(!first->Next());
     catalog.unknown.clear();
     feed->Begin();
     feed->Refresh(CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
+    assert(CatalogPush(NextBytes(*first)).whole == true);
     auto second = feed->Subscribe(true, {});
     assert(CatalogPush(NextBytes(*second)).whole == true);
 
     first.reset();
     second.reset();
     feed->Begin();
-    auto during = feed->Subscribe(true, {});
-    assert(!CatalogPush(NextBytes(*during)).whole.has_value());
+    unsigned wakes = 0U;
+    auto during = feed->Subscribe(true, [&] { ++wakes; });
+    assert(!during->Next());
     feed->Refresh(CatalogScope{.tables = {"t"}, .all_tables = false}, "admin", false);
-    auto settled = feed->Subscribe(true, {});
-    assert(CatalogPush(NextBytes(*settled)).whole == true);
+    assert(wakes == 1U && CatalogPush(NextBytes(*during)).whole == true);
+}
+
+void TestSnapshotWaitsForSlots() {
+    FakeCatalog catalog;
+    catalog.SetTable("t", "one");
+    catalog.SetSlot("t", "s", "u");
+    catalog.unread_slots.insert("t");
+    auto feed = MakeFeed(catalog);
+    auto watch = feed->Subscribe(true, {});
+    assert(!watch->Next());
+    Change(*feed, CatalogScope{.tables = {}, .all_tables = false}, "admin");
+    assert(!watch->Next());
+    catalog.unread_slots.clear();
+    Change(*feed, CatalogScope{.tables = {}, .all_tables = false}, "admin");
+    const auto whole = CatalogPush(NextBytes(*watch));
+    assert(whole.whole == true);
+    assert(Render(whole.events) == "table create t . one|slot create s t owner u");
 }
 
 void TestOverflowSendsResyncAndWholeCatalog() {
@@ -911,11 +932,12 @@ void TestStatementDuringSubscribeRead() {
     // The read is not the catalog of revision 1: the consumer rebuilds.
     assert(watch->revision() == 2U);
     assert(IsResync(NextBytes(*watch)));
+    assert(!watch->Next());
+    // The catalog from the initial read can be sent once the decision settles.
+    feed->Refresh(CatalogScope{.tables = {"t2"}, .all_tables = false}, "admin");
     const auto whole = CatalogPush(NextBytes(*watch));
     assert(whole.revision == 2U);
     assert(Render(whole.events) == "table create t . one|table create t2 . new");
-    // The statement ends: the read already showed its change.
-    feed->Refresh(CatalogScope{.tables = {"t2"}, .all_tables = false}, "admin");
     assert(ProgressRevision(NextBytes(*watch)) == 3U);
     assert(!watch->Next());
 }
@@ -1000,6 +1022,7 @@ int main() {
     TestNoSubscriberReadsNothing();
     TestWholeCatalogThenChanges();
     TestUnsettledCatalogSnapshot();
+    TestSnapshotWaitsForSlots();
     TestUsersHiddenWithoutManagesUsers();
     TestUnknownTableKeepsRecords();
     TestOverflowSendsResyncAndWholeCatalog();

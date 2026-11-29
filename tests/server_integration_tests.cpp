@@ -7131,6 +7131,32 @@ template <typename Client> std::string ReadWatchError(Client& client) {
     assert(reply.type == '-');
     return reply.value;
 }
+void TestWatchReplication() {
+    auto config = AuthenticatedFeedServerConfig();
+    config.feed_progress_ms = 60000U;
+    ServerHarness harness("watch-replication", BaseStoreConfig(), chunkdb::EngineConfig{}, config);
+    RawClient admin("127.0.0.1", harness.port); admin.SetReadDeadline(std::chrono::seconds(15)); admin.Login();
+    const std::array<std::uint8_t, 16> salt{};
+    const auto verifier = chunkdb::scram::FormatVerifier(chunkdb::test::PrepareLoginVerifier("pw", salt, chunkdb::scram::kMinIterations));
+    admin.SendLine("CREATE USER mirror VERIFIER '" + verifier + "'"); assert(admin.ReadLine() == "+OK\r\n");
+    admin.SendLine("GRANT READ ON default TO mirror"); assert(admin.ReadLine() == "+OK\r\n");
+    RawClient mirror("127.0.0.1", harness.port); mirror.SetReadDeadline(std::chrono::seconds(15)); mirror.Login("mirror", "pw");
+    mirror.SendLine("WATCH default REPLICATION"); assert(mirror.ReadLine().starts_with("-ERR PERMISSION_DENIED"));
+    admin.SendLine("REVOKE READ ON default FROM mirror"); assert(admin.ReadLine() == "+OK\r\n");
+    admin.SendLine("GRANT REPLICATION ON * TO mirror"); assert(admin.ReadLine() == "+OK\r\n");
+    mirror.SendLine("WATCH default REPLICATION"); assert(!FeedStart(ReadFeedReply(mirror)).empty());
+    mirror.SendLine("WATCH AREA 1 1 TO 1 1");
+    assert(mirror.ReadLine() == "-ERR INVALID_ARGUMENT reason=invalid_argument WATCH REPLICATION has no areas\r\n");
+    admin.SendLine("SET BLOCK 0 0 IN default bits = b'1000'");
+    const auto revision = ReadVersion(admin);
+    const auto push = ReadFeedReply(mirror);
+    assert(push.type == '>' && push.items.size() == 10U && push.items[0].value == "replication");
+    assert(push.items[2].value == std::to_string(revision) && push.items[9].type == '_');
+    admin.SendLine("REVOKE REPLICATION ON * FROM mirror"); assert(admin.ReadLine() == "+OK\r\n");
+    assert(mirror.ReadLine().starts_with("-ERR PERMISSION_DENIED reason=permission_denied REPLICATION on *"));
+    assert(mirror.WaitForClose(std::chrono::seconds(5)));
+}
+
 // The event of a catalog push for `kind` and `name`, or null.
 const FeedReply* CatalogEvent(const FeedReply& push, std::string_view kind, std::string_view name) {
     assert(push.type == '>' && push.items.size() == 8U && push.items[0].value == "catalog");
@@ -8340,6 +8366,7 @@ void TestFeedWatch() {
     run("TestWatchSlowReader<TlsClient>(true)", [] { TestWatchSlowReader<TlsClient>(true); });
 #endif
     run("TestPublishParameterFraming", TestPublishParameterFraming);
+    run("TestWatchReplication()", [] { TestWatchReplication(); });
 #ifdef _WIN32
     if (failed_children != 0)
         throw std::runtime_error("feed watch: " + std::to_string(failed_children) + " isolated shutdown cases failed");

@@ -2,8 +2,8 @@
 
 `APPLY $1` accepts single-table commit and progress pushes for follower tables and `APPLY CATALOG $1` sets up their catalog (DESIGN-2.0 F3, #146 box 4).
 The [feed reference](../reference/FEED.md#apply) describes the implemented push format.
-`REPLICATION_FEED.md` describes the planned `WATCH t REPLICATION` sender (box 3).
-The mirror test is planned for box 5 and the follower program comes after 2.0.
+`REPLICATION_FEED.md` describes the `WATCH t REPLICATION` sender (box 3).
+The two-table mirror test covers the single-table and catalog paths. The follower program comes after 2.0.
 
 ## Follower tables
 
@@ -71,9 +71,11 @@ That restore mode will also require the `feed_slots` table feature.
 
 ### APPLY GROUP (planned)
 
-`APPLY GROUP $1 [$2 ...]` currently returns INVALID_ARGUMENT. It waits for commit group replication (#136).
-The planned statement applies one cross-table transaction with the same `txn` on every member, in the strongest mode of its tables and at each table's own revision.
-A program holds each table's stream at a group push until every member has arrived. Groups take versions under their locks in one order, so two groups never wait for each other.
+`APPLY GROUP $1 $2 ...` takes one bulk parameter per written table, each containing the ten-field `replication` push from that table's watch. Each push carries the same source `txn` and the complete `txn_tables` list of `[source_table, epoch]` pairs. A reader holds each affected stream at the group push until all its members arrive. See [group pushes](REPLICATION_FEED.md#group-pushes-planned).
+
+The receiver needs REPLICATION and resolves each member by epoch. Before mutation it requires identical descriptors on all pushes and exact set equality between the declared epochs and the distinct member frame epochs. Missing followers for declared epochs use NO_TABLE, non-followers use INVALID_ARGUMENT `reason=not_follower`, and schema disagreement uses SCHEMA_MISMATCH. An incomplete or inconsistent set, or a member at or below its follower's completed revision, uses INVALID_ARGUMENT. Revisions can have gaps, so clients must also preserve stream order.
+
+The directory commit group publishes all members together and recovers the same decision after a crash. It keeps each member's source revision and chunk versions, along with the source `txn` id. The operation waits for live group publication and grouped WAL recovery (#136). The parser accepts consecutive parameters today and execution returns INVALID_ARGUMENT.
 
 ### APPLY CATALOG
 
@@ -86,7 +88,7 @@ Table entries only:
 
 Users, grants, slots and indexes stay local. Replay leaves local grants on their existing names and ignores the reserved legacy name `catalog`.
 A follower made from a whole-catalog `create` is empty; when the primary table has data, its replication watch from revision 0 answers resync and the program seeds the table from a backup.
-The `snapshot` marker authorizes the receiver to reconcile the follower inventory, including dropping followers whose epochs the snapshot omits. The sender uses `incomplete` for a snapshot of uncertain completeness and combines overlapping deltas after the in-flight decisions settle.
+The `snapshot` marker authorizes the receiver to reconcile the follower inventory, including dropping followers whose epochs the snapshot omits. The sender waits for a complete table and slot inventory and combines overlapping deltas after the in-flight decisions settle. The receiver checks matching epochs for identical geometry and equal-version column and check descriptors. Before modifying names it also refuses occupied filesystem destinations that the replay plan does not vacate.
 The applied catalog position, epoch and revision, is stored in `data_dir/chunkdb.follow` by atomic replace with file and directory sync after the entries are applied. Topology admission excludes concurrent local name changes through publication. An exclusive writer syncs the parent directory on first loading an existing position after restart. A crash before publication leaves the earlier position and the completed operations can be replayed by matching names and epochs.
 APPLY CATALOG answers `{epoch, revision}` and skips a push at or below the stored revision of the same epoch. SHOW APPLIED CATALOG returns the position under REPLICATION. SHOW STATUS reports it as `applied_catalog`. Send a complete snapshot for the initial position or a new epoch, and forward later pushes in stream order.
 
@@ -107,4 +109,5 @@ APPLY CATALOG serializes upstream position updates, takes existing DDL locks for
 The engine tests use synthetic commit and progress pushes and check commit identity, retry after rollback, epoch uniqueness and restart position.
 The crash cases cover each durability mode with a commit larger than the follower's transaction chunk limit.
 Catalog tests use synthetic WATCH CATALOG pushes to test creation, name changes, drops, progress, rights and refusals. Catalog crash cases restart after a partial event, after all its table changes and after the new position is stored.
-The planned mirror test (box 5) will replay real REPLICATION pushes and compare GET CHUNK forms, SCAN SINCE identities, DESCRIBE and both WATCH streams.
+The two-table mirror test (box 5) forwards real WATCH CATALOG pushes for creation and rename. It passes WATCH REPLICATION frames directly to APPLY, compares the emitted feed identities and whole-form frames, and compares schemas, positions and SCAN CHUNKS SINCE data. The follower reopens at the persisted positions and applies writes, an explicit deletion and an expiry commit queued while it was closed.
+Cross-table replay needs live groups and recovery (#136). Full schema and collection comparison also needs APPLY support for `schema` and `collect` pushes.

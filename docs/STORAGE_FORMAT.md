@@ -119,7 +119,7 @@ Directory and table incompat bit 6 (`0x40`), named `commit_groups`, owns checked
 It also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`; a missing claimed owner is damage.
 Directory incompat bit 7 (`0x80`), named `catalog_revision`, owns `chunkdb.catalog`; a build without it would change the catalog without recording a revision, so it must refuse the directory.
 Directory and table incompat bit 9 (`0x200`), named `messages`, owns MESSAGE WAL TLVs.
-Directory incompat bit 11 (`0x800`), named `catalog_apply`, owns `chunkdb.follow`.
+Directory incompat bit 13 (`0x2000`), named `catalog_apply`, owns `chunkdb.follow`.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
 
 Data-directory incompat bit 1 (`0x2`) enables named migrations.
@@ -638,9 +638,12 @@ That rule shares the live-WAL limit: a crash that loses an earlier unsynced reco
 A checksum-valid record with an invalid structure, a seal record, conflicting decisions and a receipt without its matching decision are damage.
 No path truncates a journal tail in this build.
 The internal coordinator can stage a generation-two ACTIVE root object that names an empty journal generation, but it never replaces the canonical INACTIVE root.
+Single-table APPLY uses the table's transaction intent. APPLY GROUP writes no group records in this build.
 Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 ## Feed slots and archives
+
+WATCH REPLICATION keeps a separate in-memory history under the table's feed memory budget. It uses existing WAL captures, schema history and coordinate-index decisions. Capture on a populated table, collection and compaction use the existing version clock for live resume positions. The coordinate index retains the deletion's original producing version and time.
 
 `chunkdb.slots` is at most 1 MiB, atomically replaced and file/directory synced in every durability mode:
 

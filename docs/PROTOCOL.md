@@ -74,7 +74,7 @@ Before authentication HELLO takes at most 12 parameters; a HELLO with more recei
 
 `client_name` and `statement_timeout_ms` apply; `default_tag` is stored with `reason=implementation_pending`.
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
-The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, `replication_apply`, and `messages`.
+The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, `replication_apply`, `messages`, and `replication_watch`.
 Options become visible only after authentication succeeds.
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -83,9 +83,11 @@ The `read_only_transactions` feature permits BEGIN READ ONLY and SCAN CHUNKS ins
 The `watch_catalog` feature permits WATCH CATALOG and its `catalog` events.
 The `slot_areas` feature permits several areas in CREATE SLOT and adds `areas` to the SHOW SLOTS filters.
 The `scan_area` feature permits SCAN CHUNKS with AREA or AREA AROUND.
-The `watch_area_replace` feature permits WATCH AREA on a streaming table watch without SLOT.
+The `watch_area_replace` feature permits WATCH AREA on a streaming ordinary table watch without SLOT.
 The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS.
 The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply). [APPLY CATALOG](reference/FEED.md#apply-catalog) takes one WATCH CATALOG push as a bulk parameter frame and returns `{epoch, revision}`. SHOW APPLIED CATALOG returns the same position under REPLICATION. The reply is null before the first successful apply and on read-only and shared servers. SHOW STATUS includes it as `applied_catalog`.
+`APPLY GROUP $1 $2 ...` is reserved. Admission checks REPLICATION before returning `INVALID_ARGUMENT reason=invalid_argument` while commit group replication is unavailable. `replication_apply` covers single-table and catalog replay.
+The `replication_watch` feature permits [WATCH table REPLICATION](reference/FEED.md#watch-replication) and its single-table replication stream.
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
@@ -287,7 +289,9 @@ The following list notation describes push elements, rather than literal wire by
 - `[schema, {epoch, revision, schema_version, dims, columns, chunk_columns}]`, using DESCRIBE column maps.
 - `[resync, epoch, revision, parent_epoch, fork_revision]`, requesting consumer state reconstruction.
 - `[progress, epoch, revision]`, marking a sender-drained cut during idle or filtered periods.
-- `[catalog, epoch, revision, commit_time_ms, user, events, txn, marker]`, from WATCH CATALOG [AFTER epoch revision], with an event map of `kind`, `action`, `name`, `table` and `data` for each visible change. The marker is a bulk string `snapshot`, `incomplete`, or `delta`.
+- `[catalog, epoch, revision, commit_time_ms, user, events, txn, marker]`, from WATCH CATALOG [AFTER epoch revision], with an event map of `kind`, `action`, `name`, `table` and `data` for each visible change. The marker is a bulk string `snapshot` for a complete inventory or `delta` for changes. Initial and replacement inventories wait for a complete catalog read.
+- `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`, from WATCH table REPLICATION, with null `tag`, `txn` and `txn_tables`. Each chunk is `[cx, cy(, cz), version, kind, data]`. A `form` carries a complete chunk form or null. `rows` carries `[blocks, chunk_row]` with values as bulk strings in parameter encoding or null.
+- Replication watches extend `schema` with `checks` and `step` and receive `[collect, epoch, revision, chunks]` and `[compact, epoch, revision, before]`. See [WATCH REPLICATION](reference/FEED.md#watch-replication) for their fields and resume rules.
 
 When no catalog change is pending for a watch, `progress` can advance it past one or more invisible revisions, as described in [WATCH CATALOG](reference/FEED.md#watch-catalog).
 
@@ -305,7 +309,7 @@ Only UNWATCH, WATCH AREA, and ACK on a slot watch are accepted while streaming; 
 WATCH AREA replaces the areas of a table watch without SLOT and replies `{epoch, revision}` after the pushes sent with the old areas, including buffered CHUNKS pushes.
 Later pushes carry changes after that revision in the new areas, as described in [feed statements](reference/FEED.md#returns).
 If the watch needs to resync while draining the old areas, the reply precedes the resync.
-On a catalog or slot watch, WATCH AREA returns INVALID_ARGUMENT and leaves the stream open.
+On a catalog, slot, or replication watch, WATCH AREA returns INVALID_ARGUMENT and leaves the stream open.
 Lines sent after WATCH before its reply are read by the stream the same way.
 UNWATCH replies OK after the last push, then ordinary statements resume. An ordinary subscription is removed and its configured linger policy takes effect before OK.
 ACK has no success reply and cannot exceed the last fully sent change, progress push or accepted start position.

@@ -33,13 +33,19 @@ Before rows are not sent: a mirror at the previous revision already has them.
 
 Other pushes on the same stream:
 - `[schema, map]` before the first change at a new schema version: the DESCRIBE column maps plus `epoch`, so APPLY finds the table without a name, `checks` and `step`, the schema change that produced the version (`add`, `drop`, `rename`, `retype`, `attributes`, `add_check`, `drop_check`, `chunk_*`) with the column id it touched, so a mirror replays the same history and keeps the same `schema_version`.
-- `[collect, epoch, revision, chunks]`: empty chunks a checkpoint collected, each `[cx, cy(, cz), version, commit_time_ms]` as its tombstone records them; `revision` is the completed revision when it ran. A follower never collects on its own.
+- `[collect, epoch, revision, chunks]`: empty chunks a checkpoint collected, each `[cx, cy(, cz), version, commit_time_ms]` as its tombstone records them. `revision` is the maintenance event's position in the replication stream. A follower never collects on its own.
 - `[compact, epoch, revision, before]`: COMPACT TOMBSTONES dropped deletion identities older than `before`.
 - `[progress, epoch, revision]` and `[resync, epoch, revision, parent_epoch, fork_revision]` as for WATCH.
 
+### Group pushes (planned)
+
+A multi-table commit will emit one ten-field `replication` push for each table it wrote. Every member carries the same nonzero u64 source `txn` and the same `txn_tables` array of `[source_table, epoch]` pairs for all written tables. Each epoch is a nonzero 32-hex-digit store ID. Both names and epochs are unique within the array, which is ordered by source table name. Each push carries its own epoch, revision, schema version and chunks. The replication client buffers these pushes and sends them together as the consecutive bulk parameters of `APPLY GROUP $1 $2 ...`.
+
+The receiver requires exact equality between the member frame epochs and the declared epoch set. It resolves each follower by epoch, so the source name is descriptive and a different local name can still mirror that epoch. The single-table sender emits null `txn` and `txn_tables`. Group output depends on live commit groups and replay of their checked WAL members (#136).
+
 ## WATCH CATALOG marker
 
-WATCH CATALOG carries an eighth element as a bulk string. `snapshot` authorizes APPLY CATALOG to drop followers whose epochs the inventory omits. Changes carry `delta`, and uncertain inventories carry `incomplete`. APPLY CATALOG requires a string marker so a boolean from an earlier sender cannot turn an incomplete snapshot into a delta.
+WATCH CATALOG carries an eighth element as a bulk string. `snapshot` authorizes APPLY CATALOG to drop followers whose epochs the inventory omits. Changes carry `delta`. The initial or replacement inventory waits for readable table and slot records, so consumers that ignore the marker can still rebuild from a complete snapshot. APPLY CATALOG refuses earlier boolean markers and `incomplete` inventories.
 
 ## Capture
 
@@ -49,22 +55,21 @@ The encoded frame is shared by every replication watch of the table, like an unf
 Without a replication watch nothing is decoded or encoded for it.
 
 For a replication watch the decoder lists every chunk a frame wrote, changed or not, and a commit whose writes changed no value is sent rather than dropped as an empty change.
-Collection and COMPACT TOMBSTONES append a feed entry while the feed is attached; today they append nothing (checkpoint.cpp:282, table_tombstones.cpp).
+Collection and COMPACT TOMBSTONES append a replication feed entry at a separate clock revision while replication capture is enabled. Ordinary WATCH does not carry these maintenance entries.
 Schema entries already take a revision on the live ring; they gain `checks` and `step`.
 
 ## What waits elsewhere
 
 - `txn` and `tag` stay null until #136 puts group ids and tags into WAL frames.
-- A future group push will carry a nullable u64 `txn` and a `txn_tables` list of member table names so APPLY GROUP can collect every member.
 - Deletes by expiry (E8, `expire_column`, #279) are ordinary commits of user `@expire` through the chunk path, so they arrive as `form` chunks with `user` `@expire`; a follower deletes nothing on its own and applies them.
 - `APPLY`, follower tables and their refusals are box 4.
 
 ## Costs
 
-No cost without a replication watch.
-With one, the sender encodes a form per chunk-level write and the rows the change push already decodes; the writer pays what an unfiltered WATCH costs.
+Block writes use the ordinary WATCH capture path. Empty checkpoints check for replication capture under their existing publication lock.
+With replication capture, the sender encodes one shared frame per commit. Collection also reserves a clock position and enqueues its frame under the checkpoint publication lock.
 
 ## Tests
 
 Protocol: rights (REPLICATION needed, READ alone refused), refused filters, push shapes for SET BLOCK, DELETE BLOCK, SET CHUNK, a transaction over several chunks, chunk columns, schema steps, collection and COMPACT TOMBSTONES, AFTER and resync.
-Mirror check: replaying the pushes into a second table through GET/SET primitives reproduces GET CHUNK bytes and versions (box 5 replaces this with APPLY).
+The two-table APPLY mirror test forwards the original WATCH CATALOG and WATCH REPLICATION frames. It covers `rows` for plain SET and DELETE, `form` for a transaction and expiry, and compares state and emitted replication identities across a follower restart. The full test needs group replication and follower replay of schema and collection pushes.

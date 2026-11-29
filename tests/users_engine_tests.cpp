@@ -448,11 +448,18 @@ void TestServerRights() {
     ExpectError(server.Run(rep, "GET BLOCK 0 0 FROM world"), "NO_TABLE");
     const std::string epoch(32U, 'a');
     const std::string catalog = ">8\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n:1\r\n:1\r\n_\r\n*0\r\n_\r\n$8\r\nsnapshot\r\n";
+    constexpr std::string_view group = "APPLY GROUP $1 $2\r\n";
     for (auto* session : {&admin, &mon, &bk}) {
         ExpectError(server.Run(*session, "APPLY $1", {std::string("_\r\n")}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "SHOW APPLIED CATALOG"), "PERMISSION_DENIED REPLICATION");
+        const auto plan = server.engine->PlanPayload(*session, group);
+        assert(plan.plan == CommandEngine::PayloadPlan::kDiscard && plan.frame_count == 2U);
+        ExpectError(plan.reject_response, "PERMISSION_DENIED REPLICATION");
     }
+    const auto group_plan = server.engine->PlanPayload(rep, group);
+    assert(group_plan.plan == CommandEngine::PayloadPlan::kDiscard && group_plan.frame_count == 2U);
+    ExpectError(group_plan.reject_response, "INVALID_ARGUMENT APPLY GROUP requires commit group replication");
     ExpectReply(server.Run(rep, "SHOW APPLIED CATALOG"), "_\r\n");
     const auto position = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n";
     ExpectReply(server.Run(rep, "APPLY CATALOG $1", {catalog}), position);

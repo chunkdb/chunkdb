@@ -1131,7 +1131,12 @@ void TestNameFloorManifestCodec() {
 }
 
 void TestNamedFeatureRegistry() {
-    assert(chunkdb::FindFeature("catalog_apply")->incompat == 0x800U);
+    const auto catalog_apply = chunkdb::FindFeature("catalog_apply")->incompat;
+    assert(catalog_apply == 0x2000U);
+    // Main knows bits 0–9 and wal_archive (bit 11). Its directory admission
+    // refuses unknown incompat bits in both read-write and read-only mode.
+    constexpr std::uint32_t kMainIncompat = 0xBFFU;
+    assert((catalog_apply & ~kMainIncompat) == catalog_apply);
     std::uint32_t bits = 0U;
     for (const auto& feature : chunkdb::kFeatureRegistry) {
         assert(!feature.name.empty() && !feature.ownership.empty());

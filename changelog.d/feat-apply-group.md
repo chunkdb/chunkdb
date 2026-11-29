@@ -1,0 +1,3 @@
+- Cover two-table catalog and single-table replay from WATCH REPLICATION across a follower restart, and document the commit-group replication dependency. (#146)
+- Give catalog_apply a distinct incompatibility bit, validate follower descriptors and destinations before catalog replay, and wait for complete table and slot inventories on catalog watches. (#146)
+- Keep private restore copies outside catalog topology admission. (#146)

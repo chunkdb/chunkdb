@@ -19,6 +19,7 @@
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "cql.hpp"
 #include "feature_flags.hpp"
@@ -170,13 +171,8 @@ struct DesiredTable {
     std::uint64_t version = 0U;
 };
 
-TableDefinition Definition(const DesiredTable& desired, const TableOptions& defaults, const DataDirManifest& directory) {
-    if (desired.version != 1U) {
-        throw TableArgumentError("catalog_seed_required", "APPLY CATALOG needs a seeded follower for table '" +
-            std::string(String(Field(desired.fields, "table"))) + "' at schema version " + std::to_string(desired.version));
-    }
+TableSchema BlockSchema(const DesiredTable& desired) {
     auto schema = InitialSchema(Field(desired.fields, "columns"));
-    auto chunks = InitialSchema(Field(desired.fields, "chunk_columns"));
     if (const auto at = desired.fields.find("checks"); at != desired.fields.end()) {
         const auto& checks = Array(*at->second);
         if (checks.size() > kMaxChecksPerTable) Bad("too many checks");
@@ -186,6 +182,10 @@ TableDefinition Definition(const DesiredTable& desired, const TableOptions& defa
                 .expression = std::string(String(Field(check, "expression")))});
         }
     }
+    return schema;
+}
+
+GeometryConfig ReadGeometry(const DesiredTable& desired, std::uint32_t block_bits) {
     const auto dims = Unsigned(Field(desired.fields, "dims"), 3U);
     if (dims != 2U && dims != 3U) Bad("table dimensions must be 2 or 3");
     const auto& chunk = Array(Field(desired.fields, "chunk"));
@@ -194,10 +194,39 @@ TableDefinition Definition(const DesiredTable& desired, const TableOptions& defa
     const auto side = [](const Value& value) {
         return static_cast<std::uint32_t>(Unsigned(value, std::numeric_limits<std::uint32_t>::max()));
     };
-    const GeometryConfig geometry{.large_chunk_width_chunks = side(large[0]), .large_chunk_height_chunks = side(large[1]),
-        .chunk_width_blocks = side(chunk[0]), .chunk_height_blocks = side(chunk[1]), .block_bits = FixedBitsPerBlock(schema),
+    return {.large_chunk_width_chunks = side(large[0]), .large_chunk_height_chunks = side(large[1]),
+        .chunk_width_blocks = side(chunk[0]), .chunk_height_blocks = side(chunk[1]), .block_bits = block_bits,
         .dims = static_cast<std::uint8_t>(dims), .chunk_depth_blocks = dims == 3U ? side(chunk[2]) : 1U,
         .large_chunk_depth_chunks = dims == 3U ? side(large[2]) : 1U};
+}
+
+void RequireMatchingDescriptor(const DesiredTable& desired, const TableInfo& follower) {
+    // Block width follows the schema. Axes and chunk dimensions are immutable.
+    if (!SameGeometry(ReadGeometry(desired, follower.geometry.block_bits), follower.geometry))
+        throw TableArgumentError("catalog_conflict", "geometry differs for follower '" + follower.name + "'");
+    if (desired.version != follower.schema.version) return;
+
+    const auto schema = BlockSchema(desired);
+    const auto chunks = InitialSchema(Field(desired.fields, "chunk_columns"));
+    const auto columns = [](const std::vector<Column>& values) {
+        std::string encoded;
+        Protocol::AppendColumns(encoded, values);
+        return encoded;
+    };
+    // Compare the descriptors in wire encoding, including its canonical NaN.
+    if (schema.checks != follower.schema.checks || columns(schema.columns) != columns(follower.schema.columns) ||
+        columns(chunks.columns) != columns(follower.chunk_schema.columns))
+        throw TableArgumentError("catalog_conflict", "schema differs for follower '" + follower.name + "'");
+}
+
+TableDefinition Definition(const DesiredTable& desired, const TableOptions& defaults, const DataDirManifest& directory) {
+    if (desired.version != 1U) {
+        throw TableArgumentError("catalog_seed_required", "APPLY CATALOG needs a seeded follower for table '" +
+            std::string(String(Field(desired.fields, "table"))) + "' at schema version " + std::to_string(desired.version));
+    }
+    auto schema = BlockSchema(desired);
+    auto chunks = InitialSchema(Field(desired.fields, "chunk_columns"));
+    const auto geometry = ReadGeometry(desired, FixedBitsPerBlock(schema));
     TableOptionsUpdate update;
     // DESCRIBE omits optional limits and expiry when they are unset.
     update.expire_column = 0U;
@@ -299,6 +328,15 @@ struct NameChange {
     StoreId moving{};
     std::optional<StoreId> displaced{};
 };
+
+void RequireVacantPath(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (error == std::errc::no_such_file_or_directory || (!error && status.type() == std::filesystem::file_type::not_found))
+        return;
+    if (error) throw std::filesystem::filesystem_error("cannot inspect catalog destination", path, error);
+    throw TableExistsError("catalog destination is occupied: " + path.string());
+}
 
 }  // namespace
 
@@ -402,6 +440,7 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
         }
 
         std::vector<std::pair<std::string, StoreId>> drops;
+        std::set<std::string, std::less<>> vacated;
         for (auto at = followers.begin(); at != followers.end();) {
             const auto& [name, epoch] = *at;
             if (!touched(name) || push.epochs.contains(epoch)) {
@@ -414,13 +453,17 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
                 throw TableArgumentError("catalog_conflict", "table '" + name + "' holds a different follower epoch");
             }
             drops.emplace_back(name, epoch);
+            vacated.insert(name);
             names.erase(epoch);
             at = followers.erase(at);
         }
 
         std::vector<std::pair<std::string, TableDefinition>> creates;
         for (const auto& [name, desired] : push.desired) {
-            if (names.contains(desired.epoch)) continue;
+            if (const auto matching = names.find(desired.epoch); matching != names.end()) {
+                RequireMatchingDescriptor(desired, Require(matching->second)->Info());
+                continue;
+            }
             // A settled cut can combine drop and create of one name into an
             // alter. A retry after the drop can find the name already empty.
             RequireUnusedEpoch(desired.epoch);
@@ -445,7 +488,9 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
                 followers.at(from) = occupant->second;
                 occupant->second = desired.epoch;
             } else {
+                if (!vacated.contains(to)) RequireVacantPath(TablesDir() / to);
                 moves.push_back(NameChange{.from = from, .to = to, .moving = desired.epoch});
+                vacated.insert(from);
                 followers.erase(from);
                 followers.emplace(to, desired.epoch);
             }
@@ -455,6 +500,7 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
             const auto& name = entry.first;
             if (followers.contains(name))
                 throw TableArgumentError("catalog_conflict", "cannot clear follower name '" + name + "'");
+            if (!vacated.contains(name)) RequireVacantPath(TablesDir() / name);
         }
 
         for (const auto& [name, epoch] : drops) DropAdmitted(name, nullptr, false, epoch);
