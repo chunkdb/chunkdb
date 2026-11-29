@@ -5,6 +5,7 @@
 #include <new>
 #include <stdexcept>
 #include <stop_token>
+#include <thread>
 
 #include "chunk_store_internal.hpp"
 #include "durability_io.hpp"
@@ -1040,12 +1041,25 @@ void SwapMarksSlots() {
 void SwapSlotSyncFailureFencesParticipant() {
     Swapped swapped{Source()};
     auto& catalog = swapped.catalog;
+    assert(!Resyncs(catalog, "t"));
     {
-        // Fails publication of the source slot's resync mark, before any exchange.
-        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        assert(Throws([&] { catalog.SwapTables("t", "t_restored"); }).find("directory") != std::string::npos);
+        const auto directory = swapped.source.data / "tables/t";
+        const auto swap_thread = std::this_thread::get_id();
+        struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset;
+        // Report a sync failure to SWAP after it replaces the source slot records.
+        SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (std::this_thread::get_id() != swap_thread || path != directory) return;
+            const auto slots = ReadFeedSlotRecords(directory, swapped.source.epoch);
+            assert(slots && slots->slots.size() == 1U);
+            if (!slots->slots.front().resync) return;
+            assert(ScopedDurabilitySync::Current());
+            ScopedDurabilitySync::Fail();
+            throw std::runtime_error("injected slot record directory sync failure");
+        });
+        assert(Throws([&] { catalog.SwapTables("t", "t_restored"); }) == "injected slot record directory sync failure");
     }
     assert(catalog.Fence("t") && !catalog.Fence("t_restored"));
+    assert(catalog.Require("t_restored")->store_id() == swapped.restored);
     Throws<TableFencedError>([&] { catalog.SwapTables("t", "t_restored"); });
     catalog.RecoverTable("t");
     swapped.Check(false);
