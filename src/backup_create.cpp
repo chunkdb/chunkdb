@@ -3,10 +3,11 @@
 #include "backup_directory.hpp"
 #include "backup_windows_path.hpp"
 
-#include <chrono>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 
@@ -166,11 +167,11 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             require_healthy();
             const auto cut = store.version_clock_.load(std::memory_order_seq_cst) - 1U;
             hook(BackupTestHook::Point::kAfterCut, table->name(), cut);
-            while (!store.write_producers_->Completed(store.version_clock_, cut)) {
-                hook(BackupTestHook::Point::kWaitingForCompletion, table->name(), cut);
-                // Waiting work stays on this side: mutations only publish and
-                // clear their own cache-line bound, without locks or wakeups.
-                std::this_thread::yield();
+            if (!store.write_producers_->Completed(store.version_clock_, cut)) {
+                const auto waiting = [&] { hook(BackupTestHook::Point::kWaitingForCompletion, table->name(), cut); };
+                (void)store.write_producers_->WaitCompleted(store.version_clock_, cut, std::nullopt,
+                    options.cancelled, std::ref(waiting));
+                CheckCancelled(options.cancelled);
             }
             Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_CUT_ONCE");
             require_healthy();

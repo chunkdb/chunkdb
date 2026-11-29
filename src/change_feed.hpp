@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -251,11 +252,13 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
     ~FeedProducerRegistry();
     [[nodiscard]] bool Completed(std::atomic<std::uint64_t>& clock, std::uint64_t through) const;
     [[nodiscard]] std::uint64_t CompletedFrontier(const std::atomic<std::uint64_t>& clock) const;
-    // Waits until Completed(clock, through), `deadline` passes or `stopped`
-    // is requested; returns whether the writes completed. Writers wake it
-    // only while a waiter is counted: one load when there is none.
+    // Waits until Completed(clock, through), the optional deadline passes or
+    // stopped is requested. Returns whether the writes completed. Writers wake
+    // it only while a waiter is counted: one load when there is none.
+    // The test hook runs once with the mutex held on an incomplete predicate.
     [[nodiscard]] bool WaitCompleted(std::atomic<std::uint64_t>& clock, std::uint64_t through,
-        std::chrono::steady_clock::time_point deadline, std::stop_token stopped);
+        std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stopped,
+        const std::function<void()>& on_wait_for_tests = {});
     // After a producer cleared its bound.
     void NotifyCompletionWaiters() noexcept;
   private:

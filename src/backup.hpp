@@ -80,6 +80,8 @@ using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::u
     std::uint64_t total_files, std::uint64_t total_bytes)>;
 // Deterministic pin/copy boundaries, following the storage test-hook pattern.
 struct BackupTestHook {
+    // kWaitingForCompletion runs under the producer wait mutex. A producer
+    // clearing its bound may need that mutex to exit its write scope.
     enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
