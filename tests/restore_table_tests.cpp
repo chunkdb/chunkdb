@@ -8,6 +8,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "durability_io.hpp"
+#include "directory_alias_test_utils.hpp"
 #include "feed_slots.hpp"
 #include "feature_flags.hpp"
 #include "migrations_records.hpp"
@@ -591,6 +592,23 @@ void DamagedBackups() {
         std::filesystem::create_symlink(moved, wal);
     }, "unsafe backup entry");
 #endif
+}
+
+void RefusesShardRedirectedAfterInventoryWalk() {
+    Source source;
+    TableCatalog catalog(source.Config());
+    auto request = source.Request();
+    const auto shard = FirstChunkFile(source.backup / "tables/t", ".wal").parent_path();
+    const auto moved = source.root / "relocated-shard";
+    std::optional<test::ScopedDirectoryAlias> redirect;
+    request.progress = [&](std::uint64_t files, std::uint64_t, std::uint64_t, std::uint64_t) {
+        if (files != 0U) return;
+        std::filesystem::rename(shard, moved);
+        redirect.emplace(moved, shard);
+    };
+    const auto error = Throws([&] { (void)catalog.RestoreTable(request); });
+    assert(redirect.has_value() && error.find("safe directory") != std::string::npos);
+    LeavesNothingAfterRefusal(source, catalog);
 }
 
 void RefusesDamagedBackupOwner() {
@@ -1477,5 +1495,6 @@ int main() {
     SharedWriterRefusesGrantJournal();
     DropGrantPreparationAllocationFailure();
     RefusedDropDiscardsJournalAndKeepsDurabilityFence();
+    RefusesShardRedirectedAfterInventoryWalk();
     std::cout << "restore table tests passed\n";
 }

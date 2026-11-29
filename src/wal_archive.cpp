@@ -400,11 +400,6 @@ constexpr std::uint16_t kTimedChainFormat = 2U;
 constexpr std::size_t kChainBytes = 36U;
 constexpr std::size_t kTimedChainBytes = kChainBytes + sizeof(std::uint64_t);
 
-// Stops the process at a deterministic archive step for crash tests.
-void Crash(const char* point) {
-    if (ConsumeFailpointEnv(point)) ExitAbruptly(86);
-}
-
 // `name` with a u8 length; empty allowed when `optional`.
 void AppendShortName(std::vector<std::uint8_t>& bytes, const std::string& name, bool optional) {
     if (name.empty() && optional) { bytes.push_back(0U); return; }
@@ -1036,7 +1031,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
         if (!failure && table.manifest_error) failure = "table " + table.entry.name + ": " + *table.manifest_error;
         if (table.entry.state != WalArchiveTableState::kSealed) UseLastCapture(table.entry);
     }
-    Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_STAGE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_STAGE_ONCE");
     if (pending_failure) std::rethrow_exception(pending_failure);
     catalog_.migration_health_->Check();
     const auto captured = std::max({capture.captured_ms, predecessor_ms_ + 1U, last_attempt_ms_ + 1U});
@@ -1044,7 +1039,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
     // Everything staged, of these tables and of tables gone since.
     std::map<StoreId, WalArchiveTableEntry> entries;
     ShipStaged(entries, capture);
-    Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_SHIP_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_SHIP_ONCE");
     WalArchiveRecord record{directory_id_, captured, predecessor_ms_, capture.users, capture.ledger, {}};
     record.chain = chain_id_;
     record.certified_time_bounds = time_enabled_;
@@ -1424,7 +1419,7 @@ void WalArchiver::PublishRecord(const WalArchiveRecord& record) {
     // The staged record is the intent: a start that finds it ships it again
     // and makes it the chain's last before any newer record.
     AtomicWrite(local, SerializeWalArchiveRecord(record), true, true);
-    Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_RECORD_STAGE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_RECORD_STAGE_ONCE");
     try {
         (void)Ship(local, directory_name, name);
     } catch (const ArchiveConflictError&) {
@@ -1432,12 +1427,12 @@ void WalArchiver::PublishRecord(const WalArchiveRecord& record) {
         SyncDirectoryPath(local.parent_path());
         throw;
     }
-    Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_RECORD_SHIP_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_RECORD_SHIP_ONCE");
     AtomicWrite(staging_ / std::string(kWalArchiveChainName), SerializeWalArchiveChain(directory_id_, record.captured_ms,
         record.certified_time_bounds ? persisted_time_floor_ms_ : 0U),
         true, true);
     predecessor_ms_ = record.captured_ms;
-    Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_CHAIN_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_CHAIN_ONCE");
 }
 
 void WalArchiver::RememberRecord(const WalArchiveRecord& record) {
@@ -1656,7 +1651,7 @@ void WalArchiver::ResumeRetention() {
     }
     for (const auto& record : records) {
         RemoveBackupSourceFiles(record.parent_path(), {record.filename()});
-        Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_RETENTION_AFTER_RECORD_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_RETENTION_AFTER_RECORD_ONCE");
     }
     for (const auto& [directory, names] : files) {
         if (const auto epoch = ParseWalArchiveTableDirName(directory.filename().string())) InvalidateUsage(*epoch);

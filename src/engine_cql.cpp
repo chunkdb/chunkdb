@@ -27,6 +27,7 @@
 #include "chunkdb/byte_budget.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "aggregate.hpp"
 #include "block_checks.hpp"
@@ -3607,7 +3608,11 @@ std::string CommandEngine::ExecuteStatement(
                         };
                         (void)catalog_->BackupTo(target, options);
                         return reply;
-                    } catch (const std::exception&) {
+                    } catch (const std::exception& error) {
+                        if (const auto* io = dynamic_cast<const std::system_error*>(&error);
+                            io != nullptr && io->code() == std::errc::no_space_on_device)
+                            LogMessage(LogLevel::kError, LogComponent::kStore, "backup ran out of space",
+                                {{"error", io->what()}});
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kAfterBackupAborted, {});
                         CheckStatementCancellation();

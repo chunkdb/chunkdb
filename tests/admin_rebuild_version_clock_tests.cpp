@@ -431,6 +431,12 @@ void TestServerAdvice() {
     UnsetEnvVar("CHUNKDB_FAILPOINT_VERSION_READ_FAIL_ONCE");
     assert(Contains(refused, "injected version bookkeeping read failure"));
     assert(!Contains(refused, "rebuild-version-clock"));
+
+    const auto marker = world / ".chunkdb.initialized";
+    std::filesystem::resize_file(marker, 1024U * 1024U);
+    refused = ErrorOf(open);
+    assert(Contains(refused, "initialized-store marker is invalid"));
+    assert(Contains(refused, "more than 16") && Contains(refused, "rebuild-version-clock"));
 }
 
 int ExitCode(int status) {

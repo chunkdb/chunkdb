@@ -5,6 +5,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -90,6 +91,29 @@ void IoFailureRetainsThePublicationBoundary() {
     assert(FileIsOwnerOnly(path));
 }
 
+void DiskFullReplacementPreservesErrorAndPaths() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-atomic-replace-disk-full");
+    const auto path = directory.path() / "index";
+    const Bytes previous{1U, 2U, 3U};
+    AtomicWrite(path, previous, true, true);
+    constexpr auto point = "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE";
+    Env(point, "1");
+    bool replaced = true;
+    bool failed = false;
+    try { AtomicWrite(path, Bytes{4U}, true, true, &replaced); }
+    catch (const std::system_error& error) {
+        assert(error.code() == std::errc::no_space_on_device);
+        const std::string_view detail(error.what());
+        assert(detail.find(path.string()) != std::string_view::npos);
+        assert(detail.find(path.string() + ".tmp.") != std::string_view::npos);
+        failed = true;
+    }
+    Env(point, "");
+    assert(failed && !replaced && LoadFile(path) == previous);
+    for (const auto& entry : std::filesystem::directory_iterator(directory.path())) assert(entry.path() == path);
+}
+
 #ifndef _WIN32
 // A failed close is never repeated: the descriptor may be released already
 // and its number taken by another open, here a sentinel opened in that
@@ -137,6 +161,7 @@ void FailedCloseIsNotRepeated() {
 int main() {
     ProducerFailureDoesNotPublish();
     IoFailureRetainsThePublicationBoundary();
+    DiskFullReplacementPreservesErrorAndPaths();
 #ifndef _WIN32
     FailedCloseIsNotRepeated();
 #endif

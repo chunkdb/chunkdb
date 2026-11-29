@@ -753,6 +753,7 @@ Member names, assignments, ACK generations and timeout reservations are process-
 Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.
 The owner flag needs no header flag or feature bit.
 The dimensions byte is 2 or 3 and must match the owning table.
+An absent slot file starts with no slots. A symlink or reparse point at that name is rejected, including a dangling link.
 Each area stores the first active signed coordinates followed by the last active coordinates (x, y and, in a three-dimensional table, z); endpoints must be ordered, and a slot's areas are distinct and ordered by their first and then their last coordinates, x before y before z.
 Readers refuse other format tags and any header flags they do not recognize. Writers use tag 4.
 
@@ -857,14 +858,15 @@ Statements are nonempty UTF-8, at most 65536 bytes, without CR/LF/NUL; completed
 MIGRATE preserves keyword case and interior whitespace after trimming its separator and trailing spaces/tabs, and requires one supported schema statement without parameter frames, or 2 to 64 of them separated by `;`, which are one migration and one record.
 SHOW MIGRATIONS derives the ordered step text from the recorded statement and reports `outcome` as `applied` for each completed record. A skipped retry does not write a record or update the original one.
 
-`data_dir/chunkdb.migration.pending` stores the version-1 durable redo decision, at most 64 MiB:
+`data_dir/chunkdb.migration.pending` stores the version-1 durable redo decision, at most 165 MiB:
 
 1. `CKMJ`, version `1:u16`, reserved zero `u16`, data-directory ID (16 bytes), one record encoded as above.
 2. Directory action `u8` (0 none, 1 create, 2 drop), table length `u32` and name, table StoreId (16 bytes), operation-name length `u32` and name.
-3. Participant count `u32` (1–5); per participant: relative-path length `u32` and path, before-image-present `u8` (0/1), optional before-image length `u32` and bytes, after-image length `u32` and bytes.
+3. Participant count `u32` (1–4); per participant: relative-path length `u32` and path, before-image-present `u8` (0/1), optional before-image length `u32` and bytes, after-image length `u32` and bytes.
 4. CRC32 over all preceding bytes.
 
-Each participant image is at most 16 MiB and must validate as its native format with the expected identities; descendant symlinks are refused.
+Each image has its native format limit: 64 MiB for users, 16 MiB for the ledger, 1 MiB each for table manifests and slot records, 64 KiB for the data-directory manifest, and 64 bytes for the initial empty coordinate inventory.
+Each image must validate as its native format with the expected identities. Symlinks and Windows reparse points below the data directory are refused.
 The ledger participant is last and must equal the previous ledger plus exactly the journal's record.
 Required participants depend on the operation:
 
@@ -930,6 +932,8 @@ The record is at most 1 GiB: the writer refuses a larger one, and readers check 
 New multi-table captures sample all table revisions at one common cut. Every backup record version uses the same field for each table's revision. Readers still accept earlier backups whose tables were captured separately.
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
+Backup file reads pin regular files and refuse symlink or reparse-point leaves. Hard-linked staging files remain valid inputs.
+RESTORE TABLE opens each copied source file relative to its pinned directory and checks the inventoried length and CRC on that handle.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
 It excludes archives and recovery intents.

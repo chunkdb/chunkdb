@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "chunkdb/wal_append_stream.hpp"
+#include "checkpoint.hpp"
 #include "test_utils.hpp"
 
 #ifdef _WIN32
@@ -66,7 +67,11 @@ void NativeGenerationAndBufferVisibility() {
     }
     assert(WalAppendStream::OpenCountForTests() == streams);
     std::filesystem::create_directory(path);
+    bool observed = false;
+    SetFileSyncObserverForTests([&](const auto&) { observed = true; });
     pin.Sync();
+    SetFileSyncObserverForTests({});
+    assert(observed);
     assert(Read(retained) == "first+last+end");
     assert(std::filesystem::is_directory(path));
     auto moved = std::move(pin);

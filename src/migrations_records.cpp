@@ -2,14 +2,15 @@
 
 #include <algorithm>
 #include <array>
-#include <fstream>
 #include <limits>
 #include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <type_traits>
 
+#include "shared_file_input.hpp"
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
 #include "chunk_store_internal.hpp"
@@ -22,6 +23,7 @@
 #include "store_manifest.hpp"
 #include "users.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "populated_index_format.hpp"
 
 namespace chunkdb {
 namespace {
@@ -30,7 +32,13 @@ constexpr std::array<std::uint8_t, 4> kRecordsMagic{'C', 'K', 'M', 'L'};
 constexpr std::array<std::uint8_t, 4> kJournalMagic{'C', 'K', 'M', 'J'};
 constexpr std::size_t kMaxRecords = 16384U;
 constexpr std::size_t kMaxStatement = 65536U;
-constexpr std::size_t kMaxFiles = 5U;
+constexpr std::size_t kMaxMigrationParticipants = 4U;
+// The largest legal set is a unit on an existing table: ledger, users,
+// table manifest and slots. CREATE has an empty inventory instead of slots
+// and no old table manifest. DROP has the smaller data-directory manifest.
+constexpr std::size_t kMaxMigrationJournalBytes =
+    2U * (kMaxMigrationRecordsBytes + kMaxUsersFileBytes + kStoreManifestMaxSize + kMaxFeedSlotRecordsBytes) +
+    1024U * 1024U; // Room for the envelope, including the statement and paths.
 constexpr std::uint16_t kCatalogOperationJournalVersion = 2U;
 constexpr std::size_t kHeaderBytes = 8U;
 constexpr std::size_t kChecksumBytes = 4U;
@@ -116,6 +124,8 @@ class Reader {
     Reader(std::istream& input, std::size_t size, const std::array<std::uint8_t, kHeaderBytes>& header)
         : input_(&input), end_(size - kChecksumBytes), crc_(Crc32(header.data(), header.size())) {}
 
+    void RewindMemory() { at_ = kHeaderBytes; }
+
     std::uint8_t Byte() { return Number<std::uint8_t>(); }
     std::uint32_t U32() { return Number<std::uint32_t>(); }
     std::uint64_t U64() { return Number<std::uint64_t>(); }
@@ -125,12 +135,14 @@ class Reader {
         return id;
     }
     Bytes Blob(std::size_t limit) {
-        const auto size = U32();
-        if (size > limit) Bad("field size");
-        Need(size);
-        Bytes result(size);
+        Bytes result(BlobSize(limit));
         Take(result);
         return result;
+    }
+    void SkipBlob(std::size_t limit) {
+        const auto size = BlobSize(limit);
+        if (input_ && !input_->seekg(static_cast<std::streamoff>(at_ + size), std::ios::beg)) Bad("truncated field");
+        at_ += size;
     }
     std::string String(std::size_t limit) { const auto bytes = Blob(limit); return {bytes.begin(), bytes.end()}; }
     MigrationRecord Record() {
@@ -139,15 +151,21 @@ class Reader {
         record.user = String(63U); record.statement = String(kMaxStatement);
         ValidateRecord(record); return record;
     }
-    void End() const {
+    void End(bool verify_checksum = true) const {
         if (at_ != end_) Bad("trailing bytes");
-        if (!input_) return;
+        if (!input_ || !verify_checksum) return;
         std::array<std::uint8_t, kChecksumBytes> checksum{};
         ReadExact(*input_, checksum);
         if (LittleEndian<std::uint32_t>(checksum) != crc_) Bad("checksum");
         if (input_->peek() != std::char_traits<char>::eof() || input_->bad()) Bad("journal changed while reading");
     }
   private:
+    std::size_t BlobSize(std::size_t limit) {
+        const auto size = U32();
+        if (size > limit) Bad("field size");
+        Need(size);
+        return size;
+    }
     void Need(std::size_t size) const { if (size > end_ - at_) Bad("truncated field"); }
     void Take(std::span<std::uint8_t> output) {
         if (output.empty()) return;
@@ -179,41 +197,6 @@ Bytes Header(const std::array<std::uint8_t, 4>& magic, std::uint16_t version = 1
 void Finish(Bytes& bytes, std::size_t limit) {
     if (bytes.size() > limit - 4U) Bad("file size");
     WriteLe32(bytes, Crc32(bytes));
-}
-
-std::optional<std::uintmax_t> RegularFileSize(const std::filesystem::path& path) {
-    std::error_code error;
-    const auto status = std::filesystem::symlink_status(path, error);
-    if (error == std::errc::no_such_file_or_directory || (!error && status.type() == std::filesystem::file_type::not_found))
-        return std::nullopt;
-    if (error) throw std::filesystem::filesystem_error("cannot inspect migration metadata", path, error);
-    if (status.type() != std::filesystem::file_type::regular) Bad("participant is not a regular file: " + path.string());
-    return std::filesystem::file_size(path);
-}
-
-std::optional<Bytes> ReadBytes(const std::filesystem::path& path, std::size_t limit) {
-    const auto size = RegularFileSize(path);
-    if (!size) return std::nullopt;
-    if (*size > limit) Bad("participant size: " + path.string());
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot read " + path.string());
-    Bytes bytes(static_cast<std::size_t>(*size));
-    if (*size != 0U) input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(*size));
-    if (!input || input.peek() != std::char_traits<char>::eof()) Bad("participant changed while reading: " + path.string());
-    if (input.bad()) throw std::runtime_error("cannot read " + path.string());
-    return bytes;
-}
-
-void SafePath(const std::filesystem::path& root, const std::string& relative) {
-    auto path = root;
-    for (const auto& part : std::filesystem::path(relative)) {
-        path /= part;
-        std::error_code error;
-        const auto status = std::filesystem::symlink_status(path, error);
-        if (error && error != std::errc::no_such_file_or_directory)
-            throw std::filesystem::filesystem_error("cannot inspect migration path", path, error);
-        if (status.type() == std::filesystem::file_type::symlink) Bad("symlink participant: " + path.string());
-    }
 }
 
 void ValidateImage(const MigrationJournal& journal, const std::string& path, const Bytes& image) {
@@ -286,7 +269,7 @@ bool IsOperationName(const std::string& table, const std::string& name) {
 
 // A DROP TABLE or RENAME TO outside MIGRATE: one table, its directory move,
 // and at most the users file, which a recovery writes once the move happened.
-void ValidateCatalogOperation(const MigrationJournal& journal) {
+void ValidateCatalogOperationParticipants(const MigrationJournal& journal) {
     if (Zero(journal.data_dir_id)) Bad("zero data-directory identity");
     if (journal.directory_action != MigrationDirectoryAction::kDrop &&
         journal.directory_action != MigrationDirectoryAction::kRename) Bad("catalog operation directory action");
@@ -298,10 +281,7 @@ void ValidateCatalogOperation(const MigrationJournal& journal) {
     if (journal.files.size() > 1U) Bad("participant count");
     for (const auto& file : journal.files) {
         if (file.path != kUsersFileName) Bad("unrelated operation participant");
-        if (!file.before || file.before->size() > kMaxCatalogOperationImageBytes || file.after.size() > kMaxCatalogOperationImageBytes)
-            Bad("users participant images");
-        ValidateImage(journal, file.path, *file.before);
-        ValidateImage(journal, file.path, file.after);
+        if (!file.before) Bad("users participant before-image");
     }
 }
 
@@ -433,9 +413,9 @@ void ValidateUnit(const MigrationJournal& journal, const std::vector<cql::Statem
         required->insert(manifest_path);
 }
 
-std::vector<cql::Statement> ValidateStructure(const MigrationJournal& journal) {
+std::vector<cql::Statement> ValidateParticipants(const MigrationJournal& journal) {
     if (journal.catalog_operation) {
-        ValidateCatalogOperation(journal);
+        ValidateCatalogOperationParticipants(journal);
         return {};
     }
     if (Zero(journal.data_dir_id)) Bad("zero data-directory identity");
@@ -470,16 +450,13 @@ std::vector<cql::Statement> ValidateStructure(const MigrationJournal& journal) {
                          journal.operation_name.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
             Bad("operation name");
     }
-    if (journal.files.empty() || journal.files.size() > kMaxFiles || journal.files.back().path != kMigrationsFileName)
+    if (journal.files.empty() || journal.files.size() > kMaxMigrationParticipants || journal.files.back().path != kMigrationsFileName)
         Bad("participant count or ledger order");
     std::set<std::string> paths;
     for (std::size_t i = 0; i < journal.files.size(); ++i) {
         const auto& file = journal.files[i];
-        if (!paths.insert(file.path).second || file.after.size() > kMaxMigrationRecordsBytes ||
-            (file.before && file.before->size() > kMaxMigrationRecordsBytes)) Bad("duplicate or oversized participant");
+        if (!paths.insert(file.path).second) Bad("duplicate participant");
         if (file.path == kDataDirManifestFileName && i != 0U) Bad("version floor must precede directory publication");
-        if (file.before) ValidateImage(journal, file.path, *file.before);
-        ValidateImage(journal, file.path, file.after);
     }
     const std::string manifest_path = "tables/" + journal.table + "/" + std::string(kStoreManifestFileName);
     const std::string slots_path = "tables/" + journal.table + "/" + std::string(kFeedSlotsFileName);
@@ -495,11 +472,28 @@ std::vector<cql::Statement> ValidateStructure(const MigrationJournal& journal) {
         if (created_file && file.before) Bad("new table has a before-image");
         if (!newly_created && !file.before) Bad("existing participant has no before-image");
     }
+    return steps;
+}
+
+void ValidateImages(const MigrationJournal& journal) {
+    for (const auto& file : journal.files) {
+        const auto limit = MigrationParticipantLimit(file.path);
+        if (file.after.size() > limit || (file.before && file.before->size() > limit))
+            Bad("participant " + file.path + " exceeds " + std::to_string(limit) + " bytes");
+        if (file.before) ValidateImage(journal, file.path, *file.before);
+        ValidateImage(journal, file.path, file.after);
+    }
+    if (journal.catalog_operation) return;
     const auto& ledger = journal.files.back();
     const auto before = ledger.before ? DecodeMigrationRecords(*ledger.before, journal.data_dir_id) : std::vector<MigrationRecord>{};
     const auto after = DecodeMigrationRecords(ledger.after, journal.data_dir_id);
     if (after.size() != before.size() + 1U || !std::equal(before.begin(), before.end(), after.begin()) || after.back() != journal.record)
         Bad("ledger is not the exact next append");
+}
+
+std::vector<cql::Statement> ValidateStructure(const MigrationJournal& journal) {
+    auto steps = ValidateParticipants(journal);
+    ValidateImages(journal);
     return steps;
 }
 
@@ -507,7 +501,7 @@ StoreManifest CheckDirectory(const std::filesystem::path& path, const StoreId& i
     std::error_code error;
     const auto status = std::filesystem::symlink_status(path, error);
     if (error || status.type() != std::filesystem::file_type::directory) Bad("missing or invalid table directory: " + path.string());
-    const auto image = ReadBytes(path / kStoreManifestFileName, kStoreManifestMaxSize);
+    const auto image = ReadOptionalRegularFile(path / kStoreManifestFileName, kStoreManifestMaxSize, "migration table manifest");
     if (!image) Bad("directory table manifest: " + path.string());
     auto manifest = ParseStoreManifest(*image);
     if (manifest.store_id != id || manifest.commit_owner != scope) Bad("directory table identity or owner: " + path.string());
@@ -560,10 +554,21 @@ std::vector<MigrationRecord> DecodeMigrationRecords(const Bytes& bytes, const St
     reader.End(); return records;
 }
 
+std::size_t MigrationParticipantLimit(std::string_view path) noexcept {
+    if (path == kUsersFileName) return kMaxUsersFileBytes;
+    if (path == kDataDirManifestFileName) return kDataDirManifestMaxSize;
+    if (const auto slash = path.find_last_of('/'); slash != std::string_view::npos)
+        path.remove_prefix(slash + 1U);
+    if (path == kStoreManifestFileName) return kStoreManifestMaxSize;
+    if (path == kFeedSlotsFileName) return kMaxFeedSlotRecordsBytes;
+    if (path == kChunkIndexFileName) return kEmptyIndexInventoryBytes;
+    return kMaxMigrationRecordsBytes;
+}
+
 std::vector<MigrationRecord> ReadMigrationRecords(const std::filesystem::path& root) {
-    const auto bytes = ReadBytes(root / kMigrationsFileName, kMaxMigrationRecordsBytes);
+    const auto bytes = ReadOptionalRegularFile(root / kMigrationsFileName, kMaxMigrationRecordsBytes, "migration ledger");
     if (!bytes) return {};
-    SafePath(root, std::string(kDataDirManifestFileName));
+    RequireNoPathLinks(root, std::string(kDataDirManifestFileName));
     const auto manifest = ReadDataDirManifest(root);
     if (!manifest || (manifest->features.incompat & kFeatureMigrations) == 0U) Bad("ledger without migration feature");
     return DecodeMigrationRecords(*bytes, manifest->data_dir_id);
@@ -611,7 +616,10 @@ void EmitJournal(const MigrationJournal& journal, const AtomicFileSink& sink) {
     sink(bytes);
 }
 
-MigrationJournal ReadJournal(Reader& reader, bool catalog_operation) {
+// Admit the whole participant layout before loading any image. A streamed
+// reader seeks over the images in the first pass. Its second pass checks
+// that the same layout is still present and verifies the checksum and EOF.
+MigrationJournal ReadJournal(Reader& reader, bool catalog_operation, const MigrationJournal* admitted = nullptr) {
     MigrationJournal journal;
     journal.catalog_operation = catalog_operation;
     journal.data_dir_id = reader.Id();
@@ -620,19 +628,37 @@ MigrationJournal ReadJournal(Reader& reader, bool catalog_operation) {
     journal.table = reader.String(kMaxTableNameLength); journal.table_id = reader.Id();
     journal.operation_name = reader.String(kMaxTableNameLength + kDropNameSuffixBytes);
     const auto count = reader.U32();
-    if (catalog_operation ? count > 1U : count == 0U || count > kMaxFiles) Bad("participant count");
-    const auto image_limit = catalog_operation ? kMaxCatalogOperationImageBytes : kMaxMigrationRecordsBytes;
+    if (catalog_operation ? count > 1U : count == 0U || count > kMaxMigrationParticipants) Bad("participant count");
+    if (admitted && (catalog_operation != admitted->catalog_operation || journal.data_dir_id != admitted->data_dir_id ||
+        journal.record != admitted->record || journal.directory_action != admitted->directory_action ||
+        journal.table != admitted->table || journal.table_id != admitted->table_id ||
+        journal.operation_name != admitted->operation_name || count != admitted->files.size()))
+        Bad("journal changed while reading");
+    journal.files.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         MigrationFileChange file;
         file.path = reader.String(128U);
-        if (catalog_operation && file.path != kUsersFileName) Bad("unrelated operation participant");
         const auto present = reader.Byte();
         if (present > 1U || (catalog_operation && present == 0U)) Bad("before-image presence");
-        if (present != 0U) file.before = reader.Blob(image_limit);
-        file.after = reader.Blob(image_limit);
+        if (admitted && (file.path != admitted->files[i].path || (present != 0U) != admitted->files[i].before.has_value()))
+            Bad("journal changed while reading");
+        const auto limit = MigrationParticipantLimit(file.path);
+        if (admitted) {
+            if (present != 0U) file.before = reader.Blob(limit);
+            file.after = reader.Blob(limit);
+        } else {
+            if (present != 0U) {
+                file.before.emplace();
+                reader.SkipBlob(limit);
+            }
+            reader.SkipBlob(limit);
+        }
         journal.files.push_back(std::move(file));
     }
-    reader.End(); ValidateStructure(journal); return journal;
+    reader.End(admitted != nullptr);
+    if (admitted) ValidateImages(journal);
+    else (void)ValidateParticipants(journal);
+    return journal;
 }
 
 }  // namespace
@@ -647,23 +673,34 @@ Bytes EncodeMigrationJournal(const MigrationJournal& journal) {
 MigrationJournal DecodeMigrationJournal(const Bytes& bytes) {
     const bool catalog_operation = bytes.size() >= 6U && ReadLe16(bytes, 4U) == kCatalogOperationJournalVersion;
     Reader reader(bytes, kJournalMagic, JournalLimit(catalog_operation), catalog_operation ? kCatalogOperationJournalVersion : 1U);
-    return ReadJournal(reader, catalog_operation);
+    const auto admitted = ReadJournal(reader, catalog_operation);
+    reader.RewindMemory();
+    return ReadJournal(reader, catalog_operation, &admitted);
 }
 
 std::optional<MigrationJournal> ReadMigrationJournal(const std::filesystem::path& root) {
     const auto path = root / kMigrationPendingFileName;
-    const auto size = RegularFileSize(path);
-    if (!size) return std::nullopt;
-    if (*size < kHeaderBytes + kChecksumBytes) Bad("journal size");
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot read " + path.string());
+    std::optional<SharedFileInput> input;
+    try {
+        input.emplace(path);
+    } catch (const std::system_error& error) {
+        if (error.code() == std::errc::no_such_file_or_directory) return std::nullopt;
+        throw;
+    }
+    const auto size = input->Size();
+    if (size < kHeaderBytes + kChecksumBytes) Bad("journal size");
     std::array<std::uint8_t, kHeaderBytes> header{};
-    ReadExact(input, header);
+    ReadExact(*input, header);
     const bool catalog_operation = LittleEndian<std::uint16_t>(std::span(header).subspan(4U, 2U)) == kCatalogOperationJournalVersion;
     CheckHeader(header, kJournalMagic, catalog_operation ? kCatalogOperationJournalVersion : 1U);
-    if (*size > JournalLimit(catalog_operation)) Bad("journal size");
-    Reader reader(input, static_cast<std::size_t>(*size), header);
-    return ReadJournal(reader, catalog_operation);
+    if (size > JournalLimit(catalog_operation)) Bad("journal size");
+    Reader layout(*input, static_cast<std::size_t>(size), header);
+    const auto admitted = ReadJournal(layout, catalog_operation);
+    if (!input->seekg(0, std::ios::beg)) Bad("journal changed while reading");
+    ReadExact(*input, header);
+    CheckHeader(header, kJournalMagic, catalog_operation ? kCatalogOperationJournalVersion : 1U);
+    Reader reader(*input, static_cast<std::size_t>(size), header);
+    return ReadJournal(reader, catalog_operation, &admitted);
 }
 
 void WriteMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal, bool* published) {
@@ -684,7 +721,8 @@ namespace {
 bool SourceHoldsTable(const std::filesystem::path& root, const MigrationJournal& journal) {
     const auto source = root / "tables" / journal.table;
     if (!Present(source)) return false;
-    const auto image = ReadBytes(source / kStoreManifestFileName, kStoreManifestMaxSize);
+    RequireNoPathLinks(root, std::filesystem::path("tables") / journal.table / kStoreManifestFileName);
+    const auto image = ReadOptionalRegularFile(source / kStoreManifestFileName, kStoreManifestMaxSize, "migration table manifest");
     return image && ParseStoreManifest(*image).store_id == journal.table_id;
 }
 
@@ -695,20 +733,20 @@ std::string CatalogOperationTarget(const MigrationJournal& journal) {
 }
 
 void ValidateCatalogOperationJournal(const std::filesystem::path& root, const MigrationJournal& journal) {
-    SafePath(root, std::string(kDataDirManifestFileName));
+    RequireNoPathLinks(root, std::string(kDataDirManifestFileName));
     const auto manifest = ReadDataDirManifest(root);
     if (!manifest || manifest->data_dir_id != journal.data_dir_id) Bad("source data-directory identity");
     RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
     if (Present(root / kUsersFileName) && journal.files.empty()) Bad("catalog operation users participant is missing");
     for (const auto& file : journal.files) {
-        SafePath(root, file.path);
-        const auto current = ReadBytes(root / file.path, kMaxCatalogOperationImageBytes);
+        RequireNoPathLinks(root, file.path);
+        const auto current = ReadOptionalRegularFile(root / file.path, kMaxCatalogOperationImageBytes, "migration participant");
         if (current != file.before && (!current || *current != file.after)) Bad("participant differs from before and after: " + file.path);
     }
     const auto source = "tables/" + journal.table;
     const auto target = CatalogOperationTarget(journal);
-    SafePath(root, source);
-    SafePath(root, target);
+    RequireNoPathLinks(root, source);
+    RequireNoPathLinks(root, target);
     const bool at_source = SourceHoldsTable(root, journal);
     if (at_source == Present(root / target)) Bad("ambiguous directory operation");
     CheckDirectory(root / (at_source ? source : target), journal.table_id, manifest->commit_owner);
@@ -725,7 +763,7 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
         ValidateCatalogOperationJournal(root, journal);
         return;
     }
-    SafePath(root, std::string(kDataDirManifestFileName));
+    RequireNoPathLinks(root, std::string(kDataDirManifestFileName));
     const auto manifest = ReadDataDirManifest(root);
     if (!manifest || manifest->data_dir_id != journal.data_dir_id ||
         (manifest->features.incompat & kFeatureMigrations) == 0U) Bad("source data-directory identity or feature");
@@ -748,7 +786,7 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
     bool has_manifest = false;
     bool has_slots = false;
     for (const auto& file : journal.files) {
-        SafePath(root, file.path);
+        RequireNoPathLinks(root, file.path);
         const bool is_manifest = file.path == manifest_path;
         has_manifest |= is_manifest;
         const auto validate_scope = [&](const Bytes& bytes) {
@@ -761,7 +799,7 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
         validate_scope(file.after);
         if (file.path == slots_path) {
             has_slots = true;
-            SafePath(root, manifest_path);
+            RequireNoPathLinks(root, manifest_path);
             const auto table = ReadStoreManifest(root / table_path);
             if (!table || table->store_id != journal.table_id) Bad("slot participant table identity");
             const auto manifest_file = std::find_if(journal.files.begin(), journal.files.end(),
@@ -783,25 +821,26 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
                 check_slots(file.after, ParseStoreManifest(manifest_file->after));
             }
         }
-        const auto current = ReadBytes(root / file.path, kMaxMigrationRecordsBytes);
+        const auto current = ReadOptionalRegularFile(root / file.path, MigrationParticipantLimit(file.path),
+            "migration participant");
         if (current != file.before && (!current || *current != file.after)) Bad("participant differs from before and after: " + file.path);
         if (!current && journal.directory_action == MigrationDirectoryAction::kCreate &&
             (is_manifest || file.path == table_path + "/" + std::string(kChunkIndexFileName))) {
             const auto staged = ".chunkdb.staging/" + journal.operation_name + "/" + std::filesystem::path(file.path).filename().string();
-            SafePath(root, staged);
-            if (ReadBytes(root / staged, kMaxMigrationRecordsBytes) != std::optional<Bytes>(file.after))
+            RequireNoPathLinks(root, staged);
+            if (ReadOptionalRegularFile(root / staged, MigrationParticipantLimit(file.path), "staged migration participant") != std::optional<Bytes>(file.after))
                 Bad("staged table participant differs from prepared image");
         }
     }
     std::optional<StoreManifest> table;
     if (!journal.table.empty()) {
-        SafePath(root, table_path);
+        RequireNoPathLinks(root, table_path);
         if (journal.directory_action == MigrationDirectoryAction::kNone) {
             table = CheckDirectory(root / table_path, journal.table_id, manifest->commit_owner);
         } else {
             const auto operation = std::string(journal.directory_action == MigrationDirectoryAction::kCreate ?
                                                ".chunkdb.staging/" : ".chunkdb.dropped/") + journal.operation_name;
-            SafePath(root, operation);
+            RequireNoPathLinks(root, operation);
             const bool table_present = Present(root / table_path);
             const bool operation_present = Present(root / operation);
             if (table_present == operation_present) Bad("ambiguous directory operation");
@@ -821,14 +860,14 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
         }))) Bad("migration step needs a table");
     std::optional<FeedSlotRecords> slots;
     if (!has_slots && slot_steps) {
-        SafePath(root, slots_path);
-        const auto image = ReadBytes(root / slots_path, kMaxMigrationRecordsBytes);
+        RequireNoPathLinks(root, slots_path);
+        const auto image = ReadOptionalRegularFile(root / slots_path, kMaxFeedSlotRecordsBytes, "migration slots");
         if (image) slots = ParseFeedSlotRecords(*image, journal.table_id, table->geometry.dims);
     }
     for (const auto& step : steps) {
         if (const auto* drop = std::get_if<cql::DropTable>(&step)) {
             const auto target = "tables/" + drop->table;
-            SafePath(root, target);
+            RequireNoPathLinks(root, target);
             if (Present(root / target)) Bad("conditional drop no-op table is present");
         } else if (const auto* alter = std::get_if<cql::AlterTable>(&step); alter && !has_manifest) {
             const auto exists = [&](std::string_view name, bool chunks) {

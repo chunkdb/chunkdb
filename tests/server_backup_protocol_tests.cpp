@@ -8,10 +8,12 @@
 #include "server_slots_test_utils.hpp"
 #include "backup.hpp"
 #include "backup_metadata_test_access.hpp"
+#include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "verify.hpp"
 #include "slot_watch.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -550,6 +552,87 @@ void TargetPolicy(bool tls) {
     const auto error = disabled.Execute(session, Backup("disabled"));
     assert(error.starts_with("-ERR INVALID_ARGUMENT") && error.find("--backup-dir") != std::string::npos);
 }
+
+void DiskFullDuringBackupAndRestore() {
+    struct DiskFullLog {
+        const LogLevel previous = GetLogLevel();
+        std::atomic<bool> replacement_paths{false};
+        std::atomic<bool> restore_path{false};
+        DiskFullLog() {
+            SetLogLevel(LogLevel::kError);
+            SetLogSinkForTests([this](const std::string& line) {
+                constexpr std::string_view manifest = "table.manifest";
+                const auto first_manifest = line.find(manifest);
+                if (line.find("backup ran out of space") != std::string::npos &&
+                    line.find(kBackupStagingName) != std::string::npos &&
+                    line.find("table.manifest.tmp.") != std::string::npos &&
+                    first_manifest != std::string::npos &&
+                    line.find(manifest, first_manifest + manifest.size()) != std::string::npos)
+                    replacement_paths.store(true, std::memory_order_release);
+                if (line.find("table restore failed") != std::string::npos &&
+                    line.find(".chunkdb.staging") != std::string::npos &&
+                    line.find("backup copy write failed") != std::string::npos)
+                    restore_path.store(true, std::memory_order_release);
+            });
+        }
+        ~DiskFullLog() { ResetLogSinkForTests(); SetLogLevel(previous); }
+    } log;
+    test::ScopedTempDir destinations("chunkdb-backup-disk-full");
+    Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, destinations.path());
+    auto client = harness.Connect();
+    client->Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    (void)client->Command("SET BLOCK 0 0 IN t n = 7");
+    struct FullAtBoundary final : BackupTestHook {
+        Point boundary;
+        const char* failpoint;
+        const std::filesystem::path destination;
+        std::optional<txn_test::ScopedEnv> full;
+        std::atomic<bool> armed{false};
+        FullAtBoundary(Point boundary, const char* failpoint, const std::filesystem::path& destination)
+            : boundary(boundary), failpoint(failpoint), destination(destination) {}
+        void Run(Point point, std::string_view, std::uint64_t) override {
+            if (point != boundary || full.has_value()) return;
+            assert(LoadFile(destination / kBackupIncompleteName) ==
+                (std::vector<std::uint8_t>{'C', 'K', 'B', 'I'}));
+            full.emplace(failpoint, "1");
+            armed.store(true, std::memory_order_release);
+        }
+    };
+    using Point = BackupTestHook::Point;
+    struct Failure {
+        const char* name;
+        const char* failpoint;
+        Point boundary;
+    };
+    for (const auto& [name, failpoint, boundary] : {
+             Failure{"write-full", "CHUNKDB_FAILPOINT_BACKUP_WRITE_DISK_FULL_ONCE", Point::kBeforeCopyCreate},
+             Failure{"sync-full", "CHUNKDB_FAILPOINT_OWNER_FILE_SYNC_DISK_FULL_ONCE", Point::kBeforeCopyCreate},
+             Failure{"replace-full", "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE", Point::kAfterFlush}}) {
+        const auto destination = destinations.path() / name;
+        FullAtBoundary failure(boundary, failpoint, destination);
+        harness.catalog->SetBackupHookForTests(&failure);
+        const auto error = client->Command(Backup(name));
+        harness.catalog->SetBackupHookForTests(nullptr);
+        Error(error, "DISK_FULL");
+        assert(error.value.find("reason=disk_full") != std::string::npos);
+        assert(failure.armed.load(std::memory_order_acquire));
+        assert(LoadFile(destination / kBackupIncompleteName) ==
+            (std::vector<std::uint8_t>{'C', 'K', 'B', 'I'}));
+        assert(!std::filesystem::exists(destination / kBackupMarkerName));
+    }
+    assert(log.replacement_paths.load(std::memory_order_acquire));
+    assert(client->Command(Backup("complete")).type == '%');
+    {
+        txn_test::ScopedEnv full("CHUNKDB_FAILPOINT_BACKUP_WRITE_DISK_FULL_ONCE", "1");
+        const auto error = client->Command("RESTORE TABLE t FROM 'complete' AS recovered");
+        Error(error, "DISK_FULL");
+        assert(error.value.find("reason=disk_full") != std::string::npos);
+        assert(!harness.catalog->Find("recovered"));
+        assert(log.restore_path.load(std::memory_order_acquire));
+    }
+    assert(client->Command("RESTORE TABLE t FROM 'complete' AS recovered").type == '%');
+    assert(Number(client->Command("GET BLOCK 0 0 FROM recovered").items.at(0)) == 7U);
+}
 // DROP TABLE sent while a backup lists and pins its tables waits for it: the
 // backup holds the table, and the drop then removes it.
 void DropDuringListingAndPin(bool tls) {
@@ -879,4 +962,5 @@ int main() {
 #endif
         std::cout << (tls ? "TLS" : "plain") << " backup protocol groups passed\n";
     }
+    DiskFullDuringBackupAndRestore();
 }
