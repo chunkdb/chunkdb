@@ -426,6 +426,31 @@ void ConditionalWalRepairIsDefinite() {
     assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
 }
 
+void FencedReadAndRecoveryKeepUnrelatedBatch() {
+    Fixture f;
+    f.config.max_loaded_chunks = 3U;
+    f.config.default_options.wal_group_commit_updates = 8U;
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4 CHUNK COLUMNS (owner u8 DEFAULT 0)") == "+OK\r\n");
+    // This dirty chunk is colder than the clean eviction candidate.
+    Expect(f.Run("SET BLOCK 4 0 IN t n=2"), ":");
+    assert(f.Run("GET CHUNK 12 0 FROM t") == "_\r\n");
+    const auto write = f.Run("SET BLOCK 0 0 IN t n=1");
+    Expect(write, ":");
+    const auto version = write.substr(1U, write.size() - 3U);
+    {
+        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_WAL_BOUNDARY_FSYNC_EIO_ONCE", "1");
+        Expect(f.Run("SET CHUNK 0 0 IN t META owner = 7 IF VERSION " + version), "-ERR INTERNAL ");
+    }
+    const auto table = f.catalog->Require("t");
+    const auto before = table->Acquire()->store().RuntimeStats().evictions;
+    assert(f.Run("GET CHUNK 8 0 FROM t") == "_\r\n");
+    assert(table->Acquire()->store().RuntimeStats().evictions > before);
+    assert(f.Run("GET BLOCK 4 0 FROM t") == "*1\r\n:2\r\n");
+    assert(f.Run("RECOVER TABLE t") == "+OK\r\n");
+    assert(f.Run("GET BLOCK 4 0 FROM t") == "*1\r\n:2\r\n");
+}
+
 // Past the server-wide history total, a write that must keep a state ends
 // the oldest transactions of its own table; another table's transactions
 // keep their snapshots.
@@ -778,6 +803,7 @@ int main() {
         WriteWithFailedBoundaryIsUnapplied(transaction, BoundaryFault::kSync);
     }
     ConditionalWalRepairIsDefinite();
+    FencedReadAndRecoveryKeepUnrelatedBatch();
     TxnHistoryTotal();
     FeedTotal();
     DiskFloor();

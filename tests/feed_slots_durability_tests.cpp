@@ -431,6 +431,52 @@ void PassCoversPausedBoundary() {
     FeedSlotTestAccess::SetHook(*table, nullptr);
 }
 
+void PassWaitsForFailedBoundarySync() {
+    for (const bool slot_pass : {false, true}) {
+        ScopedTempDir directory("chunkdb-failed-boundary-overlap");
+        TableCatalog catalog(Configuration(directory.path()));
+        (void)CreateDefault(catalog);
+        auto table = catalog.Require("default");
+        const auto start = table->CreateFeedSlot("consumer").position;
+        const auto records = TablePath(directory.path()) / kFeedSlotsFileName;
+        const auto before = LoadFile(records);
+        SetBlocks(*table, {{0, 0}}, 1U);
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        SyncPause pause(FeedSlotTestHook::Point::kBeforeSync);
+        if (slot_pass) FeedSlotTestAccess::SetHook(*table, &pause);
+        else store.ArmBarrierBeforeDrainPauseForTests();
+        auto pass = std::async(std::launch::async, [&] {
+            return txn_test::Throws([&] {
+                if (slot_pass) FeedSlotTestAccess::Sync(*table);
+                else store.WalBarrier();
+            });
+        });
+        if (slot_pass) (void)pause.Wait();
+        else assert(store.WaitForBarrierBeforeDrainForTests());
+
+        store.ArmWalBoundarySyncPauseForTests(/*after_failure=*/true);
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BOUNDARY_FSYNC_EIO_ONCE", "1");
+        auto boundary = std::async(std::launch::async, [&] {
+            const auto state = store.ReadChunkState(0, 0);
+            auto payload = state.payload;
+            payload[0] ^= 1U;
+            return txn_test::Throws([&] {
+                (void)store.CasChunkStateBytes(0, 0, state.version, payload, state.presence_bitmap);
+            });
+        });
+        assert(store.WaitForWalBoundarySyncPauseForTests());
+        if (slot_pass) pause.Release();
+        else store.ResumeBarrierBeforeDrainForTests();
+        const bool waited = store.WaitForWalBoundarySyncWaiterForTests();
+        store.ResumeWalBoundarySyncForTests();
+        assert(waited && boundary.get() && pass.get());
+        FeedSlotTestAccess::SetHook(*table, nullptr);
+        assert(LoadFile(records) == before);
+        assert(table->ListFeedSlots().front().durable_watermark == start.revision);
+    }
+}
+
 // A pass syncs what it drained without the publish lock, so a write and the
 // checkpoint it triggers finish while the pass still waits for its syncs. That
 // checkpoint is strict: the archive it publishes is synced, and the frontier
@@ -749,6 +795,7 @@ int main() {
     SlowSlotWorkerWarnsAfterRetention();
     LaterPassSyncsNewWal();
     PassCoversPausedBoundary();
+    PassWaitsForFailedBoundarySync();
     CheckpointDoesNotWaitForPassSyncs();
     AmbiguousAcknowledgementPreservesArchives();
     ArchiveAfterFailedDirectoryPreparationSyncsParent();

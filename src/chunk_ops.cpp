@@ -173,6 +173,10 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // the WAL whether the committed marker or its later unlink survives.
         commit_record_durable = PublishConditionalCommitIntent(
             rollback_intent_path, committed_wal_size);
+        if (!commit_record_durable && durability_poisoned_.load(std::memory_order_acquire)) {
+            // Recovery may still find the rollback form of this intent.
+            chunk->wal_repair_failed = true;
+        }
     } catch (const std::exception& error) {
         // CKRB still owns the prior boundary, so fully roll back memory and
         // the WAL tail. If local repair cannot finish, startup repeats the
@@ -287,6 +291,8 @@ bool ChunkStore::ApplyFullChunkStateLocked(
                 SyncDirectoryPath(rollback_intent_path.parent_path());
                 commit_record_durable = true;
             } catch (const std::exception& completion_error) {
+                chunk->wal_repair_failed = true;
+                durability_poisoned_.store(true, std::memory_order_release);
                 const std::string reason =
                     "visible commit intent could not be made durable after "
                     "cleanup failure on chunk (" +

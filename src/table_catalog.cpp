@@ -982,7 +982,7 @@ const char* Table::FenceReason() const {
 
 const char* Table::StoreFenceReason(const ChunkStore& store) {
     if (store.durability_poisoned_.load(std::memory_order_acquire)) return kFenceDurability;
-    if (store.snapshot_generation_mapping_ && store.snapshot_generation_mapping_->IsFailed()) return kFenceSnapshot;
+    if (store.SnapshotGenerationFailed()) return kFenceSnapshot;
     return nullptr;
 }
 

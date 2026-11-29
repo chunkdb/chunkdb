@@ -735,12 +735,13 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     try {
         EnsureDirectoryPathExists(intent_dir, /*durable_sync=*/true);
         AtomicWrite(intent_path, rollback_record, /*fsync_file=*/true, /*fsync_directory=*/true, &intent_visible);
-    } catch (...) {
+    } catch (const std::exception&) {
         bool cleaned = true;
         if (intent_visible) {
             // Published but not synced: no WAL changed yet, so the intent
             // just has to go, durably, before any of them takes a write.
             try {
+                ThrowIfDurabilityPoisoned();
                 std::error_code remove_ec;
                 if (!std::filesystem::remove(intent_path, remove_ec) || remove_ec) {
                     throw std::runtime_error("failed to remove " + intent_path.string());
@@ -751,6 +752,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 for (const auto& change : changes) {
                     change.target->chunk->wal_repair_failed = true;
                 }
+                durability_poisoned_.store(true, std::memory_order_release);
                 PoisonDurability(
                     "a transaction intent was published but neither synced nor removed: " +
                     std::string(cleanup_error.what()));

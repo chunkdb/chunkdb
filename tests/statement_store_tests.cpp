@@ -13,6 +13,7 @@
 #include <cassert>
 #include <chrono>
 #include <exception>
+#include <fstream>
 #include <future>
 #include <thread>
 
@@ -249,6 +250,72 @@ void RollbackIntentCleanupFailureRejectsWaitingWriter() {
     assert(!std::filesystem::exists(intent));
     assert(recovered.GetBlockBits(0, 0) == "1000");
     assert(!recovered.BlockExists(1, 0));
+}
+
+void BarrierFailureRejectsWaitingRelaxedWriter() {
+    test::ScopedTempDir dir("chunkdb-fenced-barrier-writer");
+    auto config = Config(dir.path(), DurabilityMode::kRelaxed);
+    config.wal_group_commit_updates = 8U;
+    ChunkStore store(config);
+    store.SetBlockBits(0, 0, "1000");
+    auto snapshot = store.BeginTxnSnapshot(30s);
+    auto next = store.ReadChunkStateAt(*snapshot, 0, 0);
+    next.payload[0] = 2U;
+    assert(store.CommitTransaction(*snapshot, {}, {{{0, 0}, std::move(next)}}) != 0U);
+    store.SetBlockBits(1, 0, "0010");
+    assert(store.OpenWalStreamCountForTests() == 0U);
+    const auto resident = FeatureActivationTestAccess::Resident(store);
+    store.ArmWalOpenPauseForTests({0, 0});
+    txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
+    auto barrier = std::async(std::launch::async, [&] {
+        try { store.WalBarrier(); }
+        catch (const WriteOutcomeUnknownError& error) { return error.stage() == "barrier_sync"; }
+        return false;
+    });
+    assert(store.WaitForWalOpenPauseForTests());
+    auto writer = std::async(std::launch::async, [&] {
+        try { store.SetBlockBits(2, 0, "0001"); }
+        catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).starts_with("store is fail-closed");
+        }
+        return false;
+    });
+    StatementChunkLockTestAccess::WaitWriter(resident->mutex);
+    store.ResumeWalOpenForTests();
+    assert(barrier.get());
+    assert(writer.get());
+    assert(store.GetBlockBits(1, 0) == "0010");
+    assert(!store.BlockExists(2, 0));
+}
+
+void InvalidLiveIntentFencesItsChunk() {
+    for (const bool oversized : {false, true}) {
+        test::ScopedTempDir dir("chunkdb-invalid-live-intent");
+        ChunkStore store(Config(dir.path(), DurabilityMode::kFsyncWal));
+        store.SetBlockBits(0, 0, "1000");
+        auto next = store.ReadChunkState(0, 0);
+        const auto version = next.version;
+        next.payload[0] = 2U;
+        const auto wal = ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+        const auto intent = ConditionalIntentPathForWal(store.data_dir(), wal);
+        std::filesystem::create_directories(intent.parent_path());
+        if (oversized) {
+            std::ofstream(intent, std::ios::binary).close();
+            std::filesystem::resize_file(intent, 1U << 20U);
+        } else {
+            assert(std::filesystem::create_directory(intent));
+        }
+        bool rejected = false;
+        try { (void)store.WriteChunkState(0, 0, std::move(next), version); }
+        catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).starts_with(oversized
+                ? "invalid conditional rollback intent length:" : "conditional rollback intent is not a regular file:");
+        }
+        assert(rejected);
+        assert(FeatureActivationTestAccess::Resident(store)->wal_repair_failed);
+        assert(txn_test::Throws([&] { store.WalBarrier(); }));
+        assert(store.GetBlockBits(0, 0) == "1000");
+    }
 }
 
 void UserReplacementCancellationIsNotPublished() {
@@ -813,6 +880,8 @@ int main(int argc, char** argv) {
     TransactionCancellationRollsBack();
     TransactionSyncFailureRejectsWaitingWriter();
     RollbackIntentCleanupFailureRejectsWaitingWriter();
+    BarrierFailureRejectsWaitingRelaxedWriter();
+    InvalidLiveIntentFencesItsChunk();
     UserReplacementCancellationIsNotPublished();
     CancellationInterruptsDdlAdmission();
     CancellationInterruptsCatalogAdmission();

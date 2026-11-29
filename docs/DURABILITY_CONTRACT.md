@@ -49,6 +49,7 @@ Changing a table's durability mode first flushes pending writes.
 A later checkpoint cannot discard state protected by a successful barrier.
 
 Clean shutdown attempts pending barrier work and logs failure.
+On a fenced table, orderly close, including RECOVER TABLE, attempts to append pending relaxed batches whose WALs can still accept them. It leaves unresolved WALs to recovery and does not certify durability for the fenced table.
 It does not replace receiving a successful explicit FLUSH WAL.
 After a crash, a new barrier cannot recover writes already lost.
 
@@ -76,6 +77,7 @@ If a visible transaction commit record cannot be made durable, COMMIT reports an
 Writers already waiting on any changed chunk are refused before they can append behind its rollback boundary.
 When a conditional rollback intent may survive failed publication and cleanup, the chunk rejects waiting writers before releasing its lock.
 A failed sync of an earlier WAL boundary fences the table and rejects the pending conditional write or COMMIT before it appends.
+FLUSH WAL and slot passes wait for overlapping boundary syncs to finish before reporting success or publishing a frontier.
 An APPLY retry against a fenced follower returns INTERNAL until recovery resolves the follower's state.
 
 Named migrations use a durable decision containing their metadata change and completion record.

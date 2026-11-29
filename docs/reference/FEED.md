@@ -248,7 +248,7 @@ Each chunk is `[cx, cy(, cz), version, kind, data]` with `version` equal to `rev
 Kind `form` carries the chunk's form after the commit, or null when the commit left it empty; kind `rows` carries `[blocks, chunk_row]`, each block `[x, y(, z), row]` with the row's values in column order as bulk strings in their [parameter encoding](../PROTOCOL.md#parameters), null for NULL, or null for a deleted block, and `chunk_row` the chunk columns the same way, or null when unchanged.
 A `progress` push, `[progress, epoch, revision]`, raises the follower's revision.
 The reply is `applied`, or `skipped` when the follower's revision is already at or above the push's.
-On a fenced follower, APPLY returns INTERNAL until recovery, including for pushes at revisions already visible in memory.
+On a fenced follower, including one with a failed snapshot generation publication, APPLY returns INTERNAL until recovery, even for pushes at revisions already visible in memory.
 Every chunk of a push commits at its revision, whole or not at all, and is durable when APPLY answers, in every durability mode.
 After a restart the follower's revision is its last applied commit; progress applied since is not kept.
 A commit applies whatever the follower's `--txn-max-written-chunks`; the follower's `var_max_chunk_bytes` must be at least the primary's.

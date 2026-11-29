@@ -173,6 +173,7 @@ Reads and no-op writes do not make an unwritten chunk written.
 
 Plain area reads and scan pages do not share a snapshot.
 Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one table.
+Reads on a fenced table can still load a cold chunk if the cache can make room. Eviction leaves dirty batches and unresolved WALs in memory until orderly close or recovery.
 
 ## Table stats
 

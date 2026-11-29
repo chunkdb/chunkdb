@@ -179,6 +179,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     }
     // Group commit counts mutations, whatever number of records each one
     // appended (docs/STORAGE_FORMAT.md Section 5).
+    ThrowIfDurabilityPoisoned();
     EnterStatementDecision();
     chunk->pending_wal_flush_updates += 1;
     chunk->pending_updates += 1;

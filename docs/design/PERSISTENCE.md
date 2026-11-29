@@ -37,6 +37,7 @@ The barrier drains its tracked set and sets the durability floor under the check
 A publication before the drain left its unsynced artifacts in the drained set.
 A later one sees the floor and syncs its replacement before removing or replacing a WAL.
 A conditional write or transaction that syncs its chunk's files itself leaves them in every drain until its syncs end.
+Before acknowledging a barrier or persisting a slot frontier, the pass waits for active boundary syncs and checks the table fence.
 Writes acknowledged after it started may require the next barrier.
 Sync failure is returned and retained work remains eligible for a later barrier.
 A clean shutdown also attempts the barrier work and logs failure; it is not a substitute for receiving a successful explicit barrier.

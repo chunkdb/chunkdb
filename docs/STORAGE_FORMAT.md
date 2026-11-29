@@ -607,6 +607,7 @@ Overlapping rollback decisions for one coordinate must agree on the committed cu
 It resolves conditional intents first, then transaction intents.
 
 Rollback truncates/removes each WAL to its recorded boundary; a missing or shorter nonzero prefix is damage.
+When repairing a conditional intent with a zero boundary, the writer syncs the WAL directory before clearing the intent, even when the WAL is already absent. If the chunk directory is absent, it syncs that directory's parent.
 Committed intents preserve WAL effects, including WALs subsequently checkpointed away; removal and directory sync finish recovery idempotently.
 Failure repairing an uncommitted operation fences the affected store until recovery; post-commit cleanup does not turn a committed operation into a rejected one.
 

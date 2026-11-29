@@ -1222,8 +1222,9 @@ class ChunkStore {
     void ResumeBarrierBeforeDrainForTests();
     // Pauses the next rollback boundary once it has taken its chunk's
     // artifacts out of the unsynced set, before it syncs them.
-    void ArmWalBoundarySyncPauseForTests();
+    void ArmWalBoundarySyncPauseForTests(bool after_failure = false);
     [[nodiscard]] bool WaitForWalBoundarySyncPauseForTests();
+    [[nodiscard]] bool WaitForWalBoundarySyncWaiterForTests();
     void ResumeWalBoundarySyncForTests();
     void ArmCheckpointBeforeWalRemovalPauseForTests();
     [[nodiscard]] bool WaitForCheckpointBeforeWalRemovalForTests();
@@ -1368,6 +1369,7 @@ class ChunkStore {
     [[nodiscard]] UnsyncedArtifacts TakeUnsynced();
     // Returns the number of file sync attempts, including files found by sweeps.
     [[nodiscard]] std::size_t SyncUnsynced(const UnsyncedArtifacts& drained);
+    [[nodiscard]] std::unique_lock<std::shared_mutex> LockWalBoundarySyncCompletion();
 
     class SnapshotGenerationWriteGuard {
       public:
@@ -1658,6 +1660,9 @@ class ChunkStore {
     // Serializes concurrent WalBarrier callers so each caller's guarantee
     // covers everything acknowledged before its own call began.
     mutable std::mutex wal_barrier_mutex_;
+    // Boundaries hold a shared lock until their native sync result is known.
+    // A barrier or slot pass takes it exclusively at its completion point.
+    std::shared_mutex wal_boundary_sync_mutex_;
     mutable std::mutex durability_hook_mutex_;
     std::condition_variable durability_hook_cv_;
     bool barrier_after_drain_armed_ = false;
@@ -1670,8 +1675,10 @@ class ChunkStore {
     bool barrier_before_drain_reached_ = false;
     bool barrier_before_drain_resumed_ = false;
     std::atomic<bool> wal_boundary_sync_pause_armed_{false};
+    bool wal_boundary_sync_pause_on_failure_ = false;
     bool wal_boundary_sync_pause_reached_ = false;
     bool wal_boundary_sync_pause_resumed_ = false;
+    bool wal_boundary_sync_waiter_ = false;
     bool checkpoint_before_wal_remove_armed_ = false;
     bool checkpoint_before_wal_remove_reached_ = false;
     bool checkpoint_before_wal_remove_resumed_ = false;
@@ -2017,6 +2024,7 @@ class ChunkStore {
     // inconsistent with acknowledged results.
     void PoisonDurability(std::string reason) noexcept;
     void ThrowIfDurabilityPoisoned() const;
+    [[nodiscard]] bool SnapshotGenerationFailed() const;
 
     // The conditional write path (IF VERSION, IF ABSENT, CAS and chunk
     // transformations): a durable rollback boundary before the change and a
@@ -2066,11 +2074,14 @@ class ChunkStore {
     // it; a failed preparation is not recorded.
     void EnsureImageDirectoryPrepared(const std::filesystem::path& directory);
 
+    enum class WalFlushMode { kLive, kEviction, kClose };
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool force_sync,
-        bool allow_pool = true);
+        bool allow_pool = true,
+        WalFlushMode mode = WalFlushMode::kLive);
+    static void SyncRemovedWalDirectory(const std::filesystem::path& wal_path);
     // Before a conditional write or a transaction names the WAL's size as a
     // rollback boundary: writes the chunk's batch with a sync and, unless
     // this process already made them durable (wal_boundary_durable), syncs
@@ -2118,7 +2129,7 @@ class ChunkStore {
     void PauseWalOpenForTests(const ChunkCoord& chunk);
     void PauseCacheForTests(CachePausePoint point, const ChunkCoord& chunk);
     void PauseWalDirPrepareForTests();
-    void PauseWalBoundarySyncForTests();
+    void PauseWalBoundarySyncForTests(bool failed = false);
     void NoteCheckpointPublishAttemptForTests();
     void PauseConditionalMutationForTests(
         ConditionalMutationPausePoint point);

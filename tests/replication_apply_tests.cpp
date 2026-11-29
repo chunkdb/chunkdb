@@ -803,6 +803,26 @@ void TestOutcomeUnknownResend() {
     ExpectReplayedCommit(pair, push, true);
 }
 
+void TestApplyResendOnSnapshotFence() {
+    Pair pair;
+    const auto push = TwoChunkCommit(pair);
+    const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
+    {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_SNAPSHOT_GENERATION_END_FAIL_ONCE", "1");
+        assert(pair.follower.Apply(push) == "+applied\r\n");
+    }
+    const auto fence = pair.follower.catalog->Fence("f");
+    assert(fence && fence->reason.find("snapshot") != std::string::npos);
+    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision + 1U)), "INTERNAL ");
+    {
+        const auto lease = pair.follower.catalog->Require("f")->Acquire();
+        assert(lease && lease->store().CompletedRevision() == revision);
+    }
+    pair.follower.Restart();
+    ExpectWholeOrNothing(pair, push, true);
+}
+
 constexpr int kCrashExit = 86;
 constexpr std::size_t kCrashFollowerChunkLimit = 1U;
 
@@ -967,6 +987,7 @@ int main(int argc, char** argv) {
     TestApplyRollbackCanRetry();
     TestAppliedAuthorSurvivesReopen();
     TestOutcomeUnknownResend();
+    TestApplyResendOnSnapshotFence();
     TestRestoreFollowerWritable();
     TestFollowerAfterNameMoves();
     return 0;
