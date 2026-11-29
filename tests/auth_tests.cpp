@@ -170,7 +170,7 @@ int main() {
         {
             chunkdb::SessionState early;
             assert(engine.Execute(early, "GET BLOCK 0 0 FROM default\r\n") ==
-                   "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+                   "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
             assert(early.close_after_reply);
         }
         const auto auth_required = engine.Execute(session, "HELLO 3\r\n");
@@ -265,7 +265,7 @@ int main() {
         {
             chunkdb::SessionState stray;
             assert(engine.Execute(stray, "AUTH $1\r\n", Parameters{std::string("c=biws,r=x,p=x")}) ==
-                   "-ERR PROTOCOL reason=protocol AUTH follows HELLO 3 USER <name> $1\r\n");
+                   "-ERR PROTOCOL reason=auth_without_hello AUTH follows HELLO 3 USER <name> $1\r\n");
             assert(stray.close_after_reply);
         }
 

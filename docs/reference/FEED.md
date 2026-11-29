@@ -153,10 +153,10 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 | Error | When | What to do |
 | --- | --- | --- |
 | PERMISSION_DENIED | A user with table access lacks ADMIN for slot creation or removal, or watching another user's slot or taking over another user's watch requires ADMIN on `*`. | Request access. |
-| PERMISSION_DENIED | WATCH CATALOG lacks MONITOR and ADMIN on `*`, or the watch lost them, or MANAGES USERS when it shows users (sent best-effort before the connection closes). | Request access. |
+| PERMISSION_DENIED | WATCH CATALOG lacks both MONITOR and ADMIN on `*`. Losing that access or losing MANAGES USERS on a catalog watch that shows users ends the watch with best-effort `reason=watch_access_lost` before the connection closes. | Check `right` and `table`, then request access. |
 | BUSY | The watch limit is reached. A slot catch-up worker refusal includes `reason=slot_worker_limit` and `table`. | Close another watcher or retry later. |
 | SLOT_BUSY | `reason=slot_attached` means a requested partition already has a watcher or several watches hold the requested partitions during TAKEOVER. `reason=takeover_pending` means a handoff is in progress. | Close the existing watcher, watch other partitions, or let the handoff finish. |
-| SLOT_LOST | `reason=retention_limit` means retained history is unavailable. `reason=schema_filter` means a projected column was dropped. `reason=slot_lost` can end a watch whose slot was dropped. | Rebuild state and recreate the slot. |
+| SLOT_LOST | `retention_limit` means retained history is unavailable, and `schema_filter` means a projected column was dropped. An open watch ends with `reason=slot_watch_failed` and reports the underlying loss in `slot_reason` when known. Dropping the slot can also end its watch. | Rebuild state and recreate the slot. |
 | INVALID_ARGUMENT reason=slot_filters | WATCH or conditional creation uses different slot filters, or conditional creation gives another OWNER or partition count. | Inherit its filters or create another slot. |
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
 | OUT_OF_RANGE | An older slot file has insufficient space to record the first authenticated watch's user name. | Free room in the table's slot records before attaching. |
@@ -268,7 +268,7 @@ Manual watches and group members use a slot at different times. The number of me
 ## WATCH REPLICATION
 
 `WATCH t REPLICATION [AFTER epoch revision]` streams one table in commit order with the bytes and identities needed by a mirror.
-The watch requires REPLICATION on `*`, independent of table rights. Revoking REPLICATION ends the watch.
+The watch requires REPLICATION on `*`, independent of table rights. Revoking REPLICATION ends the watch with a best-effort `PERMISSION_DENIED reason=watch_access_lost right=REPLICATION table=*`.
 HELLO advertises `replication_watch`. The only option is AFTER. Replication uses live history and the configured watch linger interval.
 
 The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER at revision 0 in the same epoch also works when capture started before the table's first commit or schema change, including tables created above revision 0.
@@ -302,7 +302,7 @@ Replication commit pushes are delivered individually. Ordinary and replication h
 
 ## WATCH CATALOG
 
-WATCH CATALOG streams changes to tables, columns, users, grants and slots.
+WATCH CATALOG streams changes to tables, columns, indexes, users, grants and slots.
 It needs MONITOR or ADMIN on `*`; users, grants and slot owners appear only with MANAGES USERS.
 The reply is `{epoch, revision}`: the catalog epoch, and the catalog revision the watch starts at; one revision of an epoch names one catalog state.
 Without `AFTER`, the first push is a catalog snapshot with one `create` per available visible table, user and slot.
@@ -313,7 +313,7 @@ When no visible change is pending, `[progress, epoch, revision]` advances the wa
 A progress push or a later visible change can advance past several revisions that changed nothing the watch can see.
 An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, whole]`, with `txn` null. `whole` is true when a snapshot includes every table identity. Changes and snapshots with unread table identities carry false. A snapshot captures name-to-epoch membership together, including when a rename races the read. `user` names the user whose statement sent the event, and is null in snapshots and for watches without MANAGES USERS.
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
-A table's `data` is its DESCRIBE map without `revision`, so columns, CHECK constraints and options changes appear as `alter`.
+A table's `data` is its DESCRIBE map without `revision`, so changes to columns, CHECK constraints, indexes and options appear as `alter`. CREATE INDEX adds the index to the table record and DROP INDEX removes it.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
 A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including `area`, `areas` and `channels`.
 Resuming a catalog position saved before `channels` was added sends a resync and a fresh catalog snapshot.
@@ -350,6 +350,7 @@ Each chunk is `[cx, cy(, cz), version, kind, data]` with `version` equal to `rev
 Kind `form` carries the chunk's form after the commit, or null when the commit left it empty; kind `rows` carries `[blocks, chunk_row]`, each block `[x, y(, z), row]` with the row's values in column order as bulk strings in their [parameter encoding](../PROTOCOL.md#parameters), null for NULL, or null for a deleted block, and `chunk_row` the chunk columns the same way, or null when unchanged.
 A `progress` push, `[progress, epoch, revision]`, raises the follower's revision.
 The reply is `applied` or `skipped`. A push at or below the follower's applied position is skipped after admission to the follower.
+On a fenced follower, including one with a failed snapshot generation publication, APPLY returns INTERNAL until recovery, even for pushes at revisions already visible in memory.
 Every chunk of a push commits at its revision, whole or not at all, and is durable when APPLY answers, in every durability mode.
 After a restart the follower's revision is its last applied commit; progress applied since is not kept.
 A commit applies whatever the follower's `--txn-max-written-chunks`; the follower's `var_max_chunk_bytes` must be at least the primary's.
@@ -374,6 +375,7 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | SCHEMA_MISMATCH | The push or a form has another schema version than the follower. |
 | PERMISSION_DENIED | You lack REPLICATION. |
 | DISK_FULL | The push would advance the follower while the server's free-space floor or the follower's file byte limit refuses writes. |
+| INTERNAL | The follower is fenced. Run RECOVER TABLE or restart the writer before resending the push. |
 
 A refused push changes nothing.
 Retry a commit after a confirmed rollback using the same push.

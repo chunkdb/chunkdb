@@ -844,6 +844,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     };
     store_.barrier_syncing_.store(true, std::memory_order_release);
     const SyncPhase sync_phase{store_.barrier_syncing_};
+    std::unique_lock<std::shared_mutex> boundary_syncs;
     try {
         if (timing.first_pass) {
             std::vector<std::filesystem::path> dirs{store_.data_dir_};
@@ -865,6 +866,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
 #endif
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterDrain, completed);
         timing.files += store_.SyncUnsynced(drained);
+        boundary_syncs = store_.LockWalBoundarySyncCompletion();
     } catch (const std::exception&) {
         if (!store_.durability_poisoned_.load(std::memory_order_acquire))
             store_.RestoreUnsynced(std::move(drained));
@@ -873,7 +875,6 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     synced_ = true;
     const auto synced = now();
     timing.sync = synced - flushed;
-    store_.ThrowIfDurabilityPoisoned();
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforePersist, completed);
     std::lock_guard lock(mutex_);
     const bool advanced = completed > records_.durable_watermark;

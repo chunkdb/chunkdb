@@ -32,7 +32,6 @@ namespace {
 
 constexpr const char* kFenceRestore = "a failed restore could not remove it";
 constexpr const char* kFencePromote = "the table could not reopen during promotion";
-constexpr const char* kWatchPromoted = "watched table was promoted; watch it again";
 
 // Runs `fn` when the scope ends, unless dismissed. `fn` must not throw.
 template <typename Fn>
@@ -170,6 +169,11 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         metadata = std::shared_lock(feature_metadata_gate_, std::adopt_lock);
         const auto directory_manifest = ReadDataDirManifest(config_.data_dir);
         if (!directory_manifest) throw std::runtime_error("data directory manifest disappeared");
+        if (!manifest.indexes.empty()) {
+            if (config_.allow_multiple_processes)
+                throw std::invalid_argument("secondary indexes require a single writer");
+            RequireFeature(directory_manifest->features, *FindFeature("secondary_indexes"));
+        }
         // commit_groups follows the directory's owner: the rebind sets or clears it.
         auto served = TableScopedFeatures(directory_manifest->features);
         served.incompat &= ~kFeatureCommitGroups;
@@ -472,7 +476,7 @@ TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop
         tables_.find(name)->second = std::move(replacement);
     }
     retire.Dismiss();
-    table->ended_.store(kWatchPromoted, std::memory_order_release);
+    table->watch_end_cause_.store(FeedEndCause::kPromoted, std::memory_order_release);
     table->EndExclusive(nullptr, options);
     return result;
 }
@@ -486,7 +490,6 @@ constexpr const char* kFenceSwapUnknown = "a failed swap could not make its exch
 constexpr const char* kFenceSwapReopen = "a swap could not open it under its new name";
 constexpr const char* kFenceSwapRefusedReopen = "a refused swap could not reopen it";
 constexpr const char* kFenceNameFloorUnknown = "a name floor replacement could not be made durable";
-constexpr const char* kWatchSwapped = "watched table was swapped; watch it again";
 
 // `path` below `from`, moved below `to`; any other path unchanged.
 std::string MovedPath(const std::string& path, const std::string& from, const std::string& to) {
@@ -728,7 +731,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
             "swapped tables could not be made durable; both are fenced until RECOVER TABLE or a restart",
             {{"tables", names[0] + "," + names[1]}, {"error", error.what()}});
         for (std::size_t i = 0; i < stores.size(); ++i) {
-            tables[i]->ended_.store(kWatchSwapped, std::memory_order_release);
+            tables[i]->watch_end_cause_.store(FeedEndCause::kSwapped, std::memory_order_release);
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
         throw;
@@ -750,7 +753,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     // Connections holding the old tables find the swapped ones; their
     // watches end, and a watch by name resumes by lineage or resyncs.
     for (std::size_t i = 0; i < swapped.size(); ++i) {
-        tables[i]->ended_.store(kWatchSwapped, std::memory_order_release);
+        tables[i]->watch_end_cause_.store(FeedEndCause::kSwapped, std::memory_order_release);
         if (swapped[i]) {
             {
                 std::unique_lock lock(tables_mutex_);
@@ -778,7 +781,6 @@ namespace {
 constexpr const char* kFenceRenameUnknown = "a rename could not make it durable";
 constexpr const char* kFenceRenameReopen = "a rename could not open it under its new name";
 constexpr const char* kFenceRenameRefusedReopen = "a refused rename could not reopen it";
-constexpr const char* kWatchRenamed = "watched table was renamed; watch it again";
 
 }  // namespace
 
@@ -940,7 +942,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
         // directory holds. A grant journal waits for the restart that decides
         // it by the directory, and the catalog refuses statements until then.
         if (grants) migration_health_->failed.store(true, std::memory_order_release);
-        table->ended_.store(kWatchRenamed, std::memory_order_release);
+        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
         old_fence.mapped().reason = kFenceRenameUnknown;
         old_fence.mapped().epoch.reset();
         {
@@ -960,7 +962,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
         try {
             CompleteGrantJournal(*grants);
         } catch (const std::exception& error) {
-            table->ended_.store(kWatchRenamed, std::memory_order_release);
+            table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
             FenceTable(*table, options, std::move(fence));
             LogMessage(LogLevel::kError, LogComponent::kStore,
                 "the grants of a renamed table could not be written; the catalog refuses statements until a restart",
@@ -990,7 +992,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
             "renamed table could not be opened under its new name; it is fenced until RECOVER TABLE or a restart",
             {{"table", from}, {"name", to}, {"error", error.what()}});
         fence.mapped().reason = kFenceRenameReopen;
-        table->ended_.store(kWatchRenamed, std::memory_order_release);
+        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
         FenceTable(*table, options, std::move(fence));
         // The rename is durable, and the grants moved with it.
         throw;
@@ -1003,7 +1005,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
         entry.mapped() = std::move(renamed);
         tables_.insert(std::move(entry));
     }
-    table->ended_.store(kWatchRenamed, std::memory_order_release);
+    table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
     table->EndExclusive(nullptr, options);
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "table renamed",
         {{"table", from}, {"name", to}, {"store_id", StoreIdHex(table->store_id())}});

@@ -52,8 +52,8 @@ struct TableRevisions {
     std::uint64_t highest = 0;
 };
 
-// Runs the checks of VerifyDataDirectory, writing its findings to `out`, and
-// collects what a rebuilt version clock must stay above. `damage` counts its
+// Checks authoritative records as VerifyDataDirectory does and writes its
+// findings to `out`. Collects what a rebuilt clock must stay above. `damage` counts its
 // errors except a missing or malformed chunkdb.version or
 // .chunkdb.initialized, which a rebuild replaces.
 struct RevisionSurvey {

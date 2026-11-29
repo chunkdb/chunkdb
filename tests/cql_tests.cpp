@@ -167,7 +167,7 @@ void TestChunkModelScan() {
     assert(cql::Parse("apply $1").parameters == 1U);
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");
-    ExpectError("MIGRATE 'apply' APPLY $1", "one schema statement");
+    ExpectError("MIGRATE 'apply' APPLY $1", "column 17: MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
     const auto check = Get<cql::CheckTable>("CHECK TABLE t");
     assert(check.table == "t" && !check.area);
     const auto chunk = Get<cql::CheckTable>("check table t chunk -1 2").area;
@@ -180,7 +180,8 @@ void TestChunkModelScan() {
     ExpectError("CHECK TABLE t BLOCKS", "expected the end of the statement, got 'BLOCKS'");
     ExpectError("CHECK t", "expected TABLE");
     ExpectError("COMPACT TOMBSTONES t BEFORE -1", "a revision must be between 0");
-    ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1", "one schema statement");
+    ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1",
+                "column 19: MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
 }
 
 void TestConditionalObjects() {
@@ -1020,6 +1021,39 @@ void TestBlockReturning() {
     ExpectError("SET BLOCK 0 0 IN t a = 1 RETURNING * IF a > 1", "expected the end of the statement, got 'IF'");
 }
 
+void TestBlockBatches() {
+    const auto get = Get<cql::GetBlockPoints>(
+        "GET BLOCKS (-9223372036854775808 2 0), (3 -4 0) FROM t WITH SCHEMA COLUMNS b, a WITH VERSION");
+    assert(get.table == "t" && get.dims == 3U && get.with_schema && get.with_version);
+    assert((get.columns == std::vector<std::string>{"b", "a"}));
+    assert((get.points == std::vector<chunkdb::ChunkCoord>{{INT64_MIN, 2, 0}, {3, -4, 0}}));
+    ExpectError("GET BLOCKS () FROM t", "expected x");
+    ExpectError("GET BLOCKS (0 0), (1 2 0) FROM t", "points have different dimensions");
+    ExpectError("GET BLOCKS (0 0) FROM t WITH SCHEMA WITH SCHEMA", "WITH SCHEMA is given twice");
+    ExpectError("GET BLOCKS (0 0) FROM t WHERE a = 1", "expected the end");
+
+    const auto set = Get<cql::SetChunk>(
+        "SET CHUNK -1 0 0 IN t BLOCKS (SET -2 0 0 a=$2, b=$1), (DELETE -1 1 0) IF VERSION 12", 2);
+    assert(set.chunk_x == -1 && set.dims == 3U && set.if_version == 12U && set.blocks.size() == 2U);
+    assert((set.blocks.front().point == chunkdb::ChunkCoord{-2, 0, 0}));
+    assert(std::get<cql::Parameter>(set.blocks.front().values.at(0).value).index == 2U);
+    assert(std::get<cql::Parameter>(set.blocks.front().values.at(1).value).index == 1U);
+    assert(set.blocks.back().values.empty());
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS ()", "expected SET");
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS (DELETE 0 0 0)", "must have the chunk's dimensions");
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 a=$1), (SET 1 1 a=$1)", "is used twice");
+    ExpectError("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 a=a+1)", "expected a value");
+
+    std::string points = "GET BLOCKS (0 0)";
+    for (std::size_t i = 1U; i < cql::kMaxBlockBatchPoints; ++i) points += ", (0 0)";
+    assert(Get<cql::GetBlockPoints>(points + " FROM t").points.size() == cql::kMaxBlockBatchPoints);
+    ExpectError(points + ", (0 0) FROM t", "takes at most 1024 points");
+    std::string edits = "SET CHUNK 0 0 IN t BLOCKS (DELETE 0 0)";
+    for (std::size_t i = 1U; i < 1024U; ++i) edits += ", (DELETE 0 0)";
+    assert(Get<cql::SetChunk>(edits).blocks.size() == 1024U);
+    ExpectError(edits + ", (DELETE 0 0)", "takes at most 1024 edits");
+}
+
 // PUBLISH 'channel' payload ends SET BLOCK, DELETE BLOCK and SET CHUNK
 // (docs/design/MESSAGES.md); a write without it parses as before.
 void TestPublish() {
@@ -1083,7 +1117,12 @@ void TestMigrationSteps() {
     ExpectError("MIGRATE 's' DROP TABLE t;", "a MIGRATE step is empty");
     ExpectError("MIGRATE 's' DROP TABLE t; ; DROP TABLE u", "column 27: a MIGRATE step is empty");
     ExpectError("MIGRATE 's' DROP TABLE t; MIGRATE 'u' DROP TABLE u", "column 27: MIGRATE cannot contain another MIGRATE");
-    ExpectError("MIGRATE 's' DROP TABLE t; SET BLOCK 0 0 IN t a=1", "each MIGRATE step is one schema statement");
+    ExpectError("MIGRATE 's' SET BLOCK 0 0 IN t a=1", "MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' DROP TABLE t; SET BLOCK 0 0 IN t a=1", "MIGRATE step 2 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' DELETE BLOCK 0 0 FROM t", "MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' SET CHUNK 0 0 IN t META a=1", "MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' TRUNCATE TABLE t", "MIGRATE step 1 at column 13: unknown statement 'TRUNCATE'");
+    ExpectError("MIGRATE 's' DROP TABLE t; TRUNCATE TABLE u", "MIGRATE step 2 at column 27: unknown statement 'TRUNCATE'");
     ExpectError("MIGRATE 's' DROP TABLE t; ALTER TABLE t RENAME TO u", "MIGRATE cannot rename a table");
     ExpectError("MIGRATE 's' DROP TABLE t DROP TABLE u; DROP TABLE v", "expected the end of the statement");
     // A `;` inside a quoted value or a CHECK condition belongs to its step.
@@ -1139,6 +1178,7 @@ int main() {
     TestChecks();
     TestErrors();
     TestMigrationSteps();
+    TestBlockBatches();
     TestPublish();
     return 0;
 }

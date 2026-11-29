@@ -7,11 +7,13 @@
 #include <fstream>
 #include <future>
 #include <thread>
+#include <latch>
 #include <cassert>
 #include <cstdlib>
 #include <functional>
 #include <cstddef>
 #include <map>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -28,6 +30,16 @@
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
+
+namespace chunkdb {
+struct CatalogFeedTestAccess {
+    static bool HoldsDdl(Table& table) {
+        std::lock_guard lock(table.ddl_mutex_.mutex_);
+        return table.ddl_mutex_.locked_;
+    }
+};
+}  // namespace chunkdb
 
 namespace {
 using namespace chunkdb;
@@ -370,12 +382,23 @@ void TestOverflowSendsResyncAndWholeCatalog() {
 }
 
 void TestFailureEndsWatches() {
+    struct Notify {
+        std::size_t& calls;
+        const bool& refuse_copy;
+        Notify(std::size_t& count, const bool& armed) : calls(count), refuse_copy(armed) {}
+        Notify(const Notify& other) : Notify(other.calls, other.refuse_copy) {
+            if (refuse_copy) throw std::bad_alloc();
+        }
+        void operator()() const { ++calls; }
+    };
     FakeCatalog catalog;
     catalog.SetTable("t", "one");
     auto feed = MakeFeed(catalog);
     std::size_t notified = 0U;
-    auto watch = feed->Subscribe(true, [&] { ++notified; });
+    bool refuse_copy = false;
+    auto watch = feed->Subscribe(true, Notify(notified, refuse_copy));
     (void)NextBytes(*watch);
+    refuse_copy = true;
     catalog.fail = true;
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     assert(notified == 1U);
@@ -501,6 +524,129 @@ void TestRefusedStatementTakesNoRevision() {
     const auto created = CatalogPush(NextBytes(*watcher->catalog_watch));
     assert(created.revision == whole.revision + 1U);
     assert(HasEvent(created, "table", "create", "after_refusal"));
+}
+
+void TestIndexChangesAreTableEvents() {
+    EngineFixture fixture;
+    auto ddl = fixture.Session();
+    assert(fixture.Run(*ddl, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    assert(fixture.Run(*ddl, "CREATE TABLE indexed (n u8) CHUNK 4 x 4") == "+OK\r\n");
+    auto watcher = fixture.Watcher();
+    (void)NextBytes(*watcher->catalog_watch);
+    assert(fixture.Run(*ddl, "CREATE INDEX by_n ON indexed (n)") == "+OK\r\n");
+    const auto create_bytes = NextBytes(*watcher->catalog_watch);
+    const auto created = CatalogPush(create_bytes);
+    assert(created.events.size() == 1U && HasEvent(created, "table", "alter", "indexed"));
+    assert(create_bytes.find("$7\r\nindexes\r\n") != std::string::npos);
+    assert(fixture.Run(*ddl, "CREATE INDEX IF NOT EXISTS by_n ON indexed (n)") == "+OK\r\n");
+    assert(!watcher->catalog_watch->Next());
+    assert(fixture.Run(*ddl, "DROP INDEX by_n ON indexed") == "+OK\r\n");
+    const auto drop_bytes = NextBytes(*watcher->catalog_watch);
+    const auto dropped = CatalogPush(drop_bytes);
+    assert(dropped.events.size() == 1U && HasEvent(dropped, "table", "alter", "indexed"));
+    assert(drop_bytes.find("$7\r\nindexes\r\n") == std::string::npos);
+}
+
+void TestIndexEventsStayInDecisionOrder() {
+    EngineFixture fixture;
+    auto creator = fixture.Session();
+    auto dropper = fixture.Session();
+    assert(fixture.Run(*creator, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    assert(fixture.Run(*creator, "CREATE TABLE indexed (n u8) CHUNK 4 x 4") == "+OK\r\n");
+    auto watcher = fixture.Watcher();
+    (void)NextBytes(*watcher->catalog_watch);
+
+    struct PauseFirstRefresh final : CommandEngineTestHook {
+        std::atomic<bool> first{true};
+        std::latch ready{1};
+        std::latch resume{1};
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kBeforeCatalogRefresh || !first.exchange(false)) return;
+            ready.count_down();
+            resume.wait();
+        }
+    } hook;
+    fixture.engine->SetHookForTests(&hook);
+    std::string created, dropped;
+    std::thread create([&] { created = fixture.Run(*creator, "CREATE INDEX by_n ON indexed (n)"); });
+    hook.ready.wait();
+    assert(CatalogFeedTestAccess::HoldsDdl(*fixture.catalog->Require("indexed")));
+    std::latch dropping{1};
+    std::thread drop([&] {
+        dropping.count_down();
+        dropped = fixture.Run(*dropper, "DROP INDEX by_n ON indexed");
+    });
+    dropping.wait();
+    hook.resume.count_down();
+    create.join();
+    drop.join();
+    fixture.engine->SetHookForTests(nullptr);
+    assert(created == "+OK\r\n" && dropped == "+OK\r\n");
+    const auto a = NextBytes(*watcher->catalog_watch);
+    const auto b = NextBytes(*watcher->catalog_watch);
+    assert(a.find("$7\r\nindexes\r\n") != std::string::npos);
+    assert(b.find("$7\r\nindexes\r\n") == std::string::npos);
+    assert(HasEvent(CatalogPush(a), "table", "alter", "indexed"));
+    assert(HasEvent(CatalogPush(b), "table", "alter", "indexed"));
+}
+
+void TestUncertainIndexDropKeepsCatalogMarked() {
+    EngineFixture fixture;
+    auto ddl = fixture.Session();
+    assert(fixture.Run(*ddl, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    assert(fixture.Run(*ddl, "CREATE TABLE indexed (n u8) CHUNK 4 x 4") == "+OK\r\n");
+    assert(fixture.Run(*ddl, "CREATE INDEX by_n ON indexed (n)") == "+OK\r\n");
+    auto watcher = fixture.Watcher();
+    (void)NextBytes(*watcher->catalog_watch);
+    const auto before = *ReadCatalogRevision(fixture.dir.path());
+    {
+        txn_test::ScopedEnv first("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv completion("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE", "1");
+        const auto reply = fixture.Run(*ddl, "DROP INDEX by_n ON indexed");
+        assert(reply.starts_with("-ERR OUTCOME_UNKNOWN ") && reply.find("stage=index_manifest") != std::string::npos);
+    }
+    assert(fixture.catalog->Fence("indexed")->catalog_uncertain);
+    const auto dir = fixture.dir.path() / "tables" / "indexed" / "indexes" / "1";
+    assert(std::filesystem::exists(dir / "manifest"));
+    const auto marked = *ReadCatalogRevision(fixture.dir.path());
+    assert(marked.in_progress && marked.revision == before.revision);
+    assert(!watcher->catalog_watch->Next());
+
+    assert(fixture.Run(*ddl, "CREATE TABLE other_index_test (n u8)") == "+OK\r\n");
+    assert(HasEvent(CatalogPush(NextBytes(*watcher->catalog_watch)), "table", "create", "other_index_test"));
+    assert(ReadCatalogRevision(fixture.dir.path())->in_progress);
+    assert(fixture.Run(*ddl, "RECOVER TABLE indexed") == "+OK\r\n");
+    const auto settled = NextBytes(*watcher->catalog_watch);
+    assert(HasEvent(CatalogPush(settled), "table", "alter", "indexed"));
+    assert(settled.find("$7\r\nindexes\r\n") == std::string::npos);
+    assert(!ReadCatalogRevision(fixture.dir.path())->in_progress);
+    assert(!std::filesystem::exists(dir));
+}
+
+void TestUncertainIndexRecoverySettlesWithoutWatchers() {
+    EngineFixture fixture;
+    auto ddl = fixture.Session();
+    assert(fixture.Run(*ddl, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    for (const std::string_view table : {"first_indexed", "second_indexed"}) {
+        assert(fixture.Run(*ddl, "CREATE TABLE " + std::string(table) + " (n u8)") == "+OK\r\n");
+        assert(fixture.Run(*ddl, "CREATE INDEX by_n ON " + std::string(table) + " (n)") == "+OK\r\n");
+        txn_test::ScopedEnv first("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv completion("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE", "1");
+        const auto reply = fixture.Run(*ddl, "DROP INDEX by_n ON " + std::string(table));
+        assert(reply.starts_with("-ERR OUTCOME_UNKNOWN ") && reply.find("stage=index_manifest") != std::string::npos);
+        assert(ReadCatalogRevision(fixture.dir.path())->in_progress);
+    }
+
+    assert(fixture.Run(*ddl, "RECOVER TABLE first_indexed") == "+OK\r\n");
+    assert(ReadCatalogRevision(fixture.dir.path())->in_progress);
+    assert(fixture.Run(*ddl, "RECOVER TABLE second_indexed") == "+OK\r\n");
+    const auto settled = *ReadCatalogRevision(fixture.dir.path());
+    assert(!settled.in_progress);
+    ddl.reset();
+    fixture.engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false}, fixture.catalog);
+    auto watcher = fixture.Watcher();
+    assert(CatalogPush(NextBytes(*watcher->catalog_watch)).revision == settled.revision);
+    assert(*ReadCatalogRevision(fixture.dir.path()) == settled);
 }
 
 void TestCancelAfterCatalogMark() {
@@ -1097,6 +1243,10 @@ int main() {
     TestOverflowSendsResyncAndWholeCatalog();
     TestFailureEndsWatches();
     TestRefusedStatementTakesNoRevision();
+    TestIndexChangesAreTableEvents();
+    TestIndexEventsStayInDecisionOrder();
+    TestUncertainIndexDropKeepsCatalogMarked();
+    TestUncertainIndexRecoverySettlesWithoutWatchers();
     TestCancelAfterCatalogMark();
     TestRenameDuringFirstCatalogRead();
     TestUnreadIdentityIsNotWhole();

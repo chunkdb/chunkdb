@@ -263,7 +263,7 @@ void TestUserLimitStatementsAndAdmissionHook() {
     server.users->Create("bot", chunkdb::scram::MakeVerifier("secret", std::vector<std::uint8_t>(16U, 7U), chunkdb::scram::kMinIterations), false);
     server.users->Grant("bot", "default", chunkdb::Right::kAdmin);
     const auto stale = server.Run(bot, "GET BLOCK 0 0 FROM default");
-    assert(stale.starts_with("-ERR NO_TABLE ") || stale.starts_with("-ERR AUTH_REQUIRED "));
+    assert(stale.starts_with("-ERR AUTH_REQUIRED reason=user_dropped ") && bot.close_after_reply);
     auto replacement = server.LoggedIn("bot", "secret");
     assert(replacement.user_incarnation > old_incarnation);
     ExpectReply(server.Run(replacement, "GET BLOCK 0 0 FROM default"), "_\r\n");
@@ -309,6 +309,17 @@ void TestRights() {
     assert(server.Run(bot, "SET BLOCK 0 0 IN world bits = b'1010'").rfind(":", 0) == 0);
     assert(server.Run(bot, "DELETE BLOCK 0 0 FROM world").rfind(":", 0) == 0);
     ExpectReply(server.Run(bot, "FLUSH WAL"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "PERMISSION_DENIED ADMIN on world");
+    ExpectError(server.Run(bot, "DROP INDEX IF EXISTS by_bits ON world"), "PERMISSION_DENIED ADMIN on world");
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON world TO bot"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "feature_disabled");
+    ExpectError(server.Run(bot, "ENABLE FEATURE 'secondary_indexes'"), "PERMISSION_DENIED ADMIN on *");
+    ExpectReply(server.Run(admin, "ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    ExpectReply(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "+OK\r\n");
+    assert(Contains(server.Run(bot, "DESCRIBE world"), "$7\r\nby_bits\r\n"));
+    ExpectReply(server.Run(admin, "DROP INDEX by_bits ON world"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE ADMIN ON world FROM bot"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT WRITE ON world TO bot"), "+OK\r\n");
     ExpectError(server.Run(bot, "ALTER TABLE world ADD COLUMN extra u8 NULL"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "DROP TABLE world"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "CREATE TABLE mine (bits bits(4)) CHUNK 4 x 4"), "PERMISSION_DENIED ADMIN on mine");
@@ -379,7 +390,7 @@ void TestServerRights() {
     // MONITOR: status statements over every table, without data or changes.
     assert(server.Run(mon, "SHOW METRICS").rfind("-ERR", 0) != 0);
     assert(server.Run(mon, "SHOW STATUS").starts_with("%7\r\n"));
-    assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%20\r\n"));
+    assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%22\r\n"));
     ExpectError(server.Run(mon, "SHOW TABLE STATS absent"), "NO_TABLE");
     const auto slots = server.Run(mon, "SHOW SLOTS");
     assert(slots.starts_with("*1\r\n") && Contains(slots, "consumer"));
@@ -1369,7 +1380,8 @@ void TestSessionControls() {
     ExpectReply(server.Run(admin, "KILL CONNECTION 71"), "%1\r\n$6\r\nkilled\r\n#f\r\n");
     assert(!admin.close_after_reply);
     callbacks->kill = [&](const auto&, std::uint64_t id) { assert(id == bot.connection_id); return true; };
-    ExpectReply(server.Run(bot, "KILL CONNECTION " + std::to_string(bot.connection_id)), "%1\r\n$6\r\nkilled\r\n#t\r\n");
+    ExpectReply(server.Run(bot, "KILL CONNECTION " + std::to_string(bot.connection_id)),
+        "%2\r\n$6\r\nkilled\r\n#t\r\n$6\r\nreason\r\n$9\r\nself_kill\r\n");
     assert(bot.close_after_reply);
     bot.close_after_reply = false;
     callbacks->enumerate = [&](const auto& access, const auto& visitor) {

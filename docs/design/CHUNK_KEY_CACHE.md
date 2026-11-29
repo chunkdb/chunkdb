@@ -43,3 +43,5 @@ The one-chunk cost depends on the process seed: two more processes measured 97.6
 The mixing function replaces an identity hash, and the standard library hashes again each key it passes in a bucket, so a hot chunk pays for the mixing on every lookup.
 Storing the hash code in each node was measured and not adopted: one-chunk lookups took 76.7 and 75.7 ns, lookups across many chunks 291.0 and 297.4 ns.
 The paired hot-path budget of the same window met no regression criterion: relaxed medians changed by +0.36% (world, 57,325 to 57,531 requests per second), +0.97% (canvas, 49,877 to 50,362) and +0.61% (simulation, 51,124 to 51,436), 15 pairs.
+
+For #324, the lookup-only benchmark combines the large-chunk and regular-chunk maps in one timing. The coordinate mixer runs the same sequence of operations for each seed, while the seed can change bucket placement and the keys visited on lookup. Measure the two map levels and the mixing separately across processes before selecting a change. The recorded timings do not isolate either level.

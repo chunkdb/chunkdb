@@ -1,0 +1,2 @@
+- Stabilize the many-subscriber feed protocol test and report complete replies on unexpected reply types (#130)
+- Report early writer errors in the snapshot-conflict test and include both frames when subscriber replies differ (#130)

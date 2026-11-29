@@ -228,6 +228,8 @@ std::shared_lock<RegularChunkMutex> LockStatementChunkShared(RegularChunkMutex& 
     return lock;
 }
 std::string StatementStoppedReply(StatementStopReason reason) {
+    if (reason == StatementStopReason::kKilled)
+        return Protocol::Error("CANCELLED", StopMessage(reason), {{"applied", "false"}, {"reason", "connection_killed"}});
     const auto code = reason == StatementStopReason::kTimeout ? "TIMEOUT" : "CANCELLED";
     return Protocol::Error(code, StopMessage(reason), {{"applied", "false"}});
 }

@@ -1,4 +1,4 @@
-# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE, PROMOTE TABLE
+# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE, CREATE INDEX, DROP INDEX, PROMOTE TABLE
 
 You define a table's columns, inspect its schema, check its files, and change or remove it.
 A schema defines the names, types, defaults, and nullability of its columns.
@@ -158,7 +158,7 @@ See [Server flags](../SERVER_FLAGS.md#persisted-table-options) for option defaul
 - SWAP TABLES: `OK` once each name serves the other table.
 - RENAME TO: `OK` once the new name serves the table.
 - SHOW TABLES returns accessible names in ascending order, including fenced tables.
-- DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, in that order. If present, `checks` follows `chunk_columns` and `fenced` follows the other fields. Each check has `name` and `expression`. Each column map has `id`, `name`, `type`, `null`, `required`, and `default`. `default` is null for an omitted default and the string `COMMIT_TIME` for DEFAULT COMMIT_TIME.
+- DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by any of `checks`, `indexes`, and `fenced` in that order. Each check has `name` and `expression`. Each column map has `id`, `name`, `type`, `null`, `required`, and `default`. `default` is null for an omitted default and the string `COMMIT_TIME` for DEFAULT COMMIT_TIME.
   The options map has `durability_mode`, `checkpoint_updates`, `checkpoint_wal_bytes`, `wal_group_commit_updates`, `checkpoint_compression`, `var_max_chunk_bytes`, `feed_buffer_bytes`, and `slot_max_bytes`, followed by any of `follower` (true), `expire_column` and `max_disk_bytes`.
 - SHOW STATUS returns `version` (HELLO's `server_version`), `uptime_ms`, `read_only`, `directory`, `tables`, `fenced`, and `activation_pending`. The `directory` map contains `enabled`, `compat`, `ro_compat`, and `incompat`. Each `tables` entry has `name`, `state`, `reason`, and those same four feature fields, `role` (`primary` or `follower`), and `epoch`. Each `fenced` entry has `name` and `reason`.
   With `--archive-dir` or `--archive-command`, SHOW STATUS appends `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name` and seal `revision`).
@@ -171,6 +171,32 @@ A fenced table also returns null for revision.
 The `dims` field is 2 or 3 and determines coordinate and geometry tuple lengths.
 The `chunk_columns` list uses the same column-description maps as `columns`.
 
+## Secondary indexes
+
+```cql
+CREATE INDEX [IF NOT EXISTS] name ON table (column)
+DROP INDEX [IF EXISTS] name ON table
+```
+
+Both statements return `OK` and require ADMIN on the named table. They run on a read-write server with exclusive access to the data directory, outside transactions and migration units.
+Before the first CREATE INDEX, an administrator with ADMIN on `*` must run ENABLE FEATURE 'secondary_indexes'. Restoring an indexed table also requires this activation and a single-writer destination.
+Index names are lowercase identifiers of at most 63 bytes, unique within the table. A table can have up to 16 indexes, each on one fixed-width block column with a key at most 256 bytes.
+Drop an index before dropping, renaming or changing the type of its column.
+Followers can have local index definitions, and APPLY maintains their entries.
+Indexed writes on the same table share staging space. Large writes can take longer and require temporary disk space in the index directories while the server sorts their entries.
+
+CREATE INDEX waits for the table's active work and holds the table while it builds the index from existing chunks. SHOW CONNECTIONS reports `chunks_done` and `chunks_total` while it builds.
+CANCEL, KILL CONNECTION or a statement timeout before publication leaves the definition absent and removes the owned build files.
+If the server cannot confirm the manifest replacement is durable, it returns OUTCOME_UNKNOWN and fences the table. RECOVER TABLE or a restart settles the definition.
+If the definition is durable and reopening fails, the reply is INTERNAL with `reason=index_ddl_committed`. Run RECOVER TABLE to reopen with the committed definition.
+Writer startup preserves index directories with damaged ownership records and rebuilds their indexes in replacement directories. If index recovery fails, the affected table is fenced until RECOVER TABLE succeeds.
+IF NOT EXISTS succeeds when the index name exists, and IF EXISTS succeeds when the index name is absent. An unguarded conflict or missing name returns INVALID_ARGUMENT with `reason=index_exists` or `reason=index_not_found`.
+
+DESCRIBE adds an `indexes` array when the table has indexes.
+Each entry has `name`, `column`, `prefix` (null), and `state` (`ready`).
+CREATE INDEX and DROP INDEX change that same array in [WATCH CATALOG](FEED.md#watch-catalog), which emits a table `alter`.
+GET BLOCKS and other read statements continue to use their existing read paths.
+
 ## Errors
 
 | Error | When | What to do |
@@ -182,7 +208,7 @@ The `chunk_columns` list uses the same column-description maps as `columns`.
 | INTERNAL | The table is fenced: `table 'name' is fenced: reason; run RECOVER TABLE name`. | Run RECOVER TABLE. |
 | INVALID_ARGUMENT | RECOVER TABLE finds stored options that differ from the server's option flags. | Restart the server without those flags, or with the stored values. |
 | INTERNAL | A migration with an unknown outcome fences every table. | Restart the server; see [Migrations](MIGRATIONS.md#errors). |
-| INVALID_ARGUMENT | You run CREATE, ALTER, DROP, RECOVER TABLE, CHECK TABLE, SWAP TABLES, ENABLE FEATURE or PROMOTE TABLE on a server started with `--read-only`. | Run it on a server started without `--read-only`, or use `chunkdb_verify`. |
+| INVALID_ARGUMENT | You run CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, ENABLE FEATURE, CREATE INDEX, DROP INDEX or PROMOTE TABLE on a server started with `--read-only`. | Run it on a server started without `--read-only`, or use `chunkdb_verify`. |
 | INVALID_ARGUMENT | SWAP TABLES names one table twice. | Name two tables. |
 | INVALID_ARGUMENT | DROP NULL finds a NULL: `column c cannot drop NULL: block (x, y) holds NULL`. | Set a value in that block, then run DROP NULL again. |
 | INVALID_ARGUMENT | An ALTER COLUMN change leaves the column as it is, or makes it both NULL and REQUIRED. | Drop the other attribute first. |
@@ -387,6 +413,7 @@ New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filter
 `catalog_revision` keeps the [catalog revision](FEED.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
+`secondary_indexes` activation records a directory bit even before a table has an index. A table carries the bit while it has one or more indexes.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.

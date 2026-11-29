@@ -1,20 +1,28 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace chunkdb::test {
 
 class ScopedTempDir {
   public:
-    explicit ScopedTempDir(const std::string& prefix) {
-        const auto tick = static_cast<long long>(
-            std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                (prefix + "-" + std::to_string(tick));
-        std::filesystem::create_directories(path_);
+    explicit ScopedTempDir(const std::string& prefix)
+        : ScopedTempDir(std::filesystem::temp_directory_path(),
+                        prefix + "-" + std::to_string(
+                            std::chrono::steady_clock::now().time_since_epoch().count())) {}
+
+    ScopedTempDir(const std::filesystem::path& root, const std::string& name) {
+        auto candidate = root / name;
+        // Concurrent fixtures can choose the same name. Only the creator owns it.
+        for (std::size_t suffix = 1; !std::filesystem::create_directory(candidate); ++suffix) {
+            candidate = root / (name + "-" + std::to_string(suffix));
+        }
+        path_ = std::move(candidate);
     }
 
     ScopedTempDir(const ScopedTempDir&) = delete;

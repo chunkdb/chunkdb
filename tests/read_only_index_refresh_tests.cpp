@@ -148,16 +148,19 @@ void RacedRefreshPublishesNothing() {
     Write(writer, {0, 0}, 1U); Write(writer, {1, 0}, 2U);
     auto readonly = config; readonly.access_mode = AccessMode::kReadOnly;
     ChunkStore reader(readonly);
+    assert(!reader.SampledPresentBlocks());
     Equal(reader, writer);
+    assert(reader.SampledPresentBlocks() == 2U);
     Write(writer, {0, 0}, 3U);
     Walk walk;
-    walk.on_artifact = [&] { Write(writer, {2, 0}, 4U); Empty(writer, {1, 0}); };
+    walk.on_artifact = [&] { Write(writer, {2, 0}, 4U); Empty(writer, {1, 0}); Write(writer, {3, 0}, 5U); };
     bool refused = false;
     try { (void)reader.ScanPopulatedChunks(false, {}, 10U); }
     catch (const std::runtime_error& error) { refused = std::string(error.what()).find("changed during") != std::string::npos; }
-    assert(refused);
+    assert(refused && reader.SampledPresentBlocks() == 2U);
     Equal(reader, writer);
-    walk.Only(directory.path(), writer.geometry(), {{0, 0}, {1, 0}, {2, 0}});
+    assert(reader.SampledPresentBlocks() == 3U);
+    walk.Only(directory.path(), writer.geometry(), {{0, 0}, {1, 0}, {2, 0}, {3, 0}});
 }
 void RestartAndLostHistoryRebuild() {
     test::ScopedTempDir directory("chunkdb-read-only-index-history");
