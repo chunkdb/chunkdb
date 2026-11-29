@@ -1,0 +1,2 @@
+- Allow transactions to commit independent block edits in the same chunk while keeping revision checks for chunk and area operations. (#136)
+- Charge promoted variable buffers and offsets to transaction memory limits and preserve first-write revisions when a new chunk ends up empty. (#136)

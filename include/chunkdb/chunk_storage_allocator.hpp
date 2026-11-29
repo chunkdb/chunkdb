@@ -99,6 +99,7 @@ template <class T> class ChunkStorageAllocator {
         return policy_.get() ? policy_->upstream() : std::pmr::new_delete_resource();
     }
     [[nodiscard]] ChunkStoragePolicy* policy() const noexcept { return policy_.get(); }
+    [[nodiscard]] ChunkStoragePolicyPtr TakePolicy() && noexcept { return std::move(policy_); }
     template <class U> bool operator==(const ChunkStorageAllocator<U>& other) const noexcept {
         // Prefix ownership makes cross-deallocation genuine, regardless of accounting policy.
         return upstream() == other.upstream();

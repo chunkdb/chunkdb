@@ -213,14 +213,14 @@ void Transactions() {
         f.Ok("BEGIN");
         const auto before = f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*), SUM(v)");
         Same(before, Map({{"count(*)", UInt(3U)}, {"sum(v)", Int(7)}}));
-        assert(f.session.transaction->read_set.size() == 2U);
+        assert(f.session.transaction->tables.at("t").read_set.size() == 2U);
         assert(f.RunOther("SET BLOCK 3 1 IN t v = 100").starts_with(":"));
         Same(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*), SUM(v)"), before);
         assert(f.Run("SET BLOCK 1 1 IN t v = 10") == "_\r\n");
         Same(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*), SUM(v) BY CHUNK"),
             Rows({{Int(0), Int(0), UInt(3U), Int(13)}, {Int(1), Int(0), UInt(1U), Int(4)}}));
         Same(f.Run("AGGREGATE AREA 0 0 TO 2 0 FROM t COUNT(*)"), Map({{"count(*)", UInt(4U)}}));
-        assert(f.session.transaction->read_set.size() == 3U);
+        assert(f.session.transaction->tables.at("t").read_set.size() == 3U);
         f.Ok("ROLLBACK");
         Same(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*), SUM(v)"), Map({{"count(*)", UInt(4U)}, {"sum(v)", Int(107)}}));
     }
@@ -229,7 +229,7 @@ void Transactions() {
         CreateIntegers(f);
         f.Ok("BEGIN");
         Error(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*)"), "INVALID_ARGUMENT", "reads at most 1 chunks");
-        assert(f.session.transaction->read_set.empty());
+        assert(f.session.transaction->tables.at("t").read_set.empty());
         Same(f.Run("AGGREGATE CHUNK 0 0 FROM t COUNT(*)"), Map({{"count(*)", UInt(2U)}}));
         f.Ok("ROLLBACK");
     }
@@ -240,7 +240,7 @@ void Transactions() {
     f.Ok("BEGIN");
     Error(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*), SUM(v), MIN(v)"), "OUT_OF_RANGE", "aggregate response exceeds");
     Error(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*) BY CHUNK"), "OUT_OF_RANGE", "aggregate response exceeds");
-    assert(f.session.transaction->read_set.empty());
+    assert(f.session.transaction->tables.at("t").read_set.empty());
     assert(f.RunOther("SET BLOCK 0 0 IN t v = 9").starts_with(":"));
     assert(f.Run("SET BLOCK 5 5 IN t v = 2") == "_\r\n");
     f.Ok("COMMIT");
@@ -486,7 +486,7 @@ void WhereTransactions() {
     CreateIntegers(f);
     f.Ok("BEGIN");
     Same(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*) WHERE v > 100"), Map({{"count(*)", UInt(0U)}}));
-    assert(f.session.transaction->read_set.size() == 2U);
+    assert(f.session.transaction->tables.at("t").read_set.size() == 2U);
     assert(f.Run("SET BLOCK 0 1 IN t v = 200") == "_\r\n");
     Same(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*), SUM(v) WHERE v > 100"), Map({{"count(*)", UInt(1U)}, {"sum(v)", Int(200)}}));
     assert(f.RunOther("SET BLOCK 3 1 IN t v = 150").starts_with(":"));
@@ -496,7 +496,7 @@ void WhereTransactions() {
     f.Ok("BEGIN");
     Error(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*) WHERE v / 0 = 1"), "INVALID_ARGUMENT");
     Error(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*) WHERE w = 1"), "INVALID_ARGUMENT");
-    assert(f.session.transaction->read_set.empty());
+    assert(f.session.transaction->tables.at("t").read_set.empty());
     f.Ok("ROLLBACK");
 }
 

@@ -11,6 +11,9 @@
 #include <limits>
 #include <unordered_map>
 #include <utility>
+#ifdef CHUNKDB_WITH_OPENSSL
+#include <openssl/err.h>
+#endif
 #ifndef _WIN32
 #include <sys/uio.h>
 #endif
@@ -227,22 +230,32 @@ void FeedIo::CatchUp() {
         server_.Stop();
     };
     try {
+    bool batch_exhausted = false;
     for (;;) {
         std::vector<std::shared_ptr<SlotWatch>> states;
         bool stop;
         {
+            if (!batch_exhausted) {
+                if (auto* hook = hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kBeforeCatchUpWait, 0U);
+            }
             std::unique_lock lock(catchup_mutex_);
             // Sweep deferred ACK batches and terminal slot state even when
             // no client traffic arrives. Durable delivery wakes explicitly.
-            catchup_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] { return catchup_stop_ || catchup_wake_; });
+            if (!batch_exhausted)
+                catchup_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] { return catchup_stop_ || catchup_wake_; });
             stop = catchup_stop_; catchup_wake_ = false; states = slots_;
             catchup_signaled_.exchange(false, std::memory_order_acq_rel);
         }
+        batch_exhausted = false;
         for (const auto& state : states) {
             if (stop) state->Cancel();
             // An idle step waits for the wake of the event it needs, or the sweep.
-            for (std::size_t step = 0U; step < 64U && !state->Finished(); ++step)
+            constexpr std::size_t kBatchSize = 64U;
+            std::size_t step = 0U;
+            for (; step < kBatchSize && !state->Finished(); ++step)
                 if (!state->WorkStep()) break;
+            if (step == kBatchSize && !state->Finished()) batch_exhausted = true;
         }
         { std::lock_guard lock(catchup_mutex_);
           std::erase_if(slots_, [](const auto& state) { return state->Finished(); });
@@ -315,6 +328,7 @@ bool FeedIo::Permitted(Watch& watch) {
     watch.output.clear(); watch.bytes = 0U; watch.excess_frames = 0U;
     Queue(watch, std::make_shared<const std::string>(
         right->catalog() ? CommandEngine::LostCatalogWatchReply(state == ReadRightCheck::State::kNoUser)
+            : right->replication() ? CommandEngine::LostReplicationWatchReply(state == ReadRightCheck::State::kNoUser)
             : CommandEngine::LostWatchReply(state == ReadRightCheck::State::kNoUser, right->table())));
     watch.close = true;
     watch.close_immediate = true; // One best-effort nonblocking terminal write, then close.
@@ -411,9 +425,12 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         Queue(watch, std::move(bytes));
         lagging = true;
     }
-    for (std::size_t i = 0; i < 64U; ++i) {
-        auto entry = watch.held ? std::exchange(watch.held, nullptr) : watch.connection->session.watch->Next();
+    constexpr std::size_t kBatchSize = 64U;
+    std::size_t scan_budget = kBatchSize;
+    for (std::size_t i = 0; i < kBatchSize && scan_budget != 0U; ++i) {
+        auto entry = watch.held ? std::exchange(watch.held, nullptr) : watch.connection->session.watch->NextAvailable(scan_budget);
         if (!entry) {
+            if (scan_budget == 0U) WakePoll(); // More ring entries may already be ready.
             // The subscription has passed the merged pushes; no progress before their frame.
             if (!watch.merge.empty()) return;
             const auto now = std::chrono::steady_clock::now();
@@ -427,7 +444,9 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
             if (frame->size() <= share && watch.bytes <= share - frame->size()) Queue(watch, std::move(frame));
             return;
         }
-        if (entry->kind == FeedEntry::Kind::kChange || entry->kind == FeedEntry::Kind::kChunks)
+        if (entry->kind == FeedEntry::Kind::kChange || entry->kind == FeedEntry::Kind::kChunks ||
+            entry->kind == FeedEntry::Kind::kReplication || entry->kind == FeedEntry::Kind::kCollect ||
+            entry->kind == FeedEntry::Kind::kCompact)
             watch.next_progress = std::chrono::steady_clock::now() + std::chrono::milliseconds(server_.config_.feed_progress_ms);
         if (entry->kind == FeedEntry::Kind::kResync) watch.merge.Clear(); // It replaces the merged pushes.
         else if (entry->kind == FeedEntry::Kind::kChunks) {

@@ -49,6 +49,9 @@ struct ChunkFileCheck {
     }
 };
 
+using ChunkPresenceVisitor = std::function<void(const std::filesystem::path&, std::uint64_t revision,
+    std::uint64_t commit_time_ms, const std::vector<std::uint8_t>& presence)>;
+
 // Checks the image and WAL of chunk `coord` in the table directory
 // `table_dir` as chunkdb_verify checks them: the image is parsed, and the WAL
 // is replayed over it, or over the retained empty boundary `retained` of the
@@ -57,11 +60,12 @@ struct ChunkFileCheck {
 // crash-tail rules as the whole file. Without `check_wal`, only the image is
 // checked. Never throws for damage; it reports a finding. A WAL read
 // checkpoint may throw StatementStoppedError or CheckTableShutdownError.
+// The optional presence visitor sees the image and any newer recovered state.
 [[nodiscard]] ChunkFileCheck CheckChunkFiles(const std::filesystem::path& table_dir, const Geometry& geometry,
     const StoreId& epoch, FeatureFlags features, const ChunkCoord& coord,
     const std::optional<ChunkIndexRecord>& retained, std::optional<std::uint64_t> wal_cut = std::nullopt,
     bool check_wal = true, std::optional<std::uint64_t> wal_bytes = std::nullopt,
-    const std::function<void()>& read_checkpoint = {});
+    const std::function<void()>& read_checkpoint = {}, const ChunkPresenceVisitor& visit_presence = {});
 
 // The coordinates of the chunks with an image or a WAL in the table
 // directory `table_dir`, in ascending order. Listing takes no lock.

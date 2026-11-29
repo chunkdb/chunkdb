@@ -6,6 +6,7 @@
 #include "feed_protocol.hpp"
 #include "feed_slot_logging.hpp"
 #include "feed_slot_partitions.hpp"
+#include "feed_slots.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/logging.hpp"
 
@@ -41,6 +42,7 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     options.areas = slot.filters.areas;
     options.column_ids = slot.filters.column_ids;
     options.no_before = slot.filters.no_before; options.chunks = slot.filters.chunks;
+    options.channels = slot.filters.channels;
     if (options.after && table->lineage() && options.after->epoch == table->lineage()->parent_epoch &&
         options.after->revision == table->lineage()->fork_revision) options.after->epoch = table->store_id();
     auto start = slot.position;
@@ -59,6 +61,7 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     live_options.after.reset();
     live_options.ack_timeout_ms.reset();
     live_options.areas.clear();
+    live_options.channels.clear();
     live_options.column_ids.reset(); live_options.no_before = false;
     result->live_ = result->table_->SubscribeFeed(live_options, true);
     result->join_ = result->live_->position().revision;
@@ -250,10 +253,10 @@ bool SlotWatch::FlushAck(bool force) {
     { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
     if (!force && acknowledged <= written_) return true;
     table_->StageClaimedFeedSlotAck(claim_, {start_.epoch, acknowledged});
-    if (force && table_->ReadClaimedFeedSlot(claim_).durable_watermark < acknowledged)
+    if (force && table_->ReadClaimedFeedSlotStatus(claim_).durable_watermark < acknowledged)
         table_->SyncClaimedFeedSlot(claim_);
     table_->FlushClaimedFeedSlotAcks(claim_, force);
-    written_ = table_->ReadClaimedFeedSlot(claim_).position.revision;
+    written_ = table_->ReadClaimedFeedSlotStatus(claim_).position.revision;
     return acknowledged <= written_;
 }
 
@@ -403,19 +406,19 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (options_.notify) options_.notify();
     return true;
 }
-bool SlotWatch::Progress(const FeedSlot& slot) {
+bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     // The cursor has passed the merged pushes; no progress before their frame.
     if (Merging()) return FlushMerge();
     const auto now = std::chrono::steady_clock::now();
     if (now < next_progress_) return false;
     next_progress_ = now + options_.progress_interval;
     auto position = cursor_;
-    if (joined_ && live_) {
+    if (joined_ && live_ && !pending_) {
         const auto live_position = live_->Progress();
         if (!live_position) return false;
         position.revision = std::max(position.revision, live_position->revision);
     }
-    position.revision = std::min(position.revision, slot.durable_watermark);
+    position.revision = std::min(position.revision, durable_watermark);
     auto entry = std::make_shared<FeedEntry>();
     entry->kind = FeedEntry::Kind::kProgress;
     entry->position = position;
@@ -448,7 +451,7 @@ bool SlotWatch::Work() {
             {{"reason", "ack_timeout"}})), {}, true, false});
         return true;
     }
-    const auto slot = table_->ReadClaimedFeedSlot(claim_);
+    const auto slot = table_->ReadClaimedFeedSlotStatus(claim_);
     FlushAck(false);
     if (resync_) {
         auto entry = std::make_shared<FeedEntry>();
@@ -465,6 +468,7 @@ bool SlotWatch::Work() {
         options.after.reset();
         options.ack_timeout_ms.reset();
         options.areas.clear();
+        options.channels.clear();
         options.column_ids.reset(); options.no_before = false;
         live_ = table_->SubscribeFeed(options, true);
         join_ = live_->position().revision;
@@ -473,7 +477,7 @@ bool SlotWatch::Work() {
     }
     if (!joined_) {
         if (!archive_) {
-            if (slot.durable_watermark <= cursor_.revision) return Progress(slot) || changed;
+            if (slot.durable_watermark <= cursor_.revision) return Progress(slot.durable_watermark) || changed;
             const auto opening = std::chrono::steady_clock::now();
             archive_.emplace(table_->ReadClaimedFeedArchive(claim_, cursor_));
             auto elapsed = std::chrono::steady_clock::now() - opening;
@@ -494,7 +498,7 @@ bool SlotWatch::Work() {
             // The reader keeps only what this watch sends, so its budget
             // counts the frames this watch sends.
             if (Filtered())
-                archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks}, partition_floors_);
+                archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels}, partition_floors_);
             changed = true;
         }
         if (!pending_) {
@@ -510,7 +514,7 @@ bool SlotWatch::Work() {
         return true;
     }
     if (!pending_) pending_ = live_->Next();
-    if (!pending_) return Progress(slot) || changed;
+    if (!pending_) return Progress(slot.durable_watermark) || changed;
     if (pending_->kind == FeedEntry::Kind::kEnd) throw TableNotFoundError("watched table was dropped");
     if (pending_->kind == FeedEntry::Kind::kResync) {
         join_ = pending_->position.revision;
@@ -521,9 +525,9 @@ bool SlotWatch::Work() {
     }
     if (pending_->position.revision <= cursor_.revision) { pending_.reset(); projected_ = false; return true; }
     if (pending_->position.revision > slot.durable_watermark) {
-        // Merged pushes below the durable frontier need not wait for it.
-        const bool flushed = Merging() && FlushMerge();
-        return flushed || changed;
+        // The pending entry is already read from the live ring. Progress
+        // may cover the processed prefix, with any merged pushes sent first.
+        return Progress(slot.durable_watermark) || changed;
     }
     return Deliver(false) || changed;
 }
@@ -531,6 +535,14 @@ bool SlotWatch::Deliver(bool filtered) {
     // Partitioned slots deliver each change under its own revision.
     const bool coalesce = options_.chunks && partition_floors_.empty();
     const bool mutation = pending_->kind == FeedEntry::Kind::kChange || pending_->kind == FeedEntry::Kind::kChunks;
+    // The archive omits the frame for skipped mutations. Skip them before
+    // CHUNKS can merge them, while still moving the progress cursor.
+    if (mutation && (filtered ? !pending_->protocol_frame : !FeedEntryMatchesChannels(*pending_, options_.channels))) {
+        cursor_ = pending_->position;
+        pending_.reset();
+        projected_ = false;
+        return true;
+    }
     if (coalesce && mutation && !filtered && !projected_) {
         // Projected once, so a waiting push keeps its built frame and its place in the pool queue.
         auto projected = ChunkFeedEntry(pending_, table_->geometry(), options_.areas, options_.column_ids);

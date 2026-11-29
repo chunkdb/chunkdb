@@ -58,22 +58,18 @@ int CurrentSocketErrorCode();
 
 std::string FormatSocketError(int code);
 
-bool IsSocketTimeoutError(int code);
-
 bool IsSocketInterruptedError(int code);
 
 bool IsSocketPeerCloseError(int code);
-
-ConnectionTermination MakeSocketTermination(
-    std::string_view phase,
-    int socket_error_code,
-    bool log_peer_close);
 
 void LogConnectionTermination(const ConnectionTermination& termination);
 
 ConnectionTermination MakePhaseDeadlineTermination(
     std::string_view phase,
     std::string_view detail);
+
+// A streamed reply may have more buffers after this one.
+ConnectionTermination MakeWriteDeadlineTermination(std::size_t written, std::size_t size);
 
 void CloseSocket(SocketHandle socket_fd);
 

@@ -1,7 +1,7 @@
 # Back up and restore data
 
 You copy a running server and restore its data into a new directory.
-Use a connection with BACKUP or MANAGES USERS. Set `--backup-dir` for BACKUP TO or to restore a table online.
+Use a connection with BACKUP or MANAGES USERS to take a backup. Set `--backup-dir` for BACKUP TO and online table restore. BACKUP STREAM needs no `--backup-dir`.
 
 ## 1. Create the backup
 
@@ -28,14 +28,13 @@ On Linux and macOS, `--backup-dir` itself, every existing directory below it and
 Such a directory is refused, not changed; directories above `--backup-dir` are not checked.
 The configured backup and data directories themselves may use symbolic links, Windows directory junctions or extended-length (`\\?\`) paths.
 
-Writes continue during copying.
-Each table has its own cut, a revision through which all its committed changes are included.
-Transactions are included whole, but table cuts need not share one instant.
-Tables created after capture or dropped before capture completes can be omitted.
+The backup records a revision for each captured table. In a multi-table backup those revisions represent one cut of the catalog's table data, with each committed transaction included whole.
+For a multi-table backup, the server pauses table admission to capture the revisions. Ordinary writes can continue while it links and copies the files.
+Tables created after capture are outside the backup.
 
 ### Download a backup
 
-Run `BACKUP STREAM` on a connection whose client implements the [stream reply](PROTOCOL.md#backup-stream). It sends the full catalog and uses the same per-table cuts and inventory as BACKUP TO.
+Run `BACKUP STREAM` on a connection whose client implements the [stream reply](PROTOCOL.md#backup-stream). It sends the full catalog using the same common-cut rules and inventory as BACKUP TO.
 Write the nonempty bulk payloads in order to a private file, validate the container, and only publish the file after receiving the empty terminator. Protect the file as you would a directory backup.
 
 ```sh
@@ -57,7 +56,8 @@ chunkdb_server --data-dir /var/lib/chunkdb/restored
 
 Verification checks inventory, checksums, table cuts, and storage integrity without modifying the backup.
 The backup includes both column domains, coordinate-index boundaries, retained tombstones, and their deletion floors.
-Restore needs an absent or empty destination outside the backup directory.
+The restored table rebuilds present-block counts from the backed-up images and WAL. The per-chunk count files are derived from that state and are omitted from the backup.
+Restore needs an absent or empty destination that does not overlap its source.
 Stop any server intended to use that destination first.
 A server started without `--read-only` refuses a backup directory.
 
@@ -105,7 +105,7 @@ At startup the server checks every file against the backup inventory, so it read
 A missing, changed or extra file, or an incomplete backup, refuses the start.
 Reads return each table at its cut, and logins use the users and rights in the backup.
 Nothing in the backup is written, and the users file keeps its permissions, so the backup can still be verified and restored.
-The inventory check runs only at startup: a file changed or removed while the server runs is not noticed, and a chunk whose files were removed then reads as absent.
+The full inventory check runs only at startup. Keep the backup unchanged while serving it. Removing chunk files can make a chunk read as absent.
 Statements that change anything are refused; see [Read-only](SERVER_FLAGS.md#read-only).
 
 ## 4. Restore one table into a running server
@@ -117,8 +117,8 @@ DROP TABLE world_restored
 ```
 
 RESTORE TABLE copies one table of a completed backup under `--backup-dir` into a new table while the server keeps serving; it needs MANAGES USERS, ADMIN on `*`, or BACKUP and ADMIN on the new name, a matching prefix or `*`; the restored table falls under the grants that match its new name.
-The new table gets a new epoch with the backed-up epoch and cut as its lineage, and appears only once it is complete; a failure or crash before then leaves nothing behind.
-Server shutdown, CANCEL, KILL CONNECTION or a statement timeout cancels a running restore before it publishes the table; a client disconnect does not, and the server log reports each tenth of the copied bytes.
+The new table gets a new epoch with the backed-up epoch and cut as its lineage and appears when publication succeeds. An interruption before publication leaves the table name unused. A writer restart removes abandoned staging data.
+Server shutdown, CANCEL, KILL CONNECTION or a statement timeout can stop an online restore before its publication decision. A client disconnect alone leaves the restore running. Use SHOW CONNECTIONS to see the copy's progress.
 The backed-up table must have `table_lineage` and options the server's option flags allow.
 Its other table features must match the destination except for `commit_groups`, which follows the destination directory's owner.
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
@@ -228,7 +228,8 @@ The server logs a warning for anything it cannot remove.
 - A damaged chunk: see [Repair damaged chunks](#repair-damaged-chunks).
 - Unfinished migration recovery: restart the writer before taking another backup.
 - A fenced table: run RECOVER TABLE before taking another backup.
-- Unknown restore publication outcome: verify the destination before deciding whether to remove or use it.
+- `OUTCOME_UNKNOWN` from BACKUP TO, or exit status 3 from `chunkdb_restore`: publication may have happened. Verify the destination before deciding whether to use it.
+- A failed RESTORE TABLE can leave the new name fenced if publication succeeded and the server could not undo it. Check DESCRIBE and [RECOVER TABLE](reference/TABLES.md#notes) before retrying.
 - RESTORE TABLE `TABLE_EXISTS`: restore under another name with AS.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
 - `chunkdb_restore --area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
