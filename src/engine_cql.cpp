@@ -390,10 +390,6 @@ constexpr std::size_t kMaxStatementParameterBytes =
         literal);
 }
 
-void AppendValue(std::string& out, const Column&, const ColumnValue& value) {
-    Protocol::AppendValue(out, value);
-}
-
 std::size_t ValueReplyBytes(const ColumnValue& value) {
     std::optional<std::size_t> bulk;
     if (const auto* text = std::get_if<std::string>(&value)) bulk = text->size();
@@ -1295,11 +1291,13 @@ const User* CommandEngine::CurrentUser(SessionState& session) const {
         auto found = config_.users->FindForConnection(session.user, session.user_ticket);
         session.user_rights = found.has_value() ? std::make_shared<const User>(std::move(*found)) : nullptr;
         session.user_generation = generation;
+        session.read_right_table_size = 0U;
     }
     return session.user_rights.get();
 }
 
-std::optional<Right> CommandEngine::RightOnTable(SessionState& session, const std::string& table) const {
+std::optional<Right> CommandEngine::RightOnTable(
+    SessionState& session, const std::string& table, bool cache_read) const {
     if (!config_.require_auth) {
         return Right::kAdmin;
     }
@@ -1307,7 +1305,14 @@ std::optional<Right> CommandEngine::RightOnTable(SessionState& session, const st
     if (user == nullptr) {
         return std::nullopt;
     }
-    return RightOn(*user, table);
+    if (!cache_read || table.empty() || table.size() > session.read_right_table.size())
+        return RightOn(*user, table);
+    if (table == std::string_view(session.read_right_table.data(), session.read_right_table_size))
+        return session.read_right;
+    session.read_right = RightOn(*user, table);
+    std::copy(table.begin(), table.end(), session.read_right_table.begin());
+    session.read_right_table_size = table.size();
+    return session.read_right;
 }
 
 namespace {
@@ -1525,7 +1530,7 @@ void CommandEngine::DescribeLine(std::string_view line, StatementLogInfo& info) 
 }
 
 void CommandEngine::RequireRight(SessionState& session, const std::string& table, Right needed) const {
-    const auto right = RightOnTable(session, table);
+    const auto right = RightOnTable(session, table, needed == Right::kRead);
     if (!right.has_value()) {
         // As for a table that does not exist: names do not leak.
         throw TableNotFoundError("table '" + table + "' does not exist");
@@ -2486,15 +2491,11 @@ std::string CommandEngine::ExecuteStatement(
                     ChunkStore& store = lease.store();
                     RequireDimensions(store.geometry(), get.dims);
                     const auto& layout = store.geometry().layout();
-                    std::vector<std::size_t> columns = ColumnsOf(layout, get.columns);
-                    if (columns.empty()) {
-                        columns.resize(layout.schema().columns.size());
-                        for (std::size_t i = 0; i < columns.size(); ++i) {
-                            columns[i] = i;
-                        }
-                    }
+                    const auto columns = ColumnsOf(layout, get.columns);
+                    const auto count = columns.empty() ? layout.schema().columns.size() : columns.size();
+                    const auto column_at = [&](std::size_t slot) { return columns.empty() ? slot : columns[slot]; };
                     std::optional<std::vector<ColumnValue>> values;
-                    if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, columns));
+                    if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, columns, columns.empty()));
                     std::optional<std::uint64_t> version;
                     if (session.transaction != nullptr) {
                         auto& txn = *session.transaction;
@@ -2518,18 +2519,18 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (!values) Protocol::AppendNull(reply);
                     else {
-                        Protocol::AppendArrayHeader(reply, columns.size());
+                        Protocol::AppendArrayHeader(reply, count);
                         auto response_bytes = reply.size();
-                        for (const auto index : columns) {
+                        for (std::size_t slot = 0U; slot < count; ++slot) {
                             CheckStatementCancellation();
-                            const auto bytes = ValueReplyBytes((*values)[index]);
+                            const auto bytes = ValueReplyBytes((*values)[column_at(slot)]);
                             if (bytes > kMaxChunkRangeResponseBytes - response_bytes)
                                 throw std::out_of_range("GET BLOCK response exceeds the response byte limit; request fewer columns");
                             response_bytes += bytes;
                         }
                         reply.reserve(response_bytes);
-                        for (const std::size_t index : columns)
-                            AppendValue(reply, layout.schema().columns[index], (*values)[index]);
+                        for (std::size_t slot = 0U; slot < count; ++slot)
+                            Protocol::AppendValue(reply, (*values)[column_at(slot)]);
                     }
                     return reply;
                 },
@@ -2810,8 +2811,7 @@ std::string CommandEngine::ExecuteStatement(
                         };
                         read.covered = &covered;
                     }
-                    // Admitted rows: framing text before each encoded form.
-                    std::vector<ReplyParts::Piece> rows;
+                    ReplyParts reply;
                     std::size_t count = 0U;
                     std::size_t body_bytes = 0U;
                     // The framing around the rows is measured at every cell and
@@ -2820,7 +2820,9 @@ std::string CommandEngine::ExecuteStatement(
                     const auto prefix_bytes = [&](std::size_t cells) {
                         return AreaReplyPrefixBytes(get.with_schema, schema_version, paged, cells);
                     };
-                    std::size_t prefix_size = prefix_bytes(count);
+                    // Zero and one row have the same array-header width.
+                    const auto single_prefix = prefix_bytes(0U);
+                    std::size_t prefix_size = single_prefix;
                     std::size_t suffix_size = AreaReplySuffixBytes(paged, false, {}, get.dims);
                     ChunkCoord last_coord{};
                     bool last_more = false;
@@ -2835,16 +2837,29 @@ std::string CommandEngine::ExecuteStatement(
                             const auto next_count = count + static_cast<std::size_t>(entry.has_value());
                             const auto next_prefix = prefix_bytes(next_count);
                             const auto next_suffix = AreaReplySuffixBytes(paged, more, coord, get.dims);
-                            const auto single_prefix = prefix_bytes(static_cast<std::size_t>(entry.has_value()));
                             if (single_prefix > budget || next_suffix > budget - single_prefix) throw too_large();
                             const auto row_budget = budget - single_prefix - next_suffix;
-                            ReplyParts::Piece row;
+                            const auto framing_begin = reply.text().size();
+                            const auto reject_row = [&] {
+                                reply.text().resize(framing_begin);
+                                return false;
+                            };
+                            const auto fits_page = [&](std::size_t row_bytes) {
+                                return next_prefix <= budget && next_suffix <= budget - next_prefix &&
+                                    body_bytes <= budget - next_prefix - next_suffix &&
+                                    row_bytes <= budget - next_prefix - next_suffix - body_bytes;
+                            };
+                            const auto page_full = [&] {
+                                if (!paged) throw too_large();
+                                return reject_row();
+                            };
                             std::size_t row_bytes = 0U;
                             if (entry) {
-                                Protocol::AppendArrayHeader(row.text, static_cast<std::size_t>(get.dims) + 1U);
-                                Protocol::AppendInteger(row.text, coord.x);
-                                Protocol::AppendInteger(row.text, coord.y);
-                                if (get.dims == 3U) Protocol::AppendInteger(row.text, coord.z);
+                                Protocol::AppendArrayHeader(reply.text(), static_cast<std::size_t>(get.dims) + 1U);
+                                Protocol::AppendInteger(reply.text(), coord.x);
+                                Protocol::AppendInteger(reply.text(), coord.y);
+                                if (get.dims == 3U) Protocol::AppendInteger(reply.text(), coord.z);
+                                const auto row_framing = reply.text().size() - framing_begin;
                                 const bool private_state = table != nullptr &&
                                     (table->writes.contains(coord) ||
                                         (table->blocks && table->blocks->writes.contains(coord)));
@@ -2852,27 +2867,19 @@ std::string CommandEngine::ExecuteStatement(
                                     .presence_bitmap = std::move(entry->presence_bitmap), .vars = std::move(entry->vars), .written = true,
                                     .commit_time_ms = entry->commit_time_ms, .chunk_columns = std::move(entry->chunk_columns)};
                                 if (scaled) state = ScaleChunkState(store.geometry(), *scaled, *scale, columns, state);
-                                const auto form_size = SectionedChunkStateBytes(form_geometry, state, kVarMaxChunkBytesLimit, columns, scale);
+                                const SectionedChunkStateEncoding encoding(form_geometry, state, kVarMaxChunkBytesLimit, columns, scale);
+                                const auto form_size = encoding.size();
                                 const auto bulk_overhead = RespUnsignedBytes(form_size) + 2U;
-                                if (row.text.size() + bulk_overhead > row_budget ||
-                                    form_size > row_budget - row.text.size() - bulk_overhead) {
-                                    if (paged && !first_cell) return false;
+                                if (row_framing + bulk_overhead > row_budget ||
+                                    form_size > row_budget - row_framing - bulk_overhead) {
+                                    if (paged && !first_cell) return reject_row();
                                     throw AreaEntryTooLargeError(coord, get.dims, budget,
-                                        single_prefix + next_suffix + row.text.size() + bulk_overhead + form_size);
+                                        single_prefix + next_suffix + row_framing + bulk_overhead + form_size);
                                 }
-                                const auto form_bound = row_budget - row.text.size();
-                                row.body = EncodeSectionedChunkState(form_geometry, state, kVarMaxChunkBytesLimit,
-                                    columns, private_state, form_bound, scale);
-                                row_bytes = row.text.size() + RespUnsignedBytes(row.body.size()) + 2U + row.body.size();
-                                if (row_bytes > row_budget) throw too_large();
-                            }
-                            if (next_prefix > budget || next_suffix > budget - next_prefix ||
-                                body_bytes > budget - next_prefix - next_suffix ||
-                                row_bytes > budget - next_prefix - next_suffix - body_bytes) {
-                                if (!paged) throw too_large();
-                                return false;
-                            }
-                            if (entry) rows.push_back(std::move(row));
+                                row_bytes = row_framing + bulk_overhead + form_size;
+                                if (!fits_page(row_bytes)) return page_full();
+                                reply.AppendBulk(encoding.Encode(private_state, row_budget - row_framing));
+                            } else if (!fits_page(0U)) return page_full();
                             body_bytes += row_bytes;
                             first_cell = false;
                             count = next_count;
@@ -2886,17 +2893,12 @@ std::string CommandEngine::ExecuteStatement(
                     overlay_charge.Reset();
                     if (table != nullptr) TxnRead(*session.transaction, *table, store, covered);
                     if (info != nullptr) info->chunks = count;
-                    auto prefix = AreaReplyPrefix(get.with_schema, schema_version, paged, count);
+                    const auto prefix = AreaReplyPrefix(get.with_schema, schema_version, paged, count);
                     const auto suffix = AreaReplySuffix(paged, last_more, last_coord, get.dims);
                     // The page was admitted by these sizes.
                     if (prefix.size() != prefix_size || suffix.size() != suffix_size)
                         throw std::logic_error("area reply framing differs from its measured size");
-                    ReplyParts reply;
-                    reply.text() = std::move(prefix);
-                    for (auto& row : rows) {
-                        reply.text() += row.text;
-                        reply.AppendBulk(std::move(row.body));
-                    }
+                    reply.Prepend(prefix);
                     reply.text() += suffix;
                     return FinishReply(std::move(reply), continuation);
                 },

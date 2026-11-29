@@ -22,3 +22,4 @@
 - [Replication feed](REPLICATION_FEED.md): proposed sender for follower updates.
 
 - [Persistence design](PERSISTENCE.md) records checkpoint, rollback, publication, and platform sync details.
+- [Warm read costs](READ_PATH_COSTS.md) traces GET BLOCK, GET CHUNK and GET AREA from request bytes to reply bytes.
