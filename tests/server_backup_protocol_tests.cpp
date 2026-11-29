@@ -7,6 +7,7 @@
 #include "chunkdb/logging.hpp"
 #include "server_slots_test_utils.hpp"
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "verify.hpp"
@@ -23,9 +24,9 @@ std::string Backup(const std::filesystem::path& path) {
 }
 class CopyPause : public BackupTestHook {
   public:
-    explicit CopyPause(Point point = Point::kBeforeCopy) : point_(point) {}
-    void Run(Point point, std::string_view, std::uint64_t) override {
-        if (point != point_) return;
+    explicit CopyPause(Point point = Point::kBeforeCopy, std::string_view table = {}) : point_(point), table_(table) {}
+    void Run(Point point, std::string_view table, std::uint64_t) override {
+        if (point != point_ || (!table_.empty() && table != table_)) return;
         std::unique_lock lock(mutex_);
         if (entered_) return;
         entered_ = true; cv_.notify_all();
@@ -39,6 +40,7 @@ class CopyPause : public BackupTestHook {
     void Release() { std::lock_guard lock(mutex_); released_ = true; cv_.notify_all(); }
   private:
     Point point_;
+    std::string_view table_;
     std::mutex mutex_; std::condition_variable cv_;
     bool entered_ = false, released_ = false;
 };
@@ -103,7 +105,7 @@ void SaveStream(const std::filesystem::path& file, const std::vector<std::string
 }
 
 void StreamRoundTrip(bool tls) {
-    CopyPause pause;
+    CopyPause pause(BackupTestHook::Point::kAfterCut, "other");
     Harness harness(tls, false);
     auto writer = harness.Connect();
     writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2");
@@ -111,14 +113,16 @@ void StreamRoundTrip(bool tls) {
     writer->Send("SET BLOCK 0 0 IN t n = 7, data = $1\r\n$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
     const auto cut = Number(writer->Read());
     writer->Ok("CREATE TABLE other (n u8) CHUNK 2 x 2");
-    (void)writer->Command("SET BLOCK -1 2 IN other n = 42");
+    const auto other_cut = Number(writer->Command("SET BLOCK -1 2 IN other n = 42"));
     auto reader = harness.Connect();
     harness.catalog->SetBackupHookForTests(&pause);
     reader->Line("BACKUP STREAM");
     pause.Wait();
     Error(writer->Command("BACKUP STREAM"), "BUSY");
+    // Both writes follow the cut, although t's files have yet to be linked.
+    const auto other_after = Number(writer->Command("SET BLOCK -1 2 IN other n = 43"));
     const auto after = Number(writer->Command("SET BLOCK 0 0 IN t n = 8"));
-    assert(after > cut);
+    assert(after > cut && other_after > other_cut);
     pause.Release();
     const auto fragments = ReadBackupStream(*reader);
     assert(reader->Command("PING").value == "PONG");
@@ -149,7 +153,10 @@ void StreamRoundTrip(bool tls) {
         expected.emplace_back(std::uint64_t{7U});
         expected.emplace_back(BytesValue{std::vector<std::uint8_t>(payload.begin(), payload.end())});
         assert(lease->store().GetBlock(0, 0) == expected);
-        auto other = catalog.Find("other")->Acquire();
+        auto other_table = catalog.Find("other");
+        assert(other_table->lineage() && other_table->lineage()->fork_revision >= other_cut &&
+            other_table->lineage()->fork_revision < other_after);
+        auto other = other_table->Acquire();
         std::vector<ColumnValue> expected_other;
         expected_other.emplace_back(std::uint64_t{42U});
         assert(other->store().GetBlock(-1, 2) == expected_other);
@@ -360,6 +367,12 @@ void CopyAndResync(bool tls) {
     harness.catalog->SetBackupHookForTests(&pause);
     client->Line(Backup(backup.filename()));
     pause.Wait();
+    const auto connections = writer->Command("SHOW CONNECTIONS");
+    const auto copying = std::find_if(connections.items.begin(), connections.items.end(), [](const auto& item) {
+        return Field(item, "statement").value == "BACKUP";
+    });
+    assert(copying != connections.items.end() && Field(*copying, "state").value == "running");
+    assert(Field(*copying, "progress").type == '_');
     // Copy is held after the pin phase, and both data writes and DDL finish.
     const auto after = Number(writer->Command("SET BLOCK 0 0 IN t n = 8"));
     writer->Ok("ALTER TABLE t ADD COLUMN extra u16 DEFAULT 9");
@@ -533,7 +546,10 @@ void DropDuringListingAndPin(bool tls) {
     auto writer = harness.Connect(); writer->Ok("CREATE TABLE a (n u8) CHUNK 2 x 2");
     auto backup = harness.Connect(); harness.catalog->SetBackupHookForTests(&pause);
     backup->Line(Backup("snapshot")); pause.Wait();
-    writer->Line("DROP TABLE a"); pause.Release();
+    writer->Line("DROP TABLE a");
+    // Before pinning a multi-table cut, the backup holds feature admission exclusively.
+    BackupTestAccess::WaitFeatureMetadataReader(*harness.catalog);
+    pause.Release();
     const auto response = backup->Read(); harness.catalog->SetBackupHookForTests(nullptr);
     const auto dropped = writer->Read();
     assert(dropped.type == '+' && dropped.value == "OK");
@@ -591,7 +607,12 @@ void RestoreStatement() {
     Error(admin->Command(restore), "TABLE_EXISTS");
     Error(admin->Command("RESTORE TABLE absent FROM " + Quoted("it's-snap") + " AS other"), "INVALID_ARGUMENT");
     Error(admin->Command("RESTORE TABLE t FROM '../escape' AS other"), "INVALID_ARGUMENT");
-    Error(admin->Command("RESTORE TABLE t FROM 'missing' AS other"), "INTERNAL");
+    const auto missing = admin->Command("RESTORE TABLE t FROM 'missing' AS other");
+    assert(missing.type == '-' &&
+        missing.value == "ERR INVALID_ARGUMENT reason=invalid_argument backup 'missing' does not exist under --backup-dir");
+    std::filesystem::create_directory(destinations.path() / "no-marker");
+    Error(admin->Command("RESTORE TABLE t FROM 'no-marker' AS other"), "INTERNAL");
+    assert(harness.catalog->Find("other") == nullptr);
     admin->Ok("BEGIN");
     Error(admin->Command(restore + " AS other"), "INVALID_ARGUMENT");
     admin->Ok("ROLLBACK");

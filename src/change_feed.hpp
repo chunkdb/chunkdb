@@ -27,11 +27,14 @@ namespace chunkdb {
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
     enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
-        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait };
+        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait };
     virtual ~FeedTestHook() = default;
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };
 struct FeedTestAccess {
+#ifdef CHUNKDB_FAILPOINTS
+    static void SynchronizeCompletionWait(ChunkStore& store);
+#endif
     static void SetHook(Table& table, FeedTestHook* hook);
     // Quiescent tests only: install before starting writers, remove after joining them.
     static void SetWriteHook(Table& table, FeedTestHook* hook);
@@ -306,7 +309,6 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
   private:
     friend class ChangeFeed;
     friend class FeedWriteGuard;
-    friend struct BackupTestAccess;
     friend struct FeedTestAccess;
     ChangeFeed::Producer& ThreadProducer();
     const std::uint64_t id_;

@@ -37,6 +37,7 @@ The barrier drains its tracked set and sets the durability floor under the check
 A publication before the drain left its unsynced artifacts in the drained set.
 A later one sees the floor and syncs its replacement before removing or replacing a WAL.
 A conditional write or transaction that syncs its chunk's files itself leaves them in every drain until its syncs end.
+Before acknowledging a barrier or persisting a slot frontier, the pass waits for active boundary syncs and checks the table fence.
 Writes acknowledged after it started may require the next barrier.
 A failed sync fences the table and reports an unknown barrier outcome. An error before the sync leaves the tracking set eligible for retry while the table is healthy.
 File and directory path syncs identify the opened object by its native file ID, including through archive links. Each table tracks active syncs under a short mutex and waits for a device sync only when the native ID matches. The barrier still syncs independent files in parallel.
@@ -114,7 +115,7 @@ ACK positions are monotonic; [change feed](../reference/FEED.md#notes) describes
 Archives are released only using persisted positions; a sync failure fences the store.
 A slot pass drains its tracked set and sets the FLUSH WAL durability floor under the checkpoint publication lock, then syncs it without the lock, except on Windows; a store's first pass also syncs every WAL and image under the lock; checkpoints and the writes waiting on them do not wait for its syncs.
 
-Online backup pins completed per-table cuts and copies their checked inventory before publishing the synced completion record.
+Online backup pins each table's completed revision at the common cut and copies the checked inventory before publishing the synced completion record.
 It captures schema, users and the completed migrations ledger under one metadata gate, waits for active migrations and refuses unfinished recovery, a fenced catalog or table.
 Restore publishes a guarded new directory with fresh identities; an incomplete guard takes precedence over any completion record.
 See [backup](../BACKUP.md) and [storage format](../STORAGE_FORMAT.md).

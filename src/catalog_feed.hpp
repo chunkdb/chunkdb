@@ -122,6 +122,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     void TrimLocked() noexcept;
     void Unsubscribe(CatalogSubscription* subscription) noexcept;
     [[nodiscard]] std::vector<std::function<void()>> NotifiesLocked() const;
+    void NotifyFailed() noexcept;
     // Tables `state` could not read, for the next Refresh to read again.
     void RetryLocked(const CatalogState& state);
 
@@ -177,8 +178,8 @@ class CatalogSubscription {
     const std::shared_ptr<CatalogFeed> feed_;
     const bool users_;
     const std::uint64_t start_;
-    const std::function<void()> notify_;
     // Under the feed's mutex_.
+    std::function<void()> notify_;
     std::uint64_t next_ = 0U;
     bool whole_ = true;
     // AFTER could not be served: resync comes before the whole catalog.
