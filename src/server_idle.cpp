@@ -95,6 +95,7 @@ bool IdleIo::Add(std::shared_ptr<ServerConnection> connection) {
 }
 
 void IdleIo::Reply(ServerConnection& connection, std::string response, bool listing) {
+    connection.payload.parsed_block.reset();
     connection.response = std::move(response);
     // A listing reserves its encoded size once it is built; one the listing
     // reserve cannot hold is refused from the control reserve instead.
@@ -374,7 +375,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
         // that follow it start another. Before it, the HELLO deadline bounds
         // the whole exchange.
         if (connection.session.greeted) RestartPieceDeadline(connection, now());
-        connection.payload = server_.engine_->PlanPayload(connection.session, connection.request_line);
+        connection.payload = server_.engine_->PlanPayloadWithSyntaxCache(
+            connection.session, connection.request_line, block_syntax_budget_);
         connection.control_request = !connection.session.greeted || ControlRequest(connection.request_line);
         if (!connection.control_request && !data_line_credit_->Owns(connection.line_credit)) {
             auto credit = data_line_credit_->TryAcquire(server_.config_.max_line_bytes + 4096U);
@@ -441,7 +443,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
                 .total_limit = discard ? server_.config_.max_unparsed_parameter_bytes : plan.parameter_bytes_limit,
                 .discard = discard, .opaque = &plan.opaque_parameters, .rejections = &plan.parameter_rejections,
                 .opaque_limit = server_.config_.max_unparsed_parameter_bytes,
-            });
+            }, std::move(connection.parameters));
             connection.framing_started = true;
         }
     }
@@ -831,6 +833,10 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
     if (keep) connection.request_line.clear();
     else std::string{}.swap(connection.request_line);
     connection.parameters.clear();
+    // Keep small frame lists for the next request without retaining a wide
+    // request's vector for the lifetime of the connection.
+    if (connection.parameters.capacity() > 8U)
+        std::vector<std::optional<std::string>>{}.swap(connection.parameters);
     connection.frames.reset();
     connection.payload_credit.reset();
     if (connection.pending.empty() && !(keep && data_line_credit_->Owns(connection.line_credit))) {
@@ -1120,9 +1126,9 @@ void IdleIo::Run() {
         if (found != clients.end() && found->second.connection == connection) into.push_back(found->first);
     };
     // After a step: the events the connection waits for and its next deadline.
-    const auto settle = [&](std::uint64_t token, Owned& owned, Clock::time_point now) {
+    const auto settle = [&](std::uint64_t token, Owned& owned) {
         const auto& connection = *owned.connection;
-        const bool delayed = connection.phase == Phase::kReply && now < connection.session.reply_not_before;
+        const bool delayed = connection.phase == Phase::kReply && Clock::now() < connection.session.reply_not_before;
         const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
         poller_.Set(token, connection.socket,
             static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait));
@@ -1200,7 +1206,7 @@ void IdleIo::Run() {
                 }
                 if (connection) {
                     // A registration the poller refuses closes only this connection.
-                    try { settle(token, found->second, Clock::now()); continue; }
+                    try { settle(token, found->second); continue; }
                     catch (const std::exception& error) { Abandon(connection, error); }
                 }
                 // Handed on, which Serve took out of the wait first, or closed.

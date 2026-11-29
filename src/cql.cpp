@@ -401,7 +401,7 @@ class Parser {
   private:
     // Tokens are read as the parser reaches them, so the first error in the
     // line is the one reported. A deque keeps earlier tokens in place.
-    [[nodiscard]] const Token& Peek() {
+    [[nodiscard]] Token& Peek() {
         if (next_ == tokens_.size()) {
             tokens_.push_back(Next());
         }
@@ -430,8 +430,8 @@ class Parser {
         }
         return tokens_[next_ + 1U];
     }
-    const Token& Take() {
-        const Token& token = Peek();
+    Token& Take() {
+        Token& token = Peek();
         if (token.kind != TokenKind::kEnd) {
             ++next_;
         }
@@ -439,7 +439,10 @@ class Parser {
     }
 
     [[nodiscard]] bool IsKeyword(const Token& token, std::string_view keyword) const {
-        return token.kind == TokenKind::kWord && Lower(token.text) == keyword;
+        return token.kind == TokenKind::kWord &&
+            std::equal(token.text.begin(), token.text.end(), keyword.begin(), keyword.end(), [](char actual, char lower) {
+                return (actual >= 'A' && actual <= 'Z' ? static_cast<char>(actual - 'A' + 'a') : actual) == lower;
+            });
     }
     // NULL, TRUE, FALSE, INF and NAN, which Value reads as values.
     [[nodiscard]] static bool IsLiteralWord(const Token& token) {
@@ -482,10 +485,10 @@ class Parser {
         if (token.kind != TokenKind::kWord) {
             Fail(token.column, std::string("expected ") + what + ", got " + Quote(token));
         }
-        if (token.text != Lower(token.text)) {
+        if (std::any_of(token.text.begin(), token.text.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) {
             Fail(token.column, "names are lowercase: " + Quote(token));
         }
-        return Take().text;
+        return std::move(Take().text);
     }
 
     // The `epoch revision` after AFTER: 32 hex digits, read as text so that a
@@ -562,11 +565,11 @@ class Parser {
                 return value;
             }
             case TokenKind::kText:
-                return Text{.value = Take().text};
+                return Text{.value = std::move(Take().text)};
             case TokenKind::kBytes:
                 return BytesOf(Take());
             case TokenKind::kBits:
-                return Bits{.digits = Take().text};
+                return Bits{.digits = std::move(Take().text)};
             case TokenKind::kParameter: {
                 const std::size_t column = token.column;
                 if (!parameter_allowed) {
@@ -623,6 +626,13 @@ class Parser {
         if (enclosed) ExpectToken(TokenKind::kClose, ")");
         return columns;
     }
+    [[nodiscard]] std::string FeedChannel() {
+        const Token& channel = Peek();
+        if (channel.kind != TokenKind::kText) Fail(channel.column, "expected a quoted channel name, got " + Quote(channel));
+        if (!IsValidFeedChannel(channel.text))
+            Fail(channel.column, "channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
+        return Take().text;
+    }
     template<class Filters>
     bool FeedFilter(Filters& filters) {
         const auto column = Peek().column;
@@ -645,6 +655,12 @@ class Parser {
         } else if (Accept("chunks")) {
             if (filters.chunks) Fail(column, "CHUNKS is given twice");
             filters.chunks = true;
+        } else if (Accept("channel")) {
+            if (!filters.channels.empty()) Fail(column, "CHANNEL is given twice");
+            do {
+                if (filters.channels.size() == kMaxFeedChannels) Fail(Peek().column, "a watch or slot takes at most 64 channels");
+                filters.channels.push_back(FeedChannel());
+            } while (AcceptToken(TokenKind::kComma));
         } else return false;
         return true;
     }
@@ -751,11 +767,7 @@ class Parser {
     [[nodiscard]] std::shared_ptr<const Publish> PublishClause() {
         if (!Accept("publish")) return nullptr;
         auto publish = std::make_shared<Publish>();
-        const Token& channel = Peek();
-        if (channel.kind != TokenKind::kText) Fail(channel.column, "expected a quoted channel name, got " + Quote(channel));
-        if (!IsValidFeedChannel(channel.text))
-            Fail(channel.column, "channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
-        publish->channel = Take().text;
+        publish->channel = FeedChannel();
         const std::size_t column = Peek().column;
         publish->payload = Value(true);
         const auto* text = std::get_if<Text>(&publish->payload);
@@ -1656,6 +1668,9 @@ class Parser {
                 if (Accept("slot")) {
                     if (watch.slot) Fail(column, "SLOT is given twice");
                     watch.slot = SlotName();
+                } else if (Accept("replication")) {
+                    if (watch.replication) Fail(column, "REPLICATION is given twice");
+                    watch.replication = true;
                 } else if (FeedFilter(watch)) {
                 } else if (Accept("takeover")) {
                     if (watch.takeover) Fail(column, "TAKEOVER is given twice");
@@ -1679,6 +1694,9 @@ class Parser {
                     watch.after = AfterPosition();
                 } else break;
             }
+            if (watch.replication && (watch.slot || !watch.areas.empty() || watch.columns || watch.no_before ||
+                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty() || !watch.channels.empty()))
+                Fail(1, "WATCH REPLICATION takes only AFTER");
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
             if (watch.takeover && !watch.slot) Fail(1, "TAKEOVER requires SLOT");
             if (!watch.partitions.empty() && !watch.slot) Fail(1, "PARTITION requires SLOT");

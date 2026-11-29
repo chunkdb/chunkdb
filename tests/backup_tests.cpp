@@ -67,6 +67,13 @@ struct BackupTestAccess {
         std::unique_lock lock(gate.mutex_);
         assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.exclusive_waiters_ != 0U; }));
     }
+    static void AssertCompletionWait(ChunkStore& store) {
+        auto& producers = *store.write_producers_;
+        // The backup hook signals under this mutex. With the writer still
+        // paused, acquiring it here means the counted waiter released it to wait.
+        std::lock_guard lock(producers.completion_mutex_);
+        assert(producers.completion_waiters_.load(std::memory_order_seq_cst) != 0U);
+    }
 };
 }
 namespace {
@@ -479,6 +486,65 @@ void TargetAndCancellation() {
     assert(!std::filesystem::exists(root / "cancelled" / kBackupMarkerName));
     (void)catalog.BackupTo(root / "later", {});
 }
+class CompletionWaitNotice final : public BackupTestHook {
+  public:
+    void Run(Point point, std::string_view, std::uint64_t revision) override {
+        if (point == Point::kWaitingForCompletion) entered_.set_value(revision);
+    }
+    std::uint64_t Wait(ChunkStore& store) {
+        auto cut = entered_.get_future();
+        assert(cut.wait_for(10s) == std::future_status::ready);
+        BackupTestAccess::AssertCompletionWait(store);
+        return cut.get();
+    }
+  private:
+    std::promise<std::uint64_t> entered_;
+};
+void CompletionWaitSleepsUntilCancelOrWrite() {
+    ScopedTempDir temp("chunkdb-backup-completion-wait");
+    const auto root = std::filesystem::canonical(temp.path());
+    TableCatalog catalog(Config(root / "source", DurabilityMode::kFsyncWal));
+    (void)feed_test::CreateDefault(catalog);
+    auto lease = catalog.Find("default")->Acquire();
+    auto& store = lease->store();
+    WriteCounter(store, {0, 0}, 1);
+    auto snapshot = store.BeginTxnSnapshot(txn_test::kTxnDuration);
+    auto state = store.ReadChunkStateAt(*snapshot, 0, 0);
+    txn_test::SetCounter(&state, 2);
+    std::vector<TxnChunkWrite> writes{{.coord = {0, 0}, .state = std::move(state)}};
+    constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
+    store.ArmTxnPauseForTests(point);
+    auto transaction = std::async(std::launch::async, [&] {
+        return store.CommitTransaction(*snapshot, {}, std::move(writes));
+    });
+    assert(store.WaitForTxnPauseForTests(point));
+
+    CompletionWaitNotice cancelled_wait;
+    catalog.SetBackupHookForTests(&cancelled_wait);
+    std::stop_source cancel;
+    auto cancelled = std::async(std::launch::async, [&] {
+        return Error([&] { (void)catalog.BackupTo(root / "cancelled", {.cancelled = cancel.get_token()}); });
+    });
+    const auto cancelled_cut = cancelled_wait.Wait(store);
+    cancel.request_stop();
+    assert(cancelled.wait_for(10s) == std::future_status::ready);
+    assert(cancelled.get() == "backup cancelled");
+    assert(std::filesystem::exists(root / "cancelled" / kBackupIncompleteName));
+    assert(!std::filesystem::exists(root / "cancelled" / kBackupMarkerName));
+
+    CompletionWaitNotice completed_wait;
+    catalog.SetBackupHookForTests(&completed_wait);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "later", {}); });
+    const auto completed_cut = completed_wait.Wait(store);
+    store.ResumeTxnForTests(point);
+    assert(backup.wait_for(10s) == std::future_status::ready);
+    const auto result = backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+    const auto committed = transaction.get();
+    assert(cancelled_cut >= committed && completed_cut >= committed);
+    assert(result.tables.size() == 1U && result.tables[0].revision == completed_cut);
+    assert(txn_test::CounterOf(ReadBackup(root / "later", "default", {0, 0})) == 2U);
+}
 void CompletionAndPoison() {
     ScopedTempDir temp("chunkdb-backup-completion");
     const auto root = std::filesystem::canonical(temp.path());
@@ -633,9 +699,12 @@ void PlainWriterBounds(bool before_slot) {
     const auto cut = backup_pause.Wait();
     if (before_slot) assert(cut < revision);
     else assert(cut >= revision);
+    // An included writer may need the wait mutex to finish its scope.
+    if (!before_slot) backup_pause.Release();
     writer_pause.Release(); writer.get();
     FeedTestAccess::SetWriteHook(*table, nullptr);
-    backup_pause.Release(); (void)backup.get(); catalog.SetBackupHookForTests(nullptr);
+    if (before_slot) backup_pause.Release();
+    (void)backup.get(); catalog.SetBackupHookForTests(nullptr);
     assert(txn_test::CounterOf(ReadBackup(root / "backup", "default", {0, 0})) == (before_slot ? 11U : 22U));
 }
 void EndedFeedDoesNotClearNewProducers() {
@@ -1358,7 +1427,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--orphaned-staging") { OrphanedStagingCleanup(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--path-regressions") { TargetComponentReplacement(); StagingOwnerValidation(); StagingCollisionRetainsExistingEntry(); PathDurabilityFailuresRemainGuarded(); SharedTargetDirectories(); return 0; }
     TargetComponentReplacement(); StagingCollisionRetainsExistingEntry(); PathDurabilityFailuresRemainGuarded(); SharedTargetDirectories();
-    if (argc == 2 && std::string_view(argv[1]) == "--completion") { CompletionAndPoison(); CommitBeforeIntentRemoval(); return 0; }
+    if (argc == 2 && std::string_view(argv[1]) == "--completion") {
+        CompletionWaitSleepsUntilCancelOrWrite(); CompletionAndPoison(); CommitBeforeIntentRemoval(); return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--generation") { FailedGenerationAndEmptyCatalog(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--pin-regressions") {
         PlainWriterBounds(true); PlainWriterBounds(false); EndedFeedDoesNotClearNewProducers();
@@ -1374,7 +1445,8 @@ int main(int argc, char** argv) {
     FailedIndexRefusesBackup();
     CancelBetweenBoundedWalReplayReads();
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) { CutAndProgress(mode); AcknowledgedLoad(mode); }
-    CopyReleasesHoldsAndBusy(); TargetAndCancellation(); CompletionAndPoison(); CommitBeforeIntentRemoval(); FailedGenerationAndEmptyCatalog(); CancelCatalogWaitAndRestrictions();
+    CopyReleasesHoldsAndBusy(); TargetAndCancellation(); CompletionWaitSleepsUntilCancelOrWrite();
+    CompletionAndPoison(); CommitBeforeIntentRemoval(); FailedGenerationAndEmptyCatalog(); CancelCatalogWaitAndRestrictions();
     for (unsigned defect = 0; defect < 5U; ++defect) ColdRecovery(defect);
     std::puts("backup core passed: 3 cut modes, 3 load modes x3 tables x155 acknowledgements, 5 cold cases, 18 focused groups");
 }

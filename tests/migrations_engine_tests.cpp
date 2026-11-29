@@ -719,8 +719,8 @@ void UserAndSlotFencing() {
     }
 }
 
-void OrdinaryDropGrantFencing() {
-    test::ScopedTempDir dir("chunkdb-migrations-normal-drop");
+void OrdinaryMoveGrantFencing(bool rename, bool unit) {
+    test::ScopedTempDir dir("chunkdb-migrations-normal-move");
     Engine e(dir.path(), true);
     Reply(e.Run(kCreate), "+OK\r\n");
     e.users->Create("limited", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
@@ -728,18 +728,30 @@ void OrdinaryDropGrantFencing() {
     SessionState second;
     assert(test::LoginOnEngine(*e.engine, second, "admin", "admin-password").front() == '%');
     Pause pause;
-    pause.pause_at = MigrationTestHook::Point::kBeforeUserUpdate;
+    // DROP and RENAME publish their journal directly. The catalog's kPrepared
+    // hook pauses the move with the journal durable and both locks held.
     e.catalog->SetMigrationTestHook(&pause);
-    e.users->SetMigrationTestHook(&pause);
-    auto drop = std::async(std::launch::async, [&] { return e.Run("DROP TABLE realm"); });
+    auto move = std::async(std::launch::async, [&] {
+        return e.Run(rename ? "ALTER TABLE realm RENAME TO renamed" : "DROP TABLE realm");
+    });
     pause.WaitPrepared();
-    auto grant = std::async(std::launch::async, [&] { return e.engine->Execute(second, "MIGRATE 'grant' GRANT WRITE ON realm TO limited"); });
+    const auto pending = ReadMigrationJournal(dir.path());
+    assert(pending && pending->catalog_operation && pending->table == "realm");
+    assert(pending->directory_action == (rename ? MigrationDirectoryAction::kRename : MigrationDirectoryAction::kDrop));
+    assert(e.users->Find("limited")->grants.at("realm") == Right::kRead);
+    std::string statement = "MIGRATE 'grant' GRANT WRITE ON realm TO limited";
+    if (unit) statement += "; GRANT READ ON realm TO admin";
+    auto grant = std::async(std::launch::async, [&] { return e.engine->Execute(second, statement); });
     pause.WaitAdmission();
-    assert(grant.wait_for(30ms) == std::future_status::timeout);
     pause.Release();
-    Reply(drop.get(), "+OK\r\n"); Reply(grant.get(), "+applied\r\n");
-    e.users->SetMigrationTestHook(nullptr); e.catalog->SetMigrationTestHook(nullptr);
-    assert(e.users->Find("limited")->grants.at("realm") == Right::kWrite);
+    Reply(move.get(), "+OK\r\n");
+    Reply(grant.get(), "+applied\r\n");
+    e.catalog->SetMigrationTestHook(nullptr);
+    const auto grants = e.users->Find("limited")->grants;
+    assert(grants.at("realm") == Right::kWrite && !e.catalog->Find("realm"));
+    if (rename) assert(e.catalog->Find("renamed") && grants.at("renamed") == Right::kRead);
+    if (unit) assert(e.users->Find("admin")->grants.at("realm") == Right::kRead);
+    assert(e.catalog->Migrations().size() == 1U && !ReadMigrationJournal(dir.path()));
 }
 
 // A watch rechecks READ from the published rights view: a migration holding
@@ -1198,7 +1210,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-records") { LedgerLimit(false); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-bytes") { LedgerLimit(true); return 0; }
     ConditionalDdl(); ConditionalColumnsRefusePoisonedStore(); ConditionalJournalValidationAndRecovery();
-    UsersProgressDuringDropLeaseDrain(); GrammarAndRecords(); NarrowingAndSlots(); SlotOwnersInMigrations(); NarrowingScanOutsideCatalogAdmission(); NarrowingRefusalLeavesNoTrace(); NarrowingEndFailureFences(); RightsAndDrop(); RecordedNamesFollowRights(); UnparseableRecordNeedsEveryTable(); ListingWithoutAdminSkipsLedger(); ConcurrentNameAndDdl(); UserAndSlotFencing(); OrdinaryDropGrantFencing(); RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
+    UsersProgressDuringDropLeaseDrain(); GrammarAndRecords(); NarrowingAndSlots(); SlotOwnersInMigrations(); NarrowingScanOutsideCatalogAdmission(); NarrowingRefusalLeavesNoTrace(); NarrowingEndFailureFences(); RightsAndDrop(); RecordedNamesFollowRights(); UnparseableRecordNeedsEveryTable(); ListingWithoutAdminSkipsLedger(); ConcurrentNameAndDdl(); UserAndSlotFencing();
+    RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
     ListingUsesRightsAtLedgerAdmission(); UnitRejectsMissingJournalParticipants(); ConditionalUnitUsesConcurrentCreate(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget();
     LedgerLimit(false); LedgerLimit(true);
+    OrdinaryMoveGrantFencing(false, false); OrdinaryMoveGrantFencing(false, true); OrdinaryMoveGrantFencing(true, true);
 }

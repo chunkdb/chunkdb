@@ -30,6 +30,11 @@
 
 namespace chunkdb {
 namespace {
+void RequireLiveSlot(const FeedSlotRecord& slot) {
+    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
+        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
+}
+
 struct Segment {
     std::filesystem::path wal;
     std::filesystem::path base;
@@ -666,16 +671,36 @@ std::size_t FeedSlots::size() const {
     std::lock_guard lock(mutex_);
     return records_.slots.size();
 }
-FeedSlot FeedSlots::Get(std::string_view name) const {
-    store_.ThrowIfDurabilityPoisoned();
-    std::lock_guard lock(mutex_);
+const FeedSlotRecord& FeedSlots::FindSlot(std::string_view name) const {
     const auto it = std::find_if(records_.slots.begin(), records_.slots.end(),
         [&](const auto& slot) { return slot.name == name; });
     if (it == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
-    FeedSlot slot{it->name, {records_.epoch, it->written}, records_.durable_watermark, 0U, it->lost, it->filters, it->schema_filter_lost, it->owner};
-    slot.resync = it->resync;
-    slot.partitions = it->partitions;
+    return *it;
+}
+FeedSlot FeedSlots::Get(std::string_view name) const {
+    store_.ThrowIfDurabilityPoisoned();
+    std::lock_guard lock(mutex_);
+    const auto& record = FindSlot(name);
+    FeedSlot slot{record.name, {records_.epoch, record.written}, records_.durable_watermark, 0U, record.lost,
+        record.filters, record.schema_filter_lost, record.owner};
+    slot.resync = record.resync;
+    slot.partitions = record.partitions;
     return slot;
+}
+FeedSlotStatus FeedSlots::GetStatus(std::string_view name, const std::vector<std::uint16_t>& held) const {
+    store_.ThrowIfDurabilityPoisoned();
+    std::lock_guard lock(mutex_);
+    const auto& record = FindSlot(name);
+    RequireLiveSlot(record);
+    auto written = record.written;
+    if (!record.partitions.empty() && !held.empty()) {
+        written = std::numeric_limits<std::uint64_t>::max();
+        for (const auto partition : held) {
+            if (partition >= record.partitions.size()) throw std::logic_error("held partition is outside the slot");
+            written = std::min(written, record.partitions[partition].written);
+        }
+    }
+    return {{records_.epoch, written}, records_.durable_watermark};
 }
 FeedArchiveReader FeedSlots::Reader(FeedPosition after) {
     std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
@@ -700,11 +725,7 @@ FeedArchiveReader FeedSlots::ReaderCompletedPrefix(std::string_view slot_name, F
     {
         std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
         std::lock_guard lock(mutex_);
-        const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
-            [&](const auto& record) { return record.name == slot_name; });
-        if (slot == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(slot_name));
-        if (slot->lost) throw FeedSlotLostError(slot->schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-            slot->schema_filter_lost ? "schema_filter" : "retention_limit");
+        RequireLiveSlot(FindSlot(slot_name));
         if (after.epoch != records_.epoch || after.revision > records_.durable_watermark)
             throw std::invalid_argument("archive position has wrong epoch or exceeds durable watermark");
         auto earliest = records_.durable_watermark;
