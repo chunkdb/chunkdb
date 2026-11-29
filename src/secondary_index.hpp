@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -78,6 +79,7 @@ struct IndexIdentity {
     std::uint64_t schema_version = 1U;
     friend bool operator==(const IndexIdentity&, const IndexIdentity&) = default;
 };
+[[nodiscard]] std::optional<IndexIdentity> ReadSecondaryIndexIdentity(const std::filesystem::path& directory);
 enum class IndexState : std::uint8_t { kBuilding = 1, kReady = 2 };
 struct IndexRunRef {
     std::uint64_t generation = 0U;

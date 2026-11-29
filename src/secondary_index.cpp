@@ -355,6 +355,18 @@ bool IsSecondaryIndexDataFile(const std::string& name) {
         std::string_view(name).substr(kRunPrefix.size()) == std::to_string(generation));
 }
 
+std::optional<IndexIdentity> ReadSecondaryIndexIdentity(const std::filesystem::path& directory) {
+    const auto path = directory / kManifestName;
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error))) return std::nullopt;
+    try {
+        return ParseIndexManifest(LoadWhole(path)).identity;
+    } catch (const std::runtime_error&) {
+        // Only bounded, valid manifests establish ownership for stats.
+        return std::nullopt;
+    }
+}
+
 void RequireIndexableColumn(const Column& column, std::uint32_t prefix) {
     switch (column.type.kind) {
         case ColumnKind::kText:

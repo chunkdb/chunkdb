@@ -1410,6 +1410,8 @@ TableCatalog::TableCatalog(CatalogConfig config)
 }
 
 TableCatalog::~TableCatalog() {
+    table_stats_sampler_.request_stop();
+    if (table_stats_sampler_.joinable()) table_stats_sampler_.join();
     // The sampler reads the tables; it stops before they close.
     disk_sampler_.request_stop();
     if (disk_sampler_.joinable()) disk_sampler_.join();
@@ -3182,9 +3184,8 @@ std::optional<WalArchiveStatus> TableCatalog::ArchiveStatus() const {
     return archiver_->Status();
 }
 
-std::optional<std::filesystem::path> TableCatalog::ArchiveTableWalDirectory(const StoreId& epoch) const {
-    if (!archiver_) return std::nullopt;
-    return archiver_->TableWalDirectory(epoch);
+WalArchiveUsage TableCatalog::SampledWalArchiveUsage(const StoreId& epoch) const {
+    return archiver_ ? archiver_->SampledUsage(epoch) : WalArchiveUsage{};
 }
 
 void TableCatalog::RunArchivePass() {

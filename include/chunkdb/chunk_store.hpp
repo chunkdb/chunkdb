@@ -1088,6 +1088,7 @@ class ChunkStore {
     // Populated chunks, metadata-only chunks included.
     [[nodiscard]] std::uint64_t PopulatedChunkCount();
     [[nodiscard]] StoreCoordinateStats CoordinateStats();
+    [[nodiscard]] std::optional<std::uint64_t> SampledPresentBlocks() const noexcept;
     [[nodiscard]] std::uint64_t RetainedTombstoneCount();
     [[nodiscard]] std::uint64_t RetainedDeletionFloor();
     [[nodiscard]] bool HasWrittenChunkIdentities() const;
@@ -1631,7 +1632,12 @@ class ChunkStore {
     // Declared before the cache so borrowed node pointers outlive cached chunks.
     std::shared_ptr<ChunkCoordinateIndex> coordinate_index_;
     std::shared_ptr<ChunkCoordinateIndex> read_only_retained_index_;
+    // Cold reads use this mutex only to copy or publish the retained index.
+    std::mutex read_only_retained_index_mutex_;
+    // Only scans and table stats serialize coordinate rebuilds here.
     std::mutex coordinate_index_refresh_mutex_;
+    std::atomic<std::uint64_t> read_only_present_blocks_{0U};
+    std::atomic<bool> read_only_present_blocks_valid_{false};
     std::pair<std::uint64_t, std::uint64_t> coordinate_index_generation_{};
     std::optional<std::uint64_t> coordinate_index_changes_cursor_;
     bool coordinate_index_complete_ = false;
@@ -2006,7 +2012,7 @@ class ChunkStore {
     bool AdmitCoordinateArtifact(const std::filesystem::path& path, const ChunkCoord& coord);
     void PrepareCoordinateIndex();
     void InitializeCoordinateIndex();
-    [[nodiscard]] std::shared_ptr<ChunkCoordinateIndex> CoordinateIndexForScan();
+    [[nodiscard]] std::shared_ptr<ChunkCoordinateIndex> CoordinateIndexForScan(bool only_if_idle = false);
     // ScanChunkIdentities, or ScanChunkIdentitiesAt with `snapshot`.
     [[nodiscard]] ChunkIdentityScanPage ScanChunkIdentitiesImpl(const TxnSnapshot* snapshot, bool has_cursor,
         ChunkCoord cursor, std::size_t limit, std::optional<std::uint64_t> since, bool with_data,
@@ -2016,6 +2022,7 @@ class ChunkStore {
     void WaitForTxnSnapshotWrites(const TxnSnapshot& snapshot);
     [[nodiscard]] std::optional<ChunkIndexRecord> RetainedEmptyBoundaryForArchive(const ChunkCoord& coord);
     [[nodiscard]] std::shared_ptr<ChunkCoordinateIndex> RetainedIndexForSnapshot();
+    void RememberReadOnlyRetainedIndex(const std::shared_ptr<ChunkCoordinateIndex>& candidate);
     // Before a loaded chunk can append, drops what replay could not use: the
     // bytes after the last valid frame, or (`keep_bytes` zero) a WAL left by
     // an interrupted creation. Appending after them would put new frames

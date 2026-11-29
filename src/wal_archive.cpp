@@ -826,23 +826,31 @@ void WalArchiver::Stop(bool final_pass) noexcept {
         worker_.join();
     }
     if (final_pass) {
+        usage_scans_.clear();
         command_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        RunPassLogged({});
+        RunPassLogged({}, /*sample_usage=*/false);
     }
 }
 
 void WalArchiver::Run(std::stop_token stop) {
-    for (;;) {
-        RunPassLogged(stop);
+    auto next_pass = std::chrono::steady_clock::now();
+    while (!stop.stop_requested()) {
+        if (std::chrono::steady_clock::now() >= next_pass) {
+            RunPassLogged(stop);
+            next_pass = std::chrono::steady_clock::now() + config_.interval;
+        } else {
+            std::lock_guard lock(pass_mutex_);
+            SampleUsage(stop);
+        }
         std::unique_lock lock(wait_mutex_);
-        (void)wait_cv_.wait_until(lock, stop, std::chrono::steady_clock::now() + config_.interval, [] { return false; });
-        if (stop.stop_requested()) return;
+        (void)wait_cv_.wait_until(lock, stop,
+            std::min(next_pass, std::chrono::steady_clock::now() + std::chrono::seconds(1)), [] { return false; });
     }
 }
 
-void WalArchiver::RunPassLogged(std::stop_token cancel) noexcept {
+void WalArchiver::RunPassLogged(std::stop_token cancel, bool sample_usage) noexcept {
     try {
-        RunPass(std::move(cancel));
+        RunPass(std::move(cancel), sample_usage);
     } catch (const std::exception& error) {
         try {
             LogMessage(LogLevel::kWarn, LogComponent::kStore, "WAL archive pass failed; the next pass retries",
@@ -853,25 +861,27 @@ void WalArchiver::RunPassLogged(std::stop_token cancel) noexcept {
     }
 }
 
-void WalArchiver::RunPass(std::stop_token cancel) {
+void WalArchiver::RunPass(std::stop_token cancel, bool sample_usage) {
     std::lock_guard lock(pass_mutex_);
     try {
-        Pass(std::move(cancel));
+        Pass(cancel);
     } catch (const std::exception& error) {
-        std::lock_guard status_lock(status_mutex_);
-        status_.error = error.what();
-        try { status_.staged_bytes = StagedBytes(); } catch (const std::exception&) {}
+        std::optional<std::uint64_t> staged;
+        try { staged = StagedBytes(); } catch (const std::exception&) {}
+        {
+            std::lock_guard status_lock(status_mutex_);
+            status_.error = error.what();
+            if (staged) status_.staged_bytes = *staged;
+        }
+        if (sample_usage) SampleUsage(cancel);
         throw;
     }
+    if (sample_usage) SampleUsage(cancel);
 }
 
 WalArchiveStatus WalArchiver::Status() const {
     std::lock_guard lock(status_mutex_);
     return status_;
-}
-
-std::filesystem::path WalArchiver::TableWalDirectory(const StoreId& epoch) const {
-    return (destination_.empty() ? staging_ : destination_) / WalArchiveTableDirName(epoch);
 }
 
 std::uint64_t WalArchiver::BackupSeal() const {
@@ -932,6 +942,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
     RememberRecord(record);
     RemoveShipped(record);
     ApplyRetention(retention);
+    const auto staged_bytes = StagedBytes();
     {
         std::lock_guard lock(status_mutex_);
         status_.last_seal_ms = captured;
@@ -939,7 +950,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
         for (const auto& table : record.tables)
             if (table.state == WalArchiveTableState::kSealed) status_.tables.push_back({table.name, *table.revision});
         status_.error = failure;
-        status_.staged_bytes = StagedBytes();
+        status_.staged_bytes = staged_bytes;
     }
     if (failure) throw std::runtime_error(*failure);
 }
@@ -1116,7 +1127,8 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
         return;
     try {
         const auto seal = store.SealForArchive();
-        (void)store.StageForArchive(staging_ / WalArchiveTableDirName(entry.epoch));
+        if (store.StageForArchive(staging_ / WalArchiveTableDirName(entry.epoch)) != 0U && destination_.empty())
+            InvalidateUsage(entry.epoch);
         if (seal) {
             entry.state = WalArchiveTableState::kSealed;
             entry.revision = seal->revision;
@@ -1200,6 +1212,9 @@ WalArchiveFile WalArchiver::Ship(const std::filesystem::path& source, const std:
         return finish_existing();
     }
     if (ec) throw std::system_error(ec, "cannot publish archive file " + target.string());
+    if (WalArchiveSegmentLast(name)) {
+        if (const auto epoch = ParseWalArchiveTableDirName(relative_dir)) InvalidateUsage(*epoch);
+    }
     SyncDirectoryPath(parent);
     copied.name = name;
     return copied;
@@ -1252,6 +1267,7 @@ void WalArchiver::RemoveShipped(const WalArchiveRecord& record) {
     for (const auto& table : record.tables) {
         const auto directory = staging_ / WalArchiveTableDirName(table.epoch);
         for (const auto& file : table.files) std::filesystem::remove(directory / file.name);
+        if (destination_.empty() && !table.files.empty()) InvalidateUsage(table.epoch);
         std::error_code ec;
         if (std::filesystem::is_empty(directory, ec) && !ec) std::filesystem::remove(directory, ec);
     }
@@ -1401,7 +1417,7 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
     return plan;
 }
 
-void WalArchiver::ApplyRetention(const RetentionPlan& plan) const {
+void WalArchiver::ApplyRetention(const RetentionPlan& plan) {
     if (plan.records.empty()) return;
     BackupRecord intent;
     for (const auto& path : plan.records) intent.files.push_back({path.lexically_relative(destination_), 0U, 0U});
@@ -1410,7 +1426,7 @@ void WalArchiver::ApplyRetention(const RetentionPlan& plan) const {
     ResumeRetention();
 }
 
-void WalArchiver::ResumeRetention() const {
+void WalArchiver::ResumeRetention() {
     const auto path = staging_ / kRetentionName;
     if (!std::filesystem::exists(path)) return;
     if (destination_.empty()) throw std::runtime_error("archive retention requires its directory destination");
@@ -1434,7 +1450,10 @@ void WalArchiver::ResumeRetention() const {
         RemoveBackupSourceFiles(record.parent_path(), {record.filename()});
         Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_RETENTION_AFTER_RECORD_ONCE");
     }
-    for (const auto& [directory, names] : files) RemoveBackupSourceFiles(directory, names);
+    for (const auto& [directory, names] : files) {
+        if (const auto epoch = ParseWalArchiveTableDirName(directory.filename().string())) InvalidateUsage(*epoch);
+        RemoveBackupSourceFiles(directory, names);
+    }
     std::filesystem::remove(path);
     SyncDirectoryPath(staging_);
 }

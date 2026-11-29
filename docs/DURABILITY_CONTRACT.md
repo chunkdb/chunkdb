@@ -96,7 +96,7 @@ A failed copy or command is retried every interval; until then the files stay in
 A record is written to the data directory before it ships and becomes the chain's last only after it shipped, so a crash at any step leaves a chain without a fork, and the next start ships what is left.
 A dropped table's changes after the last pass before DROP are not archived.
 A writer start without archiving ends the chain.
-The `archive_bytes` statistic measures visible sealed WAL file lengths. The seal record determines the archived durability frontier. See [Table stats](reference/CHUNKS.md#table-stats).
+The `wal_archive_bytes` statistic reports the archiver's latest complete observation of visible sealed WAL file lengths. The seal record determines the archived durability frontier. See [Table stats](reference/CHUNKS.md#table-stats).
 
 ## Failures
 

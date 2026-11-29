@@ -161,6 +161,7 @@ class ChunkCoordinateIndex {
     // True if this call installed a new deletion boundary.
     bool PublishTombstone(const ChunkIndexRecord& record);
     [[nodiscard]] StoreCoordinateStats stats() const;
+    [[nodiscard]] std::uint64_t present_blocks() const noexcept { return present_blocks_.load(std::memory_order_relaxed); }
     // A transaction calls this once after publishing all its members.
     void PublishStatsDelta(const CoordinateStatsDelta& delta) noexcept;
     // The caller owns the coordinate's checkpoint files and has published

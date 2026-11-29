@@ -3057,19 +3057,21 @@ std::string CommandEngine::ExecuteStatement(
                     std::filesystem::path dir;
                     std::optional<Geometry> geometry;
                     StoreId epoch{};
+                    std::shared_ptr<Table> table;
                     Table::FeedCounts feeds;
                     // The directory is listed after the lease ends: an exclusive section
                     // waiting for the lease would stop every statement on the table.
                     {
                         const auto lease = AcquireNamedTable(session, stats.table);
                         auto& store = lease.store();
-                        feeds = session.table->CountFeeds(lease);
+                        table = session.table;
+                        feeds = table->CountFeeds(lease);
                         dir = store.data_dir();
                         geometry.emplace(store.geometry());
                         epoch = store.store_id();
                         const auto revision = store.CompletedRevision();
                         const auto coordinates = store.CoordinateStats();
-                        Protocol::AppendMapHeader(reply, 20U);
+                        Protocol::AppendMapHeader(reply, 22U);
                         Protocol::AppendBulk(reply, "epoch");
                         Protocol::AppendBulk(reply, StoreIdHex(epoch));
                         Protocol::AppendBulk(reply, "revision");
@@ -3096,8 +3098,10 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (auto* hook = hook_.load(std::memory_order_acquire))
                         hook->Run(CommandEngineTestHook::Point::kBeforeTableStatsListing, stats.table);
-                    const auto files = ReadTableFileUsage(dir, stats.table, *geometry, /*include_totals=*/true);
-                    const auto archive = catalog_->ArchiveTableWalDirectory(epoch);
+                    const auto files = ReadTableFileUsage(dir, stats.table, *geometry, epoch, /*include_totals=*/true);
+                    const auto archive = catalog_->SampledWalArchiveUsage(epoch);
+                    if (catalog_->Find(stats.table) != table)
+                        throw TableNotFoundError("table '" + stats.table + "' changed while reading its file stats");
                     Protocol::AppendBulk(reply, "files");
                     Protocol::AppendInteger(reply, files.files);
                     Protocol::AppendBulk(reply, "disk_bytes");
@@ -3107,8 +3111,7 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendBulk(reply, "wal_bytes");
                     Protocol::AppendInteger(reply, files.wal_bytes);
                     Protocol::AppendBulk(reply, "archive_bytes");
-                    if (archive) Protocol::AppendInteger(reply, ReadArchivedWalBytes(*archive, geometry->dims()));
-                    else Protocol::AppendNull(reply);
+                    Protocol::AppendInteger(reply, files.archive_bytes);
                     Protocol::AppendBulk(reply, "index_bytes");
                     Protocol::AppendInteger(reply, files.index_bytes);
                     Protocol::AppendBulk(reply, "slots");
@@ -3117,6 +3120,11 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendInteger(reply, static_cast<std::uint64_t>(feeds.watches));
                     Protocol::AppendBulk(reply, "feed_bytes");
                     Protocol::AppendInteger(reply, static_cast<std::uint64_t>(feeds.feed_bytes));
+                    Protocol::AppendBulk(reply, "wal_archive_bytes");
+                    if (archive.bytes) Protocol::AppendInteger(reply, *archive.bytes);
+                    else Protocol::AppendNull(reply);
+                    Protocol::AppendBulk(reply, "wal_archive_state");
+                    Protocol::AppendBulk(reply, archive.state);
                     return reply;
                 },
                 [&](const cql::CheckTable& check) {

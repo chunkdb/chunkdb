@@ -489,9 +489,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
                 [&] { if (!recovery_index) retained_index = RetainedIndexForSnapshot(); });
         loaded.read_only_generation = snapshot.generation;
         if (!recovery_index && retained_index) {
-            std::lock_guard lock(coordinate_index_refresh_mutex_);
-            if (!read_only_retained_index_ || read_only_retained_index_->inventory_generation() < retained_index->inventory_generation())
-                read_only_retained_index_ = retained_index;
+            RememberReadOnlyRetainedIndex(retained_index);
         }
 
         // An image or a WAL names its store; an absent chunk does not, so a

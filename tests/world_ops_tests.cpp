@@ -1365,6 +1365,7 @@ void TestMetricNamesFixed() {
     tables[0].wal_bytes = 0U;
     tables[0].archive_bytes = 0U;
     tables[0].index_bytes = 0U;
+    tables[0].wal_archive_bytes = 0U;
     tables[0].cache_bytes = 0U;
     tables[0].feed_bytes = 0U;
     tables[0].open_transactions = 0U;
@@ -1441,6 +1442,7 @@ void TestMetricNamesFixed() {
         {"chunkdb_table_image_bytes", {"gauge", {"table"}}},
         {"chunkdb_table_wal_bytes", {"gauge", {"table"}}},
         {"chunkdb_table_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_archive_bytes", {"gauge", {"table"}}},
         {"chunkdb_table_index_bytes", {"gauge", {"table"}}},
         {"chunkdb_table_cache_bytes", {"gauge", {"table"}}},
         {"chunkdb_table_feed_bytes", {"gauge", {"table"}}},

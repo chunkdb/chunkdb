@@ -138,7 +138,7 @@ selection:
 - On a server started with `--read-only`, `position` is null.
 - Pass the first page's `epoch` and `position` to WATCH AFTER to follow later changes; see [Resume a consumer](../FEED_RESUME.md).
 - COMPACT TOMBSTONES: the retained-deletion floor after completion.
-- SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, `present_blocks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, and `feed_bytes`.
+- SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, `present_blocks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, `feed_bytes`, nullable `wal_archive_bytes`, and `wal_archive_state`.
 
 ## Errors
 
@@ -187,11 +187,13 @@ SHOW TABLE STATS needs READ on the table, or MONITOR.
 | `history_bytes`, `open_transactions` | The current charge for retained chunk states, including bookkeeping, and the number of snapshots still registered for this table. A transaction can hold a snapshot of the table before accessing it. |
 | `files`, `disk_bytes` | Regular files under the table's directory and the sum of their lengths, including the local feed archive, metadata and auxiliary files. |
 | `image_bytes`, `wal_bytes` | Lengths of live checkpoint images and live WALs at canonical coordinate paths. |
-| `index_bytes` | Lengths of the coordinate inventory, shard logs and per-chunk count files, plus secondary index manifests and run files in immediate subdirectories of `indexes/`. |
-| `archive_bytes` | Null when continuous WAL archiving is disabled. With `--archive-dir` it sums sealed WAL lengths in the table epoch's directory at the destination. With `--archive-command` it sums sealed WAL lengths staged locally for shipment. This number excludes base images, descriptors and the local feed archive. |
+| `index_bytes` | Lengths of the coordinate inventory, shard logs and per-chunk count files, plus secondary index manifests and run files in `indexes/<id>/` whose manifest matches the table epoch, dimensions and index ID. |
+| `archive_bytes` | Lengths of regular files in the table's local feed archive, including retained WALs, pinned base images and base descriptors. Included in `disk_bytes`. |
+| `wal_archive_bytes` | The archiver's last completed count. With `--archive-dir`, it counts sealed WAL lengths in the table epoch's directory at the destination. With `--archive-command`, it counts sealed WAL lengths staged locally for shipment. Null when disabled or unavailable. |
+| `wal_archive_state` | `disabled` when continuous archiving is off, `available` after a successful observation including an empty archive, or `unavailable` before a complete observation or after its file usage could not be measured. A directory-mode archive whose previously observed directory disappears becomes unavailable on the next observation. |
 
-Outside a read-only index refresh, the in-memory counts take constant time to sample. The statement releases its table lease before listing regular files and reading their lengths. Work grows with the number of entries under the table directory and in the one archive directory sampled, when configured. Cancellation and statement timeouts stop the listings between entries.
-The file totals are observations made during the listing. Concurrent changes can affect what is counted. A table dropped before the listing returns NO_TABLE. A concurrent SWAP TABLES or recreation under the same name can cause the local file counts to come from the replacement table.
+Outside a read-only index refresh, the in-memory counts take constant time to sample. The statement releases its table lease before listing local regular files and reading their lengths. Work grows with the number of entries under the table directory. Cancellation and statement timeouts stop the listing between entries. The archiver checks destination availability and advances each changed directory's sample in batches of up to 256 entries between passes. It publishes the total after a complete observation of the directory. A running sample can leave the previous total visible until the directory is stable long enough to finish.
+Concurrent file changes can affect what is counted. A missing or replaced table returns NO_TABLE. An unreadable table manifest returns INTERNAL and removes the local file gauges at the next sample. An unsigned 64-bit overflow in the local totals returns OUT_OF_RANGE. An unavailable continuous archive leaves the other fields available.
 
 ## Downsampled areas
 

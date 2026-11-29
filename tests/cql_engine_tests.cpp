@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -27,13 +28,19 @@
 #include "chunkdb/schema.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
+#include "table_stats_test_access.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/chunk_store_internal.hpp"
+#include "../src/chunk_coordinate_index.hpp"
 #include "../src/feed_slot_records.hpp"
 #include "../src/populated_index_format.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/sectioned_chunk_form.hpp"
+#include "../src/secondary_index.hpp"
 #include "../src/statement_control.hpp"
+#include "../src/table_stats.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 
@@ -1103,15 +1110,17 @@ std::uint64_t MapInteger(const std::string& reply, const std::string& key) {
 
 void TestTableStats() {
     Fixture f(chunkdb::kDefaultSlotSyncInterval, std::chrono::milliseconds(0));
+    chunkdb::TableStatsTestAccess::Stop(*f.catalog);
     const auto empty = f.Run("SHOW TABLE STATS plain");
-    assert(empty.starts_with("%20\r\n") && MapInteger(empty, "chunks") == 0U && MapInteger(empty, "loaded_chunks") == 0U);
+    assert(empty.starts_with("%22\r\n") && MapInteger(empty, "chunks") == 0U && MapInteger(empty, "loaded_chunks") == 0U);
     assert(MapInteger(empty, "present_blocks") == 0U);
     assert(MapInteger(empty, "slots") == 0U && MapInteger(empty, "watches") == 0U);
     assert(MapInteger(empty, "files") >= 1U && MapInteger(empty, "disk_bytes") > 0U); // Its manifest at least.
     // No image, WAL, cached chunk, feed or transaction yet; the coordinate
     // index inventory exists from creation.
     assert(MapInteger(empty, "image_bytes") == 0U && MapInteger(empty, "wal_bytes") == 0U);
-    assert(Contains(empty, "$13\r\narchive_bytes\r\n_\r\n"));
+    assert(MapInteger(empty, "archive_bytes") == 0U);
+    assert(Contains(empty, "$17\r\nwal_archive_bytes\r\n_\r\n$17\r\nwal_archive_state\r\n$8\r\ndisabled\r\n"));
     assert(MapInteger(empty, "index_bytes") > 0U && MapInteger(empty, "cache_bytes") == 0U);
     assert(MapInteger(empty, "feed_bytes") == 0U && MapInteger(empty, "history_bytes") == 0U);
     assert(MapInteger(empty, "open_transactions") == 0U);
@@ -1129,12 +1138,16 @@ void TestTableStats() {
     // The live feed holds a change once its reader has it.
     (void)VersionOf(f.Run("SET BLOCK 1 1 IN plain bits = b'000000000001'"));
     assert(subscription->Next(std::chrono::seconds(10)) != nullptr);
-    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 3U);
-    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "feed_bytes") > 0U);
+    const auto live_feed = f.Run("SHOW TABLE STATS plain");
+    assert(MapInteger(live_feed, "present_blocks") == 3U);
+    const auto live_bytes = MapInteger(live_feed, "feed_bytes");
+    assert(live_bytes > 0U);
+    assert(Contains(f.Run("SHOW METRICS"), "\nchunkdb_table_feed_bytes{table=\"plain\"} " + std::to_string(live_bytes) + "\n"));
     subscription.reset();
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "watches") == 0U);
     ExpectReply(f.Run("DROP SLOT 'consumer' ON plain"), "+OK\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "feed_bytes") == 0U);
+    assert(Contains(f.Run("SHOW METRICS"), "\nchunkdb_table_feed_bytes{table=\"plain\"} 0\n"));
     // The first data statement captures both snapshots, even though the
     // transaction accesses only world. A write to plain retains the old state.
     chunkdb::SessionState reader;
@@ -1148,11 +1161,12 @@ void TestTableStats() {
     const auto retained = f.Run("SHOW TABLE STATS plain");
     assert(MapInteger(retained, "present_blocks") == 3U);
     assert(MapInteger(retained, "history_bytes") > 0U);
+    chunkdb::TableStatsTestAccess::Sample(*f.catalog);
     const auto metrics = f.Run("SHOW METRICS");
-    for (const std::string field : {"present_blocks", "image_bytes", "wal_bytes", "index_bytes", "cache_bytes", "feed_bytes", "open_transactions"})
+    for (const std::string field : {"present_blocks", "image_bytes", "wal_bytes", "index_bytes", "archive_bytes", "cache_bytes", "feed_bytes", "open_transactions"})
         assert(Contains(metrics, "\nchunkdb_table_" + field + "{table=\"plain\"} " + std::to_string(MapInteger(retained, field)) + "\n"));
     assert(Contains(metrics, "\nchunkdb_txn_history_bytes{table=\"plain\"} " + std::to_string(MapInteger(retained, "history_bytes")) + "\n"));
-    assert(!Contains(metrics, "chunkdb_table_archive_bytes{table="));
+    assert(!Contains(metrics, "chunkdb_table_wal_archive_bytes{table="));
     ExpectReply(f.engine->Execute(reader, "ROLLBACK\r\n"), "+OK\r\n");
     const auto rolled_back = f.Run("SHOW TABLE STATS plain");
     assert(MapInteger(rolled_back, "open_transactions") == 0U && MapInteger(rolled_back, "history_bytes") == 0U);
@@ -1245,7 +1259,8 @@ void TestTableStatsFileBytes() {
     const auto check_buckets = [&](const std::string& stats, std::uint64_t expected_indexes) {
         assert(MapInteger(stats, "image_bytes") == images);
         assert(MapInteger(stats, "wal_bytes") == wals);
-        assert(Contains(stats, "$13\r\narchive_bytes\r\n_\r\n"));
+        assert(MapInteger(stats, "archive_bytes") == archives);
+        assert(Contains(stats, "$17\r\nwal_archive_bytes\r\n_\r\n"));
         assert(MapInteger(stats, "index_bytes") == expected_indexes);
         assert(MapInteger(stats, "disk_bytes") >= images + wals + archives + expected_indexes);
     };
@@ -1260,6 +1275,8 @@ void TestTableStatsFileBytes() {
         root / "L_misc" / "C_0_0.chk",
         root / "L_0_0" / u8"notes-\u00e9.chk",
         root / "indexes" / "other.index",
+        root / "indexes" / "scratch" / "manifest",
+        root / "indexes" / "2" / "manifest",
         root / "indexes" / "1" / "run-1.tmp",
         root / "indexes" / "1" / "run-01",
     };
@@ -1276,11 +1293,36 @@ void TestTableStatsFileBytes() {
     assert(MapInteger(after, "files") == MapInteger(before, "files") + unrelated.size());
     assert(MapInteger(after, "disk_bytes") == MapInteger(before, "disk_bytes") + unrelated.size());
 
-    write_file(root / "indexes" / "1" / "manifest");
-    write_file(root / "indexes" / "1" / "run-1");
-    check_buckets(f.Run("SHOW TABLE STATS plain"), indexes + 2U);
-    assert(fs::remove(root / "indexes" / "1" / "run-1"));
-    check_buckets(f.Run("SHOW TABLE STATS plain"), indexes + 1U);
+    const auto owned = root / "indexes" / "1";
+    const auto manifest = owned / "manifest";
+    const auto& layout = geometry.layout();
+    const auto state = table->Acquire()->store().ReadChunkState(0, 0);
+    {
+        chunkdb::SecondaryIndex index(owned, layout, 0U, {.epoch = table->store_id(), .dims = geometry.dims(),
+            .index_id = 1U, .column_id = layout.schema().columns.front().id, .schema_version = layout.schema().version});
+        index.Rebuild({.for_each = [&](const auto& visit) { visit({0, 0}, state.version, true); },
+            .read = [&](const chunkdb::ChunkCoord&) { return state; }});
+    }
+    const auto persisted = chunkdb::ParseIndexManifest(chunkdb::LoadFile(manifest));
+    assert(persisted.runs.size() == 1U);
+    const auto run = owned / ("run-" + std::to_string(persisted.runs.front().generation));
+    const auto secondary = fs::file_size(manifest) + fs::file_size(run);
+    check_buckets(f.Run("SHOW TABLE STATS plain"), indexes + secondary);
+    // A real manifest in another slot or a non-index directory cannot claim it.
+    for (const auto* directory : {"2", "scratch"}) {
+        fs::copy_file(manifest, root / "indexes" / directory / "manifest", fs::copy_options::overwrite_existing);
+        fs::copy_file(run, root / "indexes" / directory / run.filename());
+    }
+    auto foreign = persisted;
+    foreign.identity.epoch = f.catalog->Require("world")->store_id();
+    foreign.identity.index_id = 3U;
+    const auto foreign_dir = root / "indexes" / "3";
+    fs::create_directories(foreign_dir);
+    chunkdb::AtomicWrite(foreign_dir / "manifest", chunkdb::SerializeIndexManifest(foreign), true, true);
+    fs::copy_file(run, foreign_dir / run.filename());
+    check_buckets(f.Run("SHOW TABLE STATS plain"), indexes + secondary);
+    assert(fs::remove_all(owned) != 0U);
+    check_buckets(f.Run("SHOW TABLE STATS plain"), indexes);
 
     (void)VersionOf(f.Run("DELETE BLOCK 0 0 FROM plain"));
     table->Acquire()->store().CheckpointForTests(0, 0);
@@ -1289,6 +1331,194 @@ void TestTableStatsFileBytes() {
     assert(MapInteger(collected, "tombstones") == 2U && !fs::exists(live_count));
     (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000001'"));
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "tombstones") == 1U);
+}
+
+void TestReadOnlyMetricsDuringCoordinateRefresh() {
+    Fixture writer;
+    (void)VersionOf(writer.Run("SET BLOCK 0 0 IN plain bits = b'000000000001'"));
+    writer.catalog->Require("plain")->Acquire()->store().WalBarrier();
+    chunkdb::CatalogConfig config;
+    config.data_dir = writer.dir.path();
+    config.access_mode = chunkdb::AccessMode::kReadOnly;
+    auto catalog = std::make_shared<chunkdb::TableCatalog>(config);
+    chunkdb::TableStatsTestAccess::Stop(*catalog);
+    CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    constexpr auto gauge = "\nchunkdb_table_present_blocks{table=\"plain\"} ";
+    assert(!Contains(engine.RenderMetrics(), gauge));
+
+    struct Pause final : chunkdb::CoordinateArtifactTestHook {
+        std::promise<void> entered{};
+        std::promise<void> resume{};
+        std::future<void> release = resume.get_future();
+        bool paused = false;
+        void BeforeStatus(const std::filesystem::path&) override {
+            if (paused) return;
+            paused = true;
+            entered.set_value();
+            release.wait();
+        }
+    } pause;
+    auto entered = pause.entered.get_future();
+    const auto execute = [&](const auto* statement) {
+        chunkdb::SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        return engine.Execute(session, statement);
+    };
+    chunkdb::SetCoordinateArtifactTestHook(&pause);
+    auto sample = std::async(std::launch::async, [&] { chunkdb::TableStatsTestAccess::Sample(*catalog); });
+    assert(entered.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    auto read = std::async(std::launch::async, execute, "GET BLOCK 0 0 FROM plain\r\n");
+    auto scrape = std::async(std::launch::async, [&] { return engine.RenderMetrics(); });
+    const auto read_ready = read.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    const auto scrape_ready = scrape.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    pause.resume.set_value();
+    sample.get();
+    chunkdb::SetCoordinateArtifactTestHook(nullptr);
+    assert(read_ready && read.get().starts_with("*1\r\n$2\r\n"));
+    assert(scrape_ready && !Contains(scrape.get(), gauge));
+    assert(Contains(engine.RenderMetrics(), std::string(gauge) + "1\n"));
+    (void)VersionOf(writer.Run("SET BLOCK 1 0 IN plain bits = b'000000000001'"));
+    writer.catalog->Require("plain")->Acquire()->store().WalBarrier();
+    assert(Contains(engine.RenderMetrics(), std::string(gauge) + "1\n"));
+    chunkdb::TableStatsTestAccess::Sample(*catalog);
+    assert(Contains(engine.RenderMetrics(), std::string(gauge) + "2\n"));
+}
+
+void TestMetricsFileSamplingAcrossSwap() {
+    Fixture f;
+    chunkdb::TableStatsTestAccess::Stop(*f.catalog);
+    chunkdb::TableStatsTestAccess::Sample(*f.catalog);
+    const auto table = f.catalog->Require("plain");
+    constexpr auto metric = "\nchunkdb_table_image_bytes{table=\"plain\"} ";
+    const auto expect_image = [&](std::uint64_t size) {
+        assert(Contains(f.engine->RenderMetrics(), std::string(metric) + std::to_string(size) + "\n"));
+    };
+    expect_image(0U);
+    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000001'"));
+    table->Acquire()->store().CheckpointForTests(0, 0);
+    const auto image = MapInteger(f.Run("SHOW TABLE STATS plain"), "image_bytes");
+    assert(image > 0U);
+    const auto root = f.dir.path() / "tables" / "plain";
+    for (std::size_t i = 0U; i < 256U; ++i) {
+        std::ofstream file(root / ("note-" + std::to_string(i)));
+        assert(file);
+    }
+    const auto during_batch = [&](const auto& operation) {
+        std::promise<void> entered, resume;
+        auto waiting = entered.get_future();
+        auto release = resume.get_future();
+        bool paused = false;
+        auto sample = std::async(std::launch::async, [&] {
+            chunkdb::TableStatsTestAccess::Sample(*f.catalog, [&] {
+                if (paused) return;
+                paused = true;
+                entered.set_value();
+                release.wait();
+            });
+        });
+        assert(waiting.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        operation();
+        resume.set_value();
+        sample.get();
+    };
+    during_batch([&] {
+        // Scrapes use memory while a batch is parked and still expose live counters.
+        expect_image(0U);
+        assert(Contains(f.engine->RenderMetrics(), "\nchunkdb_table_present_blocks{table=\"plain\"} 1\n"));
+    });
+    expect_image(image);
+    f.catalog->SwapTables("plain", "world");
+    assert(!Contains(f.engine->RenderMetrics(), metric));
+    chunkdb::TableStatsTestAccess::Sample(*f.catalog);
+    expect_image(0U);
+
+    struct SwapHook final : chunkdb::CommandEngineTestHook {
+        chunkdb::TableCatalog* catalog = nullptr;
+        void Run(Point point, std::string_view table_name) override {
+            if (point == Point::kBeforeTableStatsListing && table_name == "plain") catalog->SwapTables("plain", "world");
+        }
+    } hook;
+    hook.catalog = f.catalog.get();
+    f.engine->SetHookForTests(&hook);
+    ExpectError(f.Run("SHOW TABLE STATS plain"), "NO_TABLE");
+    f.engine->SetHookForTests(nullptr);
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "image_bytes") == image);
+}
+
+void TestTableStatsFileUsageOverflow() {
+    std::uint64_t bytes = 1U;
+    const auto max = std::numeric_limits<std::uint64_t>::max();
+    chunkdb::AddFileUsage(bytes, max - 1U);
+    assert(bytes == max);
+    bool rejected = false;
+    try { chunkdb::AddFileUsage(bytes, 1U); }
+    catch (const std::out_of_range&) { rejected = true; }
+    assert(rejected && bytes == max);
+}
+
+void TestTableStatsClearsUnreadableManifestSample() {
+    Fixture f;
+    chunkdb::TableStatsTestAccess::Stop(*f.catalog);
+    chunkdb::TableStatsTestAccess::Sample(*f.catalog);
+    constexpr auto gauge = "\nchunkdb_table_image_bytes{table=\"plain\"} ";
+    assert(Contains(f.engine->RenderMetrics(), gauge));
+    const auto path = chunkdb::StoreManifestPath(f.dir.path() / "tables" / "plain");
+    const auto manifest = chunkdb::LoadFile(path);
+    chunkdb::AtomicWrite(path, {1U}, true, true);
+    ExpectError(f.Run("SHOW TABLE STATS plain"), "INTERNAL");
+    chunkdb::TableStatsTestAccess::Sample(*f.catalog);
+    const auto metrics = f.engine->RenderMetrics();
+    assert(!Contains(metrics, gauge));
+    assert(Contains(metrics, "\nchunkdb_table_present_blocks{table=\"plain\"} 0\n"));
+    chunkdb::AtomicWrite(path, manifest, true, true);
+    chunkdb::TableStatsTestAccess::Sample(*f.catalog);
+    assert(Contains(f.engine->RenderMetrics(), gauge));
+}
+
+void TestManifestSizeChecksTheOpenedFile() {
+    if (!chunkdb::kFailpointsCompiled) return;
+    Fixture f;
+    const auto dir = f.dir.path() / "tables" / "plain";
+    const auto path = chunkdb::StoreManifestPath(dir);
+    const auto bytes = chunkdb::LoadFile(path);
+    const auto epoch = f.catalog->Require("plain")->store_id();
+    struct Replace final : chunkdb::StoreManifestReadHook {
+        void AfterOpen(const std::filesystem::path& manifest) override {
+            chunkdb::SetStoreManifestReadHookForTests(nullptr);
+            chunkdb::AtomicWrite(manifest, std::vector<std::uint8_t>(chunkdb::kStoreManifestMaxSize + 1U), true, true);
+        }
+    } replace;
+    chunkdb::SetStoreManifestReadHookForTests(&replace);
+    assert(chunkdb::ReadStoreManifest(dir)->store_id == epoch);
+    bool refused = false;
+    try { (void)chunkdb::ReadStoreManifest(dir); }
+    catch (const std::runtime_error& error) { refused = Contains(error.what(), "more than"); }
+    assert(refused);
+    chunkdb::AtomicWrite(path, bytes, true, true);
+}
+
+void TestTableStatsSamplerStartupRetries() {
+    if (!chunkdb::kFailpointsCompiled) return;
+    Fixture f;
+    chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_STATS_THREAD_START_FAIL_ONCE", "1");
+    assert(Contains(f.Run("SHOW METRICS"), "\nchunkdb_table_present_blocks{table=\"plain\"} 0\n"));
+    assert(!chunkdb::TableStatsTestAccess::Running(*f.catalog));
+    struct PollReached final : chunkdb::StoreManifestReadHook {
+        std::promise<void> reached{};
+        void AfterOpen(const std::filesystem::path& manifest) override {
+            // The worker has already published plain when it reaches world.
+            if (manifest.parent_path().filename() != "world") return;
+            chunkdb::SetStoreManifestReadHookForTests(nullptr);
+            reached.set_value();
+        }
+    } poll;
+    auto ready = poll.reached.get_future();
+    chunkdb::SetStoreManifestReadHookForTests(&poll);
+    assert(Contains(f.Run("SHOW METRICS"), "\nchunkdb_table_present_blocks{table=\"plain\"} 0\n"));
+    assert(chunkdb::TableStatsTestAccess::Running(*f.catalog));
+    assert(ready.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    assert(Contains(f.Run("SHOW METRICS"), "\nchunkdb_table_image_bytes{table=\"plain\"} 0\n"));
+    chunkdb::TableStatsTestAccess::Stop(*f.catalog);
 }
 
 void TestShowStatus() {
@@ -1479,6 +1709,12 @@ int main(int argc, char** argv) {
     TestScanChunks();
     TestTableStats();
     TestTableStatsFileBytes();
+    TestReadOnlyMetricsDuringCoordinateRefresh();
+    TestMetricsFileSamplingAcrossSwap();
+    TestTableStatsFileUsageOverflow();
+    TestTableStatsClearsUnreadableManifestSample();
+    TestManifestSizeChecksTheOpenedFile();
+    TestTableStatsSamplerStartupRetries();
     TestShowStatus();
     TestSlotStatements();
     TestReadOnlySlotWithoutOwner();
