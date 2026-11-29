@@ -544,8 +544,15 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         // The admission time matters only to a statement deadline.
         const auto timeout_ms =
             connection.session.hello_options.statement_timeout_ms.value_or(server_.config_.statement_timeout_ms);
-        auto control = std::make_shared<StatementControl>(
-            timeout_ms != 0U ? now() : std::chrono::steady_clock::time_point{}, timeout_ms);
+        auto statement_clock = &std::chrono::steady_clock::now;
+        std::chrono::steady_clock::time_point admitted{};
+        if (timeout_ms != 0U) {
+            const auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire);
+            const auto clock = hook ? hook->StatementClock() : nullptr;
+            if (clock) statement_clock = clock;
+            admitted = clock ? clock() : now();
+        }
+        auto control = std::make_shared<StatementControl>(admitted, timeout_ms, statement_clock);
         if (worker) {
             if (!control->Start()) {
                 ReplyStopped(connection, *control->TakeQueuedStop());
@@ -593,8 +600,11 @@ void IdleIo::CheckStatements() {
             tracked.statement.reset();
             continue;
         }
-        if (const auto deadline = tracked.statement->deadline(); deadline && std::chrono::steady_clock::now() >= *deadline)
+        if (const auto deadline = tracked.statement->deadline(); deadline && !tracked.deadline_processed &&
+            tracked.statement->DeadlineNow(std::chrono::steady_clock::now()) >= *deadline) {
             (void)tracked.statement->RequestStop(StatementStopReason::kTimeout);
+            tracked.deadline_processed = true;
+        }
         if (const auto stopped = tracked.statement->TakeQueuedStop()) {
             tracked.io_claimed = true;
             if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
@@ -1291,14 +1301,17 @@ void IdleIo::Run() {
             granted_.clear();
             int timeout = -1;
             const auto now = Clock::now();
-            const auto wait_until = [&](auto until) {
-                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
+            const auto limit_wait = [&](Clock::duration duration) {
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(duration).count();
                 const auto bounded = static_cast<int>(std::clamp<std::int64_t>(remaining, 0, INT_MAX));
                 timeout = timeout < 0 ? bounded : std::min(timeout, bounded);
             };
-            if (const auto deadline = deadlines.Next()) wait_until(*deadline);
+            if (const auto deadline = deadlines.Next()) limit_wait(*deadline - now);
+            // A deadline can pass after CheckStatements. Poll with zero timeout
+            // for it until that scan dispatches the stop, then retire the timer.
             for (const auto& tracked : statements_)
-                if (const auto deadline = tracked.statement->deadline(); deadline && *deadline > now) wait_until(*deadline);
+                if (const auto deadline = tracked.statement->deadline(); deadline && !tracked.deadline_processed)
+                    limit_wait(*deadline - tracked.statement->DeadlineNow(now));
             std::erase_if(backup_inputs, [&](const auto& entry) {
                 if (entry.second->state.load() == BackupInput::kWatching) return false;
                 poller_.Remove(entry.first);

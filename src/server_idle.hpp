@@ -120,6 +120,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
         std::shared_ptr<ServerConnection> connection;
         std::shared_ptr<StatementControl> statement;
         bool io_claimed = false;
+        bool deadline_processed = false;
     };
     std::vector<TrackedStatement> statements_;
     std::vector<TrackedStatement> incoming_statements_;

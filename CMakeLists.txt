@@ -1744,11 +1744,18 @@ if(CHUNKDB_BUILD_TESTS)
     set_tests_properties(${CHUNKDB_SMOKE_TESTS} PROPERTIES LABELS "smoke")
     set_tests_properties(${CHUNKDB_STRESS_TESTS} PROPERTIES LABELS "stress")
 
-    # Check that every crash-labelled test has a build target in the workflow.
     set(CHUNKDB_CRASH_TARGETS "")
     get_property(CHUNKDB_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
     foreach(CHUNKDB_TEST IN LISTS CHUNKDB_REGISTERED_TESTS)
         get_property(CHUNKDB_TEST_LABELS TEST "${CHUNKDB_TEST}" PROPERTY LABELS)
+        # Bound smoke tests on every platform, leaving suite-specific limits in place.
+        if("smoke" IN_LIST CHUNKDB_TEST_LABELS)
+            get_property(CHUNKDB_HAS_TIMEOUT TEST "${CHUNKDB_TEST}" PROPERTY TIMEOUT SET)
+            if(NOT CHUNKDB_HAS_TIMEOUT)
+                set_tests_properties("${CHUNKDB_TEST}" PROPERTIES TIMEOUT 300)
+            endif()
+        endif()
+        # Every crash-labelled test must have a build target in the workflow.
         if("crash" IN_LIST CHUNKDB_TEST_LABELS)
             get_property(CHUNKDB_CRASH_TARGET GLOBAL PROPERTY "CHUNKDB_CRASH_TARGET_${CHUNKDB_TEST}")
             if(NOT TARGET "${CHUNKDB_CRASH_TARGET}")

@@ -23,6 +23,7 @@ class ServerByteBudget;
 class FeedIo;
 class StatementControl;
 class FeedSlotGroup;
+struct ConnectionRecord;
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops. Transport fixtures can script received chunks and
@@ -49,6 +50,7 @@ struct FeedDeliveryTestHook {
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
+    virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.
     virtual std::chrono::steady_clock::duration ArchiveOpenElapsed(std::chrono::steady_clock::duration elapsed) const noexcept { return elapsed; }
     virtual bool FailFeedRegistration() noexcept { return false; }
@@ -65,8 +67,7 @@ struct FeedDeliveryTestAccess {
     static std::shared_ptr<StatementControl> CurrentStatement(ChunkServer& server, std::uint64_t id);
     static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);
     static bool Kill(ChunkServer& server, std::uint64_t id);
-    // Simulate KILL publishing the flag while a worker holds the record lock.
-    static void PublishKilledFlag(ChunkServer& server, std::uint64_t id);
+    static std::shared_ptr<ConnectionRecord> Record(ChunkServer& server, std::uint64_t id);
     static bool ConnectionStillOwned(ChunkServer& server, std::uint64_t id);
     // Whether the connection's socket is nonblocking; nothing where that cannot be read.
     static std::optional<bool> SocketNonBlocking(ChunkServer& server, std::uint64_t id);
