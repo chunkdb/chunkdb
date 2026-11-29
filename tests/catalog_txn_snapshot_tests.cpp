@@ -10,6 +10,8 @@
 #include "change_feed.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "feed_test_utils.hpp"
+#include "statement_control.hpp"
 #include "test_utils.hpp"
 
 namespace chunkdb {
@@ -35,8 +37,8 @@ struct CatalogTxnTestAccess {
     static std::shared_lock<BackupMaintenanceGate> Metadata(TableCatalog& catalog) {
         return std::shared_lock(catalog.feature_metadata_gate_);
     }
-    static auto Pause(Table& table) {
-        return table.PauseAdmission(std::chrono::steady_clock::now() + std::chrono::seconds{10}, {});
+    static auto Pause(Table& table, std::stop_token stop = {}) {
+        return table.PauseAdmission(stop);
     }
     static void SetFailed(Table& table, bool failed) {
         table.state_.store(failed ? Table::State::kFailed : Table::State::kOpen, std::memory_order_seq_cst);
@@ -44,6 +46,9 @@ struct CatalogTxnTestAccess {
     static std::size_t ActiveLeases(const Table& table) {
         return table.active_leases_.load(std::memory_order_seq_cst);
     }
+};
+struct BackupTestAccess {
+    static void Poison(ChunkStore& store) { store.PoisonDurability("snapshot isolation fixture"); }
 };
 }  // namespace chunkdb
 
@@ -81,15 +86,14 @@ void CommonCutKeepsFeedAttached() {
     const auto* feed_owner = CatalogTxnTestAccess::Feed(*first);
     store.ArmTxnPauseForTests(TxnPausePoint::kRegisterBeforePublish);
     auto capture = std::async(std::launch::async, [&] { return catalog.CaptureTxnSnapshots(60s); });
-    CatalogTxnTestAccess::WaitPaused(*first);
+    assert(store.WaitForTxnPauseForTests(TxnPausePoint::kRegisterBeforePublish));
+    assert(first->TryAcquire());
     ChunkState late;
     {
         auto other = second->Acquire();
         other->store().SetBlockBits(0, 0, "00110011");
         late = other->store().ReadChunkState(0, 0);
     }
-    lease.reset();
-    assert(store.WaitForTxnPauseForTests(TxnPausePoint::kRegisterBeforePublish));
     assert(CatalogTxnTestAccess::SameFeedAndStore(*first, feed_owner, &store));
     store.ResumeTxnForTests(TxnPausePoint::kRegisterBeforePublish);
     auto snapshots = capture.get();
@@ -108,6 +112,26 @@ void CommonCutKeepsFeedAttached() {
     assert(std::none_of(snapshots.begin(), snapshots.end(), [&](const auto& entry) { return entry.table == created; }));
 }
 
+void CaptureRejectsRevisionDrift() {
+    test::ScopedTempDir directory("chunkdb-catalog-snapshot-drift");
+    TableCatalog catalog(Config(directory.path()));
+    auto first = catalog.Create("a", {1U, 1U, 2U, 2U, 8U}, catalog.default_options());
+    auto last = catalog.Create("b", {1U, 1U, 2U, 2U, 8U}, catalog.default_options());
+    if (last->store_id() < first->store_id()) std::swap(first, last);
+    auto& last_store = last->Acquire()->store();
+    last_store.ArmTxnPauseForTests(TxnPausePoint::kRegisterBeforePublish);
+    auto capture = std::async(std::launch::async, [&] { return catalog.CaptureTxnSnapshots(60s); });
+    assert(last_store.WaitForTxnPauseForTests(TxnPausePoint::kRegisterBeforePublish));
+    const auto lease = first->TryAcquire();
+    assert(lease);
+    lease->store().SetBlockBits(0, 0, "10000000");
+    last_store.ResumeTxnForTests(TxnPausePoint::kRegisterBeforePublish);
+    const auto cut = capture.get();
+    assert(cut.size() == 2U && cut.front().table == first && cut.back().table == last);
+    assert(!cut.front().snapshot && cut.front().unavailable && cut.back().snapshot && !cut.back().unavailable);
+    assert(lease->store().TxnRegisteredCountForTests() == 0U);
+}
+
 void CancelledPauseRestoresAdmission(bool fail_feed) {
     test::ScopedTempDir directory("chunkdb-catalog-snapshot-cancel");
     TableCatalog catalog(Config(directory.path()));
@@ -115,7 +139,7 @@ void CancelledPauseRestoresAdmission(bool fail_feed) {
     auto lease = table->Acquire();
     std::stop_source stop;
     auto capture = std::async(std::launch::async, [&] {
-        try { (void)catalog.CaptureTxnSnapshots(60s, stop.get_token()); }
+        try { (void)CatalogTxnTestAccess::Pause(*table, stop.get_token()); }
         catch (const std::runtime_error& error) {
             return std::string_view(error.what()).find("cancelled") != std::string_view::npos;
         }
@@ -138,22 +162,56 @@ void CancelledPauseRestoresAdmission(bool fail_feed) {
     }
 }
 
-void DurationBoundsAdmissionWaits(bool metadata) {
+void SnapshotDoesNotWaitForFeatureMetadata() {
     test::ScopedTempDir directory("chunkdb-catalog-snapshot-duration");
     TableCatalog catalog(Config(directory.path()));
     auto table = catalog.Create("t", {1U, 1U, 2U, 2U, 8U}, catalog.default_options());
-    auto lease = metadata ? std::optional<Table::Lease>{} : table->Acquire();
-    auto gate = metadata ? CatalogTxnTestAccess::Metadata(catalog) : std::shared_lock<BackupMaintenanceGate>{};
-    auto capture = std::async(std::launch::async, [&] {
-        try { (void)catalog.CaptureTxnSnapshots(100ms); }
-        catch (const TransactionConflictError& error) { return error.reason() == TxnConflictReason::kDuration; }
-        return false;
-    });
-    assert(capture.wait_for(10s) == std::future_status::ready && capture.get());
-    if (gate.owns_lock()) gate.unlock();
-    lease.reset();
+    auto gate = CatalogTxnTestAccess::Metadata(catalog);
+    auto capture = std::async(std::launch::async, [&] { return catalog.CaptureTxnSnapshots(5s); });
+    assert(capture.wait_for(10s) == std::future_status::ready);
+    const auto cut = capture.get();
+    assert(cut.size() == 1U && cut.front().snapshot);
+    gate.unlock();
     auto current = table->Acquire();
     assert(current.has_value());
+}
+
+void SnapshotIsolatesUnavailableTables() {
+    test::ScopedTempDir directory("chunkdb-catalog-snapshot-unavailable");
+    auto catalog = std::make_shared<TableCatalog>(Config(directory.path()));
+    auto first = catalog->Create("a", {1U, 1U, 2U, 2U, 8U}, catalog->default_options());
+    auto second = catalog->Create("b", {1U, 1U, 2U, 2U, 8U}, catalog->default_options());
+    if (second->store_id() < first->store_id()) std::swap(first, second);
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with("%"));
+    feed_test::Pause stalled(FeedTestHook::Point::kAfterVersion);
+    FeedTestAccess::SetWriteHook(*second, &stalled);
+    auto writer = std::async(std::launch::async, [&] { second->Acquire()->store().SetBlockBits(0, 0, "10000000"); });
+    (void)stalled.Wait();
+    auto healthy = std::async(std::launch::async, [&] {
+        assert(run("BEGIN") == "+OK\r\n");
+        assert(run("PING") == "+PONG\r\n");
+        assert(run("GET BLOCK 0 0 FROM " + first->name()) == "_\r\n");
+        const auto ordinary = first->TryAcquire();
+        assert(ordinary);
+        ordinary->store().SetBlockBits(1, 0, "10000000");
+        assert(ordinary->store().GetBlockBits(1, 0) == "10000000");
+        return run("GET BLOCK 0 0 FROM " + second->name());
+    });
+    const bool answered = healthy.wait_for(10s) == std::future_status::ready;
+    stalled.Release();
+    writer.get();
+    assert(answered && healthy.get().starts_with("-ERR CONFLICT reason=snapshot_busy"));
+    FeedTestAccess::SetWriteHook(*second, nullptr);
+    assert(run("ROLLBACK") == "+OK\r\n");
+    BackupTestAccess::Poison(second->Acquire()->store());
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("PING") == "+PONG\r\n");
+    assert(run("GET BLOCK 0 0 FROM " + first->name()) == "_\r\n");
+    assert(run("GET BLOCK 0 0 FROM " + second->name()) == "-ERR INTERNAL reason=internal internal error\r\n");
+    assert(run("COMMIT") == "_\r\n");
 }
 
 void FinalRegistrationChecks(bool cancel) {
@@ -268,12 +326,9 @@ void CohortWaitsAndRefusals() {
         assert(refused && CatalogTxnTestAccess::ActiveLeases(*foreign_owner[0].table) == 0U);
     }
     {
-        // A shared metadata owner can be an earlier DDL operation.
+        // An unrelated DDL operation can hold feature metadata while it waits.
         auto metadata = CatalogTxnTestAccess::Metadata(catalog);
-        bool expired = false;
-        try { (void)catalog.AcquireTxnTables(participants, 100ms); }
-        catch (const TransactionConflictError& error) { expired = error.reason() == TxnConflictReason::kDuration; }
-        assert(expired);
+        assert(catalog.AcquireTxnTables(participants, 5s).size() == participants.size());
         std::stop_source stop;
         stop.request_stop();
         bool cancelled = false;
@@ -334,7 +389,7 @@ void CohortCancellationAfterAdmission(bool busy) {
         return false;
     });
     assert(entered.wait_for(10s) == std::future_status::ready);
-    assert(CatalogTxnTestAccess::ActiveLeases(*participants.front().table) == 1U);
+    assert(CatalogTxnTestAccess::ActiveLeases(*participants.front().table) == static_cast<std::size_t>(!busy));
     assert(CatalogTxnTestAccess::ActiveLeases(*participants.back().table) == static_cast<std::size_t>(!busy));
     stop.request_stop();
     resume.set_value();
@@ -409,6 +464,43 @@ void CohortsDuringBackgroundCheckpointFiles() {
     assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
     assert(engine.Execute(session, "GET BLOCK 0 0 FROM t\r\n").find(replaced) != std::string::npos);
 }
+
+void DdlWaitsForCrossTableCommit(std::string_view ddl) {
+    test::ScopedTempDir directory("chunkdb-catalog-cross-table-commit");
+    auto catalog = std::make_shared<TableCatalog>(Config(directory.path()));
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
+    SessionState transaction, admin;
+    const auto run = [&](SessionState& session, std::string_view command) {
+        return engine.Execute(session, std::string(command) + "\r\n");
+    };
+    assert(run(transaction, "HELLO 3").starts_with("%") && run(admin, "HELLO 3").starts_with("%"));
+    assert(run(admin, "CREATE TABLE writer (n u8) CHUNK 1 x 1") == "+OK\r\n");
+    assert(run(admin, "CREATE TABLE dependency (n u8) CHUNK 1 x 1") == "+OK\r\n");
+    assert(run(admin, "CREATE TABLE spare (n u8) CHUNK 1 x 1") == "+OK\r\n");
+    assert(run(transaction, "BEGIN") == "+OK\r\n");
+    assert(run(transaction, "GET BLOCK 0 0 FROM dependency") == "_\r\n");
+    assert(run(transaction, "SET BLOCK 0 0 IN writer n = 1") == "_\r\n");
+    const auto dependency = catalog->Require("dependency");
+    auto& writer = catalog->Require("writer")->Acquire()->store();
+    constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
+    writer.ArmTxnPauseForTests(point);
+    auto commit = std::async(std::launch::async, [&] { return run(transaction, "COMMIT"); });
+    assert(writer.WaitForTxnPauseForTests(point));
+    auto change = std::async(std::launch::async, [&] {
+        StatementControl control(std::chrono::steady_clock::now(), 0U);
+        assert(control.Start());
+        ScopedStatementControl current(&control);
+        return run(admin, ddl);
+    });
+    CatalogTxnTestAccess::WaitPaused(*dependency);
+    assert(CatalogTxnTestAccess::ActiveLeases(*dependency) == 1U);
+    assert(change.wait_for(0s) == std::future_status::timeout);
+    writer.ResumeTxnForTests(point);
+    assert(commit.get().starts_with(":"));
+    assert(change.get() == "+OK\r\n");
+    assert(run(admin, "GET BLOCK 0 0 FROM writer") == "*1\r\n:1\r\n");
+}
+
 // SHOW METRICS leaves out the store samples of a table that an exclusive
 // statement waits for, or one that failed, instead of waiting for it or
 // failing; its chunkdb_table_fenced sample stays.
@@ -455,10 +547,11 @@ void MetricsSkipBusyAndFailedTables() {
 int main() {
     MetricsSkipBusyAndFailedTables();
     CommonCutKeepsFeedAttached();
+    CaptureRejectsRevisionDrift();
+    SnapshotIsolatesUnavailableTables();
     CancelledPauseRestoresAdmission(false);
     CancelledPauseRestoresAdmission(true);
-    DurationBoundsAdmissionWaits(false);
-    DurationBoundsAdmissionWaits(true);
+    SnapshotDoesNotWaitForFeatureMetadata();
     FinalRegistrationChecks(true);
     FinalRegistrationChecks(false);
     CohortOrderAndOriginalOwners();
@@ -466,4 +559,7 @@ int main() {
     CohortCancellationAfterAdmission(true);
     CohortCancellationAfterAdmission(false);
     CohortsDuringBackgroundCheckpointFiles();
+    DdlWaitsForCrossTableCommit("DROP TABLE dependency");
+    DdlWaitsForCrossTableCommit("SWAP TABLES dependency, spare");
+    DdlWaitsForCrossTableCommit("ALTER TABLE dependency RENAME TO moved");
 }

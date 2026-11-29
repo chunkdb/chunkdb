@@ -1,7 +1,7 @@
 # Transaction block observations and deltas
 
 This document describes the row ownership and rebasing primitives of [#136](https://github.com/chunkdb/chunkdb/issues/136).
-[Transaction snapshots and commits](TRANSACTIONS_DESIGN.md) describes their use by the single-table COMMIT path.
+[Transaction snapshots and commits](TRANSACTIONS_DESIGN.md) describes how COMMIT validates block observations across tables and rebases deltas in the one written table.
 
 ## Owned rows and snapshots
 
@@ -60,6 +60,8 @@ An explicit chunk or area operation promotes its affected chunks to the snapshot
 Promotion prepares a charged marker and incorporates earlier row deltas into the caller's admitted whole-chunk private state before removing sparse entries.
 A failed promotion leaves the sparse journal unchanged, and later block statements use the promoted private state rather than creating another sparse entry.
 The session records promoted dependencies in the whole-chunk read and write sets. They require exact whole-revision validation even when a later state has equal row values.
+Promoted variable sections use the transaction allocation account for both encoded bytes and the offset vector. Shrinking the logical section keeps any remaining buffer capacity charged until it is freed or published.
+The journal preserves first-write intent across a later deletion of the same block. An empty result can therefore initialize a never-written chunk with the same metadata and variable-byte admission as a present first row.
 
 ## Failure checks
 

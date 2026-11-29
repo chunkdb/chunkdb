@@ -1,6 +1,7 @@
 #include "feed_slots.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <limits>
@@ -8,6 +9,7 @@
 
 #include "change_feed.hpp"
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
@@ -15,6 +17,7 @@
 #include "feature_flags.hpp"
 #include "feed_archive.hpp"
 #include "feed_slot_logging.hpp"
+#include "feed_slot_partitions.hpp"
 #include "wal_replay.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "shared_file_input.hpp"
@@ -27,6 +30,11 @@
 
 namespace chunkdb {
 namespace {
+void RequireLiveSlot(const FeedSlotRecord& slot) {
+    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
+        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
+}
+
 struct Segment {
     std::filesystem::path wal;
     std::filesystem::path base;
@@ -62,17 +70,9 @@ std::vector<Segment> Segments(const std::filesystem::path& root, std::uint8_t di
     if (!std::filesystem::exists(directory)) return {};
     std::vector<Segment> result;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        auto name = entry.path().filename().string();
-        if (!name.ends_with(".wal")) continue;
-        name.resize(name.size() - 4U);
-        const auto dot = name.find('.'), dash = name.find('-', dot);
-        ChunkCoord coord;
-        std::uint64_t first = 0U, last = 0U;
-        if (dot == std::string::npos || dash == std::string::npos ||
-            !ParseChunkFileStem(std::string_view(name).substr(0U, dot), dims, &coord) ||
-            !Number(std::string_view(name).substr(dot + 1U, dash - dot - 1U), &first) ||
-            !Number(std::string_view(name).substr(dash + 1U), &last)) continue;
-        if (first == 0U || last < first) throw std::runtime_error("invalid archived WAL range: " + name);
+        const auto name = ParseFeedArchiveWalName(entry.path().filename().string(), dims);
+        if (!name) continue;
+        const auto [coord, first, last] = *name;
         const auto base = directory / (ChunkFileStem(coord, dims) + "." + std::to_string(first) + ".chk");
         const auto descriptor = directory / ArchiveBaseFileName(coord, dims, first);
         auto bytes = std::filesystem::file_size(entry.path());
@@ -108,7 +108,70 @@ struct ReaderPin {
 void CrashPoint(const char* name) {
     if (ConsumeFailpointEnv(name)) ExitAbruptly(86);
 }
+// A second name of `source` at `target`; an existing `target` must already be one.
+void LinkStaged(const std::filesystem::path& source, const std::filesystem::path& target) {
+    std::error_code ec;
+    if (std::filesystem::exists(target, ec)) {
+        if (!std::filesystem::equivalent(source, target))
+            throw std::runtime_error("staged archive file is another file: " + target.string());
+        return;
+    }
+    if (ec) throw std::filesystem::filesystem_error("cannot inspect staged archive file", target, ec);
+#ifdef _WIN32
+    if (!CreateHardLinkW(target.c_str(), source.c_str(), nullptr))
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "archive staging hard link");
+#else
+    if (::link(source.c_str(), target.c_str()) != 0)
+        throw std::system_error(errno, std::generic_category(), "archive staging hard link");
+#endif
+}
 }  // namespace
+
+std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive() {
+    if (access_mode_ != AccessMode::kReadWrite || !feed_slots_) throw std::logic_error("only a writer archives its WAL");
+    ThrowIfDurabilityPoisoned();
+    // The bound is issued from the counter writes take their commit times
+    // from, before the cut is sampled: a write that reserves its revision
+    // after the sample and then takes its time takes one at or above it.
+    // APPLY supplies the primary's commit time, so a follower has no local bound.
+    std::uint64_t time_bound = 0U;
+    if (!follower()) {
+        time_bound = UnixMillisNow();
+        std::uint64_t last = last_commit_time_ms_.load(std::memory_order_relaxed);
+        while (!last_commit_time_ms_.compare_exchange_weak(
+            last, std::max(time_bound, last), std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        }
+        time_bound = std::max(time_bound, last);
+    }
+    // The cut as backup samples it: every revision at or below it is complete.
+    const auto cut = version_clock_.load(std::memory_order_seq_cst) - 1U;
+    while (!write_producers_->Completed(version_clock_, cut)) std::this_thread::yield();
+    // Staged batches reach their WALs, and the WALs reach the disk.
+    feed_slots_->Sync(cut);
+    feed_slots_->prefix_index().SeedMissing(data_dir_, geometry_, store_id_, features_, checkpoint_publish_mutex_);
+    std::vector<FeedWalPrefix> prefixes;
+    {
+        std::lock_guard publish_lock(checkpoint_publish_mutex_);
+        prefixes = feed_slots_->prefix_index().Capture(cut);
+    }
+    for (const auto& prefix : prefixes) {
+        const auto chunk = GetOrLoadRegularChunk(prefix.coord);
+        std::unique_lock lock(chunk->mutex);
+        AwaitChunkFilesLocked(lock, *chunk);
+        // A checkpoint since the capture may have sealed it already.
+        if (!std::filesystem::exists(ChunkWalPath(data_dir_, geometry_, prefix.coord))) continue;
+        // A backup linking this table's files defers the checkpoint.
+        if (!CheckpointChunk(prefix.coord, chunk)) return std::nullopt;
+    }
+    return ArchiveSeal{cut, time_bound};
+}
+
+std::size_t ChunkStore::StageForArchive(const std::filesystem::path& directory) {
+    if (access_mode_ != AccessMode::kReadWrite || !feed_slots_) throw std::logic_error("only a writer archives its WAL");
+    const auto staged = feed_slots_->StageForArchive(directory);
+    feed_slots_->Retain();
+    return staged;
+}
 
 std::optional<std::string_view> ChunkStore::SlotWriteUser() const noexcept {
     if (!feed_slots_active_.load(std::memory_order_acquire)) return std::nullopt;
@@ -131,15 +194,39 @@ void FeedSlotTestAccess::Sync(Table& table) {
     auto& store = lease->store();
     store.feed_slots_->Sync(store.feed_.load(std::memory_order_seq_cst)->CompletedWatermark());
 }
+std::size_t FeedSlotTestAccess::PrefixEntries(Table& table) {
+    const auto lease = table.Acquire();
+    if (!lease) throw TableNotFoundError("table was dropped");
+    const auto& index = lease->store().feed_slots_->prefix_index();
+    std::lock_guard lock(index.mutex_);
+    return index.entries_.size();
+}
 void FeedSlotTestAccess::Retain(Table& table) {
     auto lease = table.Acquire();
     if (!lease) throw TableNotFoundError("table was dropped");
     lease->store().feed_slots_->Retain();
 }
-void FeedSlotTestAccess::StageAck(Table& table, std::string_view name, FeedPosition position) {
+void FeedSlotTestAccess::StageAck(Table& table, std::string_view name, FeedPosition position,
+    const std::vector<std::uint16_t>& partitions) {
     auto lease = table.Acquire();
     if (!lease) throw TableNotFoundError("table was dropped");
-    lease->store().feed_slots_->StageAck(name, position);
+    lease->store().feed_slots_->StageAck(name, position, partitions);
+}
+bool FeedSlotTestAccess::StageAndFlushAck(Table& table, std::string_view name, FeedPosition position,
+    const std::vector<std::uint16_t>& partitions) {
+    // Exclusive table admission joins the slot worker and drains other leases.
+    auto store = table.BeginExclusive();
+    if (!store) throw TableNotFoundError("table was dropped");
+    bool flushed;
+    try {
+        store->feed_slots_->StageAck(name, position, partitions);
+        flushed = store->feed_slots_->FlushAcks(true, std::chrono::steady_clock::now());
+    } catch (...) {
+        table.EndExclusive(std::move(store), table.options_);
+        throw;
+    }
+    table.EndExclusive(std::move(store), table.options_);
+    return flushed;
 }
 bool FeedSlotTestAccess::FlushAcks(Table& table, bool force, std::chrono::steady_clock::time_point now) {
     auto lease = table.Acquire();
@@ -161,11 +248,15 @@ void FeedSlotTestAccess::SetHook(Table& table, FeedSlotTestHook* hook) {
     lease->store().feed_slots_->hook_.store(hook, std::memory_order_release);
 }
 
-FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval)
+FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval, bool wal_archive)
     : store_(store), max_bytes_(max_bytes), interval_(interval),
       records_(ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims()).value_or(
           FeedSlotRecords{store.store_id_, 0U, {}, false, store.geometry_.dims()})),
-      readers_(ReaderPins(store.store_id_)) {
+      readers_(ReaderPins(store.store_id_)), wal_archive_(wal_archive) {
+    if (wal_archive_ && (store.features_.incompat & kFeatureFeedSlots) == 0U)
+        throw std::runtime_error("WAL archiving requires the feed_slots table feature; run ENABLE FEATURE 'feed_slots'");
+    if (wal_archive_ && store.allow_multiple_processes_)
+        throw std::invalid_argument("WAL archiving requires a single-process table");
     if (max_bytes_ == 0U || interval_.count() <= 0)
         throw std::invalid_argument("slot limits and sync interval must be positive");
     const bool filtered = records_.filter_format || std::any_of(records_.slots.begin(), records_.slots.end(),
@@ -174,6 +265,8 @@ FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::mill
         throw std::runtime_error("chunkdb.slots filters require the slot filters storage feature");
     if (!records_.slots.empty() && (store.features_.incompat & kFeatureFeedSlots) == 0U)
         throw std::runtime_error("chunkdb.slots requires the feed slots storage feature");
+    if (records_.partition_format && (store.features_.incompat & kFeatureSlotPartitions) == 0U)
+        throw std::runtime_error("chunkdb.slots partitions require the slot partitions storage feature");
     const bool originally_enabled = std::any_of(records_.slots.begin(), records_.slots.end(), [](const auto& slot) { return !slot.lost; });
     if (originally_enabled && store.allow_multiple_processes_)
         throw std::invalid_argument("feed slots require a single-process table");
@@ -183,7 +276,7 @@ FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::mill
         const auto& columns = store.geometry_.layout().schema().columns;
         if (std::any_of(slot.filters.column_ids->begin(), slot.filters.column_ids->end(), [&](const auto id) {
             return std::none_of(columns.begin(), columns.end(), [&](const auto& column) { return column.id == id; });
-        })) { slot.lost = true; slot.schema_filter_lost = true; slot.resync = false; changed = true; }
+        })) { MarkFeedSlotRecordLost(slot); slot.schema_filter_lost = true; changed = true; }
     }
     if (changed && store.access_mode_ == AccessMode::kReadWrite) WriteFeedSlotRecords(store.data_dir_, records_);
     const bool enabled = std::any_of(records_.slots.begin(), records_.slots.end(), [](const auto& slot) { return !slot.lost; });
@@ -207,8 +300,11 @@ void FeedSlotTestAccess::Filter(FeedArchiveReader& reader, const FeedSlotFilters
 }
 FeedSlots::~FeedSlots() { Stop(); }
 bool FeedSlots::active() const noexcept { return store_.feed_slots_active_.load(std::memory_order_acquire); }
-bool FeedSlots::ArchiveRequired() const noexcept {
+bool FeedSlots::WorkerRequired() const noexcept {
     return active() || readers_->load(std::memory_order_acquire) != 0U;
+}
+bool FeedSlots::ArchiveRequired() const noexcept {
+    return wal_archive_ || WorkerRequired();
 }
 void FeedSlots::ValidateRecoveryAliases(const ChunkStore& store) {
     auto segments = Segments(store.data_dir(), store.geometry().dims());
@@ -266,7 +362,8 @@ void FeedSlots::RecoverAliases() {
     }
 }
 void FeedSlots::Start(std::shared_ptr<ChangeFeed> feed) {
-    if (!ArchiveRequired() || store_.access_mode_ == AccessMode::kReadOnly) return;
+    // The WAL archiver retains for a table that only archives.
+    if (!WorkerRequired() || store_.access_mode_ == AccessMode::kReadOnly) return;
     Stop();
     feed_ = std::move(feed);
     {
@@ -318,7 +415,7 @@ void FeedSlots::Run() {
                 if (auto* hook = hook_.load(std::memory_order_acquire))
                     hook->Run(FeedSlotTestHook::Point::kFeedDisabled, 0U);
             }
-            if (!ArchiveRequired()) return;
+            if (!WorkerRequired()) return;
         } catch (const std::exception& error) {
             store_.PoisonDurability("feed slot sync failed: " + std::string(error.what()));
             LogMessage(LogLevel::kError, LogComponent::kStore, "feed slot durability frozen", {{"error", error.what()}});
@@ -328,8 +425,12 @@ void FeedSlots::Run() {
     }
 }
 void FeedSlots::Persist(FeedSlotRecords next) {
+    store_.ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
     next.filter_format = next.filter_format || std::any_of(next.slots.begin(), next.slots.end(),
         [](const auto& slot) { return !slot.filters.empty() || slot.schema_filter_lost; });
+    next.partition_format = next.partition_format || std::any_of(next.slots.begin(), next.slots.end(),
+        [](const auto& slot) { return !slot.partitions.empty(); });
     bool published = false;
     try { WriteFeedSlotRecords(store_.data_dir_, next, &published); }
     catch (const std::exception& error) {
@@ -349,32 +450,44 @@ void FeedSlots::Persist(FeedSlotRecords next) {
         std::memory_order_release);
 }
 FeedSlot FeedSlots::Create(std::string_view name, std::uint64_t completed, bool if_not_exists, const FeedSlotFilters& filters,
-    std::optional<std::string> owner) {
+    std::optional<std::string> owner, std::uint32_t partitions) {
     RequireValidFeedSlotName(name);
+    if (partitions == 0U || partitions > kMaxFeedSlotPartitions) throw std::invalid_argument("PARTITIONS must be between 1 and 256");
     store_.ThrowIfDurabilityPoisoned();
+    const auto existing = [&](const FeedSlotRecord& found) {
+        if (found.filters != filters) throw FeedSlotFiltersError("feed slot filters differ from existing slot");
+        if (FeedSlotPartitionCount(found.partitions) != partitions) throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
+        FeedSlot slot{found.name, {records_.epoch, found.written}, records_.durable_watermark, 0U, found.lost, found.filters, found.schema_filter_lost, found.owner};
+        slot.resync = found.resync;
+        slot.partitions = found.partitions;
+        return slot;
+    };
     if (if_not_exists) {
         std::lock_guard lock(mutex_);
         const auto found = std::find_if(records_.slots.begin(), records_.slots.end(),
             [&](const auto& slot) { return slot.name == name; });
-        if (found != records_.slots.end()) {
-            if (found->filters != filters) throw FeedSlotFiltersError("feed slot filters differ from existing slot");
-            return {found->name, {records_.epoch, found->written}, records_.durable_watermark, 0U, found->lost, found->filters, found->schema_filter_lost, found->owner};
-        }
+        if (found != records_.slots.end()) return existing(*found);
     }
     Sync(completed);
     std::lock_guard lock(mutex_);
     auto next = records_;
     const auto found = std::find_if(next.slots.begin(), next.slots.end(), [&](const auto& slot) { return slot.name == name; });
     if (found != next.slots.end()) {
-        if (if_not_exists) {
-            if (found->filters != filters) throw FeedSlotFiltersError("feed slot filters differ from existing slot");
-            return {found->name, {records_.epoch, found->written}, records_.durable_watermark, 0U, found->lost, found->filters, found->schema_filter_lost, found->owner};
-        }
+        if (if_not_exists) return existing(*found);
         throw std::invalid_argument("feed slot already exists: " + std::string(name));
     }
-    next.slots.push_back({std::string(name), completed, false, filters, false, owner});
+    FeedSlotRecord created{std::string(name), completed, false, filters, false, owner};
+    if (partitions > 1U) created.partitions.assign(partitions, FeedSlotPartition{completed, false});
+    RequireFeedSlotRoom(next, created);
+    next.slots.push_back(std::move(created));
     Persist(std::move(next));
-    return {std::string(name), {store_.store_id_, completed}, records_.durable_watermark, 0U, false, filters, false, std::move(owner)};
+    FeedSlot slot{std::string(name), {store_.store_id_, completed}, records_.durable_watermark, 0U, false, filters, false, std::move(owner)};
+    slot.partitions = records_.slots.back().partitions;
+    return slot;
+}
+void FeedSlots::RequireRoom(const FeedSlotRecord& slot) const {
+    std::lock_guard lock(mutex_);
+    RequireFeedSlotRoom(records_, slot);
 }
 void FeedSlots::Drop(std::string_view name, bool if_exists) {
     RequireValidFeedSlotName(name);
@@ -385,21 +498,29 @@ void FeedSlots::Drop(std::string_view name, bool if_exists) {
         if (if_exists) return;
         throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
     }
-    const auto pending = acknowledgements_->pending.find(std::string(name));
     next.slots.erase(it);
     Persist(std::move(next));
-    if (pending != acknowledgements_->pending.end()) acknowledgements_->pending.erase(pending);
+    acknowledgements_->Erase(name);
 }
-void FeedSlots::BindOwner(std::string_view name, const std::string& owner) {
-    RequireValidFeedSlotOwner(owner);
-    store_.ThrowIfDurabilityPoisoned();
+std::string FeedSlots::BindOwner(std::string_view name, std::string user,
+    const std::function<void(std::string_view)>& authorize_owner) {
+    RequireValidFeedSlotOwner(user);
     std::lock_guard lock(mutex_);
+    store_.ThrowIfDurabilityPoisoned();
+    const auto current = std::find_if(records_.slots.begin(), records_.slots.end(), [&](const auto& slot) { return slot.name == name; });
+    if (current == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
+    if (current->owner) authorize_owner(*current->owner);
+    if (current->lost) throw FeedSlotLostError(current->schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
+        current->schema_filter_lost ? "schema_filter" : "retention_limit");
+    if (current->owner) return *current->owner;
+    const auto index = static_cast<std::size_t>(current - records_.slots.begin());
     auto next = records_;
-    const auto it = std::find_if(next.slots.begin(), next.slots.end(), [&](const auto& slot) { return slot.name == name; });
-    if (it == next.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
-    if (it->owner) return;
-    it->owner = owner;
+    next.slots[index].owner = user;
+    RequireFeedSlotOwnerRoom(next);
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(FeedSlotTestHook::Point::kBeforeOwnerPersist, 0U);
     Persist(std::move(next));
+    return user;
 }
 void FeedSlots::Advance(std::string_view name, FeedPosition position) {
     RequireValidFeedSlotName(name);
@@ -412,11 +533,11 @@ void FeedSlots::Advance(std::string_view name, FeedPosition position) {
         it->schema_filter_lost ? "schema_filter" : "retention_limit");
     if (position.epoch != next.epoch || position.revision < it->written || position.revision > next.durable_watermark)
         throw std::invalid_argument("feed slot position has wrong epoch, decreases or exceeds durable watermark");
-    if (position.revision == it->written) return;
-    it->written = position.revision;
+    // Every partition moves to at least the position; resync stays.
+    if (!AdvanceFeedSlotRecord(*it, {}, position.revision, false)) return;
     Persist(std::move(next));
 }
-void FeedSlots::StageAck(std::string_view name, FeedPosition position) {
+void FeedSlots::StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions) {
     store_.ThrowIfDurabilityPoisoned();
     std::lock_guard lock(mutex_);
     const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
@@ -426,21 +547,41 @@ void FeedSlots::StageAck(std::string_view name, FeedPosition position) {
             slot->schema_filter_lost ? "schema_filter" : "retention_limit");
     if (position.epoch != records_.epoch) throw std::invalid_argument("ACK belongs to another epoch");
     if (position.revision <= slot->written) return;
-    auto& pending = acknowledgements_->pending[std::string(name)];
-    pending = std::max(pending, position.revision);
+    if (slot->partitions.empty()) {
+        auto& pending = acknowledgements_->pending[std::string(name)];
+        pending = std::max(pending, position.revision);
+        return;
+    }
+    for (std::size_t i = 0U; i < slot->partitions.size(); ++i) {
+        const auto partition = static_cast<std::uint16_t>(i);
+        if (!partitions.empty() && !std::binary_search(partitions.begin(), partitions.end(), partition)) continue;
+        if (position.revision <= slot->partitions[i].written) continue;
+        auto& pending = acknowledgements_->partition_pending[{std::string(name), partition}];
+        pending = std::max(pending, position.revision);
+    }
 }
 bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now) {
     store_.ThrowIfDurabilityPoisoned();
     std::lock_guard lock(mutex_);
-    if (acknowledgements_->pending.empty()) return false;
+    if (acknowledgements_->empty()) return false;
     if (!force && now - acknowledgements_->flushed < std::chrono::milliseconds(100)) return false;
     auto next = records_;
     bool changed = false;
     for (auto& slot : next.slots) {
-        const auto pending = acknowledgements_->pending.find(slot.name);
-        if (slot.lost || pending == acknowledgements_->pending.end() || pending->second > next.durable_watermark) continue;
+        if (slot.lost) continue;
         // An acknowledgement past the position follows the resync a watch sent first.
-        if (pending->second > slot.written) { slot.written = pending->second; slot.resync = false; changed = true; }
+        if (slot.partitions.empty()) {
+            const auto pending = acknowledgements_->pending.find(slot.name);
+            if (pending == acknowledgements_->pending.end() || pending->second > next.durable_watermark) continue;
+            changed = AdvanceFeedSlotRecord(slot, {}, pending->second) || changed;
+            continue;
+        }
+        for (std::size_t i = 0U; i < slot.partitions.size(); ++i) {
+            const auto partition = static_cast<std::uint16_t>(i);
+            const auto pending = acknowledgements_->partition_pending.find({slot.name, partition});
+            if (pending == acknowledgements_->partition_pending.end() || pending->second > next.durable_watermark) continue;
+            changed = AdvanceFeedSlotRecord(slot, {partition}, pending->second) || changed;
+        }
     }
     if (changed) {
         Persist(std::move(next));
@@ -451,6 +592,12 @@ bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now)
         const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
             [&](const auto& record) { return record.name == pending.first; });
         return slot == records_.slots.end() || slot->lost || pending.second <= slot->written;
+    });
+    std::erase_if(acknowledgements_->partition_pending, [&](const auto& pending) {
+        const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
+            [&](const auto& record) { return record.name == pending.first.first; });
+        return slot == records_.slots.end() || slot->lost || pending.first.second >= slot->partitions.size() ||
+            pending.second <= slot->partitions[pending.first.second].written;
     });
     return changed;
 }
@@ -482,17 +629,33 @@ std::vector<std::uint64_t> FeedSlots::RetainedBytes(const std::vector<std::uint6
     }
     return result;
 }
-std::vector<FeedSlot> FeedSlots::List(bool include_lost) const {
+std::vector<FeedSlot> FeedSlots::List(bool include_lost, std::string_view prefix,
+    const std::function<void(std::size_t)>& reserve) const {
     std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
     std::lock_guard lock(mutex_);
+    const auto matches = [&](const auto& slot) { return (!slot.lost || include_lost) && slot.name.starts_with(prefix); };
+    if (reserve) {
+        // Cover the listing snapshot, holders, and RESP output including
+        // buffer growth. The record codec bounds counts, so one table fits
+        // these sums even on a 32-bit size_t.
+        std::size_t bytes = 0U;
+        for (const auto& slot : records_.slots) {
+            if (!matches(slot)) continue;
+            const auto columns = slot.filters.column_ids ? slot.filters.column_ids->size() : 0U;
+            bytes += 4096U + 512U * FeedSlotPartitionCount(slot.partitions) +
+                512U * slot.filters.areas.size() + 384U * columns;
+        }
+        reserve(bytes);
+    }
     std::vector<std::uint64_t> positions;
-    for (const auto& slot : records_.slots) if (!slot.lost || include_lost) positions.push_back(slot.written);
+    for (const auto& slot : records_.slots) if (matches(slot)) positions.push_back(slot.written);
     const auto retained = positions.empty() ? positions : RetainedBytes(positions);
     std::vector<FeedSlot> result;
     for (const auto& slot : records_.slots) {
-        if (slot.lost && !include_lost) continue;
+        if (!matches(slot)) continue;
         result.push_back({slot.name, {records_.epoch, slot.written}, records_.durable_watermark, retained[result.size()], slot.lost, slot.filters, slot.schema_filter_lost, slot.owner});
         result.back().resync = slot.resync;
+        result.back().partitions = slot.partitions;
     }
     return result;
 }
@@ -500,15 +663,36 @@ std::size_t FeedSlots::size() const {
     std::lock_guard lock(mutex_);
     return records_.slots.size();
 }
-FeedSlot FeedSlots::Get(std::string_view name) const {
-    store_.ThrowIfDurabilityPoisoned();
-    std::lock_guard lock(mutex_);
+const FeedSlotRecord& FeedSlots::FindSlot(std::string_view name) const {
     const auto it = std::find_if(records_.slots.begin(), records_.slots.end(),
         [&](const auto& slot) { return slot.name == name; });
     if (it == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
-    FeedSlot slot{it->name, {records_.epoch, it->written}, records_.durable_watermark, 0U, it->lost, it->filters, it->schema_filter_lost, it->owner};
-    slot.resync = it->resync;
+    return *it;
+}
+FeedSlot FeedSlots::Get(std::string_view name) const {
+    store_.ThrowIfDurabilityPoisoned();
+    std::lock_guard lock(mutex_);
+    const auto& record = FindSlot(name);
+    FeedSlot slot{record.name, {records_.epoch, record.written}, records_.durable_watermark, 0U, record.lost,
+        record.filters, record.schema_filter_lost, record.owner};
+    slot.resync = record.resync;
+    slot.partitions = record.partitions;
     return slot;
+}
+FeedSlotStatus FeedSlots::GetStatus(std::string_view name, const std::vector<std::uint16_t>& held) const {
+    store_.ThrowIfDurabilityPoisoned();
+    std::lock_guard lock(mutex_);
+    const auto& record = FindSlot(name);
+    RequireLiveSlot(record);
+    auto written = record.written;
+    if (!record.partitions.empty() && !held.empty()) {
+        written = std::numeric_limits<std::uint64_t>::max();
+        for (const auto partition : held) {
+            if (partition >= record.partitions.size()) throw std::logic_error("held partition is outside the slot");
+            written = std::min(written, record.partitions[partition].written);
+        }
+    }
+    return {{records_.epoch, written}, records_.durable_watermark};
 }
 FeedArchiveReader FeedSlots::Reader(FeedPosition after) {
     std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
@@ -533,11 +717,7 @@ FeedArchiveReader FeedSlots::ReaderCompletedPrefix(std::string_view slot_name, F
     {
         std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
         std::lock_guard lock(mutex_);
-        const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
-            [&](const auto& record) { return record.name == slot_name; });
-        if (slot == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(slot_name));
-        if (slot->lost) throw FeedSlotLostError(slot->schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-            slot->schema_filter_lost ? "schema_filter" : "retention_limit");
+        RequireLiveSlot(FindSlot(slot_name));
         if (after.epoch != records_.epoch || after.revision > records_.durable_watermark)
             throw std::invalid_argument("archive position has wrong epoch or exceeds durable watermark");
         auto earliest = records_.durable_watermark;
@@ -601,6 +781,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     const auto began = now();
     std::unique_lock barrier_lock(store_.wal_barrier_mutex_);
     store_.ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforeFlush, completed);
     std::vector<std::shared_ptr<ChunkStore::LargeChunk>> large_chunks;
     {
@@ -670,7 +851,8 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterDrain, completed);
         timing.files += store_.SyncUnsynced(drained);
     } catch (const std::exception&) {
-        store_.RestoreUnsynced(std::move(drained));
+        if (!store_.durability_poisoned_.load(std::memory_order_acquire))
+            store_.RestoreUnsynced(std::move(drained));
         throw;
     }
     synced_ = true;
@@ -690,6 +872,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
 }
 void FeedSlots::Retain() {
     store_.ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
     std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
     std::lock_guard lock(mutex_);
     auto next = records_;
@@ -701,13 +884,13 @@ void FeedSlots::Retain() {
     for (auto& slot : next.slots) {
         if (!slot.lost && retained[live++] > max_bytes_) {
             // A lost slot refuses its watches, so it has no resync to give.
-            slot.lost = true; slot.resync = false;
+            MarkFeedSlotRecordLost(slot);
             lost.push_back(slot.name);
         }
     }
     if (!lost.empty()) {
         Persist(std::move(next));
-        for (const auto& name : lost) acknowledgements_->pending.erase(name);
+        for (const auto& name : lost) acknowledgements_->Erase(name);
     }
     for (const auto& name : lost)
         LogMessage(LogLevel::kWarn, LogComponent::kStore, "feed slot lost: retention limit exceeded", {{"slot", name}});
@@ -717,9 +900,13 @@ void FeedSlots::Retain() {
     bool removed = false;
     for (const auto& segment : Segments(store_.data_dir_, store_.geometry_.dims())) {
         if (segment.last > minimum) continue;
+        // An archived segment stays until the WAL archiver staged a link to it.
+        const auto name = segment.wal.filename().string();
+        if (wal_archive_ && !staged_.contains(name)) continue;
         std::filesystem::remove(segment.wal);
         std::filesystem::remove(segment.base);
         std::filesystem::remove(segment.descriptor);
+        staged_.erase(name);
         removed = true;
     }
     const auto directory = store_.data_dir_ / kFeedArchiveDirName;
@@ -741,6 +928,31 @@ void FeedSlots::Retain() {
     }
     if (removed) SyncDirectoryPath(store_.data_dir_ / kFeedArchiveDirName);
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterRetention, minimum);
+}
+std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
+    store_.ThrowIfDurabilityPoisoned();
+    std::vector<std::string> names;
+    {
+        std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
+        std::lock_guard lock(mutex_);
+        for (const auto& segment : Segments(store_.data_dir_, store_.geometry_.dims())) {
+            auto name = segment.wal.filename().string();
+            if (staged_.contains(name)) continue;
+            if (names.empty()) (void)EnsureDirectoryPathExists(directory, true);
+            if (std::filesystem::exists(segment.descriptor))
+                LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
+            LinkStaged(segment.wal, directory / name);
+            names.push_back(std::move(name));
+        }
+    }
+    if (names.empty()) return 0U;
+    // Retention removes only names in staged_, so a staged segment keeps its
+    // archive name until its staged name is durable. The sync runs without
+    // the publish lock, so checkpoints do not wait for it.
+    SyncDirectoryPath(directory);
+    std::lock_guard lock(mutex_);
+    staged_.insert(names.begin(), names.end());
+    return names.size();
 }
 std::filesystem::path FeedSlots::PrepareArchive(ChunkCoord coord) {
     const auto wal_path = ChunkWalPath(store_.data_dir_, store_.geometry_, coord);

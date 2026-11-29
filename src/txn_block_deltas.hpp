@@ -23,6 +23,7 @@ enum class TxnBlockAction { kObserve, kReplace, kDelete };
 struct TxnBlockDelta {
     TxnBlockSnapshot before;
     TxnBlockAction action = TxnBlockAction::kObserve;
+    bool made_present = false;
     TxnBlockRow after;
     explicit TxnBlockDelta(std::pmr::memory_resource* resource) : before(resource), after(resource) {}
     TxnBlockDelta(TxnBlockDelta&&) noexcept = default;
@@ -145,6 +146,13 @@ struct TxnBlockRebasePlan {
     TxnBlockRebasePlan(TxnBlockRebasePlan&&) noexcept = default;
     TxnBlockRebasePlan& operator=(TxnBlockRebasePlan&&) = delete;
 };
+
+// Initializes the plan for a chunk that will produce a revision, including
+// the default metadata of a first write, and admits the combined byte size.
+[[nodiscard]] TxnBlockPlannedChunk PlanTxnBlockChunk(const Geometry& geometry, const TxnBlockCurrentChunk& before,
+    std::pmr::memory_resource* resource);
+void RequireTxnBlockVariableLimit(const TxnBlockPlannedChunk& chunk, const TxnBlockCurrentChunk& before,
+    std::size_t variable_limit);
 
 // Validates every dependency before allocating a plan; it cannot apply one to storage.
 [[nodiscard]] TxnBlockRebasePlan PlanTxnBlockRebase(const TxnBlockDeltas& deltas,

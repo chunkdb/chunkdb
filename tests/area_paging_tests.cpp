@@ -188,18 +188,18 @@ void ExactResponseBounds() {
         assert(transaction.Run("BEGIN") == "+OK\r\n");
         assert(transaction.Run("SET BLOCK 0 0 IN t v=9") == "_\r\n");
         const auto own = transaction.Run("GET CHUNK 0 0 FROM t");
-        const auto reads = transaction.session.transaction->read_set;
+        const auto reads = transaction.session.transaction->tables.at("t").read_set;
         const auto bytes = transaction.session.transaction->bytes;
         const auto page = transaction.Run("GET AREA 0 0 TO 1 0 FROM t LIMIT 2");
         if (read_limit == 1U) {
             Error(page, "INVALID_ARGUMENT");
-            assert(transaction.session.transaction->read_set == reads);
+            assert(transaction.session.transaction->tables.at("t").read_set == reads);
         } else {
             assert(page == Expected({{{0, 0}, own}}, ChunkCoord{0, 0}));
-            assert(transaction.session.transaction->read_set.size() == 2U &&
-                transaction.session.transaction->read_set.contains(ChunkCoord{1, 0}));
+            assert(transaction.session.transaction->tables.at("t").read_set.size() == 2U &&
+                transaction.session.transaction->tables.at("t").read_set.contains(ChunkCoord{1, 0}));
         }
-        assert(transaction.session.transaction->bytes == bytes && transaction.session.transaction->writes.size() == 1U);
+        assert(transaction.session.transaction->bytes == bytes && transaction.session.transaction->tables.at("t").writes.size() == 1U);
         assert(transaction.Run("GET CHUNK 0 0 FROM t") == own);
         assert(transaction.Run("COMMIT").starts_with(":"));
     }
@@ -241,13 +241,13 @@ void TransactionRefusalsAreAtomic() {
     const auto private_form = f.Run("GET CHUNK 0 0 FROM t");
     const auto bytes = f.session.transaction->bytes;
     Error(f.Run("SET BLOCK 1 0 IN t v=6"), "INVALID_ARGUMENT");
-    assert(f.session.transaction->bytes == bytes && f.session.transaction->writes.size() == 1U);
+    assert(f.session.transaction->bytes == bytes && f.session.transaction->tables.at("t").writes.size() == 1U);
     assert(f.Run("GET CHUNK 0 0 FROM t") == private_form);
-    const auto read_set = f.session.transaction->read_set;
+    const auto read_set = f.session.transaction->tables.at("t").read_set;
     Error(f.Run("GET AREA 0 0 TO 2 0 FROM t LIMIT 3"), "INVALID_ARGUMENT");
-    assert(f.session.transaction->read_set == read_set && f.session.transaction->writes.size() == 1U);
+    assert(f.session.transaction->tables.at("t").read_set == read_set && f.session.transaction->tables.at("t").writes.size() == 1U);
     assert(f.Run("GET AREA 0 0 TO 1 0 FROM t LIMIT 2") == Expected({{{0, 0}, private_form}}, {}));
-    assert(f.session.transaction->read_set.size() == 2U && f.session.transaction->bytes == bytes);
+    assert(f.session.transaction->tables.at("t").read_set.size() == 2U && f.session.transaction->bytes == bytes);
     assert(f.Run("COMMIT").starts_with(":"));
     assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:5\r\n");
     assert(f.Run("GET BLOCK 1 0 FROM t") == "_\r\n");
@@ -256,11 +256,11 @@ void TransactionRefusalsAreAtomic() {
     assert(small.Run("BEGIN") == "+OK\r\n");
     assert(small.Run("SET BLOCK 0 0 IN t v=8") == "_\r\n");
     const auto small_form = small.Run("GET CHUNK 0 0 FROM t");
-    const auto small_reads = small.session.transaction->read_set;
+    const auto small_reads = small.session.transaction->tables.at("t").read_set;
     const auto small_bytes = small.session.transaction->bytes;
     Error(small.Run("GET AREA 0 0 TO 1 0 FROM t LIMIT 2"), "OUT_OF_RANGE");
-    assert(small.session.transaction->read_set == small_reads && small.session.transaction->bytes == small_bytes &&
-        small.session.transaction->writes.size() == 1U);
+    assert(small.session.transaction->tables.at("t").read_set == small_reads && small.session.transaction->bytes == small_bytes &&
+        small.session.transaction->tables.at("t").writes.size() == 1U);
     assert(small.Run("GET CHUNK 0 0 FROM t") == small_form);
     assert(small.Run("COMMIT").starts_with(":"));
     assert(small.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:8\r\n");
@@ -289,7 +289,7 @@ void SetChunkMeetsConfiguredWrittenLimitBeforeDecoding() {
     const auto over = set();
     Error(over, "INVALID_ARGUMENT");
     assert(over.find("a transaction writes at most 1 chunks") != std::string::npos);
-    assert(f.session.transaction->bytes == bytes && f.session.transaction->writes.empty());
+    assert(f.session.transaction->bytes == bytes && f.session.transaction->tables.at("t").writes.empty());
     assert(f.Run("COMMIT").starts_with(":"));
     assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:5\r\n");
     assert(f.Run("GET BLOCK 2 0 FROM t") == "*1\r\n:6\r\n");
@@ -385,9 +385,9 @@ void OversizeEntryInPage(bool three) {
 
     assert(f.Run("BEGIN") == "+OK\r\n");
     assert(f.Run(area + " LIMIT 5") == Expected({{At(0), first}, {At(1), second}}, At(1), dims));
-    const auto reads = f.session.transaction->read_set;
+    const auto reads = f.session.transaction->tables.at("t").read_set;
     assert(f.Run(area + " AFTER " + Cell(1, three) + " LIMIT 5") == refused);
-    assert(f.session.transaction->read_set == reads);
+    assert(f.session.transaction->tables.at("t").read_set == reads);
     assert(f.Run("ROLLBACK") == "+OK\r\n");
 
     auto lease = f.catalog->Require("t")->Acquire();

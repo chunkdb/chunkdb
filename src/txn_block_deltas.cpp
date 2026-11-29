@@ -106,6 +106,7 @@ TxnBlockDeltas::Edit TxnBlockDeltas::Prepare(TxnBlockKey key, const TxnBlockSnap
         auto inserted = staged.try_emplace(key, resource()).first;
         auto& entry = inserted->second;
         CopySnapshot(entry.before, snapshot); entry.action = action;
+        entry.made_present = action == TxnBlockAction::kReplace;
         entry.after.schema_version = layout_.schema().version;
         if (replacement) {
             auto row = CloneTxnBlockRow(*replacement, resource());
@@ -133,6 +134,7 @@ void TxnBlockDeltas::Publish(Edit edit) {
     else {
         auto& entry = rows_.find(edit.key_)->second;
         SwapRows(entry.after, edit.after_); entry.action = edit.action_;
+        entry.made_present = entry.made_present || edit.action_ == TxnBlockAction::kReplace;
     }
     ++generation_;
 }
@@ -176,6 +178,31 @@ void TxnBlockDeltas::ForgetRows(ChunkCoord coord) noexcept {
     if (generation_ != std::numeric_limits<std::uint64_t>::max()) ++generation_;
 }
 
+TxnBlockPlannedChunk PlanTxnBlockChunk(const Geometry& geometry, const TxnBlockCurrentChunk& before,
+    std::pmr::memory_resource* resource) {
+    TxnBlockPlannedChunk chunk(resource);
+    chunk.coord = before.coord;
+    chunk.resulting_variable_entries = before.vars->size();
+    chunk.resulting_variable_bytes = before.vars->encoded_size();
+    chunk.current_variable_data_capacity = before.vars->Encode().capacity();
+    if (!before.written && geometry.chunk_columns_require_initialization())
+        throw std::invalid_argument("the first block write must initialize REQUIRED chunk columns");
+    const auto* metadata = before.written ? before.chunk_columns : geometry.default_chunk_columns().get();
+    chunk.resulting_metadata_variable_bytes = metadata ? metadata->variable_bytes : 0U;
+    return chunk;
+}
+
+void RequireTxnBlockVariableLimit(const TxnBlockPlannedChunk& chunk, const TxnBlockCurrentChunk& before,
+    std::size_t variable_limit) {
+    const auto metadata_before = before.written && before.chunk_columns ? before.chunk_columns->variable_bytes : 0U;
+    if (chunk.resulting_variable_bytes > kVarMaxChunkBytesLimit ||
+        chunk.resulting_metadata_variable_bytes > kVarMaxChunkBytesLimit - chunk.resulting_variable_bytes)
+        throw std::invalid_argument("transaction block and chunk values exceed the combined variable-byte limit");
+    const auto after_bytes = chunk.resulting_variable_bytes + chunk.resulting_metadata_variable_bytes;
+    if (after_bytes > variable_limit && after_bytes > before.vars->encoded_size() + metadata_before)
+        throw std::invalid_argument("transaction block values grow beyond the configured variable-byte limit");
+}
+
 TxnBlockRebasePlan PlanTxnBlockRebase(const TxnBlockDeltas& deltas,
     const StoreId& current_table_id, const Geometry& geometry,
     std::span<const TxnBlockCurrentChunk> current, std::size_t variable_limit,
@@ -204,23 +231,12 @@ TxnBlockRebasePlan PlanTxnBlockRebase(const TxnBlockDeltas& deltas,
     for (const auto& [key, entry] : deltas.rows()) {
         if (entry.action == TxnBlockAction::kObserve) continue;
         const auto& chunk = FindCurrent(current, key.chunk);
-        if (MatchesTxnBlockRow(deltas.layout(), chunk.payload, chunk.presence, *chunk.vars, key.index, entry.after)) continue;
+        const bool changed = !MatchesTxnBlockRow(deltas.layout(), chunk.payload, chunk.presence, *chunk.vars, key.index, entry.after);
+        if (!changed && (chunk.written || !entry.made_present)) continue;
+        if (plan.chunks.empty() || plan.chunks.back().coord != key.chunk)
+            plan.chunks.push_back(PlanTxnBlockChunk(geometry, chunk, resource));
+        if (!changed) continue;
         plan.rows.emplace_back(key, CloneTxnBlockRow(entry.after, resource));
-        if (plan.chunks.empty() || !(plan.chunks.back().coord == key.chunk)) {
-            plan.chunks.emplace_back(resource);
-            auto& output = plan.chunks.back(); output.coord = key.chunk;
-            output.resulting_variable_entries = chunk.vars->size();
-            output.resulting_variable_bytes = chunk.vars->encoded_size();
-            output.current_variable_data_capacity = chunk.vars->Encode().capacity();
-            output.resulting_metadata_variable_bytes = chunk.chunk_columns ? chunk.chunk_columns->variable_bytes : 0U;
-            if (!chunk.written && entry.after.present) {
-                for (const auto& column : geometry.chunk_schema().columns)
-                    if (column.required && !column.has_default)
-                        throw std::invalid_argument("the first block write must initialize REQUIRED chunk columns");
-                const auto baseline = geometry.default_chunk_columns();
-                output.resulting_metadata_variable_bytes = baseline ? baseline->variable_bytes : 0U;
-            }
-        }
         auto& output = plan.chunks.back();
         for (std::size_t column_index = 0U; column_index < deltas.layout().schema().columns.size(); ++column_index) {
             const auto& column = deltas.layout().schema().columns[column_index];
@@ -246,13 +262,7 @@ TxnBlockRebasePlan PlanTxnBlockRebase(const TxnBlockDeltas& deltas,
             throw std::invalid_argument("transaction removed variable bytes exceed their current section");
         chunk.resulting_variable_bytes -= chunk.removed_variable_bytes;
         Add(chunk.resulting_variable_bytes, chunk.added_variable_bytes);
-        const auto metadata_before = before.written && before.chunk_columns ? before.chunk_columns->variable_bytes : 0U;
-        if (chunk.resulting_variable_bytes > kVarMaxChunkBytesLimit ||
-            chunk.resulting_metadata_variable_bytes > kVarMaxChunkBytesLimit - chunk.resulting_variable_bytes)
-            throw std::invalid_argument("transaction block and chunk values exceed the combined variable-byte limit");
-        const auto after_bytes = chunk.resulting_variable_bytes + chunk.resulting_metadata_variable_bytes;
-        if (after_bytes > variable_limit && after_bytes > before.vars->encoded_size() + metadata_before)
-            throw std::invalid_argument("transaction block values grow beyond the configured variable-byte limit");
+        RequireTxnBlockVariableLimit(chunk, before, variable_limit);
     }
     return plan;
 }
