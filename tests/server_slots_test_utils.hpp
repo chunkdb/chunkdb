@@ -544,6 +544,16 @@ inline Reply ChangeFrom(Client& client, Reply reply) {
     return reply;
 }
 inline Reply NextChange(Client& client) { return ChangeFrom(client, client.Read()); }
+inline Reply NextMessageChange(Client& client) {
+    auto reply = client.Read();
+    if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
+    if (reply.type != '>' || reply.items.size() != 11U || reply.items[0].value != "change")
+        throw std::runtime_error("expected a change carrying a message, got " +
+            (reply.items.empty() ? reply.value : reply.items[0].value));
+    assert(reply.items[10].type == '*' && reply.items[10].items.size() == 1U);
+    assert(reply.items[10].items[0].type == '*' && reply.items[10].items[0].items.size() == 2U);
+    return reply;
+}
 // A watch that idles for its progress interval receives a progress push, so a
 // fixture with a short interval can read progress before a change on a slow host.
 inline Reply NextChangeAfterProgress(Client& client) {

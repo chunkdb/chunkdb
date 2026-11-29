@@ -3,6 +3,7 @@
 // repair failure, the commit record, recovery of intents and how read-only
 // processes and chunkdb_verify see them.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -29,8 +30,10 @@
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_test_utils.hpp"
 #include "checkpoint.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "txn_history.hpp"
 #include "store_manifest.hpp"
+#include "txn_snapshot_test_access.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
 
@@ -59,6 +62,54 @@ constexpr ChunkCoord kA{0, 0};
 constexpr ChunkCoord kB{1, 0};
 constexpr ChunkCoord kC{2, 0};
 constexpr ChunkCoord kD{3, 0};
+
+void TestTransactionPublishesBlockTotalTogether() {
+    ScopedTempDir dir("chunkdb-txn-present-block-total");
+    ChunkStore store(Config(dir.path(), chunkdb::DurabilityMode::kFsyncWal));
+    WriteCounter(store, kA, 1);
+    WriteCounter(store, kB, 2);
+    const auto before = store.CoordinateStats();
+    assert(before.chunks == 2U && before.present_blocks == 2U);
+
+    struct Pause final : chunkdb::CoordinatePublicationTestHook {
+        std::promise<void> reached;
+        std::shared_future<void> resume;
+        void AfterPopulationChange(const ChunkCoord& coord) noexcept override {
+            assert(coord == kA);
+            reached.set_value();
+            resume.wait();
+        }
+    } pause;
+    std::promise<void> resume;
+    pause.resume = resume.get_future().share();
+    auto reached = pause.reached.get_future();
+    chunkdb::SetCoordinatePublicationTestHook(&pause);
+    auto commit = std::async(std::launch::async, [&] {
+        auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+        auto first = store.ReadChunkStateAt(*snapshot, kA.x, kA.y);
+        std::fill(first.payload.begin(), first.payload.end(), 0U);
+        chunkdb::SetBlockPresent(&first.presence_bitmap, 0U, false);
+        auto second = store.ReadChunkStateAt(*snapshot, kB.x, kB.y);
+        chunkdb::SetBlockPresent(&second.presence_bitmap, 1U, true);
+        return store.CommitTransaction(*snapshot, {}, {{.coord = kA, .state = std::move(first)},
+            {.coord = kB, .state = std::move(second)}});
+    });
+    assert(reached.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    const auto during = store.CoordinateStats();
+    resume.set_value();
+    assert(commit.get() != 0U);
+    chunkdb::SetCoordinatePublicationTestHook(nullptr);
+    assert(during.chunks == 2U && during.present_blocks == 2U);
+    const auto after = store.CoordinateStats();
+    assert(after.chunks == 1U && after.present_blocks == 2U);
+
+    auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+    auto third = store.ReadChunkStateAt(*snapshot, kC.x, kC.y);
+    SetCounter(&third, 3);
+    assert(store.CommitTransaction(*snapshot, {}, {{.coord = kC, .state = std::move(third)}}) != 0U);
+    const auto inserted = store.CoordinateStats();
+    assert(inserted.chunks == 2U && inserted.present_blocks == 3U);
+}
 
 std::uintmax_t FileSizeOr(const std::filesystem::path& path, std::uintmax_t absent) {
     std::error_code ec;
@@ -295,9 +346,9 @@ void TestConflicts() {
     }
     // A snapshot past its duration limit cannot commit.
     {
-        auto snapshot = store.BeginTxnSnapshot(std::chrono::milliseconds(1));
-        auto writes = Writes(store, *snapshot, {{kA, 50}});
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        auto live = store.BeginTxnSnapshot(kTxnDuration);
+        auto writes = Writes(store, *live, {{kA, 50}});
+        auto snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
         assert(ConflictReasonOf([&] { (void)store.CommitTransaction(*snapshot, {}, std::move(writes)); }) ==
                TxnConflictReason::kDuration);
         assert(ReadCounter(store, kA) == 10U);
@@ -591,10 +642,9 @@ void TestCommitRecordNotDurable() {
     assert(!HasTxnIntent(dir.path()));
 }
 
-// Relaxed mode before any FLUSH WAL: a checkpoint writes the image without a
-// sync and removes the WAL without one. A rollback boundary (a transaction
-// or a conditional write) makes the image, the WAL and their directories
-// durable first, so the frame never lands on an image a power loss can lose.
+// Relaxed mode before any FLUSH WAL: a checkpoint with the same block count
+// replaces the image and removes the WAL without a sync. A rollback boundary
+// makes the image, WAL and directories durable before appending a frame.
 void TestRelaxedBoundaryMakesImageDurable() {
     ScopedTempDir dir("chunkdb-txn-commit-relaxed-image");
     auto config = Config(dir.path(), chunkdb::DurabilityMode::kRelaxed);
@@ -603,6 +653,8 @@ void TestRelaxedBoundaryMakesImageDurable() {
     config.wal_group_commit_updates = 1;
     {
         ChunkStore store(config);
+        WriteCounter(store, kA, 7);
+        store.CheckpointForTests(kA.x, kA.y);  // publish the live count
         WriteCounter(store, kA, 1);
         store.CheckpointForTests(kA.x, kA.y);  // unsynced image, WAL removed
         WriteCounter(store, kA, 2);            // a new WAL, unsynced
@@ -618,6 +670,8 @@ void TestRelaxedBoundaryMakesImageDurable() {
     conditional_config.data_dir = conditional_dir.path();
     {
         ChunkStore store(conditional_config);
+        WriteCounter(store, kB, 7);
+        store.CheckpointForTests(kB.x, kB.y);
         WriteCounter(store, kB, 1);
         store.CheckpointForTests(kB.x, kB.y);
         WriteCounter(store, kB, 2);
@@ -669,7 +723,11 @@ void TestRelaxedCommitSetsDurabilityFloor() {
                 assert(!std::filesystem::exists(WalOf(store, coord)));
                 return syncs;
             };
-            // Before the commit a relaxed checkpoint syncs nothing.
+            WriteCounter(store, kA, 2);
+            WriteCounter(store, kC, 2);
+            store.CheckpointForTests(kA.x, kA.y);
+            store.CheckpointForTests(kC.x, kC.y);
+            // Both measured checkpoints keep their already saved counts.
             WriteCounter(store, kC, 1);
             assert(checkpoint_dir_syncs(kC) == 0U);
 
@@ -684,7 +742,6 @@ void TestRelaxedCommitSetsDurabilityFloor() {
         assert(store.CommitTransaction(*snapshot, {}, Writes(store, *snapshot, {{kA, 7}})) > 0U);
     });
     run("chunkdb-txn-commit-relaxed-floor-cas", [](ChunkStore& store) {
-        WriteCounter(store, kA, 1);
         auto state = store.ReadChunkState(kA.x, kA.y);
         SetCounter(&state, 7);
         assert(store.CasChunkStateBytes(kA.x, kA.y, state.version, state.payload, state.presence_bitmap).ok);
@@ -1050,6 +1107,7 @@ int main(int argc, char** argv) {
     TestIntentsOnDisk();
     TestRelaxedBoundaryMakesImageDurable();
     TestRelaxedCommitSetsDurabilityFloor();
+    TestTransactionPublishesBlockTotalTogether();
     TestFewWalStreams();
     TestFailureAfterCommitPoint();
     return 0;

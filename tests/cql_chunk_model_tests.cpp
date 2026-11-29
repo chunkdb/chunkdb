@@ -100,6 +100,7 @@ void MetadataProjectionAndTombstone() {
     const auto first = Revision(f.Run("SET CHUNK 0 0 IN t META owner=3, tag=$1", {"abc"}));
     auto state = Read(f, "GET CHUNK 0 0 FROM t");
     assert(state.version == first && state.presence_bitmap == std::vector<std::uint8_t>{0U});
+    assert(f.Run("SHOW TABLE STATS t").find("$14\r\npresent_blocks\r\n:0\r\n") != std::string::npos);
     const auto table = f.catalog->Require("t");
     auto geometry = table->geometry();
     const auto metadata = DecodeChunkColumns(geometry.chunk_schema(), state.chunk_columns->bytes);
@@ -115,15 +116,18 @@ void MetadataProjectionAndTombstone() {
     {
         auto lease = table->Acquire();
         lease->store().SetBlockInState(state, 0, 0, {{"a", std::uint64_t{5U}}, {"b", std::uint64_t{99U}}});
+        lease->store().SetBlockInState(state, 1, 0, {{"a", std::uint64_t{6U}}});
     }
     const std::vector<std::size_t> projection{0U};
     const auto patch = Form(geometry, state, projection);
     Revision(f.Run("SET CHUNK 0 0 IN t COLUMNS a $1", {patch}));
+    assert(f.Run("SHOW TABLE STATS t").find("$14\r\npresent_blocks\r\n:2\r\n") != std::string::npos);
     Reply(f.Run("GET BLOCK 0 0 FROM t"), "*2\r\n:5\r\n:12\r\n");
     Error(f.Run("SET CHUNK 0 0 IN t COLUMNS a $1 IF ABSENT", {patch}), "VERSION_MISMATCH");
     const auto described = f.Run("DESCRIBE t");
     assert(described.find("chunk_columns") != std::string::npos && described.find("owner") != std::string::npos);
     Revision(f.Run("DELETE BLOCK 0 0 FROM t"));
+    Revision(f.Run("DELETE BLOCK 1 0 FROM t"));
     const auto last = Revision(f.Run("SET CHUNK 0 0 IN t META owner=0, tag=NULL"));
     {
         auto lease = table->Acquire();
@@ -300,7 +304,7 @@ void RetainedIdentityPermissionsAndAudit() {
     SessionState reader, admin;
     assert(test::LoginOnEngine(engine, reader, "reader", std::string("reader-password")).starts_with("%"));
     assert(test::LoginOnEngine(engine, admin, "admin", std::string("admin-password")).starts_with("%"));
-    assert(engine.Execute(reader, "SHOW TABLE STATS t\r\n").starts_with("%19\r\n"));
+    assert(engine.Execute(reader, "SHOW TABLE STATS t\r\n").starts_with("%20\r\n"));
     Error(engine.Execute(reader, "COMPACT TOMBSTONES t BEFORE 1\r\n"), "PERMISSION_DENIED");
     Reply(engine.Execute(admin, "BEGIN\r\n"), "+OK\r\n");
     Error(engine.Execute(admin, "COMPACT TOMBSTONES t BEFORE 1\r\n"), "INVALID_ARGUMENT");
@@ -324,7 +328,10 @@ void RetainedIdentityPermissionsAndAudit() {
 
 void ThreeDimensions() {
     Fixture f;
-    Reply(f.Run("CREATE TABLE t (a u8 DEFAULT 0) CHUNK 2 x 2 x 2 LARGE 2 x 2 x 2"), "+OK\r\n");
+    Reply(f.Run("CREATE TABLE defaults (a u8) CHUNK 2 x 2 x 2"), "+OK\r\n");
+    assert(f.Run("DESCRIBE defaults").find("$5\r\nlarge\r\n*3\r\n:8\r\n:8\r\n:1\r\n") != std::string::npos);
+    Reply(f.Run("CREATE TABLE t (a u8 DEFAULT 0) CHUNK 2 x 2 x 2 LARGE 8 x 8 x 8"), "+OK\r\n");
+    assert(f.Run("DESCRIBE t").find("$5\r\nlarge\r\n*3\r\n:8\r\n:8\r\n:8\r\n") != std::string::npos);
     Revision(f.Run("SET BLOCK -1 -1 -1 IN t a=7"));
     Reply(f.Run("GET BLOCK -1 -1 -1 FROM t WITH SCHEMA"), "*2\r\n:1\r\n*1\r\n:7\r\n");
     Reply(f.Run("GET BLOCK -1 -1 0 FROM t"), "_\r\n");

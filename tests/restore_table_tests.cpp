@@ -2,11 +2,15 @@
 // TO (docs/design/RESTORE_TABLE.md).
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <stop_token>
 
 #include "chunk_store_internal.hpp"
+#include "durability_io.hpp"
 #include "feed_slots.hpp"
 #include "feature_flags.hpp"
+#include "migrations_records.hpp"
 #include "restore_table_test_utils.hpp"
 #include "statement_control.hpp"
 #include "table_swap_guard.hpp"
@@ -246,6 +250,189 @@ void RestoreKeepsOwnerStableDuringRewrite() {
     assert(table->Acquire()->store().GetBlockBits(8, 0) == "00000011");
 }
 
+// DROP TABLE and RENAME TO whose grants cannot be written after the move:
+// the users in memory already follow the change, the catalog refuses
+// statements, and the next start writes the grants (#306).
+void GrantWriteFailures() {
+    for (const bool rename : {false, true}) {
+        Source source;
+        {
+            TableCatalog catalog(source.Config());
+            const auto users = OpenUsers(source.data);
+            users->Grant("admin", "t", Right::kWrite);
+            {
+                txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_CATALOG_GRANTS_WRITE_FAIL_ONCE", "1");
+                Throws([&] {
+                    if (rename) catalog.RenameTable("t", "t_old", users.get());
+                    else catalog.Drop("t", users.get(), false);
+                });
+            }
+            assert(!users->Find("admin")->grants.contains("t"));
+            assert(GrantOn(source.data, "t") == Right::kWrite && std::filesystem::exists(source.data / "chunkdb.migration.pending"));
+            Throws<MigrationRecoveryRequiredError>([&] { (void)catalog.Migrations(); });
+        }
+        TableCatalog catalog(source.Config());
+        assert(!std::filesystem::exists(source.data / "chunkdb.migration.pending"));
+        assert(!GrantOn(source.data, "t") && (catalog.Find("t") == nullptr));
+        if (rename) {
+            assert(catalog.Require("t_old")->store_id() == source.epoch && GrantOn(source.data, "t_old") == Right::kWrite);
+        } else {
+            assert(catalog.TableCount() == 0U);
+        }
+    }
+}
+
+// A refused rename whose grant journal cannot be removed, and a rename whose
+// move reports an error after it took effect, fence the catalog: the next
+// start removes the journal of the table still in place, or completes the
+// one of the table under its new name (#306).
+void GrantJournalRefusals() {
+    const auto pending = [](const Source& source) { return std::filesystem::exists(source.data / "chunkdb.migration.pending"); };
+    for (const bool moved : {false, true}) {
+        Source source;
+        {
+            TableCatalog catalog(source.Config());
+            const auto users = OpenUsers(source.data);
+            users->Grant("admin", "t", Right::kWrite);
+            {
+                txn_test::ScopedEnv move(moved ? "CHUNKDB_FAILPOINT_RENAME_TABLE_MOVE_FAIL_AFTER_RENAME_ONCE"
+                                               : "CHUNKDB_FAILPOINT_RENAME_TABLE_MOVE_FAIL_ONCE", "1");
+                txn_test::ScopedEnv discard("CHUNKDB_FAILPOINT_CATALOG_JOURNAL_DISCARD_FAIL_ONCE", "1");
+                Throws([&] { catalog.RenameTable("t", "t_old", users.get()); });
+            }
+            assert(pending(source));
+            Throws<MigrationRecoveryRequiredError>([&] { (void)catalog.Migrations(); });
+            Throws<MigrationRecoveryRequiredError>([&] { catalog.RecoverTable(moved ? "t_old" : "t"); });
+        }
+        TableCatalog catalog(source.Config());
+        assert(!pending(source));
+        const std::string name = moved ? "t_old" : "t", other = moved ? "t" : "t_old";
+        assert(catalog.Require(name)->store_id() == source.epoch && catalog.Find(other) == nullptr);
+        assert(GrantOn(source.data, name) == Right::kWrite && !GrantOn(source.data, other));
+    }
+}
+
+void RenameGrantJournalOnDirectorySyncFailure() {
+    Source source;
+    {
+        TableCatalog catalog(source.Config());
+        OpenUsers(source.data)->Grant("admin", "t", Right::kRead);
+        {
+            txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_RENAME_TABLE_SYNC_FAIL_ONCE", "1");
+            // The on-disk grant participates even without a live registry.
+            const auto error = Throws<SyncFailedError>([&] { catalog.RenameTable("t", "t_old", nullptr); });
+            assert(error.find((source.data / "tables").string()) != std::string::npos);
+        }
+        assert(catalog.Fence("t") && catalog.Fence("t_old"));
+        assert(!catalog.Find("t") && !catalog.Find("t_old"));
+        const auto journal = ReadMigrationJournal(source.data);
+        assert(journal && journal->catalog_operation && journal->directory_action == MigrationDirectoryAction::kRename);
+        assert(journal->table == "t" && journal->operation_name == "t_old");
+        assert(GrantOn(source.data, "t") == Right::kRead && !GrantOn(source.data, "t_old"));
+        Throws<MigrationRecoveryRequiredError>([&] { catalog.WalBarrier(); });
+        Throws<MigrationRecoveryRequiredError>([&] { catalog.RecoverTable("t_old"); });
+    }
+    TableCatalog recovered(source.Config());
+    assert(!ReadMigrationJournal(source.data) && !recovered.Find("t"));
+    assert(recovered.Require("t_old")->store_id() == source.epoch);
+    assert(!GrantOn(source.data, "t") && GrantOn(source.data, "t_old") == Right::kRead);
+}
+
+void RenameGrantJournalOnNameFloorFailure() {
+    Source source;
+    TableCatalog catalog(source.Config());
+    const auto users = OpenUsers(source.data);
+    users->Grant("admin", "t", Right::kWrite);
+    const auto check_grants = [&] {
+        assert(!ReadMigrationJournal(source.data));
+        assert(GrantOn(source.data, "t") == Right::kWrite && !GrantOn(source.data, "t_old"));
+        assert(catalog.Find("t_old") == nullptr);
+    };
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_NAME_FLOOR_WRITE_FAIL_ONCE", "1");
+        assert(Throws([&] { catalog.RenameTable("t", "t_old", users.get()); }) == "injected name floor write failure");
+    }
+    check_grants();
+    assert(catalog.Require("t")->store_id() == source.epoch && !catalog.Fence("t"));
+    {
+        const auto table_dir = source.data / "tables/t";
+        struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
+        SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (path != table_dir) return;
+            const auto manifest = ReadStoreManifest(table_dir);
+            if (manifest && manifest->name_floor != 0U)
+                throw std::runtime_error("injected name floor sync failure");
+        });
+        assert(Throws([&] { catalog.RenameTable("t", "t_old", users.get()); }) == "injected name floor sync failure");
+    }
+    check_grants();
+    const auto fence = catalog.Fence("t");
+    assert(catalog.Find("t") == nullptr && fence && fence->reason.find("name floor") != std::string::npos);
+    catalog.RecoverTable("t");
+    assert(catalog.Require("t")->store_id() == source.epoch);
+}
+
+void SharedWriterRefusesGrantJournal() {
+    test::ScopedTempDir directory("chunkdb-shared-grant-journal");
+    CatalogConfig config;
+    config.data_dir = directory.path();
+    config.allow_multiple_processes = true;
+    TableCatalog catalog(config);
+    const auto table = catalog.Create("t", GeometryConfig{}, catalog.default_options());
+    const auto users = OpenUsers(config.data_dir);
+    users->Grant("admin", "t", Right::kWrite);
+    for (const bool rename : {false, true}) {
+        const auto error = Throws<std::invalid_argument>([&] {
+            if (rename) catalog.RenameTable("t", "t_old", users.get());
+            else catalog.Drop("t", users.get(), false);
+        });
+        assert(error.find("single-process catalog") != std::string::npos);
+        assert(catalog.Find("t") == table && catalog.Find("t_old") == nullptr);
+        assert(GrantOn(config.data_dir, "t") == Right::kWrite);
+        assert(!ReadMigrationJournal(config.data_dir));
+    }
+}
+
+void DropGrantPreparationAllocationFailure() {
+    Source source;
+    TableCatalog catalog(source.Config());
+    const auto users = OpenUsers(source.data);
+    users->Grant("admin", "t", Right::kWrite);
+    struct FailAfterPublication final : MigrationTestHook {
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kPrepared) throw std::bad_alloc();
+        }
+    } hook;
+    catalog.SetMigrationTestHook(&hook);
+    Throws<std::bad_alloc>([&] { catalog.Drop("t", users.get(), false); });
+    catalog.SetMigrationTestHook(nullptr);
+    assert(!ReadMigrationJournal(source.data));
+    assert(GrantOn(source.data, "t") == Right::kWrite);
+    (void)catalog.Migrations();
+    assert(catalog.Fences().empty() && catalog.Require("t")->store_id() == source.epoch);
+}
+
+void RefusedDropDiscardsJournalAndKeepsDurabilityFence() {
+    Source source(DurabilityMode::kFsyncWal);
+    TableCatalog catalog(source.Config());
+    const auto users = OpenUsers(source.data);
+    users->Grant("admin", "t", Right::kWrite);
+    {
+        auto lease = catalog.Require("t")->Acquire();
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
+        Throws([&] { lease->store().SetBlockBits(8, 0, "00000010"); });
+    }
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE", "1");
+        Throws([&] { catalog.Drop("t", users.get(), false); });
+    }
+    assert(catalog.Fence("t") && !catalog.Find("t"));
+    assert(!ReadMigrationJournal(source.data) && GrantOn(source.data, "t") == Right::kWrite);
+    catalog.RecoverTable("t");
+    assert(catalog.Require("t")->store_id() == source.epoch);
+    assert(GrantOn(source.data, "t") == Right::kWrite);
+}
+
 void LeavesNothingAfterRefusal(const Source& source, TableCatalog& catalog) {
     assert(Entries(source.data / ".chunkdb.staging") == 0U);
     assert(Entries(source.data / "tables") == 1U && catalog.TableCount() == 1U);
@@ -286,6 +473,23 @@ void Refusals() {
         Throws<std::invalid_argument>([&] { (void)catalog.RestoreTable(source.Request()); });
         assert(catalog.Find("t_restored") == nullptr);
         assert(Throws<std::invalid_argument>([&] { catalog.SwapTables("t", "default"); }).find("read-only") != std::string::npos);
+    }
+    {
+        // A recognized table feature still has to be enabled at the destination.
+        auto config = source.Config();
+        config.data_dir = source.root / "without-messages";
+        { TableCatalog initialized(config); }
+        auto directory = *ReadDataDirManifest(config.data_dir);
+        assert((directory.features.incompat & kFeatureMessages) != 0U);
+        directory.features.incompat &= ~kFeatureMessages;
+        AtomicWrite(DataDirManifestPath(config.data_dir), SerializeDataDirManifest(directory), true, true);
+        TableCatalog destination(config);
+        assert(Throws<std::invalid_argument>([&] { (void)destination.RestoreTable(source.Request()); })
+                   .find("but this data directory gives its tables") != std::string::npos);
+        assert(destination.TableCount() == 0U && destination.Fences().empty());
+        assert(destination.EnableFeature("messages"));
+        (void)destination.RestoreTable(source.Request());
+        assert(destination.Find("t_restored") != nullptr);
     }
 }
 
@@ -1100,6 +1304,17 @@ void RenameRefusals() {
     std::filesystem::create_directory(source.data / "tables" / "squatted");
     assert(Throws<TableExistsError>([&] { catalog.RenameTable("t", "squatted", nullptr); }).find("not a table this server opened") !=
            std::string::npos);
+    {
+        const auto users = OpenUsers(source.data);
+        users->Grant("admin", "t", Right::kWrite);
+        assert(Throws<TableExistsError>([&] { catalog.RenameTable("t", "squatted", users.get()); })
+                   .find("not a table this server opened") != std::string::npos);
+        assert(!ReadMigrationJournal(source.data));
+        assert(GrantOn(source.data, "t") == Right::kWrite && !GrantOn(source.data, "squatted"));
+        // REVOKE WRITE would leave a READ grant.
+        users->Revoke("admin", "t", Right::kRead);
+        assert(!GrantOn(source.data, "t"));
+    }
     std::filesystem::remove(source.data / "tables" / "squatted");
     {
         // A rename that fails serves the table again under its name.
@@ -1207,5 +1422,12 @@ int main() {
     SwapRefusesExistingStaleVersion();
     SwapSlotSyncFailureFencesParticipant();
     PartitionedSlotRestore();
+    GrantWriteFailures();
+    GrantJournalRefusals();
+    RenameGrantJournalOnDirectorySyncFailure();
+    RenameGrantJournalOnNameFloorFailure();
+    SharedWriterRefusesGrantJournal();
+    DropGrantPreparationAllocationFailure();
+    RefusedDropDiscardsJournalAndKeepsDurabilityFence();
     std::cout << "restore table tests passed\n";
 }

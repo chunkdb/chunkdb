@@ -1,0 +1,7 @@
+- Preserve staged table operations without exclusive catalog ownership and refuse mixed exclusive and shared writer opens. (#353)
+- Reject noncanonical conditional intent names during verification and archive replay. (#353)
+- Bound conditional intent reads in writers, read-only snapshots, recovery, and archive replay. Fence a live writer that finds an unreadable or invalid intent. (#353)
+- Reject conflicting or incomplete WAL rollback cuts and archived aliases that cross a cut. Sync the WAL directory on retry before clearing a zero-cut conditional intent. (#353)
+- Require canonical archived WAL names in startup, retention, verification, and replay. (#353)
+- Report a missing version clock and initialization marker as a verification error when the startup inventory cannot prove the store is new. (#353)
+- Publish a tombstone compaction fence before logging the failure, including when checkpointing fails. (#353)

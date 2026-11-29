@@ -30,13 +30,14 @@ Watches advance across revisions with no visible changes through progress or a l
 Every revision is recorded before it is handed out. A failed write leaves the record unknown: the next Begin writes the mark again, and the next read or End writes its revision first.
 While a read could not read some tables, the record stays marked in progress, so a start does not let a consumer resume at a revision that misses them; a whole-catalog read with the record marked takes a new revision, and a refresh that reads every table again clears the mark at its own revision.
 `chunkdb_admin reset-password` changes a user without the server: it marks the record in progress first.
+Writer recovery marks the record in progress before resolving a pending DROP TABLE or RENAME TO grant journal, so a watcher rebuilds from any position it saw before the outcome was settled.
 
 ## Start
 
 A complete record with the same startup digest keeps its revision.
 An in-progress record or a changed digest moves the clock past the stored revision.
 The digest covers the user records and the server defaults for feed and slot byte limits, which can change across starts without a catalog statement.
-The `slot_areas` digest prefix invalidates positions recorded before the slot filter map gained `areas`.
+The digest starts with `slot_areas` followed by `watch_channel`. These prefixes invalidate positions recorded before the slot filter map gained `areas` and `channels`, respectively.
 A mark keeps the last recorded digest, and complete writes read the users before taking the clock lock because a user statement can hold the registry lock while it marks.
 Startup leaves the record alone, so the first catalog statement must persist a mark if the record on disk is complete, even when the clock has advanced past it.
 No record, or one that cannot be read: a new random epoch at revision 0. Consumers of the old epoch read the whole catalog again.
