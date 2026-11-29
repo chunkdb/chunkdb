@@ -326,11 +326,13 @@ struct CreateSlot {
     bool no_before = false;
     bool chunks = false;
     std::optional<std::string> owner{};
+    std::optional<StoreId> if_epoch{};
 };
 struct DropSlot {
     std::string name;
     std::string table;
     bool if_exists = false;
+    std::optional<StoreId> if_epoch{};
 };
 struct ShowSlots {
     std::optional<std::string> table;

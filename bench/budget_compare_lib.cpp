@@ -816,8 +816,8 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     Value builds = Value::Object();
     std::vector<Value> observations;
     for (const Member& member : samples.Members()) {
-        if (watch_both) {
-            const auto expected_watch = Value::Str(CanonicalWatch(watch.AsString()));
+        if (watch_both || commit_time_experiment) {
+            const auto expected_watch = watch_both ? S(CanonicalWatch(watch.AsString())) : S("");
             for (const auto& sample : member.value.Items()) {
                 if (!PyEqual(GetOr(GetItem(sample, "report"), "watch"), expected_watch))
                     Fail(ErrorKind::kValue, "Subscriber settings do not match the raw benchmark report");
@@ -863,6 +863,16 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     const auto& before_time = GetItem(GetItem(builds, "before"), "commit_time_mode");
     const auto& after_time = GetItem(GetItem(builds, "after"), "commit_time_mode");
     if (commit_time_experiment) {
+        const auto& before = GetItem(builds, "before");
+        const auto& after = GetItem(builds, "after");
+        const auto& commit = GetItem(before, "source_commit");
+        if (!commit.IsString() || commit.AsString().empty() || commit.AsString() == "unknown" ||
+            !PyEqual(commit, GetItem(after, "source_commit")) ||
+            !PyEqual(GetItem(before, "source_state"), S("clean")) ||
+            !PyEqual(GetItem(after, "source_state"), S("clean")) ||
+            !PyEqual(GetItem(before, "benchmark_source_sha256"), GetItem(after, "benchmark_source_sha256"))) {
+            Fail(ErrorKind::kValue, "--commit-time-experiment requires matching clean source provenance");
+        }
         if (!PyEqual(before_time, S("constant")) || !PyEqual(after_time, S("wall-clock"))) {
             Fail(ErrorKind::kValue, "--commit-time-experiment requires constant before and wall-clock after");
         }
@@ -1828,7 +1838,7 @@ constexpr std::string_view kHelp =
     "  --json [FILE]         write full artifact JSON; omit FILE for stdout\n"
     "  --markdown [FILE]     write pasteable Markdown; omit FILE for stdout\n"
     "  --commit-time-experiment\n"
-    "                        require constant commit time before and wall-clock after\n"
+    "                        compare constant before and wall-clock after from the same clean source\n"
     "  --noise-floor         same-binary window-start calibration without older reference\n"
     "  --window-id WINDOW_ID\n"
     "                        coordinator-assigned measurement window identity\n"
@@ -2307,6 +2317,9 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
     if (watch_both) options.watch = options.watch_both;
     if (options.noise_floor && options.commit_time_experiment) {
         return usage_error("--commit-time-experiment cannot be used with --noise-floor");
+    }
+    if (options.commit_time_experiment && options.watch && !watch_both) {
+        return usage_error("--commit-time-experiment requires symmetric WATCH settings; use --watch-both");
     }
     const bool watch_set = options.watch && !options.watch->empty();
     const bool reference_set = options.noise_reference && !options.noise_reference->empty();

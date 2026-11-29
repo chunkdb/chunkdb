@@ -248,7 +248,7 @@ bc::Hooks FakeHooks(MainResult& result, const Value& after_rate) {
 
 // run_main of the earlier suite: a matching control, then the comparison.
 MainResult RunMain(const std::vector<std::string>& arguments, const Value& after_rate = I(100),
-                   std::string_view constant_side = {}) {
+                   std::string_view constant_side = {}, bool matching_source = false) {
     const std::int64_t runs = std::stoll(Option(arguments, "--runs", "15"));
     std::vector<std::string> wanted;
     const std::string profiles = Option(arguments, "--profiles", "relaxed,fsync-wal");
@@ -282,9 +282,10 @@ MainResult RunMain(const std::vector<std::string>& arguments, const Value& after
     std::ostringstream out;
     std::ostringstream err;
     auto hooks = FakeHooks(result, after_rate);
-    hooks.run_once = [run = hooks.run_once, constant_side](const bc::RunRequest& request) {
+    hooks.run_once = [run = hooks.run_once, constant_side, matching_source](const bc::RunRequest& request) {
         auto sample = run(request);
         if (request.build_dir == constant_side) At(sample, "report").Set("commit_time_mode", S("constant"));
+        if (matching_source) At(sample, "report").Set("source_commit", S(std::string(40, 'a')));
         return sample;
     };
     result.status = bc::Main(args, hooks, out, err);
@@ -412,13 +413,24 @@ void TestCommitTimeExperimentRequiresOptInAndDirection() {
     assert(ordinary.status == 1 && Contains(ordinary.err, "same commit_time_mode"));
 
     const std::vector<std::string> args = {"--runs", "1", "--profiles", "relaxed", "--commit-time-experiment"};
-    const auto experiment = RunMain(args, I(100), "before");
+    const auto experiment = RunMain(args, I(100), "before", true);
     assert(experiment.status == 0 && Contains(experiment.out, "kind: commit-time-experiment"));
     assert(Contains(experiment.out, "commit time constant") && Contains(experiment.out, "commit time wall-clock"));
-    const auto reversed = RunMain(args, I(100), "after");
+    const auto reversed = RunMain(args, I(100), "after", true);
     assert(reversed.status == 1 && Contains(reversed.err, "requires constant before and wall-clock after"));
-    const auto same = RunMain(args);
+    const auto same = RunMain(args, I(100), "", true);
     assert(same.status == 1 && Contains(same.err, "requires constant before and wall-clock after"));
+
+    const auto changed = RunMain(args, I(100), "before");
+    assert(changed.status == 1 && Contains(changed.err, "matching clean source provenance"));
+
+    auto watched = args;
+    watched.insert(watched.end(), {"--watch", "default"});
+    const auto asymmetric = RunMain(watched, I(100), "before", true);
+    assert(asymmetric.status == 2 && Contains(asymmetric.err, "requires symmetric WATCH settings"));
+    assert(asymmetric.calls.empty());
+    watched[watched.size() - 2U] = "--watch-both";
+    assert(RunMain(watched, I(100), "before", true).status == 0);
 }
 
 void TestReportOnlyExitZeroAndRelaxedDropExitOne() {

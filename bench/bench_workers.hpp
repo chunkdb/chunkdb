@@ -16,7 +16,9 @@ class WorkerPool {
     };
 
   public:
-    explicit WorkerPool(std::size_t workers) { workers_.reserve(workers); }
+    explicit WorkerPool(std::size_t workers, std::stop_source stop = {}) : stop_(std::move(stop)) {
+        workers_.reserve(workers);
+    }
     ~WorkerPool() {
         (void)stop_.request_stop();
         Join();

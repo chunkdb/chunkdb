@@ -222,6 +222,8 @@ target_compile_definitions(
 )
 
 add_library(chunkdb_bench_data_dir STATIC bench/bench_data_dir.cpp)
+target_include_directories(chunkdb_bench_data_dir PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(chunkdb_bench_data_dir PRIVATE chunkdb_core)
 
 add_executable(chunkdb_bench
     bench/chunkdb_bench.cpp

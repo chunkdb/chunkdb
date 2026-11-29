@@ -90,8 +90,8 @@ OK
 ## Syntax
 
 ```text
-CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user]
-DROP SLOT [IF EXISTS] 'name' ON table
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user]
+DROP SLOT [IF EXISTS] 'name' ON table [IF EPOCH 'epoch']
 SHOW SLOTS [ON table] [PREFIX 'name']
 WATCH table [SLOT 'name'] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
 WATCH CATALOG [AFTER epoch revision]
@@ -113,6 +113,7 @@ APPLY $1
 - `OWNER`: the user the slot belongs to; it defaults to the user running CREATE SLOT, and the user need not exist yet.
 - `PREFIX`: list only slots whose names start with this quoted text, which follows the slot-name rule.
 - `epoch`: the table's identity; dropping and recreating a table changes it.
+- `IF EPOCH`: require the named table to match the quoted 32-digit hexadecimal epoch from DESCRIBE or WATCH. This check also applies to conditional no-ops.
 - `revision`: a position increasing with committed changes; gaps are allowed.
 - `AFTER`: resume after this position; it does not acknowledge anything.
 - `TAKEOVER`: replace the slot's watcher after publishing its accepted ACK and closing its connection.
@@ -144,6 +145,7 @@ APPLY $1
 | SLOT_BUSY | The slot already has a watcher. | Close its existing watcher. |
 | SLOT_LOST | Retained history exceeds its limit, or a projected column was dropped. | Rebuild state and recreate the slot. |
 | INVALID_ARGUMENT reason=slot_filters | WATCH or conditional creation uses different slot filters, or conditional creation gives another OWNER. | Inherit its filters or create another slot. |
+| INVALID_ARGUMENT | CREATE SLOT or DROP SLOT names a table with a different epoch from IF EPOCH. | Verify the intended table and its epoch before trying again. |
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
 | INVALID_ARGUMENT | ACK exceeds the last fully delivered position. | Acknowledge only processed events. |
 | INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`) or a catalog watch, or with axes other than the table's; an open watch keeps its areas. | Watch the table without SLOT, or give the table's axes. |

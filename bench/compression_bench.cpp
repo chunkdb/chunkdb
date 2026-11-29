@@ -41,31 +41,7 @@ LatencyStats Percentiles(std::vector<double>* samples_us, double total_seconds) 
     return stats;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    std::size_t iterations = 20000;
-    std::size_t state_bytes = 544;  // default geometry: 512B payload + 32B presence
-
-    try {
-        for (int i = 1; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: chunkdb_compression_bench [--iterations N] [--state-bytes N]\n";
-                return 0;
-            }
-            if (arg != "--iterations" && arg != "--state-bytes") {
-                throw std::invalid_argument("unknown argument: " + arg);
-            }
-            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + arg);
-            auto& value = arg == "--iterations" ? iterations : state_bytes;
-            value = chunkdb::bench::ParseSize(argv[++i], arg.c_str());
-        }
-    } catch (const std::invalid_argument& error) {
-        std::cerr << "compression benchmark failed: " << error.what() << '\n';
-        return 2;
-    }
-
+int Measure(std::size_t iterations, std::size_t state_bytes) {
     std::mt19937_64 rng(42);  // fixed seed for reproducibility
     std::vector<Workload> workloads;
 
@@ -151,4 +127,42 @@ int main(int argc, char** argv) {
                   << "\n";
     }
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::size_t iterations = 20000;
+    std::size_t state_bytes = 544;  // default geometry: 512B payload + 32B presence
+
+    // Keep each raw state within the fixed chunk-payload limit and the two
+    // latency buffers within 128 MiB together.
+    constexpr std::size_t kMaxStateBytes = 64U << 20U;
+    constexpr std::size_t kMaxIterations = (64U << 20U) / sizeof(double);
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                std::cout << "Usage: chunkdb_compression_bench [--iterations N] [--state-bytes N]\n"
+                          << "  --iterations  1 to " << kMaxIterations << '\n'
+                          << "  --state-bytes 1 to " << kMaxStateBytes << '\n';
+                return 0;
+            }
+            if (arg != "--iterations" && arg != "--state-bytes") {
+                throw std::invalid_argument("unknown argument: " + arg);
+            }
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + arg);
+            const bool count = arg == "--iterations";
+            auto& value = count ? iterations : state_bytes;
+            value = chunkdb::bench::ParseSize<std::size_t>(argv[++i], arg.c_str(), 1,
+                count ? kMaxIterations : kMaxStateBytes);
+        }
+        return Measure(iterations, state_bytes);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "compression benchmark failed: " << error.what() << '\n';
+        return 2;
+    } catch (const std::exception& error) {
+        std::cerr << "compression benchmark failed: " << error.what() << '\n';
+        return 1;
+    }
 }

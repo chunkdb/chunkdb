@@ -527,7 +527,8 @@ int main(int argc, char** argv) {
                   << " chunk_lock_mode=" << chunkdb::ChunkLockModeName()
                   << " failpoints=" << kFailpoints << '\n';
         const OwnedDataDir workspace(
-            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-chunk-map-bench"), args.keep_data);
+            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-chunk-map-bench"), args.keep_data,
+            chunkdb::bench::DataDirCleanup::kEmpty);
         if (args.keep_data) std::cerr << "benchmark data kept in " << workspace.path() << '\n';
         for (std::size_t run = 0; run < args.runs; ++run) {
             const RunTimings timings = RunOnce(args, workspace.path(), run, sequences);

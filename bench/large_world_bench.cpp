@@ -1064,7 +1064,8 @@ int main(int argc, char** argv) {
         chunkdb::SetLogLevel(args.log_level);
 
         const chunkdb::bench::OwnedDataDir workspace(
-            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-large-world-bench"), args.keep_data);
+            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-large-world-bench"), args.keep_data,
+            chunkdb::bench::DataDirCleanup::kEmpty);
         args.data_dir = workspace.path();
         if (args.keep_data) std::cerr << "benchmark data kept in " << workspace.path() << '\n';
 

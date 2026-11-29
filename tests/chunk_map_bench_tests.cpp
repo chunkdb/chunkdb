@@ -12,6 +12,26 @@
 #include "bench_statistics.hpp"
 #include "chunk_map_bench_args.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace chunkdb::bench {
+struct DataDirTestAccess {
+    static void Open(const std::filesystem::path& path, int (*open_created)(int, const char*)) {
+        const OwnedDataDir dir(path, false, DataDirCleanup::kTree, open_created);
+    }
+};
+}  // namespace chunkdb::bench
+#endif
+
 namespace {
 
 namespace cmb = chunkdb::chunk_map_bench;
@@ -80,19 +100,119 @@ void TestAnExistingRunDirectoryIsRefused() {
 }
 
 void TestReplacementDirectoryIsPreserved() {
-    const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
-    const auto replaced = parent.path() / "workspace";
-    const auto original = parent.path() / "moved-workspace";
+    const bench::OwnedDataDir fixture(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    const auto parent = fixture.path() / "workspace";
+    const auto replaced = parent / "run-0";
+    const auto original = parent / "moved-run";
+    const auto unrelated = fixture.path() / "unrelated-store";
+    std::filesystem::create_directory(unrelated);
+    WriteFile(unrelated / "user-data.txt");
     {
-        const bench::OwnedDataDir workspace(replaced);
-        WriteFile(workspace.path() / "original.txt");
-        std::filesystem::rename(workspace.path(), original);
-        std::filesystem::create_directory(replaced);
-        WriteFile(replaced / "user-data.txt");
+        const bench::OwnedDataDir workspace(parent, false, bench::DataDirCleanup::kEmpty);
+        {
+            const bench::OwnedDataDir run(replaced);
+            WriteFile(run.path() / "original.txt");
+            std::filesystem::rename(run.path(), original);
+            std::filesystem::rename(unrelated, replaced);
+        }
     }
     assert(std::filesystem::exists(replaced / "user-data.txt"));
     assert(std::filesystem::exists(original / "original.txt"));
 }
+
+#ifndef _WIN32
+void TestSubstitutionBeforeOpenIsRefused() {
+    const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    const bench::OwnedDataDir foreign(parent.path() / "foreign", true);
+    WriteFile(foreign.path() / "user-data.txt");
+    const auto path = parent.path() / "workspace";
+    bool refused = false;
+    try {
+        bench::DataDirTestAccess::Open(path, [](int parent_fd, const char* name) {
+            assert(::renameat(parent_fd, name, parent_fd, "moved") == 0);
+            assert(::renameat(parent_fd, "foreign", parent_fd, name) == 0);
+            return ::openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        });
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("changed ownership") != std::string_view::npos;
+    }
+    assert(refused);
+    assert(std::filesystem::exists(path / "user-data.txt"));
+    assert(std::filesystem::is_directory(parent.path() / "moved"));
+}
+
+void TestUnprotectedParentIsRefusedBeforeCreation() {
+    const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    assert(::chmod(parent.path().c_str(), 0777) == 0);
+    const auto path = parent.path() / "workspace";
+    bool refused = false;
+    try {
+        const bench::OwnedDataDir workspace(path);
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("cannot protect directory creation") != std::string_view::npos;
+    }
+    assert(refused && !std::filesystem::exists(path));
+}
+#else
+void TestWindowsWorkspaceRejectsInheritedWorldGrant() {
+    const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
+    alignas(DWORD) unsigned char everyone[SECURITY_MAX_SID_SIZE]{};
+    DWORD sid_size = sizeof(everyone);
+    assert(CreateWellKnownSid(WinWorldSid, nullptr, everyone, &sid_size));
+    EXPLICIT_ACCESSW grant{};
+    grant.grfAccessPermissions = FILE_GENERIC_WRITE | DELETE;
+    grant.grfAccessMode = GRANT_ACCESS;
+    grant.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    grant.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    grant.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    grant.Trustee.ptstrName = reinterpret_cast<LPWSTR>(everyone);
+
+    PACL inherited = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    auto path = parent.path().wstring();
+    assert(GetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &inherited, nullptr, &descriptor) == ERROR_SUCCESS);
+    PACL permissive = nullptr;
+    assert(SetEntriesInAclW(1, &grant, inherited, &permissive) == ERROR_SUCCESS);
+    assert(SetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, permissive, nullptr) == ERROR_SUCCESS);
+    LocalFree(permissive);
+    LocalFree(descriptor);
+
+    const auto control = parent.path() / "ordinary-child";
+    assert(std::filesystem::create_directory(control));
+    const bench::OwnedDataDir workspace(parent.path() / "private-child");
+    const auto check_acl = [&](const std::filesystem::path& child, bool private_child) {
+        PACL acl = nullptr;
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR info = nullptr;
+        auto name = child.wstring();
+        assert(GetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &owner, nullptr, &acl, nullptr, &info) == ERROR_SUCCESS);
+        assert(acl != nullptr);
+        bool world_grant = false;
+        for (DWORD i = 0; i < acl->AceCount; ++i) {
+            void* raw_ace = nullptr;
+            assert(GetAce(acl, i, &raw_ace));
+            const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+            if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+            world_grant |= EqualSid(everyone, const_cast<DWORD*>(&ace->SidStart)) != 0;
+            if (private_child) assert(EqualSid(owner, const_cast<DWORD*>(&ace->SidStart)));
+        }
+        if (private_child) {
+            SECURITY_DESCRIPTOR_CONTROL control_flags = 0;
+            DWORD revision = 0;
+            assert(GetSecurityDescriptorControl(info, &control_flags, &revision));
+            assert(acl->AceCount == 1 && (control_flags & SE_DACL_PROTECTED) != 0 && !world_grant);
+        } else {
+            assert(world_grant);
+        }
+        LocalFree(info);
+    };
+    check_acl(control, false);
+    check_acl(workspace.path(), true);
+}
+#endif
 
 void TestFailureRemovesOwnedDataAndKeepDataPreservesIt() {
     const bench::OwnedDataDir parent(bench::WorkspacePath({}, "chunkdb-bench-test"));
@@ -156,6 +276,12 @@ int main() {
     TestWorkspacesKeepParentFilesAndEachOthersData();
     TestAnExistingRunDirectoryIsRefused();
     TestReplacementDirectoryIsPreserved();
+#ifdef _WIN32
+    TestWindowsWorkspaceRejectsInheritedWorldGrant();
+#else
+    TestSubstitutionBeforeOpenIsRefused();
+    TestUnprotectedParentIsRefusedBeforeCreation();
+#endif
     TestFailureRemovesOwnedDataAndKeepDataPreservesIt();
     TestDefaultDataDirUsesTempParent();
     TestLatencyPercentilesInterpolateSmallSamples();

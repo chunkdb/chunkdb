@@ -195,9 +195,10 @@ int main(int argc, char** argv) {
         const Args args = ParseArgs(argc, argv);
 
         const chunkdb::bench::OwnedDataDir workspace(
-            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-bench"), args.keep_data);
-        const auto raw_dir = workspace.path() / "raw";
-        const auto typed_dir = workspace.path() / "typed";
+            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-bench"), args.keep_data,
+            chunkdb::bench::DataDirCleanup::kEmpty);
+        const chunkdb::bench::OwnedDataDir raw_dir(workspace.path() / "raw", args.keep_data);
+        const chunkdb::bench::OwnedDataDir typed_dir(workspace.path() / "typed", args.keep_data);
 
         std::mt19937_64 rng(1337);
         std::uniform_int_distribution<int> dense_dist(0, 511);
@@ -206,7 +207,7 @@ int main(int argc, char** argv) {
         const std::string bits_a = "0000000000000000";
         const std::string bits_b = "1111000011110000";
 
-        auto store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(raw_dir));
+        auto store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(raw_dir.path()));
 
         std::vector<BenchResult> results;
         results.reserve(13);
@@ -275,7 +276,7 @@ int main(int argc, char** argv) {
         store.reset();
 
         {
-            auto cold_store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(raw_dir));
+            auto cold_store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(raw_dir.path()));
             results.push_back(Measure("cold_start_reads", probe_coords.size(), [&](std::size_t i) {
                 (void)cold_store->GetBlockBits(probe_coords[i].first, probe_coords[i].second);
             }));
@@ -288,7 +289,7 @@ int main(int argc, char** argv) {
         // The same access patterns on a table with columns, once the other
         // stores have closed: each store budgets its own WAL streams.
         {
-            chunkdb::ChunkStore typed(BuildTypedStoreConfig(typed_dir));
+            chunkdb::ChunkStore typed(BuildTypedStoreConfig(typed_dir.path()));
             const std::vector<chunkdb::ColumnAssignment> create_a = {
                 {"id", std::uint64_t{17}}, {"light", std::uint64_t{3}}, {"temp", std::int64_t{-5}}};
             const std::vector<chunkdb::ColumnAssignment> create_b = {

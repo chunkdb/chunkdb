@@ -131,8 +131,9 @@ tool records each binary's build-stamped source commit, clean/modified state,
 Release/Debug configuration, benchmark-source fingerprint, chunk lock mode,
 compiled-in failpoint status and commit-time mode. Ordinary comparisons require
 matching geometry, build type, chunk lock mode, failpoint settings and commit-time
-mode. Record a new noise control when its raw samples lack commit-time mode. The JSON includes
-raw samples, exact commands and binary hashes; save it with the Markdown.
+mode. Noise controls require complete raw samples with the same current build
+metadata. The JSON includes raw samples, exact commands and binary hashes.
+Save it with the Markdown.
 Each benchmark process's stdout, stderr, exit status and UTC start/end are
 saved before parsing, in `FILE.runs/` next to `--json FILE` (otherwise in a new
 directory under the temporary directory, printed at start).
@@ -182,11 +183,11 @@ The variant is for benchmark comparisons on fresh data only: its commit times ar
 cmake -S . -B build-constant-time -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BENCH_CONSTANT_COMMIT_TIME=ON
 cmake --build build-constant-time --target chunkdb_server_bench
 build/chunkdb_budget_compare build-constant-time build \
-  --commit-time-experiment --window-id WINDOW --noise-reference noise.json \
-  --markdown commit-time.md --json commit-time.json
+  --commit-time-experiment --window-id WINDOW --noise-reference build/noise.json \
+  --markdown build/commit-time.md --json build/commit-time.json
 ```
 
-The experiment requires the constant build on the before side and the wall-clock build on the after side. The report identifies it as a commit-time experiment and includes each build's mode. The other build settings must match.
+The experiment requires the constant build on the before side and the wall-clock build on the after side. Build both from the same clean source commit and keep measurement output in the build directory. Both binaries must report the same benchmark source fingerprint and other build settings. If either side uses WATCH, use `--watch-both` so both sides run the same workload.
 
 ### Feed subscribers
 

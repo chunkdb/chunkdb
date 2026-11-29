@@ -2101,6 +2101,8 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, create.table, Right::kAdmin);
                     const auto table = catalog_->Require(create.table);
+                    if (create.if_epoch && table->store_id() != *create.if_epoch)
+                        return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
                     (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
                         SlotOwner(create, config_.require_auth, session.user), create.owner.has_value());
                     return Protocol::SimpleString("OK");
@@ -2109,6 +2111,10 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, drop.table, Right::kAdmin);
                     const auto table = catalog_->Require(drop.table);
+                    // The resolved Table has an immutable epoch. Drop through
+                    // that object even if the catalog name is retargeted.
+                    if (drop.if_epoch && table->store_id() != *drop.if_epoch)
+                        return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
                     table->DropFeedSlot(drop.name, drop.if_exists);
                     return Protocol::SimpleString("OK");
                 },

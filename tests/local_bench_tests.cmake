@@ -68,6 +68,10 @@ expect_bad_flag("${SMALL_BENCH}" --ops -1 1 --data-dir "${fixture}/invalid-small
 expect_bad_flag("${LARGE_BENCH}" --threads 4294967296 1 --data-dir "${fixture}/invalid-large"
     --scenario flush --cache 1 --chunks 1 --repeats 1)
 expect_bad_flag("${COMPRESSION_BENCH}" --state-bytes 0 2)
+expect_bad_flag("${COMPRESSION_BENCH}" --state-bytes 18446744073709551615 2)
+expect_bad_flag("${COMPRESSION_BENCH}" --iterations 18446744073709551615 2)
+expect_bad_flag("${COMPRESSION_BENCH}" --state-bytes 67108865 2)
+expect_bad_flag("${COMPRESSION_BENCH}" --iterations 8388609 2)
 expect_bad_flag("${CRC32_BENCH}" --runs 0 2 --bytes-per-run 1)
 
 file(REMOVE_RECURSE "${fixture}")
