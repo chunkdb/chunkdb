@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -27,6 +28,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -970,6 +972,13 @@ int RunConditionalCrashChild(
     return 3;
 }
 
+int RunConditionalRecoveryCrashChild(const std::filesystem::path& data_dir) {
+    SetEnvVar("CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_RECOVERY_AFTER_WAL_UNLINK_ONCE", "1");
+    const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncWal);
+    chunkdb::ChunkStore recovered(config);
+    return 3;
+}
+
 int RunPostRecoveryWriteCrashChild(
     const std::filesystem::path& data_dir) {
     auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncWal);
@@ -1080,6 +1089,53 @@ void RunConditionalCrashBoundaryCase(
         assert(!HasConditionalIntent(data_dir));
     }
 
+    RemoveAllWithRetry(data_dir);
+}
+
+void TestConditionalRecoverySyncsPreviouslyUnlinkedWal(const std::string& executable) {
+    const auto temporary = TempDataDir("conditional-recovery-retry");
+    std::filesystem::create_directory(temporary);
+    const auto data_dir = std::filesystem::canonical(temporary);
+    const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncWal);
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto wal = chunkdb::ChunkWalPath(data_dir, geometry, {0, 0});
+    const auto intent = chunkdb::ConditionalIntentPath(data_dir, geometry, {0, 0});
+    const auto crash = [&](std::string_view arguments, std::string_view suffix = {}) {
+        std::string command = "\"" + executable + "\" " + std::string(arguments) + " \"" + data_dir.string() + "\"" +
+            std::string(suffix);
+#ifdef _WIN32
+        command = "\"" + command + "\"";
+        assert(std::system(command.c_str()) == 86);
+#else
+        const int status = std::system(command.c_str());
+        assert(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 86);
+#endif
+    };
+    crash("--conditional-crash-child", " cas CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE");
+    assert(std::filesystem::file_size(wal) > chunkdb::ChunkWalHeaderBytes(geometry.dims()));
+    const auto original_intent = chunkdb::LoadFile(intent);
+    std::uint64_t boundary = 1U;
+    assert(chunkdb::TryParseConditionalRollbackIntent(original_intent, &boundary) && boundary == 0U);
+
+    crash("--conditional-recovery-crash-child");
+    assert(!std::filesystem::exists(wal));
+    assert(chunkdb::LoadFile(intent) == original_intent);
+    bool synced_wal_directory = false;
+    bool synced_intent_removal = false;
+    chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& directory) {
+        if (directory == wal.parent_path() && std::filesystem::exists(intent))
+            synced_wal_directory = true;
+        if (directory == intent.parent_path() && !std::filesystem::exists(intent)) {
+            assert(synced_wal_directory);
+            synced_intent_removal = true;
+        }
+    });
+    {
+        chunkdb::ChunkStore recovered(config);
+        assert(synced_intent_removal && !std::filesystem::exists(intent));
+        assert(!recovered.ReadChunkState(0, 0).written);
+    }
+    chunkdb::SetDirectorySyncObserverForTests({});
     RemoveAllWithRetry(data_dir);
 }
 
@@ -1252,6 +1308,9 @@ int main(int argc, char** argv) {
     if (argc == 5 && std::string(argv[1]) == "--conditional-crash-child") {
         return RunConditionalCrashChild(argv[2], argv[3], argv[4]);
     }
+    if (argc == 3 && std::string(argv[1]) == "--conditional-recovery-crash-child") {
+        return RunConditionalRecoveryCrashChild(argv[2]);
+    }
     if (argc == 3 && std::string(argv[1]) == "--post-recovery-write-crash-child") {
         return RunPostRecoveryWriteCrashChild(argv[2]);
     }
@@ -1280,6 +1339,7 @@ int main(int argc, char** argv) {
     TestTornWalTailIgnored();
     TestWindowsDirectorySyncCapabilityUnavailableFailsClosed();
     TestConditionalIntentCrashBoundaries(argv[0]);
+    TestConditionalRecoverySyncsPreviouslyUnlinkedWal(argv[0]);
     TestManifestCrashBoundaries(argv[0]);
     return 0;
 }

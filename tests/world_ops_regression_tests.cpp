@@ -1191,8 +1191,7 @@ void RunCommittedNonStdFailureCase(ConditionalKind kind, bool checkpoint_each_wr
         const auto expected = store.GetChunkVersion(0, 0);
         const chunkdb::ChunkCoord coord;
         const auto root = std::filesystem::weakly_canonical(dir.path());
-        const auto intent = chunkdb::ConditionalIntentPathForWal(
-            root, chunkdb::ChunkWalPath(root, store.geometry(), coord));
+        const auto intent = chunkdb::ConditionalIntentPath(root, store.geometry(), coord);
         const auto image_dir = chunkdb::ChunkDataPath(root, store.geometry(), coord).parent_path();
         int injected = 0;
         bool intent_seen = false;

@@ -105,6 +105,8 @@ An ordinary rejected mutation changes nothing, except when its error explicitly 
 An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
+Recovery and offline feed replay validate the canonical WAL names in conditional intents and every complete nonzero rollback prefix. Conflicting cuts and aliased archives that extend past a cut refuse admission before recovery changes a WAL or offline replay returns any revisions.
+A zero-cut recovery syncs an existing WAL directory before removing its intent, even if a previous attempt already unlinked the WAL.
 
 Named migrations use one durable decision containing the metadata changes and completion record for the whole unit.
 A crash before the decision leaves no applied steps or listing for that unit. Writer recovery finishes a surviving decision before serving commands.
@@ -125,6 +127,8 @@ If the decision was already durable when an intent cleanup or a live-data checkp
 A failed sync during FLUSH WAL reports `OUTCOME_UNKNOWN stage=barrier_sync` with the affected table.
 The server finishes the other tables' barriers before returning. A failure before the sync can be retried while the table is healthy.
 
+A failure during tombstone compaction publication fences the table until RECOVER TABLE or a writer restart. The server publishes the fence and releases DDL and feature metadata admission before logging the cause.
+
 ### Syncs outside an open table
 
 | Context | Failure and recovery |
@@ -140,8 +144,9 @@ The server finishes the other tables' barriers before returning. A failure befor
 Malformed WAL headers and interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
 
 Keep `chunkdb.version` and `.chunkdb.initialized` with every table's artifacts.
-With both records missing, a writer refuses chunk artifacts or a startup inventory that is capped or unavailable.
-It leaves revision and recovery records unchanged; restore a consistent backup, [rebuild the clock](REBUILD_VERSION_CLOCK.md) offline with `chunkdb_admin rebuild-version-clock`, or reinitialize the whole store.
+With both records missing, a writer refuses chunk artifacts or a startup inventory that is capped or unavailable. Offline verification reports an error in the same cases.
+Writer startup leaves revision and recovery records unchanged. Restore a consistent backup, [rebuild the clock](REBUILD_VERSION_CLOCK.md) offline with `chunkdb_admin rebuild-version-clock`, or reinitialize the whole store.
+Resolve any inventory access or traversal error before running the rebuild. The tool needs to inspect the stored revisions before it can set a new clock.
 A missing or malformed clock beside a valid initialized marker, or a malformed marker, is also refused and has the same remedies.
 Read-only inspection remains available and reports an unknown completed revision as null.
 

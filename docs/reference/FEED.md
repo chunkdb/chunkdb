@@ -179,6 +179,8 @@ WATCH table accepts its options once each in any order. COLUMNS on both statemen
 Under `--auth none`, CREATE SLOT without OWNER records no owner.
 A slot without a recorded owner takes the user of its first authenticated attachment, saved before the watch starts. Concurrent attachments use the saved owner when checking access.
 
+Slot catch-up requires canonical archived WAL names. The first and last revisions in an archived WAL filename are decimal with no leading zeroes. A malformed archived WAL name is a storage error.
+
 Conditional slot creation preserves an existing position, owner and lost state when its filters and partition count match, and its OWNER when given.
 WATCH inherits omitted slot filters and rejects supplied filters that differ.
 For CHANNEL it compares distinct names, ignoring order and repeats. SHOW SLOTS and catalog slot records report `filters.channels` in lexical order, with null for a slot without CHANNEL.

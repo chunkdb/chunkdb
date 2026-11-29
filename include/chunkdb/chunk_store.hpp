@@ -2256,7 +2256,6 @@ class ChunkStore {
         bool force_sync);
     [[nodiscard]] std::filesystem::path WriteConditionalRollbackIntent(
         const ChunkCoord& chunk_coord,
-        const std::shared_ptr<RegularChunk>& chunk,
         std::uint64_t committed_size);
     [[nodiscard]] bool PublishConditionalCommitIntent(
         const std::filesystem::path& intent_path,
@@ -2485,6 +2484,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool* out_image_committed = nullptr);
+    // A caller that fences a table can take responsibility for the diagnostic.
+    enum class CheckpointFailureLog { kCheckpoint, kCaller };
     // Writes/removes the on-disk image for the chunk and drops the WAL. When
     // `out_image_committed` is non-null it is set true once the on-disk image
     // reflects the checkpoint's target state, so a caller whose atomicity
@@ -2497,7 +2498,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool* out_image_committed = nullptr,
-        std::unique_lock<RegularChunkMutex>* release = nullptr);
+        std::unique_lock<RegularChunkMutex>* release = nullptr,
+        CheckpointFailureLog failure_log = CheckpointFailureLog::kCheckpoint);
 
     void AcquireProcessLock(bool allow_multiple_processes);
     void ReleaseProcessLock() noexcept;
