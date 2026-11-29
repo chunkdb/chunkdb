@@ -12,6 +12,7 @@
 #include <functional>
 #include <cstddef>
 #include <map>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -370,12 +371,23 @@ void TestOverflowSendsResyncAndWholeCatalog() {
 }
 
 void TestFailureEndsWatches() {
+    struct Notify {
+        std::size_t& calls;
+        const bool& refuse_copy;
+        Notify(std::size_t& count, const bool& armed) : calls(count), refuse_copy(armed) {}
+        Notify(const Notify& other) : Notify(other.calls, other.refuse_copy) {
+            if (refuse_copy) throw std::bad_alloc();
+        }
+        void operator()() const { ++calls; }
+    };
     FakeCatalog catalog;
     catalog.SetTable("t", "one");
     auto feed = MakeFeed(catalog);
     std::size_t notified = 0U;
-    auto watch = feed->Subscribe(true, [&] { ++notified; });
+    bool refuse_copy = false;
+    auto watch = feed->Subscribe(true, Notify(notified, refuse_copy));
     (void)NextBytes(*watch);
+    refuse_copy = true;
     catalog.fail = true;
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     assert(notified == 1U);

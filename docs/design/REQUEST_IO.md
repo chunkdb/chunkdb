@@ -31,7 +31,9 @@ It serves connections with readiness events, due deadlines, buffered input or a 
 A complete data statement goes to the pending queue under the queue mutex. A worker wakes on the queue condition variable, takes the statement, executes it and starts its reply with the ordinary 65536-byte reservation. It retains the connection for complete buffered requests. Storage work can wait on table or chunk admission and on durability I/O ([worker queue](../../src/server.cpp#L603), [worker transport](../../src/server_connection.cpp#L25)).
 After a reply the worker can wait once in a receive bounded by `kWorkerReceiveWaitMs` (2 ms) on plain POSIX, then on its own poller until the connection is readable or the worker must yield. TLS and Windows skip the bounded receive. Workers and the listener use `WSAPoll` on Windows and `poll` on POSIX. Windows uses readiness polling across these paths.
 Every read, on the I/O thread or a worker, takes at most 4096 bytes. Line credit is charged as the line bound plus that one read. A read can buffer several requests, which are framed and executed one at a time in connection order.
-One feed thread (`FeedIo`) takes exclusive ownership after the WATCH reply. It reads watch controls, orders them with pushes and writes both from one queue. Its plain sockets already use `writev` or `WSASend` for adjacent output frames. TLS writes one frame or part of one at a time. Its `SocketPoller` interest list is rebuilt on each pass. After UNWATCH drains, the connection returns to `IdleIo` ([feed I/O](../../src/server_feed.cpp#L496), [feed poll and handoff](../../src/server_feed.cpp#L704)).
+One feed thread (`FeedIo`) takes exclusive ownership after the WATCH reply. It reads watch controls, orders them with pushes and writes both from one queue. Its plain sockets already use `writev` or `WSASend` for adjacent output frames. TLS writes one frame or part of one at a time. It keeps socket interest registered using the same poller as `IdleIo`. After UNWATCH drains, the connection returns to `IdleIo` ([feed I/O](../../src/server_feed.cpp#L814), [readiness loop](../../src/server_feed.cpp#L942)).
+Socket readiness, a due deadline, buffered work, or slot output can serve a single watch. Shared source publication and rights notifications still visit all watches, and membership changes refresh their per-table shares. A registration failure closes the affected watch after any slot claim is released. The reader handles a clean read EOF after queued controls.
+The feed I/O heap schedules ordinary progress pushes and stalled writes for slot members and excess output. The slot catch-up worker has its own heap for durable progress and the oldest sent, unacknowledged mutation. The worker still sweeps every 100 ms for deferred ACK persistence and terminal slot state.
 
 On main before reply gathering (`cb7fe899`), each ordinary reply completed before the worker parsed the next buffered request.
 Gathering lets a worker hold up to 512 bytes and 15 completed replies while it processes already-buffered, complete `PING` lines on an unauthenticated server, outside a transaction and with slow-statement logging and the connection's statement timeout disabled. The last reply makes at most 16 in a group. The existing ordinary reservation covers the retained bytes, and the first reply starts the group's write deadline. A plain socket that accepts the whole group does so in one `send`. TLS passes the contiguous group to `SSL_write` and keeps the buffer and length across a retry. A short write hands the same bytes and offset back to `IdleIo`. Before attempting each gathered write, the owner checks the latest progress deadline, including after handoff.
@@ -39,18 +41,27 @@ Only a bare, case-insensitive `PING` followed by LF or CRLF can extend the group
 
 ## Costs
 
-1. The feed thread's per-pass work grows with its watches, and on Windows and other platforms using a poll array, `IdleIo` still scans the array on each wait.
+1. Both pollers still scan the registered descriptor array on Windows and other platforms using `poll`. A publication wake can still revisit all feed subscriptions on any platform.
 2. Replies outside the bounded `PING` lookahead still take a separate write. A client at depth one pays the pending-input and gathering state checks, the record-lock ownership check, the branch for gathered replies and handed-back refusals, and the logical reply count load and reset. There are no additional locks, heap allocations, syscalls or clock reads on the sequential success path. Gathered replies take a record try-lock, check the clock before writing, and copy a small prefix into the existing output reservation.
 3. 4096-byte reads: a large frame or a long pipeline pays one system call per 4096 bytes.
 
 ## Changes, in order
 
-1. Readiness polling with registered interest is implemented for `IdleIo`, with one heap entry per connection that has a deadline.
-   Registered interest and deadline scheduling for `FeedIo` remain follow-up work.
+1. Readiness polling with registered interest is implemented for both I/O owners. Each feed heap keeps at most one entry per watch and moves that entry as the earliest deadline changes.
 2. Gather more ordinary data replies once execution can either yield before a storage wait or let the transport owner write pending replies during that wait. Preserve the first unsent byte's deadline and send decision-entered replies before executing further work.
 3. Larger reads: reads take up to the free room of the connection's line credit, and line credit is charged as the line bound plus that read size, so the aggregate line bound still holds.
 
 Each change is its own PR on the request path, measured with the commands below before and after, with absolute numbers, the machine and the run count.
+
+### Feed delivery costs
+
+Previously, each feed pass made one `poll` or `WSAPoll` call, rebuilt the descriptor lists in reused vectors, and rebuilt the table-count map with a node allocation per distinct table and bucket allocation as it grew. Eligible silent sockets normally each took a `recv` or `SSL_read` probe ending in would-block. Slot catch-up allocated a snapshot of its slot list on each nonempty pass.
+
+Now, each feed pass still makes one wait call. On epoll and kqueue a socket-only wake returns ready sockets, and a timer-only wake visits the due watches. The table-count map persists, and the work vectors and heaps reuse their capacity. Publication wakes still check watches for output, while input runs on readiness or a buffered continuation. A blocked socket waits for write readiness, with a best-effort write for terminal controls or when its write deadline expires.
+
+Interest changes cost one `epoll_ctl` on Linux or up to two `kevent` changes for read and write filters. An unchanged interest requires no registration call. The portable poll backend updates its array in memory and can allocate an index node when a parked socket resumes. Ownership and registration records allocate when watches join, and the work vectors and heaps allocate when their capacity grows.
+
+Publication still uses the existing coalesced wake send and drain. A push adds no unconditional socket syscall or scheduler allocation. Existing frame allocation, TLS writes, and plain scatter writes remain in the delivery path. A timed slot takes its existing receipt mutex once more per worker pass to schedule the next ACK deadline. Taking queued slot output signals its worker once per batch. A successful write signals after recording completed receipts, and released credit can also serve blocked slots on the same table. These signals use the worker's existing mutex to mark pending work. The I/O and catch-up owners scan notification flags on targeted wakes and run delivery only for the selected watches. Ordinary requests add no locks, allocations, socket calls, or clock reads.
 
 ## Method
 
@@ -77,8 +88,12 @@ strace -f -yy -e trace=sendto,sendmsg,write,writev -o ping.writes \
 
 Use the reported listener port to identify writes on the server end of the application socket. Count successful writes of `+PONG` bytes and divide by completed requests. A write containing several consecutive `+PONG` replies confirms gathering. Exclude HELLO, wake sockets and client sends. Keep the raw trace apart from the timing results.
 
+For feed readiness, pair a no-watch run with otherwise identical runs using `--watch default:64 --watch-mode progress` and `--watch default:64 --watch-mode ordinary`. Use `--watch-delivery measure --report-cpu` on the watched runs and `--report-cpu` on the control. Record request throughput and latency, process and reader CPU, delivered pushes, resyncs and catch-up time on both revisions. Repeat with `--watch default:64:slots` for durable delivery.
+
+For idle-slot scheduling, measure an additional interval with 64 slot watches and no writes. Stagger subscriptions across one progress interval so separate deadlines can wake the worker. Record the interval, progress frames received, and CPU and context switches for the server and the catch-up thread on both revisions.
+
 ## Measurements
 
 Each run is recorded here with its numbers, machine, build and run count before the change it measures merges.
-Paired results for registered readiness polling on `IdleIo` are pending.
+Paired results for registered readiness polling on `IdleIo` and `FeedIo` are pending.
 Paired results for reply gathering are pending.

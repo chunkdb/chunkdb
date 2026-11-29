@@ -222,7 +222,7 @@ void RegisteredReadiness() {
     Loopback first, second, third;
     ReadinessPoller poller;
     std::vector<ReadinessPoller::Ready> ready;
-    poller.DrainWake();
+    assert(!poller.DrainWake());
     poller.Set(1U, first.reader, POLLIN);
     poller.Set(2U, second.reader, POLLIN);
     assert(!poller.Wait(0, ready) && ready.empty());
@@ -230,6 +230,7 @@ void RegisteredReadiness() {
     assert(!poller.Wait(0, ready) && ready.empty()); // Not registered.
     assert(send(second.writer, "b", 1, 0) == 1);
     assert(poller.Wait(5000, ready) && Reported(ready, 2U, POLLIN) && !Reported(ready, 1U, POLLIN | POLLOUT));
+    assert(!poller.DrainWake()); // A socket event alone published no work.
     // Level triggered: unread input is reported again.
     assert(poller.Wait(0, ready) && Reported(ready, 2U, POLLIN));
     poller.Set(2U, second.reader, 0);
@@ -247,7 +248,8 @@ void RegisteredReadiness() {
     // A wake returns the wait without a socket, and the drain after it reads it.
     poller.Wake();
     assert(poller.Wait(5000, ready) && ready.empty());
-    poller.DrainWake();
+    assert(poller.DrainWake());
+    assert(!poller.DrainWake());
     assert(!poller.Wait(0, ready));
     // A closed peer is reported as input or hang-up.
     CloseSocket(second.writer);

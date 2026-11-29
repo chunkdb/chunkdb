@@ -7643,9 +7643,20 @@ template <typename Client> void TestWatchPipelinedLines(bool tls) {
     }
     // UNWATCH in the same packet ends the watch, and the next line runs as a statement.
     Client returned("127.0.0.1", harness.port); returned.SetReadDeadline(std::chrono::seconds(10)); returned.Hello();
-    returned.SendBytes("WATCH default\r\nUNWATCH\r\nPING\r\n");
-    assert(!FeedStart(ReadFeedReply(returned)).empty());
-    assert(returned.ReadLine() == "+OK\r\n" && returned.ReadLine() == "+PONG\r\n");
+    // Register the same descriptor again after returning its ownership to IdleIo.
+    for (int round = 0; round < 3; ++round) {
+        returned.SendBytes("WATCH default\r\nUNWATCH\r\nPING\r\n");
+        assert(!FeedStart(ReadFeedReply(returned)).empty());
+        assert(returned.ReadLine() == "+OK\r\n" && returned.ReadLine() == "+PONG\r\n");
+    }
+    // Both watches hold a registration while waiting for input. The second
+    // must register the same descriptor after the first returns it.
+    for (int round = 0; round < 2; ++round) {
+        returned.SendLine("WATCH default"); assert(!FeedStart(ReadFeedReply(returned)).empty());
+        returned.SendLine("WATCH AREA 0 0 TO 0 0"); assert(ReadFeedReply(returned).type == '%');
+        returned.SendBytes("UNWATCH\r\nPING\r\n");
+        assert(returned.ReadLine() == "+OK\r\n" && returned.ReadLine() == "+PONG\r\n");
+    }
     // Every closed or ended watch released its count: both watches are free.
     Client first("127.0.0.1", harness.port); first.SetReadDeadline(std::chrono::seconds(10)); first.Hello();
     first.SendLine("WATCH default"); assert(!FeedStart(ReadFeedReply(first)).empty());
