@@ -1,2 +1,2 @@
 - Deliver queued statement timeouts when a deadline expires between the I/O cancellation scan and its next poll (#130)
-- Bound smoke tests and stream sanitizer logs so a stalled integration test identifies its last case and phase (#130)
+- Bound smoke tests, stream sanitizer logs, and reserve time for ASan+UBSan to report a stalled integration test (#130)

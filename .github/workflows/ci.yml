@@ -263,7 +263,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     env:
       ASAN_OPTIONS: abort_on_error=1:detect_leaks=1
@@ -272,27 +272,35 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        timeout-minutes: 5
 
       - name: ccache
         uses: ./.github/actions/ccache
+        timeout-minutes: 5
         with:
           name: asan-ubsan
 
-      - name: Configure
-        run: >
-          cmake -S . -B build-asan-ubsan
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCHUNKDB_BUILD_TESTS=ON
-          -DCHUNKDB_WITH_TLS=OFF
-          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Configure and build
+        id: build
+        timeout-minutes: 40
+        run: |
+          cmake -S . -B build-asan-ubsan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCHUNKDB_BUILD_TESTS=ON \
+            -DCHUNKDB_WITH_TLS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan-ubsan --parallel "$(getconf _NPROCESSORS_ONLN)"
 
-      - name: Build
-        run: cmake --build build-asan-ubsan --parallel "$(getconf _NPROCESSORS_ONLN)"
+      # The preceding steps budget 50 of 60 minutes. Run integration first
+      # so CTest has five minutes and the step has time to report a timeout.
+      - name: Server Integration
+        timeout-minutes: 7
+        run: ctest --test-dir build-asan-ubsan -R '^server_integration$' --no-tests=error --verbose
 
-      # Stream case and phase markers even if the job ends before the test timeout.
       - name: Smoke Tests
-        run: ctest --test-dir build-asan-ubsan -L smoke --verbose
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ctest --test-dir build-asan-ubsan -L smoke -E '^server_integration$' --verbose
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats

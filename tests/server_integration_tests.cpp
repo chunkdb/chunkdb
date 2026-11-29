@@ -1920,23 +1920,34 @@ class QueuedOwnershipHook : public chunkdb::FeedDeliveryTestHook {
     void Run(Point point, std::size_t value) override {
         std::unique_lock lock(mutex_);
         if (point == Point::kBeforeStatementStart && !worker_) {
+            report_("statement worker: entered queued statement barrier");
             worker_ = true; changed_.notify_all();
             changed_.wait(lock, [&] { return release_worker_; });
+            report_("statement worker: released from queued statement barrier");
         }
-        if (pause_scan_ && point == Point::kBeforeQueuedStopScan && value != 0U && !io_) {
+        if (pause_scan_ ? point == Point::kBeforeQueuedStopScan && value != 0U && !io_ :
+                          point == Point::kAfterQueuedStopClaim && value == target_id_) {
+            report_(pause_scan_ ? "idle I/O: entered barrier before queued stop scan" :
+                                 "idle I/O: entered barrier after claiming queued reply");
             io_ = true; changed_.notify_all();
             changed_.wait(lock, [&] { return release_io_; });
-        }
-        if (!pause_scan_ && point == Point::kAfterQueuedStopClaim && value == target_id_) {
-            io_ = true; changed_.notify_all();
-            changed_.wait(lock, [&] { return release_io_; });
+            report_("idle I/O: released from queued reply barrier");
         }
         if (point == Point::kAfterStatementStartRefused) { refused_ = true; changed_.notify_all(); }
         if (point == Point::kWorkerReady && refused_) { drained_ = true; changed_.notify_all(); }
     }
-    void WaitWorker() { Wait([&] { return worker_; }); }
-    void WaitIo() { Wait([&] { return io_; }); }
-    void WaitRefused() { Wait([&] { return drained_; }); }
+    void WaitWorker() {
+        chunkdb::test::FeedPhaseWatchdog::Phase("hook: wait for queued statement worker");
+        Wait([&] { return worker_; });
+    }
+    void WaitIo() {
+        chunkdb::test::FeedPhaseWatchdog::Phase("hook: wait for queued reply barrier in idle I/O");
+        Wait([&] { return io_; });
+    }
+    void WaitRefused() {
+        chunkdb::test::FeedPhaseWatchdog::Phase("hook: wait for worker to refuse expired statement");
+        Wait([&] { return drained_; });
+    }
     void SetTarget(std::uint64_t id) { std::lock_guard lock(mutex_); target_id_ = id; }
     void ReleaseWorker() { { std::lock_guard lock(mutex_); release_worker_ = true; } changed_.notify_all(); }
     void ReleaseIo() { { std::lock_guard lock(mutex_); release_io_ = true; } changed_.notify_all(); }
@@ -1949,6 +1960,7 @@ class QueuedOwnershipHook : public chunkdb::FeedDeliveryTestHook {
     std::uint64_t target_id_ = 0U;
     std::mutex mutex_;
     std::condition_variable changed_;
+    const std::function<void(std::string_view)> report_ = chunkdb::test::FeedPhaseWatchdog::Reporter();
 };
 
 void TestExpiredQueueRetainsTransportOwner() {
@@ -1996,6 +2008,7 @@ void TestStopDoesNotCloseQueuedReplyOwner() {
     target.SendLine("PING");
     controller.SendLine("CANCEL " + std::to_string(id));
     hook.WaitIo();
+    chunkdb::test::FeedPhaseWatchdog::Phase("harness: Stop with queued reply held by idle I/O");
     harness.server->Stop();
     assert(chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, id));
     hook.ReleaseIo(); hook.ReleaseWorker();
@@ -4651,8 +4664,10 @@ void TestPipelinedSlowReader() {
     first_statement.Release();
 
     resume.Wait();
+    fast.SetReadDeadline(std::chrono::seconds(10));
     assert(fast.ReadLine() == "+PONG\r\n");
     resume.Release();
+    slow.SetReadDeadline(std::chrono::seconds(10));
     assert(slow.ReadLine() == "_\r\n");
     assert(slow.ReadLine() == "+PONG\r\n");
     assert(slow.ReadLine() == "+PONG\r\n");
@@ -5947,37 +5962,43 @@ void TestQueuedStatementTimeoutPreservesConnection() {
     queued.SendLine("PING"); assert(queued.ReadLine() == "+PONG\r\n");
 }
 
-void TestStatementDeadlineExpiresAfterScan() {
-    struct DeadlineGapHook final : IdleQueuePressureHook {
-        void Run(Point point, std::size_t value) override {
-            IdleQueuePressureHook::Run(point, value);
-            if (point == Point::kAfterStatementQueued && value == target) {
-                // Give I/O a pass with the target already queued. Publish this
-                // wake from I/O itself so it is drained before the scan below.
-                chunkdb::FeedDeliveryTestAccess::WakeTransport(*server);
-            }
-            if (point != Point::kAfterStatementTrackerScan || value != 2U || crossed.load()) return;
-            const auto statement = chunkdb::FeedDeliveryTestAccess::CurrentStatement(*server, target);
-            assert(statement && statement->deadline());
-            report("idle I/O: waiting for statement deadline between scan and poll");
-            std::mutex mutex;
-            std::condition_variable timer;
-            std::unique_lock lock(mutex);
-            (void)timer.wait_until(lock, *statement->deadline(), [] { return false; });
-            crossed.store(true);
+struct DeadlineGapHook final : IdleQueuePressureHook {
+    static constexpr auto kTimeout = std::chrono::milliseconds(2000);
+    inline static std::atomic<bool> crossed{false};
+
+    static Clock::time_point Now() noexcept {
+        return Clock::time_point{} + (crossed.load() ? kTimeout : std::chrono::milliseconds::zero());
+    }
+    chunkdb::StatementControl::Now StatementClock() const noexcept override { return &Now; }
+    void Run(Point point, std::size_t value) override {
+        IdleQueuePressureHook::Run(point, value);
+        if (point == Point::kAfterStatementQueued && value == target) {
+            // Publish the wake from I/O itself so it is drained before the
+            // cancellation scan for the now-queued target.
+            chunkdb::FeedDeliveryTestAccess::WakeTransport(*server);
         }
-        chunkdb::ChunkServer* server = nullptr;
-        std::uint64_t target = 0U;
-        std::atomic<bool> crossed{false};
-        const std::function<void(std::string_view)> report = chunkdb::test::FeedPhaseWatchdog::Reporter();
-    } hook;
+        if (point != Point::kAfterStatementTrackerScan || value != 2U || crossed.load()) return;
+        const auto statement = chunkdb::FeedDeliveryTestAccess::CurrentStatement(*server, target);
+        assert(statement && statement->phase() == chunkdb::StatementControl::Phase::kQueued);
+        assert(statement->deadline() == Now() + kTimeout);
+        crossed.store(true);
+        report("idle I/O: statement clock reached deadline between scan and poll");
+    }
+    chunkdb::ChunkServer* server = nullptr;
+    std::uint64_t target = 0U;
+    const std::function<void(std::string_view)> report = chunkdb::test::FeedPhaseWatchdog::Reporter();
+};
+
+void TestStatementDeadlineExpiresAfterScan() {
+    DeadlineGapHook hook;
+    DeadlineGapHook::crossed.store(false);
     auto config = BaseServerConfig(); config.worker_threads = 1U;
     ServerHarness harness("statement-deadline-after-scan", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
     struct Release { IdleQueuePressureHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient worker("127.0.0.1", harness.port); worker.SetReadDeadline(std::chrono::seconds(10)); worker.Hello();
     RawClient queued("127.0.0.1", harness.port); queued.SetReadDeadline(std::chrono::seconds(10));
-    queued.SendLine("HELLO 3 WITH statement_timeout_ms=2000");
+    queued.SendLine("HELLO 3 WITH statement_timeout_ms=" + std::to_string(DeadlineGapHook::kTimeout.count()));
     hook.target = std::stoull(ReadHelloReply(queued).at("connection_id"));
     hook.server = harness.server.get();
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
@@ -5985,10 +6006,13 @@ void TestStatementDeadlineExpiresAfterScan() {
     // Both sockets are queued or worker-owned. Keep the worker held and send
     // nothing else so the poll timeout alone must drive the cancellation.
     queued.SendLine("PING");
+    queued.SetReadDeadline(std::chrono::seconds(10));
     assert(queued.ReadLine().starts_with("-ERR TIMEOUT applied=false"));
-    assert(hook.crossed.load());
+    assert(DeadlineGapHook::crossed.load());
     hook.Release();
+    worker.SetReadDeadline(std::chrono::seconds(10));
     assert(worker.ReadLine() == "+PONG\r\n");
+    queued.SetReadDeadline(std::chrono::seconds(10));
     queued.SendLine("PING"); assert(queued.ReadLine() == "+PONG\r\n");
 }
 
