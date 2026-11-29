@@ -29,6 +29,7 @@
 #include "login_helpers.hpp"
 #include "../src/chunk_store_internal.hpp"
 #include "../src/feed_slot_records.hpp"
+#include "../src/populated_index_format.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/statement_control.hpp"
@@ -1100,7 +1101,8 @@ std::uint64_t MapInteger(const std::string& reply, const std::string& key) {
 void TestTableStats() {
     Fixture f;
     const auto empty = f.Run("SHOW TABLE STATS plain");
-    assert(empty.starts_with("%19\r\n") && MapInteger(empty, "chunks") == 0U && MapInteger(empty, "loaded_chunks") == 0U);
+    assert(empty.starts_with("%20\r\n") && MapInteger(empty, "chunks") == 0U && MapInteger(empty, "loaded_chunks") == 0U);
+    assert(MapInteger(empty, "present_blocks") == 0U);
     assert(MapInteger(empty, "slots") == 0U && MapInteger(empty, "watches") == 0U);
     assert(MapInteger(empty, "files") >= 1U && MapInteger(empty, "disk_bytes") > 0U); // Its manifest at least.
     // No image, WAL, cached chunk, feed or transaction yet; the coordinate
@@ -1110,18 +1112,20 @@ void TestTableStats() {
     assert(MapInteger(empty, "index_bytes") > 0U && MapInteger(empty, "cache_bytes") == 0U);
     assert(MapInteger(empty, "feed_bytes") == 0U && MapInteger(empty, "history_bytes") == 0U);
     assert(MapInteger(empty, "open_transactions") == 0U);
-    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000001'"));
+    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000000'"));
     (void)VersionOf(f.Run("SET BLOCK 5 5 IN plain bits = b'000000000001'"));
     ExpectReply(f.Run("CREATE SLOT 'consumer' ON plain"), "+OK\r\n");
     auto subscription = f.catalog->Find("plain")->SubscribeFeed();
     const auto written = f.Run("SHOW TABLE STATS plain");
     assert(MapInteger(written, "chunks") == 2U && MapInteger(written, "loaded_chunks") == 2U);
+    assert(MapInteger(written, "present_blocks") == 2U);
     assert(MapInteger(written, "slots") == 1U && MapInteger(written, "watches") == 1U);
     assert(MapInteger(written, "files") > MapInteger(empty, "files") && MapInteger(written, "disk_bytes") > MapInteger(empty, "disk_bytes"));
     assert(MapInteger(written, "cache_bytes") > 0U);
     // The live feed holds a change once its reader has it.
     (void)VersionOf(f.Run("SET BLOCK 1 1 IN plain bits = b'000000000001'"));
     assert(subscription->Next(std::chrono::seconds(10)) != nullptr);
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 3U);
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "feed_bytes") > 0U);
     subscription.reset();
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "watches") == 0U);
@@ -1133,9 +1137,12 @@ void TestTableStats() {
     (void)f.engine->Execute(reader, "GET BLOCK 0 0 FROM plain\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 1U);
     (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000011'"));
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 3U);
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "history_bytes") > 0U);
     ExpectReply(f.engine->Execute(reader, "ROLLBACK\r\n"), "+OK\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 0U);
+    (void)VersionOf(f.Run("DELETE BLOCK 0 0 FROM plain"));
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 2U);
     assert(MapInteger(f.Run("SHOW TABLE STATS world"), "chunks") == 0U);
     ExpectError(f.Run("SHOW TABLE STATS absent"), "NO_TABLE");
     // The listing stops when its statement is stopped.
@@ -1181,8 +1188,7 @@ void TestTableStatsFileBytes() {
     const auto table = f.catalog->Require("plain");
     const auto root = f.dir.path() / "tables" / "plain";
     const auto geometry = table->geometry();
-    // Make a retained deletion in a different shard so both kinds of index
-    // file exist before the slot starts retaining WALs.
+    // Make a retained deletion in a different shard from the live count.
     {
         auto lease = table->Acquire();
         auto& store = lease->store();
@@ -1209,7 +1215,10 @@ void TestTableStatsFileBytes() {
     const auto wals = fs::file_size(live_wal);
     const auto archives = fs::file_size(archive / (base + "-" + revision + ".wal")) +
         fs::file_size(archive / (base + ".chk")) + fs::file_size(archive / (base + ".base"));
-    const auto indexes = fs::file_size(root / "chunkdb.index") + fs::file_size(root / "L_0_1" / "chunkdb.index");
+    const auto live_count = chunkdb::ChunkCountPath(root, geometry, {0, 0});
+    assert(fs::is_regular_file(live_count));
+    const auto indexes = fs::file_size(root / "chunkdb.index") + fs::file_size(root / "L_0_1" / "chunkdb.index") +
+        fs::file_size(live_count);
     const auto check_buckets = [&](const std::string& stats) {
         assert(MapInteger(stats, "image_bytes") == images);
         assert(MapInteger(stats, "wal_bytes") == wals);

@@ -15,6 +15,7 @@ OK
 ```
 
 For a server-directory backup or online table restore, configure `--backup-dir`. A streamed backup needs a client that reads the backup reply and can be restored offline. See [Backup and restore](../BACKUP.md).
+Use [SHOW TABLE STATS](CHUNKS.md#table-stats) for per-table block counts, storage usage, and transaction usage.
 To inspect metrics:
 
 ```sh docs-check-shell

@@ -204,10 +204,12 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     chunk->version = reserved_version;
     chunk->written = true;
     chunk->commit_time_ms = commit_time_ms;
-    chunk->present_blocks = next_present_blocks ? *next_present_blocks : PresentBlockCount(chunk->presence_bitmap);
+    const auto before_count = std::exchange(chunk->present_blocks,
+        next_present_blocks ? *next_present_blocks : PresentBlockCount(chunk->presence_bitmap));
     if (keep != nullptr)
         keep->coordinate.Publish(chunk->present_blocks != 0U ||
-            ChunkColumnsPopulated(geometry_, chunk->chunk_columns.get()), reserved_version);
+            ChunkColumnsPopulated(geometry_, chunk->chunk_columns.get()), reserved_version,
+            before_count, chunk->present_blocks);
     if (!chunk->chunk_columns) chunk->chunk_columns = geometry_.default_chunk_columns();
     // Still under the chunk's lock, so no read sees the new state without
     // the kept one.

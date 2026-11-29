@@ -605,6 +605,12 @@ struct FileUsage {
             usage.index_bytes += size;
         else if (place == Place::kLarge) {
             const auto extension = file.extension();
+            if (extension == kChunkCountExtension) {
+                ChunkCoord coord;
+                if (ascii(file.stem()) && ParseChunkCountPath(file.lexically_relative(root), geometry, &coord))
+                    usage.index_bytes += size;
+                return;
+            }
             if (extension != ".chk" && extension != ".wal") return;
             ChunkCoord coord;
             if (!ascii(file.stem()) || !ParseChunkFilePath(file.lexically_relative(root), geometry, &coord)) return;
@@ -2991,20 +2997,24 @@ std::string CommandEngine::ExecuteStatement(
                         feeds = session.table->CountFeeds(lease);
                         dir = store.data_dir();
                         geometry.emplace(store.geometry());
-                        Protocol::AppendMapHeader(reply, 19U);
+                        const auto revision = store.CompletedRevision();
+                        const auto coordinates = store.CoordinateStats();
+                        Protocol::AppendMapHeader(reply, 20U);
                         Protocol::AppendBulk(reply, "epoch");
                         Protocol::AppendBulk(reply, StoreIdHex(store.store_id()));
                         Protocol::AppendBulk(reply, "revision");
-                        if (const auto revision = store.CompletedRevision()) Protocol::AppendInteger(reply, *revision);
+                        if (revision) Protocol::AppendInteger(reply, *revision);
                         else Protocol::AppendNull(reply);
                         Protocol::AppendBulk(reply, "dims");
                         Protocol::AppendInteger(reply, static_cast<std::uint64_t>(store.geometry().dims()));
                         Protocol::AppendBulk(reply, "chunks");
-                        Protocol::AppendInteger(reply, store.PopulatedChunkCount());
+                        Protocol::AppendInteger(reply, coordinates.chunks);
+                        Protocol::AppendBulk(reply, "present_blocks");
+                        Protocol::AppendInteger(reply, coordinates.present_blocks);
                         Protocol::AppendBulk(reply, "tombstones");
-                        Protocol::AppendInteger(reply, store.RetainedTombstoneCount());
+                        Protocol::AppendInteger(reply, coordinates.tombstones);
                         Protocol::AppendBulk(reply, "retained_deletion_floor");
-                        Protocol::AppendInteger(reply, store.RetainedDeletionFloor());
+                        Protocol::AppendInteger(reply, coordinates.retained_deletion_floor);
                         Protocol::AppendBulk(reply, "loaded_chunks");
                         Protocol::AppendInteger(reply, static_cast<std::uint64_t>(store.ApproxLoadedChunkCount()));
                         Protocol::AppendBulk(reply, "cache_bytes");

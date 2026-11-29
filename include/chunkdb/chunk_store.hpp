@@ -182,6 +182,13 @@ struct ReadOnlySnapshotPausePoint {
 [[nodiscard]] const char* DurabilityModeName(DurabilityMode mode) noexcept;
 [[nodiscard]] const char* AccessModeName(AccessMode mode) noexcept;
 
+struct StoreCoordinateStats {
+    std::uint64_t chunks = 0U;
+    std::uint64_t present_blocks = 0U;
+    std::uint64_t tombstones = 0U;
+    std::uint64_t retained_deletion_floor = 0U;
+};
+
 struct StoreRuntimeStats {
     std::uint64_t evictions = 0;
     std::uint64_t checkpoints = 0;
@@ -1040,6 +1047,7 @@ class ChunkStore {
     [[nodiscard]] std::optional<std::uint64_t> CompletedRevision() const;
     // Populated chunks, metadata-only chunks included.
     [[nodiscard]] std::uint64_t PopulatedChunkCount();
+    [[nodiscard]] StoreCoordinateStats CoordinateStats();
     [[nodiscard]] std::uint64_t RetainedTombstoneCount();
     [[nodiscard]] std::uint64_t RetainedDeletionFloor();
     [[nodiscard]] bool HasWrittenChunkIdentities() const;

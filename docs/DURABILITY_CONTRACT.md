@@ -29,6 +29,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 
 The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
+A checkpoint publishing a changed coordinate-index count syncs the image and its directory even in relaxed mode, then replaces and syncs the chunk's count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A count-file publication failure, including a directory-sync failure after replacement, leaves any WAL in place and allows the table to keep serving. The next checkpoint retries publication or collects the empty chunk.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 
@@ -101,10 +102,10 @@ When grants change, a failure after the move or a failure to remove the journal 
 Checkpoint or collection failures do not silently weaken synced durability.
 
 A required sync can fail after the kernel has cleared dirty pages. A subsequent sync may succeed even though the failed writeback never reached storage.
-A failed sync of a live WAL, image, metadata record or directory fences its table for writes, barriers and feed-slot advancement until RECOVER TABLE or a writer restart. Reads can continue where the table still has a coherent state.
+A failed sync of a live WAL, image, or authoritative metadata record fences its table for writes, barriers and feed-slot advancement until RECOVER TABLE or a writer restart. This includes a failure syncing a directory to make one of those files durable. Reads can continue where the table still has a coherent state.
 An unpublished temporary file can be discarded and written again to a fresh file. If a users-file replacement was visible when publication failed, the next users change first writes a fresh copy of the in-memory record.
 If a conditional or transaction commit marker becomes visible before its directory sync fails, the operation reports an unknown outcome and leaves the marker for recovery.
-If the decision was already durable when an intent cleanup or checkpoint sync failed, the operation still reports the committed result. The failure fences subsequent writes.
+If the decision was already durable when an intent cleanup or a live-data checkpoint sync failed, the operation still reports the committed result. The failure fences subsequent writes. A sync needed only to publish or remove a derived count file stops that checkpoint and leaves its WAL in place for a retry.
 
 A failed sync during FLUSH WAL reports `OUTCOME_UNKNOWN stage=barrier_sync` with the affected table.
 The server finishes the other tables' barriers before returning. A failure before the sync can be retried while the table is healthy.
