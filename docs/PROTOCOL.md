@@ -371,6 +371,7 @@ Clients classify errors by code, never diagnostic text, and preserve unknown key
 | fatal | All other and unknown codes | Correct the request or resolve the reported condition. |
 
 MIGRATION_MISMATCH identifies different text under a recorded migration name.
+MIGRATE returns SYNTAX with the step number for data writes and unknown commands inside a unit. Metadata steps that name different tables or grant targets receive INVALID_ARGUMENT. A refused unit executes no steps and adds no SHOW MIGRATIONS row. See [Migrations](reference/MIGRATIONS.md).
 CHECK_FAILED includes `check`, the CHECK constraint a write or ADD CHECK found false; nothing changes.
 SLOT_BUSY identifies an attached slot; SLOT_LOST identifies unavailable retained history or a dropped projected column.
 `BUSY reason=large_chunk_cache_full` means a new large-chunk cache container could not fit in the shared pool; the request applied no mutation.

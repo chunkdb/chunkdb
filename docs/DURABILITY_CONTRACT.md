@@ -36,6 +36,8 @@ To preserve a derived value and its inputs, coordinate with the input writers an
 DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for the COMMIT's leases on the affected tables. If a table change wins admission first, a transaction that used the changed table conflicts at COMMIT.
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 
+Named migration decisions cover schema, slots, and grants on one table, or rights changes for one grant target. The server rejects data writes and steps naming different tables or grant targets before any migration decision.
+
 ## Make earlier writes durable
 
 ```cql docs-check

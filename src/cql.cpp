@@ -1077,7 +1077,13 @@ class Parser {
                     Fail(column, "MIGRATE cannot contain another MIGRATE");
                 if (step > 1U && Peek().kind == TokenKind::kEnd)
                     Fail(column, "a MIGRATE step is empty; separate statements with one ';' and end the last one without it");
-                auto statement = ParseStatement();
+                auto statement = [&] {
+                    try {
+                        return ParseStatement();
+                    } catch (const UnknownCommandError& error) {
+                        throw ParseError("MIGRATE step " + std::to_string(step) + " at " + error.what());
+                    }
+                }();
                 MigrationStatement* target = step == 1U ? &migration.statement : &migration.then.emplace_back();
                 bool allowed = false;
                 std::visit([&](auto&& value) {
@@ -1089,9 +1095,11 @@ class Parser {
                         allowed = true;
                     }
                 }, statement);
-                if (!allowed || !parameters_.empty())
-                    Fail(column, step == 1U ? "MIGRATE takes one schema statement without parameters"
-                                            : "each MIGRATE step is one schema statement without parameters");
+                if (!allowed)
+                    Fail(column, "MIGRATE step " + std::to_string(step) +
+                        " must be CREATE/ALTER/DROP TABLE, CREATE/DROP SLOT, GRANT or REVOKE");
+                if (!parameters_.empty())
+                    Fail(column, "MIGRATE steps must use literal values instead of parameters");
                 if (const auto* alter = std::get_if<AlterTable>(target);
                     alter != nullptr && std::holds_alternative<RenameTable>(alter->change))
                     Fail(column, "MIGRATE cannot rename a table; run ALTER TABLE ... RENAME TO on its own");

@@ -53,7 +53,8 @@ SHOW MIGRATIONS
 | --- | --- | --- |
 | MIGRATION_MISMATCH | A recorded name has different statement text. | Use a new name for the new change. |
 | PERMISSION_DENIED | You lack the inner statement's rights, or the name is recorded for a change outside your rights. | Request access, or use another name. |
-| INVALID_ARGUMENT | You run MIGRATE inside a transaction or submit an unsupported statement. | Run the allowed statement outside a transaction. |
+| SYNTAX | A recognized inner statement is disallowed, uses parameters or ALTER TABLE ... RENAME TO, or the step list has a trailing semicolon or more than 64 steps. | Use an allowed statement and put semicolons only between steps. |
+| INVALID_ARGUMENT | You run MIGRATE inside a transaction. | End the transaction first. |
 | INVALID_ARGUMENT | You run MIGRATE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT | The steps name different tables or grant targets, include DROP TABLE, put CREATE TABLE, ADD CHECK, DROP NULL or a narrowing ALTER COLUMN ... TYPE without USING after the first step, or change slots of a table the same migration creates. | Give those steps migrations of their own. |
 | OUT_OF_RANGE | The ledger exceeds 16384 records or 16777216 bytes. | Stop adding new migration names. |
@@ -94,6 +95,9 @@ A migration of only GRANT and REVOKE steps uses the same grant target in every s
 CREATE TABLE can be only the first step; with IF NOT EXISTS and an existing table, the other steps change that table.
 ADD CHECK, DROP NULL and a narrowing ALTER COLUMN ... TYPE without USING check stored values, so they can be only the first step; CREATE SLOT and DROP SLOT on a table the same migration creates go in a later migration.
 A migration with table or slot steps waits for running statements on its table, as ALTER TABLE does, also when every step's condition already holds.
+
+The migration decision covers table and slot metadata and grants for one target. A prefix or wildcard grant can apply to several tables through that single target.
+Block and chunk writes and unknown commands receive `SYNTAX` with the step number during parsing. Steps naming different tables or grant targets are rejected before preparation. These refusals leave the data, metadata, and migration listing unchanged.
 
 ## Limits
 
