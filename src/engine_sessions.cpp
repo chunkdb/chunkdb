@@ -89,12 +89,18 @@ std::string CommandEngine::ListConnections(SessionState& session) const {
                 check(3U);
                 Protocol::AppendNull(reply);
             } else {
-                check(4U);
-                Protocol::AppendMapHeader(reply, 4U);
-                number("files_done", item.progress->files_done);
-                number("files_total", item.progress->files_total);
-                number("bytes_done", item.progress->bytes_done);
-                number("bytes_total", item.progress->bytes_total);
+                const auto& progress = *item.progress;
+                const auto fields = progress.chunks_done ? 6U : 4U;
+                check(fields);
+                Protocol::AppendMapHeader(reply, fields);
+                number("files_done", progress.files_done);
+                number("files_total", progress.files_total);
+                number("bytes_done", progress.bytes_done);
+                number("bytes_total", progress.bytes_total);
+                if (progress.chunks_done) {
+                    number("chunks_done", *progress.chunks_done);
+                    number("chunks_total", progress.chunks_total);
+                }
             }
             ++count;
         });
@@ -112,11 +118,17 @@ std::string CommandEngine::ControlConnection(SessionState& session, std::uint64_
     if (!controls || (kill ? !controls->kill : !controls->cancel))
         throw std::invalid_argument(kill ? "KILL CONNECTION is not available on this connection" :
                                           "CANCEL is not available on this connection");
+    const bool kills_self = kill && id == session.connection_id;
     const auto reply = [&](bool accepted) {
+        const bool closing = accepted && kills_self;
         std::string out;
-        Protocol::AppendMapHeader(out, 1U);
+        Protocol::AppendMapHeader(out, closing ? 2U : 1U);
         Protocol::AppendBulk(out, kill ? "killed" : "cancelled");
         Protocol::AppendBoolean(out, accepted);
+        if (closing) {
+            Protocol::AppendBulk(out, "reason");
+            Protocol::AppendBulk(out, "self_kill");
+        }
         return out;
     };
     auto accepted_reply = reply(true);
@@ -124,7 +136,7 @@ std::string CommandEngine::ControlConnection(SessionState& session, std::uint64_
     if (!kill && id == session.connection_id) return refused_reply;
     const auto access = ControlAccess(session);
     const bool accepted = kill ? controls->kill(access, id) : controls->cancel(access, id);
-    if (accepted && kill && id == session.connection_id) session.close_after_reply = true;
+    if (accepted && kills_self) session.close_after_reply = true;
     return accepted ? std::move(accepted_reply) : std::move(refused_reply);
 }
 

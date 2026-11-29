@@ -89,6 +89,53 @@ void KeepsTheBackedUpName() {
     RefusesStaleVersion(catalog, "t", stale);
 }
 
+void RestoreBeforeWriteTagsActivation() {
+    test::ScopedTempDir dir("chunkdb-restore-before-write-tags");
+    const auto legacy = [](const std::filesystem::path& path) {
+        CatalogConfig config;
+        config.data_dir = path;
+        config.background_maintenance = false;
+        { TableCatalog initialized(config); }
+        auto root = *ReadDataDirManifest(path);
+        root.features.incompat &= ~kFeatureWriteTags;
+        AtomicWrite(DataDirManifestPath(path), SerializeDataDirManifest(root), true, true);
+        return config;
+    };
+    const auto config = legacy(dir.path() / "source");
+    TableCatalog catalog(config);
+    const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
+    {
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, "00000011");
+    }
+    const auto before = dir.path() / "before";
+    (void)catalog.BackupTo(before, {});
+    assert(catalog.EnableFeature("write_tags"));
+    const auto restored = catalog.RestoreTable({.backup = before, .table = "t", .name = "restored"});
+    const auto restored_table = catalog.Require("restored");
+    assert(restored_table->store_id() == restored.epoch);
+    {
+        const auto lease = restored_table->Acquire();
+        assert((lease->store().features().incompat & kFeatureWriteTags) != 0U);
+        assert(lease->store().GetBlockBits(0, 0) == "00000011");
+    }
+    assert((ReadStoreManifest(before / "tables/t")->features.incompat & kFeatureWriteTags) == 0U);
+
+    {
+        const std::string tag = "after activation";
+        const ScopedWriteMetadata write(WriteMetadata{.tag = &tag});
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(1, 0, "00000101");
+    }
+    const auto after = dir.path() / "after";
+    (void)catalog.BackupTo(after, {});
+    TableCatalog destination(legacy(dir.path() / "destination"));
+    assert(Throws<std::invalid_argument>([&] {
+        (void)destination.RestoreTable({.backup = after, .table = "t", .name = "refused"});
+    }).find("the backed-up table has features") != std::string::npos);
+    assert(!destination.Find("refused") && Entries(destination.data_dir() / ".chunkdb.staging") == 0U);
+}
+
 // After RESTORE ... AS t_restored and SWAP TABLES, `t` reaches the restored
 // table, whose clock the restore started at the cut's successor; a version a
 // client read from the live `t` after the cut never matches it.
@@ -1385,6 +1432,7 @@ void RenameStatementStops() {
 int main() {
     RestoresIntoNewName();
     KeepsTheBackedUpName();
+    RestoreBeforeWriteTagsActivation();
     RestoreKeepsOwnerStableDuringRewrite();
     Refusals();
     DamagedBackups();

@@ -846,6 +846,37 @@ bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool in
 }  // namespace
 #endif
 
+void RequireSameRenameFilesystem(
+    const std::filesystem::path& directory, const std::filesystem::path& target_parent) {
+#ifdef _WIN32
+    const auto filesystem = [](const std::filesystem::path& path) {
+        HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            throw BuildWin32Error("failed to identify directory volume", path, GetLastError());
+        try {
+            const auto volume = ReadCommitOwnerNativeIdentity(handle).volume;
+            CloseHandleChecked(handle, path, "failed to close directory");
+            return volume;
+        } catch (const std::exception&) {
+            if (handle != INVALID_HANDLE_VALUE) (void)CloseHandle(handle);
+            throw;
+        }
+    };
+#else
+    const auto filesystem = [](const std::filesystem::path& path) {
+        struct stat info {};
+        if (::stat(path.c_str(), &info) != 0)
+            throw BuildErrnoError("failed to identify directory filesystem", path, errno);
+        return info.st_dev;
+    };
+#endif
+    if (filesystem(directory) != filesystem(target_parent))
+        throw std::filesystem::filesystem_error("promotion directories must allow same-filesystem renames",
+            directory, target_parent, std::make_error_code(std::errc::cross_device_link));
+}
+
 #ifdef _WIN32
 void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label) {
     FlushHandleChecked(static_cast<HANDLE>(handle), label, "failed to sync owner object");

@@ -1,6 +1,7 @@
 // Abrupt exits at each WAL archive step: a restart ships again, the chain of
 // seal records has no fork, and every acknowledged write ends up archived.
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -24,6 +25,8 @@
 
 namespace {
 using namespace chunkdb;
+
+std::atomic<std::uint64_t> retention_clock_ms{100U};
 
 CatalogConfig ArchiveConfig(const std::filesystem::path& root, bool retention) {
     auto config = feed_test::Config(root / "data");
@@ -90,24 +93,26 @@ std::vector<WalArchiveRecord> Records(const std::filesystem::path& archive, cons
 // at `point`.
 int RunChild(const std::filesystem::path& root, const std::string& point) {
     const bool retention = point.find("RETENTION") != std::string::npos;
+    if (retention) SetUnixMillisClockForTests(+[] { return retention_clock_ms.load(); });
     TableCatalog catalog(ArchiveConfig(root, retention));
     AwaitFirstPass(catalog);
     const auto table = feed_test::CreateDefault(catalog);
     Write(*table, 0, 0, 11U);
     Write(*table, 4, 0, 22U);
+    if (retention) retention_clock_ms.store(200U);
     catalog.RunArchivePass();
     if (retention) {
         for (std::uint32_t value = 1U; value <= 2U; ++value) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            retention_clock_ms.fetch_add(100U);
             Write(*table, 0, 0, value);
             catalog.RunArchivePass();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     (void)catalog.BackupTo(root / "backup", {});
     Write(*table, 0, 0, 33U);
     AtomicWrite(root / "expected", SerializeVersionClockRecord(Version(*table, 0, 0)), true, true);
     txn_test::ScopedEnv crash(point.c_str(), "1");
+    if (retention) retention_clock_ms.store(500U);
     catalog.RunArchivePass();
     return 2;
 }
@@ -119,6 +124,18 @@ void CrashCase(const char* executable, const char* step) {
     const bool retention = point.find("RETENTION") != std::string::npos;
     assert(Child(executable, root, point) == 86);
     const auto directory = ReadDataDirManifest(root / "data")->data_dir_id;
+    const auto intent_path = root / "data" / kWalArchiveStagingName / "retention";
+    std::vector<std::filesystem::path> expired_images;
+    if (retention) {
+        const auto intent = ParseBackupRecord(LoadFile(intent_path));
+        for (const auto& file : intent.files) {
+            if (file.relative_path.extension() != ".chk") continue;
+            const auto image = root / "archive" / file.relative_path;
+            assert(std::filesystem::is_regular_file(image));
+            expired_images.push_back(image);
+        }
+        assert(!expired_images.empty());
+    }
     StoreId epoch{};
     std::uint64_t first = 0U, second = 0U;
     if (std::string_view(step) == "AFTER_RECORD_STAGE") {
@@ -198,6 +215,8 @@ void CrashCase(const char* executable, const char* step) {
     // Retention removes the only segment of chunk (1, 0) once a later record seals past it.
     assert(last_00 == first && (retention || last_10 == second));
     if (retention) {
+        assert(!std::filesystem::exists(intent_path));
+        for (const auto& image : expired_images) assert(!std::filesystem::exists(image));
         for (const auto& entry : std::filesystem::directory_iterator(files))
             assert(!entry.path().filename().string().starts_with("C_1_0."));
     }

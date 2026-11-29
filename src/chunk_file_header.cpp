@@ -1,4 +1,5 @@
 #include "chunk_file_header.hpp"
+#include "feature_flags.hpp"
 
 #include <algorithm>
 #include <array>
@@ -84,7 +85,8 @@ FeatureFlags ParseIdentity(std::span<const std::uint8_t> bytes, const ChunkFileC
 void WriteIdentity(std::vector<std::uint8_t>* bytes, const ChunkFileContext& context, const FeatureFlags& features) {
     bytes->push_back(context.dims);
     bytes->insert(bytes->end(), 3, 0);
-    WriteLe(bytes, features.incompat, 4);
+    // Secondary indexes only own table metadata and derived index files.
+    WriteLe(bytes, features.incompat & ~kFeatureSecondaryIndexes, 4);
     WriteLe(bytes, features.ro_compat, 4);
     WriteLe(bytes, features.compat, 4);
     bytes->insert(bytes->end(), context.epoch.begin(), context.epoch.end());

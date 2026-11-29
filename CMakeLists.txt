@@ -184,6 +184,8 @@ add_library(chunkdb_core STATIC
     src/secondary_index.cpp
     src/table_disk_guard.cpp
     src/wal_archive.cpp
+    src/table_indexes.cpp
+    src/table_stats.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -566,6 +568,8 @@ if(CHUNKDB_BUILD_TESTS)
     if(MINGW)
         target_link_options(chunkdb_typed_chunk_form_size_test PRIVATE -static-libstdc++ -static-libgcc)
     endif()
+
+    target_link_libraries(chunkdb_secondary_index_test PRIVATE chunkdb_tools)
 
     # Its crash children verify the recovered directory.
     target_link_libraries(chunkdb_table_tombstones_test PRIVATE chunkdb_tools)
@@ -1361,6 +1365,8 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_replication_apply_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_apply COMMAND chunkdb_replication_apply_test)
     chunkdb_add_crash_test(replication_apply_crash chunkdb_replication_apply_test --crash)
+    chunkdb_add_crash_test(table_promotion_crash chunkdb_replication_apply_test --promote-crash)
+    set_tests_properties(table_promotion_crash PROPERTIES TIMEOUT 300)
 
     # Documentation checks (scripts/test/docker-quickstart.sh and the CI docs job).
     add_library(chunkdb_docs_check_lib STATIC tests/docs_check.cpp)

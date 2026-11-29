@@ -197,7 +197,8 @@ void TestNewStoreRecordsGeometryAndId() {
     for (const auto& feature : chunkdb::kFeatureRegistry)
         if ((manifest.features.incompat & feature.incompat) != 0U) enabled.push_back(feature.name);
     assert(enabled == (std::vector<std::string_view>{
-        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups", "messages", "slot_partitions"}));
+        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups",
+        "messages", "slot_partitions", "write_tags"}));
     // Every option is recorded, as the store was opened with it.
     const auto config = Config(data_dir, geometry);
     assert(manifest.options == chunkdb::EncodeTableOptions(chunkdb::TableOptions{
@@ -929,7 +930,7 @@ void TestVerifyStandaloneOwner(const std::string& verify) {
     std::string output;
     assert(Run(verify, args, log, &output) == 0);
     assert(Contains(output, "commit_groups") && Contains(output, " errors=0"));
-    assert(Contains(output, "messages,slot_partitions"));
+    assert(Contains(output, "messages,slot_partitions,write_tags]"));
 
     const auto index_path = data_dir / "chunkdb.index";
     auto index = ReadBytes(index_path);
@@ -1131,7 +1132,33 @@ void TestNameFloorManifestCodec() {
     refuse(twice, "name floor appears twice");
 }
 
+void TestSecondaryIndexesRequireTheirFeature() {
+    using namespace chunkdb;
+    const StoreManifest indexed{
+        .features = {.incompat = kFeatureChunkModel | kFeatureSecondaryIndexes, .compat = 1U << 29U},
+        .geometry = kDefaultGeometry, .store_id = NewStoreId(),
+        .options = EncodeTableOptions({}), .schema = SingleBitsColumnSchema(kDefaultGeometry.block_bits),
+        .indexes = {{.name = "by_bits", .id = 1U, .column_id = 1U}},
+    };
+    const auto decoded = ParseStoreManifest(SerializeStoreManifest(indexed));
+    assert(decoded.indexes == indexed.indexes);
+    auto older = kKnownFeatures;
+    older.incompat &= ~kFeatureSecondaryIndexes;
+    assert(UnknownFeatures(decoded.features, older).compat != 0U);
+    assert(Contains(ExpectRefused([&] {
+        RequireOpenableFeatures(decoded.features, AccessMode::kReadWrite, older);
+    }), "incompat=0x1000"));
+
+    auto unbound = decoded;
+    unbound.features.incompat &= ~kFeatureSecondaryIndexes;
+    assert(Contains(ExpectRefused([&] { (void)SerializeStoreManifest(unbound); }),
+        "feature and index definitions must both be present or absent"));
+    unbound.indexes.clear();
+    RequireOpenableFeatures(ParseStoreManifest(SerializeStoreManifest(unbound)).features, AccessMode::kReadWrite, older);
+}
+
 void TestNamedFeatureRegistry() {
+    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes | chunkdb::kFeatureWalArchiveTime;
     std::uint32_t bits = 0U;
     for (const auto& feature : chunkdb::kFeatureRegistry) {
         assert(!feature.name.empty() && !feature.ownership.empty());
@@ -1141,18 +1168,22 @@ void TestNamedFeatureRegistry() {
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
             feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
-            feature.incompat != chunkdb::kFeatureWalArchive));
+            (feature.incompat & opt_in) == 0U));
+        assert(feature.enabled_by_default == ((feature.incompat & opt_in) == 0U));
     }
     assert(!chunkdb::FindFeature("unknown"));
     const auto* archive = chunkdb::FindFeature("wal_archive");
     assert(archive && archive->incompat == chunkdb::kFeatureWalArchive);
+    const auto* indexes = chunkdb::FindFeature("secondary_indexes");
+    assert(indexes && indexes->incompat == chunkdb::kFeatureSecondaryIndexes);
+    const auto* archive_time = chunkdb::FindFeature("wal_archive_time");
+    assert(archive_time && archive_time->incompat == chunkdb::kFeatureWalArchiveTime && !archive_time->enabled_by_default);
     assert(bits == chunkdb::kKnownFeatures.incompat);
-    assert((chunkdb::kKnownFeatures.incompat & chunkdb::kFeatureWalArchive) != 0U);
-    assert(chunkdb::kDefaultFeatures.incompat == (bits & ~chunkdb::kFeatureWalArchive));
+    assert(chunkdb::kDefaultFeatures.incompat == (bits & ~opt_in));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
     assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);
-    assert(table.incompat == 877U);
+    assert(table.incompat == 1901U);
     assert(table.ro_compat == 0U && table.compat == 0U);
     assert(chunkdb::UnknownFeatures(future).incompat == (1U << 30U));
 }
@@ -1197,6 +1228,7 @@ int main(int argc, char** argv) {
     TestNewStoreRecordsGeometryAndId();
     TestLineageManifestCodec();
     TestNamedFeatureRegistry();
+    TestSecondaryIndexesRequireTheirFeature();
     TestLineageSurvivesTableMetadataChanges();
     TestGeometryMismatchRefusedWithoutChanges();
     TestOmittedFieldsUseStoredGeometry();

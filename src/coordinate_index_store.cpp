@@ -6,6 +6,7 @@
 #include <fstream>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "checkpoint.hpp"
 #include "chunkdb/file_layout.hpp"
@@ -62,12 +63,7 @@ std::vector<ChunkCoord> ChunkStore::AdmitCoordinateArtifacts(ChunkCoordinateInde
     for (const auto& directory : std::filesystem::directory_iterator(data_dir_)) {
         const auto name = directory.path().filename().string();
         if (!name.starts_with("L_")) continue;
-        if (std::filesystem::is_regular_file(directory.symlink_status()) && name.size() > 2U) {
-            const auto first = name[2U];
-            // Foreign notes are not coordinate storage. Numeric-looking
-            // names and every directory/link still require strict admission.
-            if ((first < '0' || first > '9') && first != '-' && first != '+' && first != '_') continue;
-        }
+        if (!IsLargeChunkStorageEntry(name, std::filesystem::is_regular_file(directory.symlink_status()))) continue;
         LargeChunkCoord large;
         if (!ParseLargeChunkName(name, geometry_.dims(), &large))
             throw std::runtime_error("coordinate directory has noncanonical dimensions or spelling: " + name);
@@ -191,7 +187,7 @@ std::shared_ptr<ChunkCoordinateIndex> ChunkStore::RetainedIndexForSnapshot() {
     const auto header = ReadIndexInventoryHeader(input, FileBytes(input, path), geometry_, store_id_);
     if (header.compaction_pending) throw std::runtime_error("coordinate compaction requires writer recovery");
     {
-        std::lock_guard lock(coordinate_index_refresh_mutex_);
+        std::lock_guard lock(read_only_retained_index_mutex_);
         if (read_only_retained_index_ && read_only_retained_index_->inventory_generation() == header.generation)
             return read_only_retained_index_;
     }
@@ -199,6 +195,15 @@ std::shared_ptr<ChunkCoordinateIndex> ChunkStore::RetainedIndexForSnapshot() {
     if (candidate->inventory_generation() != header.generation)
         throw std::runtime_error("coordinate inventory changed during snapshot observation");
     return candidate;
+}
+
+void ChunkStore::RememberReadOnlyRetainedIndex(const std::shared_ptr<ChunkCoordinateIndex>& candidate) {
+    std::shared_ptr<ChunkCoordinateIndex> retired;
+    {
+        std::lock_guard lock(read_only_retained_index_mutex_);
+        if (!read_only_retained_index_ || read_only_retained_index_->inventory_generation() < candidate->inventory_generation())
+            retired = std::exchange(read_only_retained_index_, candidate);
+    }
 }
 
 std::optional<ChunkIndexRecord> ChunkStore::RetainedEmptyBoundaryForArchive(const ChunkCoord& coord) {
@@ -215,6 +220,13 @@ StoreCoordinateStats ChunkStore::CoordinateStats() {
     return CoordinateIndexForScan()->stats();
 }
 
+std::optional<std::uint64_t> ChunkStore::SampledPresentBlocks() const noexcept {
+    if (access_mode_ != AccessMode::kReadOnly)
+        return coordinate_index_->failed() ? std::nullopt : std::optional{coordinate_index_->present_blocks()};
+    if (!read_only_present_blocks_valid_.load(std::memory_order_acquire)) return std::nullopt;
+    return read_only_present_blocks_.load(std::memory_order_relaxed);
+}
+
 std::uint64_t ChunkStore::RetainedTombstoneCount() {
     return CoordinateIndexForScan()->tombstone_count();
 }
@@ -223,10 +235,13 @@ std::uint64_t ChunkStore::RetainedDeletionFloor() {
     return CoordinateIndexForScan()->retained_deletion_floor();
 }
 
-std::shared_ptr<ChunkCoordinateIndex> ChunkStore::CoordinateIndexForScan() {
+std::shared_ptr<ChunkCoordinateIndex> ChunkStore::CoordinateIndexForScan(bool only_if_idle) {
     if (access_mode_ != AccessMode::kReadOnly) return coordinate_index_;
+    std::unique_lock refresh(coordinate_index_refresh_mutex_, std::defer_lock);
+    if (!only_if_idle) refresh.lock();
+    else if (!refresh.try_lock()) return {};
+    CheckStatementCancellation();
     RequireStoreStillOnDisk();
-    std::lock_guard refresh(coordinate_index_refresh_mutex_);
     const auto before = ReadSnapshotGenerationForScan(snapshot_generation_path_, snapshot_generation_record_seen_);
     if ((before.second & 1U) != 0U) throw std::runtime_error("read-only coordinate scan is unstable during writer publication");
     if (coordinate_index_complete_ && coordinate_index_generation_ == before) return coordinate_index_;
@@ -305,10 +320,12 @@ std::shared_ptr<ChunkCoordinateIndex> ChunkStore::CoordinateIndexForScan() {
         validate();
         coordinate_index_ = candidate;
     }
-    read_only_retained_index_ = candidate;
+    RememberReadOnlyRetainedIndex(candidate);
     coordinate_index_generation_ = before;
     coordinate_index_changes_cursor_ = changes.cursor;
     coordinate_index_complete_ = true;
+    read_only_present_blocks_.store(coordinate_index_->present_blocks(), std::memory_order_relaxed);
+    read_only_present_blocks_valid_.store(true, std::memory_order_release);
     return coordinate_index_;
 }
 

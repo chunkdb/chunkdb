@@ -32,9 +32,9 @@ NULL
 GET BLOCK x y [z] FROM table [COLUMNS column, ...] [WITH VERSION] [WITH SCHEMA]
 GET BLOCKS (x y [z]) [, (x y [z]), ...] FROM table [COLUMNS column, ...] [WITH VERSION] [WITH SCHEMA]
 SET BLOCK x y [z] IN table column = expression [, ...] [IF VERSION version | IF condition] [RETURNING [OLD | NEW] (* | column, ...)]
-    [PUBLISH 'channel' message]
+    [PUBLISH 'channel' message] [TAG $n]
 DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [OLD] (* | column, ...)]
-    [PUBLISH 'channel' message]
+    [PUBLISH 'channel' message] [TAG $n]
 ```
 
 ## Arguments
@@ -52,6 +52,7 @@ DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [
 - `RETURNING`: return the block with the write; `NEW`, SET's default, is the block after the write, and `OLD`, DELETE's default and only form, the block before it.
 - RETURNING `*` returns every column in schema order, a list the named columns in your order; OLD or NEW right after RETURNING is the keyword, so `RETURNING NEW old` returns a column named `old`.
 - `PUBLISH`: publish a message in the write's commit, see [Publish](#publish); `channel` is 1 to 63 bytes of `[a-z_][a-z0-9_.]*`, `message` a text or bytes value or a `$n` parameter.
+- `TAG $n` supplies the commit's [write tag](../PROTOCOL.md#write-tags) as a parameter of 0 to 256 bytes.
 
 ## Returns
 
@@ -94,7 +95,7 @@ Other refusals, such as an unknown column or a value out of range, are errors as
 | INVALID_ARGUMENT reason=feature_disabled | PUBLISH on a table without the `messages` feature. | Run `ENABLE FEATURE 'messages'`, see [Tables](TABLES.md#feature-activation). |
 | INVALID_ARGUMENT | A second PUBLISH in one transaction, or a NULL message. | Publish one message per transaction. |
 | SYNTAX | A message literal exceeds `max_message_bytes`. | Send a shorter message. |
-| PROTOCOL | A message parameter frame exceeds `max_message_bytes` and the server closes the connection. | Reconnect and send a shorter message. |
+| PROTOCOL `reason=parameter_frame_limit` | A message parameter frame exceeds `max_message_bytes` and the server closes the connection. | Reconnect and send a shorter message. |
 | CONFLICT | Your transaction loses its snapshot. | Follow [Retry a transaction](../TRANSACTION_RETRY.md). |
 
 ## Notes

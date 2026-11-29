@@ -69,6 +69,13 @@ bool ParseChunkFileStem(std::string_view name, std::uint8_t dims, ChunkCoord* ou
     return true;
 }
 
+bool IsLargeChunkStorageEntry(std::string_view name, bool regular_file) noexcept {
+    if (!name.starts_with("L_")) return false;
+    if (!regular_file || name.size() == 2U) return true;
+    const char first = name[2U];
+    return (first >= '0' && first <= '9') || first == '-' || first == '+' || first == '_';
+}
+
 bool ParseLargeChunkName(std::string_view name, std::uint8_t dims, LargeChunkCoord* out) {
     std::array<std::int64_t, 3> axes{};
     if (out == nullptr || !ParseCoordinateName(name, "L_", dims, &axes)) return false;

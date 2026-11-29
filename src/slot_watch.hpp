@@ -65,6 +65,8 @@ struct FeedDeliveryTestAccess {
     static std::shared_ptr<StatementControl> CurrentStatement(ChunkServer& server, std::uint64_t id);
     static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);
     static bool Kill(ChunkServer& server, std::uint64_t id);
+    // Simulate KILL publishing the flag while a worker holds the record lock.
+    static void PublishKilledFlag(ChunkServer& server, std::uint64_t id);
     static bool ConnectionStillOwned(ChunkServer& server, std::uint64_t id);
     // Whether the connection's socket is nonblocking; nothing where that cannot be read.
     static std::optional<bool> SocketNonBlocking(ChunkServer& server, std::uint64_t id);

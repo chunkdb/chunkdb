@@ -43,6 +43,12 @@ inline constexpr std::uint32_t kFeatureMessages = 512U;
 // Directory-only. Explicit archive opt-in prevents older writers from
 // checkpointing through a live archive chain.
 inline constexpr std::uint32_t kFeatureWalArchive = 0x800U;
+// Table-local incompatibility, installed and removed with index definitions.
+inline constexpr std::uint32_t kFeatureSecondaryIndexes = 0x1000U;
+// Directory-only. A writer continuing an archive must inherit its time floor.
+inline constexpr std::uint32_t kFeatureWalArchiveTime = 0x4000U;
+// WRITE_TAG WAL metadata. Older readers must refuse the feature at open.
+inline constexpr std::uint32_t kFeatureWriteTags = 1024U;
 
 struct FeatureDefinition {
     std::string_view name;
@@ -51,7 +57,7 @@ struct FeatureDefinition {
     std::string_view ownership;
     bool enabled_by_default = true;
 };
-// Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes).
+// Next free incompatibility bit is 0x2000.
 inline constexpr auto kFeatureRegistry = [] {
     auto features = std::to_array<FeatureDefinition>({
         {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
@@ -65,6 +71,9 @@ inline constexpr auto kFeatureRegistry = [] {
         {"slot_partitions", kFeatureSlotPartitions, true, "partitioned slot records and per-partition positions"},
         {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
         {"wal_archive", kFeatureWalArchive, false, "continuous WAL archive chains", false},
+        {"secondary_indexes", kFeatureSecondaryIndexes, false, "admission of table index definitions and derived runs", false},
+        {"wal_archive_time", kFeatureWalArchiveTime, false, "persisted WAL archive time bounds", false},
+        {"write_tags", kFeatureWriteTags, true, "WRITE_TAG WAL metadata of data commits"},
     });
     // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.
     const auto partitions = std::ranges::find(features, kFeatureSlotPartitions, &FeatureDefinition::incompat);
@@ -107,11 +116,12 @@ inline constexpr FeatureFlags kTableBaselineFeatures =
     };
 }
 
-[[nodiscard]] constexpr FeatureFlags UnknownFeatures(const FeatureFlags& flags) noexcept {
+[[nodiscard]] constexpr FeatureFlags UnknownFeatures(
+    const FeatureFlags& flags, const FeatureFlags& supported = kKnownFeatures) noexcept {
     return FeatureFlags{
-        .incompat = flags.incompat & ~kKnownFeatures.incompat,
-        .ro_compat = flags.ro_compat & ~kKnownFeatures.ro_compat,
-        .compat = flags.compat & ~kKnownFeatures.compat,
+        .incompat = flags.incompat & ~supported.incompat,
+        .ro_compat = flags.ro_compat & ~supported.ro_compat,
+        .compat = flags.compat & ~supported.compat,
     };
 }
 
@@ -155,6 +165,7 @@ inline void RequireFeature(const FeatureFlags& flags, const FeatureDefinition& f
 // Throws when a store with these flags may not be opened in `access_mode` by
 // this build: any unknown incompat bit, or an unknown ro_compat bit for a
 // read-write open. Unknown compat bits are allowed.
-void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode);
+void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode,
+    const FeatureFlags& supported = kKnownFeatures);
 
 }  // namespace chunkdb
