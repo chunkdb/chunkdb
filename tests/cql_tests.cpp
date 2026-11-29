@@ -167,7 +167,7 @@ void TestChunkModelScan() {
     assert(cql::Parse("apply $1").parameters == 1U);
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");
-    ExpectError("MIGRATE 'apply' APPLY $1", "one schema statement");
+    ExpectError("MIGRATE 'apply' APPLY $1", "column 17: MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
     const auto check = Get<cql::CheckTable>("CHECK TABLE t");
     assert(check.table == "t" && !check.area);
     const auto chunk = Get<cql::CheckTable>("check table t chunk -1 2").area;
@@ -180,7 +180,8 @@ void TestChunkModelScan() {
     ExpectError("CHECK TABLE t BLOCKS", "expected the end of the statement, got 'BLOCKS'");
     ExpectError("CHECK t", "expected TABLE");
     ExpectError("COMPACT TOMBSTONES t BEFORE -1", "a revision must be between 0");
-    ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1", "one schema statement");
+    ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1",
+                "column 19: MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
 }
 
 void TestConditionalObjects() {
@@ -1114,7 +1115,12 @@ void TestMigrationSteps() {
     ExpectError("MIGRATE 's' DROP TABLE t;", "a MIGRATE step is empty");
     ExpectError("MIGRATE 's' DROP TABLE t; ; DROP TABLE u", "column 27: a MIGRATE step is empty");
     ExpectError("MIGRATE 's' DROP TABLE t; MIGRATE 'u' DROP TABLE u", "column 27: MIGRATE cannot contain another MIGRATE");
-    ExpectError("MIGRATE 's' DROP TABLE t; SET BLOCK 0 0 IN t a=1", "each MIGRATE step is one schema statement");
+    ExpectError("MIGRATE 's' SET BLOCK 0 0 IN t a=1", "MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' DROP TABLE t; SET BLOCK 0 0 IN t a=1", "MIGRATE step 2 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' DELETE BLOCK 0 0 FROM t", "MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' SET CHUNK 0 0 IN t META a=1", "MIGRATE step 1 must be CREATE/ALTER/DROP TABLE");
+    ExpectError("MIGRATE 's' TRUNCATE TABLE t", "MIGRATE step 1 at column 13: unknown statement 'TRUNCATE'");
+    ExpectError("MIGRATE 's' DROP TABLE t; TRUNCATE TABLE u", "MIGRATE step 2 at column 27: unknown statement 'TRUNCATE'");
     ExpectError("MIGRATE 's' DROP TABLE t; ALTER TABLE t RENAME TO u", "MIGRATE cannot rename a table");
     ExpectError("MIGRATE 's' DROP TABLE t DROP TABLE u; DROP TABLE v", "expected the end of the statement");
     // A `;` inside a quoted value or a CHECK condition belongs to its step.

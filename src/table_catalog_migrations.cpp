@@ -568,8 +568,8 @@ bool ChecksStoredValues(const MigrationRequest& step) {
 }
 
 // The shape of a migration of several steps, checked before it waits for
-// anything: one table, no DROP TABLE, CREATE TABLE and a value check only
-// as the first step. Steps across tables need the cross-table commit.
+// anything: one table or grant target, no DROP TABLE, CREATE TABLE and a
+// value check only as the first step. The redo decision binds one table epoch.
 void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
     using Kind = MigrationRequest::Kind;
     if (steps.size() > cql::kMaxMigrationSteps)
@@ -579,7 +579,7 @@ void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
         const auto where = "step " + std::to_string(i + 1U) + " of the migration ";
         if (step.table != steps.front()->table)
             throw std::invalid_argument(where + "names '" + step.table + "' and step 1 names '" + steps.front()->table +
-                                        "'; the steps of one migration change one table, so migrate each table under its own name");
+                                        "'; use one table name or grant target per migration");
         if (step.kind == Kind::kDrop)
             throw std::invalid_argument(where + "drops the table; run DROP TABLE as a migration of its own");
         if (step.kind == Kind::kCreate && i != 0U)

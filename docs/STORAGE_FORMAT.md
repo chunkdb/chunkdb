@@ -848,7 +848,7 @@ Required participants depend on the operation:
 - Several steps: a manifest for ALTER TABLE, slot records and the table manifest for slot changes, users for GRANT or REVOKE, and a manifest and index for table creation.
 - A manifest or slot records file can be omitted when every conditional step that could change it is a no-op; recovery checks those conditions against the unchanged state on disk.
 
-Every operation includes the ledger and rejects unrelated participants.
+Every operation includes the ledger and rejects unrelated participants. A journal binds at most one table epoch and carries metadata images only. Each unit names one table or one grant target.
 CREATE prepares its exact manifest under `.chunkdb.staging/<table>.<16 lowercase hex digits>/`; DROP uses the corresponding `.chunkdb.dropped/` operation name.
 Synced atomic journal publication decides the migration.
 Completion publishes DROP’s version floor first, applies any directory move, replaces metadata, publishes the ledger, then removes/syncs the journal.
