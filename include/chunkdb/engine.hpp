@@ -71,7 +71,7 @@ struct CommandEngineTestHook {
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
         kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
         kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck,
-        kBeforePromotionReply };
+        kBeforePromotionReply, kBeforeIndexedBlockRecheck };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -258,6 +258,7 @@ struct SessionHelloOptions {
     std::optional<std::uint64_t> statement_timeout_ms;
     std::optional<std::string> default_tag;
     std::vector<std::string> unknown_options;
+    std::optional<bool> block_value_lookup{};
 };
 
 // A connection id unique within the process, from one counter for the server

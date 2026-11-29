@@ -1,1 +1,2 @@
-- Use fixed-width secondary indexes for GET BLOCKS WHERE and require ALLOW SCAN for table-wide and larger rectangular filters that need a scan. (#147)
+- Find matching blocks by value with fixed-width secondary indexes and bounded GET BLOCKS WHERE pages. Use ALLOW SCAN when a table-wide lookup needs a scan. (#147)
+- Advertise block_value_lookup in HELLO. Sessions can opt into requiring ALLOW SCAN for larger rectangular GET BLOCKS filters that cannot use an index. (#147)

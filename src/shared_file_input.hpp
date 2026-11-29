@@ -35,6 +35,7 @@ class SharedFileHandle final {
     [[nodiscard]] std::uint64_t Size() const;
     [[nodiscard]] std::size_t Read(std::span<std::uint8_t> bytes);
     [[nodiscard]] bool Seek(std::uint64_t offset);
+    void SeekOrThrow(std::uint64_t offset);
     [[nodiscard]] std::size_t ReadAt(std::uint64_t offset, std::span<std::uint8_t> bytes);
     [[nodiscard]] std::vector<std::uint8_t> ReadAt(std::uint64_t offset, std::size_t count);
 
@@ -67,6 +68,8 @@ class SharedFileInput final : public std::istream {
     [[nodiscard]] bool is_open() const noexcept;
     void close() noexcept;
     [[nodiscard]] std::uint64_t Size() const;
+    // Reposition with native error reporting. Clear stream state before using the stream interface again.
+    void Reposition(std::uint64_t offset);
     // Read up to the requested size, allowing EOF and preserving native errors.
     [[nodiscard]] std::size_t ReadSome(std::span<std::uint8_t> bytes);
 

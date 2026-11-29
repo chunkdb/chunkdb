@@ -32,6 +32,14 @@ void RemoveOwnedTableIndex(const std::filesystem::path& root, const StoreId& epo
 // Invalidates the revision binding before an offline clock replacement.
 void InvalidateTableIndexes(const std::filesystem::path& root, const StoreManifest& manifest);
 
+class IndexLookupBusyError : public std::runtime_error {
+  public:
+    IndexLookupBusyError(const char* message, const char* reason) : std::runtime_error(message), reason_(reason) {}
+    [[nodiscard]] const char* reason() const noexcept { return reason_; }
+  private:
+    const char* reason_;
+};
+
 class TableSecondaryIndexes {
   public:
     struct Index {
@@ -44,6 +52,10 @@ class TableSecondaryIndexes {
     // Take this before the mutation's chunk locks. WAL stream admission may
     // need a chunk lock another indexed writer would otherwise be holding.
     StatementMutex staging;
+    // Written under both staging and mutex. Readers hold either lock.
+    // Advances on each published indexed mutation,
+    // including one whose new key was absent from a reader's candidates.
+    std::uint64_t published = 0U;
     // Protects the layers during flush, admission, disk preparation and
     // publication. Resident key encoding and WAL I/O happen outside it.
     std::mutex mutex;
@@ -111,6 +123,7 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
         commit([&]() noexcept {
             std::lock_guard lock(owner->mutex);
             for (auto& run : runs) run.Publish();
+            ++owner->published;
         });
         return &ChunkStore::FlushKnownSecondaryIndexes;
     }
@@ -128,6 +141,7 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
     commit([&]() noexcept {
         std::lock_guard lock(owner->mutex);
         for (auto& update : prepared) update.Publish();
+        ++owner->published;
     });
     return &ChunkStore::FlushKnownSecondaryIndexes;
 }

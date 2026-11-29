@@ -208,6 +208,15 @@ bool SharedFileHandle::Seek(std::uint64_t offset) {
 #endif
 }
 
+void SharedFileHandle::SeekOrThrow(std::uint64_t offset) {
+    if (Seek(offset)) return;
+#ifdef _WIN32
+    Error(static_cast<int>(GetLastError()), "seek");
+#else
+    Error(errno, "seek");
+#endif
+}
+
 std::size_t SharedFileHandle::ReadAt(std::uint64_t offset, std::span<std::uint8_t> bytes) {
     if (bytes.empty()) return 0U;
 #ifdef _WIN32
@@ -251,6 +260,12 @@ class SharedFileInput::Buffer final : public std::streambuf {
     [[nodiscard]] bool IsOpen() const noexcept { return file_.IsOpen(); }
     [[nodiscard]] std::uint64_t Size() const { return file_.Size(); }
     void Close() noexcept { file_.Close(); Empty(); }
+    void Reposition(std::uint64_t offset) {
+        if (offset == native_position_ - static_cast<std::uint64_t>(egptr() - gptr())) return;
+        file_.SeekOrThrow(offset);
+        native_position_ = offset;
+        Empty();
+    }
 
     std::size_t ReadSome(char* bytes, std::size_t size) {
         if (size == 0U || !IsOpen()) return 0U;
@@ -330,6 +345,7 @@ SharedFileInput::~SharedFileInput() = default;
 bool SharedFileInput::is_open() const noexcept { return buffer_->IsOpen(); }
 void SharedFileInput::close() noexcept { buffer_->Close(); }
 std::uint64_t SharedFileInput::Size() const { return buffer_->Size(); }
+void SharedFileInput::Reposition(std::uint64_t offset) { buffer_->Reposition(offset); }
 std::size_t SharedFileInput::ReadSome(std::span<std::uint8_t> bytes) {
     if (bytes.size() > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
         throw std::length_error("shared file input read exceeds the stream range");

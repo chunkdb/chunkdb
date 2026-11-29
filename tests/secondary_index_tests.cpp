@@ -833,7 +833,7 @@ struct TableFixture {
     explicit TableFixture(const CatalogConfig& config)
         : catalog(std::make_shared<TableCatalog>(config)),
           engine(EngineConfig{.require_auth = false}, catalog) {
-        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(engine.Execute(session, "HELLO 3 WITH block_value_lookup=true\r\n").starts_with("%"));
         if ((ReadDataDirManifest(config.data_dir)->features.incompat & kFeatureSecondaryIndexes) == 0U)
             assert(Run("ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
     }
@@ -1295,6 +1295,74 @@ void IndexedLookupDamageAndRecovery() {
     }
 }
 
+void IndexedLookupTransientOpenFailure() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-index-lookup-open");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_LOOKUP_OPEN_EMFILE_ONCE", "1");
+        const std::function<void(std::size_t)> refuse_candidates = [](std::size_t bytes) {
+            if (bytes > 1024U * 1024U) throw ReplyAdmissionError("test candidate budget exceeded");
+        };
+        assert(fixture.engine.Execute(fixture.session, lookup, {}, nullptr, &refuse_candidates)
+            .starts_with("-ERR BUSY reason=reply_budget "));
+        // Admission refused before any attempt to open the index run.
+        assert(fixture.Run(lookup).starts_with("-ERR BUSY reason=index_resource "));
+    }
+    assert(fixture.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+}
+
+void IndexedLookupConcurrentPublication() {
+    test::ScopedTempDir directory("chunkdb-index-lookup-publication");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    SessionState writer;
+    assert(fixture.engine.Execute(writer, "HELLO 3\r\n").starts_with("%"));
+    struct WriteDuringRecheck final : CommandEngineTestHook {
+        WriteDuringRecheck(CommandEngine& engine, SessionState& writer) : engine(engine), writer(writer) {}
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kBeforeIndexedBlockRecheck) return;
+            const auto x = std::to_string(++writes * 4U);
+            assert(engine.Execute(writer, "SET BLOCK " + x + " 0 IN t n = 7\r\n").starts_with(":"));
+        }
+        CommandEngine& engine;
+        SessionState& writer;
+        std::size_t writes = 0U;
+    } hook{fixture.engine, writer};
+    fixture.engine.SetHookForTests(&hook);
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    assert(fixture.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
+    assert(fixture.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7")
+        .starts_with("-ERR BUSY reason=index_changed "));
+    fixture.engine.SetHookForTests(nullptr);
+    assert(hook.writes == 2U);
+    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+}
+
+void IndexedLookupChunkReadBound() {
+    test::ScopedTempDir directory("chunkdb-index-lookup-chunk-bound");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run("CREATE TABLE t (v u8, marker u8) CHUNK 1 x 1") == "+OK\r\n");
+    for (std::size_t x = 0U; x <= 64U; ++x)
+        assert(fixture.Run("SET BLOCK " + std::to_string(x) + " 0 IN t v = 1, marker = " +
+            (x == 64U ? "1" : "0")).starts_with(":"));
+    assert(fixture.Run("CREATE INDEX by_v ON t (v)") == "+OK\r\n");
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS marker WHERE v = 1 AND marker = 1 LIMIT 1";
+    constexpr std::string_view prefix = "%3\r\n$4\r\nrows\r\n*0\r\n$4\r\nmore\r\n#t\r\n$5\r\nafter\r\n$";
+    const auto first = fixture.Run(lookup);
+    assert(first.starts_with(prefix));
+    const auto start = first.find("\r\n", prefix.size()) + 2U;
+    const auto cursor = first.substr(start, first.size() - start - 2U);
+    assert(fixture.Run(lookup + " AFTER '" + cursor + "'").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:64\r\n:0\r\n:1\r\n"));
+}
+
 void IndexedLookupCandidateBounds() {
     test::ScopedTempDir directory("chunkdb-index-lookup-bounds");
     TableFixture fixture(directory.path());
@@ -1327,6 +1395,25 @@ void IndexedLookupCandidateBounds() {
     assert(fixture.Run(rect).find("reason=index_candidate_limit") != std::string::npos);
     assert(fixture.Run(rect + " ALLOW SCAN") ==
         fixture.Run("GET BLOCKS 0 0 TO 63 64 FROM t WHERE marker = 1"));
+
+    // The other local rows of the same chunk count as seek work, not as
+    // candidates for a one-row block selection.
+    const std::string strip = "GET BLOCKS 0 0 TO 1024 0 FROM t WHERE ";
+    const auto clipped = fixture.Run(strip + "v = 1");
+    assert(clipped.starts_with("*1\r\n"));
+    assert(clipped == fixture.Run(strip + "NOT (NOT (v = 1)) ALLOW SCAN"));
+
+    assert(fixture.Run("SET BLOCK -64 0 IN t v = 1").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 1024 0 IN t v = 2").starts_with(":"));
+    const std::string page = "GET BLOCKS -64 0 TO 1024 64 FROM t LIMIT 1";
+    constexpr std::string_view one_chunk = "%3\r\n$6\r\nchunks\r\n*1\r\n";
+    const auto first_page = fixture.Run(page + " WHERE v = 1");
+    assert(first_page.starts_with(one_chunk));
+    assert(first_page == fixture.Run(page + " WHERE NOT (NOT (v = 1)) ALLOW SCAN"));
+    const std::string last = page + " AFTER 15 0";
+    const auto last_page = fixture.Run(last + " WHERE v IN (1, 2)");
+    assert(last_page.starts_with(one_chunk));
+    assert(last_page == fixture.Run(last + " WHERE NOT (NOT (v IN (1, 2))) ALLOW SCAN"));
 }
 
 void IndexedWritesReserveBeforeEncoding() {
@@ -2086,6 +2173,9 @@ int main(int argc, char** argv) {
     TableWritesAndRecovery();
     IndexedLookupDamageAndRecovery();
     IndexedLookupCandidateBounds();
+    IndexedLookupTransientOpenFailure();
+    IndexedLookupConcurrentPublication();
+    IndexedLookupChunkReadBound();
     IndexedWritesReserveBeforeEncoding();
     SpillRunStreamsSortedEntries();
     ChunkBlockBatchesMaintainIndexes();

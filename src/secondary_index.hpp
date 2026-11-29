@@ -77,6 +77,11 @@ class IndexRunReadError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
 };
+struct IndexChunkWindow {
+    ChunkCoord first{};
+    ChunkCoord last{};
+};
+
 struct IndexKeyRange {
     std::optional<IndexKey> low{};
     std::optional<IndexKey> high{};
@@ -194,7 +199,8 @@ class SecondaryIndex {
     // Returns true if the range was exhausted, false when the visitor or the
     // candidate bound stopped the read. The owner holds the layer lock.
     [[nodiscard]] bool VisitFixedRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
-        const std::function<bool(const IndexEntry&, bool effective)>& visit) const;
+        const std::function<bool(const IndexEntry&, bool effective)>& visit, const IndexChunkWindow* window = nullptr) const;
+    [[nodiscard]] static std::size_t FixedVisitCaptureBytes(std::size_t limit) noexcept;
 
     [[nodiscard]] bool has_pending_run() const noexcept { return pending_run_.has_value(); }
 

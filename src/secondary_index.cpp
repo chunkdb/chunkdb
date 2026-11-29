@@ -113,22 +113,12 @@ void RequireCrc(std::span<const std::uint8_t> covered, std::uint32_t expected, c
     if (Crc32(covered.data(), covered.size()) != expected) throw std::runtime_error(std::string(what) + " checksum mismatch");
 }
 
-std::vector<std::uint8_t> ReadRange(std::istream& input, std::uint64_t offset, std::uint64_t count, const char* what) {
+std::vector<std::uint8_t> ReadRange(SharedFileInput& input, std::uint64_t offset, std::uint64_t count, const char* what) {
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(count));
-    input.clear();
-    input.seekg(static_cast<std::streamoff>(offset));
-    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!input || input.gcount() != static_cast<std::streamsize>(bytes.size()))
-        throw std::runtime_error(std::string(what) + " cannot be read");
+    input.Reposition(offset);
+    if (input.ReadSome(bytes) != bytes.size())
+        throw std::runtime_error(std::string(what) + " is truncated");
     return bytes;
-}
-
-std::uint64_t FileBytes(std::istream& input) {
-    input.clear();
-    input.seekg(0, std::ios::end);
-    const auto size = input.tellg();
-    if (size < 0) throw std::runtime_error("index file size cannot be read");
-    return static_cast<std::uint64_t>(size);
 }
 
 void PutEntry(std::vector<std::uint8_t>& out, const IndexEntry& entry, std::uint8_t dims) {
@@ -176,7 +166,7 @@ class RunReader {
         std::uint64_t expected_bytes, SharedFileInput* pinned = nullptr)
         : input_(pinned == nullptr ? owned_input_.emplace(path) : *pinned), dims_(identity.dims) {
         if (!input_.is_open()) throw std::runtime_error("index run is missing: " + path.filename().string());
-        const auto size = FileBytes(input_);
+        const auto size = input_.Size();
         if (size != expected_bytes) throw std::runtime_error("index run has another size than its manifest lists");
         if (size < kRunHeaderBytes + kRunFooterBytes) throw std::runtime_error("index run is truncated");
         const auto header = ReadRange(input_, 0U, kRunHeaderBytes, "index run header");
@@ -1429,23 +1419,37 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     for (const auto& run : previous) std::filesystem::remove(RunPath(directory_, run.generation), ec);
 }
 
+std::size_t SecondaryIndex::FixedVisitCaptureBytes(std::size_t limit) noexcept {
+    // Active/merged run readers, one entry block per run, and a bounded
+    // heap of pointers into the resident delta. Allow for vector growth,
+    // separately allocated keys, the file buffers and one encoded block.
+    constexpr auto runs = kMaxIndexRuns + 1U;
+    constexpr auto per_run = sizeof(RunReader) + 16U * 1024U +
+        2U * kBlockEntries * (sizeof(IndexEntry) + kMaxIndexKeyBytes + 32U);
+    return runs * per_run + 2U * kMaxBlockBody + (limit + 1U) * sizeof(const IndexEntry*);
+}
+
 bool SecondaryIndex::VisitFixedRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
-    const std::function<bool(const IndexEntry&, bool effective)>& visit) const {
+    const std::function<bool(const IndexEntry&, bool effective)>& visit, const IndexChunkWindow* window) const {
     RequireUsable();
     const auto read_run = [](auto&& read) -> decltype(auto) {
         try {
             return read();
+        } catch (const std::system_error&) {
+            throw;
         } catch (const std::runtime_error& error) {
             throw IndexRunReadError(error.what());
         }
     };
     const auto key_bytes = (layout_.FixedColumnAt(column_index_)->width + 7U) / 8U;
     const auto before = [&](const IndexEntry& entry) {
-        return (range.low && (IndexKeyLess(entry.key, *range.low) || (!range.include_low && entry.key == *range.low))) ||
+        return (range.low && (IndexKeyLess(entry.key, *range.low) ||
+                    (entry.key == *range.low && (!range.include_low || (window && entry.coord < window->first))))) ||
             (after != nullptr && !IndexEntryLess(*after, entry));
     };
     const auto past = [&](const IndexEntry& entry) {
-        return range.high && (IndexKeyLess(*range.high, entry.key) || (!range.include_high && entry.key == *range.high));
+        return range.high && (IndexKeyLess(*range.high, entry.key) ||
+            (entry.key == *range.high && (!range.include_high || (window && window->last < entry.coord))));
     };
     if (after != nullptr && past(*after)) return true;
 
@@ -1454,8 +1458,9 @@ bool SecondaryIndex::VisitFixedRange(const IndexKeyRange& range, const IndexEntr
     const auto earlier = [](const IndexEntry* a, const IndexEntry* b) { return IndexEntryLess(*a, *b); };
     std::vector<const IndexEntry*> delta;
     delta.reserve(limit + 1U);
-    for (const auto& [coord, chunk] : delta_) {
-        (void)coord;
+    const auto delta_end = window ? delta_.upper_bound(window->last) : delta_.end();
+    for (auto at = window ? delta_.lower_bound(window->first) : delta_.begin(); at != delta_end; ++at) {
+        const auto& chunk = at->second;
         CheckStatementCancellation();
         auto it = std::partition_point(chunk.entries.begin(), chunk.entries.end(), before);
         for (; it != chunk.entries.end() && !past(*it); ++it) {
@@ -1482,6 +1487,8 @@ bool SecondaryIndex::VisitFixedRange(const IndexKeyRange& range, const IndexEntr
     const auto add = [&](const IndexRunRef& run, SharedFileInput* pinned) {
         CheckStatementCancellation();
         auto reader = read_run([&] {
+            if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_LOOKUP_OPEN_EMFILE_ONCE"))
+                throw std::system_error(std::make_error_code(std::errc::too_many_files_open), "open index run");
             auto result = std::make_unique<RunReader>(RunPath(directory_, run.generation), identity_, run.generation,
                 run.bytes, pinned);
             result->SeekFixed(key_bytes, before);

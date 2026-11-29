@@ -45,7 +45,7 @@ struct Fixture {
         config.query_limits = limits;
         catalog = std::make_shared<TableCatalog>(config);
         engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false}, catalog);
-        assert(engine->Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(engine->Execute(session, "HELLO 3 WITH block_value_lookup=true\r\n").starts_with("%"));
     }
     std::string Run(std::string_view statement, const Parameters& parameters = {}) {
         return engine->Execute(session, std::string(statement) + "\r\n", parameters);
@@ -530,6 +530,23 @@ void TestLookupScanAdmission() {
     Error(f.Run(large + " LIMIT 1"), "INVALID_ARGUMENT", "reason=no_index");
     assert(f.Run("GET AREA 0 0 TO 64 0 FROM t WHERE v = 1").starts_with("*"));
     const auto scan = f.Run(large + " ALLOW SCAN");
+    SessionState legacy;
+    const auto hello = f.engine->Execute(legacy, "HELLO 3\r\n");
+    assert(hello.find("$18\r\nblock_value_lookup\r\n") != std::string::npos);
+    assert(f.engine->Execute(legacy, large + "\r\n") == scan);
+    SessionState explicit_false;
+    assert(f.engine->Execute(explicit_false, "HELLO 3 WITH block_value_lookup=false\r\n")
+        .find("$18\r\nblock_value_lookup\r\n#f\r\n") != std::string::npos);
+    assert(f.engine->Execute(explicit_false, large + "\r\n") == scan);
+    SessionState parameterized;
+    const std::vector<std::optional<std::string>> enabled{std::string(1U, '\1')};
+    assert(f.engine->PlanPayload(parameterized, "HELLO 3 WITH block_value_lookup=$1").parameter_limits ==
+        std::vector<std::size_t>{1U});
+    assert(f.engine->Execute(parameterized, "HELLO 3 WITH block_value_lookup=$1\r\n", enabled)
+        .find("$18\r\nblock_value_lookup\r\n#t\r\n") != std::string::npos);
+    Error(f.engine->Execute(parameterized, large + "\r\n"), "INVALID_ARGUMENT", "reason=no_index");
+    SessionState invalid;
+    Error(f.engine->Execute(invalid, "HELLO 3 WITH block_value_lookup=1\r\n"), "INVALID_ARGUMENT", "reason=option_value");
     f.Ok("CREATE INDEX by_v ON t (v)");
     assert(f.Run(large) == scan);
     assert(f.Run(large + " LIMIT 3") ==
@@ -549,12 +566,14 @@ void TestLookupScanAdmission() {
 
     auto page = Lookup(f.Run(lookup + "v = 1 LIMIT 1"));
     assert(page.after && page.rows.size() == 1U);
+    const auto indexed_after = " AFTER '" + *page.after + "'";
     f.Ok("DROP INDEX by_v ON t");
-    Error(f.Run(lookup + "v = 1 ALLOW SCAN AFTER '" + *page.after + "'"), "INVALID_ARGUMENT", "reason=index_unavailable");
+    Error(f.Run(lookup + "v = 1 ALLOW SCAN" + indexed_after), "INVALID_ARGUMENT", "reason=index_unavailable");
     assert(AllLookupRows(f, lookup + "v = 1 ALLOW SCAN LIMIT 1").size() == 2U);
     page = Lookup(f.Run(lookup + "v = 1 ALLOW SCAN LIMIT 1"));
     assert(page.after && page.rows.size() == 1U);
-    f.Ok("CREATE INDEX by_v ON t (v)");
+    f.Ok("CREATE INDEX replacement ON t (v)");
+    assert((Lookup(f.Run(lookup + "v = 1" + indexed_after)).rows == std::vector<LookupRow>{{64, 0, 0, 6}}));
     Error(f.Run(lookup + "v = 1 AFTER '" + *page.after + "'"), "INVALID_ARGUMENT", "reason=no_index");
     assert((Lookup(f.Run(lookup + "v = 1 ALLOW SCAN AFTER '" + *page.after + "'")).rows ==
         std::vector<LookupRow>{{64, 0, 0, 6}}));
@@ -613,6 +632,50 @@ void TestLookupResponseBound() {
     assert(AllLookupRows(f, residual) == AllLookupRows(f, projected));
 }
 
+void TestLookupCaptureBudget() {
+    Fixture f;
+    f.Ok("CREATE TABLE wide (v u8, pad bits(248)) CHUNK 1024 x 1024");
+    std::size_t requested = 0U;
+    const std::function<void(std::size_t)> reserve = [&](std::size_t bytes) {
+        requested = bytes;
+        if (bytes > 1024U * 1024U) throw ReplyAdmissionError("test budget exceeded");
+    };
+    Error(f.engine->Execute(f.session,
+        "GET BLOCKS FROM wide COLUMNS v WHERE v = 1 LIMIT 1 ALLOW SCAN", {}, nullptr, &reserve),
+        "BUSY", "reason=reply_budget");
+    assert(requested >= 32U * 1024U * 1024U);
+
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE small (v u8) CHUNK 4 x 4");
+    f.Ok("SET BLOCK 0 0 IN small v = 1");
+    f.Ok("CREATE INDEX by_v ON small (v)");
+    requested = 0U;
+    Error(f.engine->Execute(f.session,
+        "GET BLOCKS FROM small COLUMNS v WHERE v = 1 LIMIT 1", {}, nullptr, &reserve),
+        "BUSY", "reason=reply_budget");
+    assert(requested > 1024U * 1024U);
+}
+
+void TestLookupTerminalRow() {
+    QueryLimits limits;
+    limits.max_area_response_bytes = 200U;
+    Fixture f(limits);
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE t (v u8, name text(120)) CHUNK 4 x 4");
+    const std::string value(120U, 'a');
+    f.Ok("SET BLOCK 0 0 IN t v = 1, name = '" + value + "'");
+    f.Ok("CREATE INDEX by_v ON t (v)");
+    const std::string index = "GET BLOCKS FROM t COLUMNS name WHERE v = 1 LIMIT 1";
+    const std::string scan = "GET BLOCKS FROM t COLUMNS name WHERE NOT (NOT (v = 1)) LIMIT 1 ALLOW SCAN";
+    const std::string expected = "%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:0\r\n:0\r\n$120\r\n" +
+        value + "\r\n$4\r\nmore\r\n#f\r\n$5\r\nafter\r\n_\r\n";
+    assert(f.Run(index) == expected);
+    assert(f.Run(scan) == expected);
+    f.Ok("SET BLOCK 1 0 IN t v = 1, name = '" + value + "'");
+    Error(f.Run(index), "OUT_OF_RANGE", "reason=response_limit");
+    Error(f.Run(scan), "OUT_OF_RANGE", "reason=response_limit");
+}
+
 void TestLookupTypedKeys() {
     Fixture f;
     f.Ok("ENABLE FEATURE 'secondary_indexes'");
@@ -664,5 +727,7 @@ int main() {
     TestLookupTransactionScan();
     TestLookupTypedKeys();
     TestLookupResponseBound();
+    TestLookupCaptureBudget();
+    TestLookupTerminalRow();
     return 0;
 }
