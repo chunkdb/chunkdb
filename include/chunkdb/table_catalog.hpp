@@ -991,6 +991,8 @@ class TableCatalog {
     // The data directory's version floor (see DataDirVersionFloor); changed
     // under operations_mutex_.
     std::uint64_t version_floor_ = 0;
+    // Seed reopened stores before any lease can issue a commit time.
+    std::atomic<std::uint64_t> archive_time_floor_ms_{0U};
     // Staging directory names of running restores and migration creates, which
     // RECOVER TABLE leaves alone; changed under operations_mutex_.
     std::set<std::string, std::less<>> active_staging_;

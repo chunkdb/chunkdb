@@ -93,7 +93,12 @@ Barrier time grows with the files and directories written without sync since the
 
 With `--archive-dir` or `--archive-command`, checkpoints sync their images in every mode and keep WALs as sealed segments. The writer attempts an archive pass at startup, every `--archive-interval-ms`, and at clean shutdown. A pass samples a completed revision per table, syncs WALs, and checkpoints each chunk whose live WAL holds a change through that cut.
 
-A published seal certifies that the sealed table's WAL through its recorded revision is durable in segments listed by that record or earlier records in its chain. The time bound applies to later revisions whose commit time was taken after their revision. An in-flight conditional or expression write can have taken its time before its revision, and follower tables report a zero time bound because APPLY supplies primary commit times.
+A published seal certifies that the sealed table's WAL through its recorded revision S is durable in segments listed by that record or earlier records in its chain.
+
+A format-5 seal can certify a positive time bound B. The archive advances the table clock and checks for outstanding leases before sampling S. WAL frames above S have a commit time at or above B, including after a writer restart. The writer persists the time floor before staging the seal and checks it against the published chain and staged seals before reopening tables. A pass that finds an active lease can still seal the revision and report a zero time bound. Followers use zero because APPLY retains commit times from the primary.
+
+Feed retention removes the originals only after the archiver has synced the staging links and their directory's parent, including after a failed sync on a previous pass.
+The publisher checks each new segment's replay descriptor and required pinned image before retention may remove the feed files. A seal inventory cannot certify a staged segment whose replay base is missing or differs from its descriptor.
 
 A busy, fenced or otherwise unsealed table carries its last published position if available. A pending catalog recovery decision prevents a new seal until writer restart. Writes beyond the newest certified position and changes a dropped table made after its last seal have no archive durability guarantee.
 
@@ -113,8 +118,11 @@ The `wal_archive_bytes` statistic reports the archiver's latest complete observa
 | ALTER TABLE ... RENAME TO | Flushes the table before durably moving it. After crash recovery it has one of the two names, with the grants on that name. |
 | Offline quarantine | Syncs the saved files and record before removing the live WAL and then the image. After an interruption the chunk can be whole, without its WAL, or gone. Rerun quarantine before opening the writer. |
 | DROP TABLE | Success durably removes the table and its exact grants. After crash recovery both remain or both are gone. |
+| `chunkdb_restore --archive` with `--until-revision` or `--until-time` | The restored tables, new epochs and successor clocks are durable before the destination opens. Writer and read-only startup refuse a guarded destination. A sync error after guard removal preserves the installed generation and reports an unknown outcome. |
 
 Restore persists a successor clock in the staged copy before exposing the new epoch. Restored chunks keep their stored revisions and commit times. The immediate parent and fork revision identify the backup cut. An ordinary table that takes a name through restore, swap or rename can report a higher chunk version to invalidate earlier conditional-write tokens. Feed revisions, SCAN CHUNKS SINCE positions and lineage keep their stored values. Followers keep the primary's revisions. A failed name change can still invalidate a token, so read it again before a conditional write.
+
+Revision and time restore verify the backup, the seals' published coverage, the archive files and the chunk states at the replay boundaries. All chunks of a table transaction share one revision, so the inclusive cut keeps or omits them together. The offline tool installs the catalog manifest last and syncs the rebound files and destination names before removing the incomplete guard. It records an outstanding parent sync inside each newly created destination ancestor and completes that sync on retry. Writer startup and offline admin commands recheck the guard under the writer lock. Read-only startup checks it after reading the manifest. Before deleting an incomplete entry, a retry moves it into a private directory and rechecks its recorded native identity there. It can finish publication of an installed generation using the original backup marker and recorded identities after archive retention has pruned its seals. A sync failure after guard removal reports an unknown publication outcome and preserves that generation.
 
 ## Failures
 

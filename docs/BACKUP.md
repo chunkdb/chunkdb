@@ -79,6 +79,8 @@ Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table
 
 Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
 Take the backup after the first successful seal with archiving enabled.
+`--seal-ms` can restore existing format-3 archives using their recorded file checksums and replay boundaries. For `--until-revision`, take a fresh directory backup after the writer publishes a format-4 or newer seal.
+If the selected seal records a retained deletion floor, it must match the backup, even if the chain starts with format 3. Take a new backup after compaction advances the floor.
 The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
 Starting a new chain requires a new backup for roll-forward.
 
@@ -89,9 +91,74 @@ chunkdb_restore /backups/snapshot /var/lib/chunkdb/restored --archive /backups/a
 
 Restore rolls each sealed table forward to the revision recorded for it and prints a diagnostic for every busy, fenced or otherwise unsealed table it omits.
 Archive restore refuses a backup that skipped damaged chunks of any table it would restore.
+If a restored table's archived manifest contains secondary index definitions, the restored catalog records the index feature and the writer rebuilds the derived index files on open.
 The diagnostic gives the table's last sealed revision when known and its fence reason when present.
 Point the tools at a complete local copy if you shipped the archive with `--archive-command`.
 The archive path you specify may be a symlink; restore and verification refuse symlinks and reparse points in the archive paths they open below that root.
+
+### Incremental backup and point-in-time restore by revision
+
+An incremental backup consists of a full `BACKUP TO` directory and the sealed WAL the server archives after it. Keep the backup's anchor seal and the archive chain that follows it. The server must publish at least one seal before you take the full backup.
+
+For a local example, start a loopback writer with archiving enabled.
+
+```sh
+chunkdb_server --listen-uri chunk://127.0.0.1:4242/ --auth none --data-dir ./data --backup-dir ./backups --archive-dir ./archive
+```
+
+In another terminal, create the example table and check for the first seal.
+
+```sh
+export CHUNKDB_URI=chunk://127.0.0.1:4242/
+chunk-cli --uri "$CHUNKDB_URI" 'CREATE TABLE IF NOT EXISTS world (kind u8) CHUNK 2 x 2'
+chunk-cli --uri "$CHUNKDB_URI" 'SET BLOCK 0 0 IN world kind = 1'
+chunk-cli --uri "$CHUNKDB_URI" 'SHOW STATUS'
+```
+
+Once `archive.last_seal_ms` is nonzero, take the full backup and write another change.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" "BACKUP TO 'snapshot'"
+chunk-cli --uri "$CHUNKDB_URI" 'SET BLOCK 0 0 IN world kind = 2'
+```
+
+Use `SHOW STATUS` again and wait until `archive.tables` includes the new revision for `world`. Use that revision or an earlier one at or above the backup's cut. Use a new destination directory or an empty one.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" 'SHOW STATUS'
+chunkdb_verify --archive ./archive
+printf 'Revision to restore: '
+read -r revision
+chunkdb_restore ./backups/snapshot ./restored --archive ./archive --until-revision "$revision" --table world
+```
+
+`--until-revision` restores one table through the requested revision, inclusive. Every chunk of a transaction at that revision is included. If the number belongs to an unused revision, the result includes the earlier commits. Omit `--table` when the backup holds only one table. The first seal covering the requested revision supplies the table's name and schema, the users and the migrations ledger. Restore prints the new epoch and the exact fork revision. The new directory starts its own archive chain.
+
+An out-of-range error reports the available range for the table. If tombstone compaction advances the deletion floor, or a follower restart moves its sealed revision backwards, earlier covered cuts remain available. Take a fresh backup to restore from after that boundary.
+
+A broken chain, missing archive file or mismatched chunk base stops the restore. The server refuses an incomplete destination. After correcting the error or after an interruption, rerun the same command to recover it. If the generation was already installed and synced, a matching retry can finish publication after retention prunes the seal chain. Keep the original backup marker for that retry. If restore reports an unknown publication outcome after removing the guard, it preserves the installed files. See the [offline restore options](reference/SERVER.md#offline-restore-with-a-wal-archive).
+
+### Restore an incremental backup by commit time
+
+Use the same full backup plus archived WAL. Enable time certification as an administrator on `*`, then restart the writer with the same archive configuration.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" "ENABLE FEATURE 'wal_archive_time'"
+```
+
+Take a fresh `BACKUP TO` snapshot after the restarted writer publishes its first format-5 seal. Choose a UTC Unix timestamp in **milliseconds** at or after the backup cut. Wait until `SHOW STATUS` reports `archive.last_seal_ms` at or after the request and a `time_bound_ms` strictly greater than the request for each table you want to restore. A pass can leave a table without a time bound while requests are active.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" 'SHOW STATUS'
+chunkdb_verify --archive ./archive
+printf 'Unix milliseconds to restore: '
+read -r until_ms
+chunkdb_restore ./backups/snapshot ./restored-at-time --archive ./archive --until-time "$until_ms"
+```
+
+Restore uses the catalog names, users and migrations ledger captured at the latest seal at or before the timestamp. For each table it includes the entire WAL revision prefix through the requested time, inclusive. The first revision with a WAL commit time greater than the request ends the prefix. A later revision with an earlier timestamp still falls outside it. A transaction at the boundary is included or excluded in full. If an included frame needs a schema newer than the catalog cut, the archive must contain a seal with that exact schema by the certifying seal. Otherwise restore refuses the cut. The tool prints the new epoch and exact fork revision of each restored table.
+
+By default the command restores the whole catalog and needs coverage for every table in that catalog cut. Add `--table world` to restore only that table by its name at the cut. A follower cannot certify time coverage with its local clock. Select a primary table or use `--until-revision` for a follower. The error lists the available inclusive time ranges, which can have gaps when a table is unavailable at a catalog cut. Take a new backup after a chain change or after tombstone compaction advances a table's deletion floor. The same guarded-destination retry rules apply to timestamp restore.
 
 ## 3. Inspect a backup
 

@@ -1157,7 +1157,7 @@ void TestSecondaryIndexesRequireTheirFeature() {
 }
 
 void TestNamedFeatureRegistry() {
-    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes;
+    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes | chunkdb::kFeatureWalArchiveTime;
     std::uint32_t bits = 0U;
     for (const auto& feature : chunkdb::kFeatureRegistry) {
         assert(!feature.name.empty() && !feature.ownership.empty());
@@ -1175,6 +1175,8 @@ void TestNamedFeatureRegistry() {
     assert(archive && archive->incompat == chunkdb::kFeatureWalArchive);
     const auto* indexes = chunkdb::FindFeature("secondary_indexes");
     assert(indexes && indexes->incompat == chunkdb::kFeatureSecondaryIndexes);
+    const auto* archive_time = chunkdb::FindFeature("wal_archive_time");
+    assert(archive_time && archive_time->incompat == chunkdb::kFeatureWalArchiveTime && !archive_time->enabled_by_default);
     assert(bits == chunkdb::kKnownFeatures.incompat);
     assert(chunkdb::kDefaultFeatures.incompat == (bits & ~opt_in));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};

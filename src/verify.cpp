@@ -1566,6 +1566,7 @@ chunkdb::VerifyCounters chunkdb::VerifyWalArchive(const std::filesystem::path& s
         }
         std::map<StoreId, std::uint64_t> previous;
         std::map<std::filesystem::path, WalArchiveFile> files;
+        std::set<std::filesystem::path> legacy_files;
         std::set<std::filesystem::path> metadata;
         std::map<std::filesystem::path, std::pair<StoreId, std::uint64_t>> manifests;
         std::map<StoreId, StoreManifest> definitions;
@@ -1616,8 +1617,10 @@ chunkdb::VerifyCounters chunkdb::VerifyWalArchive(const std::filesystem::path& s
                     }
                     for (const auto& file : table.files) {
                         const auto [it, inserted] = files.try_emplace(parent / file.name, file);
-                        if (!inserted && it->second != file)
+                        if (inserted && !seal.coverage) legacy_files.insert(parent / file.name);
+                        if (!inserted && !SameWalArchiveFile(it->second, file))
                             throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
+                        if (!it->second.digest && file.digest) it->second = file;
                     }
                 }
             } catch (const std::exception& error) {
@@ -1638,7 +1641,15 @@ chunkdb::VerifyCounters chunkdb::VerifyWalArchive(const std::filesystem::path& s
                         if (entry.size != bytes.size()) throw std::runtime_error("invalid archive descriptor length");
                         input->read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                         if (!*input) throw std::runtime_error("cannot read archive descriptor");
-                        (void)ParseArchiveBaseDescriptor(bytes, dims, epoch, coord, first, kMaxChunkImageFileBytes);
+                        const auto base = ParseArchiveBaseDescriptor(bytes, dims, epoch, coord, first, kMaxChunkImageFileBytes);
+                        if (base.kind == ArchiveBaseKind::kImage && !legacy_files.contains(path)) {
+                            auto image = path;
+                            image.replace_extension(".chk");
+                            const auto listed = files.find(image);
+                            if (listed == files.end()) throw std::runtime_error("archive does not list the pinned base image: " + image.string());
+                            if (listed->second.size != base.image_length || listed->second.digest != base.image_sha256)
+                                throw std::runtime_error("pinned base image differs from its descriptor: " + image.string());
+                        }
                         break;
                     }
                 } else if (entry.name.ends_with(".wal")) {
@@ -1662,6 +1673,9 @@ chunkdb::VerifyCounters chunkdb::VerifyWalArchive(const std::filesystem::path& s
                     const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
                     const auto segment = ParseWalArchiveSegmentName(entry.name, geometry.dims());
                     if (!segment) throw std::runtime_error("archive WAL name has the wrong dimensions");
+                    if (!legacy_files.contains(path) && !files.contains(path.parent_path() /
+                            ArchiveBaseFileName(segment->coord, geometry.dims(), segment->first)))
+                        throw std::runtime_error("archive WAL does not list its replay descriptor");
                     const auto range = InspectWalStream(*input, entry.size, geometry, segment->coord, epoch, manifest.features);
                     if (range.first != segment->first || range.last != segment->last)
                         throw std::runtime_error("archive WAL range differs from its name");

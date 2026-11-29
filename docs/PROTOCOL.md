@@ -200,6 +200,11 @@ Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.
 `SET BLOCK`, `DELETE BLOCK` and `SET CHUNK` on a follower return `INVALID_ARGUMENT reason=follower` before disk admission. Promotion of an already writable table returns `INVALID_ARGUMENT reason=not_follower`. An unconfirmed publication or failure opening the durable successor returns `OUTCOME_UNKNOWN stage=table_promotion table=...`. Recover the table and inspect its role and epoch before retrying.
 Clients should refresh version tokens when the epoch changes. Resume table watches using an epoch and revision together. Rediscovery after transport loss leaves the outcome of an unanswered mutation unresolved.
 
+## WAL archive restore
+
+To roll a backup forward with `chunkdb_restore --archive`, use an anchored server-directory backup from `BACKUP TO`. `--seal-ms` accepts format-3 and newer seals. `--until-revision` needs a format-4 or newer anchor. For `--until-time`, run `ENABLE FEATURE 'wal_archive_time'`, restart the archive writer, and take the backup after a format-5 seal. `SHOW STATUS` adds an integer `time_bound_ms` to each sealed table in `archive.tables`. A positive value certifies commit times strictly below that value. Zero means the seal certified only the table revision. See [Incremental backup and point-in-time restore by revision](BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision) and [Restore an incremental backup by commit time](BACKUP.md#restore-an-incremental-backup-by-commit-time).
+The archive samples catalog names, manifests, grants and the migrations ledger under a single metadata decision boundary. To restore a time cut that includes writes from a schema newer than the selected catalog seal, the tool needs a seal with the exact applied schema at or before the certifying seal.
+
 ## Parameters
 
 A lexical scan counts `$n` tokens outside quoted literals and identifiers, independently of whether the statement parses.

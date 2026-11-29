@@ -18,7 +18,7 @@
 - [Tables](TABLES_DESIGN.md): catalog leases and directory publication.
 - [Transactions](TRANSACTIONS_DESIGN.md): snapshot history and durable decisions.
 - [Users](USERS_DESIGN.md): SCRAM, rights and metadata recovery.
-- [WAL archive](WAL_ARCHIVE.md): continuous archiving, retention, recovery to a seal and backup scope, with proposed restore by time or revision.
+- [WAL archive](WAL_ARCHIVE.md) covers continuous archiving, retention, backup scope and restore by seal, revision or commit time.
 - [Slot partitions](SLOT_PARTITIONS.md): partitioned slots, per-partition positions and consumer groups.
 - [Replication feed](REPLICATION_FEED.md): proposed sender for follower updates.
 

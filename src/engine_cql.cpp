@@ -3938,9 +3938,10 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, "staged_bytes"); Protocol::AppendInteger(reply, archive->staged_bytes);
                         Protocol::AppendBulk(reply, "tables"); Protocol::AppendArrayHeader(reply, archive->tables.size());
                         for (const auto& table : archive->tables) {
-                            Protocol::AppendMapHeader(reply, 2U);
+                            Protocol::AppendMapHeader(reply, 3U);
                             Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
                             Protocol::AppendBulk(reply, "revision"); Protocol::AppendInteger(reply, table.revision);
+                            Protocol::AppendBulk(reply, "time_bound_ms"); Protocol::AppendInteger(reply, table.time_bound_ms);
                         }
                     }
                     return reply;
