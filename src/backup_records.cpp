@@ -1025,11 +1025,13 @@ std::filesystem::path ResolveBackupTarget(const std::filesystem::path& directory
 std::filesystem::path ResolveBackupSource(const std::filesystem::path& directory, const std::filesystem::path& requested) {
     return ResolveBackupPath(directory, requested, false, nullptr);
 }
-void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
+void RequireDisjointBackupPaths(const std::filesystem::path& source, const std::filesystem::path& target) {
     if (target.empty()) throw std::invalid_argument("backup target is empty");
-    RequirePath(source); RequirePath(target);
     const auto source_path = CanonicalBackupPath(source), target_path = CanonicalBackupPath(target);
     if (Within(source_path, target_path) || Within(target_path, source_path)) throw std::invalid_argument("backup and source directories overlap");
+}
+void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
+    RequireDisjointBackupPaths(source, target);
     if (Present(target) && (!std::filesystem::is_directory(target) ||
 #ifdef _WIN32
             !WindowsBackupDirectoryEmpty(AbsoluteWindowsBackupPath(target))))
@@ -1368,7 +1370,8 @@ void ValidateBackupContents(const std::filesystem::path& root, const BackupRecor
 }
 void ValidateBackupInventory(const std::filesystem::path& root, const BackupRecord& record) { ValidateInventory(root, record, false); }
 void SyncBackupTree(const std::filesystem::path& root, const BackupCancel& cancelled) { SyncTreeImpl(root, cancelled); }
-void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase) {
+void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase,
+    BackupGuardSyncFailure failure_policy, BackupTestHook* hook) {
     SafeDirectory directory;
     directory.Open(root, false);
     const auto failpoint = [&](std::string_view suffix) {
@@ -1383,9 +1386,12 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
     directory.Remove(guard);
     Crash(crash_remove.c_str());
     try {
+        if (hook) hook->Run(BackupTestHook::Point::kAfterRestoreGuardRemoval, {}, 0U);
         if (ConsumeFailpointEnv(sync_fail.c_str())) throw std::runtime_error("injected publication completion sync failure");
         directory.Sync();
     } catch (const std::exception& completion) {
+        if (failure_policy == BackupGuardSyncFailure::kPreserve)
+            throw BackupPublicationUnknownError(std::string("publication outcome is unknown; installed restore was preserved: ") + completion.what());
         try {
             if (ConsumeFailpointEnv(reinstate_fail.c_str())) throw std::runtime_error("injected guard reinstatement failure");
             PublishSafeFile(directory, guard, {'C', 'K', 'I', 'N'});

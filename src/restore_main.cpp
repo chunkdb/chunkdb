@@ -4,6 +4,7 @@
 //   chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]
 //                   [--allow-split] <backup> <data-dir>
 //   chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>
+//   chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-revision <revision> [--table <table>]
 
 #include <charconv>
 #include <cstdint>
@@ -23,8 +24,10 @@ constexpr const char* kUsage =
     "       chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]\n"
     "                       [--allow-split] <backup> <data-dir>\n"
     "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>\n"
-    "  Without --table, restores the whole backup into an absent or empty <data-dir>.\n"
-    "  With --table, adds that table of the backup to <data-dir>, an existing data directory or a new one,\n"
+    "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-revision <revision> [--table <table>]\n"
+    "  --until-revision restores one table into a new data directory through the given revision (inclusive).\n"
+    "  Without --archive or --table, restores the whole backup into an absent or empty <data-dir>.\n"
+    "  Without --archive, --table adds a backed-up table to <data-dir>, an existing data directory or a new one,\n"
     "  as a new table named <name> (default <table>); the server must be stopped.\n"
     "  --area restores only the chunks in that range; --allow-split restores an area that splits commits\n"
     "  which also changed chunks outside it.\n";
@@ -43,6 +46,7 @@ struct Arguments {
     bool allow_split = false;
     std::string archive;
     std::optional<std::uint64_t> captured_ms;
+    std::optional<std::uint64_t> revision{};
     std::vector<std::string> positional;
 };
 
@@ -53,7 +57,10 @@ Arguments Parse(const std::vector<std::string>& args) {
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& arg = args[i];
         if ((arg == "--table" || arg == "--as") && i + 1 < args.size()) {
-            (arg == "--table" ? parsed.table : parsed.name) = args[++i];
+            auto& name = arg == "--table" ? parsed.table : parsed.name;
+            if (!name.empty() || args[i + 1U].empty() || args[i + 1U].starts_with("--"))
+                throw std::invalid_argument("invalid or repeated " + arg);
+            name = args[++i];
         } else if (arg == "--area" && !area_given) {
             area_given = true;
             std::vector<std::int64_t> first, last;
@@ -77,13 +84,15 @@ Arguments Parse(const std::vector<std::string>& args) {
         } else if (arg == "--archive" && parsed.archive.empty() && i + 1 < args.size()) {
             parsed.archive = args[++i];
             if (parsed.archive.empty()) throw std::invalid_argument("--archive needs a path");
-        } else if (arg == "--seal-ms" && !parsed.captured_ms && i + 1 < args.size()) {
-            const auto& stamp = args[++i];
+        } else if ((arg == "--seal-ms" || arg == "--until-revision") && i + 1 < args.size()) {
+            if (parsed.captured_ms || parsed.revision)
+                throw std::invalid_argument("choose exactly one archive restore point");
+            const auto& point = args[++i];
             std::uint64_t value = 0;
-            const auto [end, error] = std::from_chars(stamp.data(), stamp.data() + stamp.size(), value);
-            if (error != std::errc{} || end != stamp.data() + stamp.size() || value == 0U)
-                throw std::invalid_argument("invalid seal capture timestamp");
-            parsed.captured_ms = value;
+            const auto [end, error] = std::from_chars(point.data(), point.data() + point.size(), value);
+            if (error != std::errc{} || end != point.data() + point.size() || (arg == "--seal-ms" && value == 0U))
+                throw std::invalid_argument("invalid value for " + arg);
+            (arg == "--seal-ms" ? parsed.captured_ms : parsed.revision) = value;
         } else if (arg.starts_with("--")) {
             throw std::invalid_argument("unknown or incomplete option " + arg);
         } else {
@@ -92,10 +101,10 @@ Arguments Parse(const std::vector<std::string>& args) {
     }
     if (parsed.positional.size() != 2U) throw std::invalid_argument("give a backup and a data directory");
     const bool has_archive = !parsed.archive.empty();
-    if (has_archive != parsed.captured_ms.has_value())
-        throw std::invalid_argument("--archive and --seal-ms must be used together");
-    if (parsed.captured_ms && (!parsed.table.empty() || !parsed.name.empty() || parsed.area || parsed.allow_split))
-        throw std::invalid_argument("archive restore cannot be combined with table or area restore");
+    if (has_archive != (parsed.captured_ms.has_value() || parsed.revision.has_value()))
+        throw std::invalid_argument("--archive requires --seal-ms or --until-revision and vice versa");
+    if (has_archive && (!parsed.name.empty() || parsed.area || parsed.allow_split || (parsed.captured_ms && !parsed.table.empty())))
+        throw std::invalid_argument("only --until-revision accepts --table in an archive restore; --as, --area and --allow-split are unavailable");
     if (parsed.table.empty() && (!parsed.name.empty() || parsed.area || parsed.allow_split))
         throw std::invalid_argument("--as, --area and --allow-split need --table");
     if (parsed.name.empty()) parsed.name = parsed.table;
@@ -147,8 +156,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        if (!arguments.table.empty()) return RestoreTable(arguments);
-        if (arguments.captured_ms) {
+        if (arguments.revision) {
+            const auto restored = chunkdb::RestoreArchiveRevision(arguments.positional[0], arguments.positional[1],
+                arguments.archive, *arguments.revision, arguments.table);
+            std::cout << "restored table " << restored.name << ": epoch " << chunkdb::StoreIdHex(restored.epoch)
+                      << " at revision " << restored.revision << '\n';
+        } else if (!arguments.table.empty()) {
+            return RestoreTable(arguments);
+        } else if (arguments.captured_ms) {
             for (const auto& diagnosis : chunkdb::RestoreArchiveSeal(arguments.positional[0], arguments.positional[1],
                      arguments.archive, *arguments.captured_ms))
                 std::cerr << "chunkdb_restore: " << diagnosis << '\n';

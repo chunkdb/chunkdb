@@ -67,6 +67,7 @@ New directories enable the baseline features at creation and enable `wal_archive
 Restore records the immediate parent epoch and completed backup cut, preserving committed revision values within a new epoch.
 A parent position continues only when its required prefix survives or a proven exact-fork boundary needs no missing changes.
 Backups contain state at their cuts, without archived catch-up history.
+Archive roll-forward requires a backup anchored to a format-4 seal. The archiver can continue a format-3 chain and starts writing format 4 on its next pass. Take a new directory backup after that pass to use archive restore. A format-3-only archiver cannot continue a chain whose latest seal is format 4.
 After later crashes or restarts, absent chunks cannot prove no history was lost; requests without durable proof receive lineage-bearing resync.
 
 Table geometry is immutable and validated against its manifest.

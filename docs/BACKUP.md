@@ -79,6 +79,7 @@ Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table
 
 Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
 Take the backup after the first successful seal with archiving enabled.
+For an archive created with format-3 seals, let the upgraded writer publish a format-4 seal and take a fresh directory backup. Archive restore needs the coverage recorded starting in format 4.
 The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
 Starting a new chain requires a new backup for roll-forward.
 
@@ -92,6 +93,48 @@ Archive restore refuses a backup that skipped damaged chunks of any table it wou
 The diagnostic gives the table's last sealed revision when known and its fence reason when present.
 Point the tools at a complete local copy if you shipped the archive with `--archive-command`.
 The archive path you specify may be a symlink; restore and verification refuse symlinks and reparse points in the archive paths they open below that root.
+
+### Incremental backup and point-in-time restore by revision
+
+An incremental backup consists of a full `BACKUP TO` directory and the sealed WAL the server archives after it. Keep the backup's anchor seal and the archive chain that follows it. The server must publish at least one seal before you take the full backup.
+
+For a local example, start a loopback writer with archiving enabled.
+
+```sh
+chunkdb_server --listen-uri chunk://127.0.0.1:4242/ --auth none --data-dir ./data --backup-dir ./backups --archive-dir ./archive
+```
+
+In another terminal, create the example table and check for the first seal.
+
+```sh
+export CHUNKDB_URI=chunk://127.0.0.1:4242/
+chunk-cli --uri "$CHUNKDB_URI" 'CREATE TABLE IF NOT EXISTS world (kind u8) CHUNK 2 x 2'
+chunk-cli --uri "$CHUNKDB_URI" 'SET BLOCK 0 0 IN world kind = 1'
+chunk-cli --uri "$CHUNKDB_URI" 'SHOW STATUS'
+```
+
+Once `archive.last_seal_ms` is nonzero, take the full backup and write another change.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" "BACKUP TO 'snapshot'"
+chunk-cli --uri "$CHUNKDB_URI" 'SET BLOCK 0 0 IN world kind = 2'
+```
+
+Use `SHOW STATUS` again and wait until `archive.tables` includes the new revision for `world`. Use that revision or an earlier one at or above the backup's cut. Use a new destination directory or an empty one.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" 'SHOW STATUS'
+chunkdb_verify --archive ./archive
+printf 'Revision to restore: '
+read -r revision
+chunkdb_restore ./backups/snapshot ./restored --archive ./archive --until-revision "$revision" --table world
+```
+
+`--until-revision` restores one table through the requested revision, inclusive. Every chunk of a transaction at that revision is included. If the number belongs to an unused revision, the result includes the earlier commits. Omit `--table` when the backup holds only one table. The first seal covering the requested revision supplies the table's name and schema, the users and the migrations ledger. Restore prints the new epoch and the exact fork revision. The new directory starts its own archive chain.
+
+An out-of-range error reports the available range for the table. If tombstone compaction advances the deletion floor, or a follower restart moves its sealed revision backwards, earlier covered cuts remain available. Take a fresh backup to restore from after that boundary.
+
+A broken chain, missing archive file or mismatched chunk base stops the restore. The server refuses an incomplete destination. After correcting the error or after an interruption, rerun the same command to recover the guarded destination. If restore reports an unknown publication outcome after removing the guard, it preserves the installed files. See the [offline restore options](reference/SERVER.md#offline-restore-with-a-wal-archive).
 
 ## 3. Inspect a backup
 

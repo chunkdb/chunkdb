@@ -80,7 +80,8 @@ using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::u
     std::uint64_t total_files, std::uint64_t total_bytes)>;
 // Deterministic pin/copy boundaries, following the storage test-hook pattern.
 struct BackupTestHook {
-    enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen };
+    enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen,
+        kBeforeRestoreManifestRead, kAfterRestoreGuardRemoval };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
 };
@@ -137,6 +138,7 @@ void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const St
 void RemoveBackupSourceFiles(const std::filesystem::path& directory, const std::vector<std::filesystem::path>& names);
 [[nodiscard]] std::filesystem::path ResolveBackupTarget(const std::filesystem::path& backup_directory,
     const std::filesystem::path& requested, BackupTestHook* hook = nullptr);
+void RequireDisjointBackupPaths(const std::filesystem::path& source, const std::filesystem::path& target);
 void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target);
 // With `backup_directory`, resolved as ResolveBackupTarget resolves it, the
 // target must lie under it. On Linux and macOS, it and every existing directory
@@ -180,7 +182,9 @@ void CompleteBackup(const std::filesystem::path& root, const BackupRecord& recor
     const BackupCancel& cancelled = {});
 // Internal publication helpers shared by backup creation and restore.
 void SyncBackupTree(const std::filesystem::path& root, const BackupCancel& cancelled = {});
-void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase);
+enum class BackupGuardSyncFailure { kReinstate, kPreserve };
+void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase,
+    BackupGuardSyncFailure failure_policy = BackupGuardSyncFailure::kReinstate, BackupTestHook* hook = nullptr);
 // A directory is a BACKUP TO result; a regular file is a BACKUP STREAM container.
 void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::path& target);
 // Offline extraction helper; the caller already checked the destination.
@@ -195,6 +199,11 @@ struct TableRestoreResult;
 // Restores the sealed tables and returns diagnostics for the unavailable ones.
 [[nodiscard]] std::vector<std::string> RestoreArchiveSeal(const std::filesystem::path& backup,
     const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t captured_ms);
+// Restores one backed-up table through this inclusive revision into a new catalog.
+// An empty table name selects the sole table in the backup.
+[[nodiscard]] BackupTableCut RestoreArchiveRevision(const std::filesystem::path& backup,
+    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t revision,
+    std::string_view table = {}, BackupTestHook* hook = nullptr);
 
 // The completed backup a RESTORE TABLE statement names, resolved under the
 // configured --backup-dir with the BACKUP TO path rules.

@@ -95,8 +95,23 @@ While RESTORE TABLE copies the backup, SHOW CONNECTIONS shows its `progress`: `f
 `progress` is null while the restore checks the backup before the copy and once the statement completes, also after a failure.
 
 When both revision bookkeeping records are missing, a writer refuses directories with chunk artifacts, a capped startup inventory, or an unavailable inventory.
-Restore a consistent backup or reinitialize the whole store; a refused writer does not publish replacement revision records.
-Read-only inspection remains available with an unknown completed revision; see [Durability](../DURABILITY_CONTRACT.md#failures).
+Restore a consistent backup or reinitialize the whole store. A refused writer does not publish replacement revision records.
+Read-only inspection remains available with an unknown completed revision. See [Durability](../DURABILITY_CONTRACT.md#failures).
+
+## Offline restore with a WAL archive
+
+```text
+chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>
+chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-revision <revision> [--table <table>]
+```
+
+Use a `BACKUP TO` directory that recorded a format-4 archive anchor, the local archive path and a separate destination. Choose one restore point.
+
+- `--seal-ms` takes the capture time in the seal filename, in Unix milliseconds, and restores each table sealed in that record.
+- `--until-revision` takes an unsigned decimal table revision. It restores one table up to and including that revision. The available range starts at the backup cut and ends at the last compatible sealed revision before any increase in the retained deletion floor or regression of a follower's sealed revision.
+- `--table` selects the table by its name in the backup and is required with `--until-revision` when the backup has more than one table. The first seal covering the requested revision determines the restored name.
+
+Archive restore refuses `--as`, `--area` and `--allow-split`. For the backup, verification and retry commands, see [Incremental backup and point-in-time restore by revision](../BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision).
 
 RELOAD TLS replaces the certificate for new connections only; open connections keep their session.
 Replace the certificate and key files first, then run it; SIGHUP does the same on Linux and macOS.

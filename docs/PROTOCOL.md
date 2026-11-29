@@ -127,6 +127,7 @@ Admission and preparation failures use an ordinary error reply.
 A success starts with `+BACKUP STREAM\r\n`. One or more nonempty bulk frames follow, each encoded as `$<decimal length>\r\n<payload>\r\n` with at most 65408 payload bytes.
 The sequence ends with an empty bulk frame, `$0\r\n\r\n`. The nonempty payloads concatenate in order to form one [backup stream file](STORAGE_FORMAT.md#backup-stream-file).
 The client must receive the terminator and validate the container before treating it as complete. Once it receives the terminator it may send the next request.
+To roll a backup forward with `chunkdb_restore --archive`, take a server-directory backup with `BACKUP TO` after the first successful format-4 archive seal. See [Incremental backup and point-in-time restore by revision](BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision).
 
 The statement timeout includes preparation and transfer up to admission of the terminal frame. CANCEL and statement timeout after the start line close the connection without a terminator. KILL, peer close and unexpected input can also stop the stream. A stalled transfer closes at the output progress deadline even after the terminal frame is admitted.
 Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.

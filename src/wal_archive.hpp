@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/wal_archive.hpp"
+#include "crypto.hpp"
 
 namespace chunkdb {
 
@@ -32,8 +34,11 @@ struct WalArchiveFile {
     std::string name;
     std::uint64_t size = 0;
     std::uint32_t crc32 = 0;
+    std::optional<crypto::Sha256Digest> digest{};
     friend bool operator==(const WalArchiveFile&, const WalArchiveFile&) = default;
 };
+// A legacy inventory refines to a digest-bearing one when their length and CRC match.
+[[nodiscard]] bool SameWalArchiveFile(const WalArchiveFile& left, const WalArchiveFile& right) noexcept;
 
 enum class WalArchiveTableState : std::uint8_t { kUnsealed = 0U, kSealed = 1U, kBusy = 2U, kFenced = 3U, kDetached = 4U };
 [[nodiscard]] std::string_view WalArchiveStateName(WalArchiveTableState state) noexcept;
@@ -55,6 +60,7 @@ struct WalArchiveTableEntry {
     std::vector<WalArchiveFile> files;
     WalArchiveTableState state = WalArchiveTableState::kUnsealed;
     std::string reason{};
+    std::uint64_t deletion_floor = 0U;
     friend bool operator==(const WalArchiveTableEntry&, const WalArchiveTableEntry&) = default;
 };
 
@@ -69,15 +75,18 @@ struct WalArchiveRecord {
     std::string ledger;
     std::vector<WalArchiveTableEntry> tables;
     StoreId chain{};
+    std::optional<crypto::Sha256Digest> coverage{};
     friend bool operator==(const WalArchiveRecord&, const WalArchiveRecord&) = default;
 };
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeWalArchiveRecord(const WalArchiveRecord& record);
+// Freeze the published coverage separately from serialization of the seal's inventory.
+void SetWalArchiveCoverage(WalArchiveRecord& record);
 [[nodiscard]] WalArchiveRecord ParseWalArchiveRecord(const std::vector<std::uint8_t>& bytes);
 [[nodiscard]] WalArchiveRecord ReadWalArchiveRecord(const std::filesystem::path& path);
 // Returns a verified, rewound file opened without following descendant links.
 [[nodiscard]] std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesystem::path& directory,
-    const WalArchiveFile& expected);
+    const WalArchiveFile& expected, crypto::Sha256Digest* observed_digest = nullptr);
 [[nodiscard]] std::vector<std::uint8_t> ReadWalArchiveMetadata(const std::filesystem::path& directory,
     const std::string& name, std::string_view prefix, std::string_view suffix, std::uint64_t limit);
 // The chain file: the data-directory id and the capture time of the last
@@ -97,6 +106,19 @@ struct WalArchiveRecord {
 [[nodiscard]] std::optional<std::uint64_t> ParseWalArchiveRecordName(std::string_view name);
 // The epoch a `table.<epoch>` name holds; std::nullopt for another name.
 [[nodiscard]] std::optional<StoreId> ParseWalArchiveTableDirName(std::string_view name);
+// Offline restore planning over one chain's seals (capture time -> predecessor).
+// Zero for `selected_ms` takes the chain through the newest listed seal.
+[[nodiscard]] std::vector<std::uint64_t> WalArchiveRestoreChain(const std::map<std::uint64_t, std::uint64_t>& seals,
+    std::uint64_t anchor_ms, std::uint64_t selected_ms = 0U);
+struct WalArchiveRevisionSeal {
+    std::uint64_t captured_ms = 0U;
+    std::uint64_t revision = 0U;
+    std::uint64_t deletion_floor = 0U;
+    bool follower = false;
+};
+// `positions` contains only sealed positions for the backed-up epoch, in chain order.
+[[nodiscard]] WalArchiveRevisionSeal SelectWalArchiveRevision(std::span<const WalArchiveRevisionSeal> positions,
+    std::string_view table, std::uint64_t backup_revision, std::uint64_t requested_revision, std::uint64_t backup_floor = 0U);
 struct WalArchiveSegmentName {
     ChunkCoord coord{};
     std::uint64_t first = 0U;

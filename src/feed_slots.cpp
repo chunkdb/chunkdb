@@ -928,6 +928,8 @@ std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
             if (names.empty()) (void)EnsureDirectoryPathExists(directory, true);
             if (std::filesystem::exists(segment.descriptor))
                 LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
+            if (std::filesystem::exists(segment.base))
+                LinkStaged(segment.base, directory / segment.base.filename());
             LinkStaged(segment.wal, directory / name);
             names.push_back(std::move(name));
         }

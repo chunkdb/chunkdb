@@ -1,0 +1,2 @@
+- Restore one table from a directory backup and its WAL archive through an inclusive revision with `chunkdb_restore --until-revision`. (#149)
+- Archive restore verifies format-4 seal coverage and chunk replay bases. Take a fresh directory backup after the first format-4 seal to roll forward with an upgraded archive. (#149)

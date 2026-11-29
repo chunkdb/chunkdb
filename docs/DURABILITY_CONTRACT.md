@@ -22,6 +22,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
 | BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
 | RESTORE TABLE, `chunkdb_restore --table` | The restored table is durable and complete under its name, or nothing is published. |
+| `chunkdb_restore --archive ... --until-revision` | The destination opens only after the restored table, its new epoch and its successor clock are durable. Until publication, both writer and read-only opens refuse the guarded destination. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
 | ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably; after a crash it has one of the two names. |
 | `chunkdb_admin quarantine` | The chunk's files and their record are synced in the quarantine entry before the WAL, then the image, leave the table; a crash leaves the chunk whole, without its WAL, or gone, and a rerun finishes. |
@@ -79,6 +80,8 @@ A failed copy or command is retried every interval; until then the files stay in
 A record is written to the data directory before it ships and becomes the chain's last only after it shipped, so a crash at any step leaves a chain without a fork, and the next start ships what is left.
 A dropped table's changes after the last pass before DROP are not archived.
 A writer start without archiving ends the chain.
+
+Revision restore verifies the backup, each format-4 seal's published coverage, the archive files and the chunk states at the replay boundaries. All chunks of a table transaction share one revision, so the inclusive cut keeps or omits them together. The offline tool syncs the rebound files and destination names before removing the incomplete guard. A retry checks the recorded native identities before removing incomplete output. It finishes publication of an already installed generation matching the requested point. A sync failure after guard removal reports an unknown publication outcome and preserves that generation.
 
 ## Failures
 

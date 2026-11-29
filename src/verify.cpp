@@ -1461,8 +1461,9 @@ chunkdb::VerifyCounters chunkdb::VerifyWalArchive(const std::filesystem::path& s
                     }
                     for (const auto& file : table.files) {
                         const auto [it, inserted] = files.try_emplace(parent / file.name, file);
-                        if (!inserted && it->second != file)
+                        if (!inserted && !SameWalArchiveFile(it->second, file))
                             throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
+                        if (!it->second.digest && file.digest) it->second = file;
                     }
                 }
             } catch (const std::exception& error) {

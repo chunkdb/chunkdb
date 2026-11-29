@@ -1,11 +1,13 @@
 #include <array>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
 #include "backup_restore_test_utils.hpp"
 #include "chunk_store_internal.hpp"
+#include "feed_test_utils.hpp"
 #include "txn_test_utils.hpp"
 
 namespace {
@@ -185,6 +187,142 @@ void RestoreTool(const std::string& executable) {
     assert(Child(tool.string(), {fixture.backup.string(), refused.string()}) == 1);
     assert(!std::filesystem::exists(refused));
 }
+
+void RestoreRevisionTool(const std::string& executable) {
+    auto tool = std::filesystem::absolute(executable).parent_path() / "chunkdb_restore";
+#ifdef _WIN32
+    tool += ".exe";
+#endif
+    test::ScopedTempDir temporary("chunkdb-restore-revision-crash");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto backup = root / "backup", archive = root / "archive";
+    auto config = feed_test::Config(root / "source");
+    config.wal_archive.directory = archive;
+    config.wal_archive.interval = std::chrono::hours(24);
+    std::uint64_t revision = 0U;
+    {
+        TableCatalog catalog(config);
+        const auto table = feed_test::CreateDefault(catalog);
+        table->Acquire()->store().SetBlockBits(0, 0, feed_test::Bits(1U));
+        catalog.RunArchivePass();
+        (void)catalog.BackupTo(backup, {});
+        {
+            const auto lease = table->Acquire();
+            lease->store().SetBlockBits(0, 0, feed_test::Bits(2U));
+            revision = lease->store().GetChunkVersion(0, 0);
+        }
+        catalog.RunArchivePass();
+    }
+    const auto arguments = [&](const std::filesystem::path& target) {
+        return std::vector<std::string>{backup.string(), target.string(), "--archive", archive.string(), "--until-revision",
+            std::to_string(revision), "--table", "default"};
+    };
+    const auto invalid = root / "invalid";
+    auto conflicting = arguments(invalid);
+    conflicting.insert(conflicting.end(), {"--seal-ms", "1"});
+    assert(Child(tool.string(), conflicting) == 2);
+    assert(Child(tool.string(), {backup.string(), invalid.string(), "--until-revision", "0"}) == 2);
+    assert(!std::filesystem::exists(invalid));
+
+    const auto check_and_retry = [&](const auto& target) {
+        assert(std::filesystem::exists(target / kRestoreIncompleteName));
+        RefusesOpen(target);
+        assert(Child(tool.string(), arguments(target)) == 0);
+        assert(!std::filesystem::exists(target / kRestoreIncompleteName));
+        assert(Verify(target).errors == 0U);
+        TableCatalog restored(feed_test::Config(target));
+        assert(restored.Require("default")->Acquire()->store().GetBlockBits(0, 0) == feed_test::Bits(2U));
+    };
+    for (const auto* point : {"CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE",
+             "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_FORK_CLOCK_ONCE", "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_INSTALL_ENTRY_ONCE",
+             "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE"}) {
+        const auto target = root / "retry";
+        {
+            txn_test::ScopedEnv crash(point, "1");
+            assert(Child(tool.string(), arguments(target)) == 86);
+        }
+        check_and_retry(target);
+        assert(Child(tool.string(), arguments(target)) == 1); // A completed directory is never replaced.
+        std::filesystem::remove_all(target);
+    }
+    const auto resync = root / "publication-unknown";
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_RESTORE_COMPLETE_SYNC_FAIL_ONCE", "1");
+        assert(Child(tool.string(), arguments(resync)) == 3);
+    }
+    assert(!std::filesystem::exists(resync / kRestoreIncompleteName));
+    assert(Verify(resync).errors == 0U);
+    assert(Child(tool.string(), arguments(resync)) == 1);
+
+    struct Callback final : BackupTestHook {
+        Callback(Point expected, std::function<void()> fn) : expected(expected), fn(std::move(fn)) {}
+        Point expected;
+        std::function<void()> fn;
+        void Run(Point point, std::string_view, std::uint64_t) override { if (point == expected) fn(); }
+    };
+    const auto exposed = root / "opened-at-publication";
+    std::unique_ptr<TableCatalog> reader;
+    Callback open_reader(BackupTestHook::Point::kAfterRestoreGuardRemoval, [&] {
+        auto read_only = feed_test::Config(exposed);
+        read_only.access_mode = AccessMode::kReadOnly;
+        reader = std::make_unique<TableCatalog>(read_only);
+        assert(reader->Require("default")->Acquire()->store().GetBlockBits(0, 0) == feed_test::Bits(2U));
+    });
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_RESTORE_COMPLETE_SYNC_FAIL_ONCE", "1");
+        Throws<BackupPublicationUnknownError>([&] { (void)RestoreArchiveRevision(backup, exposed, archive, revision, {}, &open_reader); });
+    }
+    assert(reader && !std::filesystem::exists(exposed / kRestoreIncompleteName));
+    const auto identity = ReadDataDirManifest(exposed)->data_dir_id;
+    assert(Child(tool.string(), arguments(exposed)) == 1);
+    assert(ReadDataDirManifest(exposed)->data_dir_id == identity);
+    assert(reader->Require("default")->Acquire()->store().GetBlockBits(0, 0) == feed_test::Bits(2U));
+
+    const auto backup_manifest = DataDirManifestPath(backup);
+    const auto saved = LoadFile(backup_manifest);
+    const auto rotated = root / "rotated-backup";
+    Callback rotate(BackupTestHook::Point::kBeforeRestoreManifestRead, [&] { assert(std::filesystem::remove(backup_manifest)); });
+    std::string error;
+    try { (void)RestoreArchiveRevision(backup, rotated, archive, revision, {}, &rotate); }
+    catch (const std::runtime_error& failure) { error = failure.what(); }
+    assert(error.find("backup data-directory manifest disappeared") != std::string::npos);
+    Save(backup_manifest, saved);
+    check_and_retry(rotated);
+
+    for (const bool installed : {false, true}) {
+        const auto target = root / (installed ? "foreign-installed" : "foreign-staging");
+        {
+            txn_test::ScopedEnv crash(installed ? "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_INSTALL_ENTRY_ONCE" :
+                "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE", "1");
+            assert(Child(tool.string(), arguments(target)) == 86);
+        }
+        std::filesystem::path replaced;
+        for (const auto& entry : std::filesystem::directory_iterator(target)) {
+            const auto name = entry.path().filename().string();
+            if (name == kRestoreIncompleteName || name == kProcessLockDirName) continue;
+            if (installed == name.starts_with(".chunkdb.restore.")) continue;
+            replaced = entry.path();
+            break;
+        }
+        assert(!replaced.empty());
+        const auto held = root / (installed ? "held-installed" : "held-staging");
+        std::filesystem::rename(replaced, held);
+        Save(replaced / "sentinel", {7U});
+        assert(Child(tool.string(), arguments(target)) == 1);
+        assert(LoadFile(replaced / "sentinel") == Bytes{7U});
+        RefusesOpen(target);
+        std::filesystem::remove_all(replaced);
+        std::filesystem::rename(held, replaced);
+        check_and_retry(target);
+    }
+
+    const auto ordinary = root / "ordinary-incomplete";
+    Save(ordinary / kRestoreIncompleteName, {'C', 'K', 'R', 'I'});
+    Save(ordinary / "sentinel", {7U});
+    assert(Child(tool.string(), arguments(ordinary)) == 1);
+    assert(LoadFile(ordinary / "sentinel") == Bytes{7U});
+}
+
 void LostPostForkMutation(const std::string& executable) {
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) {
         Fixture fixture(mode); const auto target = fixture.root / "lost-post-fork";
@@ -218,6 +356,7 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--backup-child") {
         auto record = ReadBackupRecord(argv[2]); txn_test::ScopedEnv point(argv[3], "1"); CompleteBackup(argv[2], record); return 3;
     }
-    RestoreCrashes(argv[0]); RestoreIndexCrashes(argv[0]); BackupCrashes(argv[0]); RestoreTool(argv[0]); LostPostForkMutation(argv[0]);
-    std::cout << "34 backup/restore crash cases and 6 restore tool cases passed\n";
+    RestoreCrashes(argv[0]); RestoreIndexCrashes(argv[0]); BackupCrashes(argv[0]); RestoreTool(argv[0]);
+    RestoreRevisionTool(argv[0]); LostPostForkMutation(argv[0]);
+    std::cout << "backup/restore crash and tool cases passed\n";
 }

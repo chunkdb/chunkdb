@@ -74,6 +74,7 @@ Entries in `tables/` with invalid names are ignored; a table directory with a va
 Creation prepares a complete table under `.chunkdb.staging/`, publishes it by a rename that cannot replace an existing table, then syncs both parents.
 RESTORE TABLE builds its table the same way: it copies the backed-up table under `.chunkdb.staging/`, rebinds it to a new epoch and syncs it before that rename.
 `chunkdb_restore --table` does the same offline; with `--area` it first removes from the copy the images, WALs and coordinate-index records of chunks outside the area, rewriting each changed log and the inventory with synced atomic replacement.
+During `--until-revision`, the destination's `.chunkdb.restore.incomplete` starts with the ASCII string `chunkdb archive revision restore` and a newline. It then contains a phase byte (0 for staging, 1 for fully installed), zero or more entries, and a little-endian CRC32 over the preceding bytes. Each entry has a name length `u8`, the top-level name bytes, a native volume or device `u64`, and a 16-byte native file identity. POSIX stores the inode as a little-endian `u64` followed by eight zero bytes. The guard is removed when publication completes.
 SWAP TABLES syncs both tables' WALs, closes them, and marks their slots to resync.
 Linux and macOS exchange the directories atomically and sync `tables/`. Windows uses the [swap guard](#swap-guard).
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
@@ -680,7 +681,7 @@ Live-history readers capture completed byte boundaries and read only the prefix 
 ## WAL archive
 
 With `--archive-dir` or `--archive-command`, `data_dir/.chunkdb.archive/` holds the files waiting to be shipped, the chain file and the last published catalog snapshot; see the [design](design/WAL_ARCHIVE.md).
-Each pass hard-links every sealed segment of `.chunkdb.feed/` and its `.base` descriptor into `table.<epoch hex32>/` and syncs it before slot retention may remove the `.chunkdb.feed/` names.
+Each pass hard-links every sealed segment of `.chunkdb.feed/`, its `.base` descriptor and its pinned `.chk` image when present into `table.<epoch hex32>/`. It syncs the links before slot retention may remove the `.chunkdb.feed/` names.
 A changed table manifest is staged there as `table.<schema version>.<SHA-256>.manifest`; a changed users file and migrations ledger are staged in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits.
 Archive files keep the same relative names and are written once: `--archive-dir` copies to `.<name>.copy`, syncs it, renames it without replacing and syncs the directory.
 An existing file counts as shipped after a byte-for-byte comparison and a sync of the file and its directory.
@@ -692,14 +693,14 @@ A start also removes staged entries it does not recognize and names starting wit
 
 A seal record:
 
-1. `CKAS`, format `3:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
+1. `CKAS`, format `4:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
 2. Users file name and ledger file name, each length `u8` and name, empty when absent; table count `u32`.
-3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`.
-4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`.
-5. CRC32 over all preceding bytes.
+3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`, the file entries, then the retained deletion floor `u64`. A newly sealed table records its current floor. Other entries write zero.
+4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`, then SHA-256 of the whole file (32 bytes).
+5. The publisher records a 32-byte SHA-256 coverage digest over the preceding bytes, followed by a CRC32 over the record including the coverage digest. The coverage digest commits each file inventory to this seal and its predecessor. A reader checks both values.
 
 A table name and a known epoch each appear at most once; after a failed rename, a second fenced name for the same epoch carries no epoch, position or file list.
-Metadata names use their exact writer spelling and bind to the file bytes by SHA-256; a table inventory accepts only canonical WAL segment names, base descriptor names and content-named table manifests.
+Metadata names use their exact writer spelling and bind to the file bytes by SHA-256. A table inventory accepts canonical WAL segment names, base descriptor names, pinned image names (`C_<coordinates>.<first>.chk`) and content-named table manifests. An image base of a segment used for restore must match its descriptor's identity, length and SHA-256.
 The fence reason is present only for fenced tables and may not contain NUL, CR or LF; an unknown epoch is all zero and is allowed only for a fenced name with no manifest or files.
 A missing manifest has schema version zero and no position; a sealed table always has a position, while an unsealed, busy or fenced table may carry its last published position and the manifest for that position.
 A sealed table's revision S means every frame at or below it is in a segment listed by this record or an earlier one of its chain; retention can also re-list an older segment in a later record, and the time bound was issued before S was sampled.
@@ -708,12 +709,12 @@ A follower's time bound is zero because its WAL frames carry commit times from t
 `session` binds the chain ID (16 bytes) to the ASCII `destination.<SHA-256>` name of the canonical destination path or exact shell command with its mode, followed by the number of destination parent directory syncs as `u32` and a CRC32 over the preceding bytes.
 `retention` is a local CKBP version 1 record whose paths name seals and segments or descriptors awaiting removal in the bound destination, with no tables and zero lengths and checksums.
 Directory incompatibility bit `0x800` (`wal_archive`) is enabled by starting with archiving and remains set when the current chain ends.
-`last` is a local seal record with the file lists and detached entries omitted; startup uses it to carry forward published manifests and positions even with a command destination.
+`last` is a local format-3 seal record with the file lists and detached entries omitted. Format 3 omits file digests, deletion floors and the seal coverage digest. Readers accept existing format-3 records for archive inspection and continuation of the writer's chain. Archive restore requires format 4 from the backup anchor through the chosen seal. Revision selection also checks the subsequent seal records of that chain. Take a fresh directory backup after the writer publishes its first format-4 seal to use archive restore.
 
 Retention takes k, the newest record captured before now minus `--archive-retention-ms`, and considers older records oldest first.
-If an older segment still needs protection for an unavailable table or an epoch present only in the newest catalog, the new record re-lists its segment and descriptor before the older record can be pruned.
+If an older segment still needs protection for an unavailable table or an epoch present only in the newest catalog, the new record re-lists its segment, descriptor and pinned image when listed before the older record can be pruned.
 For a table sealed both at k and now, an older record containing a segment above k's seal point still holds the pruning boundary.
-Retention durably removes pruned records before removing segments and descriptors listed by no kept record; manifests, users and ledger files stay.
+Retention durably removes pruned records before removing segments, descriptors and pinned images listed by no kept record. Manifests, users and ledger files stay.
 
 ## Users
 
