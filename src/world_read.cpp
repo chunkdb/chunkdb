@@ -146,14 +146,15 @@ bool ChunkStore::ReadPopulatedChunkStateNoCache(
                 TouchChunk(loaded);
                 return finish_snapshot_read();
             }
-            auto lock = LockStatementChunkShared(loaded->mutex);
-            if (!include_cached(*loaded)) {
-                return false;
+            {
+                auto lock = LockStatementChunkShared(loaded->mutex);
+                if (!include_cached(*loaded)) {
+                    return false;
+                }
+                if (out != nullptr) copy_cached(*loaded, out);
             }
-            if (out != nullptr) {
-                copy_cached(*loaded, out);
-                TouchChunk(loaded);
-            }
+            // The reference still pins the instance against eviction.
+            if (out != nullptr) TouchChunk(loaded);
             return true;
         }
 

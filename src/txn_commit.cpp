@@ -247,26 +247,7 @@ std::optional<std::vector<ColumnValue>> ChunkStore::GetBlockAt(
     const ChunkCoord chunk_coord = geometry_.BlockToChunk(block_x, block_y);
     const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
     const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
-    const auto decode = [&](std::span<const std::uint8_t> payload,
-                            std::span<const std::uint8_t> presence,
-                            const ChunkVars& vars) -> std::optional<std::vector<ColumnValue>> {
-        if (!BlockPresent(presence, block_index)) {
-            return std::nullopt;
-        }
-        return DecodeBlockColumns(geometry_.layout(), payload, vars, block_index);
-    };
-
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    std::optional<std::vector<ColumnValue>> values;
-    {
-        auto lock = LockStatementChunkShared(regular_chunk->mutex);
-        values = decode(regular_chunk->payload, regular_chunk->presence_bitmap, regular_chunk->vars);
-    }
-    (void)txn_history_->VisitAt(snapshot, chunk_coord, [&](const TxnKeptState& kept) {
-        const auto state = kept.View();
-        values = decode(state.payload, state.presence_bitmap, state.vars);
-    });
-    return values;
+    return ReadBlockAtAddress(chunk_coord, block_index, false, &snapshot).values;
 }
 
 BlockReadMetadata ChunkStore::GetBlockWithVersionAt(
@@ -275,16 +256,7 @@ BlockReadMetadata ChunkStore::GetBlockWithVersionAt(
     const auto coord = geometry_.BlockToChunk(block_x, block_y);
     const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
     const auto index = geometry_.LocalBlockIndex(local_x, local_y);
-    BlockReadMetadata result;
-    const auto capture = [&](const auto& chunk) {
-        result.version = chunk.written ? std::optional<std::uint64_t>(ReportedVersion(chunk.version)) : std::nullopt;
-        result.values = BlockPresent(chunk.presence_bitmap, index) ?
-            std::optional(DecodeBlockColumns(geometry_.layout(), chunk.payload, chunk.vars, index)) : std::nullopt;
-    };
-    const auto chunk = GetOrLoadRegularChunk(coord);
-    { auto lock = LockStatementChunkShared(chunk->mutex); capture(*chunk); }
-    (void)txn_history_->VisitAt(snapshot, coord, [&](const TxnKeptState& kept) { capture(kept.View()); });
-    return result;
+    return ReadBlockAtAddress(coord, index, true, &snapshot);
 }
 
 bool ChunkStore::ChunkChangedSince(const TxnSnapshot& snapshot, std::int64_t chunk_x, std::int64_t chunk_y) {

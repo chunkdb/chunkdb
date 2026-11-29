@@ -2183,8 +2183,8 @@ class ChunkStore {
         std::optional<std::uint64_t> expected_version);
     [[nodiscard]] ChunkMutationResult SetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
         const std::vector<ColumnAssignment>& values, std::optional<std::uint64_t> expected_version);
-    [[nodiscard]] std::optional<std::vector<ColumnValue>> GetBlockAtAddress(const ChunkCoord& coord, std::size_t index);
-    [[nodiscard]] BlockReadMetadata GetBlockWithVersionAtAddress(const ChunkCoord& coord, std::size_t index);
+    [[nodiscard]] BlockReadMetadata ReadBlockAtAddress(const ChunkCoord& coord, std::size_t index,
+        bool with_version, const TxnSnapshot* snapshot = nullptr);
     // With `coord`, the table has checks: the block must pass them, and a
     // block that fails leaves `state` as it was.
     void SetBlockInStateAtIndex(ChunkState& state, std::size_t index, const std::vector<ColumnAssignment>& values,

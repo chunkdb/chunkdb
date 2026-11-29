@@ -766,7 +766,7 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
     if (connection.session.reply_not_before != std::chrono::steady_clock::time_point{} &&
         clock() < connection.session.reply_not_before) return true;
     if (connection.response_offset == connection.response.size() && connection.reply_continuation) {
-        connection.response = connection.reply_continuation->Next(65536U);
+        connection.reply_continuation->NextInto(connection.response, 65536U);
         connection.response_offset = 0U;
         if (connection.reply_continuation->done()) connection.reply_continuation.reset();
     }

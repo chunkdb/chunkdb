@@ -21,6 +21,7 @@
 
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/protocol.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
@@ -427,6 +428,19 @@ void TestBitStringTable() {
     ExpectError(f.Run("DELETE BLOCK 5 5 FROM plain IF VERSION " + std::to_string(version + 1)), "VERSION_MISMATCH");
     (void)VersionOf(f.Run("DELETE BLOCK 5 5 FROM plain IF VERSION " + std::to_string(version)));
     ExpectReply(f.Run("GET BLOCK 5 5 FROM plain"), "_\r\n");
+}
+
+void TestPackedBlockReadValues() {
+    Fixture f;
+    ExpectReply(f.Run("CREATE TABLE packed (aligned u8 DEFAULT 0, small bits(3) NULL, wide bits(65) NULL) CHUNK 2 x 2"),
+        "+OK\r\n");
+    const std::string wide = "1" + std::string(63U, '0') + "1";
+    (void)VersionOf(f.Run("SET BLOCK 1 1 IN packed aligned=200, small=b'101', wide=b'" + wide + "'"));
+    const std::string wide_bytes = "\x01" + std::string(7U, '\0') + "\x01";
+    const auto small = chunkdb::Protocol::Bulk("\x05");
+    const auto bulk = chunkdb::Protocol::Bulk(wide_bytes);
+    ExpectReply(f.Run("GET BLOCK 1 1 FROM packed"), "*3\r\n:200\r\n" + small + bulk);
+    ExpectReply(f.Run("GET BLOCK 1 1 FROM packed COLUMNS wide, small"), "*2\r\n" + bulk + small);
 }
 
 void TestPlanParameters() {
@@ -1329,6 +1343,7 @@ int main(int argc, char** argv) {
     TestParameters();
     TestErrors();
     TestBitStringTable();
+    TestPackedBlockReadValues();
     TestPlanParameters();
     TestPlanParametersBoundsTheirTotal();
     TestDistinctLargeMaximumParameters();
