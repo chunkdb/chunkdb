@@ -507,6 +507,8 @@ if(CHUNKDB_BUILD_TESTS)
         wal_prefix
         wal_stream_replay
         world_coordinates_3d
+        commit_group_wal
+        commit_group_wal_discovery
     )
         add_executable(chunkdb_${format}_test tests/${format}_tests.cpp)
         target_link_libraries(chunkdb_${format}_test PRIVATE chunkdb_core)
@@ -521,12 +523,15 @@ if(CHUNKDB_BUILD_TESTS)
         target_link_options(chunkdb_commit_group_journal_test PRIVATE -static-libstdc++ -static-libgcc)
         target_link_options(chunkdb_commit_owner_bootstrap_test PRIVATE -static-libstdc++ -static-libgcc)
         target_link_options(chunkdb_commit_owner_value_format_test PRIVATE -static-libstdc++ -static-libgcc)
+        target_link_options(chunkdb_commit_group_wal_test PRIVATE -static-libstdc++ -static-libgcc)
     endif()
     # The crash children of the owner artifacts and the coordinator run in the crash label.
     chunkdb_add_crash_test(commit_owner_artifact_io_crash chunkdb_commit_owner_artifact_io_test --case crash)
     set_tests_properties(commit_owner_artifact_io_crash PROPERTIES TIMEOUT 300)
     chunkdb_add_crash_test(commit_group_coordinator_crash chunkdb_commit_group_coordinator_test --case crash)
     set_tests_properties(commit_group_coordinator_crash PROPERTIES TIMEOUT 300)
+    chunkdb_add_crash_test(commit_group_journal_append_crash chunkdb_commit_owner_artifact_io_test --case journal-append-crash)
+    set_tests_properties(commit_group_journal_append_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_area_paging_test tests/area_paging_tests.cpp)
     target_link_libraries(chunkdb_area_paging_test PRIVATE chunkdb_core)
@@ -1526,6 +1531,8 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_world_coordinates_3d_test
         chunkdb_world_ops_regression_test
         chunkdb_world_ops_test
+        chunkdb_commit_group_wal_test
+        chunkdb_commit_group_wal_discovery_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test)

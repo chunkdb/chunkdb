@@ -108,6 +108,7 @@ The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE 
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
 The `area_scale` feature permits GET AREA SCALE and its downsampled forms.
 The `read_only_transactions` feature permits BEGIN READ ONLY and SCAN CHUNKS inside it.
+The on-disk `commit_groups` bit records a storage owner in the INACTIVE state. Clients use the existing [single-table transaction commands](reference/TRANSACTION_STATEMENTS.md).
 The `watch_catalog` feature permits WATCH CATALOG and its `catalog` events.
 The `slot_areas` feature permits several areas in CREATE SLOT and adds `areas` to the SHOW SLOTS filters.
 The `scan_area` feature permits SCAN CHUNKS with AREA or AREA AROUND.
