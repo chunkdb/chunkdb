@@ -1,6 +1,7 @@
 #include "server_idle.hpp"
 
 #include "chunkdb/logging.hpp"
+#include "cql_lexer.hpp"
 #include "proxy_protocol.hpp"
 #include "server_deadlines.hpp"
 #include "server_feed.hpp"
@@ -30,15 +31,11 @@ bool DelayedLoginReply(const ServerConnection& connection) {
         connection.session.reply_not_before != std::chrono::steady_clock::time_point{};
 }
 bool ControlRequest(std::string_view line) {
-    const auto first = line.find_first_not_of(" \t\r\n");
-    if (first == std::string_view::npos) return false;
-    const auto end = line.find_first_of(" \t\r\n", first);
-    const auto verb = line.substr(first, end - first);
+    const auto verb = cql::lexer::TakeRequestWord(line);
     return Protocol::CommandEquals(verb, "HELLO") || Protocol::CommandEquals(verb, "AUTH") ||
         Protocol::CommandEquals(verb, "CANCEL") || Protocol::CommandEquals(verb, "KILL") ||
         (Protocol::CommandEquals(verb, "SHOW") &&
-         line.find_first_not_of(" \t", end) != std::string_view::npos &&
-         Protocol::CommandEquals(line.substr(line.find_first_not_of(" \t", end), 11U), "CONNECTIONS"));
+         Protocol::CommandEquals(cql::lexer::TakeRequestWord(line), "CONNECTIONS"));
 }
 }
 
@@ -149,9 +146,14 @@ bool IdleIo::RejectProtocol(ServerConnection& connection, const std::exception& 
     }
     server_.engine_->metrics()->CountMalformedRequest();
     LogMessage(LogLevel::kWarn, LogComponent::kServer, "bad request disconnect", {{"reason", error.what()}});
-    connection.session.close_after_reply = true;
-    Reply(connection, Protocol::Error("PROTOCOL", error.what()));
+    ReplyTerminalInputError(connection, Protocol::Error("PROTOCOL", error.what()));
     return true;
+}
+
+void IdleIo::ReplyTerminalInputError(ServerConnection& connection, std::string response) {
+    connection.session.close_after_reply = true;
+    server_.engine_->AuditRejectedLogin(connection.session, connection.request_line, response);
+    Reply(connection, std::move(response));
 }
 
 bool IdleIo::Initialize(ServerConnection& connection) {
@@ -426,8 +428,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
         while (!complete && login && connection.frames->kept_bytes() > connection.payload_credit_bytes) {
             if (!ChargeLoginInput(connection)) {
                 // Unread frames follow the line, so the refused request closes.
-                connection.session.close_after_reply = true;
-                Reply(connection, Protocol::Error("BUSY", "login input byte budget is full", {{"reason", "input_budget"}}));
+                ReplyTerminalInputError(connection,
+                    Protocol::Error("BUSY", "login input byte budget is full", {{"reason", "input_budget"}}));
                 return true;
             }
             complete = connection.frames->Consume(connection.pending, LineBytes(connection), charged());
@@ -437,9 +439,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
         if (connection.session.greeted && connection.frames->pieces() != pieces) RestartPieceDeadline(connection, now());
         if (!complete) return true;
         if (connection.frames->total_exceeded()) {
-            connection.session.close_after_reply = true;
             const auto total_limit = discard ? server_.config_.max_unparsed_parameter_bytes : plan.parameter_bytes_limit;
-            Reply(connection, Protocol::Error(discard ? "PROTOCOL" : "INVALID_ARGUMENT",
+            ReplyTerminalInputError(connection, Protocol::Error(discard ? "PROTOCOL" : "INVALID_ARGUMENT",
                 "the parameters of one statement take at most " + std::to_string(total_limit) + " bytes together"));
             return true;
         }
@@ -455,11 +456,10 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
     connection.session.request_admitted = true;
     connection.phase = ServerConnection::Phase::kReady;
     if (connection.control_request) {
-        const auto first = connection.request_line.find_first_not_of(" \t\r\n");
+        std::string_view line = connection.request_line;
         // SHOW CONNECTIONS is built here, one listing at a time, before its
         // encoded size is reserved.
-        const bool listing = first != std::string::npos &&
-            Protocol::CommandEquals(connection.request_line.substr(first, 4U), "SHOW");
+        const bool listing = Protocol::CommandEquals(cql::lexer::TakeRequestWord(line), "SHOW");
         auto response = connection.payload.plan == CommandEngine::PayloadPlan::kDiscard ?
             server_.engine_->RejectPayload(connection.session, connection.request_line, connection.payload.reject_response) :
             !connection.payload_rejection.empty() ? server_.engine_->RejectPayload(connection.session,
@@ -498,10 +498,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
         {
             std::lock_guard lock(connection.record->mutex);
             connection.record->state = worker ? "running" : "queued";
-            const auto first = connection.request_line.find_first_not_of(" \t\r\n");
-            connection.record->verb = first == std::string::npos ? std::string{} :
-                connection.request_line.substr(first, std::min<std::size_t>(32U,
-                    connection.request_line.find_first_of(" \t\r\n", first) - first));
+            std::string_view line = connection.request_line;
+            connection.record->verb = cql::lexer::TakeRequestWord(line).substr(0, 32U);
             connection.record->statement = std::move(control);
             if (worker) connection.started_statement = connection.record->statement;
             if (connection.record->killed.load()) killed_statement = connection.record->statement;

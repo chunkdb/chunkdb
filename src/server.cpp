@@ -299,6 +299,7 @@ void ChunkServer::Run() {
         // A reader of a pipe or file learns the port of --port 0 from this line.
         FlushLog();
 
+        AcceptBackoff accept_backoff;
         while (running_.load()) {
 #ifdef _WIN32
             WSAPOLLFD poll_fd{};
@@ -339,14 +340,16 @@ void ChunkServer::Run() {
                 &client_size);
 
             if (client_socket == kInvalidSocket) {
-                if (IsSocketInterruptedError(CurrentSocketErrorCode())) {
-                    continue;
-                }
-                if (!running_.load()) {
-                    break;
+                const int code = CurrentSocketErrorCode();
+                if (!running_.load()) break;
+                if (accept_backoff.OnError(code, "server listener cannot accept")) {
+                    std::unique_lock lock(lifecycle_mutex_);
+                    if (listening_cv_.wait_until(lock, accept_backoff.until(), [this] { return stop_requested_; }))
+                        break;
                 }
                 continue;
             }
+            accept_backoff.OnAccepted();
 
 #if defined(SO_NOSIGPIPE)
             // Where send() has no MSG_NOSIGNAL (macOS), per socket.
@@ -551,6 +554,7 @@ void ChunkServer::Stop() {
             listen_socket_ = kInvalidSocket;
         }
     }
+    listening_cv_.notify_all();
     const bool was_running = StopRunning();
     RequestBackupStop();
 

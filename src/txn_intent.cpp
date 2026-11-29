@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "decimal.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
@@ -145,12 +146,13 @@ void ChunkStore::RecoverTransactionIntents(bool validate_only) {
         if (!IsTxnIntentFileName(name)) {
             throw std::runtime_error("unexpected transaction intent file " + path.string());
         }
-        std::uint64_t version = 0;
-        const auto digits = name.substr(kTxnIntentPrefix.size(), name.size() - kTxnIntentPrefix.size() - kTxnIntentSuffix.size());
-        if (!TryParseUint64(digits, &version)) {
+        const auto digits = std::string_view(name).substr(
+            kTxnIntentPrefix.size(), name.size() - kTxnIntentPrefix.size() - kTxnIntentSuffix.size());
+        const auto version = ParseDecimal<std::uint64_t>(digits);
+        if (!version) {
             throw std::runtime_error("unexpected transaction intent file " + path.string());
         }
-        intents.emplace_back(version, path);
+        intents.emplace_back(*version, path);
     }
     std::sort(intents.begin(), intents.end());
 

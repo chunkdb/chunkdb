@@ -24,6 +24,7 @@
 
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
+#include "decimal.hpp"
 #include "secondary_index.hpp"
 #include "test_utils.hpp"
 
@@ -340,6 +341,35 @@ void FlipByte(const std::filesystem::path& path, std::uint64_t at) {
 void Populate(const ChunkLayout& layout, Model& model, std::uint8_t dims) {
     for (std::int64_t x = 0; x < 30; ++x)
         for (std::int64_t y = 0; y < 10; ++y) model.Write(layout, {x, y, dims == 3U ? (x + y) % 3 - 1 : 0});
+}
+
+void MalformedRunNamesDoNotReserveGenerations() {
+    test::ScopedTempDir directory("chunkdb-secondary-index-run-names");
+    const ChunkLayout layout(Schema(), kBlocks, 1U << 20U);
+    const auto column = ColumnIndex(layout, "u");
+    Model model;
+    model.Write(layout, {0, 0, 0});
+    const auto identity = Identity(layout.schema().columns[column].id);
+    std::uint64_t generation = 0;
+    {
+        SecondaryIndex index(directory.path(), layout, column, identity);
+        (void)index.Open(model.Source());
+        generation = index.manifest_generation();
+        assert(generation != 0U);
+    }
+    const auto negative = directory.path() / "run--1";
+    const auto plus = directory.path() / ("run-+" + std::to_string(generation));
+    const auto padded = directory.path() / "run-018446744073709551615";
+    std::ofstream(negative) << "not a run";
+    std::ofstream(plus) << "not a run";
+    std::ofstream(padded) << "not a run";
+
+    SecondaryIndex reopened(directory.path(), layout, column, identity);
+    (void)reopened.Open(model.Source());
+    assert(reopened.manifest_generation() == generation);
+    assert(!std::filesystem::exists(negative) && !std::filesystem::exists(plus) &&
+           !std::filesystem::exists(padded));
+    assert(Same(Effective(reopened), Expected(layout, column, 0U, model)));
 }
 
 // Open builds, reopening recomputes only what changed, flushes stay bounded
@@ -761,9 +791,9 @@ void CrashBoundaries(const char* executable) {
             for (const auto& file : before) {
                 const auto name = file.string();
                 if (!name.starts_with("run-")) continue;
-                std::uint64_t generation = 0U;
-                assert(TryParseUint64(name.substr(4U), &generation));
-                orphan_generation = std::max(orphan_generation, generation);
+                const auto generation = ParseDecimal<std::uint64_t>(std::string_view(name).substr(4U));
+                assert(generation);
+                orphan_generation = std::max(orphan_generation, *generation);
             }
             assert(orphan_generation > previous.generation);
         }
@@ -809,8 +839,8 @@ void CrashBoundaries(const char* executable) {
         for (const auto& file : Files(root)) {
             if (file == "manifest") continue;
             const auto name = file.string();
-            std::uint64_t generation = 0U;
-            assert(name.starts_with("run-") && TryParseUint64(name.substr(4U), &generation) && generation > 0U);
+            assert(name.starts_with("run-") &&
+                   ParseDecimal<std::uint64_t>(std::string_view(name).substr(4U)).value_or(0U) > 0U);
             ++runs;
         }
         assert(runs == index.runs());
@@ -846,6 +876,7 @@ int main(int argc, char** argv) {
     KeysKeepValueOrder();
     EntriesSkipNullNanAndAbsentBlocks();
     ManifestRoundTripAndDamage();
+    MalformedRunNamesDoNotReserveGenerations();
     LayersFollowChunkState();
     RemovedEntriesFollowSnapshots();
     ReinsertedEntriesVerifyAcrossSnapshots();

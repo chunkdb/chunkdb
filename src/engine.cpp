@@ -3,12 +3,12 @@
 #include "backup.hpp"
 #include "catalog_feed.hpp"
 #include "chunk_store_internal.hpp"
+#include "decimal.hpp"
 #include "source_address.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -22,7 +22,9 @@
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
+#include "chunkdb/server_defaults.hpp"
 #include "cql.hpp"
+#include "cql_lexer.hpp"
 #include "feature_flags.hpp"
 #include "store_manifest.hpp"
 #include "scram.hpp"
@@ -49,33 +51,20 @@ constexpr std::size_t kMaxTrackedAuthFailureSources = 4096;
 // Hard bound on the user names whose failures one source tracks separately.
 constexpr std::size_t kMaxTrackedAuthFailureNamesPerSource = 8;
 
-[[nodiscard]] std::string_view ExtractCommandName(std::string_view line) noexcept {
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
-        line.remove_suffix(1);
-    }
-    std::size_t i = 0;
-    while (i < line.size() && line[i] == ' ') ++i;
-    const std::size_t start = i;
-    while (i < line.size() && line[i] != ' ') ++i;
-    return line.substr(start, i - start);
+using cql::lexer::TakeRequestWord;
+
+bool HasSupportedHelloVersion(std::string_view arguments) noexcept {
+    // Check the protocol version before parsing the rest of the line, so
+    // old clients get the protocol error even if their grammar differs.
+    static_assert(kProtocolVersion == 3);
+    return TakeRequestWord(arguments) == "3";
 }
 
-[[nodiscard]] std::vector<std::string_view> ParseVarTokens(std::string_view line) {
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
-        line.remove_suffix(1);
-    }
-    std::vector<std::string_view> tokens;
-    std::size_t i = 0;
-    while (i < line.size()) {
-        while (i < line.size() && line[i] == ' ') ++i;
-        if (i >= line.size()) break;
-        const std::size_t start = i;
-        while (i < line.size() && line[i] != ' ') ++i;
-        tokens.push_back(line.substr(start, i - start));
-    }
-    return tokens;
+bool IsAuthArgument(std::string_view arguments) noexcept {
+    while (!arguments.empty() && (arguments.back() == '\r' || arguments.back() == '\n'))
+        arguments.remove_suffix(1);
+    return TakeRequestWord(arguments) == "$1" && arguments.find_first_not_of(" \t") == std::string_view::npos;
 }
-
 
 // Case-insensitive match of a key/value key (TABLECREATE, TABLESET).
 [[nodiscard]] bool KeyIs(std::string_view actual, std::string_view key) noexcept {
@@ -96,14 +85,12 @@ constexpr std::size_t kMaxTrackedAuthFailureNamesPerSource = 8;
 
 
 [[nodiscard]] std::size_t ParsePositiveSize(std::string_view key, std::string_view value) {
-    std::uint64_t parsed = 0;
-    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed, 10);
-    if (value.empty() || result.ec != std::errc() || result.ptr != value.data() + value.size() ||
-        parsed == 0U || parsed > std::numeric_limits<std::size_t>::max()) {
+    const auto parsed = ParseDecimal<std::size_t>(value);
+    if (!parsed || *parsed == 0U) {
         throw std::invalid_argument(
             std::string(key) + " must be a positive integer, got '" + std::string(value) + "'");
     }
-    return static_cast<std::size_t>(parsed);
+    return *parsed;
 }
 
 class HelloOptionError : public std::invalid_argument {
@@ -117,19 +104,10 @@ class HelloOptionError : public std::invalid_argument {
     std::string_view reason_;
 };
 
-void ValidateHelloOptionNames(const cql::HelloRequest& request) {
-    std::set<std::string_view> names;
-    for (const auto& option : request.options) {
-        if (!names.insert(option.name).second)
-            throw HelloOptionError(option.name, "duplicate_option");
-    }
-}
-
 SessionHelloOptions ParseHelloOptions(
     const cql::HelloRequest& request,
     std::span<const std::optional<std::string>> parameters,
     std::size_t max_text_bytes) {
-    ValidateHelloOptionNames(request);
     SessionHelloOptions result;
     for (const auto& option : request.options) {
         const auto invalid = [&]() -> void {
@@ -244,6 +222,9 @@ CommandEngine::CommandEngine(
     if (config_.max_auth_failures == 0) {
         throw std::invalid_argument("max_auth_failures must be > 0");
     }
+    if (config_.txn_max_duration <= std::chrono::milliseconds::zero() || config_.txn_max_duration > kMaxTxnDuration)
+        throw std::invalid_argument("txn_max_duration must be between 1 and " +
+                                    std::to_string(kMaxTxnDuration.count()) + " ms");
     // The catalog revision is durable when the directory has catalog_revision
     // and this process changes it alone (docs/design/CATALOG_REVISION.md).
     const auto root = ReadDataDirManifest(catalog_->data_dir());
@@ -337,7 +318,8 @@ std::string CommandEngine::Execute(
     if (continuation) continuation->reset();
     if (!std::exchange(session.request_admitted, false))
         if (auto refused = AdmitUserStatement(session, line)) return std::move(*refused);
-    const auto command_name = ExtractCommandName(line);
+    auto arguments = line;
+    const auto command_name = TakeRequestWord(arguments);
     const auto started = std::chrono::steady_clock::now();
     const bool hello = Protocol::CommandEquals(command_name, "HELLO");
     // Before parsing: every line of a connection that lost its user, HELLO
@@ -351,18 +333,13 @@ std::string CommandEngine::Execute(
         // user as it is then; a HELLO leaves them unset.
         AuthAudit auth_audit;
         const bool was_greeted = session.greeted;
-        if (config_.audit != nullptr) {
-            if (hello) {
-                const auto tokens = ParseVarTokens(line);
-                if (tokens.size() == 5U && Protocol::CommandEquals(tokens[2], "USER")) audit_user = tokens[3];
-            } else if (session.pending_login != nullptr) {
-                audit_user = session.pending_login->user;
-            }
-        }
+        if (config_.audit != nullptr && !hello && session.pending_login != nullptr)
+            audit_user = session.pending_login->user;
         std::string response;
         bool count_failure = true;
         try {
-            response = hello ? HandleHello(session, line, parameters) : HandleAuth(session, line, parameters, auth_audit);
+            response = hello ? HandleHello(session, line, parameters, config_.audit ? &audit_user : nullptr)
+                             : HandleAuth(session, arguments, parameters, auth_audit);
         } catch (const cql::DuplicateHelloOptionError& e) {
             response = ErrorReply(e);
             session.pending_login.reset();
@@ -439,9 +416,12 @@ std::string CommandEngine::RejectPayload(SessionState& session, std::string_view
     // Whatever the planned rejection, a connection that lost its user gets
     // the same reply as from Execute.
     if (std::string lost = AnswerLostUser(session, line, started); !lost.empty()) return lost;
-    const auto name = ExtractCommandName(line);
-    const bool auth = Protocol::CommandEquals(name, "HELLO") || (!session.greeted && Protocol::CommandEquals(name, "AUTH"));
+    auto arguments = line;
+    const auto name = TakeRequestWord(arguments);
+    const bool hello = Protocol::CommandEquals(name, "HELLO");
+    const bool auth = hello || (!session.greeted && Protocol::CommandEquals(name, "AUTH"));
     if (!session.greeted) {
+        if (auth) AuditRejectedLogin(session, line, response);
         session.pending_login.reset();
         if (response.starts_with("-ERR PROTOCOL")) session.close_after_reply = true;
         const bool option_error = response.starts_with("-ERR INVALID_ARGUMENT reason=option_value ") ||
@@ -452,6 +432,30 @@ std::string CommandEngine::RejectPayload(SessionState& session, std::string_view
     }
     ObserveReply(auth ? MetricsRegistry::CommandClass::kAuth : MetricsRegistry::CommandClass::kOther, started, response);
     return response;
+}
+
+void CommandEngine::AuditRejectedLogin(
+    const SessionState& session, std::string_view line, const std::string& response) const {
+    if (config_.audit == nullptr || session.greeted) return;
+    auto arguments = line;
+    const auto command = TakeRequestWord(arguments);
+    if (Protocol::CommandEquals(command, "HELLO")) {
+        std::string user;
+        if (HasSupportedHelloVersion(arguments)) {
+            try {
+                (void)cql::ParseHello(line, &user);
+            } catch (const cql::ParseError&) {
+                // Keep the complete USER field if the parser reached it.
+            } catch (const cql::DuplicateHelloOptionError&) {
+                // The USER field precedes the options.
+            }
+        }
+        AuditLogin(session, user, false, false, false, response);
+    } else if (Protocol::CommandEquals(command, "AUTH")) {
+        const auto* pending = session.pending_login.get();
+        AuditLogin(session, pending ? std::string_view(pending->user) : std::string_view{},
+            pending && pending->known, pending && pending->unbound_refused, false, response);
+    }
 }
 
 std::string CommandEngine::LostWatchReply(bool user_dropped, const std::string& table) {
@@ -757,11 +761,11 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
 CommandEngine::PayloadRequest CommandEngine::PlanPayload(
     SessionState& session,
     std::string_view line) const {
-    const auto name = ExtractCommandName(line);
+    auto arguments = line;
+    const auto name = TakeRequestWord(arguments);
     if (Protocol::CommandEquals(name, "HELLO") && cql::MayHaveParameters(line)) {
         const auto count = cql::CountParameterTokens(line);
-        const auto tokens = ParseVarTokens(line);
-        if (session.greeted || tokens.size() < 2U || tokens[1] != "3")
+        if (session.greeted || !HasSupportedHelloVersion(arguments))
             return PayloadRequest{.plan = PayloadPlan::kDiscard, .reject_response = Protocol::Error("PROTOCOL",
                 session.greeted ? "HELLO was already sent on this connection" : "expected HELLO 3"),
                 .frame_count = session.greeted ? count : 0U};
@@ -771,7 +775,6 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayload(
                 "HELLO takes at most " + std::to_string(kMaxHelloParameterFrames) + " parameters"), .frame_count = 0U};
         try {
             const auto hello = cql::ParseHello(line);
-            ValidateHelloOptionNames(hello);
             PayloadRequest request{.plan = PayloadPlan::kParameters};
             request.parameter_limits.resize(hello.parameters, std::numeric_limits<std::size_t>::max());
             request.opaque_parameters.resize(hello.parameters, true);
@@ -797,8 +800,6 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayload(
             return request;
         } catch (const cql::DuplicateHelloOptionError& e) {
             return PayloadRequest{.plan = PayloadPlan::kDiscard, .reject_response = ErrorReply(e), .frame_count = count};
-        } catch (const HelloOptionError& e) {
-            return PayloadRequest{.plan = PayloadPlan::kDiscard, .reject_response = ErrorReply(e), .frame_count = count};
         } catch (const cql::ParseError& e) {
             return PayloadRequest{.plan = PayloadPlan::kDiscard,
                 .reject_response = Protocol::Error("SYNTAX", e.what()), .frame_count = count};
@@ -806,8 +807,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayload(
     }
     if (!session.greeted) {
         const auto count = cql::CountParameterTokens(line);
-        const auto tokens = ParseVarTokens(line);
-        if (Protocol::CommandEquals(name, "AUTH") && tokens.size() == 2U && tokens[1] == "$1")
+        if (Protocol::CommandEquals(name, "AUTH") && IsAuthArgument(arguments))
             return PayloadRequest{.plan = PayloadPlan::kParameters, .parameter_limits = {kMaxScramMessageBytes}};
         if (count != 0U)
             // This unauthenticated stream is closed after the error; waiting
@@ -956,17 +956,19 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
 std::string CommandEngine::HandleHello(
     SessionState& session,
     std::string_view line,
-    std::span<const std::optional<std::string>> parameters) {
-    const auto tokens = ParseVarTokens(line);
+    std::span<const std::optional<std::string>> parameters,
+    std::string* audit_user) {
     if (session.greeted) {
         return Protocol::Error("PROTOCOL", "HELLO was already sent on this connection");
     }
-    if (tokens.size() < 2 || tokens[1] != std::to_string(kProtocolVersion)) {
+    auto arguments = line;
+    (void)TakeRequestWord(arguments);
+    if (!HasSupportedHelloVersion(arguments)) {
         session.close_after_reply = true;
         return Protocol::Error("PROTOCOL", "expected HELLO 3");
     }
     session.pending_login.reset();
-    const auto hello = cql::ParseHello(line);
+    const auto hello = cql::ParseHello(line, audit_user);
     auto options = ParseHelloOptions(hello, parameters, config_.max_line_bytes);
     if (session.connection_id == 0U) session.connection_id = NewConnectionId();
     if (!hello.user) {
@@ -1016,17 +1018,16 @@ std::string CommandEngine::HandleHello(
 
 std::string CommandEngine::HandleAuth(
     SessionState& session,
-    std::string_view line,
+    std::string_view arguments,
     std::span<const std::optional<std::string>> parameters,
     AuthAudit& audit) {
-    const auto tokens = ParseVarTokens(line);
     const auto pending = std::move(session.pending_login);
     if (pending == nullptr) {
         session.close_after_reply = true;
         return Protocol::Error("PROTOCOL", "AUTH follows HELLO 3 USER <name> $1");
     }
     audit = {.known_user = pending->known, .unbound_refused = pending->unbound_refused};
-    if (tokens.size() != 2 || tokens[1] != "$1" || parameters.size() != 1U || !parameters[0].has_value()) {
+    if (!IsAuthArgument(arguments) || parameters.size() != 1U || !parameters[0].has_value()) {
         throw std::invalid_argument("AUTH is AUTH $1 with the SCRAM client-final message");
     }
     // A source banned since its HELLO does not finish logging in either.
@@ -1081,9 +1082,7 @@ std::string CommandEngine::HandleAuth(
 
 std::optional<std::string> CommandEngine::AdmitUserStatement(SessionState& session, std::string_view line) const {
     if (!session.greeted || !config_.require_auth) return std::nullopt;
-    const auto start = line.find_first_not_of(" \t\r\n");
-    const auto end = start == std::string_view::npos ? start : line.find_first_of(" \t\r\n", start);
-    const auto verb = start == std::string_view::npos ? std::string_view{} : line.substr(start, end - start);
+    const auto verb = TakeRequestWord(line);
     if (Protocol::CommandEquals(verb, "CANCEL") || Protocol::CommandEquals(verb, "KILL") ||
         Protocol::CommandEquals(verb, "ROLLBACK")) return std::nullopt;
     const auto result = config_.users->AdmitStatement(session.user_ticket);

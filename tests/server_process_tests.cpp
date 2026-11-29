@@ -3,6 +3,7 @@
 // Usage: chunkdb_server_process_test <chunkdb_server>
 
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -153,12 +155,12 @@ class ServerProcess {
     // ready line; its output goes to `log`, or to a new file beside `data_dir`.
     ServerProcess(const std::string& binary, const std::filesystem::path& data_dir,
                   const std::vector<std::string>& options = {"--auth", "none"},
-                  std::filesystem::path log = {})
+                  std::filesystem::path log = {}, rlim_t descriptor_limit = 0)
         : log_(std::move(log)) {
         static int starts = 0;
         if (log_.empty())
             log_ = data_dir.parent_path() / (data_dir.filename().string() + "-server-" + std::to_string(++starts) + ".log");
-        const bool started = Start(binary, data_dir, options);
+        const bool started = Start(binary, data_dir, options, descriptor_limit);
         assert(started && "server did not start");
     }
 
@@ -204,7 +206,7 @@ class ServerProcess {
 
   private:
     bool Start(const std::string& binary, const std::filesystem::path& data_dir,
-               const std::vector<std::string>& options) {
+               const std::vector<std::string>& options, rlim_t descriptor_limit) {
         // Emptied before the fork: a server that reuses `log_` must not show an
         // earlier server's ready line to the wait below.
         const int out = open(log_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -212,6 +214,12 @@ class ServerProcess {
         pid_ = fork();
         assert(pid_ >= 0);
         if (pid_ == 0) {
+            if (descriptor_limit != 0) {
+                rlimit limit{};
+                assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+                limit.rlim_cur = descriptor_limit;
+                assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+            }
             // A test runner may ignore SIGPIPE; the server must not rely on it.
             signal(SIGPIPE, SIG_DFL);
             const std::string dir = data_dir.string();
@@ -617,6 +625,67 @@ void TestLogAndLimitFlagsAreValidated(const std::string& binary) {
     assert(Command(server.port(), "PING") == "+PONG\r\n");
 }
 
+void TestUnsignedNumericFlags(const std::string& binary) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-process-numeric-flags");
+    const auto log = dir.path() / "server.log";
+    for (const auto& [flag, value] : std::vector<std::pair<std::string, std::string>>{
+             {"--port", "+1"}, {"--port", " 1"}, {"--port", "65536"},
+             {"--workers", "-1"}, {"--workers", "18446744073709551616"},
+             {"--max-pending-clients", "-1"}, {"--max-line-bytes", "-1"},
+             {"--txn-max-duration-ms", "-1"}, {"--txn-max-duration-ms", "9223372036854775808"},
+             {"--max-open-wal-streams", "-1"}, {"--wal-group-commit-updates", "+1"},
+             {"--maintenance-workers", "1 "}, {"--slot-sync-ms", "2147483648"},
+             {"--client-io-timeout-ms", "86400001"}, {"--idle-connection-timeout-ms", "0"}}) {
+        // --help skips startup, so a failure here has to come from flag parsing.
+        const auto error = StartupFailure(binary, log, {flag, value, "--help"});
+        assert(error.find("invalid " + flag + ":") != std::string::npos);
+        assert(error.find("(expected ") != std::string::npos);
+    }
+    const auto too_long = StartupFailure(binary, log, {"--txn-max-duration-ms", "31536000001", "--help"});
+    assert(too_long.find("invalid --txn-max-duration-ms: 31536000001 (expected 1 to 31536000000)") != std::string::npos);
+    (void)StartupFailure(binary, log, {"--txn-max-duration-ms", "31536000000", "--help"}, 0);
+}
+
+#ifdef __linux__
+void TestAcceptRecoversFromDescriptorExhaustion(const std::string& binary) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-process-accept-exhaustion");
+    const auto log = dir.path() / "server.log";
+    const auto data = dir.path() / "data";
+    {
+        ServerProcess seed(binary, data);
+        const int status = seed.Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    // Only the child is limited. Opening more than 48 clients forces accept
+    // to fail while the listening socket still has connections queued.
+    // Read-only mode keeps the writer heartbeat from borrowing descriptors.
+    ServerProcess server(binary, data, {
+        "--auth", "none", "--read-only", "--client-io-timeout-ms", "30000", "--max-handshakes-per-ip", "0",
+    }, log, 48);
+    std::vector<int> peers;
+    for (int i = 0; i < 56; ++i) {
+        const int fd = Connect(server.port());
+        assert(fd >= 0);
+        peers.push_back(fd);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto warning = std::string("server listener cannot accept error=\"errno=") + std::to_string(EMFILE);
+    while (ReadFile(log).find(warning) == std::string::npos) {
+        assert(server.Alive() && std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const auto exhausted = ReadFile(log);
+    assert(exhausted.find("WAL stream and worker queue limits sized using RLIMIT_NOFILE") != std::string::npos);
+    assert(exhausted.find(warning) == exhausted.rfind(warning));
+    // Recovery can include successful accepts between exhaustions, each
+    // starting a new episode that may log its own warning.
+    for (const auto fd : peers) close(fd);
+    assert(Command(server.port(), "PING") == "+PONG\r\n");
+    const int status = server.Terminate();
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 // --tls-min-version takes 1.2 or 1.3.
 void TestTlsMinVersionFlag(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-tls-min");
@@ -959,6 +1028,7 @@ int main(int argc, char** argv) {
     TestRemovedServerFlags(argv[1]);
     TestPersistedUsersIgnoreBootstrap(argv[1]);
     TestLogAndLimitFlagsAreValidated(argv[1]);
+    TestUnsignedNumericFlags(argv[1]);
     TestAuditLogReopensOnHangup(argv[1]);
     TestTlsMinVersionFlag(argv[1]);
     TestTlsReloadsOnHangup(argv[1]);
@@ -967,6 +1037,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     TestResetPeersDoNotKillTheServer(argv[1]);
+#ifdef __linux__
+    TestAcceptRecoversFromDescriptorExhaustion(argv[1]);
+#endif
     TestReadOnlyNextToWriter(argv[1]);
     TestReadOnlyRefusesRecovery(argv[1]);
     TestReadOnlyBackup(argv[1]);

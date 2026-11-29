@@ -15,12 +15,14 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "decimal.hpp"
 #include "statement_control.hpp"
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
+#include "chunkdb/server_defaults.hpp"
 #include "txn_history.hpp"
 #include "txn_block_rows.hpp"
 #include "wal_writer.hpp"
@@ -36,10 +38,6 @@ namespace {
 // Spans of a commit frame closer than this many bytes are logged as one: a
 // span record costs nine bytes before its data.
 constexpr std::size_t kTxnSpanMergeGap = 16;
-
-// A transaction may stay open at most this long whatever the caller asks,
-// so its deadline never overflows the clock.
-constexpr auto kTxnMaxDurationCap = std::chrono::hours(24 * 365);
 
 void CrashAtTxnFailpoint(const char* key) {
     if (ConsumeFailpointEnv(key)) {
@@ -58,8 +56,7 @@ void CrashAtTxnFailpoint(const char* key) {
     if (text == nullptr || text[0] == '\0') {
         return false;
     }
-    std::uint64_t parsed = 0;
-    if (!TryParseUint64(text, &parsed) || parsed != value) {
+    if (ParseDecimal<std::uint64_t>(text) != value) {
         return false;
     }
     return ConsumeFailpointEnv(key);
@@ -135,8 +132,7 @@ std::unique_ptr<TxnSnapshot> ChunkStore::BeginTxnSnapshot(std::chrono::milliseco
     if (max_duration.count() <= 0) {
         throw std::invalid_argument("a transaction's duration limit must be positive");
     }
-    const auto duration =
-        std::min(max_duration, std::chrono::duration_cast<std::chrono::milliseconds>(kTxnMaxDurationCap));
+    const auto duration = std::min(max_duration, kMaxTxnDuration);
     return txn_history_->Register(txn_history_, version_clock_, std::chrono::steady_clock::now() + duration);
 }
 

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -155,6 +156,17 @@ void TestLoginEvents() {
     LineWith(lines, {"\"connection\":10", "\"user\":\"admin\"", "\"reason\":\"banned\""});
     // The SCRAM step between HELLO and AUTH is not an event.
     assert(!Contains(ReadAll(e.audit_path), "SCRAM"));
+}
+
+void TestRejectedHelloWithOptionsNamesUser() {
+    Engine e;
+    auto session = e.Session(11);
+    const auto response = e.Run(session, "HELLO 3 USER admin $1 WITH statement_timeout_ms = -1");
+    assert(response.starts_with("-ERR INVALID_ARGUMENT reason=option_value"));
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 1U);
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":11", "\"ok\":false",
+                     "\"user\":\"admin\"", "\"reason\":\"invalid_login\""});
 }
 
 // Logins that channel binding refuses: one bound to another connection, one
@@ -464,14 +476,14 @@ void TestJsonEscaping() {
 // name, so a client cannot put arbitrary or oversized bytes into the log.
 void TestInvalidUserNames() {
     Engine e;
-    const std::string names[] = {"Admin", std::string(200, 'a'), "\xff\xfe"};
+    const std::string names[] = {"Admin", std::string(200, 'a'), "\xff\xfe", "admin!", "admin\r!"};
     std::uint64_t id = 20;
     for (const auto& name : names) {
         auto session = e.Session(id++);
         assert(e.Login(session, name, std::nullopt).rfind("-ERR", 0) == 0);
     }
     const auto lines = Lines(e.audit_path);
-    assert(lines.size() == 3U);
+    assert(lines.size() == std::size(names));
     for (const auto& line : lines) {
         assert(Contains(line, "\"user\":\"\"") && Contains(line, "\"reason\":\"invalid_user_name\""));
         assert(line.size() < 300U);
@@ -603,6 +615,7 @@ int main() {
         assert(!Contains(ReadAll(e.audit_path), kPassword));
     }
     TestLoginEvents();
+    TestRejectedHelloWithOptionsNamesUser();
     TestChannelBindingEvents();
     TestAdmissionLoginEvents();
     TestCredentialsChangedDuringLoginEvents();

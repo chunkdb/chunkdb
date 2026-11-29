@@ -50,7 +50,7 @@ A long scan beside heavy writes therefore costs memory up to `--txn-history-byte
 
 | Limit | Default or maximum |
 | --- | --- |
-| Duration from BEGIN | 5000 ms, `--txn-max-duration-ms` |
+| Duration from BEGIN | 5000 ms, `--txn-max-duration-ms` (1–31536000000 ms) |
 | Written chunks | 1024, `--txn-max-written-chunks` |
 | Read chunks, except READ ONLY | 8192, `--txn-max-read-chunks` |
 | Private written chunks per transaction | 16777216 bytes, `--txn-max-bytes` |

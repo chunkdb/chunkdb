@@ -366,6 +366,9 @@ class CommandEngine {
         const std::function<void(std::size_t)>* reserve_reply = nullptr,
         BackupStreamTransport* backup_stream = nullptr);
     [[nodiscard]] std::string RejectPayload(SessionState& session, std::string_view line, std::string response);
+    // Records a refused login line, including terminal framing errors that
+    // the transport replies to directly.
+    void AuditRejectedLogin(const SessionState& session, std::string_view line, const std::string& response) const;
     // The error that ends a watch whose user lost READ on `table`: NO_TABLE,
     // as a statement on a table the user cannot see gets, or AUTH_REQUIRED
     // once the user was dropped.
@@ -469,7 +472,8 @@ class CommandEngine {
     [[nodiscard]] std::string HandleHello(
         SessionState& session,
         std::string_view line,
-        std::span<const std::optional<std::string>> parameters);
+        std::span<const std::optional<std::string>> parameters,
+        std::string* audit_user);
     // What the audit log says of a login AUTH refuses, as of AUTH.
     struct AuthAudit {
         bool known_user = false;
@@ -477,7 +481,7 @@ class CommandEngine {
     };
     [[nodiscard]] std::string HandleAuth(
         SessionState& session,
-        std::string_view line,
+        std::string_view arguments,
         std::span<const std::optional<std::string>> parameters,
         AuthAudit& audit);
     // The HELLO map that ends a login; `server_signature` is the SCRAM

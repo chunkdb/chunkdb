@@ -1,4 +1,5 @@
 #include "chunkdb/uri.hpp"
+#include "decimal.hpp"
 
 #include <stdexcept>
 
@@ -35,14 +36,9 @@ std::string PercentDecode(const std::string& text) {
     return out;
 }
 
-std::uint16_t ParsePort(const std::string& text, UriUse use) {
-    std::size_t consumed = 0;
-    const int value = std::stoi(text, &consumed, 10);
-    const int lowest = use == UriUse::kListen ? 0 : 1;
-    if (consumed != text.size() || value < lowest || value > 65535) {
-        throw std::invalid_argument("invalid port: " + text);
-    }
-    return static_cast<std::uint16_t>(value);
+std::uint16_t ParsePort(std::string_view text, UriUse use) {
+    return static_cast<std::uint16_t>(ParseBounded<unsigned>(
+        text, "port", use == UriUse::kListen ? 0U : 1U, 65535U));
 }
 
 }  // namespace
@@ -98,8 +94,11 @@ ConnectionUri ParseConnectionUri(const std::string& uri, UriUse use) {
         if (close_bracket == std::string::npos) {
             throw std::invalid_argument("IPv6 URI address: missing closing bracket");
         }
-        parsed.host = host_port.substr(0, close_bracket + 1);
-        const std::string after_bracket = host_port.substr(close_bracket + 1);
+        parsed.host = host_port.substr(1, close_bracket - 1);
+        if (parsed.host.empty()) throw std::invalid_argument("URI host is empty");
+        if (parsed.host.find(':') == std::string::npos)
+            throw std::invalid_argument("URI brackets require an IPv6 address");
+        const auto after_bracket = std::string_view(host_port).substr(close_bracket + 1);
         if (after_bracket.empty()) {
             return parsed;
         }
@@ -115,6 +114,8 @@ ConnectionUri ParseConnectionUri(const std::string& uri, UriUse use) {
         parsed.host = host_port;
         return parsed;
     }
+    if (host_port.find(':') != colon_pos)
+        throw std::invalid_argument("IPv6 URI addresses must be enclosed in brackets");
 
     parsed.host = host_port.substr(0, colon_pos);
     const std::string port_text = host_port.substr(colon_pos + 1);

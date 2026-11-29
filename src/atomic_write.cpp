@@ -21,6 +21,7 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/zrle.hpp"
 #include "durability_io.hpp"
+#include "decimal.hpp"
 #include "wal_stream_pool.hpp"
 
 #ifdef _WIN32
@@ -98,14 +99,14 @@ bool ShouldCleanupTmpArtifactForCurrentProcess(
         return true;
     }
 
-    std::int64_t pid = -1;
-    if (!TryParseInt64(suffix.substr(0, dot), &pid) || pid <= 0) {
+    const auto pid = ParseStoredInt64(std::string_view(suffix).substr(0, dot));
+    if (!pid || *pid <= 0) {
         return true;
     }
 
     const auto current_pid = static_cast<std::int64_t>(CurrentProcessIdValue());
-    if (pid != current_pid) {
-        return !IsProcessAlive(pid);
+    if (*pid != current_pid) {
+        return !IsProcessAlive(*pid);
     }
     return TmpArtifactAgeMs(tmp_path) >= kAtomicTmpCurrentPidCleanupMinAgeMs;
 }

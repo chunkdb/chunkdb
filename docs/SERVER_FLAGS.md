@@ -2,7 +2,7 @@
 
 `chunkdb_server --help` (or `-h`) prints the accepted options.
 Flags take the following argument as their value, except `--background-maintenance` and `--read-only`.
-Numeric values are decimal integers, with the bounds shown here.
+Numeric flags take decimal digits within their documented bounds and the range of the corresponding setting.
 
 ## Connection and authentication
 
@@ -10,7 +10,7 @@ Numeric values are decimal integers, with the bounds shown here.
 |---|---|---|
 | `--host` | `127.0.0.1` | Bind address. |
 | `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. |
-| `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`; sets address, port and TLS at this point in argument order; port 0 picks a free port as with `--port`; a username is refused. |
+| `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`; sets address, port and TLS at this point in argument order; port 0 picks a free port as with `--port`; a username is refused. Enclose IPv6 literals in brackets, as in `chunk://[::1]:4242/`. |
 | `--workers` | CPU thread count, or 4 | Concurrent statement execution; idle input, partial frames, TLS, authentication and output wait on I/O pollers, except that a worker with no queued request waits for the next request of the connection it answered. |
 | `--client-io-timeout-ms` | `5000` | 1–86400000 ms each for the PROXY header, the TLS handshake, HELLO and AUTH with all their parameter frames (after those two), each later request line (from its first byte), frame header (from the end of the line or the previous frame) and frame body, kept or drained (from the end of its header), not counting a wait for the server's input credit, which receives `BUSY reason=input_budget` and closes after this interval; reply writes close after this interval without output progress, and a slot watch sending any frame above its feed share is closed when no byte of its output is written for this long, where on TLS each completed record of up to 16 KiB counts. |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
@@ -36,6 +36,12 @@ Numeric values are decimal integers, with the bounds shown here.
 
 The handshake limit bounds connections from one source before authentication finishes.
 Raise --max-handshakes-per-ip when many clients share a network address and connect together.
+
+On Linux and macOS, startup can lower the WAL stream and worker queue limits based on `RLIMIT_NOFILE`.
+The worker queue limit counts statements. Open sockets count against the operating system's descriptor limit.
+When the listener runs out of descriptors, it logs a warning and waits 250 ms before trying to accept again.
+The next failure after a successful accept is logged again.
+On Windows, the listening address and port are bound for exclusive use.
 
 CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD supply the first administrator credentials.
 Explicit corresponding flags take precedence.
@@ -76,6 +82,9 @@ With `off`, the server never reads a header, so a client cannot claim another ad
 The server log goes to standard output at `--log-level`.
 The INFO line `ready to accept connections` is written out as soon as the server accepts connections, also to a pipe or file; its `port` field names the port it listens on.
 
+The writer heartbeat logs its first failed refresh. An independent watchdog logs degraded writer ownership at ERROR when the last published heartbeat reaches five seconds of age, even if a refresh is still in progress.
+It repeats the degraded-ownership error every 30 seconds and logs recovery when a fresh heartbeat is published.
+
 `--slow-statement-ms` logs a WARN line for each statement that took at least that long.
 The line names the statement verb, table, user, peer address, duration in milliseconds and, where the server knows it, the number of chunks read or written; it never contains values.
 Slow-statement lines are WARN lines, so `--log-level error` leaves them out.
@@ -101,7 +110,8 @@ These events are recorded:
 
 Every line has `time_ms` (UTC milliseconds since the Unix epoch), `connection` (an identifier unique within the server process), `event`, `user`, `peer` and `ok`.
 A failure adds `error_code`; a failed login adds `reason`: `wrong_password`, `unknown_user`, `banned`, `no_user`, `invalid_user_name`, `invalid_login`, `channel_binding` (bound to another connection, or not bound on a server that requires it), `channel_binding_required` (not bound, for a user that requires it), `stale_login` (a right proof, but the user's verifier or channel binding requirement changed between HELLO and AUTH in a way that leaves the login otherwise valid, or the user was dropped after the proof was checked and before the connection was admitted) or `max_connections` (the user's connection limit is reached).
-A failed login whose name could not name a user (see [Users and rights](USERS.md)) is written with an empty `user`.
+A failed login records the valid name from the full HELLO user field or the pending login's name for AUTH. This includes rejected options and terminal framing errors after the login line is read.
+An invalid user field is written with an empty `user` and reason `invalid_user_name`. A ban retains its `banned` reason. A login without a name is also written with an empty `user`. See [Users and rights](USERS.md).
 Lines add `table`, `target_user`, `slot`, `migration` or `target_connection` when the event names them.
 `alter_user` lines add `change`, the form that ran: `verifier`, `add_verifier`, `drop_old_verifier`, `manages_users`, `limit` or `requires_channel_binding`.
 Passwords, verifiers, parameter values and block data are never written.
@@ -189,7 +199,7 @@ With `--auth scram` the directory must already have users, because `--read-only`
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--txn-max-duration-ms` | `5000` | Transaction lifetime from BEGIN, also for BEGIN READ ONLY; expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
+| `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Transaction lifetime from BEGIN, also for BEGIN READ ONLY. Expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
 | `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, area page or AGGREGATE, including empty cells. |
 | `--max-area-response-bytes` | `67108864` | Complete encoded GET AREA or AGGREGATE reply, including page headers and cursor. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
