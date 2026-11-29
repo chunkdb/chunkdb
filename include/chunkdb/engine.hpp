@@ -138,6 +138,7 @@ struct ChunkCoordLess {
 
 struct SessionTransaction;
 struct SessionTxnBlocks;
+class TxnOverlayCharge;
 enum class TxnBlockAction;
 struct TxnBlockKey;
 class BackupStreamTransport;
@@ -553,10 +554,14 @@ class CommandEngine {
     // leaving it as it was.
     void TxnRead(SessionTransaction& txn, ChunkStore& store, std::span<const ChunkCoord> coords);
     [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, const ChunkStore& store);
+    [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTransaction& txn, ChunkStore& store, ChunkCoord coord,
+        TxnOverlayCharge& charge);
+    [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTransaction& txn, ChunkStore& store, ChunkCoord coord,
+        std::optional<ChunkState>& scratch, TxnOverlayCharge& charge);
     [[nodiscard]] BlockReadMetadata TxnGetBlock(SessionTransaction& txn, ChunkStore& store,
-        std::int64_t x, std::int64_t y, std::int64_t z);
+        std::int64_t x, std::int64_t y, std::int64_t z, bool observe = true);
     void TxnEditBlock(SessionTransaction& txn, ChunkStore& store, TxnBlockKey key, TxnBlockAction action,
-        const std::vector<ColumnAssignment>* assignments = nullptr);
+        const std::vector<ColumnAssignment>* assignments = nullptr, bool count_read = false);
     // Throws as TxnWrite would for a change that leaves the chunk's private
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const ChunkCoord& coord, std::size_t after);

@@ -231,6 +231,7 @@ Each guard needs an isolated omission control whose corresponding regression fai
 The representation is allocator-aware mutable `ChunkVars`, a const-reference allocator-aware `EncodedStorage` accessor, propagating explicit staged policies and exact allocation prefixes.
 The exact old `Encode()` type cannot be kept safely, so the C++ API consequence is reported to core PR review without a misleading compatibility cache.
 New primary storage leaves transaction accounting only after irreversible publication establishes its existing regular-storage owner.
+The buffer policy remains with the installed variable section. A later ordinary write that grows it updates the policy's byte bookkeeping and takes atomic references on policy-backed allocations and frees. The paired variable-growth case starts after COMMIT. [Protocol benchmark](../../bench/README.md#variable-growth-after-a-transaction)
 Retained history transfers continuously to the existing table history-byte policy and releases its transaction counter references.
 Standalone staging prepares history unconditionally for callers exercising apply and undo.
 Runtime COMMIT applies its prepared sparse edits only after the existing transaction intent reaches its commit point.

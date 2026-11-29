@@ -2,8 +2,11 @@
 
 #include <atomic>
 #include <cstddef>
+#include <memory>
 #include <memory_resource>
 #include <stdexcept>
+
+#include "chunkdb/chunk_storage_allocator.hpp"
 
 namespace chunkdb {
 
@@ -41,5 +44,22 @@ class TxnBlockMemoryResource final : public std::pmr::memory_resource {
     std::pmr::memory_resource* const upstream_;
     std::size_t allocated_ = 0U;
 };
+
+// All charged buffers either die before the transaction resource or hand
+// their charge off to regular storage or retained history.
+class TxnBlockStorageAccount final : public detail::ChunkStorageAccount {
+  public:
+    explicit TxnBlockStorageAccount(TxnBlockMemoryResource& memory) noexcept : memory_(memory) {}
+    void Reserve(std::size_t bytes) override { memory_.Reserve(bytes); }
+    void Release(std::size_t bytes) noexcept override { memory_.Release(bytes); }
+
+  private:
+    TxnBlockMemoryResource& memory_;
+};
+
+[[nodiscard]] inline std::shared_ptr<TxnBlockStorageAccount> MakeTxnBlockStorageAccount(TxnBlockMemoryResource& memory) {
+    return std::allocate_shared<TxnBlockStorageAccount>(
+        std::pmr::polymorphic_allocator<TxnBlockStorageAccount>(&memory), memory);
+}
 
 }  // namespace chunkdb

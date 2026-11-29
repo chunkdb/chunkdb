@@ -18,6 +18,7 @@
 #include "statement_control.hpp"
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunk_vars_storage.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
@@ -42,19 +43,6 @@ constexpr std::size_t kTxnSpanMergeGap = 16;
 // A transaction may stay open at most this long whatever the caller asks,
 // so its deadline never overflows the clock.
 constexpr auto kTxnMaxDurationCap = std::chrono::hours(24 * 365);
-
-// Runtime stage policies release this account while COMMIT still owns the
-// transaction. Live variable buffers and retained states transfer to storage
-// or history before their locks are released.
-class TxnStageAccount final : public detail::ChunkStorageAccount {
-  public:
-    explicit TxnStageAccount(TxnBlockMemoryResource& memory) noexcept : memory_(memory) {}
-    void Reserve(std::size_t bytes) override { memory_.Reserve(bytes); }
-    void Release(std::size_t bytes) noexcept override { memory_.Release(bytes); }
-
-  private:
-    TxnBlockMemoryResource& memory_;
-};
 
 void CrashAtTxnFailpoint(const char* key) {
     if (ConsumeFailpointEnv(key)) {
@@ -180,6 +168,11 @@ bool ChunkStore::OwnsTxnSnapshot(const TxnSnapshot& snapshot) const noexcept {
     return snapshot.history_ == txn_history_;
 }
 
+void ChunkStore::RequireRegisteredTxnSnapshot(const TxnSnapshot& snapshot) const {
+    RequireOwnTxnSnapshot(snapshot);
+    txn_history_->RequireRegistered(snapshot);
+}
+
 void ChunkStore::RequireOwnTxnSnapshot(const TxnSnapshot& snapshot) const {
     if (snapshot.history_ != txn_history_) {
         throw std::invalid_argument("the transaction belongs to another table");
@@ -211,17 +204,22 @@ ChunkState ChunkStore::ReadChunkStateAt(const TxnSnapshot& snapshot, std::int64_
 }
 
 ChunkState ChunkStore::ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord) {
+    return ReadChunkStateAt(snapshot, chunk_coord, {});
+}
+
+ChunkState ChunkStore::ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord,
+    const detail::ChunkStoragePolicyPtr& policy) {
     RequireOwnTxnSnapshot(snapshot);
     const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
     ChunkState state;
     auto lock = LockStatementChunkShared(regular_chunk->mutex);
     if (!txn_history_->VisitAt(snapshot, chunk_coord, [&](const TxnKeptState& kept) {
-            state = kept.View().CopyState();
+            state = kept.View().CopyState(policy);
         })) {
         state.payload = regular_chunk->payload;
         state.presence_bitmap = regular_chunk->presence_bitmap;
         state.version = regular_chunk->version;
-        state.vars = regular_chunk->vars;
+        state.vars = policy.get() ? detail::ChunkVarsStorageAccess::Clone(regular_chunk->vars, policy) : regular_chunk->vars;
         state.written = regular_chunk->written;
         state.commit_time_ms = regular_chunk->commit_time_ms;
         state.chunk_columns = regular_chunk->chunk_columns;
@@ -650,10 +648,9 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         }
         if (!state.chunk_columns && (state.written || ChunkPresent(state.presence_bitmap)))
             state.chunk_columns = geometry_.default_chunk_columns();
-        VarUpdate replace;
-        replace.replace = state.vars;
         try {
-            RequireVarWrite(target.chunk->vars, replace, state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
+            RequireVarWriteSize(target.chunk->vars.encoded_size(), state.vars.encoded_size(),
+                state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
                 target.chunk->written && target.chunk->chunk_columns ? target.chunk->chunk_columns->variable_bytes : 0U);
         } catch (const std::invalid_argument&) {
             end_snapshot.Disarm();
@@ -770,18 +767,23 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         // changes nothing: its first written chunk carries the frame.
         for (const auto& target : targets) {
             if (target.write != kNoWrite) {
-                changes.push_back(Change{.target = &target, .write = &writes[target.write]});
+                auto& write = writes[target.write];
+                if (!target.chunk->written && !write.state.chunk_columns) {
+                    const auto& defaults = geometry_.default_chunk_columns();
+                    if (defaults) RequireVarWrite(target.chunk->vars, {}, defaults->variable_bytes, 0U);
+                    write.state.chunk_columns = defaults;
+                }
+                changes.push_back(Change{.target = &target, .write = &write});
                 break;
             }
             if (target.sparse_write) {
-                if (!target.chunk->written && geometry_.chunk_columns_require_initialization())
-                    throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
-                rebase->chunks.emplace_back(memory);
-                auto& forced = rebase->chunks.back();
-                forced.coord = target.coord;
-                forced.resulting_variable_entries = target.chunk->vars.size();
-                forced.resulting_variable_bytes = target.chunk->vars.encoded_size();
-                changes.push_back(Change{.target = &target, .write = nullptr, .sparse = &forced});
+                const auto& chunk = *target.chunk;
+                const TxnBlockCurrentChunk before{target.coord, chunk.version, chunk.written, chunk.payload,
+                    chunk.presence_bitmap, &chunk.vars, chunk.chunk_columns.get()};
+                auto forced = PlanTxnBlockChunk(geometry_, before, memory);
+                RequireTxnBlockVariableLimit(forced, before, var_max_chunk_bytes_);
+                rebase->chunks.push_back(std::move(forced));
+                changes.push_back(Change{.target = &target, .write = nullptr, .sparse = &rebase->chunks.back()});
                 break;
             }
         }
@@ -833,8 +835,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     bool keep_states = replicated != nullptr || (!writes.empty() && txn_history_->OpenCount() > 0U);
     std::optional<PreparedTxnBlockStage> block_stage;
     if (rebase && !rebase->chunks.empty()) {
-        auto account = std::allocate_shared<TxnStageAccount>(std::pmr::polymorphic_allocator<TxnStageAccount>(memory),
-            *block_memory);
+        auto account = MakeTxnBlockStorageAccount(*block_memory);
         block_stage.emplace(PreparedTxnBlockStage::PrepareForCommit(
             *rebase, geometry_, sparse_chunks, txn_history_, account, version));
     }
@@ -1074,6 +1075,10 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             chunk.payload = std::move(change.write->state.payload);
             chunk.presence_bitmap = std::move(change.write->state.presence_bitmap);
             chunk.vars = std::move(change.write->state.vars);
+            if (block_memory) {
+                if (const auto policy = detail::ChunkVarsStorageAccess::Policy(chunk.vars); policy.get())
+                    policy->TransferToRegularStorage();
+            }
             chunk.chunk_columns = std::move(change.write->state.chunk_columns);
             chunk.present_blocks = PresentBlockCount(chunk.presence_bitmap);
         }

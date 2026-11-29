@@ -10,10 +10,11 @@ std::shared_ptr<const ChunkColumnState> TxnRetainedStateView::CopyMetadata() con
     return std::make_shared<const ChunkColumnState>(ChunkColumnState{
         std::vector<std::uint8_t>(metadata_bytes.begin(), metadata_bytes.end()), metadata_variable_bytes});
 }
-ChunkState TxnRetainedStateView::CopyState() const {
+ChunkState TxnRetainedStateView::CopyState(const detail::ChunkStoragePolicyPtr& policy) const {
     return {.version = version, .payload = std::vector<std::uint8_t>(payload.begin(), payload.end()),
         .presence_bitmap = std::vector<std::uint8_t>(presence_bitmap.begin(), presence_bitmap.end()),
-        .vars = vars, .written = written, .commit_time_ms = commit_time_ms, .chunk_columns = CopyMetadata()};
+        .vars = policy.get() ? detail::ChunkVarsStorageAccess::Clone(vars, policy) : vars,
+        .written = written, .commit_time_ms = commit_time_ms, .chunk_columns = CopyMetadata()};
 }
 TxnRetainedStateView ViewTxnState(const ChunkState& state) noexcept {
     return {.version = state.version, .commit_time_ms = state.commit_time_ms, .written = state.written,

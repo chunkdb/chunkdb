@@ -192,15 +192,13 @@ std::optional<std::vector<ColumnValue>> DecodeTxnBlockRow(const ChunkLayout& lay
 
 std::size_t TxnBlockVariableBytes(const ChunkLayout& layout, const TxnBlockRow& row) noexcept {
     std::size_t bytes = 0U;
-    for (std::size_t i = 0U; i < row.cells.size(); ++i)
-        bytes += TxnBlockCellVariableBytes(layout.schema().columns[i], row, i);
+    for (std::size_t i = 0U; i < row.cells.size(); ++i) {
+        const auto& column = layout.schema().columns[i];
+        const auto& cell = row.cells[i];
+        if (!IsFixedWidth(column.type.kind) && !cell.null && (column.nullable || !cell.bytes.empty()))
+            bytes += kVarEntryHeaderBytes + cell.bytes.size();
+    }
     return bytes;
-}
-
-std::size_t TxnBlockCellVariableBytes(const Column& column, const TxnBlockRow& row, std::size_t index) noexcept {
-    if (!row.present || IsFixedWidth(column.type.kind)) return 0U;
-    const auto& cell = row.cells[index];
-    return !cell.null && (column.nullable || !cell.bytes.empty()) ? kVarEntryHeaderBytes + cell.bytes.size() : 0U;
 }
 
 void RequireTxnBlockPendingFits(const ChunkLayout& layout, const TxnBlockRow& row) {

@@ -4,6 +4,7 @@
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunk_vars_storage.hpp"
 #include "eviction.hpp"
 #include "process_lock.hpp"
 #include "wal_replay.hpp"
@@ -940,7 +941,15 @@ void ChunkStore::ApplyBlockWriteToState(
     WriteEditsToPayload(state.payload, block_index, write);
     SetBlockPresent(&state.presence_bitmap, block_index, present);
     if (!var_update.changes.empty()) {
-        (void)ApplyVarUpdate(&state.vars, std::move(var_update));
+        if (detail::ChunkVarsStorageAccess::Policy(state.vars).get()) {
+            // A promoted transaction edits a charged private draft. Remove
+            // the old entries first so replacements grow from the final cut.
+            for (const auto& edit : var_update.changes) state.vars.Remove(edit.key);
+            for (const auto& edit : var_update.changes)
+                if (edit.value) state.vars.Assign(edit.key, *edit.value);
+        } else {
+            (void)ApplyVarUpdate(&state.vars, std::move(var_update));
+        }
     }
     if ((present || state.written) && !state.chunk_columns) state.chunk_columns = metadata;
 }
@@ -988,9 +997,8 @@ void ChunkStore::PrepareTxnChunkState(ChunkState& state, const ChunkVars& curren
     } else if (current_chunk_columns == nullptr && geometry_.chunk_columns_require_initialization()) {
         throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
     } else state.chunk_columns = geometry_.default_chunk_columns();
-    VarUpdate replace;
-    replace.replace = state.vars;
-    RequireVarWrite(current, replace, state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
+    RequireVarWriteSize(current.encoded_size(), state.vars.encoded_size(),
+        state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
         current_chunk_columns ? current_chunk_columns->variable_bytes : 0U);
 }
 
@@ -1688,12 +1696,16 @@ void ChunkStore::RequireVarWrite(const ChunkVars& current, const VarUpdate& upda
     if (update.empty() && chunk_variable_bytes == previous_chunk_variable_bytes) {
         return;
     }
+    RequireVarWriteSize(current.encoded_size(), VarsSizeAfter(current, update), chunk_variable_bytes, previous_chunk_variable_bytes);
+}
+
+void ChunkStore::RequireVarWriteSize(std::size_t before_block_bytes, std::size_t after_block_bytes,
+    std::size_t chunk_variable_bytes, std::size_t previous_chunk_variable_bytes) const {
     // A chunk over a lowered limit may still shrink.
-    const std::size_t block_bytes = VarsSizeAfter(current, update);
-    if (block_bytes > kVarMaxChunkBytesLimit || chunk_variable_bytes > kVarMaxChunkBytesLimit - block_bytes)
+    if (after_block_bytes > kVarMaxChunkBytesLimit || chunk_variable_bytes > kVarMaxChunkBytesLimit - after_block_bytes)
         throw std::invalid_argument("block and chunk values exceed the combined variable-byte limit");
-    const auto after = block_bytes + chunk_variable_bytes;
-    const auto before = current.encoded_size() + previous_chunk_variable_bytes;
+    const auto after = after_block_bytes + chunk_variable_bytes;
+    const auto before = before_block_bytes + previous_chunk_variable_bytes;
     if (after > var_max_chunk_bytes_ && after > before) {
         throw std::invalid_argument(
             "the text and bytes values of the chunk would take " + std::to_string(after) +

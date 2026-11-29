@@ -420,10 +420,16 @@ void TestResponseBound() {
     ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:10\r\n");
 
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    const auto charged = f.session.transaction->bytes;
     ExpectError(f.Run("DELETE BLOCK 0 0 FROM bank RETURNING coins, name"), "OUT_OF_RANGE");
-    assert(f.session.transaction != nullptr && f.session.transaction->writes.empty());
-    ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
-    ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:10\r\n");
+    assert(f.session.transaction != nullptr && f.session.transaction->bytes == charged);
+    SessionState other;
+    f.Hello(other);
+    (void)VersionOf(f.Run(other, "SET BLOCK 0 0 IN bank coins = 11"));
+    ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 12"), "_\r\n");
+    (void)VersionOf(f.Run("COMMIT"));
+    ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:11\r\n");
+    ExpectReply(f.Run("GET BLOCK 8 8 FROM bank COLUMNS coins"), "*1\r\n:12\r\n");
 }
 
 // The row and byte bounds of ReturningRows, exact at the edge.

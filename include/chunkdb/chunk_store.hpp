@@ -1861,6 +1861,8 @@ class ChunkStore {
     // limit may still shrink.
     void RequireVarWrite(const ChunkVars& current, const VarUpdate& update,
         std::size_t chunk_variable_bytes = 0U, std::size_t previous_chunk_variable_bytes = 0U) const;
+    void RequireVarWriteSize(std::size_t before_block_bytes, std::size_t after_block_bytes,
+        std::size_t chunk_variable_bytes, std::size_t previous_chunk_variable_bytes) const;
     [[nodiscard]] LoadedChunkPayload LoadChunkPayload(const ChunkCoord& chunk_coord, bool authoritative_prefix = false,
         const std::shared_ptr<ChunkCoordinateIndex>& recovery_index = {});
     [[nodiscard]] std::vector<ChunkCoord> AdmitCoordinateArtifacts(ChunkCoordinateIndex& index);
@@ -1991,6 +1993,9 @@ class ChunkStore {
         std::uint64_t commit_time_ms = 0U;
     };
     friend class CommandEngine;
+    void RequireRegisteredTxnSnapshot(const TxnSnapshot& snapshot) const;
+    [[nodiscard]] ChunkState ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord,
+        const detail::ChunkStoragePolicyPtr& policy);
     std::uint64_t CommitTransactionImpl(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
         std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
         const TxnBlockDeltas* deltas = nullptr, TxnBlockMemoryResource* block_memory = nullptr);

@@ -12,6 +12,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <variant>
 #include <vector>
 
 #ifndef _WIN32
@@ -21,6 +23,7 @@
 #include "chunkdb/chunk_columns.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunk_store_internal.hpp"
 #include "txn_test_utils.hpp"
@@ -162,6 +165,64 @@ void TestSparseCommitCrash(const std::string& executable) {
             }
         }
     }
+}
+
+void TestSparseCommitAppendFailure() {
+    ScopedTempDir dir("chunkdb-txn-sparse-append-failure");
+    const auto catalog = OpenSparseCatalog(dir.path(), DurabilityMode::kFsyncWal);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState writer;
+    chunkdb::SessionState reader;
+    chunkdb::SessionState observer;
+    for (auto* session : {&writer, &reader, &observer})
+        assert(engine.Execute(*session, "HELLO 3\r\n").starts_with("%"));
+    const auto exec = [&](auto& session, std::string_view text) {
+        return engine.Execute(session, std::string(text) + "\r\n");
+    };
+    assert(exec(observer, "CREATE TABLE world (n u8, note text(16) NULL) CHUNK 4 x 4") == "+OK\r\n");
+    assert(exec(observer, "SET BLOCK 0 0 IN world n = 1, note = 'old'").starts_with(":"));
+    assert(exec(observer, "SET BLOCK 4 0 IN world n = 2").starts_with(":"));
+    assert(exec(reader, "BEGIN READ ONLY") == "+OK\r\n");
+    constexpr std::string_view kOldRow = "*2\r\n:1\r\n$3\r\nold\r\n";
+    constexpr std::string_view kOldWhole = "*2\r\n:2\r\n_\r\n";
+    assert(exec(reader, "GET BLOCK 0 0 FROM world") == kOldRow);
+    auto& charged = reader.transaction->budget->bytes;
+    const auto baseline = charged.load();
+    const auto wal = [&] {
+        const auto lease = catalog->Find("world")->Acquire();
+        auto& store = lease->store();
+        return chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), ChunkCoord{});
+    }();
+    const auto boundary = std::filesystem::file_size(wal);
+    const auto stage = [&] {
+        assert(exec(writer, "BEGIN") == "+OK\r\n");
+        assert(exec(writer, "SET BLOCK 0 0 IN world n = 10, note = 'replacement'") == "_\r\n");
+        assert(exec(writer, "GET CHUNK 1 0 FROM world").starts_with("$"));
+        assert(exec(writer, "SET BLOCK 4 0 IN world n = 20") == "_\r\n");
+        assert(charged.load() > baseline);
+    };
+    stage();
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", "1");
+        const auto refused = exec(writer, "COMMIT");
+        assert(refused.starts_with("-ERR INTERNAL "));
+        const auto* pending = std::getenv("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT");
+        assert(pending == nullptr || *pending == '\0');
+    }
+    assert(!writer.transaction && charged.load() == baseline);
+    assert(std::filesystem::file_size(wal) == boundary);
+    for (auto* session : {&reader, &observer}) {
+        assert(exec(*session, "GET BLOCK 0 0 FROM world") == kOldRow);
+        assert(exec(*session, "GET BLOCK 4 0 FROM world") == kOldWhole);
+    }
+    stage();
+    assert(exec(writer, "COMMIT").starts_with(":"));
+    assert(charged.load() == baseline);
+    assert(exec(reader, "GET BLOCK 0 0 FROM world") == kOldRow);
+    assert(exec(reader, "GET BLOCK 4 0 FROM world") == kOldWhole);
+    assert(exec(reader, "COMMIT") == "_\r\n");
+    assert(exec(observer, "GET BLOCK 0 0 FROM world") == "*2\r\n:10\r\n$11\r\nreplacement\r\n");
+    assert(exec(observer, "GET BLOCK 4 0 FROM world") == "*2\r\n:20\r\n_\r\n");
 }
 
 // Commits A=10, B=20, C=30 with the failpoint armed; the commit never
@@ -555,6 +616,7 @@ int main(int argc, char** argv) {
     }
     TestCrashAtEveryFailpoint(argv[0]);
     TestSparseCommitCrash(argv[0]);
+    TestSparseCommitAppendFailure();
     TestCrashDuringRecovery(argv[0]);
     TestDimensionalMetadataCrash(argv[0]);
     TestDimensionalAutocommitMetadataCrash(argv[0]);

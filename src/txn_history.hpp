@@ -132,6 +132,7 @@ class TxnHistory {
     // Whether a kept state of `coord` is tagged above the snapshot; throws as
     // RequireRegisteredLocked.
     [[nodiscard]] bool ChangedSince(const TxnSnapshot& snapshot, const ChunkCoord& coord);
+    void RequireRegistered(const TxnSnapshot& snapshot);
     // Commit validation, with every chunk in `coords` locked: throws
     // TransactionConflictError when the snapshot is not registered or a
     // kept state of one of them is tagged above it. The snapshot ends either

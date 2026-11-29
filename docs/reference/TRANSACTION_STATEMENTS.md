@@ -99,6 +99,7 @@ An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, a
 Block reads and writes depend on the block's original presence and exact stored values. Disjoint edits in one chunk can both commit.
 Changing a block and restoring its original presence and values, including floating-point bit patterns, passes that check.
 GET CHUNK, SET CHUNK, GET AREA, AGGREGATE, and expressions that read chunk columns make the affected chunks depend on their snapshot producing revisions. Pending block edits in those chunks remain visible to the transaction.
+Adding a block to a never-written chunk and deleting it before COMMIT can still produce an empty chunk at the commit revision.
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](BLOCKS.md#publish) stages its message, and COMMIT publishes it in the transaction's change; a second PUBLISH is refused and leaves the transaction open, and a transaction that publishes commits even when it changes nothing.
 A conflict ends its work and writes nothing.

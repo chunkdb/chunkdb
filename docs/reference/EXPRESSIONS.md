@@ -52,4 +52,5 @@ A refused statement changes nothing and produces no feed change.
 
 Inside a transaction, the condition and values read the transaction's view, including its own earlier writes.
 A condition, a value computed from the block, or RETURNING observes its block for COMMIT. An expression that reads a chunk column also depends on the chunk's snapshot revision.
+A false condition keeps its read dependency. A RETURNING response refused by its row or byte limit leaves the transaction's read and write dependencies as they were.
 A refused statement leaves the transaction open and takes none of its write room; `NOW()` is refused there, since the commit time is known only at COMMIT.

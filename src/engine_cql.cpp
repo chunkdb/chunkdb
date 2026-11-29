@@ -30,6 +30,7 @@
 #include "block_selection.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunk_vars_storage.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunk_form.hpp"
 #include "chunk_scale.hpp"
@@ -58,6 +59,7 @@
 #include "txn_block_deltas.hpp"
 #include "txn_block_memory.hpp"
 #include "txn_block_rows.hpp"
+#include "txn_retained_state.hpp"
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/table_catalog.hpp"
 
@@ -80,6 +82,44 @@ struct SessionTxnBlocks {
     TxnBlockDeltas deltas;
     std::pmr::set<ChunkCoord> reads;
     std::pmr::map<ChunkCoord, WrittenChunk> writes;
+};
+
+class TxnOverlayCharge {
+  public:
+    TxnOverlayCharge() = default;
+    TxnOverlayCharge(const TxnOverlayCharge&) = delete;
+    TxnOverlayCharge& operator=(const TxnOverlayCharge&) = delete;
+    ~TxnOverlayCharge() { Reset(); }
+
+    void Reserve(TxnBlockMemoryResource& memory, std::size_t bytes) {
+        memory.Reserve(bytes);
+        memory_ = &memory;
+        bytes_ = bytes;
+    }
+    void Resize(std::size_t bytes) {
+        if (bytes > bytes_) memory_->Reserve(bytes - bytes_);
+        else if (bytes < bytes_) memory_->Release(bytes_ - bytes);
+        bytes_ = bytes;
+    }
+    void Reset() noexcept {
+        policy_ = {};
+        if (memory_) memory_->Release(bytes_);
+        memory_ = nullptr;
+        bytes_ = 0U;
+    }
+    void Transfer() noexcept {
+        if (memory_) memory_->Transfer(bytes_);
+        memory_ = nullptr;
+        bytes_ = 0U;
+    }
+    [[nodiscard]] const detail::ChunkStoragePolicyPtr& policy() const noexcept { return policy_; }
+    void SetPolicy(detail::ChunkStoragePolicyPtr policy) noexcept { policy_ = std::move(policy); }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+
+  private:
+    detail::ChunkStoragePolicyPtr policy_{};
+    TxnBlockMemoryResource* memory_ = nullptr;
+    std::size_t bytes_ = 0U;
 };
 
 namespace {
@@ -381,87 +421,6 @@ ChunkCoord BlockCoord(const Geometry& geometry, std::int64_t x, std::int64_t y, 
     }
     const auto [local_x, local_y] = geometry.BlockToLocal(x, y);
     return {coord, geometry.LocalBlockIndex(local_x, local_y)};
-}
-
-class TxnOverlayCharge {
-  public:
-    TxnOverlayCharge() = default;
-    TxnOverlayCharge(const TxnOverlayCharge&) = delete;
-    TxnOverlayCharge& operator=(const TxnOverlayCharge&) = delete;
-    ~TxnOverlayCharge() { Reset(); }
-
-    void Reserve(TxnBlockMemoryResource& memory, std::size_t bytes) {
-        memory.Reserve(bytes);
-        memory_ = &memory;
-        bytes_ = bytes;
-    }
-    void Trim(std::size_t bytes) noexcept {
-        memory_->Release(bytes_ - bytes);
-        bytes_ = bytes;
-    }
-    void Reset() noexcept {
-        if (memory_) memory_->Release(bytes_);
-        memory_ = nullptr;
-        bytes_ = 0U;
-    }
-    void Transfer() noexcept {
-        if (memory_) memory_->Transfer(bytes_);
-        memory_ = nullptr;
-        bytes_ = 0U;
-    }
-    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
-
-  private:
-    TxnBlockMemoryResource* memory_ = nullptr;
-    std::size_t bytes_ = 0U;
-};
-
-[[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTransaction& txn, ChunkStore& store, ChunkCoord coord,
-    TxnOverlayCharge& charge) {
-    if (!txn.blocks || !txn.blocks->writes.contains(coord)) return std::nullopt;
-    const auto& geometry = store.geometry();
-    const auto& layout = geometry.layout();
-    const auto& rows = txn.blocks->deltas.rows();
-    const auto first = rows.lower_bound({coord, 0U});
-    const auto& before = first->second.before;
-    const auto fixed = geometry.ChunkPayloadBytes() + ChunkPresenceBitmapBytes(geometry);
-    std::size_t variable = before.block_variable_bytes;
-    std::size_t peak = fixed + variable + before.chunk_metadata_bytes;
-    bool written = before.written;
-    for (auto it = first; it != rows.end() && it->first.chunk == coord; ++it) {
-        const auto& entry = it->second;
-        if (entry.action == TxnBlockAction::kObserve) continue;
-        written = written || entry.after.present;
-        for (std::size_t index = 0U; index < layout.schema().columns.size(); ++index) {
-            const auto& column = layout.schema().columns[index];
-            variable -= TxnBlockCellVariableBytes(column, entry.before.row, index);
-            variable += TxnBlockCellVariableBytes(column, entry.after, index);
-            peak = std::max(peak, fixed + variable + before.chunk_metadata_bytes);
-        }
-    }
-    const auto& defaults = geometry.default_chunk_columns();
-    const auto metadata = written && before.chunk_metadata_bytes == 0U && defaults
-        ? defaults->bytes.size() : before.chunk_metadata_bytes;
-    const auto after = fixed + variable + metadata;
-    charge.Reserve(txn.blocks->memory, std::max(peak, after));
-    auto state = store.ReadChunkStateAt(*txn.snapshot, coord);
-    for (auto it = first; it != rows.end() && it->first.chunk == coord; ++it) {
-        if (it->second.action != TxnBlockAction::kObserve)
-            OverlayTxnBlockRow(layout, state, it->first.index, it->second.after);
-    }
-    if (state.written && !state.chunk_columns) state.chunk_columns = defaults;
-    charge.Trim(after);
-    return state;
-}
-
-[[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTransaction& txn, ChunkStore& store, ChunkCoord coord,
-    std::optional<ChunkState>& scratch, TxnOverlayCharge& charge) {
-    scratch.reset();
-    charge.Reset();
-    const auto own = txn.writes.find(coord);
-    if (own != txn.writes.end()) return &own->second;
-    scratch = TxnBlockOverlay(txn, store, coord, charge);
-    return scratch ? &*scratch : nullptr;
 }
 
 void AppendChunkState(ReplyParts& reply, const Geometry& geometry, const ChunkState& state,
@@ -1141,6 +1100,10 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 [[nodiscard]] std::size_t StateBytes(const ChunkState& state) {
     return state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() +
         (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
+}
+
+[[nodiscard]] std::size_t NonVariableStateBytes(const ChunkState& state) {
+    return state.payload.size() + state.presence_bitmap.size() + (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
 }
 
 // The fewest StateBytes of the state `form` decodes to: the chunk's payload
@@ -2437,6 +2400,7 @@ std::string CommandEngine::ExecuteStatement(
                     const auto& layout = store.geometry().layout();
                     const auto columns = ColumnsOf(layout, get.columns);
                     ChunkState state;
+                    const ChunkState* result = &state;
                     bool private_state = false;
                     const ChunkCoord coord{get.chunk_x, get.chunk_y, get.chunk_z};
                     if (reserve_reply)
@@ -2446,15 +2410,18 @@ std::string CommandEngine::ExecuteStatement(
                         TxnRead(txn, store, std::span<const ChunkCoord>(&coord, 1));
                         const auto own = txn.writes.find(coord);
                         private_state = own != txn.writes.end();
-                        state = own != txn.writes.end() ? own->second
-                                                        : store.ReadChunkStateAt(*txn.snapshot, coord);
-                        state.version = store.ReportedVersion(state.version);
+                        if (private_state) {
+                            result = &own->second;
+                        } else {
+                            state = store.ReadChunkStateAt(*txn.snapshot, coord);
+                            state.version = store.ReportedVersion(state.version);
+                        }
                     } else {
                         state = store.ReadChunkState(coord);
                     }
-                    if (!state.written) return NullReply();
+                    if (!result->written) return NullReply();
                     ReplyParts reply;
-                    AppendChunkState(reply, store.geometry(), state, columns, private_state);
+                    AppendChunkState(reply, store.geometry(), *result, columns, private_state);
                     return FinishReply(std::move(reply), continuation);
                 },
                 [&](const cql::SetChunk& set) {
@@ -2479,7 +2446,9 @@ std::string CommandEngine::ExecuteStatement(
                         if (session.transaction == nullptr)
                             return VersionReply(store.TransformChunkState(coord, set.if_version, set.if_absent, transform));
                         TxnWrite(*session.transaction, store, coord, [&](ChunkState& state) {
-                            const auto current_vars = state.vars;
+                            const auto policy = session.transaction->blocks
+                                ? detail::ChunkVarsStorageAccess::Policy(state.vars) : detail::ChunkStoragePolicyPtr{};
+                            const auto current_vars = policy.get() ? detail::ChunkVarsStorageAccess::Clone(state.vars, policy) : state.vars;
                             const auto current_metadata = !state.written && geometry.chunk_columns_require_initialization()
                                 ? nullptr : state.chunk_columns;
                             if (!state.written && geometry.chunk_columns_require_initialization()) state.chunk_columns.reset();
@@ -3509,12 +3478,16 @@ SessionTransaction::SessionTransaction(TxnBudget* budget, std::chrono::steady_cl
 
 SessionTransaction::~SessionTransaction() {
     std::lock_guard lock(budget->mutex);
+    writes.clear();
     blocks.reset();
     budget->open.erase(entry);
     budget->bytes.fetch_sub(bytes);
 }
 
 SessionTransaction::Released SessionTransaction::Detach(std::string reply) {
+    if (blocks) std::erase_if(writes, [](const auto& entry) {
+        return detail::ChunkVarsStorageAccess::Policy(entry.second.vars).get() != nullptr;
+    });
     blocks.reset();
     Released released{std::move(snapshot), std::exchange(writes, {}), std::exchange(read_set, {}),
         std::exchange(message, std::nullopt)};
@@ -3657,6 +3630,40 @@ Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string&
     return lease;
 }
 
+std::optional<ChunkState> CommandEngine::TxnBlockOverlay(SessionTransaction& txn, ChunkStore& store, ChunkCoord coord,
+    TxnOverlayCharge& charge) {
+    if (!txn.blocks) return std::nullopt;
+    const auto write = txn.blocks->writes.find(coord);
+    if (write == txn.blocks->writes.end()) return std::nullopt;
+    const auto& geometry = store.geometry();
+    const auto& rows = txn.blocks->deltas.rows();
+    const auto first = rows.lower_bound({coord, 0U});
+    const auto& before = first->second.before;
+    const auto& defaults = geometry.default_chunk_columns();
+    const auto metadata = write->second.written && before.chunk_metadata_bytes == 0U && defaults
+        ? defaults->bytes.size() : before.chunk_metadata_bytes;
+    charge.Reserve(txn.blocks->memory, geometry.ChunkPayloadBytes() + ChunkPresenceBitmapBytes(geometry) + metadata);
+    charge.SetPolicy(detail::ChunkStoragePolicy::Create(MakeTxnBlockStorageAccount(txn.blocks->memory)));
+    auto state = store.ReadChunkStateAt(*txn.snapshot, coord, charge.policy());
+    for (auto it = first; it != rows.end() && it->first.chunk == coord; ++it) {
+        if (it->second.action != TxnBlockAction::kObserve)
+            OverlayTxnBlockRow(geometry.layout(), state, it->first.index, it->second.after);
+    }
+    state.written = write->second.written;
+    if (state.written && !state.chunk_columns) state.chunk_columns = defaults;
+    return state;
+}
+
+const ChunkState* CommandEngine::TxnAreaOverlay(SessionTransaction& txn, ChunkStore& store, ChunkCoord coord,
+    std::optional<ChunkState>& scratch, TxnOverlayCharge& charge) {
+    scratch.reset();
+    charge.Reset();
+    const auto own = txn.writes.find(coord);
+    if (own != txn.writes.end()) return &own->second;
+    scratch = TxnBlockOverlay(txn, store, coord, charge);
+    return scratch ? &*scratch : nullptr;
+}
+
 void CommandEngine::TxnRead(SessionTransaction& txn, ChunkStore& store, std::span<const ChunkCoord> coords) {
     // COMMIT of a READ ONLY transaction checks no chunk: no read set, no
     // read limit.
@@ -3734,18 +3741,37 @@ SessionTxnBlocks& CommandEngine::TxnBlocks(SessionTransaction& txn, const ChunkS
 }
 
 BlockReadMetadata CommandEngine::TxnGetBlock(SessionTransaction& txn, ChunkStore& store,
-    std::int64_t x, std::int64_t y, std::int64_t z) {
+    std::int64_t x, std::int64_t y, std::int64_t z, bool observe) {
     const auto& geometry = store.geometry();
     const auto key = BlockKey(geometry, x, y, z);
+    const auto read_snapshot = [&] {
+        return geometry.dims() == 3U ? store.GetBlockWithVersion3DAt(*txn.snapshot, x, y, z)
+                                     : store.GetBlockWithVersionAt(*txn.snapshot, x, y);
+    };
     if (txn.read_only || txn.read_set.contains(key.chunk) || txn.writes.contains(key.chunk)) {
-        if (!txn.read_only && !txn.read_set.contains(key.chunk))
+        if (observe && !txn.read_only && !txn.read_set.contains(key.chunk))
             TxnRead(txn, store, std::span<const ChunkCoord>(&key.chunk, 1U));
         if (const auto own = txn.writes.find(key.chunk); own != txn.writes.end()) {
+            store.RequireRegisteredTxnSnapshot(*txn.snapshot);
             return {.version = std::nullopt, .values = geometry.dims() == 3U
                 ? store.BlockInState3D(own->second, x, y, z) : store.BlockInState(own->second, x, y)};
         }
-        return geometry.dims() == 3U ? store.GetBlockWithVersion3DAt(*txn.snapshot, x, y, z)
-                                     : store.GetBlockWithVersionAt(*txn.snapshot, x, y);
+        return read_snapshot();
+    }
+    if (!observe) {
+        if (txn.blocks) {
+            const auto* row = txn.blocks->deltas.Read(key);
+            if (row) {
+                store.RequireRegisteredTxnSnapshot(*txn.snapshot);
+                const auto& before = txn.blocks->deltas.rows().find(key)->second.before;
+                return {.version = before.written && !txn.blocks->writes.contains(key.chunk)
+                            ? std::optional{store.ReportedVersion(before.version)} : std::nullopt,
+                    .values = DecodeTxnBlockRow(geometry.layout(), *row)};
+            }
+        }
+        auto read = read_snapshot();
+        if (txn.blocks && txn.blocks->writes.contains(key.chunk)) read.version.reset();
+        return read;
     }
     TxnEditBlock(txn, store, key, TxnBlockAction::kObserve);
     const auto& blocks = *txn.blocks;
@@ -3758,12 +3784,15 @@ BlockReadMetadata CommandEngine::TxnGetBlock(SessionTransaction& txn, ChunkStore
 }
 
 void CommandEngine::TxnEditBlock(SessionTransaction& txn, ChunkStore& store, TxnBlockKey key,
-    TxnBlockAction action, const std::vector<ColumnAssignment>* assignments) {
+    TxnBlockAction action, const std::vector<ColumnAssignment>* assignments, bool count_read) {
     const bool observe = action == TxnBlockAction::kObserve;
+    count_read = count_read || observe;
     const auto& geometry = store.geometry();
     const auto& layout = geometry.layout();
     if (txn.read_set.contains(key.chunk) || txn.writes.contains(key.chunk)) {
-        if (observe) throw std::logic_error("a promoted block read uses the whole-chunk view");
+        store.RequireRegisteredTxnSnapshot(*txn.snapshot);
+        if (count_read) TxnRead(txn, store, std::span<const ChunkCoord>(&key.chunk, 1U));
+        if (observe) return;
         TxnWrite(txn, store, key.chunk, [&](ChunkState& state) {
             if (assignments) store.SetBlockInStateAtIndex(state, key.index, *assignments,
                 geometry.checks() ? std::optional{key.chunk} : std::nullopt);
@@ -3773,7 +3802,7 @@ void CommandEngine::TxnEditBlock(SessionTransaction& txn, ChunkStore& store, Txn
     }
     auto& blocks = TxnBlocks(txn, store);
     const auto& limits = store.query_limits();
-    if (observe && !blocks.reads.contains(key.chunk) &&
+    if (count_read && !blocks.reads.contains(key.chunk) &&
         txn.read_set.size() + blocks.reads.size() >= limits.txn_max_read_chunks) {
         throw std::invalid_argument("a transaction reads at most " + std::to_string(limits.txn_max_read_chunks) + " chunks");
     }
@@ -3783,7 +3812,7 @@ void CommandEngine::TxnEditBlock(SessionTransaction& txn, ChunkStore& store, Txn
 
     const auto prepare_and_publish = [&] {
         std::pmr::set<ChunkCoord> read_admission(&blocks.memory);
-        if (observe && !blocks.reads.contains(key.chunk)) read_admission.insert(key.chunk);
+        if (count_read && !blocks.reads.contains(key.chunk)) read_admission.insert(key.chunk);
         std::pmr::map<ChunkCoord, SessionTxnBlocks::WrittenChunk> write_admission(&blocks.memory);
         auto written_chunk = blocks.writes.find(key.chunk);
         const bool new_write = !observe && written_chunk == blocks.writes.end();
@@ -3792,6 +3821,7 @@ void CommandEngine::TxnEditBlock(SessionTransaction& txn, ChunkStore& store, Txn
         const auto found = rows.find(key);
         std::optional<TxnBlockSnapshot> snapshot;
         if (found == rows.end()) snapshot.emplace(store.ReadBlockAtSnapshot(*txn.snapshot, key.chunk, key.index, &blocks.memory));
+        else store.RequireRegisteredTxnSnapshot(*txn.snapshot);
         const auto& before = snapshot ? *snapshot : found->second.before;
         const auto& current = snapshot ? snapshot->row : *blocks.deltas.Read(key);
         std::optional<TxnBlockRow> replacement;
@@ -3822,9 +3852,8 @@ void CommandEngine::TxnEditBlock(SessionTransaction& txn, ChunkStore& store, Txn
         auto edit = blocks.deltas.Prepare(key, before, action, replacement ? &*replacement : nullptr);
         if (!observe) EnterStatementDecision();
         blocks.deltas.Publish(std::move(edit));
-        if (observe) {
-            blocks.reads.merge(read_admission);
-        } else {
+        blocks.reads.merge(read_admission);
+        if (!observe) {
             written_chunk->second = next;
             if (new_write) blocks.writes.merge(write_admission);
         }
@@ -3876,18 +3905,46 @@ void CommandEngine::TxnWrite(
     const std::function<void(ChunkState&)>& change) {
     auto own = txn.writes.find(coord);
     const bool created = own == txn.writes.end();
-    TxnOverlayCharge overlay_charge;
     if (created) {
         const auto limit = catalog_->query_limits().txn_max_written_chunks;
         if ((!txn.blocks || !txn.blocks->writes.contains(coord)) && TxnWrittenChunkCount(txn) >= limit) {
             throw TxnWrittenChunksError(limit);
         }
-        auto overlay = TxnBlockOverlay(txn, store, coord, overlay_charge);
-        own = txn.writes.emplace(coord, overlay ? std::move(*overlay) : store.ReadChunkStateAt(*txn.snapshot, coord)).first;
     }
+    const auto policy = created ? detail::ChunkStoragePolicyPtr{} : detail::ChunkVarsStorageAccess::Policy(own->second.vars);
+    if (policy.get() || (created && txn.blocks && txn.blocks->writes.contains(coord))) {
+        TxnOverlayCharge charge;
+        auto next = TxnBlockOverlay(txn, store, coord, charge);
+        const auto before = created ? 0U : NonVariableStateBytes(own->second);
+        if (!next) {
+            charge.Reserve(txn.blocks->memory, before);
+            charge.SetPolicy(policy);
+            next.emplace(ViewTxnState(own->second).CopyState(policy));
+        }
+        const bool was_written = next->written;
+        EnterStatementDecision();
+        change(*next);
+        next->written = next->written || was_written ||
+            ChunkPopulated(store.geometry(), next->presence_bitmap, next->chunk_columns.get());
+        charge.Resize(NonVariableStateBytes(*next));
+        // Whole forms may replace the variable section with a decoded value.
+        // Admit its retained buffers through the same policy before publishing it.
+        if (detail::ChunkVarsStorageAccess::Policy(next->vars).get() != charge.policy().get())
+            next->vars = detail::ChunkVarsStorageAccess::Clone(next->vars, charge.policy());
+        if (created) txn.writes.emplace(coord, std::move(*next));
+        else own->second = std::move(*next);
+        charge.Transfer();
+        txn.bytes -= before;
+        txn_budget_.bytes.fetch_sub(before);
+        txn.blocks->writes.erase(coord);
+        txn.blocks->deltas.ForgetRows(coord);
+        return;
+    }
+
+    if (created) own = txn.writes.emplace(coord, store.ReadChunkStateAt(*txn.snapshot, coord)).first;
     ChunkState& state = own->second;
     const bool was_written = state.written;
-    const std::size_t before = created ? overlay_charge.bytes() : StateBytes(state);
+    const std::size_t before = created ? 0U : StateBytes(state);
     // The copy as it was, put back when the change or a limit throws.
     std::optional<ChunkState> saved;
     if (!created) {
@@ -3932,7 +3989,6 @@ void CommandEngine::TxnWrite(
             txn_budget_.bytes.fetch_sub(before - after);
         }
         txn.bytes = txn.bytes - before + after;
-        overlay_charge.Transfer();
         if (txn.blocks) {
             txn.blocks->writes.erase(coord);
             txn.blocks->deltas.ForgetRows(coord);
@@ -4111,10 +4167,9 @@ std::string CommandEngine::BlockWriteWithExpressions(
     auto& txn = *session.transaction;
     const ChunkCoord coord = BlockCoord(geometry, x, y, z);
     RequireTxnMessageRoom(txn, message);
-    // Reading chunk columns adds a whole-chunk dependency. Row-only
-    // conditions and RETURNING observe the block even when a write is refused.
-    if (plan.reads_chunk_columns) TxnRead(txn, store, std::span<const ChunkCoord>(&coord, 1U));
-    auto read = plan.reads_chunk ? TxnGetBlock(txn, store, x, y, z) : BlockReadMetadata{};
+    // Capture the view before admitting any read dependency. RETURNING can
+    // still refuse the row on its byte bound while evaluating the write.
+    auto read = plan.reads_chunk ? TxnGetBlock(txn, store, x, y, z, /*observe=*/false) : BlockReadMetadata{};
     auto& block = read.values;
     std::vector<ColumnValue> chunk_columns;
     auto version = read.version.value_or(0U);
@@ -4123,23 +4178,28 @@ std::string CommandEngine::BlockWriteWithExpressions(
         const ChunkState& state = own->second;
         if (plan.reads_chunk_columns) chunk_columns = store.ChunkColumnValues(state.chunk_columns.get());
         version = store.ReportedVersion(state.version);
-    } else if (plan.reads_chunk_columns) {
-        chunk_columns = store.ChunkColumnValues(store.ReadChunkStateAt(*txn.snapshot, coord).chunk_columns.get());
-    } else if (plan.reads_chunk && txn.blocks && txn.blocks->writes.contains(coord)) {
-        version = store.ReportedVersion(txn.blocks->deltas.rows().lower_bound({coord, 0U})->second.before.version);
+    } else {
+        if (plan.reads_chunk_columns)
+            chunk_columns = store.ChunkColumnValues(store.ReadChunkStateAt(*txn.snapshot, coord).chunk_columns.get());
+        if (plan.reads_chunk && txn.blocks && txn.blocks->writes.contains(coord))
+            version = store.ReportedVersion(txn.blocks->deltas.rows().lower_bound({coord, 0U})->second.before.version);
     }
     std::vector<ColumnAssignment> assignments;
     const BlockWriteView view{.values = block ? &*block : nullptr, .chunk_columns = chunk_columns, .version = version,
         .written = visible_version.has_value()};
-    if (!decide(view, assignments)) {
+    const bool applied = decide(view, assignments);
+    const auto key = BlockKey(geometry, x, y, z);
+    if (plan.reads_chunk_columns) TxnRead(txn, store, std::span<const ChunkCoord>(&coord, 1U));
+    if (!applied) {
+        if (plan.reads_chunk && !plan.reads_chunk_columns) TxnEditBlock(txn, store, key, TxnBlockAction::kObserve);
         if (rows) {
             session.refused_write = refused();
             return std::move(*rows).Reply(ReturningPrefix(false, visible_version.has_value(), visible_version.value_or(0U)), {}, continuation);
         }
         return ErrorReply(ConditionFailedError(version));
     }
-    TxnEditBlock(txn, store, BlockKey(geometry, x, y, z),
-        del == nullptr ? TxnBlockAction::kReplace : TxnBlockAction::kDelete, del == nullptr ? &assignments : nullptr);
+    TxnEditBlock(txn, store, key, del == nullptr ? TxnBlockAction::kReplace : TxnBlockAction::kDelete,
+        del == nullptr ? &assignments : nullptr, plan.reads_chunk && !plan.reads_chunk_columns);
     if (message) txn.message = std::move(message);
     // The chunk is the transaction's own until COMMIT: no version yet.
     if (rows) return std::move(*rows).Reply(ReturningPrefix(true, false, 0U), {}, continuation);

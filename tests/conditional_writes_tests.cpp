@@ -242,8 +242,8 @@ void TestConditions() {
     assert(plan.plan == Plan::kDiscard && Contains(plan.reject_response, "NO_TABLE"));
 }
 
-// E3: in a transaction a condition reads the transaction's view and is a
-// read of the chunk at COMMIT; values read the view too.
+// E3: in a transaction a condition observes its row at COMMIT. Computed
+// values also read the transaction's view.
 void TestTransactions() {
     Fixture f;
     SessionState other;
@@ -270,13 +270,21 @@ void TestTransactions() {
     ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
     ExpectReply(f.Coins(), Int(3));
 
-    // The chunk a failed condition read changes before COMMIT: CONFLICT.
+    // A neighboring edit leaves the failed condition's observation valid.
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectError(f.Run("SET BLOCK 0 0 IN bank coins = 0 IF coins > 100"), "CONDITION_FAILED");
     ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 1"), "_\r\n");
     (void)VersionOf(f.Run(other, "SET BLOCK 1 1 IN bank coins = 200"));
+    (void)VersionOf(f.Run("COMMIT"));
+    ExpectReply(f.Coins(8, 8), Int(1));
+
+    // A change to the observed block still invalidates a failed condition.
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectError(f.Run("SET BLOCK 0 0 IN bank coins = 0 IF coins > 100"), "CONDITION_FAILED");
+    ExpectReply(f.Run("SET BLOCK 8 8 IN bank coins = 2"), "_\r\n");
+    (void)VersionOf(f.Run(other, "SET BLOCK 0 0 IN bank coins = 4"));
     ExpectError(f.Run("COMMIT"), "CONFLICT");
-    ExpectReply(f.Run("GET BLOCK 8 8 FROM bank"), "_\r\n");
+    ExpectReply(f.Coins(8, 8), Int(1));
 
     // Computed values without a condition rely on the write's own check.
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");

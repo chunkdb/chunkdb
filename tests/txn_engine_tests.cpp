@@ -3,6 +3,7 @@
 // transaction refuses, conflicts and limits.
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include "chunkdb/engine.hpp"
@@ -88,9 +90,10 @@ struct Fixture {
     chunkdb::SessionState a;
     chunkdb::SessionState b;
 
-    explicit Fixture(chunkdb::EngineConfig config = {}) {
+    explicit Fixture(chunkdb::EngineConfig config = {}, std::size_t history_bytes = chunkdb::kDefaultTxnHistoryBytes) {
         chunkdb::CatalogConfig catalog_config;
         catalog_config.data_dir = dir.path();
+        catalog_config.txn_history_bytes = history_bytes;
         catalog = std::make_shared<chunkdb::TableCatalog>(catalog_config);
         config.require_auth = false;
         config.server_version = "test";
@@ -370,15 +373,105 @@ void TestSparseByteBudgets() {
 
 void TestRebaseCombinedVariableBound() {
     Fixture f;
-    ExpectReply(f.Run(f.a, "CREATE TABLE sized (note text(8) NULL) CHUNK 4 x 4 WITH var_max_chunk_bytes = 28"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "CREATE TABLE sized (n u8, note text(8) NULL) CHUNK 4 x 4 WITH var_max_chunk_bytes = 28"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN sized note = 'abc'"), "_\r\n");
     ExpectReply(f.Run(f.b, "SET BLOCK 1 0 IN sized note = 'def'"), "_\r\n");
     (void)VersionOf(f.Run(f.a, "COMMIT"));
     ExpectError(f.Run(f.b, "COMMIT"), "INVALID_ARGUMENT variable-byte limit");
-    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM sized"), "*1\r\n$3\r\nabc\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM sized COLUMNS note"), "*1\r\n$3\r\nabc\r\n");
     ExpectReply(f.Run(f.b, "GET BLOCK 1 0 FROM sized"), "_\r\n");
+
+    ExpectReply(f.Run(f.a, "CREATE TABLE defaults (n u8) CHUNK 4 x 4 "
+        "CHUNK COLUMNS (label text(20) DEFAULT 'abcdefghijklmnopqrst') WITH var_max_chunk_bytes = 28"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "DELETE BLOCK 0 0 FROM defaults PUBLISH 'audit' 'refused'"), "_\r\n");
+    ExpectError(f.Run(f.a, "COMMIT"), "INVALID_ARGUMENT variable-byte limit");
+    ExpectReply(f.Run(f.b, "GET CHUNK 0 0 FROM defaults"), "_\r\n");
+}
+
+void TestPromotionChargesVariableOffsets() {
+    for (const bool global : {false, true}) {
+        constexpr std::size_t limit = 1U << 20U;
+        chunkdb::EngineConfig config;
+        if (global) config.txn_total_bytes = limit;
+        else config.txn_max_bytes = limit;
+        Fixture f(config);
+        ExpectReply(f.Run(f.a, "CREATE TABLE dense (n u8, a text(1) NULL, b text(1) NULL) CHUNK 256 x 256"), "+OK\r\n");
+        {
+            const auto lease = f.catalog->Find("dense")->Acquire();
+            auto& store = lease->store();
+            auto state = store.ReadChunkState(chunkdb::ChunkCoord{});
+            constexpr std::uint32_t present = 35000U;
+            std::fill_n(state.presence_bitmap.begin(), present / 8U, std::uint8_t{0xFFU});
+            const std::uint8_t value[] = {'x'};
+            state.vars.reserve(2U * present, 2U * present * (chunkdb::kVarEntryHeaderBytes + 1U));
+            const auto& columns = store.geometry().layout().schema().columns;
+            for (const auto id : {columns[1].id, columns[2].id})
+                for (std::uint32_t index = 0U; index < present; ++index)
+                    state.vars.Assign({id, index}, value);
+            assert(state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() < limit);
+            assert(state.vars.encoded_size() + state.vars.size() * sizeof(std::uint32_t) > limit);
+            (void)store.WriteChunkState({}, std::move(state), std::nullopt);
+        }
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN dense n = 7"), "_\r\n");
+        const auto sparse_bytes = f.a.transaction->bytes;
+        ExpectError(f.Run(f.a, "GET CHUNK 0 0 FROM dense"),
+            global ? "INVALID_ARGUMENT --txn-total-bytes" : "INVALID_ARGUMENT --txn-max-bytes");
+        assert(f.a.transaction->bytes == sparse_bytes);
+        assert(f.a.transaction->writes.empty());
+        (void)VersionOf(f.Run(f.a, "COMMIT"));
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM dense COLUMNS n"), Value(7));
+    }
+}
+
+void TestPromotionKeepsVariableCapacityCharged() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "CREATE TABLE capacity (n u8, note text(4096) NULL) CHUNK 4 x 4"), "+OK\r\n");
+    (void)VersionOf(f.Run(f.a, "SET BLOCK 0 0 IN capacity note = $1", {std::string(4096U, 'x')}));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "DELETE BLOCK 0 0 FROM capacity"), "_\r\n");
+    assert(ChunkHeaderOf(f.Run(f.a, "GET CHUNK 0 0 FROM capacity")).flags == chunkdb::kChunkFormPrivate);
+    const auto& state = f.a.transaction->writes.at(chunkdb::ChunkCoord{});
+    assert(state.vars.empty() && state.vars.Encode().capacity() >= 4096U);
+    assert(f.a.transaction->bytes >= state.payload.size() + state.presence_bitmap.size() + state.vars.Encode().capacity());
+    auto& charged = f.a.transaction->budget->bytes;
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+    assert(charged.load() == 0U);
+}
+
+void TestCachedBlockChecksSnapshotRegistration() {
+    Fixture f({}, 1U);
+    for (const auto* cached_statement : {"GET BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 3"}) {
+        (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+        (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
+        assert(f.RegisteredSnapshots() == 0U);
+        ExpectError(f.Run(f.a, cached_statement), "CONFLICT reason=history_limit");
+        assert(f.a.transaction->bytes == 0U);
+        ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+        ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(2));
+    }
+}
+
+void TestFirstWriteThenDelete() {
+    Fixture f;
+    for (const int promotion : {0, 1, 2}) {
+        const auto chunk = std::to_string(promotion);
+        const auto block = std::to_string(promotion * 4);
+        const auto get = "GET CHUNK " + chunk + " 0 FROM t";
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK " + block + " 0 IN t n = 1"), "_\r\n");
+        if (promotion == 1) assert(ChunkHeaderOf(f.Run(f.a, get)).flags == chunkdb::kChunkFormPrivate);
+        ExpectReply(f.Run(f.a, "DELETE BLOCK " + block + " 0 FROM t"), "_\r\n");
+        if (promotion == 2) assert(ChunkHeaderOf(f.Run(f.a, get)).flags == chunkdb::kChunkFormPrivate);
+        const auto committed = VersionOf(f.Run(f.a, "COMMIT"));
+        assert(ChunkVersionOf(f.Run(f.b, get)) == committed);
+        ExpectReply(f.Run(f.b, "GET BLOCK " + block + " 0 FROM t"), "_\r\n");
+    }
 }
 
 void TestRollbackAndStatements() {
@@ -749,6 +842,10 @@ int main() {
     TestChunkPromotion();
     TestSparseByteBudgets();
     TestRebaseCombinedVariableBound();
+    TestPromotionChargesVariableOffsets();
+    TestPromotionKeepsVariableCapacityCharged();
+    TestCachedBlockChecksSnapshotRegistration();
+    TestFirstWriteThenDelete();
     TestRollbackAndStatements();
     TestChunkStatements();
     TestDurationLimit();

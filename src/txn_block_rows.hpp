@@ -21,7 +21,6 @@ void ValidateTxnBlockRow(const ChunkLayout& layout, const TxnBlockRow& row);
     std::span<const ColumnAssignment> assignments, std::pmr::memory_resource* resource);
 [[nodiscard]] ColumnValue DecodeTxnBlockCell(const Column& column, const TxnBlockCell& cell);
 [[nodiscard]] std::optional<std::vector<ColumnValue>> DecodeTxnBlockRow(const ChunkLayout& layout, const TxnBlockRow& row);
-[[nodiscard]] std::size_t TxnBlockCellVariableBytes(const Column& column, const TxnBlockRow& row, std::size_t index) noexcept;
 [[nodiscard]] std::size_t TxnBlockVariableBytes(const ChunkLayout& layout, const TxnBlockRow& row) noexcept;
 void RequireTxnBlockPendingFits(const ChunkLayout& layout, const TxnBlockRow& row);
 void OverlayTxnBlockRow(const ChunkLayout& layout, ChunkState& state, std::size_t index, const TxnBlockRow& row);
