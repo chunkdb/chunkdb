@@ -255,6 +255,33 @@ struct ReplicaLargeChunk {
     std::unordered_map<chunkdb::ChunkCoord, std::shared_ptr<ReplicaChunk>, chunkdb::ChunkCoordHash> chunks;
 };
 
+struct BucketPosition {
+    std::size_t index = 0;
+    std::size_t count = 0;
+    std::size_t occupants = 0;
+    std::size_t predecessors = 0;
+};
+
+template <typename Map>
+BucketPosition InspectBucket(const Map& map, const typename Map::key_type& key) {
+    BucketPosition result{.index = map.bucket(key), .count = map.bucket_count()};
+    // libstdc++ keeps each bucket's chain in map iteration order. Count in
+    // that order to avoid GCC's stateful-hasher warning from local iterators.
+    bool found = false;
+    for (const auto& entry : map) {
+        const auto& coord = entry.first;
+        if (map.bucket(coord) != result.index) continue;
+        ++result.occupants;
+        if (coord == key) {
+            found = true;
+        } else if (!found) {
+            ++result.predecessors;
+        }
+    }
+    if (!found) throw std::logic_error("replica bucket does not contain the lookup key");
+    return result;
+}
+
 class ReplicaMaps {
   public:
     void Insert(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord, std::uint64_t marker) {
@@ -266,26 +293,31 @@ class ReplicaMaps {
     }
 
     [[nodiscard]] std::uint64_t Find(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord) {
-        const chunkdb::LargeChunkCoord large_coord = geometry.ChunkToLarge(coord);
-        std::shared_ptr<ReplicaLargeChunk> large;
-        {
-            std::lock_guard lock(mutex_);
-            const auto it = large_chunks_.find(large_coord);
-            if (it == large_chunks_.end()) {
-                throw std::logic_error("replica has no large chunk for a loaded chunk");
-            }
-            large = it->second;
+        const auto large = FindLarge(geometry.ChunkToLarge(coord));
+        return FindRegular(*large, coord)->marker;
+    }
+
+    [[nodiscard]] std::shared_ptr<ReplicaLargeChunk> FindLarge(const chunkdb::LargeChunkCoord& coord) {
+        std::lock_guard lock(mutex_);
+        const auto it = large_chunks_.find(coord);
+        if (it == large_chunks_.end()) {
+            throw std::logic_error("replica has no large chunk for a loaded chunk");
         }
-        std::shared_ptr<ReplicaChunk> chunk;
-        {
-            std::lock_guard lock(large->mutex);
-            const auto it = large->chunks.find(coord);
-            if (it == large->chunks.end()) {
-                throw std::logic_error("replica has no entry for a loaded chunk");
-            }
-            chunk = it->second;
+        return it->second;
+    }
+
+    [[nodiscard]] static std::shared_ptr<ReplicaChunk> FindRegular(
+        ReplicaLargeChunk& large, const chunkdb::ChunkCoord& coord) {
+        std::lock_guard lock(large.mutex);
+        const auto it = large.chunks.find(coord);
+        if (it == large.chunks.end()) {
+            throw std::logic_error("replica has no entry for a loaded chunk");
         }
-        return chunk->marker;
+        return it->second;
+    }
+
+    [[nodiscard]] BucketPosition LargeBucket(const chunkdb::LargeChunkCoord& coord) const {
+        return InspectBucket(large_chunks_, coord);
     }
 
   private:
@@ -337,6 +369,20 @@ constexpr const char* kMetricNames[kMetricCount] = {"read", "write", "lookup"};
 constexpr const char* kSideNames[kSideCount] = {"many", "one"};
 
 using RunTimings = std::array<std::array<WindowTiming, kSideCount>, kMetricCount>;
+
+enum LookupStage { kLargeLookup, kRegularLookup, kCoordHash, kLookupStageCount };
+constexpr const char* kLookupStageNames[kLookupStageCount] = {"large_lookup", "regular_lookup", "coord_hash"};
+
+struct LookupBreakdown {
+    std::array<double, kLookupStageCount> times{};
+    BucketPosition large_bucket{};
+    BucketPosition regular_bucket{};
+};
+
+struct RunResult {
+    RunTimings timings{};
+    LookupBreakdown lookup{};
+};
 
 struct World {
     std::unique_ptr<chunkdb::ChunkStore> store;
@@ -397,6 +443,40 @@ void LookupWindow(World& world, const Sequence& sequence, bool timed, WindowTimi
     }
 }
 
+LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one) {
+    const auto ops = one.chunk_coord.size();
+    const auto& geometry = world.store->geometry();
+    std::vector<chunkdb::LargeChunkCoord> large_coords;
+    large_coords.reserve(ops);
+    for (const auto& coord : one.chunk_coord) {
+        large_coords.push_back(geometry.ChunkToLarge(coord));
+    }
+    const auto large = world.replica.FindLarge(large_coords.front());
+    const auto hash = large->chunks.hash_function();
+    const auto time = [ops](auto&& op) {
+        for (std::size_t i = 0; i < ops; ++i) op(i);
+        return TimeWindow(ops, op).ns_per_op;
+    };
+
+    LookupBreakdown result;
+    std::size_t mismatches = 0;
+    result.times[kLargeLookup] = time([&](std::size_t i) {
+        mismatches += world.replica.FindLarge(large_coords[i]) != large ? 1U : 0U;
+    });
+    std::uint64_t markers = 0;
+    result.times[kRegularLookup] = time([&](std::size_t i) {
+        markers += ReplicaMaps::FindRegular(*large, one.chunk_coord[i])->marker;
+    });
+    std::size_t hashes = 0;
+    result.times[kCoordHash] = time([&](std::size_t i) { hashes += hash(one.chunk_coord[i]); });
+    if (mismatches != 0 || markers != 0 || hashes != hash(one.chunk_coord.front()) * ops * 2U) {
+        throw std::logic_error("one-chunk lookup breakdown did not find the expected values");
+    }
+    result.large_bucket = world.replica.LargeBucket(large_coords.front());
+    result.regular_bucket = InspectBucket(large->chunks, one.chunk_coord.front());
+    return result;
+}
+
 void RequireUnchanged(const chunkdb::StoreRuntimeStats& before, const chunkdb::StoreRuntimeStats& after) {
     if (after.unique_loaded_chunks != before.unique_loaded_chunks || after.evictions != before.evictions ||
         after.checkpoints != before.checkpoints || after.wal_batch_flushes != before.wal_batch_flushes) {
@@ -405,7 +485,7 @@ void RequireUnchanged(const chunkdb::StoreRuntimeStats& before, const chunkdb::S
     }
 }
 
-RunTimings RunOnce(
+RunResult RunOnce(
     const Args& args, const std::filesystem::path& workspace, std::size_t run, const Sequence (&sequences)[kSideCount]) {
     // Declared before the store, so the store is closed before its
     // directory is deleted.
@@ -441,7 +521,8 @@ RunTimings RunOnce(
     }
 
     const auto before = world.store->RuntimeStats();
-    RunTimings timings{};
+    RunResult result;
+    auto& timings = result.timings;
     const bool many_first = run % 2 == 0;
     for (int order = 0; order < kSideCount; ++order) {
         const int side = (order == 0) == many_first ? kMany : kOne;
@@ -457,7 +538,8 @@ RunTimings RunOnce(
     }
     RequireUnchanged(before, world.store->RuntimeStats());
 
-    return timings;
+    if (args.lookup_breakdown) result.lookup = MeasureLookupBreakdown(world, sequences[kOne]);
+    return result;
 }
 
 struct Spread {
@@ -478,6 +560,11 @@ void PrintSpread(const char* metric, const char* side, std::size_t runs, const S
     std::cout << "summary metric=" << metric << " side=" << side << " runs=" << runs << std::fixed
               << std::setprecision(1) << " median_ns_per_op=" << spread.median << " min_ns_per_op=" << spread.min
               << " max_ns_per_op=" << spread.max << '\n';
+}
+
+void PrintBucket(const char* map, const BucketPosition& bucket) {
+    std::cout << "bucket map=" << map << " side=one index=" << bucket.index << " count=" << bucket.count
+              << " occupants=" << bucket.occupants << " predecessors=" << bucket.predecessors << '\n';
 }
 
 }  // namespace
@@ -514,6 +601,7 @@ int main(int argc, char** argv) {
                   << std::flush;
 
         std::array<std::array<std::vector<double>, kSideCount + 1>, kMetricCount> values;
+        std::array<std::vector<double>, kLookupStageCount> lookup_values;
         std::set<std::pair<std::int64_t, std::int64_t>> large_chunks;
         for (std::uint32_t index = 0; index < args.chunks; ++index) {
             const auto coord = ChunkOf(index);
@@ -531,7 +619,8 @@ int main(int argc, char** argv) {
             chunkdb::bench::DataDirCleanup::kEmpty);
         if (args.keep_data) std::cerr << "benchmark data kept in " << workspace.path() << '\n';
         for (std::size_t run = 0; run < args.runs; ++run) {
-            const RunTimings timings = RunOnce(args, workspace.path(), run, sequences);
+            const auto result = RunOnce(args, workspace.path(), run, sequences);
+            const auto& timings = result.timings;
             for (int metric = 0; metric < kMetricCount; ++metric) {
                 for (int side = 0; side < kSideCount; ++side) {
                     const auto& timing = timings[metric][side];
@@ -543,6 +632,16 @@ int main(int argc, char** argv) {
                 }
                 values[metric][kSideCount].push_back(timings[metric][kMany].ns_per_op - timings[metric][kOne].ns_per_op);
             }
+            if (args.lookup_breakdown) {
+                if (run == 0) {
+                    std::cout << "lookup_breakdown coordinate_hash_seed=" << chunkdb::detail::CoordinateHashSeed() << '\n';
+                    PrintBucket("large", result.lookup.large_bucket);
+                    PrintBucket("regular", result.lookup.regular_bucket);
+                }
+                for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                    lookup_values[stage].push_back(result.lookup.times[stage]);
+                }
+            }
             std::cout << std::flush;
         }
 
@@ -551,6 +650,11 @@ int main(int argc, char** argv) {
                 PrintSpread(kMetricNames[metric], kSideNames[side], args.runs, SpreadOf(values[metric][side]));
             }
             PrintSpread(kMetricNames[metric], "many-minus-one", args.runs, SpreadOf(values[metric][kSideCount]));
+        }
+        if (args.lookup_breakdown) {
+            for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                PrintSpread(kLookupStageNames[stage], "one", args.runs, SpreadOf(lookup_values[stage]));
+            }
         }
         return 0;
     } catch (const std::exception& e) {

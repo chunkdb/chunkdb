@@ -20,6 +20,7 @@ struct Args {
     std::filesystem::path data_dir;
     bool keep_data = false;
     bool help = false;
+    bool lookup_breakdown = false;
 };
 
 inline constexpr char kUsage[] =
@@ -28,7 +29,8 @@ inline constexpr char kUsage[] =
     "  --ops N          operations per timed window, a multiple of 1024 (default 204800)\n"
     "  --runs N         runs, each on a fresh store (default 15)\n"
     "  --data-dir PATH  parent of a new benchmark workspace (default: temp dir)\n"
-    "  --keep-data      keep the benchmark workspace\n";
+    "  --keep-data      keep the benchmark workspace\n"
+    "  --lookup-breakdown  time each map lookup and the hash for the one-chunk key\n";
 
 inline Args ParseArgs(int argc, const char* const* argv) {
     Args args;
@@ -60,6 +62,8 @@ inline Args ParseArgs(int argc, const char* const* argv) {
             }
         } else if (arg == "--keep-data") {
             args.keep_data = true;
+        } else if (arg == "--lookup-breakdown") {
+            args.lookup_breakdown = true;
         } else if (arg == "--help" || arg == "-h") {
             args.help = true;
         } else {

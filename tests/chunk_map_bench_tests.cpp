@@ -270,6 +270,12 @@ void TestSizesMustBePositiveDigits() {
     assert(Parse({"--help"}).help);
 }
 
+void TestLookupBreakdownIsOptIn() {
+    assert(!Parse({}).lookup_breakdown);
+    assert(Parse({"--lookup-breakdown", "--runs", "2"}).lookup_breakdown);
+    assert(Rejected({"--lookup-breakdown", "1"}));
+}
+
 }  // namespace
 
 int main() {
@@ -286,5 +292,6 @@ int main() {
     TestDefaultDataDirUsesTempParent();
     TestLatencyPercentilesInterpolateSmallSamples();
     TestSizesMustBePositiveDigits();
+    TestLookupBreakdownIsOptIn();
     return 0;
 }
