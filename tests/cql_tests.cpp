@@ -898,6 +898,18 @@ void TestSelections() {
     ExpectError("GET BLOCKS 0 0 TO 1 1 1 FROM t", "BLOCKS endpoints have different dimensions");
     ExpectError("GET AREA 0 0 TO 1 1 FROM t WHERE a = 1 WHERE a = 2", "WHERE is given twice");
 
+    const auto value = Get<cql::GetBlockValues>(
+        "GET BLOCKS FROM t WHERE a BETWEEN $1 AND 10 ALLOW SCAN COLUMNS b LIMIT 5 AFTER 'cursor'", 1);
+    assert(value.table == "t" && value.where && value.allow_scan && value.limit == 5U && value.after == "cursor");
+    assert((value.columns == std::vector<std::string>{"b"}));
+    assert(Get<cql::GetArea>("GET BLOCKS 0 0 TO 1 1 FROM t ALLOW SCAN WHERE a = 1").allow_scan);
+    ExpectError("GET BLOCKS FROM t LIMIT 1", "requires WHERE");
+    ExpectError("GET BLOCKS FROM t WHERE a = 1 AFTER 0", "expected a quoted block lookup cursor");
+    ExpectError("GET BLOCKS FROM t WHERE a = 1 AFTER 'x' AFTER 'y'", "AFTER is given twice");
+    ExpectError("GET BLOCKS FROM t WHERE a = 1 ALLOW SCAN ALLOW SCAN", "ALLOW SCAN is given twice");
+    ExpectError("GET BLOCKS 0 0 TO 1 1 FROM t ALLOW SCAN", "ALLOW SCAN requires WHERE");
+    ExpectError("GET AREA 0 0 TO 1 1 FROM t WHERE a = 1 ALLOW SCAN", "expected the end");
+
     const auto aggregate = Get<cql::Aggregate>("AGGREGATE BLOCKS 0 0 TO 9 9 FROM t COUNT(*) WHERE a > 0 BY CHUNK");
     assert(aggregate.blocks && !aggregate.around && aggregate.x1 == 9 && aggregate.where && aggregate.by_chunk);
     assert(!Get<cql::Aggregate>("AGGREGATE AREA 0 0 TO 9 9 FROM t COUNT(*)").blocks);

@@ -86,7 +86,7 @@ SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF 
 SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
 SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
-    [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition]
+    [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition] [ALLOW SCAN]
 SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
     [COLUMNS column, ...]
 COMPACT TOMBSTONES table BEFORE revision
@@ -123,6 +123,8 @@ edit:
 - SCAN CHUNKS accepts BLOCKS among its trailing options, with no AREA selector. Its COLUMNS can be parenthesized.
 - `SINCE`: include current identities with producing revisions greater than this value, including retained deletions.
 - `WHERE`: keep only blocks for which a [condition](../CQL.md#conditions) is true; see [Filter a scan](#filter-a-scan).
+- `ALLOW SCAN`: only for GET BLOCKS with TO and WHERE. The server scans rectangular selectors covering at most 16 chunks. For larger selectors, it uses a [qualifying index](BLOCKS.md#find-blocks-by-value) or requires ALLOW SCAN with the filter. LIMIT only bounds the requested cells on a page.
+- A rectangular indexed query must finish examining its key ranges within 4096 candidate positions. With ALLOW SCAN, an over-budget or unavailable index falls back to the coordinate scan. The reply keeps its chunk forms and coordinate order.
 - With WHERE or BLOCKS, each form holds only the matching blocks, and GET and scans without SINCE omit chunks with no matching blocks.
 - `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
 - `PUBLISH` publishes a message in the write's commit as for [blocks](BLOCKS.md#publish). For example, use `$2` for the message when `$1` is the chunk form. Frames bind by parameter number.
@@ -162,6 +164,7 @@ edit:
 | INVALID_ARGUMENT | An unpaged area exceeds the requested-cell limit, or the page LIMIT or AFTER is invalid for the selector. | Check the page arguments or read smaller areas. |
 | OUT_OF_RANGE | The encoded area reply exceeds its limit, or the first scan candidate exceeds the scan's data budget. | Read a smaller area or scan with a narrower result. |
 | INVALID_ARGUMENT | Encoded scan rows exceed the scan reply byte limit. | Request fewer rows or read chunk forms individually with GET CHUNK. |
+| INVALID_ARGUMENT `reason=no_index`, `reason=index_unavailable` or `reason=index_candidate_limit` | Filtered GET BLOCKS covers more than 16 chunks and cannot use an index within its bound. | Add ALLOW SCAN, use a smaller selector or narrow an indexed comparison. |
 | OUT_OF_RANGE reason=area_entry_too_large | One chunk cannot fit the response limit. | Read it with GET CHUNK or fewer COLUMNS; continue AFTER it. |
 | RESYNC_REQUIRED reason=history_lost | SINCE is below the retained-deletion floor. | Rebuild the consumer's state and resume at an admitted position. |
 | DISK_FULL reason=disk_full | The filesystem ran out of space during the request, including a WAL write or close during eviction that could be rolled back. | Free space before retrying. |

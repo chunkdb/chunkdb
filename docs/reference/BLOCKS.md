@@ -1,4 +1,4 @@
-# GET BLOCK, GET BLOCKS by point, SET BLOCK, DELETE BLOCK
+# GET BLOCK, GET BLOCKS by point or value, SET BLOCK, DELETE BLOCK
 
 You can read one or several grid cells and update or remove individual cells.
 Run examples in the [CLI shell](../QUICK_START.md#2-connect-the-shell).
@@ -135,6 +135,33 @@ In a read-write transaction, each distinct containing chunk counts once toward t
 A cancelled or timed-out read leaves the read set unchanged.
 For a rectangle, use [GET BLOCKS with TO](CHUNKS.md#syntax).
 To edit a list of blocks within one chunk, use [SET CHUNK BLOCKS](CHUNKS.md#edit-several-blocks-in-one-chunk).
+
+## Find blocks by value
+
+```cql
+GET BLOCKS FROM table WHERE condition [COLUMNS column, ...] [LIMIT n] [AFTER 'cursor'] [ALLOW SCAN]
+```
+
+The statement requires READ. It returns a page of rows `[x, y(, z), values...]` for present blocks with coordinates in the signed 64-bit range. Values follow COLUMNS or table schema order. Options may appear in any order, once each.
+
+```cql
+CREATE INDEX by_kind ON terrain (kind)
+GET BLOCKS FROM terrain WHERE kind = 1 AND height > 10 COLUMNS height LIMIT 100
+```
+
+Put the preferred indexed comparison first in a top-level AND. The first usable conjunct chooses one [fixed-width index](TABLES.md#secondary-indexes). A bare block column compared with a literal or binary parameter by `=`, `<`, `<=`, `>` or `>=` qualifies on either side. A bare column also qualifies with BETWEEN, IN, or IS NOT NULL. Bits columns support equality, IN and IS NOT NULL. IS NOT NULL on a float column needs a scan or another usable conjunct because it can match NaN. Null or NaN operands cannot match equality or an ordered comparison. The server checks the complete condition on candidates, including other AND terms and any nested OR.
+
+An OR or NOT around the whole condition, IS NULL, `<>`, and computations on the indexed operand do not select an index. A condition with potentially failing integer arithmetic uses a scan so it reports evaluation errors even on rows an index would skip. ALLOW SCAN permits the fallback wherever a usable index is absent. The server still chooses an eligible index. Transactions use a scan of their snapshot and any staged writes. A server opened read-only also needs ALLOW SCAN for this form.
+
+The reply has `rows`, `more` and `after`. LIMIT counts rows, defaults to 1024, and accepts 1 through 1024. A page examines at most 4096 index positions or 4096 block slots across at most 64 chunks on a scan. Indexed pages order by index key, chunk coordinates, then local block index. Scans order by chunk coordinates, then local block index. This is the order of slots within a chunk, with local x varying fastest, then y, then z. Continue with the returned `after` as a quoted string while `more` is true, even if `rows` is empty. Reuse the same filter and parameters. Outside a transaction, each request sees its own current read state.
+
+An indexed continuation requires the same usable index. If it becomes unavailable, restart the lookup with ALLOW SCAN to permit a scan. A scan continuation keeps its scan order and still requires ALLOW SCAN. Read-write transactions record the scanned chunks as whole-chunk reads.
+
+| Error | When |
+| --- | --- |
+| `INVALID_ARGUMENT reason=no_index` | WHERE cannot use an index and a scan needs ALLOW SCAN. The error names the condition's columns. |
+| `INVALID_ARGUMENT reason=index_unavailable` | A matching index cannot serve the query, or an indexed cursor cannot continue on its plan. |
+| `OUT_OF_RANGE reason=response_limit` | The page framing or first row exceeds the response byte limit. Request fewer columns. |
 
 ## Publish
 

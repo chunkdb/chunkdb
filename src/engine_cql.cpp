@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <new>
@@ -58,6 +59,7 @@
 #include "store_manifest.hpp"
 #include "table_options_text.hpp"
 #include "table_stats.hpp"
+#include "table_indexes.hpp"
 #include "user_registry.hpp"
 #include "migrations.hpp"
 #include "reply_stream.hpp"
@@ -346,6 +348,120 @@ constexpr std::size_t kMaxStatementParameterBytes =
         std::chrono::system_clock::now().time_since_epoch()).count();
     filter.Bind(std::move(values), static_cast<std::uint64_t>(std::max<std::int64_t>(now, 0)));
     return filter;
+}
+
+constexpr std::size_t kBlockLookupRows = 1024U;
+constexpr std::size_t kBlockLookupCandidates = 4096U;
+constexpr std::size_t kBlockLookupScanChunks = 64U;
+constexpr std::size_t kSmallBlockSelectionChunks = 16U;
+
+std::string BlockLookupPlanError(std::string_view reason, const expr::Expression& condition) {
+    if (reason == "index_candidate_limit")
+        return Protocol::Error("INVALID_ARGUMENT", "indexed BLOCKS selection exceeds 4096 candidate positions; use ALLOW SCAN",
+            {{"reason", reason}});
+    if (reason == "index_unavailable")
+        return Protocol::Error("INVALID_ARGUMENT", "the selected index is unavailable; use ALLOW SCAN from the first page",
+            {{"reason", reason}});
+    std::set<std::string> names;
+    for (const auto& node : condition.nodes) {
+        if (node.op == expr::Op::kColumn) names.insert(node.name);
+        if (node.op == expr::Op::kChunkColumn) names.insert("chunk." + node.name);
+    }
+    std::string columns;
+    for (const auto& name : names) {
+        if (!columns.empty()) columns += ',';
+        columns += name;
+    }
+    return Protocol::Error("INVALID_ARGUMENT", "WHERE needs a usable secondary index or ALLOW SCAN",
+        {{"reason", "no_index"}, {"columns", columns}});
+}
+
+struct BlockIndexCandidate {
+    IndexEntry position{};
+    bool effective = false;
+};
+
+struct BlockIndexPage {
+    // Keep indexed mutations outside the interval between selecting and
+    // reading candidates. The layer lock only covers candidate discovery.
+    std::unique_lock<StatementMutex> admission{};
+    std::vector<BlockIndexCandidate> candidates{};
+    bool more = false;
+    bool available = false;
+};
+
+BlockIndexPage ReadBlockIndexPage(TableSecondaryIndexes* owner, const BlockIndexPlan& plan,
+    const IndexEntry* after = nullptr) {
+    BlockIndexPage page;
+    if (owner == nullptr) return page;
+    page.admission = std::unique_lock(owner->staging);
+    std::lock_guard layers(owner->mutex);
+    const auto index = std::find_if(owner->indexes.begin(), owner->indexes.end(),
+        [&](const auto& layer) { return layer.id == plan.index_id; });
+    if (index == owner->indexes.end() || index->layers->failed() ||
+        owner->recovery_required.load(std::memory_order_acquire))
+        return {};
+    try {
+        for (const auto& range : plan.ranges) {
+            if (!index->layers->VisitFixedRange(range, after, kBlockLookupCandidates - page.candidates.size(),
+                    [&](const IndexEntry& position, bool effective) {
+                        page.candidates.push_back({.position = position, .effective = effective});
+                        return true;
+                    })) {
+                page.more = true;
+                break;
+            }
+        }
+    } catch (const IndexRunReadError&) {
+        // Run reads are derived data. Do not admit a partially discovered
+        // page, and let RECOVER TABLE reopen and verify the affected layers.
+        owner->recovery_required.store(true, std::memory_order_release);
+        return {};
+    }
+    page.available = true;
+    return page;
+}
+
+struct BlockLookupCursor {
+    std::uint32_t index_id = 0U;
+    std::uint32_t column_id = 0U;
+    IndexEntry position{};
+};
+
+constexpr std::size_t kLookupCursorFixedBytes = StoreId{}.size() + 8U + 4U + 4U + 3U * 8U + 4U;
+
+std::string EncodeLookupCursor(const ChunkStore& store, const BlockLookupCursor& cursor) {
+    const auto& [x, y, z] = cursor.position.coord;
+    std::vector<std::uint8_t> bytes(store.store_id().begin(), store.store_id().end());
+    WriteLe64(bytes, store.geometry().layout().schema().version);
+    WriteLe32(bytes, cursor.index_id);
+    WriteLe32(bytes, cursor.column_id);
+    WriteLe64(bytes, static_cast<std::uint64_t>(x));
+    WriteLe64(bytes, static_cast<std::uint64_t>(y));
+    WriteLe64(bytes, static_cast<std::uint64_t>(z));
+    WriteLe32(bytes, cursor.position.block);
+    bytes.insert(bytes.end(), cursor.position.key.begin(), cursor.position.key.end());
+    return crypto::Base64Encode(bytes);
+}
+
+BlockLookupCursor DecodeLookupCursor(const ChunkStore& store, std::string_view text) {
+    const auto invalid = [] { return std::invalid_argument("invalid GET BLOCKS lookup cursor"); };
+    if (text.size() > (kLookupCursorFixedBytes + kMaxIndexKeyBytes + 2U) / 3U * 4U) throw invalid();
+    const auto bytes = crypto::Base64Decode(text);
+    if (!bytes || bytes->size() < kLookupCursorFixedBytes ||
+        !std::equal(store.store_id().begin(), store.store_id().end(), bytes->begin()) ||
+        ReadLe64(*bytes, 16U) != store.geometry().layout().schema().version)
+        throw invalid();
+    BlockLookupCursor cursor{.index_id = ReadLe32(*bytes, 24U), .column_id = ReadLe32(*bytes, 28U)};
+    cursor.position.coord = {std::bit_cast<std::int64_t>(ReadLe64(*bytes, 32U)),
+        std::bit_cast<std::int64_t>(ReadLe64(*bytes, 40U)), std::bit_cast<std::int64_t>(ReadLe64(*bytes, 48U))};
+    cursor.position.block = ReadLe32(*bytes, 56U);
+    cursor.position.key.assign(bytes->begin() + kLookupCursorFixedBytes, bytes->end());
+    if ((cursor.index_id == 0U && (cursor.column_id != 0U || !cursor.position.key.empty())) ||
+        cursor.position.block >= store.geometry().layout().block_count() ||
+        (store.geometry().dims() == 2U && cursor.position.coord.z != 0))
+        throw invalid();
+    return cursor;
 }
 
 // The value a literal of the statement gives `column`. Whether it is in
@@ -1079,6 +1195,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
         return !read_only;
     if (std::holds_alternative<cql::ScanChunks>(statement)) return read_only;
     return std::holds_alternative<cql::GetBlock>(statement) || std::holds_alternative<cql::GetBlockPoints>(statement) ||
+           std::holds_alternative<cql::GetBlockValues>(statement) ||
            std::holds_alternative<cql::GetChunk>(statement) ||
            std::holds_alternative<cql::GetArea>(statement) || std::holds_alternative<cql::Aggregate>(statement) ||
            std::holds_alternative<cql::Describe>(statement) || std::holds_alternative<cql::Ping>(statement) ||
@@ -1092,6 +1209,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 [[nodiscard]] bool AvailableReadOnly(const cql::Statement& statement) {
     if (SessionControl(statement)) return true;
     return std::holds_alternative<cql::GetBlock>(statement) || std::holds_alternative<cql::GetBlockPoints>(statement) ||
+           std::holds_alternative<cql::GetBlockValues>(statement) ||
            std::holds_alternative<cql::GetChunk>(statement) ||
            std::holds_alternative<cql::GetArea>(statement) || std::holds_alternative<cql::ScanChunks>(statement) ||
            std::holds_alternative<cql::Aggregate>(statement) ||
@@ -1329,11 +1447,12 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
         Overloaded{
             [&](const cql::GetBlock& get) { info.verb = "GET BLOCK"; info.table = get.table; info.chunks = 1U; },
             [&](const cql::GetBlockPoints& get) { info.verb = "GET BLOCKS"; info.table = get.table; },
+            [&](const cql::GetBlockValues& get) { info.verb = "GET BLOCKS"; info.table = get.table; },
             [&](const cql::SetBlock& set) { info.verb = "SET BLOCK"; info.table = set.table; info.chunks = 1U; },
             [&](const cql::DeleteBlock& del) { info.verb = "DELETE BLOCK"; info.table = del.table; info.chunks = 1U; },
             [&](const cql::GetChunk& get) { info.verb = "GET CHUNK"; info.table = get.table; info.chunks = 1U; },
             [&](const cql::SetChunk& set) { info.verb = "SET CHUNK"; info.table = set.table; info.chunks = 1U; },
-            [&](const cql::GetArea& get) { info.verb = "GET AREA"; info.table = get.table; },
+            [&](const cql::GetArea& get) { info.verb = get.blocks ? "GET BLOCKS" : "GET AREA"; info.table = get.table; },
             [&](const cql::Aggregate& aggregate) { info.verb = "AGGREGATE"; info.table = aggregate.table; },
             [&](const cql::ScanChunks& scan) { info.verb = "SCAN CHUNKS"; info.table = scan.table; },
             [&](const cql::CreateTable& create) { table_change(create, "CREATE TABLE", "create_table"); },
@@ -1872,6 +1991,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         if (const auto* aggregate = std::get_if<cql::Aggregate>(&parsed.statement)) return std::pair{aggregate->table, aggregate->where};
         if (const auto* scan = std::get_if<cql::ScanChunks>(&parsed.statement)) return std::pair{scan->table, scan->where};
         if (const auto* get = std::get_if<cql::GetArea>(&parsed.statement)) return std::pair{get->table, get->where};
+        if (const auto* get = std::get_if<cql::GetBlockValues>(&parsed.statement)) return std::pair{get->table, get->where};
         return std::nullopt;
     }();
     if (where_read && where_read->second) {
@@ -2052,7 +2172,7 @@ std::string CommandEngine::ExecuteStatement(
                                   std::is_same_v<T, cql::SetChunk>)
                         return {&statement.table, Right::kWrite};
                     if constexpr (std::is_same_v<T, cql::GetArea> || std::is_same_v<T, cql::Aggregate> ||
-                                  std::is_same_v<T, cql::ScanChunks>)
+                                  std::is_same_v<T, cql::ScanChunks> || std::is_same_v<T, cql::GetBlockValues>)
                         return {&statement.table, Right::kRead};
                     return {nullptr, Right::kRead};
                 }, parsed.statement);
@@ -2574,6 +2694,10 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     return reply;
                 },
+                [&](const cql::GetBlockValues& get) {
+                    command_class = MetricsRegistry::CommandClass::kRange;
+                    return GetBlocksByValue(session, get, parameters, reserve_reply);
+                },
                 [&](const cql::GetBlockPoints& get) {
                     command_class = MetricsRegistry::CommandClass::kRange;
                     RequireRight(session, get.table, Right::kRead);
@@ -2934,8 +3058,52 @@ std::string CommandEngine::ExecuteStatement(
                     // leave out a chunk where none stays.
                     std::optional<BlockFilter> filter;
                     if (get.where) filter.emplace(WhereFilter(store.geometry(), *get.where, parameters));
+                    const bool paged = get.limit.has_value() || get.after.has_value();
+                    const auto& limits = store.query_limits();
+                    const auto limit = get.limit.value_or(limits.max_area_chunks);
+                    if (limit == 0U || limit > limits.max_area_chunks)
+                        throw std::invalid_argument("area page LIMIT must be between 1 and " +
+                            std::to_string(limits.max_area_chunks) + " requested chunks");
+                    if (!paged && detail::AreaRequestedExceeds(selector, limits.max_area_chunks))
+                        throw std::invalid_argument("area exceeds its limit of " +
+                            std::to_string(limits.max_area_chunks) + " requested chunks; use LIMIT");
+                    std::unique_lock<StatementMutex> index_admission;
+                    std::optional<std::map<ChunkCoord, std::vector<std::uint32_t>>> indexed_blocks;
+                    std::function<bool(const ChunkCoord&)> may_match;
+                    if (get.blocks && filter && detail::AreaRequestedExceeds(selector, kSmallBlockSelectionChunks)) {
+                        const detail::AreaCursor cells(selector);
+                        if (get.after && !cells.Contains(*get.after))
+                            throw std::invalid_argument("area cursor is outside its selector");
+                        const auto definitions = store.index_definitions_
+                            ? std::span<const TableIndexDefinition>(*store.index_definitions_) : std::span<const TableIndexDefinition>{};
+                        const auto plan = filter->IndexPlan(definitions);
+                        auto page = plan && session.transaction == nullptr
+                            ? ReadBlockIndexPage(store.secondary_indexes_.get(), *plan) : BlockIndexPage{};
+                        if (!page.available || page.more) {
+                            if (!get.allow_scan)
+                                return BlockLookupPlanError(page.more ? "index_candidate_limit"
+                                    : plan ? "index_unavailable" : "no_index", *get.where);
+                        } else {
+                            store.ThrowIfDurabilityPoisoned();
+                            index_admission = std::move(page.admission);
+                            indexed_blocks.emplace();
+                            for (const auto& candidate : page.candidates) {
+                                const auto& position = candidate.position;
+                                if (candidate.effective && (!get.after || *get.after < position.coord) && cells.Contains(position.coord))
+                                    (*indexed_blocks)[position.coord].push_back(position.block);
+                            }
+                            may_match = [&](const ChunkCoord& coord) { return indexed_blocks->contains(coord); };
+                        }
+                    }
                     const auto keep_blocks = [&](const ChunkCoord& coord, std::optional<ChunkRangeEntry>& entry) {
                         if (!entry || (!filter && !selection.blocks)) return;
+                        if (indexed_blocks) {
+                            std::vector<std::uint8_t> present(entry->presence_bitmap.size(), 0U);
+                            for (const auto block : indexed_blocks->at(coord))
+                                if (block < layout.block_count() && BlockPresent(entry->presence_bitmap, block))
+                                    SetBlockPresent(&present, block, true);
+                            entry->presence_bitmap = std::move(present);
+                        }
                         std::size_t kept = selection.blocks
                             ? ClipToBox(store.geometry(), *selection.blocks, coord, entry->presence_bitmap)
                             : 1U;
@@ -2948,15 +3116,6 @@ std::string CommandEngine::ExecuteStatement(
                         }
                         DropAbsentBlocks(store.geometry(), entry->presence_bitmap, &entry->payload, &entry->vars);
                     };
-                    const bool paged = get.limit.has_value() || get.after.has_value();
-                    const auto& limits = store.query_limits();
-                    const auto limit = get.limit.value_or(limits.max_area_chunks);
-                    if (limit == 0U || limit > limits.max_area_chunks)
-                        throw std::invalid_argument("area page LIMIT must be between 1 and " +
-                            std::to_string(limits.max_area_chunks) + " requested chunks");
-                    if (!paged && detail::AreaRequestedExceeds(selector, limits.max_area_chunks))
-                        throw std::invalid_argument("area exceeds its limit of " +
-                            std::to_string(limits.max_area_chunks) + " requested chunks; use LIMIT");
                     const auto budget = limits.max_area_response_bytes;
                     const auto too_large = [budget] {
                         return std::out_of_range("area response exceeds the " + std::to_string(budget) +
@@ -3056,7 +3215,8 @@ std::string CommandEngine::ExecuteStatement(
                             last_coord = coord;
                             last_more = more;
                             return true;
-                        }, true, table != nullptr ? table->snapshot.get() : nullptr, read);
+                        }, true, table != nullptr ? table->snapshot.get() : nullptr, read, may_match);
+                    if (index_admission.owns_lock()) index_admission.unlock();
                     overlay.reset();
                     overlay_charge.Reset();
                     if (table != nullptr) TxnRead(*session.transaction, *table, store, covered);
@@ -4264,6 +4424,233 @@ const ChunkState* CommandEngine::TxnAreaOverlay(SessionTxnTable& table, ChunkSto
     if (own != table.writes.end()) return &own->second;
     scratch = TxnBlockOverlay(table, store, coord, charge);
     return scratch ? &*scratch : nullptr;
+}
+
+std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
+    std::span<const std::optional<std::string>> parameters, const std::function<void(std::size_t)>* reserve_reply) {
+    RequireRight(session, get.table, Right::kRead);
+    auto* txn = session.transaction.get();
+    const auto lease = txn != nullptr ? TxnLease(session, get.table) : AcquireNamedTable(session, get.table);
+    auto& store = lease.store();
+    const auto& geometry = store.geometry();
+    const auto& layout = geometry.layout();
+    auto* table = txn != nullptr ? &TxnTable(*txn, get.table) : nullptr;
+    const auto limit = get.limit.value_or(kBlockLookupRows);
+    if (limit == 0U || limit > kBlockLookupRows)
+        throw std::invalid_argument("GET BLOCKS lookup LIMIT must be between 1 and 1024");
+    auto filter = WhereFilter(geometry, *get.where, parameters);
+    const auto columns = ColumnsOf(layout, get.columns);
+    const auto column_count = columns.empty() ? layout.schema().columns.size() : columns.size();
+    const bool with_vars = filter.needs_vars() || (columns.empty() ? layout.has_var_columns() :
+        std::any_of(columns.begin(), columns.end(), [&](const auto column) { return layout.FixedColumnAt(column) == nullptr; }));
+    const auto after = get.after ? std::optional(DecodeLookupCursor(store, *get.after)) : std::nullopt;
+
+    const auto definitions = store.index_definitions_
+        ? std::span<const TableIndexDefinition>(*store.index_definitions_) : std::span<const TableIndexDefinition>{};
+    const auto plan = filter.IndexPlan(definitions);
+    BlockIndexPage index_page;
+    const bool scan_cursor = after && after->index_id == 0U;
+    if (after && !scan_cursor) {
+        if (!plan || after->index_id != plan->index_id || after->column_id != layout.schema().columns[plan->column].id)
+            return BlockLookupPlanError("index_unavailable", *get.where);
+        if (after->position.key.size() != (layout.FixedColumnAt(plan->column)->width + 7U) / 8U)
+            throw std::invalid_argument("invalid GET BLOCKS lookup cursor key");
+    }
+    if (!scan_cursor && plan && txn == nullptr)
+        index_page = ReadBlockIndexPage(store.secondary_indexes_.get(), *plan, after ? &after->position : nullptr);
+    if (!index_page.available && (!get.allow_scan || (after && !scan_cursor)))
+        return BlockLookupPlanError((plan && !scan_cursor) || (after && !scan_cursor) ?
+            "index_unavailable" : "no_index", *get.where);
+
+    const auto budget = store.query_limits().max_area_response_bytes;
+    const auto response_limit = [] {
+        return Protocol::Error("OUT_OF_RANGE", "a GET BLOCKS lookup page exceeds the response byte limit; request fewer columns",
+            {{"reason", "response_limit"}});
+    };
+    BlockLookupCursor last;
+    std::size_t key_bytes = 0U;
+    if (index_page.available) {
+        store.ThrowIfDurabilityPoisoned();
+        last.index_id = plan->index_id;
+        last.column_id = layout.schema().columns[plan->column].id;
+        key_bytes = (layout.FixedColumnAt(plan->column)->width + 7U) / 8U;
+    }
+    // The cursor's encoded size depends only on the plan.
+    const auto cursor_bytes = (kLookupCursorFixedBytes + key_bytes + 2U) / 3U * 4U;
+    const auto framing = [&](std::size_t count, bool more) {
+        // %3, bulk "rows", its array header, bulk "more", a bool, bulk "after", cursor or null.
+        return 4U + 10U + RespUnsignedBytes(count) + 10U + 4U + 11U +
+            (more ? RespUnsignedBytes(cursor_bytes) + cursor_bytes + 2U : 3U);
+    };
+    if (framing(0U, false) > budget) return response_limit();
+
+    std::string rows;
+    std::size_t count = 0U;
+    bool first_row_too_large = false;
+    const auto decoded = reserve_reply
+        ? BlockReplyCaptureBound(layout, columns, columns.empty()) + framing(0U, true) : 0U;
+    if (reserve_reply) (*reserve_reply)(BlockBatchReplyCaptureBound(decoded, rows.capacity()));
+    const auto append = [&](const IndexEntry& position, const auto& state, bool more) {
+        const auto block = position.block;
+        if (block >= layout.block_count() || state.presence_bitmap.empty() || !BlockPresent(state.presence_bitmap, block))
+            return true;
+        const auto point = LookupBlockPoint(geometry, position.coord, block);
+        if (!point || !filter.Matches(position.coord, block, state.payload, state.vars)) return true;
+        // A committed unlisted run can shadow an older layer. An old key
+        // cannot return a row twice or move its cursor position.
+        if (index_page.available && !filter.MatchesIndexKey(plan->column, position.key)) return true;
+        const auto values = columns.empty() ? DecodeBlockColumns(layout, state.payload, state.vars, block)
+            : DecodeBlockSlots(layout, state.payload, state.vars, block, columns);
+        std::string head;
+        Protocol::AppendArrayHeader(head, geometry.dims() + column_count);
+        Protocol::AppendInteger(head, point->x);
+        Protocol::AppendInteger(head, point->y);
+        if (geometry.dims() == 3U) Protocol::AppendInteger(head, point->z);
+        const auto frame = framing(count + 1U, more);
+        const auto refuse = [&] {
+            first_row_too_large = count == 0U;
+            return false;
+        };
+        if (frame > budget || rows.size() > budget - frame || head.size() > budget - frame - rows.size()) return refuse();
+        auto remaining = budget - frame - rows.size() - head.size();
+        for (std::size_t slot = 0U; slot < column_count; ++slot) {
+            CheckStatementCancellation();
+            const auto bytes = ValueReplyBytes(values[columns.empty() ? slot : columns[slot]]);
+            if (bytes > remaining) return refuse();
+            remaining -= bytes;
+        }
+        const auto wanted = budget - frame - remaining;
+        if (wanted > rows.capacity()) {
+            const auto doubled = rows.capacity() > budget / 2U ? budget : rows.capacity() * 2U;
+            const auto capacity = std::max(wanted, doubled);
+            if (reserve_reply) (*reserve_reply)(BlockBatchReplyCaptureBound(decoded, capacity));
+            rows.reserve(capacity);
+        }
+        rows += head;
+        for (std::size_t slot = 0U; slot < column_count; ++slot)
+            Protocol::AppendValue(rows, values[columns.empty() ? slot : columns[slot]]);
+        ++count;
+        return true;
+    };
+
+    std::vector<ChunkCoord> covered;
+    bool more = false;
+    ChunkRangeEntry loaded;
+    if (index_page.available) {
+        const auto& candidates = index_page.candidates;
+        std::optional<ChunkCoord> loaded_coord;
+        bool present = false;
+        more = index_page.more;
+        for (std::size_t i = 0U; i < candidates.size(); ++i) {
+            CheckStatementCancellation();
+            const auto& candidate = candidates[i];
+            const auto& pos = candidate.position;
+            const bool remaining = i + 1U < candidates.size() || index_page.more;
+            if (candidate.effective && (!loaded_coord || *loaded_coord != pos.coord)) {
+                loaded_coord = pos.coord;
+                loaded = {};
+                present = store.ReadPopulatedChunkStateNoCache(pos.coord, &loaded, with_vars);
+                if (present) filter.PrepareChunk(loaded.chunk_columns.get());
+            }
+            if (candidate.effective && present && !append(pos, loaded, remaining)) {
+                more = true;
+                break;
+            }
+            last.position = pos;
+            if (count == limit) {
+                more = remaining;
+                break;
+            }
+        }
+        index_page.admission.unlock();
+    } else {
+        const auto* snapshot = table != nullptr ? table->snapshot.get() : nullptr;
+        if (snapshot != nullptr) store.WaitForTxnSnapshotWrites(*snapshot);
+        else (void)store.CompletedRevision();
+        const auto index = store.CoordinateIndexForArea(snapshot);
+        if (index == nullptr) throw std::logic_error("the snapshot's coordinate index is unavailable");
+        const auto start = after ? after->position.coord : ChunkCoord{};
+        const auto page = snapshot != nullptr
+            ? index->SnapshotPage(after.has_value(), start, kBlockLookupScanChunks + 1U, snapshot->version())
+            : index->Page(after.has_value(), start, kBlockLookupScanChunks + 1U);
+        std::set<ChunkCoord> coords(page.coords.begin(), page.coords.end());
+        const auto add_own = [&](const auto& writes) {
+            auto it = after ? writes.upper_bound(start) : writes.begin();
+            for (std::size_t i = 0U; i <= kBlockLookupScanChunks && it != writes.end(); ++i, ++it)
+                coords.insert(it->first);
+        };
+        if (table != nullptr) {
+            add_own(table->writes);
+            if (table->blocks) add_own(table->blocks->writes);
+        }
+        if (after && after->position.block + 1U < layout.block_count()) coords.insert(start);
+
+        std::optional<ChunkState> overlay;
+        TxnOverlayCharge overlay_charge;
+        std::size_t chunks = 0U;
+        std::size_t positions = 0U;
+        bool full = false;
+        more = page.more;
+        for (auto it = coords.begin(); it != coords.end(); ++it) {
+            if (chunks == kBlockLookupScanChunks || positions == kBlockLookupCandidates || count == limit) {
+                more = true;
+                break;
+            }
+            CheckStatementCancellation();
+            ++chunks;
+            const auto& coord = *it;
+            if (txn != nullptr && !txn->read_only) covered.push_back(coord);
+            const auto* own = table != nullptr ? TxnAreaOverlay(*table, store, coord, overlay, overlay_charge) : nullptr;
+            loaded = {};
+            const bool present = own != nullptr || store.ReadPopulatedChunkStateNoCache(coord, &loaded, with_vars, snapshot);
+            if (!present) {
+                last.position = {.coord = coord, .block = static_cast<std::uint32_t>(layout.block_count() - 1U)};
+                continue;
+            }
+            filter.PrepareChunk((own != nullptr ? own->chunk_columns : loaded.chunk_columns).get());
+            const bool more_chunks = page.more || std::next(it) != coords.end();
+            const auto begin = after && coord == start ? after->position.block + 1U : 0U;
+            for (std::size_t block = begin; block < layout.block_count(); ++block) {
+                if (positions == kBlockLookupCandidates || count == limit) {
+                    full = true;
+                    break;
+                }
+                CheckStatementCancellation();
+                ++positions;
+                const IndexEntry pos{.coord = coord, .block = static_cast<std::uint32_t>(block)};
+                const bool remaining = more_chunks || block + 1U < layout.block_count();
+                if (!(own != nullptr ? append(pos, *own, remaining) : append(pos, loaded, remaining))) {
+                    full = true;
+                    break;
+                }
+                last.position = pos;
+            }
+            if (full) {
+                more = true;
+                break;
+            }
+        }
+        overlay.reset();
+        overlay_charge.Reset();
+        if (snapshot != nullptr) store.RequireRegisteredTxnSnapshot(*snapshot);
+        if (store.access_mode() == AccessMode::kReadOnly) store.RequireStoreStillOnDisk();
+    }
+
+    if (first_row_too_large || framing(count, more) > budget - rows.size()) return response_limit();
+    std::string reply;
+    reply.reserve(framing(count, more) + rows.size());
+    Protocol::AppendMapHeader(reply, 3U);
+    Protocol::AppendBulk(reply, "rows");
+    Protocol::AppendArrayHeader(reply, count);
+    reply += rows;
+    Protocol::AppendBulk(reply, "more");
+    Protocol::AppendBoolean(reply, more);
+    Protocol::AppendBulk(reply, "after");
+    if (more) Protocol::AppendBulk(reply, EncodeLookupCursor(store, last));
+    else Protocol::AppendNull(reply);
+    CheckStatementCancellation();
+    if (table != nullptr) TxnRead(*txn, *table, store, covered, /*decide=*/true);
+    return reply;
 }
 
 void CommandEngine::TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,

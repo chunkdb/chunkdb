@@ -372,6 +372,11 @@ bool ApplyRetainedEmptyBase(const Geometry& geometry, const ChunkIndexRecord& bo
     std::size_t block_index,
     std::vector<std::uint8_t>* scratch = nullptr);
 
+// Like DecodeBlockColumns, but decode the specified columns and leave NULL
+// in all other schema slots.
+[[nodiscard]] std::vector<ColumnValue> DecodeBlockSlots(const ChunkLayout& layout, std::span<const std::uint8_t> payload,
+    const ChunkVars& vars, std::size_t block_index, std::span<const std::size_t> slots);
+
 // Read-only stores cannot persist the deterministic clock and use an opaque
 // process-local random token instead. Read-write stores use NextChunkVersion.
 [[nodiscard]] std::uint64_t NewChunkVersionToken();

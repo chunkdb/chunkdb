@@ -269,28 +269,51 @@ class RunReader {
         return FileDigest(input_, &bytes) == ref.sha256 && bytes == ref.bytes;
     }
 
+    // Full blocks of fixed-width keys have one stride. Seek on the first
+    // key in the data block itself so every separator used has a checksum.
+    template <typename Before>
+    void SeekFixed(std::size_t key_bytes, const Before& before) {
+        fixed_entry_bytes_ = 2U + key_bytes + row_bytes();
+        fixed_entries_per_block_ = std::min<std::uint64_t>(
+            kBlockEntries, (kBlockBytes + fixed_entry_bytes_ - 1U) / fixed_entry_bytes_);
+        const auto blocks = entry_count_ == 0U ? 0U : 1U + (entry_count_ - 1U) / fixed_entries_per_block_;
+        if (blocks != block_count_ ||
+            entry_count_ * fixed_entry_bytes_ + blocks * 12U != block_index_at_ - blocks_at_)
+            throw std::runtime_error("fixed-width index run has inconsistent block extents");
+
+        const auto stride = 12U + fixed_entry_bytes_ * fixed_entries_per_block_;
+        std::uint32_t first = 0U;
+        auto end = block_count_;
+        while (first < end) {
+            const auto middle = first + (end - first) / 2U;
+            offset_ = blocks_at_ + middle * stride;
+            blocks_read_ = middle;
+            const auto [block, count] = ReadDataBlock();
+            (void)count;
+            Reader body(std::span<const std::uint8_t>(block).subspan(8U, block.size() - 12U), "index run block");
+            const auto entry = ReadEntry(body, dims_);
+            RequireFixedWidth(entry);
+            if (before(entry)) first = middle + 1U;
+            else end = middle;
+        }
+        blocks_read_ = first == 0U ? 0U : first - 1U;
+        seen_ = blocks_read_ * fixed_entries_per_block_;
+        offset_ = blocks_at_ + blocks_read_ * stride;
+        pending_.clear();
+        next_ = 0U;
+    }
+
     // The next entry, or false after the last; checks each block's checksum
     // and the entry count.
     [[nodiscard]] bool Next(IndexEntry* entry) {
-        while (pending_.empty() || next_ == pending_.size()) {
+        if (next_ == pending_.size()) {
             if (offset_ == 0U) offset_ = blocks_at_;
             if (offset_ == block_index_at_) {
                 if (seen_ != entry_count_ || blocks_read_ != block_count_)
                     throw std::runtime_error("index run holds another number of entries than its footer says");
                 return false;
             }
-            const auto [count, body] = BlockSize(offset_);
-            const std::size_t payload_end = 8U + body;
-            const auto block = ReadRange(input_, offset_, payload_end + 4U, "index run block");
-            Reader crc{std::span<const std::uint8_t>(block).subspan(payload_end), "index run block"};
-            RequireCrc(std::span(block).first(payload_end), crc.U32(), "index run block");
-            Reader reader{std::span<const std::uint8_t>(block).subspan(8U, body), "index run block"};
-            pending_.clear();
-            for (std::uint32_t i = 0U; i < count; ++i) pending_.push_back(ReadEntry(reader, dims_));
-            if (!reader.done()) throw std::runtime_error("index run block has trailing bytes");
-            next_ = 0U;
-            offset_ += payload_end + 4U;
-            ++blocks_read_;
+            LoadBlock();
         }
         *entry = std::move(pending_[next_++]);
         ++seen_;
@@ -341,6 +364,41 @@ class RunReader {
   private:
     [[nodiscard]] std::uint64_t row_bytes() const noexcept { return dims_ * 8U + 12U; }
 
+    [[nodiscard]] std::pair<std::vector<std::uint8_t>, std::uint32_t> ReadDataBlock() {
+        const auto [count, body] = BlockSize(offset_);
+        if (fixed_entry_bytes_ != 0U) {
+            if (blocks_read_ >= block_count_) throw std::runtime_error("fixed-width index has an unexpected data block");
+            const auto expected = std::min(fixed_entries_per_block_, entry_count_ - blocks_read_ * fixed_entries_per_block_);
+            if (count != expected || body != count * fixed_entry_bytes_)
+                throw std::runtime_error("fixed-width index data block has another size");
+        }
+        const std::size_t payload_end = 8U + body;
+        auto block = ReadRange(input_, offset_, payload_end + 4U, "index run block");
+        Reader crc{std::span<const std::uint8_t>(block).subspan(payload_end), "index run block"};
+        RequireCrc(std::span(block).first(payload_end), crc.U32(), "index run block");
+        return {std::move(block), count};
+    }
+
+    void RequireFixedWidth(const IndexEntry& entry) const {
+        if (fixed_entry_bytes_ != 0U && 2U + entry.key.size() + row_bytes() != fixed_entry_bytes_)
+            throw std::runtime_error("fixed-width index entry has another width");
+    }
+
+    void LoadBlock() {
+        const auto [block, count] = ReadDataBlock();
+        Reader reader{std::span<const std::uint8_t>(block).subspan(8U, block.size() - 12U), "index run block"};
+        pending_.clear();
+        for (std::uint32_t i = 0U; i < count; ++i) {
+            auto entry = ReadEntry(reader, dims_);
+            RequireFixedWidth(entry);
+            pending_.push_back(std::move(entry));
+        }
+        if (!reader.done()) throw std::runtime_error("index run block has trailing bytes");
+        next_ = 0U;
+        offset_ += block.size();
+        ++blocks_read_;
+    }
+
     [[nodiscard]] std::pair<std::uint32_t, std::size_t> BlockSize(std::uint64_t at) {
         if (at > block_index_at_ || block_index_at_ - at < 12U)
             throw std::runtime_error("index run block is truncated");
@@ -369,6 +427,8 @@ class RunReader {
     std::size_t next_ = 0U;
     std::uint64_t seen_ = 0U;
     std::uint32_t blocks_read_ = 0U;
+    std::uint64_t fixed_entry_bytes_ = 0U;
+    std::uint64_t fixed_entries_per_block_ = 0U;
 };
 
 // The largest manifest: its fixed fields, kMaxIndexRuns runs and the CRC.
@@ -420,17 +480,27 @@ void RequireIndexableColumn(const Column& column, std::uint32_t prefix) {
     }
 }
 
-bool IndexEntryLess(const IndexEntry& first, const IndexEntry& second) noexcept {
-    const auto common = std::min(first.key.size(), second.key.size());
-    // Keep the byte count bounded for GCC's optimized sort. Every encoded
-    // key fits in one comparison.
+namespace {
+int CompareIndexKeys(const IndexKey& first, const IndexKey& second) noexcept {
+    const auto common = std::min(first.size(), second.size());
+    // Keep the byte count bounded for GCC's optimized sort.
     for (std::size_t offset = 0U; offset < common;) {
         const auto count = std::min(common - offset, kMaxEncodedKeyBytes);
-        const auto order = std::memcmp(first.key.data() + offset, second.key.data() + offset, count);
-        if (order != 0) return order < 0;
+        const auto order = std::memcmp(first.data() + offset, second.data() + offset, count);
+        if (order != 0) return order;
         offset += count;
     }
-    if (first.key.size() != second.key.size()) return first.key.size() < second.key.size();
+    return first.size() < second.size() ? -1 : first.size() == second.size() ? 0 : 1;
+}
+}  // namespace
+
+bool IndexKeyLess(const IndexKey& first, const IndexKey& second) noexcept {
+    return CompareIndexKeys(first, second) < 0;
+}
+
+bool IndexEntryLess(const IndexEntry& first, const IndexEntry& second) noexcept {
+    const auto order = CompareIndexKeys(first.key, second.key);
+    if (order != 0) return order < 0;
     if (!(first.coord == second.coord)) return first.coord < second.coord;
     return first.block < second.block;
 }
@@ -1357,6 +1427,108 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     failed_ = false;
     std::error_code ec;
     for (const auto& run : previous) std::filesystem::remove(RunPath(directory_, run.generation), ec);
+}
+
+bool SecondaryIndex::VisitFixedRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
+    const std::function<bool(const IndexEntry&, bool effective)>& visit) const {
+    RequireUsable();
+    const auto read_run = [](auto&& read) -> decltype(auto) {
+        try {
+            return read();
+        } catch (const std::runtime_error& error) {
+            throw IndexRunReadError(error.what());
+        }
+    };
+    const auto key_bytes = (layout_.FixedColumnAt(column_index_)->width + 7U) / 8U;
+    const auto before = [&](const IndexEntry& entry) {
+        return (range.low && (IndexKeyLess(entry.key, *range.low) || (!range.include_low && entry.key == *range.low))) ||
+            (after != nullptr && !IndexEntryLess(*after, entry));
+    };
+    const auto past = [&](const IndexEntry& entry) {
+        return range.high && (IndexKeyLess(*range.high, entry.key) || (!range.include_high && entry.key == *range.high));
+    };
+    if (after != nullptr && past(*after)) return true;
+
+    // Each chunk's delta is already sorted. Retain just the earliest
+    // limit + 1 positions across the resident chunks.
+    const auto earlier = [](const IndexEntry* a, const IndexEntry* b) { return IndexEntryLess(*a, *b); };
+    std::vector<const IndexEntry*> delta;
+    delta.reserve(limit + 1U);
+    for (const auto& [coord, chunk] : delta_) {
+        (void)coord;
+        CheckStatementCancellation();
+        auto it = std::partition_point(chunk.entries.begin(), chunk.entries.end(), before);
+        for (; it != chunk.entries.end() && !past(*it); ++it) {
+            if (delta.size() > limit) {
+                if (!earlier(&*it, delta.front())) break;
+                std::pop_heap(delta.begin(), delta.end(), earlier);
+                delta.pop_back();
+            }
+            delta.push_back(&*it);
+            std::push_heap(delta.begin(), delta.end(), earlier);
+        }
+    }
+    std::sort_heap(delta.begin(), delta.end(), earlier);
+
+    struct Stream {
+        std::uint64_t generation = 0U;
+        std::unique_ptr<RunReader> run{};
+        IndexEntry head{};
+        bool effective = false;
+    };
+    std::vector<Stream> streams;
+    streams.reserve(manifest_.runs.size() + 2U);
+    streams.push_back({.generation = kDelta});
+    const auto add = [&](const IndexRunRef& run, SharedFileInput* pinned) {
+        CheckStatementCancellation();
+        auto reader = read_run([&] {
+            auto result = std::make_unique<RunReader>(RunPath(directory_, run.generation), identity_, run.generation,
+                run.bytes, pinned);
+            result->SeekFixed(key_bytes, before);
+            return result;
+        });
+        streams.push_back({.generation = run.generation, .run = std::move(reader)});
+    };
+    for (std::size_t i = 0U; i < manifest_.runs.size(); ++i)
+        add(manifest_.runs[i], read_only_ ? run_inputs_[i].get() : nullptr);
+    if (pending_run_) add(*pending_run_, nullptr);
+
+    std::size_t delta_next = 0U;
+    const auto advance = [&](Stream& stream) {
+        if (stream.run) {
+            do {
+                if (!read_run([&] { return stream.run->Next(&stream.head); })) return false;
+            } while (before(stream.head));
+            if (past(stream.head)) return false;
+        } else {
+            if (delta_next == delta.size()) return false;
+            stream.head = *delta[delta_next++];
+        }
+        const auto cover = covers_.find(stream.head.coord);
+        stream.effective = stream.head.removed == 0U &&
+            ((pending_run_ && stream.generation == pending_run_->generation) ||
+                (cover != covers_.end() && stream.generation == cover->second.generation));
+        return true;
+    };
+    const auto later = [&](std::size_t a, std::size_t b) { return IndexEntryLess(streams[b].head, streams[a].head); };
+    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(later)> heads(later);
+    for (std::size_t i = 0U; i < streams.size(); ++i)
+        if (advance(streams[i])) heads.push(i);
+    while (!heads.empty()) {
+        CheckStatementCancellation();
+        if (limit == 0U) return false;
+        --limit;
+        const auto position = streams[heads.top()].head;
+        bool effective = false;
+        do {
+            const auto i = heads.top();
+            heads.pop();
+            effective = effective || streams[i].effective;
+            if (advance(streams[i])) heads.push(i);
+        } while (!heads.empty() && !IndexEntryLess(position, streams[heads.top()].head));
+        if (!visit(position, effective)) return false;
+    }
+    return true;
 }
 
 void SecondaryIndex::ForEach(const std::function<bool(const IndexEntry&)>& visit) const {

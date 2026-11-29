@@ -2,7 +2,7 @@
 
 ## Queries and transactions
 
-- CREATE INDEX maintains fixed-width indexes. Queries address a table by coordinates, and WHERE filters a coordinate selection. CQL has no joins or query planner. For lookups by value, see [Related data](RELATED_DATA.md#keep-a-derived-table-up-to-date).
+- CQL has no joins. CREATE INDEX maintains fixed-width indexes for [lookups by value](RELATED_DATA.md#look-up-blocks-by-value). Text and bytes indexes and online builds are pending.
 - AGGREGATE can summarize a selection as a whole or group it by chunk. Area size and reply size are bounded by `--max-area-chunks` and `--max-area-response-bytes`. See [Aggregates](reference/AGGREGATE.md).
 - A transaction can read several tables at one snapshot and write to one table. By default it can write 1,024 chunks and read 8,192 distinct table and chunk-coordinate pairs. A read-only transaction has no chunk read-set limit. Duration, snapshot bookkeeping, private state, and retained history are bounded. Plain area reads and scan pages can observe concurrent changes. See [Transactions](TRANSACTIONS.md).
 - The table's dimensionality and its chunk and large-chunk shapes are fixed at creation. Permissions apply to tables, with no coordinate-level grants. See [Table definitions](reference/TABLES.md) and [Users and rights](USERS.md).

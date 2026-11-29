@@ -1,0 +1,1 @@
+- Use fixed-width secondary indexes for GET BLOCKS WHERE and require ALLOW SCAN for table-wide and larger rectangular filters that need a scan. (#147)

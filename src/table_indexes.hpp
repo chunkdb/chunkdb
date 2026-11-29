@@ -36,6 +36,7 @@ class TableSecondaryIndexes {
   public:
     struct Index {
         std::size_t column = 0U;
+        std::uint32_t id = 0U;
         std::unique_ptr<SecondaryIndex> layers{};
     };
     std::vector<Index> indexes{};

@@ -133,7 +133,7 @@ The `replication_watch` feature permits WATCH table REPLICATION and its single-t
 The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
 The `slot_members` feature advertises WATCH SLOT MEMBER, generation-qualified ACK, and the rebalance push.
 The `block_batches` feature permits [GET BLOCKS with a point list](#block-batches) and [SET CHUNK BLOCKS](reference/CHUNKS.md#edit-several-blocks-in-one-chunk).
-The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](reference/TABLES.md#secondary-indexes) for fixed-width block columns.
+The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](reference/TABLES.md#secondary-indexes) for fixed-width block columns. See [block lookups by value](#block-lookups-by-value) for index selection on reads.
 An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
 RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
 Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
@@ -303,6 +303,20 @@ WITH SCHEMA wraps the entire reply as `[schema_version, entries]` once, regardle
 The reply contains at most 1024 entries and must fit `max_response_bytes` including all RESP3 framing. If it exceeds the byte bound, the server replies with `OUT_OF_RANGE reason=response_limit`.
 The server reserves output credit as the encoded reply grows.
 For rectangular GET BLOCKS with TO, the reply contains chunk forms as in GET AREA.
+
+### Block lookups by value
+
+`GET BLOCKS FROM table WHERE condition` always returns the map `rows`, `more`, `after`, in that order. Each row is `[x, y(, z), values...]`, with signed block coordinates and the same typed values as GET BLOCK. `more` is a Boolean. `after` is a bulk string with the opaque cursor when `more` is true, otherwise null. Send it back as a quoted CQL value following AFTER. A page can contain zero rows and still have a cursor. Indexed pages use key, chunk coordinate and local block order. Scanned pages use chunk coordinate and local block order. LIMIT defaults to 1024 and accepts 1 through 1024 rows.
+
+For table-wide lookups and rectangular GET BLOCKS WHERE over more than 16 chunks, the server refuses an unapproved scan with INVALID_ARGUMENT and one of these keys.
+
+- `reason=no_index` means the condition has no usable indexed conjunct or the cursor requires a scan. `columns` carries a comma-separated list of the columns named by WHERE, sorted by name, with chunk columns prefixed by `chunk.`.
+- `reason=index_unavailable` means an eligible index is unavailable, for example in a transaction, on a read-only server or after run damage. It also covers a continuation whose index plan is no longer usable.
+- `reason=index_candidate_limit` means a rectangular plan would examine more than 4096 index positions. A table-wide lookup instead returns a continuation at this bound.
+- A malformed cursor or a cursor from another table epoch or block schema version returns INVALID_ARGUMENT. A table-wide page whose first row or framing exceeds `max_area_response_bytes` returns OUT_OF_RANGE with `reason=response_limit`.
+
+ALLOW SCAN grants permission to scan when a usable plan is unavailable. Indexed cursors require their original plan. Scan cursors keep using scan order and require ALLOW SCAN on every page. Rectangular selectors covering at most 16 chunks use coordinate reads and their existing reply shape.
+
 
 `SET CHUNK ... BLOCKS` accepts up to 1024 edits and uses regular typed parameters for SET assignments.
 It returns the destination chunk's version as SET CHUNK does, or null for a successful write staged in a transaction.

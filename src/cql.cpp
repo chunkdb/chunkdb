@@ -887,6 +887,36 @@ class Parser {
         return std::make_shared<const expr::Expression>(expr::ParseConditionAt(line_, &at_, &parameters_));
     }
 
+    // After GET BLOCKS FROM.
+    [[nodiscard]] GetBlockValues BlockValuesRead() {
+        GetBlockValues get;
+        get.table = Name("a table name");
+        while (true) {
+            const auto column = Peek().column;
+            if (IsKeyword(Peek(), "columns")) {
+                if (!get.columns.empty()) Fail(column, "COLUMNS is given twice");
+                get.columns = Columns();
+            } else if (Accept("where")) {
+                if (get.where) Fail(column, "WHERE is given twice");
+                get.where = Where();
+            } else if (Accept("limit")) {
+                if (get.limit) Fail(column, "LIMIT is given twice");
+                get.limit = Unsigned("a limit", std::numeric_limits<std::uint64_t>::max());
+            } else if (Accept("after")) {
+                if (get.after) Fail(column, "AFTER is given twice");
+                const auto token = Take();
+                if (token.kind != TokenKind::kText) Fail(token.column, "expected a quoted block lookup cursor");
+                get.after = token.text;
+            } else if (Accept("allow")) {
+                if (get.allow_scan) Fail(column, "ALLOW SCAN is given twice");
+                Expect("scan");
+                get.allow_scan = true;
+            } else break;
+        }
+        if (!get.where) Fail(Peek().column, "GET BLOCKS FROM requires WHERE");
+        return get;
+    }
+
     // After AREA, or BLOCKS with `blocks`: a TO b, or for AREA also AROUND c
     // RADIUS r, into `out` (GetArea or Aggregate).
     template <typename Out>
@@ -1271,6 +1301,7 @@ class Parser {
             const bool area = Accept("area");
             if (area || Accept("blocks")) {
                 if (!area && Peek().kind == TokenKind::kOpen) return BlockPoints();
+                if (!area && Accept("from")) return BlockValuesRead();
                 GetArea get;
                 SelectionBody(get, !area);
                 Expect("from");
@@ -1313,8 +1344,13 @@ class Parser {
                     } else if (Accept("where")) {
                         if (get.where) Fail(column, "WHERE is given twice");
                         get.where = Where();
+                    } else if (!area && Accept("allow")) {
+                        if (get.allow_scan) Fail(column, "ALLOW SCAN is given twice");
+                        Expect("scan");
+                        get.allow_scan = true;
                     } else break;
                 }
+                if (get.allow_scan && !get.where) Fail(Peek().column, "ALLOW SCAN requires WHERE");
                 return get;
             }
             Fail(Peek().column, "expected BLOCK, BLOCKS, CHUNK or AREA, got " + Quote(Peek()));

@@ -204,6 +204,17 @@ struct GetArea {
     bool blocks = false;
     // WHERE (expr.hpp): only the present blocks for which it is TRUE.
     std::shared_ptr<const expr::Expression> where;
+    bool allow_scan = false;
+};
+
+// Table-wide value lookup; the cursor is the one returned by the last page.
+struct GetBlockValues {
+    std::string table{};
+    std::vector<std::string> columns{};
+    std::shared_ptr<const expr::Expression> where{};
+    std::optional<std::uint64_t> limit{};
+    std::optional<std::string> after{};
+    bool allow_scan = false;
 };
 
 // One function of AGGREGATE; `column` is empty for COUNT(*).
@@ -576,6 +587,7 @@ using Statement = std::variant<
     Apply,
     CheckTable,
     GetBlockPoints,
+    GetBlockValues,
     CreateIndex,
     DropIndex,
     PromoteTable>;

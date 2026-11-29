@@ -38,6 +38,7 @@ class ServerByteBudget;
 namespace cql {
 struct SetBlock;
 struct DeleteBlock;
+struct GetBlockValues;
 struct Parsed;
 }  // namespace cql
 
@@ -646,6 +647,9 @@ class CommandEngine {
         TxnOverlayCharge& charge);
     [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         std::optional<ChunkState>& scratch, TxnOverlayCharge& charge);
+    [[nodiscard]] std::string GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
+        std::span<const std::optional<std::string>> parameters,
+        const std::function<void(std::size_t)>* reserve_reply);
     [[nodiscard]] BlockReadMetadata TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
         std::int64_t x, std::int64_t y, std::int64_t z, bool observe = true);
     void TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key, TxnBlockAction action,

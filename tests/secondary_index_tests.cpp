@@ -1230,6 +1230,105 @@ void TableWritesAndRecovery() {
     }
 }
 
+void IndexedLookupDamageAndRecovery() {
+    test::ScopedTempDir directory("chunkdb-index-lookup-damage");
+    const auto path = directory.path() / "tables" / "t" / "indexes" / "1";
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    std::string expected;
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, expires = 1").starts_with(":"));
+        assert(fixture.Run("SET BLOCK 1 0 IN t n = 7").starts_with(":"));
+        assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        const auto manifest = ParseIndexManifest(LoadFile(SecondaryIndex::ManifestPath(path)));
+        const auto run = SecondaryIndex::RunPath(path, manifest.runs.front().generation);
+        expected = fixture.Run(lookup);
+        assert(expected.starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+        const auto first = fixture.Run(lookup + " LIMIT 1");
+        const auto cursor_at = first.find("$5\r\nafter\r\n$");
+        assert(cursor_at != std::string::npos);
+        const auto cursor_start = first.find("\r\n", cursor_at + 12U) + 2U;
+        const auto cursor = first.substr(cursor_start, first.size() - cursor_start - 2U);
+        // Flip a key byte in the first data block while preserving file size.
+        auto bytes = LoadFile(run);
+        const auto at = static_cast<std::size_t>(ReadLe64(bytes, bytes.size() - 44U + 8U));
+        bytes.at(at + 10U) ^= 1U;
+        std::ofstream out(run, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        assert(out);
+        assert(fixture.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+        assert(fixture.Run(lookup + " ALLOW SCAN") == expected);
+        assert(fixture.Run(lookup + " ALLOW SCAN AFTER '" + cursor + "'").find("reason=index_unavailable") != std::string::npos);
+        assert(fixture.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7").find("reason=index_unavailable") != std::string::npos);
+        assert(fixture.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7 ALLOW SCAN") ==
+            fixture.Run("GET BLOCKS 0 0 TO 3 0 FROM t WHERE n = 7"));
+        assert(fixture.Run("RECOVER TABLE t") == "+OK\r\n");
+        assert(fixture.Run(lookup) == expected);
+    }
+    {
+        auto config = TableFixture::Config(directory.path(), 1024U);
+        config.access_mode = AccessMode::kReadOnly;
+        TableFixture readonly(config);
+        assert(readonly.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+        assert(readonly.Run(lookup + " ALLOW SCAN") == expected);
+    }
+    {
+        const auto manifest_path = SecondaryIndex::ManifestPath(path);
+        auto manifest = ParseIndexManifest(LoadFile(manifest_path));
+        manifest.state = IndexState::kBuilding;
+        const auto bytes = SerializeIndexManifest(manifest);
+        std::ofstream out(manifest_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        assert(out);
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(lookup) == expected);
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease && lease->store().ExpireBlocks(2U, false, {}, 10U, 1U).deleted == 1U);
+        const auto expired = fixture.Run(lookup);
+        assert(expired.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:1\r\n:0\r\n:7\r\n"));
+        assert(expired == fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE NOT (NOT (n = 7)) ALLOW SCAN"));
+        assert(fixture.Run("DELETE BLOCK 1 0 FROM t").starts_with(":"));
+        assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
+    }
+}
+
+void IndexedLookupCandidateBounds() {
+    test::ScopedTempDir directory("chunkdb-index-lookup-bounds");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run("CREATE TABLE t (v u16, marker u8) CHUNK 64 x 128") == "+OK\r\n");
+    {
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        auto state = store.ReadChunkState(0, 0);
+        for (std::int64_t y = 0; y <= 64; ++y)
+            for (std::int64_t x = 0; x < 64; ++x)
+                store.SetBlockInState(state, x, y, {{"v", std::uint64_t{1U}},
+                    {"marker", std::uint64_t{x == 63 && y == 64 ? 1U : 0U}}});
+        assert(store.WriteChunkState(0, 0, std::move(state), std::nullopt).ok);
+    }
+    assert(fixture.Run("CREATE INDEX by_v ON t (v)") == "+OK\r\n");
+    const std::string indexed = "GET BLOCKS FROM t COLUMNS marker WHERE v = 1 AND marker = 1";
+    const std::string scan = "GET BLOCKS FROM t COLUMNS marker WHERE marker = 1 ALLOW SCAN";
+    for (const auto& query : {indexed, scan}) {
+        const auto first = fixture.Run(query);
+        constexpr std::string_view prefix = "%3\r\n$4\r\nrows\r\n*0\r\n$4\r\nmore\r\n#t\r\n$5\r\nafter\r\n$";
+        assert(first.starts_with(prefix));
+        const auto begin = first.find("\r\n", prefix.size()) + 2U;
+        const auto cursor = first.substr(begin, first.size() - begin - 2U);
+        const auto second = fixture.Run(query + " AFTER '" + cursor + "'");
+        assert(second.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:63\r\n:64\r\n:1\r\n"));
+        assert(second.find("#f\r\n") != std::string::npos);
+    }
+    const std::string rect = "GET BLOCKS 0 0 TO 1024 64 FROM t WHERE v = 1 AND marker = 1";
+    assert(fixture.Run(rect).find("reason=index_candidate_limit") != std::string::npos);
+    assert(fixture.Run(rect + " ALLOW SCAN") ==
+        fixture.Run("GET BLOCKS 0 0 TO 63 64 FROM t WHERE marker = 1"));
+}
+
 void IndexedWritesReserveBeforeEncoding() {
     test::ScopedTempDir directory("chunkdb-index-write-budget");
     TableFixture fixture(directory.path());
@@ -1269,6 +1368,10 @@ void IndexedWritesReserveBeforeEncoding() {
     assert(!fixture.Run("COMMIT").starts_with("-ERR"));
     assert(LoadFile(manifest) == synced);
     assert(Files(path).size() == prior_files.size() + 1U);
+    // The pending run replaces an old key and shadows a deleted block.
+    const auto lookup = fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n >= 7");
+    assert(lookup.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:4\r\n:0\r\n:10\r\n"));
+    assert(lookup == fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE NOT (NOT (n >= 7)) ALLOW SCAN"));
     store.CheckpointForTests(0, 0);
     store.CheckpointForTests(1, 0);
     (void)CheckTableRun(root, store, {{0, 0}, {1, 0}}, {10U});
@@ -1981,6 +2084,8 @@ int main(int argc, char** argv) {
     PrivateBuildChecksCancellationDuringMerge();
     RejectMalformedRunExtents();
     TableWritesAndRecovery();
+    IndexedLookupDamageAndRecovery();
+    IndexedLookupCandidateBounds();
     IndexedWritesReserveBeforeEncoding();
     SpillRunStreamsSortedEntries();
     ChunkBlockBatchesMaintainIndexes();
