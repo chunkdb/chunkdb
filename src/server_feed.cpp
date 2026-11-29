@@ -179,7 +179,29 @@ void FeedIo::Wake() noexcept {
     WakePoll();
 }
 void FeedIo::WakePoll() noexcept {
+    io_scan_.store(true, std::memory_order_release);
     poller_.Wake();
+}
+void FeedIo::WakeSlotSocket(SlotWatch& slot) noexcept {
+    slot.io_pending_.store(true, std::memory_order_release);
+    poller_.Wake();
+}
+void FeedIo::WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) noexcept {
+    bool signal;
+    {
+        std::lock_guard lock(catchup_mutex_);
+        using Signal = SlotWatch::WorkSignal;
+        const auto target = reason == Signal::kPoolTurn ? slots_.end() : slots_.find(slot.work_token_);
+        const auto table = reason == Signal::kLocal ? slot_tables_.end() : slot_tables_.find(slot.table_.get());
+        if (target == slots_.end() && table == slot_tables_.end()) return;
+        if (target != slots_.end()) target->second.pending = true;
+        if (table != slot_tables_.end()) {
+            if (reason == Signal::kCredit) table->second.credit = true;
+            else table->second.pool_turn = true;
+        }
+        signal = !std::exchange(catchup_pending_, true);
+    }
+    if (signal) catchup_cv_.notify_one();
 }
 bool FeedIo::Add(std::shared_ptr<ServerConnection> connection) {
     { std::lock_guard lock(mutex_);
@@ -195,14 +217,24 @@ bool FeedIo::RegisterSlot(std::shared_ptr<SlotWatch> state) {
       if (!server_.running_.load() || slots_.size() >= server_.config_.max_watches) return false;
       state->hook_.store(hook_.load(std::memory_order_acquire), std::memory_order_release);
       const auto token = ++next_slot_token_;
-      slots_.try_emplace(token, std::move(state), token); catchup_wake_ = true;
+      const auto [table, inserted] = slot_tables_.try_emplace(state->table_.get());
+      try { slots_.try_emplace(token, state, token); }
+      catch (const std::bad_alloc&) { if (inserted) slot_tables_.erase(table); throw; }
+      ++table->second.watches;
+      state->work_token_ = token;
+      state->notifier_ = weak_from_this();
+      catchup_wake_ = true;
       slot_count_.store(slots_.size(), std::memory_order_release); }
     catchup_cv_.notify_one();
     return true;
 }
 void FeedIo::CatchUp() {
-    constexpr auto sweep_interval = std::chrono::milliseconds(100);
-    auto sweep_at = Clock::now() + sweep_interval;
+    const auto sweep_interval = [&] {
+        constexpr auto interval = std::chrono::milliseconds(100);
+        if (const auto* hook = hook_.load(std::memory_order_acquire)) return hook->SlotSweepInterval(interval);
+        return interval;
+    };
+    auto sweep_at = Clock::now() + sweep_interval();
     ConnectionDeadlines deadlines;
     // Only this worker erases entries. Other threads can insert while it works.
     std::vector<std::pair<std::uint64_t, SlotWork*>> work;
@@ -214,21 +246,52 @@ void FeedIo::CatchUp() {
     for (;;) {
         bool stop;
         bool sweep;
+        std::size_t due_count = 0U;
         {
             std::unique_lock lock(catchup_mutex_);
             const auto due = std::min(sweep_at, deadlines.Next().value_or(Clock::time_point::max()));
-            catchup_cv_.wait_until(lock, due, [&] { return catchup_stop_ || catchup_wake_; });
+            catchup_cv_.wait_until(lock, due, [&] { return catchup_stop_ || catchup_wake_ || catchup_pending_; });
             stop = catchup_stop_;
             const auto now = Clock::now();
-            sweep = stop || std::exchange(catchup_wake_, false) || now >= sweep_at;
+            sweep = std::exchange(catchup_wake_, false) || stop || now >= sweep_at;
             if (sweep) {
                 // Still sweep deferred ACK persistence and terminal state.
                 // Notifications share the same full pass as a periodic sweep.
                 catchup_signaled_.exchange(false, std::memory_order_acq_rel);
-                for (auto& [token, slot] : slots_) work.emplace_back(token, &slot);
+                for (auto& [token, slot] : slots_) {
+                    slot.pending = false;
+                    work.emplace_back(token, &slot);
+                }
             } else {
-                while (const auto token = deadlines.TakeDue(now)) work.emplace_back(*token, &slots_.at(*token));
+                while (const auto token = deadlines.TakeDue(now)) {
+                    work.emplace_back(*token, &slots_.at(*token));
+                    ++due_count;
+                }
+                if (catchup_pending_) {
+                    for (auto& [token, slot] : slots_) {
+                        const auto& state = *slot.state;
+                        bool selected = std::exchange(slot.pending, false);
+                        if (!selected && (state.waiting_table_credit_ || state.waiting_pool_turn_)) {
+                            const auto& table = slot_tables_.at(state.table_.get());
+                            selected = (state.waiting_table_credit_ && table.credit) ||
+                                (state.waiting_pool_turn_ && table.pool_turn);
+                        }
+                        if (selected)
+                            work.emplace_back(token, &slot);
+                    }
+                    std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                    work.erase(std::unique(work.begin(), work.end()), work.end());
+                }
             }
+            if (std::exchange(catchup_pending_, false))
+                for (auto& entry : slot_tables_) entry.second.credit = entry.second.pool_turn = false;
+        }
+        if (due_count != 0U)
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kSlotDeadlineDue, due_count);
+        if (auto* hook = hook_.load(std::memory_order_acquire); hook && !work.empty()) {
+            using Point = FeedDeliveryTestHook::Point;
+            hook->Run(sweep ? Point::kSlotSweep : Point::kSlotTargetedWork, work.size());
         }
         for (const auto& [token, slot] : work) {
             const auto state = slot->state;
@@ -240,6 +303,8 @@ void FeedIo::CatchUp() {
                 deadlines.Remove(slot->deadline);
                 std::lock_guard lock(catchup_mutex_);
                 slots_.erase(token);
+                const auto table = slot_tables_.find(state->table_.get());
+                if (--table->second.watches == 0U) slot_tables_.erase(table);
                 slot_count_.store(slots_.size(), std::memory_order_release);
             } else if (!stop) {
                 const auto progress = state->progress_wait_.value_or(Clock::time_point::max());
@@ -248,13 +313,13 @@ void FeedIo::CatchUp() {
         }
         if (stop) return;
         work.clear();
-        if (sweep) sweep_at = Clock::now() + sweep_interval;
+        if (sweep) sweep_at = Clock::now() + sweep_interval();
     }
     } catch (const std::bad_alloc& error) { fail(error); }
       catch (const std::logic_error& error) { fail(error); }
       catch (const std::runtime_error& error) { fail(error); }
     decltype(slots_) states;
-    { std::lock_guard lock(catchup_mutex_); states.swap(slots_); slot_count_.store(0U, std::memory_order_release); }
+    { std::lock_guard lock(catchup_mutex_); states.swap(slots_); slot_tables_.clear(); slot_count_.store(0U, std::memory_order_release); }
     for (const auto& entry : states) { entry.second.state->Cancel(); entry.second.state->WorkStep(); }
 }
 void FeedIo::Queue(Watch& watch, std::shared_ptr<const std::string> bytes, std::optional<std::uint64_t> revision, bool charged, bool excess) {
@@ -284,7 +349,7 @@ void FeedIo::ReleaseOutput(Watch& watch, const std::shared_ptr<SlotWatch>& slot)
         }
     }
     watch.output.clear(); watch.bytes = 0U; watch.offset = 0U; watch.excess_frames = 0U;
-    if (released) WakeCatchUp();
+    if (released) WakeSlotWork(*slot, SlotWatch::WorkSignal::kCredit);
 }
 bool FeedIo::ReadyToEnd(Watch& watch) {
     const auto& slot = watch.connection->session.slot_watch;
@@ -344,16 +409,18 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         // share. Take accepted output whenever it is ready; Read bounds the
         // uncharged replies queued beside it.
         slot->SetQuota(share > 128U ? share - 128U : share);
-        for (std::size_t i = 0U; i < 64U; ++i) {
+        std::size_t taken = 0U;
+        while (taken < 64U) {
             auto entry = slot->Take(std::numeric_limits<std::size_t>::max());
-            if (!entry) return;
+            if (!entry) break;
+            ++taken;
             watch.close = entry->close;
             watch.return_ready = entry->resume;
             Queue(watch, std::move(entry->bytes), entry->revision, entry->charged, entry->excess);
-            WakeCatchUp();
-            if (watch.close || watch.return_ready) return;
+            if (watch.close || watch.return_ready) break;
         }
-        watch.pull_again = true;
+        if (taken != 0U) WakeSlotWork(*slot, SlotWatch::WorkSignal::kLocal);
+        watch.pull_again = taken == 64U && !watch.close && !watch.return_ready;
         return;
     }
     if (watch.unwatch) return;
@@ -495,7 +562,7 @@ void FeedIo::Read(Watch& watch) {
                         // the last change was sent. Drain that cause before
                         // handling any more controls on the ended stream.
                         if (connection.session.slot_watch->Ack(ack->revision) == SlotWatch::AckResult::kTerminal) {
-                            WakeCatchUp();
+                            WakeSlotWork(*connection.session.slot_watch, SlotWatch::WorkSignal::kLocal);
                             return;
                         }
                         if (auto* hook = hook_.load(std::memory_order_acquire))
@@ -504,7 +571,7 @@ void FeedIo::Read(Watch& watch) {
                     catch (const std::invalid_argument& error) {
                         Queue(watch, std::make_shared<const std::string>(Protocol::Error("INVALID_ARGUMENT", error.what())));
                     }
-                    WakeCatchUp();
+                    WakeSlotWork(*connection.session.slot_watch, SlotWatch::WorkSignal::kCredit);
                     continue;
                 }
                 if (const auto* replace = std::get_if<cql::Watch>(&parsed.statement); replace && !replace->catalog && replace->table.empty()) {
@@ -524,7 +591,7 @@ void FeedIo::Read(Watch& watch) {
                 Reject(watch, "only UNWATCH, WATCH AREA and a slot's ACK are accepted while watching"); return;
             }
             watch.unwatch = true;
-            if (connection.session.slot_watch) { connection.session.slot_watch->Unwatch(); WakeCatchUp(); }
+            if (const auto& slot = connection.session.slot_watch) { slot->Unwatch(); WakeSlotWork(*slot, SlotWatch::WorkSignal::kLocal); }
             else {
                 // Establish removal and the linger policy before acknowledging
                 // UNWATCH. Queued frames own their bytes and still precede OK.
@@ -614,7 +681,7 @@ void FeedIo::Advance(Watch& watch, std::size_t bytes) {
         }
     }
     // The worker must see the receipt's send time as well as the released bytes.
-    if (released) WakeCatchUp();
+    if (released) WakeSlotWork(*watch.connection->session.slot_watch, SlotWatch::WorkSignal::kCredit);
     if (watch.offset != 0U)
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kAfterPartialFeedWrite, watch.offset);
@@ -671,7 +738,6 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
         if (const auto& slot = connection.session.slot_watch) {
             slot->Cancel();
             if (slot->Finished()) watch.dead = true;
-            else WakeCatchUp();
         } else watch.dead = true;
     }
     const auto can_read = [&] {
@@ -721,27 +787,42 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
     if (!watch.dead && !((watch.close || (watch.unwatch && watch.return_ready)) && watch.output.empty()))
         return true;
 
-    const auto slot = connection.session.slot_watch;
-    const bool ack_timeout_closed = slot && slot->AckTimedOut();
     if (!watch.dead && !watch.close && watch.unwatch && watch.return_ready && server_.running_.load()) {
         // The idle thread may use or close this socket as soon as it is returned.
-        poller_.Remove(token);
+        if (!RemoveInterest(watch, token)) return CloseWatch(watch, token);
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kBeforeReturnClient, 0U);
         server_.ReturnClient(std::move(watch.connection));
-    } else {
-        if (!ReadyToEnd(watch)) {
-            // A socket error or output deadline may have ended delivery after
-            // the terminal-reply check above.
-            watch.dead = true;
-            return true;
-        }
-        // The socket closes before its unwritten charges are released.
-        server_.CloseClient(connection);
-        poller_.Forget(token);
-        ReleaseOutput(watch, slot);
-        watch.connection.reset();
+        return false;
     }
+    return CloseWatch(watch, token);
+}
+
+bool FeedIo::RemoveInterest(Watch& watch, std::uint64_t token) {
+    const auto fail = [&](const std::exception& error) {
+        watch.dead = true;
+        try { LogMessage(LogLevel::kWarn, LogComponent::kServer, "cannot remove watch socket interest", {{"error", error.what()}}); }
+        catch (const std::bad_alloc&) { /* Continue closing the watch. */ }
+    };
+    try { poller_.Remove(token); return true; }
+    catch (const std::bad_alloc& error) { fail(error); }
+    catch (const std::runtime_error& error) { fail(error); }
+    return false;
+}
+
+bool FeedIo::CloseWatch(Watch& watch, std::uint64_t token) {
+    const auto slot = watch.connection->session.slot_watch;
+    const bool ack_timeout_closed = slot && slot->AckTimedOut();
+    if (!ReadyToEnd(watch)) {
+        // Wait for the worker to release the claim before closing the socket.
+        watch.dead = true;
+        return true;
+    }
+    // The socket closes before its unwritten charges are released.
+    server_.CloseClient(*watch.connection);
+    poller_.Forget(token);
+    ReleaseOutput(watch, slot);
+    watch.connection.reset();
     if (ack_timeout_closed)
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kAfterAckTimeoutClose, 0U);
@@ -809,23 +890,45 @@ void FeedIo::Run() {
             watch.read_paused = false;
             watch.read_again = true;
         }
-        if (const auto& slot = session.slot_watch)
+        if (const auto& slot = session.slot_watch) {
             slot->SetQuota(share > 128U ? share - 128U : share);
+            WakeSlotWork(*slot, SlotWatch::WorkSignal::kLocal);
+        }
     };
     const auto step = [&](auto found) {
         const auto token = found->first;
         auto& owned = found->second;
         auto& watch = owned.watch;
         const auto count = counts.find(watch.connection->session.table.get());
-        if (!Serve(watch, token, std::exchange(owned.ready, 0))) {
+        const auto erase = [&] {
             deadlines.Remove(owned.deadline);
             if (--count->second == 0U) counts.erase(count);
             else shares_dirty = true;
             return watches.erase(found);
-        }
+        };
+        if (!Serve(watch, token, std::exchange(owned.ready, 0))) return erase();
         const auto interest = Interest(watch);
         if (interest != owned.interest) {
-            poller_.Set(token, watch.connection->socket, interest);
+            bool registered = false;
+            const auto fail_registration = [&](const std::exception& error) {
+                try { LogMessage(LogLevel::kWarn, LogComponent::kServer, "cannot register watch socket interest", {{"error", error.what()}}); }
+                catch (const std::bad_alloc&) { /* Continue closing the watch. */ }
+            };
+            try {
+                if (auto* hook = hook_.load(std::memory_order_acquire); hook && hook->FailFeedRegistration())
+                    throw std::runtime_error("injected feed registration failure");
+                poller_.Set(token, watch.connection->socket, interest);
+                registered = true;
+            } catch (const std::bad_alloc& error) { fail_registration(error); }
+              catch (const std::logic_error& error) { fail_registration(error); }
+              catch (const std::runtime_error& error) { fail_registration(error); }
+            if (!registered) {
+                deadlines.Remove(owned.deadline);
+                if (!CloseWatch(watch, token)) return erase();
+                // A partial registration can still report events while the worker cleans up.
+                if (RemoveInterest(watch, token)) owned.interest = 0;
+                return std::next(found);
+            }
             owned.interest = interest;
         }
         deadlines.Set(owned.deadline, Deadline(watch));
@@ -844,7 +947,8 @@ void FeedIo::Run() {
         while (server_.running_.load()) {
             if (auto* hook = hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeIoDrain, 0U);
-            const bool published = poller_.DrainWake();
+            const bool woke = poller_.DrainWake();
+            const bool published = woke && io_scan_.exchange(false, std::memory_order_acq_rel);
             if (auto* hook = hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeIoScan, 0U);
             if (published) {
@@ -861,14 +965,25 @@ void FeedIo::Run() {
             }
             const bool shares_changed = std::exchange(shares_dirty, false);
             if (shares_changed || published) {
-                for (auto& entry : watches) update_share(entry.second.watch);
+                for (auto& entry : watches) {
+                    auto& watch = entry.second.watch;
+                    if (const auto& slot = watch.connection->session.slot_watch)
+                        (void)slot->io_pending_.exchange(false, std::memory_order_acq_rel);
+                    update_share(watch);
+                }
                 // A newly activated slot may deliver immediately, with the current share.
                 if (shares_changed)
                     for (const auto& entry : watches)
                         if (const auto& slot = entry.second.watch.connection->session.slot_watch)
-                            if (slot->Activate()) WakeCatchUp();
+                            if (slot->Activate()) WakeSlotWork(*slot, SlotWatch::WorkSignal::kLocal);
                 for (auto it = watches.begin(); it != watches.end();) it = step(it);
             } else {
+                if (woke) {
+                    for (const auto& [token, owned] : watches)
+                        if (const auto& slot = owned.watch.connection->session.slot_watch;
+                            slot && slot->io_pending_.exchange(false, std::memory_order_acq_rel))
+                            serve.push_back(token);
+                }
                 if (deadlines.Next()) {
                     const auto now = Clock::now();
                     while (const auto token = deadlines.TakeDue(now)) serve.push_back(*token);

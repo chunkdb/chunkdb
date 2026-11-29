@@ -1005,6 +1005,119 @@ void ReconnectAfterAckTimeout(bool tls) {
     Unwatch(*replacement);
 }
 
+void FeedRegistrationFailure(bool tls) {
+    struct RefuseNext : FeedDeliveryTestHook {
+        void Run(Point, std::size_t) override {}
+        bool FailFeedRegistration() noexcept override { return armed.exchange(false); }
+        std::atomic<bool> armed{false};
+    } hook;
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto ordinary = harness.Connect(); (void)Start(ordinary->Command("WATCH t"));
+    const auto first = Set(*writer, 1); assert(Change(ordinary->Read()) == first);
+    auto rejected = harness.Connect();
+    hook.armed = true;
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &hook);
+    Cleanup clear([&] { FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    (void)Start(rejected->Command("WATCH t SLOT 'consumer'"));
+    Closed(*rejected);
+    assert(!hook.armed.load());
+    // EOF follows claim release, so an immediate reconnect can take the same slot.
+    auto replacement = harness.Connect();
+    (void)Start(replacement->Command("WATCH t SLOT 'consumer'"));
+    const auto second = Set(*writer, 2);
+    assert(Change(ordinary->Read()) == second);
+    Unwatch(*replacement);
+    Unwatch(*ordinary);
+}
+
+void SlotControlsBeforeHalfClose(bool tls) {
+    if (tls) return; // TCP half-close with plain controls.
+    struct PauseBeforeWait : FeedDeliveryTestHook {
+        void Run(Point point, std::size_t sockets) override {
+            if (point != Point::kBeforeIoPoll || sockets == 0U) return;
+            std::unique_lock lock(mutex);
+            if (entered) return;
+            entered = true; changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered = false, released = false;
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+    } hook;
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
+    const auto revision = Set(*writer, 1); assert(Change(NextChange(*watch)) == revision);
+    FeedDeliveryTestAccess::SetHook(harness.server(), &hook);
+    Cleanup clear([&] { hook.Release(); FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    {
+        std::unique_lock lock(hook.mutex);
+        assert(hook.changed.wait_for(lock, 10s, [&] { return hook.entered; }));
+    }
+    watch->Send("ACK " + std::to_string(revision) + "\r\nUNWATCH\r\n");
+    watch->CloseWrite();
+    hook.Release();
+    const auto reply = watch->Read();
+    assert(reply.type == '+' && reply.value == "OK");
+    assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == revision);
+}
+
+void AckDeadlineWakesWorker(bool tls) {
+    struct ObserveDeadline : FeedDeliveryTestHook {
+        void Run(Point point, std::size_t count) override {
+            if (point == Point::kSlotDeadlineDue) { assert(count == 1U); due = true; }
+            if (point == Point::kAfterSlotFinish) assert(due);
+        }
+        std::chrono::milliseconds SlotSweepInterval(std::chrono::milliseconds) const noexcept override { return 1h; }
+        bool due = false; // The catch-up worker owns this observation.
+    } hook;
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto watch = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &hook);
+    Cleanup clear([&] { FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    (void)Start(watch->Command("WATCH t SLOT 'consumer' ACK TIMEOUT 1500"));
+    const auto revision = Set(*writer, 1);
+    assert(Change(NextChange(*watch)) == revision);
+    const auto error = watch->Read(5s);
+    Error(error, "TIMEOUT");
+    assert(error.value.find("reason=ack_timeout") != std::string::npos);
+    Closed(*watch);
+}
+
+void SlotProgressStaysTargeted(bool tls) {
+    struct ObserveProgress : FeedDeliveryTestHook {
+        void Run(Point point, std::size_t) override {
+            std::lock_guard lock(mutex);
+            if (point == Point::kSlotDeadlineDue) due = true;
+            if (point == Point::kAfterProgressAdmission && due) published = true;
+            if (published && (point == Point::kSlotSweep || point == Point::kSlotTargetedWork) && !followed) {
+                // Once a due progress frame leaves the queue, only that slot needs work.
+                targeted = point == Point::kSlotTargetedWork;
+                followed = true;
+                changed.notify_all();
+            }
+        }
+        std::chrono::milliseconds SlotSweepInterval(std::chrono::milliseconds) const noexcept override { return 1h; }
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool due = false, published = false, targeted = false, followed = false;
+    } hook;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 250ms);
+    auto writer = harness.Connect(); Create(*writer);
+    auto watch = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &hook);
+    Cleanup clear([&] { FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
+    const auto progress = watch->Read();
+    assert(progress.type == '>' && progress.items.at(0).value == "progress");
+    std::unique_lock lock(hook.mutex);
+    assert(hook.changed.wait_for(lock, 10s, [&] { return hook.followed; }));
+    assert(hook.targeted);
+}
+
 void ReconnectAfterWriteDeadline(bool tls) {
     ReconnectSchedule schedule(true, true, 1024U * 1024U);
     constexpr std::size_t budget = 4U * 1024U * 1024U;
@@ -3121,6 +3234,8 @@ int main(int argc, char** argv) {
         run("takeover-cancellation", TakeoverCancellation);
         run("lifecycle", Lifecycle); run("rights", Rights); run("watch-revoke", WatchRevoke); run("watch-revoke-dimensional", WatchRevokeDimensional); run("watch-ACK-revoke", WatchAckRevoke); run("watch-dropped-user", WatchDroppedUser); run("slot-owners", SlotOwners); run("first-attach-owner", FirstAttachOwner); run("archive-handover", ArchiveHandover);
         run("reconnect-revoke", ReconnectAfterRevoke); run("reconnect-ACK-timeout", ReconnectAfterAckTimeout); run("reconnect-write-deadline", ReconnectAfterWriteDeadline);
+        run("feed-registration-failure", FeedRegistrationFailure); run("slot-controls-before-half-close", SlotControlsBeforeHalfClose);
+        run("ACK-deadline-wakes-worker", AckDeadlineWakesWorker); run("slot-progress-stays-targeted", SlotProgressStaysTargeted);
         run("durable-gate", DurableGate); run("lost-and-drop", LostAndDrop); run("replacement", ReplacementClaim);
         run("terminal-ACK", TerminalErrorBeforeAck);
         run("chunk-forms", ChunkForms);

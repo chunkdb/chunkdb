@@ -7,6 +7,7 @@
 #include <exception>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -15,6 +16,7 @@
 
 namespace chunkdb {
 class ChunkServer;
+class FeedIo;
 class StatementControl;
 
 // Isolated delivery schedule hook. Install before test writes and retain it
@@ -34,11 +36,13 @@ struct FeedDeliveryTestHook {
         kBeforeBufferedStatementPublication, kBeforeTakeoverReservation, kBeforeWorkerIdleWait, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
-        kBeforeIoPoll }; // kBeforeIoPoll passes the number of watch sockets polled.
+        kBeforeIoPoll, kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork }; // kBeforeIoPoll passes the number of watch sockets polled.
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     // Only the archive open diagnostic uses this duration.
     virtual std::chrono::steady_clock::duration ArchiveOpenElapsed(std::chrono::steady_clock::duration elapsed) const noexcept { return elapsed; }
+    virtual bool FailFeedRegistration() noexcept { return false; }
+    virtual std::chrono::milliseconds SlotSweepInterval(std::chrono::milliseconds interval) const noexcept { return interval; }
 };
 struct FeedDeliveryTestAccess {
     static std::size_t FillActiveClientSendQueue(ChunkServer& server, int bytes);
@@ -153,8 +157,20 @@ class SlotWatch {
     friend class Table;
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
+    enum class WorkSignal { kLocal, kCredit, kPoolTurn };
+    // The server supplies these wakes at registration. Core-only users still
+    // use FeedOptions::notify and need no socket transport.
+    struct Notifier {
+        virtual ~Notifier() = default;
+        virtual void WakeSlotSocket(SlotWatch& slot) noexcept = 0;
+        virtual void WakeSlotWork(const SlotWatch& slot, WorkSignal signal) noexcept = 0;
+    };
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
     std::atomic<bool> io_ready_{false};
+    std::atomic<bool> io_pending_{false};
+    // Set once by FeedIo before Activate publishes io_ready_.
+    std::weak_ptr<Notifier> notifier_{};
+    std::uint64_t work_token_ = 0U;
     SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
         FeedPosition start, FeedOptions options, bool resync);
     // `filtered`: the archive reader already kept only what this watch sends.
@@ -180,6 +196,8 @@ class SlotWatch {
     bool ExpireAckDeadline(std::chrono::steady_clock::time_point now);
     bool AckDeadlineExpiredLocked(std::chrono::steady_clock::time_point now);
     void ClearReceipts() noexcept;
+    void NotifySocket() noexcept;
+    void NotifyWork(WorkSignal signal = WorkSignal::kLocal) noexcept;
     void Release(std::size_t shared, std::size_t excess) noexcept;
     void RequestTakeoverAndWait();
     struct MutationReceipt {
@@ -234,6 +252,8 @@ class SlotWatch {
     bool ack_expired_ = false;
     bool cancelled_ = false, unwatch_ = false, finished_ = false, active_ = false;
     // Worker-only fields.
+    bool waiting_table_credit_ = false;
+    bool waiting_pool_turn_ = false;
     bool resync_, joined_ = false;
     bool archive_after_live_resync_ = false;
     FeedPosition cursor_;

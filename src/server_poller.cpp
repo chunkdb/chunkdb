@@ -221,16 +221,20 @@ void ReadinessPoller::Apply(std::uint64_t token, Registration& current, short ev
     if (epoll_ctl(kernel_, operation, current.socket, &event) != 0)
         throw std::runtime_error("readiness poller registration: " + SocketErrorText());
 #elif defined(CHUNKDB_POLLER_KQUEUE)
-    const auto change = [&](short filter, bool wanted, bool held) {
+    const auto change = [&](short filter, short bit) {
+        const bool wanted = (events & bit) != 0;
+        const bool held = (current.events & bit) != 0;
         if (wanted == held) return;
         struct kevent update {};
         EV_SET(&update, static_cast<uintptr_t>(current.socket), filter, wanted ? EV_ADD : EV_DELETE, 0, 0,
             reinterpret_cast<void*>(static_cast<std::uintptr_t>(token)));
-        if (kevent(kernel_, &update, 1, nullptr, 0, nullptr) != 0 && wanted)
+        if (kevent(kernel_, &update, 1, nullptr, 0, nullptr) != 0 && (wanted || errno != ENOENT))
             throw std::runtime_error("readiness poller registration: " + SocketErrorText());
+        // Keep successful changes visible to Remove even if the next filter fails.
+        current.events = static_cast<short>(wanted ? current.events | bit : current.events & ~bit);
     };
-    change(EVFILT_READ, (events & POLLIN) != 0, (current.events & POLLIN) != 0);
-    change(EVFILT_WRITE, (events & POLLOUT) != 0, (current.events & POLLOUT) != 0);
+    change(EVFILT_READ, POLLIN);
+    change(EVFILT_WRITE, POLLOUT);
 #else
     const auto found = index_.find(token);
     if (events == 0) {
@@ -307,7 +311,10 @@ bool ReadinessPoller::Wait(int timeout_ms, std::vector<Ready>& ready) {
         const auto token = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(event.udata));
         if (token == kWakeToken) { wake_.Reported(true); continue; }
         auto reported = static_cast<short>(event.filter == EVFILT_READ ? POLLIN : event.filter == EVFILT_WRITE ? POLLOUT : 0);
-        if ((event.flags & EV_EOF) != 0) reported = static_cast<short>(reported | POLLHUP);
+        // A clean read EOF can accompany the peer's last bytes. Let recv
+        // report EOF after those bytes have been consumed.
+        if ((event.flags & EV_EOF) != 0 && (event.filter != EVFILT_READ || event.fflags != 0))
+            reported = static_cast<short>(reported | POLLHUP);
         if ((event.flags & EV_ERROR) != 0) reported = static_cast<short>(reported | POLLERR);
         ready.push_back({token, reported});
     }

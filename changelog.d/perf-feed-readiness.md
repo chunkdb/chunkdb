@@ -1,1 +1,3 @@
 - WATCH sockets keep their readiness registration between waits, and deadline heaps schedule feed progress, slot ACK timeouts and stalled excess-output deadlines (#138)
+- Slot progress wakes its own WATCH socket, and released credit wakes the sending slot and slots waiting for credit on the same table (#138)
+- A failed WATCH registration closes only its connection after slot cleanup. Clean read-side EOF preserves queued ACK and UNWATCH controls. WATCH CATALOG still signals a terminal error if copying notification callbacks runs out of memory (#138)

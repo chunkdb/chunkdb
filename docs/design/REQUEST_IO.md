@@ -8,7 +8,7 @@ The connection model itself (ownership, admission, cancellation, deadlines) is i
 One I/O thread (`IdleIo`) owns connections that are between statements, logging in, or writing a control reply.
 It keeps socket interest registered with epoll on Linux and kqueue on macOS and FreeBSD, and reuses a `WSAPoll` array on Windows or a `poll` array on other platforms.
 It serves connections with readiness events, due deadlines, buffered input or a state change, and retries connections waiting for queue space or line credit when it wakes.
-One feed thread (`FeedIo`) owns watching connections and uses the same registered poller. Socket readiness, a due deadline, or buffered work can serve a single watch. Shared publication and rights notifications still visit all watches, and membership changes refresh their per-table shares.
+One feed thread (`FeedIo`) owns watching connections and uses the same registered poller. Socket readiness, a due deadline, buffered work, or slot output can serve a single watch. Shared source publication and rights notifications still visit all watches, and membership changes refresh their per-table shares. A registration failure closes the affected watch after any slot claim is released. A clean socket read EOF is handled by the reader after any queued controls.
 The feed I/O heap schedules ordinary progress pushes and stalled excess-output deadlines. The slot catch-up worker has its own heap for durable progress and the oldest sent, unacknowledged mutation. The worker still sweeps every 100 ms when idle for deferred ACK persistence and terminal slot state.
 A complete statement goes to the pending queue; a free worker takes it, runs it, writes its reply with the connection's ordinary 65536-byte reservation, and keeps the connection while its buffer holds more requests.
 After a reply the worker waits once in a receive bounded by `kWorkerReceiveWaitMs` for the next request of a plain POSIX connection, then on a poller of its own until another request needs a worker.
@@ -37,7 +37,7 @@ Now, each feed pass still makes one wait call. On epoll and kqueue a socket-only
 
 Interest changes cost one `epoll_ctl` on Linux or up to two `kevent` changes for read and write filters. An unchanged interest requires no registration call. The portable poll backend updates its array in memory and can allocate an index node when a parked socket resumes. Ownership and registration records allocate when watches join, and the work vectors and heaps allocate when their capacity grows.
 
-Publication still uses the existing coalesced wake send and drain. A push adds no unconditional socket syscall or scheduler allocation. Existing frame allocation, TLS writes, and plain scatter writes remain in the delivery path. A timed slot takes its existing receipt mutex once more per worker pass to schedule the next ACK deadline. Slot bytes consumed in one successful write now signal the worker once after recording completed receipts. Ordinary requests add no locks, allocations, socket calls, or clock reads.
+Publication still uses the existing coalesced wake send and drain. A push adds no unconditional socket syscall or scheduler allocation. Existing frame allocation, TLS writes, and plain scatter writes remain in the delivery path. A timed slot takes its existing receipt mutex once more per worker pass to schedule the next ACK deadline. Taking queued slot output signals its worker once per batch. A successful write signals after recording completed receipts, and released credit can also serve blocked slots on the same table. These signals use the worker's existing mutex to mark pending work. The I/O and catch-up owners scan notification flags on targeted wakes and run delivery only for the selected watches. Ordinary requests add no locks, allocations, socket calls, or clock reads.
 
 ## Method
 
@@ -54,6 +54,8 @@ The third run needs a descriptor limit above 10100 for the bench process (`ulimi
 Change 1 is judged by the third run against the second, change 2 by the second against the first, and change 3 by the `set` and `world` rows.
 
 For feed readiness, pair a no-watch run with otherwise identical runs using `--watch default:64 --watch-mode progress` and `--watch default:64 --watch-mode ordinary`. Use `--watch-delivery measure --report-cpu` on the watched runs and `--report-cpu` on the control. Record request throughput and latency, process and reader CPU, delivered pushes, resyncs and catch-up time on both revisions. Repeat with `--watch default:64:slots` for durable delivery.
+
+For idle-slot scheduling, measure an additional interval with 64 slot watches and no writes. Stagger subscriptions across one progress interval so separate deadlines can wake the worker. Record the interval, progress frames received, and CPU and context switches for the server and the catch-up thread on both revisions.
 
 ## Measurements
 

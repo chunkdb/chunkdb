@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 struct ssl_st;
 namespace chunkdb {
@@ -74,10 +75,10 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
 };
 static_assert(std::is_nothrow_move_constructible_v<ServerConnection>);
 static_assert(std::is_nothrow_move_assignable_v<ServerConnection>);
-class FeedIo : public std::enable_shared_from_this<FeedIo> {
+class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::Notifier {
   public:
     explicit FeedIo(ChunkServer& server);
-    ~FeedIo();
+    ~FeedIo() override;
     void Start();
     void Stop();
     void Wake() noexcept;
@@ -119,10 +120,14 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     void Run();
     // Returns true while the I/O owner still owns this socket.
     bool Serve(Watch& watch, std::uint64_t token, short ready);
+    bool CloseWatch(Watch& watch, std::uint64_t token);
+    bool RemoveInterest(Watch& watch, std::uint64_t token);
     short Interest(const Watch& watch) const;
     server_detail::ConnectionDeadlines::TimePoint Deadline(const Watch& watch) const;
     server_detail::ConnectionDeadlines::TimePoint OutputDeadline(const Watch& watch) const;
     void WakeCatchUp() noexcept;
+    void WakeSlotSocket(SlotWatch& slot) noexcept override;
+    void WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) noexcept override;
     void CatchUp();
     void Pull(Watch& watch, std::size_t share);
     void Read(Watch& watch);
@@ -142,14 +147,15 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     bool Permitted(Watch& watch);
     ChunkServer& server_;
     server_detail::ReadinessPoller poller_;
+    std::atomic<bool> io_scan_{false};
     std::mutex mutex_;
     std::vector<std::shared_ptr<ServerConnection>> incoming_;
     std::thread thread_;
     std::mutex catchup_mutex_;
     std::condition_variable catchup_cv_;
-    bool catchup_stop_ = false, catchup_wake_ = false;
-    // Every subscription notifies through Wake. Only registered slot watches
-    // need the catch-up worker, and one signal covers its whole next scan.
+    bool catchup_stop_ = false, catchup_wake_ = false, catchup_pending_ = false;
+    // Shared source publications wake both owners. Slot output and released
+    // credit signal the watches that can use them.
     std::atomic<std::size_t> slot_count_{0};
     std::atomic<bool> catchup_signaled_{false};
     struct SlotWork {
@@ -157,8 +163,15 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
             : state(std::move(watch)), deadline(token) {}
         std::shared_ptr<SlotWatch> state;
         server_detail::ConnectionDeadlines::Entry deadline;
+        bool pending = false;
+    };
+    struct SlotTableWork {
+        std::size_t watches = 0U;
+        bool credit = false;
+        bool pool_turn = false;
     };
     std::map<std::uint64_t, SlotWork> slots_;
+    std::unordered_map<const Table*, SlotTableWork> slot_tables_;
     std::uint64_t next_slot_token_ = 0U;
     std::thread catchup_thread_;
 };
