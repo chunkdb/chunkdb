@@ -704,7 +704,9 @@ class TableCatalog {
 
     void SetMigrationTestHook(MigrationTestHook* hook) noexcept { migration_health_->hook.store(hook, std::memory_order_release); }
     [[nodiscard]] bool Migrate(const MigrationRequest& request, UserRegistry* users);
-    [[nodiscard]] std::vector<MigrationRecord> Migrations() const;
+    // Snapshot listing authorization under the same catalog lock as the ledger.
+    // If can_list returns false, the ledger is not read.
+    [[nodiscard]] std::vector<MigrationRecord> Migrations(const std::function<bool()>& can_list = {}) const;
     [[nodiscard]] const std::shared_ptr<MigrationHealth>& migration_health() const noexcept { return migration_health_; }
 
     // WalBarrier on every table. Every table is attempted; the first

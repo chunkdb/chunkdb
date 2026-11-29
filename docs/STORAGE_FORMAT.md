@@ -754,6 +754,7 @@ Names are unique identifiers matching `[a-z_][a-z0-9_]*`, 1–63 bytes; users ar
 Times are positive and fit a signed protocol integer; record order is append order regardless of clock changes.
 Statements are nonempty UTF-8, at most 65536 bytes, without CR/LF/NUL; completed-ledger decoding validates bytes without reparsing them as current CQL.
 MIGRATE preserves keyword case and interior whitespace after trimming its separator and trailing spaces/tabs, and requires one supported schema statement without parameter frames, or 2 to 64 of them separated by `;`, which are one migration and one record.
+SHOW MIGRATIONS derives the ordered step text from the recorded statement and reports `outcome` as `applied` for each completed record. A skipped retry does not write a record or update the original one.
 
 `data_dir/chunkdb.migration.pending` is the durable redo decision, at most 64 MiB:
 

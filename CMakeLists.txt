@@ -725,7 +725,8 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     add_test(NAME migrations_crash COMMAND chunkdb_migrations_crash_test)
-    set_tests_properties(migrations_crash PROPERTIES TIMEOUT 600)
+    add_test(NAME migrations_unit_boundaries_crash COMMAND chunkdb_migrations_crash_test --unit-boundaries)
+    set_tests_properties(migrations_crash migrations_unit_boundaries_crash PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_catalog_revision_crash_test tests/catalog_revision_crash_tests.cpp)
     target_link_libraries(chunkdb_catalog_revision_crash_test PRIVATE chunkdb_core)
@@ -1634,6 +1635,7 @@ if(CHUNKDB_BUILD_TESTS)
         backup_crash
         restore_crash
         migrations_crash
+        migrations_unit_boundaries_crash
         feed_slots_crash
         durability_crash_hardening
         snapshot_generation_linger
