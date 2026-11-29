@@ -118,13 +118,44 @@ void CrashResume(const std::string& binary, const std::string& mode) {
     }
     std::cout << mode << ": SIGKILL/written ACK/AFTER/live restart passed\n";
 }
+
+void ChannelCrashResume(const std::string& binary) {
+    chunkdb::test::ScopedTempDir directory("chunkdb-channel-slot-sigkill");
+    std::pair<std::string, std::uint64_t> start;
+    Reply published;
+    {
+        Process process(binary, directory.path(), "relaxed");
+        Client writer(process.port); writer.Hello();
+        writer.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+        writer.Ok("CREATE SLOT 'consumer' ON t CHANNEL 'audit'");
+        Client watch(process.port); watch.Hello();
+        start = Start(watch.Command("WATCH t SLOT 'consumer'"));
+        (void)Number(writer.Command("SET BLOCK 0 0 IN t n = 1"));
+        (void)Number(writer.Command("SET BLOCK 0 0 IN t n = 2 PUBLISH 'other' 'skip'"));
+        const auto revision = Number(writer.Command("SET BLOCK 0 0 IN t n = 2 PUBLISH 'audit' 'kept'"));
+        // Delivery proves the commit reached the durable frontier.
+        published = NextMessageChange(watch);
+        assert(Number(published.items[2]) == revision && published.items[6].items.empty());
+        process.Kill(); // Leave the matching revision unacknowledged.
+    }
+    {
+        Process restarted(binary, directory.path(), "relaxed");
+        Client watch(restarted.port); watch.Hello();
+        const auto shown = watch.Command("SHOW SLOTS ON t");
+        const auto& channels = Field(Field(Slot(shown, "t", "consumer"), "filters"), "channels");
+        assert(channels.items.size() == 1U && channels.items[0].value == "audit");
+        assert(Start(watch.Command("WATCH t SLOT 'consumer'")) == start);
+        assert(NextMessageChange(watch) == published);
+        Unwatch(watch);
+    }
+}
 } // namespace
 #endif
 int main(int argc, char** argv) {
 #ifndef _WIN32
     assert(argc == 2);
     // A caught failure unwinds, so each Process destructor kills its server.
-    try { CrashResume(argv[1], "relaxed"); CrashResume(argv[1], "fsync-wal"); }
+    try { CrashResume(argv[1], "relaxed"); CrashResume(argv[1], "fsync-wal"); ChannelCrashResume(argv[1]); }
     catch (const std::exception& error) {
         std::cerr << "FAIL feed_slots_process: " << error.what() << "\n";
         return 1;

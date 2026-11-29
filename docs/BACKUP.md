@@ -1,7 +1,7 @@
 # Back up and restore data
 
 You copy a running server and restore its data into a new directory.
-Use a connection with BACKUP or MANAGES USERS. Set `--backup-dir` for BACKUP TO or to restore a table online.
+Use a connection with BACKUP or MANAGES USERS to take a backup. Set `--backup-dir` for BACKUP TO and online table restore. BACKUP STREAM needs no `--backup-dir`.
 
 ## 1. Create the backup
 
@@ -28,14 +28,13 @@ On Linux and macOS, `--backup-dir` itself, every existing directory below it and
 Such a directory is refused, not changed; directories above `--backup-dir` are not checked.
 The configured backup and data directories themselves may use symbolic links, Windows directory junctions or extended-length (`\\?\`) paths.
 
-Writes continue during copying.
-Each table has its own cut, a revision through which all its committed changes are included.
-Transactions are included whole, but table cuts need not share one instant.
-Tables created after capture or dropped before capture completes can be omitted.
+The backup records a revision for each captured table. In a multi-table backup those revisions represent one cut of the catalog's table data, with each committed transaction included whole.
+For a multi-table backup, the server pauses table admission to capture the revisions. Ordinary writes can continue while it links and copies the files.
+Tables created after capture are outside the backup.
 
 ### Download a backup
 
-Run `BACKUP STREAM` on a connection whose client implements the [stream reply](PROTOCOL.md#backup-stream). It sends the full catalog and uses the same per-table cuts and inventory as BACKUP TO.
+Run `BACKUP STREAM` on a connection whose client implements the [stream reply](PROTOCOL.md#backup-stream). It sends the full catalog using the same common-cut rules and inventory as BACKUP TO.
 Write the nonempty bulk payloads in order to a private file, validate the container, and only publish the file after receiving the empty terminator. Protect the file as you would a directory backup.
 
 ```sh
@@ -57,7 +56,8 @@ chunkdb_server --data-dir /var/lib/chunkdb/restored
 
 Verification checks inventory, checksums, table cuts, and storage integrity without modifying the backup.
 The backup includes both column domains, coordinate-index boundaries, retained tombstones, and their deletion floors.
-Restore needs an absent or empty destination outside the backup directory.
+The restored table rebuilds present-block counts from the backed-up images and WAL. The per-chunk count files are derived from that state and are omitted from the backup.
+Restore needs an absent or empty destination that does not overlap its source.
 Stop any server intended to use that destination first.
 A server started without `--read-only` refuses a backup directory.
 
@@ -75,6 +75,24 @@ After later crashes or restarts, missing chunk files cannot prove that no histor
 Without durable proof, an exact-cut request also resyncs.
 Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table_lineage`; every table a 2.0 build creates has it.
 
+### Restore to a WAL archive seal
+
+Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
+Take the backup after the first successful seal with archiving enabled.
+The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
+Starting a new chain requires a new backup for roll-forward.
+
+```sh
+chunkdb_verify --archive /backups/archive
+chunkdb_restore /backups/snapshot /var/lib/chunkdb/restored --archive /backups/archive --seal-ms 1760000000000
+```
+
+Restore rolls each sealed table forward to the revision recorded for it and prints a diagnostic for every busy, fenced or otherwise unsealed table it omits.
+Archive restore refuses a backup that skipped damaged chunks of any table it would restore.
+The diagnostic gives the table's last sealed revision when known and its fence reason when present.
+Point the tools at a complete local copy if you shipped the archive with `--archive-command`.
+The archive path you specify may be a symlink; restore and verification refuse symlinks and reparse points in the archive paths they open below that root.
+
 ## 3. Inspect a backup
 
 Serve a backup without restoring it:
@@ -87,7 +105,7 @@ At startup the server checks every file against the backup inventory, so it read
 A missing, changed or extra file, or an incomplete backup, refuses the start.
 Reads return each table at its cut, and logins use the users and rights in the backup.
 Nothing in the backup is written, and the users file keeps its permissions, so the backup can still be verified and restored.
-The inventory check runs only at startup: a file changed or removed while the server runs is not noticed, and a chunk whose files were removed then reads as absent.
+The full inventory check runs only at startup. Keep the backup unchanged while serving it. Removing chunk files can make a chunk read as absent.
 Statements that change anything are refused; see [Read-only](SERVER_FLAGS.md#read-only).
 
 ## 4. Restore one table into a running server
@@ -99,8 +117,8 @@ DROP TABLE world_restored
 ```
 
 RESTORE TABLE copies one table of a completed backup under `--backup-dir` into a new table while the server keeps serving; it needs MANAGES USERS, ADMIN on `*`, or BACKUP and ADMIN on the new name, a matching prefix or `*`; the restored table falls under the grants that match its new name.
-The new table gets a new epoch with the backed-up epoch and cut as its lineage, and appears only once it is complete; a failure or crash before then leaves nothing behind.
-Server shutdown, CANCEL, KILL CONNECTION or a statement timeout cancels a running restore before it publishes the table; a client disconnect does not, and the server log reports each tenth of the copied bytes.
+The new table gets a new epoch with the backed-up epoch and cut as its lineage and appears when publication succeeds. An interruption before publication leaves the table name unused. A writer restart removes abandoned staging data.
+Server shutdown, CANCEL, KILL CONNECTION or a statement timeout can stop an online restore before its publication decision. A client disconnect alone leaves the restore running. Use SHOW CONNECTIONS to see the copy's progress.
 The backed-up table must have `table_lineage` and options the server's option flags allow.
 Its other table features must match the destination except for `commit_groups`, which follows the destination directory's owner.
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
@@ -109,6 +127,83 @@ A consumer of `world` then sees the restored epoch and resumes by its [lineage](
 After the swap, `world` reports each unchanged chunk at a version above every version it gave before, so an IF VERSION write with a version read before the swap is refused; read the chunk again first.
 SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 See [Tables](reference/TABLES.md) for SWAP TABLES.
+
+## 5. Restore one table offline
+
+With the server stopped, `chunkdb_restore --table` adds one table from a directory backup to a data directory as a new table:
+
+```sh
+chunkdb_restore --table world --as world_restored /backups/snapshot /var/lib/chunkdb
+```
+
+The destination may be an existing data directory or an absent or empty directory that will hold only this table and no users.
+As with RESTORE TABLE, the table gets a new epoch with the backed-up epoch and cut as its lineage, requires the destination's table features, and appears only once complete.
+If the restore stops before publication in an existing data directory, the next writer start removes the staged table.
+For an absent or empty destination, restore prepares the data directory in a private sibling and publishes it only when complete.
+After a crash before publication, the destination has no restored table, and you can remove the unused `.chunkdb.restore-table.*` sibling once the restore has stopped.
+After a crash during or after publication, the destination may contain the complete restored table.
+Users, grants and migration records of the backup are not restored; the table falls under the grants that match its name.
+Opening the data directory opens each of its tables, so a table that does not open, such as one with a damaged chunk, stops the restore; quarantine that chunk first.
+Primary tables with `expire_column` start expiry sweeps when the writer server starts after the offline restore.
+
+`--area cx0 cy0 TO cx1 cy1` restores only the chunks in that range, with a third coordinate on each side for a three-dimensional table.
+The restored table has no data, tombstones or other chunk identities outside the area.
+A transaction commits all its chunks at one revision; an area that holds only some of them splits that commit, and restore refuses it and names the revisions.
+`--allow-split` restores such an area anyway and prints the split revisions.
+Restore finds them in the revisions the backed-up images and WAL frames still hold, so a commit an image has since absorbed is not found.
+Only a transaction commits several chunks at one revision; other writes and MIGRATE give each chunk its own, so they split nothing.
+A tombstone keeps the revision of the commit that emptied its chunk and counts too.
+A commit changes one table, so restoring a whole table splits none.
+
+## Repair damaged chunks
+
+CHECK TABLE finds damaged chunk files while the server keeps serving:
+
+```text
+CHECK TABLE world
+```
+
+It lists each damaged chunk with its coordinates, the damaged file and the `chunkdb_verify` code; see [Tables](reference/TABLES.md).
+It needs ADMIN on the table or MONITOR.
+
+A damaged chunk refuses BACKUP TO; SKIP DAMAGED backs up the other chunks:
+
+```text
+BACKUP TO 'without-damage' SKIP DAMAGED
+```
+
+The reply's `skipped` list and the backup's completion record name each chunk left out; `chunkdb_verify` reports each as warning `backup_chunk_skipped`.
+An ordinary restore of that backup has no data for those chunks.
+
+A damaged chunk can keep the server from starting.
+Stop the server and set the chunk aside:
+
+```sh
+chunkdb_admin --data-dir /var/lib/chunkdb quarantine --table world --chunk 3 -1
+```
+
+It moves the chunk's image and WAL into `tables/world/.chunkdb.quarantine/` with a record of them, so the table opens without the chunk.
+Quarantine ends the current WAL archive chain; take a new backup after archiving publishes its first seal on restart.
+The chunk then reads as absent, or as its retained deletion, and takes new writes.
+Each healthy slot and all of its partitions are marked to resync on the next watch without AFTER.
+It refuses a chunk that passes the checks unless you add `--force`.
+It also refuses a chunk whose WAL a pending recovery needs, or whose deletion the coordinate inventory does not list yet, because opening the table needs its files; restore the table from a backup then.
+Finish a pending SWAP TABLES before quarantining any chunk in that data directory.
+Rebuild a damaged follower from its primary to preserve the correspondence between its data and its replication position.
+If it stops partway, run it again before starting the server; until then `chunkdb_verify` warns `quarantine_interrupted`.
+If a saved file is missing or differs from its quarantine record, the rerun refuses to remove any remaining live files.
+A run after a finished one reports the chunk as already quarantined.
+The moved files stay for inspection; `chunkdb_verify` lists them as `chunk_quarantined`, and you delete the entry when you no longer need it.
+
+To get the chunk's data back, restore it from a backup into a new table, start the server, and copy it with the [CLI](reference/CHUNKS.md) while both tables have the same columns:
+
+```sh
+chunkdb_restore --table world --as world_repair --area 3 -1 TO 3 -1 /backups/snapshot /var/lib/chunkdb
+chunk-cli --out chunk.bin 'GET CHUNK 3 -1 FROM world_repair'
+chunk-cli --in chunk.bin 'SET CHUNK 3 -1 IN world $1'
+```
+
+Then drop `world_repair`.
 
 ## Contents and space
 
@@ -130,12 +225,15 @@ The server logs a warning for anything it cannot remove.
 - Unsafe or nonempty destination: choose an empty path under the backup directory.
 - Backup directory not owned by the server user or root, or writable by group or others: the error names it; remove group and other write access, for example `chmod 755`, or choose another path.
 - Incomplete backup: remove that failed destination before retrying; it cannot be restored.
+- A damaged chunk: see [Repair damaged chunks](#repair-damaged-chunks).
 - Unfinished migration recovery: restart the writer before taking another backup.
 - A fenced table: run RECOVER TABLE before taking another backup.
-- Unknown restore publication outcome: verify the destination before deciding whether to remove or use it.
+- `OUTCOME_UNKNOWN` from BACKUP TO, or exit status 3 from `chunkdb_restore`: publication may have happened. Verify the destination before deciding whether to use it.
+- A failed RESTORE TABLE can leave the new name fenced if publication succeeded and the server could not undo it. Check DESCRIBE and [RECOVER TABLE](reference/TABLES.md#notes) before retrying.
 - RESTORE TABLE `TABLE_EXISTS`: restore under another name with AS.
-- RESTORE TABLE `INVALID_ARGUMENT` for a missing backup names the backup. Check its name relative to `--backup-dir`.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
+- `chunkdb_restore --area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
+- RESTORE TABLE `INVALID_ARGUMENT` for a missing backup names the backup. Check its name relative to `--backup-dir`.
 
 Stopping the server aborts unfinished backups. BACKUP TO continues after a client disconnect.
 See [Server statements](reference/SERVER.md), [Storage format](STORAGE_FORMAT.md), and [Durability](DURABILITY_CONTRACT.md).

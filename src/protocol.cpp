@@ -97,9 +97,12 @@ void Protocol::AppendInteger(std::string& out, std::int64_t value) {
 }
 
 void Protocol::AppendInteger(std::string& out, std::uint64_t value) {
-    out += value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ? '(' : ':';
-    out += std::to_string(value);
-    out += "\r\n";
+    std::array<char, 1U + std::numeric_limits<std::uint64_t>::digits10 + 1U + 2U> bytes;
+    bytes.front() = value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ? '(' : ':';
+    auto end = std::to_chars(bytes.data() + 1U, bytes.data() + bytes.size() - 2U, value).ptr;
+    *end++ = '\r';
+    *end++ = '\n';
+    out.append(bytes.data(), static_cast<std::size_t>(end - bytes.data()));
 }
 
 namespace {

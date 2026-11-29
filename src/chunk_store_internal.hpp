@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -43,6 +44,8 @@ struct ChunkIndexRecord;
 void ValidateRollbackWalBoundary(const std::filesystem::path& data_dir, const Geometry& geometry,
     const StoreId& table_id, FeatureFlags features, const ChunkCoord& coord, std::uint64_t boundary,
     const ChunkIndexRecord* retained = nullptr);
+void ValidateRollbackArchiveAliases(const std::filesystem::path& data_dir, const Geometry& geometry,
+    const std::map<ChunkCoord, std::uint64_t>& cuts);
 
 struct StartupRecoveryScan {
     std::uint64_t wal_files = 0;
@@ -255,6 +258,12 @@ enum class ConditionalIntentState {
     kRollback,
     kCommitted,
 };
+struct ConditionalIntentRecord {
+    ConditionalIntentState state = ConditionalIntentState::kRollback;
+    std::uint64_t wal_boundary = 0U;
+};
+[[nodiscard]] std::vector<std::uint8_t> ReadConditionalIntentBytes(const std::filesystem::path& path);
+[[nodiscard]] ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path);
 [[nodiscard]] bool TryParseConditionalIntent(
     const std::vector<std::uint8_t>& bytes,
     ConditionalIntentState* out_state,
@@ -281,12 +290,10 @@ inline constexpr std::string_view kConditionalIntentDirName = ".chunkdb.intents"
 inline constexpr std::string_view kProcessLockDirName = ".chunkdb.lock";
 [[nodiscard]] std::filesystem::path ConditionalIntentDirectory(
     const std::filesystem::path& data_dir);
-[[nodiscard]] std::filesystem::path ConditionalIntentPathForWal(
+[[nodiscard]] std::filesystem::path ConditionalIntentPath(
     const std::filesystem::path& data_dir,
-    const std::filesystem::path& wal_path);
-[[nodiscard]] std::filesystem::path WalPathForConditionalIntent(
-    const std::filesystem::path& data_dir,
-    const std::filesystem::path& intent_path);
+    const Geometry& geometry,
+    const ChunkCoord& coord);
 
 // Serializes a chunk image. With zrle compression each section is stored
 // compressed; the section CRCs cover the raw bytes either way. Non-empty
