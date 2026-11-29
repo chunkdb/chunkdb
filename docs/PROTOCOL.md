@@ -109,7 +109,7 @@ The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE 
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
 The `area_scale` feature permits GET AREA SCALE and its downsampled forms.
 The `read_only_transactions` feature permits BEGIN READ ONLY and SCAN CHUNKS inside it.
-The on-disk `commit_groups` bit records a storage owner in the INACTIVE state. Clients use the existing [single-table transaction commands](reference/TRANSACTION_STATEMENTS.md).
+The on-disk `commit_groups` bit records a storage owner in the INACTIVE state. The existing [transaction commands](reference/TRANSACTION_STATEMENTS.md) can read several tables and write one table per transaction.
 The `watch_catalog` feature permits WATCH CATALOG and its `catalog` events.
 The `slot_areas` feature permits several areas in CREATE SLOT and adds `areas` to the SHOW SLOTS filters.
 The `scan_area` feature permits SCAN CHUNKS with AREA or AREA AROUND.
@@ -124,6 +124,15 @@ A chunk too large for an empty page ends the page before it and is then refused 
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
 The `limits` map encodes `max_area_chunks`, `max_area_response_bytes`, `txn_max_written_chunks`, `txn_max_read_chunks`, `max_watches`, `max_returning_rows` (65536), `max_expression_nodes` (256), and `max_message_bytes` (16384), in that order.
+The read bound counts distinct table and chunk-coordinate pairs and applies to ordinary BEGIN. READ ONLY keeps no chunk read set.
+
+BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut for tables the session can read and records errors for authorized tables unavailable at that cut. The server charges snapshot bookkeeping to the transaction and server byte limits before registering snapshots.
+An authorized statement that uses a table that was busy or advanced during capture receives `CONFLICT reason=snapshot_busy`.
+COMMIT with writes returns the written table's revision, or null when it publishes nothing. A write to a second table returns `INVALID_ARGUMENT reason=invalid_argument` and leaves the earlier writes staged.
+COMMIT with writes checks for intervening changes to chunks read or written across the participating tables and returns `CONFLICT reason=chunk_changed` if one changed.
+Predecision cache-admission, chunk-lock and checkpoint waits can return `CONFLICT reason=duration` if the transaction deadline expires.
+Earlier relaxed writes used as inputs have their own durability boundary. See the [durability contract](DURABILITY_CONTRACT.md).
+An absent or changed snapshot table can return `CONFLICT reason=table_changed` on a table statement or COMMIT. See [Transaction statements](reference/TRANSACTION_STATEMENTS.md).
 
 The statement timeout starts after the complete request is framed and includes queue wait.
 `CANCELLED` and statement `TIMEOUT` carry `applied=false` and mean that the statement did not apply.
@@ -155,6 +164,8 @@ KILL closes a pending read-only reply immediately and releases its retained stat
 WATCH has completed its initiating statement, so CANCEL returns false and KILL releases its subscription and slot ownership.
 
 ## Backup stream
+
+BACKUP TO and BACKUP STREAM capture a common cut of the table data in a multi-table catalog. The directory reply and stream file still enumerate one epoch and revision per table.
 
 Send `BACKUP STREAM\r\n` on an authenticated session (or after HELLO 3 with auth none) and wait for the complete reply before sending another request.
 Admission and preparation failures use an ordinary error reply.
@@ -204,6 +215,7 @@ A bounded fixed-width value of the wrong length returns INVALID_ARGUMENT and pre
 
 DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by `checks` and `fenced` when present. Column maps contain `id`, `name`, `type`, `null`, `required`, and `default`, in that order.
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
+Inside a transaction, DESCRIBE's snapshot `revision` is informational. COMMIT validates chunk observations from data statements.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
 DESCRIBE of a fenced table adds `fenced` with its reason and encodes its frontier as null.
 The frontier includes terminal reservation gaps but never crosses an unfinished producer.

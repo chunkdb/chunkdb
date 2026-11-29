@@ -114,7 +114,7 @@ ACK positions are monotonic; [change feed](../reference/FEED.md#notes) describes
 Archives are released only using persisted positions; a sync failure fences the store.
 A slot pass drains its tracked set and sets the FLUSH WAL durability floor under the checkpoint publication lock, then syncs it without the lock, except on Windows; a store's first pass also syncs every WAL and image under the lock; checkpoints and the writes waiting on them do not wait for its syncs.
 
-Online backup pins completed per-table cuts and copies their checked inventory before publishing the synced completion record.
+Online backup pins each table's completed revision at the common cut and copies the checked inventory before publishing the synced completion record.
 It captures schema, users and the completed migrations ledger under one metadata gate, waits for active migrations and refuses unfinished recovery, a fenced catalog or table.
 Restore publishes a guarded new directory with fresh identities; an incomplete guard takes precedence over any completion record.
 See [backup](../BACKUP.md) and [storage format](../STORAGE_FORMAT.md).

@@ -74,6 +74,15 @@ class RegularChunkMutex {
         exclusive_ = true;
         return true;
     }
+    [[nodiscard]] bool lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
+        std::unique_lock lock(mutex_);
+        WriterWaiter waiter(*this);
+        const auto ready = [this] { return !exclusive_ && readers_ == 0U; };
+        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
+        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
+        exclusive_ = true;
+        return true;
+    }
     bool try_lock() {
         std::lock_guard lock(mutex_);
         if (exclusive_ || readers_ != 0U) return false;
@@ -91,6 +100,14 @@ class RegularChunkMutex {
         const auto ready = [this] { return CanRead(); };
         if (!ready() && !Wait(lock, cancelled, ready)) return false;
         if (cancelled.stop_requested()) return false;
+        ++readers_;
+        return true;
+    }
+    [[nodiscard]] bool lock_shared_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
+        std::unique_lock lock(mutex_);
+        const auto ready = [this] { return CanRead(); };
+        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
+        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
         ++readers_;
         return true;
     }
@@ -122,6 +139,12 @@ class RegularChunkMutex {
         ++waiters_;
         struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
         return changed_.wait(lock, std::move(cancelled), ready);
+    }
+    template <typename Ready> bool WaitUntil(std::unique_lock<std::mutex>& lock,
+        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled, Ready ready) {
+        ++waiters_;
+        struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
+        return changed_.wait_until(lock, std::move(cancelled), deadline, ready);
     }
     bool CanRead() const { return !exclusive_ && writers_ == 0U && (!kSerialChunkReaders || readers_ == 0U); }
     std::mutex mutex_;
@@ -671,6 +694,8 @@ enum class TxnConflictReason {
     kHistoryLimit,
     // The table was altered or dropped after the snapshot.
     kTableChanged,
+    // A table could not be included in a completed directory cut.
+    kSnapshotBusy,
 };
 
 [[nodiscard]] const char* TxnConflictReasonName(TxnConflictReason reason) noexcept;
@@ -728,6 +753,15 @@ struct TxnChunkWrite {
     ChunkState state{};
 };
 
+class ChunkStore;
+
+// Read dependencies on another leased store at the same directory cut.
+struct TxnTableReads {
+    ChunkStore* store = nullptr;
+    TxnSnapshot* snapshot = nullptr;
+    std::vector<ChunkCoord> coords{};
+};
+
 // A transaction's area read: its private copy of a chunk in place of the
 // snapshot's (null when it has none), and the chunks the read covered,
 // populated or not.
@@ -776,6 +810,8 @@ enum class CachePausePoint {
     kCheckTableBeforeRead,
     // CHECK TABLE read those files, before it looks for a race.
     kCheckTableAfterRead,
+    // A writable cache miss owns the container and is about to read files.
+    kColdChunkBeforeLoad,
     kCount,
 };
 
@@ -1161,6 +1197,14 @@ class ChunkStore {
         TxnSnapshot& snapshot,
         const std::vector<ChunkCoord>& read_set,
         std::vector<TxnChunkWrite> writes);
+    // When writing only this store, also validates reads of other stores
+    // under chunk locks held through publication. The caller holds all
+    // participating table leases until this returns.
+    std::uint64_t CommitTransactionWithReads(
+        TxnSnapshot& snapshot,
+        const std::vector<ChunkCoord>& read_set,
+        std::vector<TxnChunkWrite> writes,
+        std::vector<TxnTableReads> other_reads);
     // Follower tables only: APPLY of a primary's commit or progress. The
     // caller holds LockReplicationApply() across reading the chunks it
     // replaces and applying, and sets the commit's user (ScopedWriteUser).
@@ -1538,10 +1582,35 @@ class ChunkStore {
         std::shared_ptr<StoreResources> owner_;
     };
 
-    struct LargeChunk {
-        explicit LargeChunk(LargeChunkReservation reservation) : reservation(std::move(reservation)) {}
-        LargeChunkReservation reservation;
+    // Cache locks keep the native mutex on the ordinary path. A store shares
+    // one wake-up channel for the transaction waiters on its cache locks.
+    struct CacheLockWait {
         std::mutex mutex;
+        std::condition_variable changed;
+        void Wake() noexcept;
+    };
+    class CacheMutex {
+      public:
+        explicit CacheMutex(CacheLockWait& wait) : wait_(wait) {}
+        void lock() { mutex_.lock(); }
+        bool try_lock() { return mutex_.try_lock(); }
+        void unlock() noexcept {
+            mutex_.unlock();
+            if (waiters_.load() != 0U) wait_.Wake();
+        }
+        [[nodiscard]] bool lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token stop);
+
+      private:
+        CacheLockWait& wait_;
+        std::mutex mutex_;
+        std::atomic<std::size_t> waiters_{0U};
+    };
+
+    struct LargeChunk {
+        LargeChunk(LargeChunkReservation reservation, CacheLockWait& wait)
+            : reservation(std::move(reservation)), mutex(wait) {}
+        LargeChunkReservation reservation;
+        CacheMutex mutex;
         std::unordered_map<ChunkCoord, std::shared_ptr<RegularChunk>, ChunkCoordHash> chunks;
         // Set under `mutex` when this container is dropped from
         // `large_chunks_` because it went empty. A thread that fetched this
@@ -1806,7 +1875,8 @@ class ChunkStore {
     std::unordered_set<std::string> wal_parent_dir_preparing_;
     std::size_t wal_parent_dir_waiters_ = 0;
 
-    mutable std::mutex large_chunks_mutex_;
+    mutable CacheLockWait cache_lock_wait_;
+    mutable CacheMutex large_chunks_mutex_{cache_lock_wait_};
     std::unordered_map<LargeChunkCoord, std::shared_ptr<LargeChunk>, LargeChunkCoordHash> large_chunks_;
     std::vector<LargeChunkCoord> eviction_large_chunk_ring_;
     // The last RegularChunk handed out per coordinate. If a fresh load finds
@@ -1870,11 +1940,16 @@ class ChunkStore {
         std::pair<std::uint64_t, std::uint64_t> read_only_generation{};
     };
 
-    [[nodiscard]] std::shared_ptr<LargeChunk> GetOrCreateLargeChunk(const LargeChunkCoord& large_coord);
-    void RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected);
+    [[nodiscard]] static std::unique_lock<CacheMutex> LockCache(
+        CacheMutex& mutex, std::optional<std::chrono::steady_clock::time_point> deadline);
+    [[nodiscard]] std::shared_ptr<LargeChunk> GetOrCreateLargeChunk(const LargeChunkCoord& large_coord,
+        std::optional<std::chrono::steady_clock::time_point> deadline);
+    void RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected,
+        bool nonblocking = false);
     inline static const std::function<void()> kNoChunkLoadCheckpoint{};
     [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
-        const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint);
+        const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);
@@ -2049,7 +2124,8 @@ class ChunkStore {
         std::uint64_t commit_time_ms = 0U;
     };
     std::uint64_t CommitTransactionImpl(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
-        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated);
+        std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
+        std::vector<TxnTableReads> other_reads = {});
     // Raises an ordinary writer's clock to its floors after recovery, durably
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();
@@ -2077,6 +2153,7 @@ class ChunkStore {
     // inconsistent with acknowledged results.
     void PoisonDurability(std::string reason) noexcept;
     void ThrowIfDurabilityPoisoned() const;
+    [[nodiscard]] std::unique_ptr<TxnSnapshot> RegisterTxnSnapshot(std::chrono::steady_clock::time_point deadline);
 
     // The conditional write path (IF VERSION, IF ABSENT, CAS and chunk
     // transformations): a durable rollback boundary before the change and a
@@ -2111,13 +2188,15 @@ class ChunkStore {
     // The same wait for a statement before its decision: a stop ends it and
     // the chunk lock's retaking after it, and throws StatementStoppedError
     // with `lock` released.
-    void AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk);
+    void AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     // Waits only while an ordinary write would also pass the hard bound of
     // deferred checkpoints (MaybeCheckpointChunk); a statement's stop ends it
     // like AwaitStatementChunkFilesLocked.
     void AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk);
     template <typename Ready>
-    void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready);
+    void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     [[nodiscard]] bool CheckpointHardBoundReached(std::size_t updates, std::size_t wal_bytes) const noexcept;
     // Before a synced checkpoint publishes an image into `directory`. A
     // chunk directory this store has not prepared itself may have been made

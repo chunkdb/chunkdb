@@ -2,9 +2,9 @@
 
 - **One writer:** one process owns a data directory; shared multi-writer use is unsupported.
 - **Local filesystem:** keep the data directory on a local filesystem. The writer uses `flock` on Linux and macOS and an exclusive writer handle on Windows. The 5-second writer heartbeat check depends on distinct host names and agreeing clocks and cannot exclude simultaneous starts on two hosts.
-- **One transaction table:** each transaction covers one table and, by default, at most 1024 written chunks and 8192 read chunks, without a read limit for `BEGIN READ ONLY`; see [Transactions](TRANSACTIONS.md#limits).
-- **Bounded transactions:** duration defaults to 5000 ms, with private-write and snapshot-history budgets; see [Transactions](TRANSACTIONS.md#limits).
-- **No global read snapshot:** ordinary area reads and scan pages can observe concurrent changes; use a transaction within one table, `BEGIN READ ONLY` for scan pages.
+- **One write table per transaction:** a transaction can read several tables at one snapshot and write up to 1024 chunks in one table by default. The default read limit is 8192 table and chunk pairs, and `BEGIN READ ONLY` has no read-chunk limit. See [Transactions](TRANSACTIONS.md#limits).
+- **Bounded transactions:** duration defaults to 5000 ms. Snapshot bookkeeping, private writes and snapshot history have byte limits. See [Transactions](TRANSACTIONS.md#limits).
+- **Ordinary reads take separate cuts:** area reads and scan pages can observe concurrent changes. Use a transaction for a shared snapshot or `BEGIN READ ONLY` for scan pages.
 - **Power loss in relaxed mode:** ordinary acknowledgements can be lost; use FLUSH WAL, a synced mode, or COMMIT; see [Durability](DURABILITY_CONTRACT.md).
 - **Required filesystem operations:** atomic publication and sync must succeed; unsupported operations return errors rather than weakening guarantees.
 - **Damaged logs:** malformed WAL headers or interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
@@ -12,7 +12,7 @@
 - **No automatic layout conversion:** unsupported data layouts are refused; see [Storage format](STORAGE_FORMAT.md).
 - **Bounded live history:** ordinary watches resync when history is unavailable; see [Change feed](CHANGE_FEED.md).
 - **Bounded slot history:** slots default to 1073741824 retained bytes; lost slots require rebuilding consumer state and recreating the slot.
-- **Per-table backup cuts:** backups do not share a cross-table snapshot; a whole backup restores offline into a new directory, one table online with RESTORE TABLE; see [Backup and restore](BACKUP.md).
+- **Restore scope:** a whole backup restores offline into a new directory. RESTORE TABLE restores one table online. See [Backup and restore](BACKUP.md).
 - **SWAP TABLES:** Linux and macOS require filesystem support for atomic directory exchange. On Windows the server needs the exclusive writer lock, and a writer restart finishes an interrupted swap before serving either name.
 - **Fixed geometry:** chunk and large-chunk dimensions cannot change after table creation.
 - **Table-wide rights:** you cannot grant access to only part of an area; see [Users and rights](USERS.md).

@@ -20,6 +20,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | Ordinary write, fsync-checkpoint | The same as fsync-wal. |
 | FLUSH WAL, every mode | All writes acknowledged before its arrival are durable in every table. |
 | Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
+| Multi-table backup | Captures one cut across table data and includes committed transactions whole. Later writes can continue while pinned files are copied. |
 | BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
 | RESTORE TABLE, `chunkdb_restore --table` | The restored table is durable and complete under its name, or nothing is published. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
@@ -32,6 +33,12 @@ A **checkpoint** saves a chunk image so recovery can discard earlier log records
 A checkpoint publishing a changed coordinate-index count syncs the image and its directory even in relaxed mode, then replaces and syncs the chunk's count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A count-file publication failure, including a directory-sync failure after replacement, leaves any WAL in place and allows the table to keep serving. The next checkpoint retries publication or collects the empty chunk.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 Transaction COMMIT uses synced transaction intents. The commit-group owner remains INACTIVE, and startup replay refuses GROUP frames. [Commit group storage](STORAGE_FORMAT.md#commit-group-owner).
+A transaction may read several tables and write one. COMMIT validates the other tables' recorded reads under shared chunk locks and holds those locks through the write table's publication.
+DESCRIBE's informational snapshot revision does not add a chunk read dependency.
+The write table's transaction intent covers all its changed chunks. A validation conflict occurs before the intent is written.
+COMMIT makes its own writes durable. An earlier relaxed write that COMMIT read can still be lost in a crash, including an acknowledged write held in an input table's WAL batch.
+To preserve a derived value and its inputs, coordinate with the input writers and run FLUSH WAL after the input writes and before BEGIN. Keep the inputs stable until the first statement captures them, or use a synced durability mode for the input tables.
+DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for the COMMIT's leases on the affected tables. If a table change wins admission first, a transaction that used the changed table conflicts at COMMIT.
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 A slot's CHANNEL filter is synced with its slot record and applies to live delivery and replay after restart. Filtered commits still count toward retained history, and progress can advance the consumer through them only up to the durable frontier.
 A slot can report progress through revisions it has processed while a later commit waits for that frontier. Any earlier merged CHUNKS frame goes out first.

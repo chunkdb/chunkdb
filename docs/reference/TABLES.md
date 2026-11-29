@@ -217,12 +217,13 @@ At least one fixed-width column must remain.
 A text-only application can use `kind u1 DEFAULT 0` alongside its text column.
 DROP TABLE deletes its data, durable slots, and table-specific grants together: after a crash either the table and its grants remain or neither does, and a table created later under the name gets none of them.
 It waits for a running backup to pin its tables and save their grants, so a backup holds the table with its grants or neither.
+DROP TABLE, SWAP TABLES and RENAME TO wait for a COMMIT that holds a lease on an affected table. If they change a table before COMMIT acquires its leases, a transaction that used that table gets `CONFLICT reason=table_changed`. See [Transaction statements](TRANSACTION_STATEMENTS.md).
 Use [Migrations](MIGRATIONS.md) to record repeatable schema changes.
 
 SWAP TABLES exchanges two tables' names. Data, epochs, lineage and durable slots stay with their tables, and grants stay with the names.
 It waits for running statements and backups on both tables and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout can stop it before it commits to the exchange, and both tables then keep their names.
-Open transactions on either table answer CONFLICT, and watches of either table end with INTERNAL `watched table was swapped; watch it again`.
+Watches of either table end with INTERNAL `watched table was swapped; watch it again`.
 A consumer that watches the name again sees another epoch, so it resumes by [lineage](../CHANGE_FEED.md) or rebuilds.
 Each slot of either table is then reached by another name, so its next watch without AFTER starts with resync.
 On Windows, a writer restart finishes an interrupted swap recorded on disk before serving either name.
@@ -239,7 +240,8 @@ An IF VERSION write with a version read from an earlier table of the name is ref
 Revisions used as positions keep their stored values after SWAP TABLES, RENAME TO and RESTORE TABLE: SCAN CHUNKS SINCE, feed and slot positions, lineage fork revisions and the catalog revision.
 It waits for running statements and backups on the table and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout can stop it before the decision that publishes the grant journal and records the name floor.
-Open transactions on the table answer CONFLICT, and watches end with INTERNAL `watched table was renamed; watch it again`.
+A transaction that used the table reports `CONFLICT reason=table_changed` if RENAME wins admission before its COMMIT. An admitted COMMIT keeps its leases until it returns.
+Watches end with INTERNAL `watched table was renamed; watch it again`.
 A consumer watches the new name and resumes in the same epoch; slots keep their positions.
 GRANT and REVOKE wait for a running RENAME TO, so each applies before or after it.
 A crash during RENAME TO leaves the table under one of the two names, with the grants on that name only.
@@ -369,7 +371,7 @@ Its protected snapshot refuses unhealthy serving state instead of guessing wheth
 `ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
 
 New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, and `slot_partitions`.
-`commit_groups` installs the INACTIVE [commit owner](../STORAGE_FORMAT.md#commit-group-owner). COMMIT uses the [single-table transaction rules](TRANSACTION_STATEMENTS.md).
+`commit_groups` installs the INACTIVE [commit owner](../STORAGE_FORMAT.md#commit-group-owner). [Transactions](TRANSACTION_STATEMENTS.md) can read several tables and commit writes to one.
 `catalog_revision` keeps the [catalog revision](FEED.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.

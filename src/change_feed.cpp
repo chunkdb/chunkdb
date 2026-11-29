@@ -220,9 +220,11 @@ bool FeedProducerRegistry::WaitCompleted(std::atomic<std::uint64_t>& clock, std:
     bool reported_wait = false;
     const auto completed = [&] {
         if (Completed(clock, through)) return true;
-        if (!reported_wait && on_wait_for_tests) {
+        if (!reported_wait) {
             reported_wait = true;
-            on_wait_for_tests();
+            if (on_wait_for_tests) on_wait_for_tests();
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedTestHook::Point::kBeforeCompletionWait, through);
         }
         return false;
     };

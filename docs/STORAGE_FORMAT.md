@@ -628,6 +628,7 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 Before mutation, writers establish a durable baseline and publish the rollback intent.
 After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
 Every changed transaction chunk uses the same revision and commit time.
+The transaction's authorized snapshot vector, bookkeeping and chunk read dependencies are held in memory. When a transaction reads other tables and writes one, the intent and its WAL frames belong to the written table and contain only its written chunks.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.
 Overlapping rollback decisions for one coordinate must agree on the committed cut; conflicting cuts refuse recovery before mutation.
@@ -864,6 +865,7 @@ A backup without skipped chunks or an archive anchor keeps version 1.
 Readers refuse versions they do not support.
 
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
+New multi-table captures sample all table revisions at one common cut. Every backup record version uses the same field for each table's revision. Readers still accept earlier backups whose tables were captured separately.
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
@@ -874,7 +876,7 @@ Named migration publication and backup metadata capture exclude each other, keep
 Backup waits for an active migration to release metadata admission, then captures its completed outcome.
 A fenced catalog, a fenced table or a leftover pending decision requires recovery and refuses backup.
 RECOVER TABLE waits for backup metadata capture and pinning, so a backup copies a recovered table or refuses.
-For table enumeration, tables dropped before pinning are omitted from the record, and tables created after enumeration are outside the copy.
+The multi-table capture keeps the catalog inventory stable through its cut. Tables created after capture are outside the copy.
 
 Resident pinning flushes staged frames under chunk locks; cold chunks are hard-linked without loading payloads, and file validation/copying occurs after the pin phase.
 Accepted frames above a table's cut are excluded; a cold WAL with no such frames preserves its captured whole file, including a recoverable interrupted tail.
