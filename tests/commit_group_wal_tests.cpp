@@ -270,6 +270,85 @@ void SchemaOrder() {
     assert(!visited);
 }
 
+void TornPublishContainingFrame() {
+    const auto geometry = MakeGeometry();
+    constexpr FeatureFlags features{.incompat = kGrouped.incompat | kFeatureMessages};
+    const auto embedded = Frame(3U, WalGroupRef{kGroup, 1U, 0U});
+    const FeedMessage message{.channel = "updates", .payload = std::string(embedded.begin(), embedded.end())};
+    Bytes outer;
+    WalFrameBuilder writer(&outer, 1U, {}, {}, false, &message);
+    const std::uint8_t value = 8U;
+    writer.AppendSpan(0U, &value, 1U);
+    (void)writer.Finish(2U, 20U);
+    // Keep the whole MESSAGE and discard the outer header CRC and body.
+    outer.resize(FrameBodyOffset(outer) - kWalFrameHeaderCrcSize);
+    auto wal = BuildWalHeader(kCoord, kTable, features);
+    Append(wal, Frame(1U));
+    const auto cut = wal.size();
+    Append(wal, outer);
+
+    const auto found = Scan(wal, geometry, features);
+    assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail && found.scan.complete_bytes == cut);
+    for (const bool stream : {false, true}) {
+        ChunkState state;
+        state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);
+        std::istringstream input(std::string(wal.begin(), wal.end()), std::ios::binary);
+        const auto result = stream
+            ? ReplayWalStream(input, wal.size(), geometry, kCoord, kTable, features, 0U, 0U,
+                &state.payload, &state.presence_bitmap, &state.vars)
+            : ReplayWal(wal, geometry, kCoord, kTable, features, 0U, 0U,
+                &state.payload, &state.presence_bitmap, &state.vars);
+        assert(result.stopped_at_crash_tail && result.valid_end == cut && result.revision == 1U);
+        assert(result.applied_frames == 1U && state.payload.front() == 7U);
+    }
+}
+
+void LongSchemaHistoryUsesCompactShapes() {
+    const auto base = MakeGeometry();
+    auto blocks = base.layout().schema();
+    constexpr std::uint64_t versions = 65U;
+    for (std::uint64_t version = 2U; version <= versions; ++version)
+        blocks = RenameColumn(blocks, blocks.columns.front().name, version % 2U == 0U ? "renamed" : "bits");
+    const Geometry geometry(base.config(), blocks);
+    const WalGroupRef group{kGroup, 1U, 0U};
+    auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    for (std::uint64_t version = 1U; version < versions; ++version)
+        Append(wal, Frame(version, {}, 7U, version));
+    Append(wal, Frame(versions, group, 7U, versions));
+    const auto before = owner_artifact_allocation::calls.load();
+    const auto found = Scan(wal, geometry);
+    const auto allocations = owner_artifact_allocation::calls.load() - before;
+    assert(found.scan.end == CommitGroupWalEnd::kComplete && found.frames.size() == 1U);
+    // Caching a replay layout for every old version copies many more than
+    // this many history steps, each with its own allocated change list.
+    assert(allocations < versions);
+}
+
+void HistoricalChunkColumnRecords() {
+    const auto base = MakeGeometry();
+    auto blocks = AdvanceOtherDomain(base.layout().schema(), ColumnDomain::kBlock);
+    const auto old_chunks = AddChunkColumn(TableSchema{}, {.id = 0U, .name = "owner",
+        .type = {ColumnKind::kUnsigned, 8U}, .has_default = true, .default_value = {1U}});
+    blocks = AdvanceOtherDomain(blocks, ColumnDomain::kBlock);
+    const auto chunks = DropChunkColumn(old_chunks, "owner");
+    const Geometry geometry(base.config(), blocks, chunks);
+    const auto metadata = EncodeChunkColumns(old_chunks, {std::uint64_t{11U}});
+    const auto member = [&](std::uint64_t version) {
+        Bytes bytes;
+        WalFrameBuilder frame(&bytes, version, {}, {}, false, WalGroupRef{kGroup, 1U, 0U});
+        frame.AppendChunkColumns(metadata);
+        (void)frame.Finish(2U, 20U);
+        return bytes;
+    };
+    auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    Append(wal, member(2U));
+    const auto found = Scan(wal, geometry);
+    assert(found.frames.size() == 1U && found.frames.front().schema_version == 2U);
+    wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    Append(wal, member(3U));
+    RejectWith("record_chunk_columns_invalid", [&] { (void)Scan(wal, geometry); });
+}
+
 void DiscoveryDoesNotMaterializeSpans() {
     const auto geometry = MakeGeometry();
     const WalGroupRef group{kGroup, 1U, 0U};
@@ -363,6 +442,9 @@ int main() {
     ExactMemberBinding();
     CutsAndDamage();
     SchemaOrder();
+    TornPublishContainingFrame();
+    LongSchemaHistoryUsesCompactShapes();
+    HistoricalChunkColumnRecords();
     DiscoveryDoesNotMaterializeSpans();
     ValidationOnlyRecordChecks();
     ReplayStillRefusesGroupFrames();

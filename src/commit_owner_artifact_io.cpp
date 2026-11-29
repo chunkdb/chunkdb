@@ -615,9 +615,87 @@ bool HasWalSuffix(std::string_view name) {
         (suffix[2] == 'a' || suffix[2] == 'A') && (suffix[3] == 'l' || suffix[3] == 'L');
 }
 
+// Stream native bindings into one in-memory witness. Revalidation follows
+// the same native enumeration and needs no per-WAL memory or retained handles.
+class LiveWalBindings {
+  public:
+    void Directory(std::string_view name, const Native& directory) {
+        hash_.Update("directory");
+        Number(name.size());
+        hash_.Update(name);
+#ifdef _WIN32
+        const auto id = ReadCommitOwnerNativeIdentity(directory.get());
+        Number(id.volume);
+        hash_.Update(id.file);
+#else
+        const auto info = Stat(directory);
+        Number(static_cast<std::uint64_t>(info.st_dev));
+        Number(static_cast<std::uint64_t>(info.st_ino));
+#endif
+    }
+
+    void Manifest(std::span<const std::uint8_t> bytes) {
+        hash_.Update("manifest");
+        Number(bytes.size());
+        hash_.Update(bytes);
+    }
+
+    std::uint64_t Wal(std::string_view name, const Native& file) {
+        hash_.Update("wal");
+        Number(name.size());
+        hash_.Update(name);
+#ifdef _WIN32
+        const auto id = ReadCommitOwnerNativeIdentity(file.get());
+        FILE_BASIC_INFO info{};
+        if (!GetFileInformationByHandleEx(file.get(), FileBasicInfo, &info, sizeof(info)))
+            NativeError("read live WAL native timestamps");
+        Number(id.volume);
+        hash_.Update(id.file);
+        Number(static_cast<std::uint64_t>(info.CreationTime.QuadPart));
+        Number(static_cast<std::uint64_t>(info.LastWriteTime.QuadPart));
+        const auto extent = Extent(file);
+#else
+        const auto info = Stat(file);
+        if (info.st_size < 0) Damage("negative WAL extent");
+        Number(static_cast<std::uint64_t>(info.st_dev));
+        Number(static_cast<std::uint64_t>(info.st_ino));
+#if defined(__APPLE__)
+        const auto changed = info.st_ctimespec;
+#else
+        const auto changed = info.st_ctim;
+#endif
+        Number(static_cast<std::uint64_t>(changed.tv_sec));
+        Number(static_cast<std::uint64_t>(changed.tv_nsec));
+        const auto extent = static_cast<std::uint64_t>(info.st_size);
+#endif
+        Number(extent);
+        return extent;
+    }
+
+    [[nodiscard]] crypto::Sha256Digest Finish() { return hash_.Finish(); }
+
+  private:
+#ifndef _WIN32
+    static struct stat Stat(const Native& file) {
+        struct stat info{};
+        if (::fstat(file.get(), &info) != 0) NativeError("read native live WAL binding");
+        return info;
+    }
+#endif
+    void Number(std::uint64_t value) {
+        std::array<std::uint8_t, 8U> bytes{};
+        for (std::size_t i = 0U; i < bytes.size(); ++i) bytes[i] = static_cast<std::uint8_t>(value >> (8U * i));
+        hash_.Update(bytes);
+    }
+    crypto::Sha256 hash_;
+};
+
 void ScanTableWals(const Native& table, const std::filesystem::path& table_label, const StoreManifest& manifest,
+    LiveWalBindings& bindings,
     const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) {
     const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+    std::optional<CommitGroupWalSchema> schema;
+    if (visit_frame) schema.emplace(geometry);
     VisitNativeChildren(table, [](std::string_view name) {
         return name.starts_with("L_") || name.starts_with("l_") ||
             ((name.starts_with("C_") || name.starts_with("c_")) && HasWalSuffix(name));
@@ -629,6 +707,7 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
         if (!directory || redirected) Damage("large-chunk entry is not a plain directory");
         const auto label = table_label / name;
         const auto chunk_dir = OpenChild(table, name, true, false, false, false, label);
+        bindings.Directory(name, chunk_dir);
         VisitNativeChildren(chunk_dir, HasWalSuffix, [&](const std::string& wal, bool wal_directory, bool wal_redirected) {
             ChunkCoord coord{};
             if (!wal.ends_with(".wal") || !ParseChunkFileStem(std::string_view(wal).substr(0U, wal.size() - 4U),
@@ -637,14 +716,17 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
             if (wal_directory || wal_redirected) Damage("live WAL is not a plain file");
             const auto wal_label = label / wal;
             const auto file = OpenChild(chunk_dir, wal, false, false, false, false, wal_label);
-            const auto extent = Extent(file);
-            NativeWalInput buffer(file, extent);
-            std::istream input(&buffer);
-            input.exceptions(std::ios_base::badbit);
-            const auto scan = ScanCommitGroupWal(input, extent, geometry, coord, manifest.store_id, manifest.features, visit_frame);
+            const auto extent = bindings.Wal(wal, file);
+            CommitGroupWalScan scan;
+            if (schema) {
+                NativeWalInput buffer(file, extent);
+                std::istream input(&buffer);
+                input.exceptions(std::ios_base::badbit);
+                scan = ScanCommitGroupWal(input, extent, *schema, coord, manifest.store_id, manifest.features, visit_frame);
+            }
             RequireChildBinding(chunk_dir, file, wal, false, wal_label);
             if (Extent(file) != extent) Damage("live WAL extent changed during discovery");
-            visit_wal({manifest.store_id, coord, geometry.dims(), extent, scan});
+            if (schema) visit_wal({manifest.store_id, coord, geometry.dims(), extent, scan});
         });
         RequireChildBinding(table, chunk_dir, name, true, label);
     });
@@ -1157,26 +1239,30 @@ std::vector<std::string> CommitOwnerArtifactIo::CatalogTableNames() const {
     return ManagedTableNames(tables);
 }
 
-void CommitOwnerArtifactIo::DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
+crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
     const CommitGroupLiveWalVisitor& visit_wal) const {
     const auto& scope = impl_->scope;
+    LiveWalBindings bindings;
+    bindings.Directory("", impl_->root);
     std::set<StoreId> epochs;
     const auto scan = [&](const Native& table, const std::filesystem::path& label) {
         RequireNoPendingMetadataAt(table, label);
         const auto bytes = ReadManifestAt(table, label, false);
         if (!bytes) Damage("missing table manifest during live WAL discovery");
         const auto manifest = ParseStoreManifest(*bytes);
+        if (manifest.schema.pending) Damage("pending table schema needs metadata recovery before live WAL discovery");
         RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
         if (manifest.commit_owner != scope) Damage("table manifest claims another commit owner scope");
         if (!epochs.insert(manifest.store_id).second) Damage("duplicate table epoch during live WAL discovery");
-        ScanTableWals(table, label, manifest, visit_frame, visit_wal);
+        bindings.Manifest(*bytes);
+        ScanTableWals(table, label, manifest, bindings, visit_frame, visit_wal);
         if (ReadManifestAt(table, label, false) != bytes) Damage("table manifest changed during live WAL discovery");
         RequireNoPendingMetadataAt(table, label);
     };
 
     if (scope.role == CommitOwnerRole::kStandalone) {
         scan(impl_->root, impl_->directory);
-        return;
+        return bindings.Finish();
     }
 
     RequireNoPendingMetadata();
@@ -1185,6 +1271,7 @@ void CommitOwnerArtifactIo::DiscoverLiveWals(const CommitGroupWalFrameVisitor& v
     const auto manifest = ParseDataDirManifest(*manifest_bytes);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
     if (manifest.commit_owner != scope) Damage("catalog manifest claims another commit owner scope");
+    bindings.Manifest(*manifest_bytes);
     const auto require_no_swap = [&] {
         const auto name = std::string(kTableSwapPendingFileName);
         if (OpenChild(impl_->root, name, false, false, false, true, impl_->directory / name))
@@ -1195,8 +1282,10 @@ void CommitOwnerArtifactIo::DiscoverLiveWals(const CommitGroupWalFrameVisitor& v
     const auto label = impl_->directory / "tables";
     const auto tables = OpenChild(impl_->root, "tables", true, false, false, true, label);
     if (tables) {
+        bindings.Directory("tables", tables);
         for (const auto& name : ManagedTableNames(tables, true)) {
             const auto table = OpenChild(tables, name, true, false, false, false, label / name);
+            bindings.Directory(name, table);
             scan(table, label / name);
             RequireChildBinding(tables, table, name, true, label / name);
         }
@@ -1205,6 +1294,7 @@ void CommitOwnerArtifactIo::DiscoverLiveWals(const CommitGroupWalFrameVisitor& v
     require_no_swap();
     RequireNoPendingMetadata();
     if (ReadManifestBytes(true) != manifest_bytes) Damage("catalog manifest changed during live WAL discovery");
+    return bindings.Finish();
 }
 
 std::optional<CommitOwnerRootArtifact> CommitOwnerArtifactIo::ReadCanonicalRoot() const {

@@ -30,7 +30,7 @@ WalReplayResult ReplayFromSource(ReplaySource& source, const Geometry& geometry,
     std::shared_ptr<const ChunkColumnState>* chunk_columns,
     std::optional<std::uint64_t> base_commit_time_ms = {}, std::optional<WalKnownIdentity> retained_identity = {});
 
-CommitGroupWalScan ScanCommitGroupWalFromSource(ReplaySource& source, const Geometry& geometry,
+CommitGroupWalScan ScanCommitGroupWalFromSource(ReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     const std::function<void(const CommitGroupWalFrame&)>& visit);
 

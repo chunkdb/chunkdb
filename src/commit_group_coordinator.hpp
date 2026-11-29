@@ -23,6 +23,11 @@ struct CommitGroupSelection {
     CommitJournalScan scan;
 };
 
+struct CommitGroupLiveWalInventory {
+    CommitOwnerObjectRef owner{};
+    crypto::Sha256Digest bindings{};
+};
+
 // The lazy owner of one data directory's or standalone store's commit group
 // state. It is serialized by its caller and nothing in the server constructs it
 // in this build: commit groups stay inactive, and no path makes a canonical
@@ -51,7 +56,11 @@ class CommitGroupCoordinator {
     // collect private facts only and discard all of them on refusal. Each
     // WAL's frame visits precede its WAL visit. Journal, history-only epochs
     // and rollback evidence need separate admission before repair.
-    void DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) const;
+    CommitGroupLiveWalInventory DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
+        const CommitGroupLiveWalVisitor& visit_wal) const;
+    // Recheck the complete live namespace immediately before admitting a plan.
+    // The same exclusive writer and quiescence must extend through its use.
+    void ValidateLiveWalInventory(const CommitGroupLiveWalInventory& inventory) const;
 
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims

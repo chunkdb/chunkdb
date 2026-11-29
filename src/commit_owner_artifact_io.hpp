@@ -121,7 +121,8 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] std::shared_ptr<CommitOwnerArtifactIo> PinDirectories(std::span<const std::string> names) const;
     [[nodiscard]] bool MatchesDirectory(const std::filesystem::path& directory) const;
     [[nodiscard]] std::vector<std::string> CatalogTableNames() const;
-    void DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) const;
+    [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
+        const CommitGroupLiveWalVisitor& visit_wal) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;
     [[nodiscard]] static std::shared_ptr<CommitOwnerArtifactIo> OpenBootstrapDirectory(const std::filesystem::path& directory);
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadBootstrapBytes() const;

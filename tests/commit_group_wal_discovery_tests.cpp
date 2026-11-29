@@ -172,6 +172,27 @@ void ManagedCatalog() {
     assert(!std::filesystem::exists(alpha_path / "chunkdb.index"));
     assert(!std::filesystem::exists(beta_path / "chunkdb.index"));
 
+    const auto replacement = f.root / "alpha-replacement";
+    const auto displaced = f.root / "alpha-displaced";
+    Save(replacement, first);
+    bool alpha_visited = false;
+    RejectWith("native bindings or extents changed", [&] {
+        writer.DiscoverLiveWals([&](const CommitGroupWalFrame& frame) {
+            if (frame.table_epoch != beta.store_id) return;
+            assert(alpha_visited);
+            std::filesystem::rename(first_path, displaced);
+            std::filesystem::rename(replacement, first_path);
+        }, [&](const CommitGroupLiveWal& wal) {
+            if (wal.table_epoch == alpha.store_id && wal.coord == a) alpha_visited = true;
+        });
+    });
+    assert(LoadFile(first_path) == first && LoadFile(displaced) == first);
+    const auto inventory = writer.DiscoverLiveWals([](const auto&) {}, [](const auto&) {});
+    writer.ValidateLiveWalInventory(inventory);
+    std::filesystem::remove(first_path);
+    std::filesystem::rename(displaced, first_path);
+    RejectWith("native bindings or extents changed", [&] { writer.ValidateLiveWalInventory(inventory); });
+
     auto duplicate = beta;
     duplicate.store_id = alpha.store_id;
     SaveTable(beta_path, duplicate);
@@ -181,6 +202,20 @@ void ManagedCatalog() {
     SaveTable(beta_path, foreign);
     RejectWith("another commit owner scope", [&] { (void)Discover(writer); });
     SaveTable(beta_path, beta);
+    auto pending = beta;
+    pending.schema = WithPendingNarrowing(beta.schema, "bits", ColumnType{.kind = ColumnKind::kBits, .size = 4U});
+    SaveTable(beta_path, pending);
+    const auto pending_bytes = LoadFile(StoreManifestPath(beta_path));
+    assert(ParseStoreManifest(pending_bytes).schema.pending.has_value());
+    bool beta_visited = false;
+    RejectWith("pending table schema", [&] {
+        writer.DiscoverLiveWals([&](const CommitGroupWalFrame& frame) {
+            if (frame.table_epoch == beta.store_id) beta_visited = true;
+        }, [](const auto&) {});
+    });
+    assert(!beta_visited && LoadFile(StoreManifestPath(beta_path)) == pending_bytes);
+    SaveTable(beta_path, beta);
+
     const auto missing_manifest = f.root / "tables" / "no-manifest";
     std::filesystem::create_directory(missing_manifest);
     RejectWith("missing table manifest", [&] { (void)Discover(writer); });

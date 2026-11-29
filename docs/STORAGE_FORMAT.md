@@ -472,7 +472,9 @@ Feature-byte differences are ignored.
 Incomplete CRC bytes are allowed after the first `44 + 8 * dims` header bytes, everything before the checksum, match.
 
 Other invalid headers are damage; interrupted creation contributes no frames and can be removed.
-A trailing incomplete/bad-checksum frame can be discarded only when no later checksum-valid frame header exists.
+A trailing incomplete or bad-checksum frame can be discarded if it has the shape of an interrupted append.
+Ordinary replay treats an incomplete TLV header at the end as a crash tail. Binary TLV values can themselves contain checksum-valid frame headers.
+For an incomplete TLV header, group discovery checks for a separate boundary by requiring a complete TLV prefix, the original header CRC under its corrected length, the body CRC and a checked header at the resulting frame end.
 A checksum-valid malformed frame or evidence of later framing is damage and is not repaired.
 Accepted frames are atomic even when their bodies are large; a discarded frame contributes no records.
 
