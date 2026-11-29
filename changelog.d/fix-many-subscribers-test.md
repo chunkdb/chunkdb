@@ -1,0 +1,1 @@
+- Stabilize the many-subscriber feed protocol test and report complete replies on unexpected reply types (#130)
