@@ -388,6 +388,7 @@ struct Watch {
     bool takeover = false;
     // PARTITION p, ...: the partitions of a partitioned slot; empty for the slot's share.
     std::vector<std::uint16_t> partitions{};
+    bool replication = false;
 };
 struct Unwatch {};
 struct Ack {

@@ -62,7 +62,7 @@ enum class ServerRight : std::uint8_t;
 struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
-        kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind };
+        kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -381,10 +381,10 @@ class CommandEngine {
     // `*`, or MANAGES USERS when the watch shows users: PERMISSION_DENIED, or
     // AUTH_REQUIRED once the user was dropped.
     [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped);
-    // WATCH AREA ... on a connection that watches: the open watch without
-    // SLOT keeps a chunk inside any of `areas` from its next push on. The
-    // reply is `{epoch, revision}`, the last position read with the old areas.
+    // WATCH AREA changes the areas of an ordinary watch without SLOT.
+    // The reply is `{epoch, revision}`, the last position read with the old areas.
     [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);
+    [[nodiscard]] static std::string LostReplicationWatchReply(bool user_dropped);
     [[nodiscard]] const std::shared_ptr<MetricsRegistry>& metrics() const noexcept {
         return metrics_;
     }

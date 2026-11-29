@@ -101,6 +101,7 @@ WATCH AREA bounds [, AREA bounds ...]
 ACK revision
 UNWATCH
 APPLY $1
+WATCH table REPLICATION [AFTER epoch revision]
 
 bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 ```
@@ -110,7 +111,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 - `name`: quoted `[a-z_][a-z0-9_]*`, 1 through 63 bytes.
 - `AREA`: inclusive chunk-coordinate rectangle or cuboid with exactly the table's active axes; transactions are clipped to it.
 - `AREA ..., AREA ...`: WATCH and CREATE SLOT take up to 64 areas with the same axes and keep a chunk inside any of them; WATCH SLOT accepts areas only when they are the slot's areas, in any order and with repeats.
-- `WATCH AREA`: replaces the areas of a streaming table watch without SLOT and takes the same areas as WATCH.
+- `WATCH AREA`: replaces the areas of a streaming ordinary table watch without SLOT and takes the same areas as WATCH.
 - `COLUMNS`: project block values in declared order; column IDs preserve the projection across renames, and chunk metadata remains complete.
 - `NO BEFORE`: omit previous block and chunk-metadata rows from mutation events.
 - `CHUNKS`: receive each relevant committed chunk's version and whole form instead of block changes; while an ordinary watch or a watch of an unpartitioned slot lags, repeated changes of a chunk merge (see [Notes](#notes)).
@@ -156,11 +157,11 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
 | OUT_OF_RANGE | An older slot file has insufficient space to record the first authenticated watch's user name. | Free room in the table's slot records before attaching. |
 | INVALID_ARGUMENT | ACK decreases the accepted position or exceeds the last eligible position fully sent, or ACK or UNWATCH is sent outside a watch. | Acknowledge only processed events on a slot watch. |
-| INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`) or a catalog watch, or with axes other than the table's; an open watch keeps its areas. | Watch the table without SLOT, or give the table's axes. |
+| INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`), on a catalog or replication watch, or with axes other than the table's. An open watch keeps its areas. | Use an ordinary table watch without SLOT and give the table's axes. |
 | INVALID_ARGUMENT | WATCH names a partition the slot does not have, or MIGRATE gives PARTITIONS. | Name partitions below the slot's count; create a partitioned slot outside MIGRATE. |
 | INVALID_ARGUMENT | You run WATCH, CREATE SLOT or DROP SLOT on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT | You run WATCH CATALOG on a server that shares its data directory with other processes. | Watch the catalog on a server that is the only process of its data directory. |
-| INTERNAL | `the catalog feed failed; watch the catalog again`: the server could not read the catalog after a change. | Watch the catalog again; the first event holds the whole catalog. |
+| INTERNAL | `the catalog feed failed; watch the catalog again`: the server could not read the catalog after a change. | Watch the catalog again to receive a fresh snapshot. |
 | PROTOCOL | You send another statement while streaming. | Use a separate connection. |
 | NO_TABLE | The table is absent, inaccessible, or dropped, or while watching you lost READ on it, or ADMIN on `*` that your watch of a slot you do not own needs (sent best-effort before the connection closes). | Check the table and access. |
 | AUTH_REQUIRED reason=user_dropped | Your user was dropped while watching; sent best-effort, and the connection closes. | Log in again as an existing user. |
@@ -196,7 +197,7 @@ Change events contain complete before and after metadata rows when chunk columns
 A null metadata before row means the chunk had never been written.
 Metadata-only changes remain visible under block-column projections.
 Watches have no idle timeout.
-A full WATCH on a connection that already watches receives PROTOCOL and closes; use WATCH AREA to change the areas.
+A full WATCH on a connection that already watches receives PROTOCOL and closes. Use WATCH AREA to change the areas of an ordinary watch without SLOT.
 Watches without SLOT that have the same AREA set in any order, COLUMNS, NO BEFORE and CHUNKS share each projected event and its encoding. Shared events that a member has not read yet take at most `feed_buffer_bytes` per table in addition to the live feed history, divided equally among the sets.
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
 
@@ -234,18 +235,53 @@ A restore or SWAP TABLES marks every partition to resync; a watch starts with re
 MIGRATE does not create partitioned slots.
 A table's slot records hold at most 1024 slots in 1 MiB, and a partition takes 9 bytes of them, so about 450 slots of 256 partitions fill them; CREATE SLOT beyond that answers OUT_OF_RANGE.
 
+## WATCH REPLICATION
+
+`WATCH t REPLICATION [AFTER epoch revision]` streams one table in commit order with the bytes and identities needed by a mirror.
+The watch requires REPLICATION on `*`, independent of table rights. Revoking REPLICATION ends the watch.
+HELLO advertises `replication_watch`. The only option is AFTER. Replication uses live history and the configured watch linger interval.
+
+The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER at revision 0 in the same epoch also works when capture started before the table's first commit or schema change, including tables created above revision 0.
+Start the watch before BACKUP to retain the live history around its cut. Resume the seeded mirror with that epoch and cut.
+A position outside retained replication history produces `resync`. Rebuild the mirror from a new copy.
+Starting a new replication capture on a populated primary establishes a fresh cut, including when ordinary watches kept their own history. On a follower, capture starts at its current revision.
+
+| Push | Payload |
+| --- | --- |
+| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag`, `txn` and `txn_tables` are null for these single-table commits. |
+| `[schema, map]` | The ordinary schema map plus `checks` and `step`, before commits at that schema version. |
+| `[collect, epoch, revision, chunks]` | The empty chunk boundary recorded by checkpoint collection. Each item is `[cx, cy, version, commit_time_ms]` in 2D and `[cx, cy, cz, version, commit_time_ms]` in 3D. |
+| `[compact, epoch, revision, before]` | Tombstone compaction's effective exclusive version bound. |
+| `[progress, epoch, revision]` and `[resync, epoch, revision, parent_epoch, fork_revision]` | Standard WATCH progress and resync. |
+
+Each commit chunk is `[cx, cy, version, kind, data]` in 2D and `[cx, cy, cz, version, kind, data]` in 3D. Its version equals the commit revision.
+`form` carries the complete GET CHUNK form for writes captured with a whole-chunk preimage, including transactions. A null form means the write left the chunk empty.
+`rows` carries `[blocks, chunk_row]` for writes captured with a one-row preimage. Each block is `[x, y, after]` or `[x, y, z, after]`, with signed absolute coordinates and a full row or null on deletion.
+`chunk_row` is the full chunk-column row on change, including initialization, or null when unchanged.
+Each value in a row is a bulk string in [parameter encoding](../PROTOCOL.md#parameters), or RESP3 null. Rows follow schema order.
+
+`checks` lists the current check names and expressions. `step` is the array of changes that produced this version, in history order within each column domain.
+Column changes carry `kind`, `column_id` and `default`. The default uses parameter bytes when present and null otherwise. `retype` also carries `conversion` (`exact`, `clamp`, `default` or `truncate`).
+Kinds are `add`, `drop`, `rename`, `retype`, `attributes`, `add_check`, `drop_check`, and the chunk-column forms of column changes prefixed with `chunk_`.
+Check changes carry `kind` and a `check` map with `name` and `expression`.
+
+Collection and compaction have their own ordered feed revisions. The collected chunk's `version` and `commit_time_ms` remain those of the write that emptied it.
+Collection is visible when the durable deletion boundary is published. The `compact` bound is clamped to at most one past the completed revision sampled for the compaction.
+If collection or compaction succeeds but its feed entry cannot be recorded, replication watches receive `resync`. An AFTER at or below the affected cut also receives `resync`.
+Replication commit pushes are delivered individually. Ordinary and replication history share the table's feed memory budget and count toward the server-wide `--feed-total-bytes` limit when set. An entry can exceed the budget for one representation while the other is retained. A watch that exceeds its available history or output budget may receive `resync`.
+
 ## WATCH CATALOG
 
 WATCH CATALOG streams changes to tables, columns, users, grants and slots.
 It needs MONITOR or ADMIN on `*`; users, grants and slot owners appear only with MANAGES USERS.
 The reply is `{epoch, revision}`: the catalog epoch, and the catalog revision the watch starts at; one revision of an epoch names one catalog state.
-Without `AFTER`, the first push holds the whole catalog as one `create` for each visible table, user and slot.
+Without `AFTER`, the first push is a catalog snapshot with one `create` per available visible table, user and slot.
 Each catalog statement that reaches its decision takes the next revision when it ends, including one that then changed nothing or failed.
 A statement refused or cancelled before its decision takes no statement revision.
 An event carries what a statement changed, under its revision; it can also carry changes of statements that ended at the same time.
 When no visible change is pending, `[progress, epoch, revision]` advances the watch to the latest known revision.
 A progress push or a later visible change can advance past several revisions that changed nothing the watch can see.
-An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, with `txn` null; `user` names the user whose statement sent the event, and is null in the whole-catalog event and for watches without MANAGES USERS.
+An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, whole]`, with `txn` null. `whole` is true when a snapshot includes every table identity. Changes and snapshots with unread table identities carry false. A snapshot captures name-to-epoch membership together, including when a rename races the read. `user` names the user whose statement sent the event, and is null in snapshots and for watches without MANAGES USERS.
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
 A table's `data` is its DESCRIBE map without `revision`, so columns, CHECK constraints and options changes appear as `alter`.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
@@ -254,13 +290,13 @@ Changes to a slot's position, lag or loss state leave its catalog record as it w
 RENAME TO appears as `drop` of the old name and `create` of the new one, SWAP TABLES as `alter` of both names.
 A table that cannot be read without waiting, such as one ALTER TABLE is reopening or one that is fenced, keeps its published records; its changes follow in a later event.
 The server keeps at most `--feed-buffer-bytes` (default 67108864) of catalog events for all catalog watches together; a table's `feed_buffer_bytes` does not apply.
-A watch further behind receives `[resync, epoch, revision, null, null]` and then the whole catalog again; start your catalog over from it.
+A watch further behind receives `[resync, epoch, revision, null, null]` and then a fresh catalog snapshot.
 Catalog watches count against `--max-watches`, and a connection that already watches cannot start another watch.
 With the directory feature `catalog_revision`, which new directories have, the epoch and revision survive restarts.
 Without the feature, each start has a new epoch.
 WATCH CATALOG requires a read-write server with exclusive access to its data directory.
 `AFTER epoch revision` continues from your last event or progress: with the current epoch and the current revision, or a revision the server still holds, it sends only later events.
-With another epoch or revision it sends `resync` and then the whole catalog; after a restart only the current revision continues.
+With another epoch or revision it sends `resync` and then a fresh catalog snapshot. After a restart only the current revision continues.
 A start after a crash during a catalog statement moves to the next revision, and a restored backup starts a new epoch.
 A change across restarts to the user records or to `--feed-buffer-bytes` or `--slot-max-bytes` makes a watch at the old position rebuild its catalog.
 AFTER resumes the view the watch had: after MANAGES USERS of its user changed, watch without AFTER, since the server cannot tell.

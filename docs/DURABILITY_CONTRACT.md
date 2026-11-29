@@ -156,6 +156,14 @@ SWAP TABLES stops at its first failed barrier before exchanging the names and re
 
 Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the table option `max_disk_bytes` to bound one table; see [Server flags](SERVER_FLAGS.md#disk-space).
 
+## Replication watch
+
+WATCH REPLICATION delivers commits at the live completed frontier, with the same durability as the producing operation.
+Collection and compaction pushes follow publication of their coordinate-index decisions and have separate live revisions for resuming with AFTER.
+If a published maintenance decision cannot be assigned a replication entry, replication history requires a resync. The durable decision and the ordinary feed and slot frontier keep their existing guarantees.
+Replication history is in memory. When the requested position has left the live ring or predates capture, the watch sends `resync` and the mirror must be rebuilt from a copy.
+Durable slot delivery applies to ordinary watches. Each server provides its own durability guarantees. APPLY acknowledges a commit after making it durable on the follower.
+
 ## Platforms and scope
 
 - Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
@@ -164,7 +172,6 @@ Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the tabl
 - Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
 - On Linux and macOS, SWAP TABLES requires an atomic directory exchange and syncs `tables/` before acknowledging success.
 - On Windows, SWAP TABLES requires the exclusive writer lock. It syncs a guard record before moving either table, syncs the completed moves, then removes the record and syncs its removal before acknowledging success.
-- Replication and durability across machines are unavailable.
 
 On Windows, a crash before guard publication leaves both names as they were. A guard that survives a crash tells the next writer to finish the swap by table identity before it opens any tables.
 An error before publication or a failed first move whose guard was durably removed leaves the tables under their old names. A failure that leaves the outcome unresolved fences both names. RECOVER TABLE on either name finishes a retained guard and opens that name. Restarting opens both.

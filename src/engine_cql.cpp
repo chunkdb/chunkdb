@@ -1499,27 +1499,24 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
     // neither stops this read nor ends the catalog watches.
     const ScopedStatementControl detached(nullptr);
     CatalogState state;
-    std::set<std::string, std::less<>> names(scope.tables.begin(), scope.tables.end());
+    auto names = scope.tables;
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    const auto tables = catalog_->CatalogTables(names, scope.all_tables);
     if (scope.all_tables) {
-        for (const auto& info : catalog_->List()) names.insert(info.name);
-        for (const auto& fence : catalog_->Fences()) names.insert(fence.table);
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(CommandEngineTestHook::Point::kAfterCatalogTablesCaptured, {});
     }
-    for (const auto& name : names) {
-        // A fenced table keeps the record of what it served last.
-        std::shared_ptr<Table> table;
-        std::optional<TableInfo> info;
-        if (auto fence = catalog_->Fence(name)) info = std::move(fence->info);
-        else if ((table = catalog_->Find(name))) info = table->Info();
-        else continue;
-        if (!info) {
+    for (const auto& [name, table, fenced] : tables) {
+        if (!table) {
             state.unknown_tables.insert(name);
             state.unknown_slots.insert(name);
             continue;
         }
-        auto record = DescribeReply(*info, nullptr, nullptr, false);
+        auto record = DescribeReply(table->Info(), nullptr, nullptr, false);
         state.records.emplace(CatalogKey{.kind = CatalogKind::kTable, .table = name, .name = {}},
             CatalogValue{.full = record, .limited = record});
-        if (!table) {
+        if (fenced) {
             state.unknown_slots.insert(name);
             continue;
         }
@@ -2069,12 +2066,16 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendInteger(reply, session.catalog_watch->revision());
                         return reply;
                     }
-                    RequireRight(session, watch.table, Right::kRead);
+                    if (watch.replication) {
+                        if (!HasServerRight(session, ServerRight::kReplication))
+                            throw PermissionDeniedError("REPLICATION on *");
+                    } else RequireRight(session, watch.table, Right::kRead);
                     // The feed ends the watch once the right or user is gone,
-                    // checking from the generation READ was confirmed at. Set
+                    // checking from the generation the right was confirmed at. Set
                     // before subscribing: no watch exists without its check.
                     session.watch_right = config_.require_auth ? std::make_shared<ReadRightCheck>(config_.users,
                         session.user, session.user_incarnation, watch.table, session.user_generation) : nullptr;
+                    if (session.watch_right && watch.replication) session.watch_right->RequireReplication();
                     auto table = catalog_->Require(watch.table);
                     const auto filters = SlotFilters(table, watch);
                     if (session.reserve_watch && !session.reserve_watch())
@@ -2090,6 +2091,7 @@ std::string CommandEngine::ExecuteStatement(
                         .ack_timeout_ms = watch.ack_timeout_ms,
                         .notify = session.watch_options.notify,
                         .partitions = watch.partitions,
+                        .replication = watch.replication,
                     };
                     if (watch.slot) {
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
