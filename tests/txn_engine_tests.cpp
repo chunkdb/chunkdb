@@ -3,10 +3,12 @@
 // transaction refuses, conflicts and limits.
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -622,6 +624,107 @@ void TestCrossTableReadLimit() {
     ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
 }
 
+void TestReadRelatedChunksAtOneCut() {
+    Fixture f(chunkdb::EngineConfig{.txn_max_duration = chunkdb::txn_test::kTxnDuration},
+        chunkdb::QueryLimits{.txn_max_read_chunks = 1U});
+    chunkdb::SessionState entities_writer;
+    assert(f.Run(entities_writer, "HELLO 3").starts_with('%'));
+    ExpectReply(f.Run(f.b, "CREATE TABLE terrain (height i16) CHUNK 4 x 4"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "CREATE TABLE entities (units u16) CHUNK 4 x 4"), "+OK\r\n");
+    constexpr auto terrain_read = "GET CHUNK 1 -1 FROM terrain";
+    constexpr auto entities_read = "GET CHUNK 1 -1 FROM entities";
+    const auto set_terrain = [&](int height) {
+        return VersionOf(f.Run(f.b, "SET BLOCK 4 -4 IN terrain height = " + std::to_string(height)));
+    };
+    const auto set_entities = [&](int units) {
+        return VersionOf(f.Run(entities_writer, "SET BLOCK 4 -4 IN entities units = " + std::to_string(units)));
+    };
+    const auto terrain_version = set_terrain(10);
+    const auto entities_version = set_entities(1);
+    const auto terrain_before = f.Run(f.b, terrain_read);
+    const auto entities_before = f.Run(entities_writer, entities_read);
+    assert(ChunkVersionOf(terrain_before) == terrain_version);
+    assert(ChunkVersionOf(entities_before) == entities_version);
+
+    // Each pair is read while both writers run, ordered by their replies.
+    // The second table's first access must use the same cut as the first.
+    ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, terrain_read), terrain_before);
+    const auto terrain_next = set_terrain(20);
+    const auto entities_next = set_entities(2);
+    ExpectReply(f.Run(f.a, entities_read), entities_before);
+    ExpectReply(f.Run(f.a, terrain_read), terrain_before);
+    assert(f.a.transaction->tables.at("terrain").read_set.empty());
+    assert(f.a.transaction->tables.at("entities").read_set.empty());
+    ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
+
+    // A cut between independent writes legitimately sees different rounds.
+    const auto terrain_latest = set_terrain(30);
+    assert(terrain_latest > terrain_next && entities_next > entities_version);
+    const auto terrain_between = f.Run(f.b, terrain_read);
+    const auto entities_between = f.Run(entities_writer, entities_read);
+    assert(ChunkVersionOf(terrain_between) == terrain_latest);
+    assert(ChunkVersionOf(entities_between) == entities_next);
+    ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, entities_read), entities_between);
+    (void)set_entities(3);
+    (void)set_terrain(40);
+    ExpectReply(f.Run(f.a, terrain_read), terrain_between);
+    ExpectReply(f.Run(f.a, entities_read), entities_between);
+    ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
+    assert(f.RegisteredSnapshots("terrain") == 0U && f.RegisteredSnapshots("entities") == 0U);
+
+    ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+    assert(f.Run(f.a, terrain_read).starts_with('$'));
+    f.a.transaction->started -= chunkdb::txn_test::kTxnDuration;
+    ExpectError(f.Run(f.a, entities_read), "CONFLICT reason=duration");
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+    assert(f.RegisteredSnapshots("terrain") == 0U && f.RegisteredSnapshots("entities") == 0U);
+}
+
+void TestCaptureRefusesImpossibleChunkPair() {
+    Fixture f(chunkdb::EngineConfig{.txn_max_duration = chunkdb::txn_test::kTxnDuration});
+    ExpectReply(f.Run(f.b, "CREATE TABLE spare (n u16 REQUIRED) CHUNK 4 x 4"), "+OK\r\n");
+    std::array tables{f.catalog->Require("t"), f.catalog->Require("other"), f.catalog->Require("spare")};
+    std::sort(tables.begin(), tables.end(), [](const auto& first, const auto& second) {
+        return first->store_id() < second->store_id();
+    });
+    const auto& first = tables.front()->name();
+    const auto& last = tables.back()->name();
+    const auto write = [&](const std::string& table, int n) {
+        return VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN " + table + " n = " + std::to_string(n)));
+    };
+    (void)write(first, 1);
+    (void)write(last, 1);
+
+    // The middle table pauses capture after the first sample and before the
+    // last without holding either writer's history lock.
+    const auto gate = tables[1]->Acquire();
+    auto& store = gate->store();
+    constexpr auto point = chunkdb::TxnPausePoint::kRegisterBeforePublish;
+    store.ArmTxnPauseForTests(point);
+    ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+    auto capture = std::async(std::launch::async, [&] { return f.Run(f.a, "PING"); });
+    assert(store.WaitForTxnPauseForTests(point));
+    // Updating the first table before the last makes (first old, last new)
+    // impossible. A vector that samples independently would return that pair.
+    const auto first_new = write(first, 2);
+    const auto last_new = write(last, 2);
+    store.ResumeTxnForTests(point);
+    ExpectReply(capture.get(), "+PONG\r\n");
+
+    const auto read_first = "GET CHUNK 0 0 FROM " + first;
+    const auto read_last = "GET CHUNK 0 0 FROM " + last;
+    assert(ChunkVersionOf(f.Run(f.a, read_last)) == last_new);
+    ExpectError(f.Run(f.a, read_first), "CONFLICT reason=snapshot_busy");
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+
+    ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+    assert(ChunkVersionOf(f.Run(f.a, read_first)) == first_new);
+    assert(ChunkVersionOf(f.Run(f.a, read_last)) == last_new);
+    ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
+}
+
 void TestDescribeRevisionIsInformational() {
     Fixture f;
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
@@ -776,6 +879,8 @@ int main() {
     TestCrossTableCommit();
     TestLateReadConflicts();
     TestCrossTableReadLimit();
+    TestReadRelatedChunksAtOneCut();
+    TestCaptureRefusesImpossibleChunkPair();
     TestDescribeRevisionIsInformational();
     TestSnapshotCaptureUsesCurrentGrants();
     TestSnapshotCaptureReservesBudget();

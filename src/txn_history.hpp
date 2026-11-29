@@ -113,6 +113,9 @@ class TxnHistory {
         std::chrono::steady_clock::time_point deadline);
     void End(TxnSnapshot& snapshot) noexcept;
 
+    // Check the snapshot even when a read does not visit a chunk.
+    void RequireRegistered(const TxnSnapshot& snapshot);
+
     // Under the history lock: throws as RequireRegisteredLocked, then calls
     // `visit` with the oldest kept state of `coord` tagged above the snapshot,
     // when there is one. Returns whether it did.

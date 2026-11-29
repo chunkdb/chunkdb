@@ -598,6 +598,7 @@ Before mutation, writers establish a durable baseline and publish the rollback i
 After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
 Every changed transaction chunk uses the same revision and commit time.
 The transaction's authorized snapshot vector, bookkeeping and chunk read dependencies are held in memory. When a transaction reads other tables and writes one, the intent and its WAL frames belong to the written table and contain only its written chunks.
+Read-only transactions use retained in-memory chunk states and create no transaction intent.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.
 Overlapping rollback decisions for one coordinate must agree on the committed cut; conflicting cuts refuse recovery before mutation.

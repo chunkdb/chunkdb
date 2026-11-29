@@ -5557,6 +5557,63 @@ void TestServerDefaultStatementTimeout() {
     defaulted.SendLine("PING"); assert(defaulted.ReadLine() == "+PONG\r\n");
 }
 
+void TestReadRelatedChunksAtOneCut() {
+    auto store = BaseStoreConfig();
+    store.query_limits.txn_max_read_chunks = 1U;
+    store.query_limits.max_area_chunks = 1U;
+    ServerHarness harness("read-related-chunks", store,
+        chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = std::chrono::seconds(60)}, BaseServerConfig());
+    RawClient reader("127.0.0.1", harness.port);
+    RawClient terrain_writer("127.0.0.1", harness.port);
+    RawClient entities_writer("127.0.0.1", harness.port);
+    for (auto* client : {&reader, &terrain_writer, &entities_writer}) {
+        client->SetReadDeadline(std::chrono::seconds(10));
+        client->Hello();
+    }
+    const auto run = [](RawClient& client, const char* statement) {
+        client.SendLine(statement);
+        return client.ReadReply();
+    };
+    assert(run(terrain_writer, "CREATE TABLE terrain (height i16) CHUNK 4 x 4") == "+OK\r\n");
+    assert(run(entities_writer, "CREATE TABLE entities (units u16) CHUNK 4 x 4") == "+OK\r\n");
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN terrain height = 10").starts_with(':'));
+    assert(run(entities_writer, "SET BLOCK 4 -4 IN entities units = 1").starts_with(':'));
+
+    constexpr auto terrain_read = "GET CHUNK 1 -1 FROM terrain";
+    constexpr auto entities_read = "GET CHUNK 1 -1 FROM entities";
+    const auto terrain_before = run(terrain_writer, terrain_read);
+    const auto entities_before = run(entities_writer, entities_read);
+    assert(terrain_before.starts_with('$') && entities_before.starts_with('$'));
+
+    assert(run(reader, "BEGIN") == "+OK\r\n");
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(reader, entities_read) == "-ERR INVALID_ARGUMENT reason=invalid_argument a transaction reads at most 1 chunks\r\n");
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(reader, "COMMIT") == "_\r\n");
+
+    // Wait for both writes to be acknowledged between the two reads.
+    // Reading the second table at its live revision would mix the cuts.
+    assert(run(reader, "BEGIN READ ONLY") == "+OK\r\n");
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN terrain height = 20").starts_with(':'));
+    assert(run(entities_writer, "SET BLOCK 4 -4 IN entities units = 2").starts_with(':'));
+    assert(run(reader, entities_read) == entities_before);
+    assert(run(reader, terrain_read) == terrain_before);
+    assert(run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument area exceeds its requested-chunk limit; use LIMIT\r\n");
+    const auto page = run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities LIMIT 1");
+    assert(page.find("*3\r\n:1\r\n:-1\r\n" + entities_before) != std::string::npos);
+    assert(run(reader, "AGGREGATE AREA 1 -1 TO 2 -1 FROM entities COUNT(*)") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument AGGREGATE covers at most 1 chunks; aggregate smaller areas and combine their results\r\n");
+    assert(run(reader, "SCAN CHUNKS FROM entities LIMIT 1025") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument LIMIT must be between 1 and 1024\r\n");
+    assert(run(reader, "SCAN CHUNKS FROM entities SINCE 0") ==
+        "-ERR INVALID_ARGUMENT reason=invalid_argument SCAN CHUNKS SINCE does not run inside a transaction\r\n");
+    assert(run(reader, "COMMIT") == "_\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:20\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:2\r\n");
+}
+
 // A transaction past --txn-max-duration-ms whose client sends nothing does
 // not keep other connections' transactional writes out of
 // --txn-total-bytes, and an idle connection with an open transaction still
@@ -9071,6 +9128,7 @@ int main(int argc, char** argv) {
         run("TestKillIdleTransactionReleasesHistoryTls", [] { TestKillIdleTransactionReleasesHistory<TlsClient>(true); });
         run("TestKillDecidedCommitPreservesOutcomeTls", [] { TestKillDecidedCommitPreservesOutcome<TlsClient>(true); });
 #endif
+        run("TestReadRelatedChunksAtOneCut", TestReadRelatedChunksAtOneCut);
         run("TestExpiredTransactionReleasesBudget", TestExpiredTransactionReleasesBudget);
         run("TestSlowResponseDrainDeadlineReleasesWorker", TestSlowResponseDrainDeadlineReleasesWorker);
         run("TestSteadyReaderRenewsReplyProgressDeadline", [] { TestSteadyReaderRenewsReplyProgressDeadline(); });

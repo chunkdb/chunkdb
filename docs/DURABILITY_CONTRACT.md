@@ -31,6 +31,7 @@ A **checkpoint** saves a chunk image so recovery can discard earlier log records
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A transaction may read several tables and write one. COMMIT validates the other tables' recorded reads under shared chunk locks and holds those locks through the write table's publication.
 DESCRIBE's informational snapshot revision does not add a chunk read dependency.
+COMMIT of a read-only transaction checks its used snapshots and adds no durability guarantee to the writes it observed.
 The write table's transaction intent covers all its changed chunks. A validation conflict occurs before the intent is written.
 COMMIT makes its own writes durable. An earlier relaxed write that COMMIT read can still be lost in a crash, including an acknowledged write held in an input table's WAL batch.
 To preserve a derived value and its inputs, coordinate with the input writers and run FLUSH WAL after the input writes and before BEGIN. Keep the inputs stable until the first statement captures them, or use a synced durability mode for the input tables.

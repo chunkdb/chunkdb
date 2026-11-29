@@ -552,7 +552,11 @@ ChunkAreaPage ChunkStore::VisitChunkArea(
     if (limit == 0U || limit > query_limits_.max_area_chunks)
         throw std::invalid_argument("area page limit is outside the configured chunk bound");
     if (!visitor) throw std::invalid_argument("area page visitor is missing");
-    if (snapshot != nullptr) RequireOwnTxnSnapshot(*snapshot);
+    if (snapshot != nullptr) {
+        RequireOwnTxnSnapshot(*snapshot);
+        // A terminal cursor or a page served from staged writes may never read history.
+        txn_history_->RequireRegistered(*snapshot);
+    }
     const detail::AreaCursor cursor(selector);
     if (after && !cursor.Contains(*after)) throw std::invalid_argument("area cursor is outside its selector");
     auto current = after ? cursor.Next(*after) : std::optional{cursor.First()};
