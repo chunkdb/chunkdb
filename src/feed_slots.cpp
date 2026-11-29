@@ -904,23 +904,33 @@ void FeedSlots::Retain() {
 }
 std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
     store_.ThrowIfDurabilityPoisoned();
-    std::vector<std::string> names;
+    std::vector<Segment> pending;
     {
         std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
         std::lock_guard lock(mutex_);
-        for (const auto& segment : Segments(store_.data_dir_, store_.geometry_.dims())) {
-            auto name = segment.wal.filename().string();
-            if (staged_.contains(name)) continue;
-            if (names.empty()) (void)EnsureDirectoryPathExists(directory, false);
-            if (std::filesystem::exists(segment.descriptor))
-                LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
-            if (std::filesystem::exists(segment.base))
-                LinkStaged(segment.base, directory / segment.base.filename());
-            LinkStaged(segment.wal, directory / name);
-            names.push_back(std::move(name));
-        }
+        pending = Segments(store_.data_dir_, store_.geometry_.dims());
+        std::erase_if(pending, [&](const auto& segment) { return staged_.contains(segment.wal.filename().string()); });
     }
-    if (names.empty()) return 0U;
+    if (pending.empty()) return 0U;
+    // The archiver serializes passes and holds a table lease. Retention
+    // cannot remove these immutable files until their names enter staged_.
+    std::vector<std::string> names;
+    for (const auto& segment : pending) {
+        auto name = segment.wal.filename().string();
+        const auto descriptor = ReadFeedArchiveBaseDescriptor(segment.descriptor, store_.geometry_, store_.store_id_,
+            segment.coord, segment.first);
+        if (!descriptor) throw std::runtime_error("sealed WAL has no replay descriptor: " + name);
+        const bool image_backed = descriptor->kind == ArchiveBaseKind::kImage;
+        if (image_backed)
+            (void)ReadPinnedFeedArchiveBase(segment.base, store_.geometry_, store_.store_id_, segment.coord,
+                store_.features_, *descriptor);
+        if (names.empty()) (void)EnsureDirectoryPathExists(directory, false);
+        if (image_backed)
+            LinkStaged(segment.base, directory / segment.base.filename());
+        LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
+        LinkStaged(segment.wal, directory / name);
+        names.push_back(std::move(name));
+    }
     // Retention removes only names in staged_, so a staged segment keeps its
     // archive name until its staged name is durable. The sync runs without
     // the publish lock, so checkpoints do not wait for it.

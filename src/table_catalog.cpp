@@ -1272,6 +1272,10 @@ namespace {
 thread_local BackupTestHook* catalog_startup_backup_hook = nullptr;
 }
 void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept { catalog_startup_backup_hook = hook; }
+void RunCatalogStartupBackupHookForTests() {
+    if (catalog_startup_backup_hook)
+        catalog_startup_backup_hook->Run(BackupTestHook::Point::kAfterStartupGuardCheck, {}, 0U);
+}
 #endif
 
 TableCatalog::TableCatalog(CatalogConfig config)
@@ -1291,8 +1295,7 @@ TableCatalog::TableCatalog(CatalogConfig config)
         throw std::invalid_argument("feed_linger must be 0..2147483647 milliseconds");
     RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
 #ifdef CHUNKDB_FAILPOINTS
-    if (catalog_startup_backup_hook)
-        catalog_startup_backup_hook->Run(BackupTestHook::Point::kAfterStartupGuardCheck, {}, 0U);
+    RunCatalogStartupBackupHookForTests();
 #endif
     RequireValidTableOptions(config_.default_options);
     if (config_.wal_archive.enabled()) {

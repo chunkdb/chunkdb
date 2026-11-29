@@ -20,6 +20,7 @@ class StatementMutex {
     void lock();
     void unlock() noexcept;
   private:
+    friend struct WalArchiveTestAccess;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     bool locked_ = false;

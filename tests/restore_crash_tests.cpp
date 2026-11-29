@@ -3,9 +3,11 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <sstream>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
+#include "admin.hpp"
 #include "backup_restore_test_utils.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
@@ -280,6 +282,43 @@ void RestoreRevisionTool(const std::string& executable) {
         std::function<void()> fn;
         void Run(Point point, std::string_view, std::uint64_t) override { if (point == expected) fn(); }
     };
+    const auto nested = root / "new-parent" / "restored";
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_DIR_CREATE_BEFORE_PARENT_SYNC_ONCE", "1");
+        Throws<std::runtime_error>([&] { (void)RestoreArchiveRevision(backup, nested, archive, revision); });
+    }
+    assert(std::filesystem::is_directory(nested.parent_path()) && !std::filesystem::exists(nested));
+    const auto expected_parent = CanonicalBackupPath(root);
+    bool ancestor_synced = false;
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == expected_parent) ancestor_synced = true;
+    });
+    assert(RestoreArchiveRevision(backup, nested, archive, revision).revision == revision);
+    SetDirectorySyncObserverForTests({});
+    assert(ancestor_synced && Verify(nested).errors == 0U);
+
+    for (const auto* operation : {"password", "clock", "quarantine"}) {
+        const auto target = root / operation;
+        auto args = arguments(target);
+        args.front() = granted.string();
+        Callback install(BackupTestHook::Point::kAfterStartupGuardCheck, [&] {
+            txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE", "1");
+            assert(Child(tool.string(), args) == 86);
+        });
+        SetCatalogStartupBackupHookForTests(&install);
+        std::string admission_error;
+        std::ostringstream findings;
+        try {
+            if (std::string_view(operation) == "password") ResetPassword(target, "reader", "new-password");
+            else if (std::string_view(operation) == "clock") (void)RebuildVersionClock(target, findings);
+            else (void)QuarantineChunk(target, "default", 2U, {0, 0}, true, findings);
+        } catch (const std::runtime_error& failure) { admission_error = failure.what(); }
+        SetCatalogStartupBackupHookForTests(nullptr);
+        assert(admission_error.find("backup or incomplete restore directory cannot be opened") != std::string::npos);
+        RefusesOpen(target);
+        assert(Child(tool.string(), args) == 0);
+        assert(Verify(target).errors == 0U);
+    }
     const auto mismatched = root / "different-backup";
     auto original_args = arguments(mismatched);
     original_args.front() = granted.string();
@@ -372,6 +411,29 @@ void RestoreRevisionTool(const std::string& executable) {
         std::filesystem::rename(held, replaced);
         check_and_retry(target);
     }
+
+    const auto cleanup_race = root / "cleanup-race";
+    {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE", "1");
+        assert(Child(tool.string(), arguments(cleanup_race)) == 86);
+    }
+    std::filesystem::path candidate;
+    for (const auto& entry : std::filesystem::directory_iterator(cleanup_race))
+        if (entry.path().filename().string().starts_with(".chunkdb.restore.")) candidate = entry.path();
+    assert(!candidate.empty());
+    const auto held_candidate = root / "held-cleanup";
+    Callback swap_candidate(BackupTestHook::Point::kBeforeRestoreCleanupMove, [&] {
+        std::filesystem::rename(candidate, held_candidate);
+        Save(candidate / "sentinel", {7U});
+    });
+    Throws<std::runtime_error>([&] {
+        (void)RestoreArchiveRevision(backup, cleanup_race, archive, revision, {}, &swap_candidate);
+    });
+    assert(LoadFile(candidate / "sentinel") == Bytes{7U});
+    RefusesOpen(cleanup_race);
+    std::filesystem::remove_all(candidate);
+    std::filesystem::rename(held_candidate, candidate);
+    check_and_retry(cleanup_race);
 
     const auto ordinary = root / "ordinary-incomplete";
     Save(ordinary / kRestoreIncompleteName, {'C', 'K', 'R', 'I'});

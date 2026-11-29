@@ -80,6 +80,7 @@ Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table
 Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
 Take the backup after the first successful seal with archiving enabled.
 `--seal-ms` can restore existing format-3 archives using their recorded file checksums and replay boundaries. For `--until-revision`, take a fresh directory backup after the writer publishes a format-4 or newer seal.
+If the selected seal records a retained deletion floor, it must match the backup, even if the chain starts with format 3. Take a new backup after compaction advances the floor.
 The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
 Starting a new chain requires a new backup for roll-forward.
 
@@ -154,7 +155,7 @@ read -r until_ms
 chunkdb_restore ./backups/snapshot ./restored-at-time --archive ./archive --until-time "$until_ms"
 ```
 
-Restore uses the catalog names, users and migrations ledger captured at the latest seal at or before the timestamp. For each table it includes the entire WAL revision prefix through the requested time, inclusive. The first revision with a WAL commit time greater than the request ends the prefix. A later revision with an earlier timestamp still falls outside it. A transaction at the boundary is included or excluded in full. The tool prints the new epoch and exact fork revision of each restored table.
+Restore uses the catalog names, users and migrations ledger captured at the latest seal at or before the timestamp. For each table it includes the entire WAL revision prefix through the requested time, inclusive. The first revision with a WAL commit time greater than the request ends the prefix. A later revision with an earlier timestamp still falls outside it. A transaction at the boundary is included or excluded in full. If an included frame needs a schema newer than the catalog cut, the archive must contain a seal with that exact schema by the certifying seal. Otherwise restore refuses the cut. The tool prints the new epoch and exact fork revision of each restored table.
 
 By default the command restores the whole catalog and needs coverage for every table in that catalog cut. Add `--table world` to restore only that table by its name at the cut. A follower cannot certify time coverage with its local clock. Select a primary table or use `--until-revision` for a follower. The error lists the available inclusive time ranges, which can have gaps when a table is unavailable at a catalog cut. Take a new backup after a chain change or after tombstone compaction advances a table's deletion floor. The same guarded-destination retry rules apply to timestamp restore.
 

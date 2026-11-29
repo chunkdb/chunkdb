@@ -84,12 +84,14 @@ using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::u
 // Deterministic pin/copy boundaries, following the storage test-hook pattern.
 struct BackupTestHook {
     enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen,
-        kBeforeRestoreManifestRead, kAfterRestoreGuardRemoval, kAfterStartupGuardCheck };
+        kBeforeRestoreManifestRead, kAfterRestoreGuardRemoval, kAfterStartupGuardCheck, kBeforeRestoreCleanupMove,
+        kAfterArchiveTableList };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
 };
 #ifdef CHUNKDB_FAILPOINTS
 void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept;
+void RunCatalogStartupBackupHookForTests();
 #endif
 using BackupCancel = std::stop_token;
 struct BackupOptions {

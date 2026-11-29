@@ -69,6 +69,7 @@ Restore records the immediate parent epoch and completed backup cut, preserving 
 A parent position continues only when its required prefix survives or a proven exact-fork boundary needs no missing changes.
 Backups contain state at their cuts, without archived catch-up history.
 Archive roll-forward by exact seal accepts format 3 and newer. Revision restore requires a format-4 or newer anchor. The writer continues publishing format-4 seals until it restarts with `wal_archive_time` enabled, then publishes format 5. Take a new directory backup after a format-5 seal to restore by commit time. A tool that lacks `wal_archive_time` cannot open directories or backups that record it.
+Before shipping its first covered seal, the writer durably upgrades the local archive session. A format-3 writer refuses to resume that session with either archive option. Starting without archiving ends the chain and allows an older writer if it supports all recorded directory features.
 After later crashes or restarts, absent chunks cannot prove no history was lost; requests without durable proof receive lineage-bearing resync.
 
 Table geometry is immutable and validated against its manifest.
