@@ -56,7 +56,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `max_line_bytes` | Configured request-line limit. |
 | `max_parameters` | 65535. |
 | `max_area_chunks` | Configured requested cells per area or page; default 4096. |
-| `max_response_bytes` | Configured complete area-response bytes; default 67108864. |
+| `max_response_bytes` | Configured complete area or point-list response bytes; default 67108864. |
 | `max_scan_limit` | 1024. |
 | `server_signature` | Bulk SCRAM `v=<signature>`, or null without authentication. |
 | `connection_id` | Nonzero unsigned process-local connection identifier. |
@@ -106,6 +106,7 @@ The HELLO reply advertises the following capabilities.
 - `watch_catalog`
 - `watch_channel`
 - `slot_members`
+- `block_batches`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -116,13 +117,14 @@ The `watch_catalog` feature permits WATCH CATALOG and its `catalog` events.
 The `slot_areas` feature permits several areas in CREATE SLOT and adds `areas` to the SHOW SLOTS filters.
 The `scan_area` feature permits SCAN CHUNKS with AREA or AREA AROUND.
 The `watch_area_replace` feature permits WATCH AREA on a streaming ordinary table watch without SLOT.
-The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS.
+The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS with TO.
 The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply).
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 The `slot_partitions` feature advertises CREATE SLOT PARTITIONS, WATCH SLOT PARTITION, and the SHOW SLOTS `partitions` array.
 The `replication_watch` feature permits WATCH table REPLICATION and its single-table replication stream.
 The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
 The `slot_members` feature advertises WATCH SLOT MEMBER, generation-qualified ACK, and the rebalance push.
+The `block_batches` feature permits [GET BLOCKS with a point list](#block-batches) and [SET CHUNK BLOCKS](reference/CHUNKS.md#edit-several-blocks-in-one-chunk).
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
@@ -198,13 +200,13 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | f32, f64 | IEEE 754 little-endian, 4 or 8 bytes. |
 | bits(N) | ceil(N/8) bytes, lowest bit first. |
 | text, bytes | UTF-8 text or uninterpreted bytes, within the column bound. |
-| SET CHUNK | Chunk form defined by [Chunk form](#chunk-form). |
+| SET CHUNK form | Chunk form defined by [Chunk form](#chunk-form). |
 | Expression | The type of the column operand it meets ([Conditions](CQL.md#conditions)). |
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK and DELETE BLOCK, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. SET CHUNK retains its separate chunk-form bound.
+For SET BLOCK, DELETE BLOCK and SET CHUNK BLOCKS, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. The binary form of SET CHUNK has a separate chunk-form bound.
 An oversized typed frame ordinarily closes the connection with PROTOCOL. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=invalid_argument`.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
@@ -241,10 +243,11 @@ Transaction-private modified chunks have null versions until committed.
 A block's absent row can have a version when its containing chunk retains a committed version.
 Collection retains empty chunks' producing versions and times in checked tombstones.
 Never-written chunks and identities forgotten by tombstone compaction have null versions.
-For a written chunk in an ordinary table, GET BLOCK WITH VERSION, GET CHUNK, GET AREA, GET BLOCKS and SCAN CHUNKS return its producing revision or the table's name floor, whichever is higher.
+For a written chunk in an ordinary table, GET BLOCK WITH VERSION, point-list GET BLOCKS WITH VERSION, GET CHUNK, GET AREA, rectangular GET BLOCKS and SCAN CHUNKS return its producing revision or the table's name floor, whichever is higher.
 These statements return the primary's producing revision on a follower.
 Schema versions remain known for absent rows and empty areas; area consistency otherwise remains unchanged.
 Coordinate tuples contain exactly `dims` signed values: x and y, then z only in a three-dimensional table.
+
 SCAN CHUNKS returns a map with `chunks`, `more`, `epoch`, nullable completed `position`, and `retained_deletion_floor`.
 With WHERE or BLOCKS, the map adds `after` after `more` with the last chunk coordinate counted toward the page limit, or null when `more` is false.
 With BLOCKS this cursor can lie outside the selected region because the limit also counts excluded candidates within its chunk x range.
@@ -256,6 +259,20 @@ AGGREGATE returns a map from each function's lowercase name, such as `count(*)` 
 With BY CHUNK it returns an array of rows `[coordinates..., results...]`, one per chunk with a present block that matches WHERE, in coordinate order.
 COUNT(*) is an integer and returns zero without matching blocks. SUM, MIN and MAX of integer columns are integers or big numbers. AVG and float SUM are doubles. Float MIN and MAX use the double wire type, with f32 values printed at f32 precision. SUM, MIN, MAX and AVG return null over no value.
 See [AGGREGATE](reference/AGGREGATE.md#returns) for the rules.
+
+## Block batches
+
+The point-list form `GET BLOCKS (x y [z]), ... FROM table` returns an array of GET BLOCK rows or nulls, in request order, with coordinates implicit by position.
+WITH VERSION wraps each entry as `[chunk_version, row_or_null]`.
+WITH SCHEMA wraps the entire reply as `[schema_version, entries]` once, regardless of clause order.
+The reply contains at most 1024 entries and must fit `max_response_bytes` including all RESP3 framing. If it exceeds the byte bound, the server replies with `OUT_OF_RANGE reason=response_limit`.
+The server reserves output credit as the encoded reply grows.
+For rectangular GET BLOCKS with TO, the reply contains chunk forms as in GET AREA.
+
+`SET CHUNK ... BLOCKS` accepts up to 1024 edits and uses regular typed parameters for SET assignments.
+It returns the destination chunk's version as SET CHUNK does, or null for a successful write staged in a transaction.
+An IF clause that refuses the write returns `VERSION_MISMATCH current=<version>`, with current zero for a never-written chunk.
+Inside a transaction, cancellation or a statement timeout before the decision leaves the read set, staged writes, and staged message as they were.
 
 ## RETURNING
 

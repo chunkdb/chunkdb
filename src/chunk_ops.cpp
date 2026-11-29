@@ -526,12 +526,23 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
 ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
     std::optional<std::uint64_t> expected_version, bool if_absent,
     const std::function<void(ChunkState&)>& transform) {
+    return TransformChunkStateImpl(coord, expected_version, if_absent, transform, /*conditional=*/true);
+}
+
+ChunkMutationResult ChunkStore::EditChunkBlocks(const ChunkCoord& coord,
+    std::optional<std::uint64_t> expected_version, bool if_absent, const std::function<void(ChunkState&)>& edit) {
+    return TransformChunkStateImpl(coord, expected_version, if_absent, edit, expected_version.has_value() || if_absent);
+}
+
+ChunkMutationResult ChunkStore::TransformChunkStateImpl(const ChunkCoord& coord,
+    std::optional<std::uint64_t> expected_version, bool if_absent,
+    const std::function<void(ChunkState&)>& transform, bool conditional) {
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     if (!transform) throw std::invalid_argument("chunk transformation must be present");
     ThrowIfDurabilityPoisoned();
     const auto chunk = GetOrLoadRegularChunk(coord);
     auto lock = LockStatementChunk(chunk->mutex);
-    // The conditional path syncs the WAL and publishes an intent naming it.
+    // Whole-state writes wait for the checkpoint that owns these files.
     AwaitStatementChunkFilesLocked(lock, *chunk);
     if (expected_version && ReportedVersion(chunk->version) != *expected_version)
         return {.ok = false, .version = ReportedVersion(chunk->version)};
@@ -546,6 +557,11 @@ ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
     if (geometry_.chunk_schema().columns.empty()) next.chunk_columns.reset();
     VarUpdate variables;
     if (next.vars.Encode() != chunk->vars.Encode()) variables.replace = std::move(next.vars);
+    if (!conditional) {
+        const auto version = ApplyChunkStateLocked(coord, chunk, std::move(next.payload), std::move(next.presence_bitmap),
+            std::move(variables), std::move(next.chunk_columns), /*force_write=*/true);
+        return {.ok = true, .version = ReportedVersion(version)};
+    }
     (void)ApplyFullChunkStateLocked(coord, chunk, std::move(next.payload), std::move(next.presence_bitmap),
         std::move(variables), std::move(next.chunk_columns), true);
     return {.ok = true, .version = ReportedVersion(chunk->version)};

@@ -622,8 +622,9 @@ class CommandEngine {
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
     // Adds chunks to the transaction's read set, or throws past its limit
-    // leaving it as it was.
-    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, std::span<const ChunkCoord> coords);
+    // leaving it as it was. Point batches arbitrate cancellation just before publication.
+    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
+        std::span<const ChunkCoord> coords, bool decide = false);
     [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store);
     [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         TxnOverlayCharge& charge);
@@ -637,6 +638,9 @@ class CommandEngine {
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,
         const ChunkCoord& coord, std::size_t after);
+    void ReserveTxnGrowth(const SessionTxnTable& table, std::size_t growth);
+    void StageTxnChunkBatch(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, const ChunkCoord& coord,
+        const std::function<void(ChunkState&)>& edit, std::optional<FeedMessage> message);
     // Applies `change` to the transaction's private copy of the chunk, made
     // from the snapshot when it has none. The copy is unchanged when
     // `change` or a limit throws.

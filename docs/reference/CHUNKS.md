@@ -84,6 +84,7 @@ The metadata write populates the chunk before any block exists.
 GET CHUNK cx cy [cz] FROM table [COLUMNS column, ...]
 SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
 SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
+SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
     [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition]
 SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
@@ -95,6 +96,10 @@ selection:
     AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1]
     AREA AROUND cx cy [cz] RADIUS radius
     BLOCKS x0 y0 [z0] TO x1 y1 [z1]
+
+edit:
+    SET x y [z] column = value [, ...]
+    DELETE x y [z]
 ```
 
 ## Arguments
@@ -127,7 +132,7 @@ selection:
 - GET CHUNK returns a binary form. The CLI summarizes version, schema version, commit time and presence. `--blocks` adds individual values.
 - Unwritten chunk: `NULL`, with no version token.
 - SET CHUNK: destination chunk version; the input's version and time do not select the committed identity.
-- GET AREA and GET BLOCKS return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
+- GET AREA and GET BLOCKS with TO return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
 - SCAN CHUNKS: `chunks`, `more`, `epoch`, `position`, and `retained_deletion_floor`; with WHERE or BLOCKS, `after` follows `more`.
 - Each scan row contains the active chunk coordinates and the version used by IF VERSION, followed by a form or null when WITH DATA is present.
 - For a written chunk in an ordinary table, the returned version is its producing revision or the table's name floor, whichever is higher.
@@ -161,7 +166,7 @@ selection:
 
 ## Notes
 
-SET CHUNK without COLUMNS replaces both column domains, including text and bytes.
+SET CHUNK with a full form replaces both column domains, including text and bytes.
 A projected write replaces presence and selected block columns while preserving metadata.
 Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
 Absent positions lose all block values.
@@ -170,10 +175,31 @@ The form's schema must match the table, and its projected flag and descriptors m
 Deleting every block leaves a written empty chunk with a version.
 Collection preserves its producing version and time in a durable tombstone.
 An active transaction keeps its earlier snapshot within the [Transactions](../TRANSACTIONS.md#limits) bounds.
-Reads and no-op writes do not make an unwritten chunk written.
+Reading an unwritten chunk leaves it unwritten.
 
 Plain area reads and scan pages do not share a snapshot.
 Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one table.
+
+## Edit several blocks in one chunk
+
+```text
+SET CHUNK 0 0 IN world BLOCKS (SET 0 0 kind = 3), (SET 1 0 kind = 5), (DELETE 0 1)
+```
+
+Each edit uses global block coordinates and must name a distinct block in the specified chunk.
+SET assigns literal or parameter values to named block columns. It retains other values of existing blocks and initializes new blocks by the usual [SET BLOCK rules](BLOCKS.md#notes).
+DELETE clears the block and its values.
+The edits use the same block checks and variable-byte limits as individual edits, in list order.
+Other blocks and chunk columns stay as they were. Initialize REQUIRED chunk columns before the first BLOCKS write.
+
+The statement requires WRITE and accepts 1 to 1024 edits under the request-line limit.
+If a condition or validation fails, the whole edit list is refused.
+A successful write outside a transaction returns one chunk version and a changing batch makes one commit.
+An unconditional batch uses the table's ordinary durability mode. With IF it follows the conditional chunk-write path.
+Outside a transaction, an unchanged batch retains the existing version unless it publishes a message. A first accepted batch establishes a version, including one that only deletes absent blocks.
+In a read-write transaction the reply is NULL and the batch stages a chunk-level write for COMMIT.
+Both IF clauses are available outside transactions.
+For the WAL and sync guarantees, see [Durability](../DURABILITY_CONTRACT.md#guarantees).
 
 ## Table stats
 

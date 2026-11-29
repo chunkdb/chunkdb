@@ -1193,13 +1193,14 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         {"scan_area", 16},
         {"slot_areas", 15},
         {"slot_filters", 4},
-        {"slot_members"},
+        {"slot_members", 24},
         {"slot_partitions", 21},
         {"slot_takeover", 5},
         {"statement_timeout", 8},
         {"watch_area_replace", 17},
         {"watch_catalog", 14},
         {"watch_channel", 23},
+        {"block_batches"},
     }));
     static_assert([] {
         for (std::size_t i = 0; i < kFeatures.size(); ++i) {

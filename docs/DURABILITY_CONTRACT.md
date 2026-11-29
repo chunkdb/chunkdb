@@ -19,6 +19,11 @@ A checkpoint that publishes a changed coordinate-index count syncs its image and
 
 Conditional SET CHUNK makes its rollback boundary durable before attempting the change. In relaxed mode its new data can still be lost. A message shares its publishing write or transaction's durability. A checkpoint can discard message history once the WAL is no longer needed. Slot delivery stays within the durable frontier, and saved ACKs govern retention. CHANNEL filters are persisted with the slot and apply to live delivery and replay. Filtered commits still count toward retention. Slot progress can advance through processed revisions while a later commit waits for durability, after any earlier merged CHUNKS frame is sent.
 
+Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk revision and one WAL frame for the complete edit list.
+Without IF it has the ordinary write guarantees in the table above. With IF it uses the same rollback boundary and decision as `SET CHUNK ... META`.
+The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
+In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
+
 ## Transaction inputs and writes
 
 A transaction may read several tables and write one. COMMIT validates recorded reads from other tables under shared chunk locks held through publication of the write table. DESCRIBE's snapshot revision adds no chunk read dependency. A validation conflict occurs before the writer publishes the intent covering its changed chunks.

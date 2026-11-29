@@ -3,6 +3,25 @@
 This note covers the network side of the request path for #138: how connections are polled, read, dispatched and answered, what that costs, and the order of the changes that reduce it.
 The connection model itself (ownership, admission, cancellation, deadlines) is in [connections](CONNECTIONS.md); every change here keeps its rules.
 
+## Sparse block batches
+
+Rectangular reads already use GET AREA or GET BLOCKS with TO, and AGGREGATE reduces the selection on the server.
+GET BLOCKS with a point list reads arbitrary points using one table lease and resolves the projection once.
+It decodes one point at a time with the existing point-read paths and reserves more output credit as the measured reply grows.
+The store still takes its ordinary read lock for each point. A shared snapshot requires a transaction.
+
+Outside a transaction, SET CHUNK BLOCKS edits a private copy under the chunk's exclusive lock.
+An unconditional batch uses the ordinary single-frame write path. A conditional batch also establishes a rollback boundary and logs the full fixed payload and presence spans.
+The edit list avoids a chunk-form round trip while retaining the cost of copying the chunk's state.
+Inside a transaction, the fixed-state size is checked before loading the chunk and the resulting staged state is checked before publication.
+Point-list read-set additions, staged edits, and a staged message become visible to the transaction at the statement decision.
+The plain point paths gain no storage locks, allocations, system calls or clock reads.
+
+The server integration test counts four sequential point statements and their actual RESP3 reply bytes against each batch form.
+For four u8 rows with WITH SCHEMA, the test expects four statements and 64 reply bytes to become one statement and 44 reply bytes.
+For four individual writes with one-digit version replies, it expects four statements and 16 reply bytes to become one statement and 4 reply bytes.
+The counts exclude setup and transport overhead. A pipeline can already remove the sequential client waits while still sending the separate statements and replies.
+
 ## Current path
 
 The listener thread polls the listening socket, accepts and configures each socket, then publishes the new connection to `IdleIo` ([listener](../../src/server.cpp#L301), [handoff](../../src/server_idle.cpp#L87)).

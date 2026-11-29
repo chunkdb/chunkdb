@@ -4585,6 +4585,81 @@ void TestPipelinedSlowReader() {
     assert(slow.Received().empty());
 }
 
+void TestBlockBatchRoundTrips() {
+    ServerHarness harness("block-batch-wire", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient client("127.0.0.1", harness.port);
+    client.Hello();
+    for (const auto* table : {"separate", "batched"}) {
+        client.SendLine(std::string("CREATE TABLE ") + table + " (v u8) CHUNK 4 x 4");
+        assert(client.ReadLine() == "+OK\r\n");
+    }
+
+    struct Traffic {
+        std::size_t statements = 0U;
+        std::size_t reply_bytes = 0U;
+    };
+    const auto exchange = [&](Traffic& traffic, const std::string& request) {
+        ++traffic.statements;
+        client.SendBytes(request);
+        auto reply = client.ReadReply();
+        traffic.reply_bytes += reply.size();
+        return reply;
+    };
+    const std::array<std::string_view, 4> points{"0 0", "3 0", "1 2", "3 3"};
+    Traffic plain_writes;
+    for (std::size_t i = 0U; i < points.size(); ++i)
+        assert(exchange(plain_writes, "SET BLOCK " + std::string(points[i]) + " IN separate v = " +
+            std::to_string(i + 1U) + "\r\n").starts_with(":"));
+    const auto value = [](char byte) { return Frame(std::string(1U, byte) + std::string(7U, '\0')); };
+    Traffic batch_write;
+    assert(exchange(batch_write,
+        "SET CHUNK 0 0 IN batched BLOCKS (SET 0 0 v=$2), (SET 3 0 v=$1), (SET 1 2 v=3), (SET 3 3 v=4)\r\n" +
+        value('\x02') + value('\x01') + "PING\r\n") == ":1\r\n");
+    assert(client.ReadLine() == "+PONG\r\n");
+    assert(plain_writes.statements == 4U && batch_write.statements == 1U);
+    assert(plain_writes.reply_bytes == 16U && batch_write.reply_bytes == 4U);
+
+    Traffic plain_reads;
+    for (std::size_t i = 0U; i < points.size(); ++i)
+        assert(exchange(plain_reads, "GET BLOCK " + std::string(points[i]) + " FROM separate WITH SCHEMA\r\n") ==
+            "*2\r\n:1\r\n*1\r\n:" + std::to_string(i + 1U) + "\r\n");
+    Traffic batch_read;
+    assert(exchange(batch_read, "GET BLOCKS (0 0), (3 0), (1 2), (3 3) FROM batched WITH SCHEMA\r\n") ==
+        "*2\r\n:1\r\n*4\r\n*1\r\n:1\r\n*1\r\n:2\r\n*1\r\n:3\r\n*1\r\n:4\r\n");
+    assert(plain_reads.statements == 4U && batch_read.statements == 1U);
+    assert(plain_reads.reply_bytes == 64U && batch_read.reply_bytes == 44U);
+
+    client.SendBytes("SET CHUNK 0 0 IN batched BLOCKS (SET 0 0 missing=$1)\r\n" + Frame("data") + "PING\r\n");
+    assert(client.ReadLine().starts_with("-ERR INVALID_ARGUMENT "));
+    assert(client.ReadLine() == "+PONG\r\n");
+
+    RawClient oversized("127.0.0.1", harness.port);
+    oversized.Hello();
+    oversized.SendBytes("SET CHUNK 0 0 IN batched BLOCKS (SET 0 0 v=$1)\r\n$9\r\n");
+    assert(oversized.ReadLine().starts_with("-ERR PROTOCOL "));
+    assert(oversized.WaitForClose(std::chrono::seconds(2)));
+}
+
+void TestSmallBlockBatchUnderLargeReplyLimit() {
+    auto store_cfg = BaseStoreConfig();
+    store_cfg.query_limits.max_area_response_bytes = 536870912U;
+    ServerHarness harness("block-batch-reply-credit", store_cfg,
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient client("127.0.0.1", harness.port);
+    client.Hello();
+    client.SendLine("CREATE TABLE p (n u8, payload bytes(1048576) NULL) CHUNK 2 x 2");
+    assert(client.ReadLine() == "+OK\r\n");
+    std::string statement = "GET BLOCKS (0 0)";
+    std::string expected = "*1024\r\n";
+    for (std::size_t i = 0U; i < 1024U; ++i) {
+        expected += "_\r\n";
+        if (i != 0U) statement += ", (0 0)";
+    }
+    client.SendLine(statement + " FROM p");
+    assert(client.ReadReply() == expected && expected.size() == 3079U);
+}
+
 void TestExtremeChunkRangeKeepsConnectionUsable() {
     auto store_cfg = BaseStoreConfig();
     auto engine_cfg = chunkdb::EngineConfig{
@@ -9721,6 +9796,8 @@ int main(int argc, char** argv) {
         run("TestPipelinedReplyKeepsFirstDeadline", [] { TestPipelinedReplyDeadline(false); });
         run("TestPipelinedReplyChecksDeadlineAfterHandoff", [] { TestPipelinedReplyDeadline(true); });
         run("TestPipelinedSlowReader", TestPipelinedSlowReader);
+        run("TestBlockBatchRoundTrips", TestBlockBatchRoundTrips);
+        run("TestSmallBlockBatchUnderLargeReplyLimit", TestSmallBlockBatchUnderLargeReplyLimit);
     }
     std::cerr << passed << '/' << total << " integration cases passed\n";
     if (total == 0) return 2;
