@@ -525,6 +525,9 @@ PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the re
 RESTORE TABLE can report `right=MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)` with the destination name in `table`. In that expression, `on table` refers to the named destination. If the user has BACKUP and lacks ADMIN on the destination, the reply gives `right=ADMIN` and the destination name.
 NO_TABLE also hides tables on which a user has no rights.
 
+GET AREA and GET BLOCKS with TO require LIMIT to be an unsigned 64-bit integer. A malformed value, including a negative integer, returns SYNTAX.
+An unpaged selector that exceeds `limits.max_area_chunks` or a parsed LIMIT outside `1` through that maximum returns INVALID_ARGUMENT with the configured maximum in the message.
+
 TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
 Errors contain a code, structured keys, and optional diagnostic text.
 Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII bytes in values.

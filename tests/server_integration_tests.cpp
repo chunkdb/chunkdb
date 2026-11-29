@@ -6100,7 +6100,7 @@ void TestReadRelatedChunksAtOneCut() {
     assert(run(reader, entities_read) == entities_before);
     assert(run(reader, terrain_read) == terrain_before);
     assert(run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities") ==
-        "-ERR INVALID_ARGUMENT reason=invalid_argument area exceeds its requested-chunk limit; use LIMIT\r\n");
+        "-ERR INVALID_ARGUMENT reason=invalid_argument area exceeds its limit of 1 requested chunks; use LIMIT\r\n");
     const auto page = run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities LIMIT 1");
     assert(page.find("*3\r\n:1\r\n:-1\r\n" + entities_before) != std::string::npos);
     assert(run(reader, "AGGREGATE AREA 1 -1 TO 2 -1 FROM entities COUNT(*)") ==

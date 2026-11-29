@@ -2945,9 +2945,11 @@ std::string CommandEngine::ExecuteStatement(
                     const auto& limits = store.query_limits();
                     const auto limit = get.limit.value_or(limits.max_area_chunks);
                     if (limit == 0U || limit > limits.max_area_chunks)
-                        throw std::invalid_argument("area page limit is outside the configured chunk bound");
+                        throw std::invalid_argument("area page LIMIT must be between 1 and " +
+                            std::to_string(limits.max_area_chunks) + " requested chunks");
                     if (!paged && detail::AreaRequestedExceeds(selector, limits.max_area_chunks))
-                        throw std::invalid_argument("area exceeds its requested-chunk limit; use LIMIT");
+                        throw std::invalid_argument("area exceeds its limit of " +
+                            std::to_string(limits.max_area_chunks) + " requested chunks; use LIMIT");
                     const auto budget = limits.max_area_response_bytes;
                     const auto too_large = [budget] {
                         return std::out_of_range("area response exceeds the " + std::to_string(budget) +
