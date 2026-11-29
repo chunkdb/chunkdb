@@ -58,8 +58,8 @@ KILL CONNECTION id
 - A failed FLUSH WAL sync reports `OUTCOME_UNKNOWN stage=barrier_sync` and the affected table. Later barriers report the fence until RECOVER TABLE or a writer restart runs recovery. FLUSH WAL still attempts the other tables.
 - SHOW METRICS: Prometheus text, obtained through an authenticated connection with MONITOR or ADMIN on all tables; [chunkdb_exporter](../EXPORTER.md) serves it to Prometheus over HTTP.
 - In SHOW METRICS, `chunkdb_open_wal_streams`, `chunkdb_wal_*`, `chunkdb_evictions_total`, `chunkdb_eviction_*`, `chunkdb_checkpoints_total`, `chunkdb_background_*`, `chunkdb_compressed_checkpoint_images_total`, `chunkdb_empty_chunk_gcs_total`, `chunkdb_unique_loaded_chunks_total`, `chunkdb_txn_history_*`, `chunkdb_table_fenced`, `chunkdb_slot_frontier_frozen` and the [expiry metrics](#notes) have a `table` label.
-  The remaining metrics are server-wide.
   When an exclusive statement holds a table or waits for its leases, when failed change feed cleanup has fenced it, or when it is being dropped, SHOW METRICS can emit its `chunkdb_table_fenced` sample and any applicable expiry samples without waiting for a lease.
+- The [table stats](CHUNKS.md#table-stats) gauges also carry a `table` label. `chunkdb_txn_history_bytes` reports `history_bytes`. The other gauges use `chunkdb_table_` followed by `present_blocks`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `wal_archive_bytes`, `cache_bytes`, `feed_bytes` or `open_transactions`. The first scrape starts background collection of local file usage. The sampler pauses for 10 ms between batches of up to 256 entries and for one second between passes. Scrapes read completed samples from memory. File gauges can be absent before the first sample and after an unsuccessful sample. The continuous archive gauge uses the archiver's separate observations and is absent when archiving is disabled. On a read-only server the local sampler also checks for a new coordinate generation. The present-block gauge reports the last validated snapshot, whether produced by the sampler or by a statement, and is absent until one succeeds.
 - `chunkdb_table_fenced` is 1 for each table that SHOW STATUS reports fenced or frozen, also one out of service, and 0 for each other table. `chunkdb_slot_frontier_frozen` is 1 for each table that SHOW STATUS reports frozen, one with a slot that is not lost whose store failed closed after a durability failure: slot passes stop and the slots' durable `revision` stays until RECOVER TABLE or a restart; it is 0 for each other table that is serving. The [metric names](../EXPORTER.md#metrics) are fixed for 2.x.
 - BACKUP TO returns `tables`, `files`, `bytes`, and `cuts`, in that order. The first three fields are counts. Each entry of `cuts` contains `table`, `epoch`, and `revision`. SKIP DAMAGED appends `skipped`, with one entry per omitted chunk containing `table`, `chunk` coordinates, damaged `file`, `code`, and `detail`.
 - BACKUP STREAM sends the complete backup over the connection. See [backup stream framing](../PROTOCOL.md#backup-stream).
@@ -113,8 +113,9 @@ Connection identifiers are exact unsigned integers scoped to the server process.
 A user may list and control connections of the same live user incarnation; ADMIN on `*` permits access to all connections, and MONITOR lists all connections without controlling them.
 Dropping and recreating a user does not grant the replacement user access to the previous user's connections.
 An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains only the statement verb.
-`progress` reports work while RESTORE TABLE is copying or awaiting publication, BACKUP STREAM is sending its file inventory and contents, or CHECK TABLE is checking chunks.
+`progress` reports work while RESTORE TABLE is copying or awaiting publication, BACKUP STREAM is sending its file inventory and contents, CHECK TABLE is checking chunks, or CREATE INDEX is building an index.
 CHECK TABLE reports chunks as files.
+CREATE INDEX adds `chunks_done` and `chunks_total` to the progress map and sets the file and byte counters to zero.
 At other times `progress` is null.
 A listing that exceeds 1048576 encoded bytes returns `OUT_OF_RANGE reason=response_limit` without a partial listing. `BUSY reason=reply_budget` indicates that the listing output reserve is occupied.
 Missing, unauthorized, idle, self, and decision-entered targets return `cancelled: false`. Missing or unauthorized KILL CONNECTION targets return `killed: false`.
@@ -128,3 +129,20 @@ These statements also run inside an open or aborted transaction and on a read-on
 Both backup forms require BACKUP or MANAGES USERS, the single-process writer lock and a session outside a transaction. BACKUP TO also requires a configured backup directory.
 BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL, KILL CONNECTION, a statement timeout or disconnection can stop it. Each buffer gets a socket write deadline when it is ready to send. An interrupted reply closes the connection.
 See [Backup and restore](../BACKUP.md) for space requirements.
+
+## Offline restore with a WAL archive
+
+```text
+chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>
+chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-revision <revision> [--table <table>]
+chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-time <unix-ms> [--table <table>]
+```
+
+Use an anchored `BACKUP TO` directory, the local archive path and a separate destination. Choose one restore point.
+
+- `--seal-ms` takes the capture time in the seal filename, in Unix milliseconds, and restores each table sealed in that record. It accepts format-3 and newer archives and checks the selected seal's retained deletion floor where recorded.
+- `--until-revision` takes an unsigned decimal table revision and requires a format-4 or newer archive anchor. It restores one table up to and including that revision. The available range starts at the backup cut and ends at the last compatible sealed revision before any increase in the retained deletion floor or regression of a follower's sealed revision.
+- `--until-time` takes unsigned decimal UTC Unix milliseconds and requires a backup taken after a format-5 seal. It restores the catalog from the newest seal captured at or before the requested time. For each selected table it restores the revision prefix before the first commit stamped later than the requested time in the WAL. The request itself is inclusive. Every selected table must have a compatible seal that certifies a strictly later time bound. If the replay requires a newer schema than the catalog cut, the archive must contain a seal with that exact schema at or before the certifying seal. Out-of-range errors show the available inclusive time ranges. Table transactions stay whole.
+- `--table` selects the name in the backup for `--until-revision` and is required when that backup has more than one table. The first seal covering the requested revision determines the restored name. With `--until-time`, `--table` selects one table by its name in the chosen catalog seal. Omit it to restore the whole catalog. A follower has no time bounds.
+
+Archive restore refuses `--as`, `--area` and `--allow-split`. For the backup, verification and retry commands, see [Incremental backup and point-in-time restore by revision](../BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision) and [Restore an incremental backup by commit time](../BACKUP.md#restore-an-incremental-backup-by-commit-time).

@@ -124,7 +124,7 @@ struct Server {
         const std::string server_first = first.substr(7, first.size() - 9);
         const auto final_message = chunkdb::scram::FinishClientLogin(login, password, server_first, binding_data);
         const std::string reply = Run(session, "AUTH $1", Parameters{final_message.message});
-        if (reply.rfind("%14\r\n", 0) == 0) {
+        if (reply.rfind("%15\r\n", 0) == 0) {
             assert(Contains(
                 reply,
                 "$16\r\nserver_signature\r\n$" + std::to_string(final_message.server_signature.size()) + "\r\n" +
@@ -136,7 +136,7 @@ struct Server {
     SessionState LoggedIn(const std::string& user, const std::string& password) {
         SessionState session;
         const std::string reply = Login(session, user, password);
-        assert(reply.rfind("%14\r\n", 0) == 0 && session.greeted && session.user == user);
+        assert(reply.rfind("%15\r\n", 0) == 0 && session.greeted && session.user == user);
         return session;
     }
 };
@@ -309,6 +309,17 @@ void TestRights() {
     assert(server.Run(bot, "SET BLOCK 0 0 IN world bits = b'1010'").rfind(":", 0) == 0);
     assert(server.Run(bot, "DELETE BLOCK 0 0 FROM world").rfind(":", 0) == 0);
     ExpectReply(server.Run(bot, "FLUSH WAL"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "PERMISSION_DENIED ADMIN on world");
+    ExpectError(server.Run(bot, "DROP INDEX IF EXISTS by_bits ON world"), "PERMISSION_DENIED ADMIN on world");
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON world TO bot"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "feature_disabled");
+    ExpectError(server.Run(bot, "ENABLE FEATURE 'secondary_indexes'"), "PERMISSION_DENIED ADMIN on *");
+    ExpectReply(server.Run(admin, "ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    ExpectReply(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "+OK\r\n");
+    assert(Contains(server.Run(bot, "DESCRIBE world"), "$7\r\nby_bits\r\n"));
+    ExpectReply(server.Run(admin, "DROP INDEX by_bits ON world"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE ADMIN ON world FROM bot"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT WRITE ON world TO bot"), "+OK\r\n");
     ExpectError(server.Run(bot, "ALTER TABLE world ADD COLUMN extra u8 NULL"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "DROP TABLE world"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "CREATE TABLE mine (bits bits(4)) CHUNK 4 x 4"), "PERMISSION_DENIED ADMIN on mine");
@@ -379,7 +390,7 @@ void TestServerRights() {
     // MONITOR: status statements over every table, without data or changes.
     assert(server.Run(mon, "SHOW METRICS").rfind("-ERR", 0) != 0);
     assert(server.Run(mon, "SHOW STATUS").starts_with("%7\r\n"));
-    assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%20\r\n"));
+    assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%22\r\n"));
     ExpectError(server.Run(mon, "SHOW TABLE STATS absent"), "NO_TABLE");
     const auto slots = server.Run(mon, "SHOW SLOTS");
     assert(slots.starts_with("*1\r\n") && Contains(slots, "consumer"));
@@ -457,6 +468,14 @@ void TestServerRights() {
     ExpectReply(server.Run(admin, "GRANT READ ON world TO rep"), "+OK\r\n");
     ExpectReply(server.Run(admin, "REVOKE READ ON world FROM rep"), "+OK\r\n");
     assert(rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kHeld);
+    auto promote_session = server.LoggedIn("rep", "pw");
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON copy TO rep"), "+OK\r\n");
+    ExpectReply(server.Run(promote_session, follower), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE ADMIN ON copy FROM rep"), "+OK\r\n");
+    ExpectError(server.Run(promote_session, "PROMOTE TABLE copy"), "PERMISSION_DENIED ADMIN on copy");
+    ExpectError(server.Run(promote_session, "SET BLOCK 0 0 IN copy bits = b'1000'"), "INVALID_ARGUMENT reason=follower ");
+    assert(server.Run(admin, "PROMOTE TABLE copy").starts_with("%4\r\n"));
+    assert(server.Run(promote_session, "SET BLOCK 0 0 IN copy bits = b'1000'").front() == ':');
     const auto users = server.Run(admin, "SHOW USERS");
     assert(Contains(users, "$13\r\nserver_rights\r\n*1\r\n$7\r\nMONITOR\r\n"));
     assert(Contains(users, "$13\r\nserver_rights\r\n*1\r\n$6\r\nBACKUP\r\n"));
@@ -879,7 +898,7 @@ void TestChannelBinding() {
          {std::pair{chunkdb::scram::kTlsExporter, exporter}, std::pair{chunkdb::scram::kTlsServerEndPoint, end_point}}) {
         SessionState bound = TlsSession(exporter, end_point);
         const std::string reply = server.Login(bound, "admin", "secret", type, data);
-        assert(reply.rfind("%14\r\n", 0) == 0 && bound.greeted && bound.user == "admin");
+        assert(reply.rfind("%15\r\n", 0) == 0 && bound.greeted && bound.user == "admin");
         assert(Contains(reply, "$17\r\nstatement_timeout\r\n$15\r\nchannel_binding\r\n"));
 
         // The right password, bound to the connection of whoever relays it.
@@ -899,7 +918,7 @@ void TestChannelBinding() {
 
     // A login that is not bound stays possible unless something requires it.
     SessionState unbound = TlsSession(exporter, end_point);
-    assert(server.Login(unbound, "admin", "secret").rfind("%14\r\n", 0) == 0);
+    assert(server.Login(unbound, "admin", "secret").rfind("%15\r\n", 0) == 0);
 
     // A client that could bind but was told the server cannot: refused on
     // TLS, where this server can, and an ordinary login without TLS.
@@ -919,7 +938,7 @@ void TestChannelBinding() {
     ExpectError(
         server.Login(tls12, "admin", "secret", chunkdb::scram::kTlsExporter, exporter),
         "INVALID_ARGUMENT tls-exporter channel binding needs TLS 1.3");
-    assert(server.Login(tls12, "admin", "secret", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%14\r\n", 0) == 0);
+    assert(server.Login(tls12, "admin", "secret", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%15\r\n", 0) == 0);
     SessionState no_hash = TlsSession(exporter, {});
     ExpectError(
         server.Login(no_hash, "admin", "secret", chunkdb::scram::kTlsServerEndPoint, end_point),
@@ -947,7 +966,7 @@ void TestRequiredChannelBinding() {
         SessionState plain;
         ExpectError(strict.Login(plain, "admin", "secret"), "AUTH_REQUIRED reason=channel_binding");
         SessionState bound = TlsSession(exporter, end_point);
-        assert(strict.Login(bound, "admin", "secret", chunkdb::scram::kTlsExporter, exporter).rfind("%14\r\n", 0) == 0);
+        assert(strict.Login(bound, "admin", "secret", chunkdb::scram::kTlsExporter, exporter).rfind("%15\r\n", 0) == 0);
     }
 
     Server server;
@@ -968,7 +987,7 @@ void TestRequiredChannelBinding() {
     ExpectReply(server.Login(plain, "bot", "hunter2"), kWrongLogin);
     assert(!unbound.greeted && !plain.greeted);
     SessionState bound = TlsSession(exporter, end_point);
-    assert(server.Login(bound, "bot", "hunter2", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%14\r\n", 0) == 0);
+    assert(server.Login(bound, "bot", "hunter2", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%15\r\n", 0) == 0);
 
     // At the user's connection limit, which `bound` reaches, an unbound login
     // with the right password still fails like a wrong one, and a login
@@ -988,7 +1007,7 @@ void TestRequiredChannelBinding() {
     ExpectError(server.Run(bound, "ALTER USER bot NO REQUIRE CHANNEL BINDING"), "PERMISSION_DENIED MANAGES USERS");
     ExpectReply(server.Run(admin, "ALTER USER bot NO REQUIRE CHANNEL BINDING"), "+OK\r\n");
     SessionState relaxed;
-    assert(server.Login(relaxed, "bot", "hunter2").rfind("%14\r\n", 0) == 0);
+    assert(server.Login(relaxed, "bot", "hunter2").rfind("%15\r\n", 0) == 0);
     ExpectReply(server.Run(admin, "ALTER USER bot REQUIRE CHANNEL BINDING"), "+OK\r\n");
     SessionState again;
     ExpectReply(server.Login(again, "bot", "hunter2"), kWrongLogin);
@@ -1013,14 +1032,14 @@ void TestCredentialsChangedDuringLogin() {
         const auto final_message =
             chunkdb::scram::FinishClientLogin(login, password, first.substr(7, first.size() - 9));
         const std::string reply = server.Run(session, "AUTH $1", Parameters{final_message.message});
-        assert(session.greeted == (reply.rfind("%14\r\n", 0) == 0));
+        assert(session.greeted == (reply.rfind("%15\r\n", 0) == 0));
         return reply;
     };
 
     // A change that leaves the credentials alone does not stop the login.
     assert(login_around("hunter2", [&] {
         ExpectReply(server.Run(admin, "GRANT READ ON default TO bot"), "+OK\r\n");
-    }).rfind("%14\r\n", 0) == 0);
+    }).rfind("%15\r\n", 0) == 0);
 
     // A new verifier: the old password no longer logs in.
     ExpectReply(login_around("hunter2", [&] {
@@ -1151,11 +1170,11 @@ void TestTwoVerifiersDuringLogin() {
         change();
         const auto final_message = chunkdb::scram::FinishClientLogin(login, password, first.substr(7, first.size() - 9));
         const std::string reply = server.Run(session, "AUTH $1", Parameters{final_message.message});
-        assert(session.greeted == (reply.rfind("%14\r\n", 0) == 0));
+        assert(session.greeted == (reply.rfind("%15\r\n", 0) == 0));
         return std::make_pair(reply, session.failed_auth_attempts);
     };
     const auto added = login_around("old", [&] { server.users->AddVerifier("bot", verifier("new")); });
-    assert(added.first.rfind("%14\r\n", 0) == 0 && added.second == 0U);
+    assert(added.first.rfind("%15\r\n", 0) == 0 && added.second == 0U);
     const auto removed = login_around("old", [&] { server.users->DropOldVerifier("bot"); });
     ExpectReply(removed.first, kWrongLogin);
     assert(removed.second == 1U);
@@ -1170,7 +1189,7 @@ void TestTwoVerifiersDuringLogin() {
 void TestWithoutUsers() {
     Server server(false);
     SessionState session;
-    assert(server.Run(session, "HELLO 3").rfind("%14\r\n", 0) == 0);
+    assert(server.Run(session, "HELLO 3").rfind("%15\r\n", 0) == 0);
     assert(Contains(server.Run(session, "SHOW TABLES"), "default"));
     ExpectReply(server.Run(session, "GET BLOCK 0 0 FROM default"), "_\r\n");
     ExpectError(server.Run(session, "CREATE USER bot VERIFIER $1", Parameters{VerifierText("x")}), "runs without users");
@@ -1250,6 +1269,7 @@ void TestReadOnly() {
     refused(bot, "ALTER USER bot VERIFIER $1", Parameters{VerifierText("y")});
     refused(admin, "ALTER USER bot MANAGES USERS");
     refused(admin, "DROP USER bot");
+    refused(admin, "PROMOTE TABLE default");
     // A user without the right gets the same answer.
     refused(bot, "DROP USER admin");
     ExpectError(server.Run(admin, "GRANT READ ON default TO bot"),

@@ -146,6 +146,9 @@ std::filesystem::path ParseInventoryPath(const std::string& spelling) {
 void ValidateRecord(const BackupRecord& record) {
     if (record.archive_anchor && (record.archive_anchor->chain == StoreId{} || record.archive_anchor->seal == 0U))
         throw std::runtime_error("invalid backup archive anchor");
+    if (record.archive_anchor && record.archive_anchor->captured_through_ms != 0U &&
+        record.archive_anchor->captured_through_ms < std::max(record.created_at_ms, record.archive_anchor->seal))
+        throw std::runtime_error("invalid backup archive capture time");
     std::set<std::string> names;
     for (const auto& table : record.tables) {
         if (!IsValidTableName(table.name) || !names.insert(table.name).second ||
@@ -590,7 +593,7 @@ StoreManifest ReadBackupTableManifest(const std::filesystem::path& dir, const Ba
 // `files` are the table's inventory files, relative to `dir`.
 void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const BackupCancel& cancelled,
-    const std::optional<CommitOwnerScope>& owner) {
+    const std::optional<CommitOwnerScope>& owner, std::uint64_t* max_wal_time_ms = nullptr) {
     const auto manifest = ReadBackupTableManifest(dir, cut, owner);
     Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
     std::uint64_t ceiling = 0U, generation = 0U;
@@ -614,6 +617,9 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
     ChunkCoordinateIndex retained(dir, geometry, cut.epoch, true);
     if (retained.maximum_recovered_revision() > cut.revision || retained.retained_deletion_floor() > cut.revision)
         throw std::runtime_error("backup retained identity exceeds cut");
+    const auto observe_time = [&](std::uint64_t time) {
+        if (max_wal_time_ms) *max_wal_time_ms = std::max(*max_wal_time_ms, time);
+    };
     SharedFileInput inventory(dir / kChunkIndexFileName);
     if (!inventory) throw std::runtime_error("backup coordinate inventory is missing");
     const auto index_header = ReadIndexInventory(inventory, std::filesystem::file_size(dir / kChunkIndexFileName),
@@ -621,6 +627,13 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
             const auto local = LargeChunkDirectory({}, entry.coord, geometry.dims()) / kChunkIndexFileName;
             if (std::filesystem::file_size(dir / local) != entry.committed_bytes)
                 throw std::runtime_error("backup retained log contains an unpublished suffix");
+            if (max_wal_time_ms) {
+                SharedFileInput log(dir / local);
+                const auto state = ReadChunkIndexLog(log, entry.committed_bytes, geometry, cut.epoch,
+                    entry.coord, entry.committed_bytes);
+                for (const auto& [_, identity] : state.latest) observe_time(identity.commit_time_ms);
+                for (const auto& [_, identity] : state.empty_boundaries) observe_time(identity.commit_time_ms);
+            }
             allowed.insert(local.generic_string());
         });
     if (index_header.compaction_pending) throw std::runtime_error("backup contains pending coordinate compaction");
@@ -637,6 +650,7 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
             auto image = ParseChunkImage(LoadChunkImageFile(full, geometry, coord, cut.epoch, manifest.features),
                 geometry, coord, cut.epoch, manifest.features);
             if (image.revision > cut.revision) throw std::runtime_error("backup image exceeds cut");
+            observe_time(image.commit_time_ms);
             const auto boundary = retained.EmptyBoundary(coord);
             if (boundary)
                 (void)ApplyRetainedEmptyBase(geometry, *boundary, image.revision, image.commit_time_ms,
@@ -659,17 +673,26 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
                     payload, presence, vars, chunk_columns);
             SharedFileInput input(full);
             if (!input) throw std::runtime_error("cannot read backup WAL");
-            const auto replay = ReplayWalStream(input, std::filesystem::file_size(full),
+            const auto size = std::filesystem::file_size(full);
+            const auto replay = ReplayWalStream(input, size,
                 geometry, coord, cut.epoch, manifest.features, base, schema,
                 &payload, &presence, &vars, nullptr, &chunk_columns, [&] { Cancelled(cancelled); }, time,
                 boundary ? std::optional{WalKnownIdentity{boundary->revision, boundary->commit_time_ms}} : std::nullopt);
             if ((!replay.replayable && !replay.torn_creation) ||
                 (replay.tail_truncated_or_corrupt && !replay.stopped_at_crash_tail) || !replay.vars_problem.empty() ||
                 replay.revision > cut.revision) throw std::runtime_error("backup WAL is damaged or exceeds cut");
+            if (max_wal_time_ms && replay.replayable) {
+                const auto length = replay.tail_truncated_or_corrupt ? replay.valid_end : size;
+                (void)VisitWalStream(input, length, geometry, coord, cut.epoch, manifest.features,
+                    [&](const FeedFrameInfo& frame, std::span<const std::uint8_t>) {
+                        if (frame.revision <= cut.revision) observe_time(frame.commit_time_ms);
+                    });
+            }
         } else throw std::runtime_error("unknown backup chunk artifact: " + relative);
     }
 }
-void ValidateInventory(const std::filesystem::path& root, const BackupRecord& record, bool completing, const BackupCancel& cancelled = {}) {
+void ValidateInventory(const std::filesystem::path& root, const BackupRecord& record, bool completing,
+    const BackupCancel& cancelled = {}, std::uint64_t* max_wal_time_ms = nullptr) {
     ValidateRecord(record);
     RequirePath(root);
     if (!std::filesystem::is_directory(root)) throw std::runtime_error("backup directory is missing");
@@ -738,7 +761,7 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
             files.push_back(file.relative_path.lexically_relative(prefix));
             allowed.insert(relative);
         }
-        ValidateTableCut(root / prefix, cut, files, cancelled, directory_manifest->commit_owner);
+        ValidateTableCut(root / prefix, cut, files, cancelled, directory_manifest->commit_owner, max_wal_time_ms);
         // A skipped chunk has the table's dimensions and no file in the inventory.
         if (std::any_of(record.skipped.begin(), record.skipped.end(), [&](const auto& chunk) { return chunk.table == cut.name; })) {
             const auto manifest = *ReadStoreManifest(root / prefix);
@@ -1012,11 +1035,13 @@ std::filesystem::path ResolveBackupSource(const std::filesystem::path& directory
     if (!Present(target)) throw std::invalid_argument("backup '" + requested.string() + "' does not exist under --backup-dir");
     return target;
 }
-void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
+void RequireDisjointBackupPaths(const std::filesystem::path& source, const std::filesystem::path& target) {
     if (target.empty()) throw std::invalid_argument("backup target is empty");
-    RequirePath(source); RequirePath(target);
     const auto source_path = CanonicalBackupPath(source), target_path = CanonicalBackupPath(target);
     if (Within(source_path, target_path) || Within(target_path, source_path)) throw std::invalid_argument("backup and source directories overlap");
+}
+void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
+    RequireDisjointBackupPaths(source, target);
     if (Present(target) && (!std::filesystem::is_directory(target) ||
 #ifdef _WIN32
             !WindowsBackupDirectoryEmpty(AbsoluteWindowsBackupPath(target))))
@@ -1194,7 +1219,8 @@ std::vector<std::uint8_t> SerializeBackupRecord(const BackupRecord& record) {
     if (record.tables.size() > std::numeric_limits<std::uint32_t>::max() || record.files.size() > std::numeric_limits<std::uint32_t>::max())
         throw std::length_error("too many backup inventory records");
     // Preserve older readers when neither extension is needed.
-    const auto version = record.archive_anchor ? 3U : (record.skipped.empty() ? 1U : 2U);
+    const auto version = record.archive_anchor ? (record.archive_anchor->captured_through_ms != 0U ? 4U : 3U) :
+        (record.skipped.empty() ? 1U : 2U);
     std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
     WriteLe16(bytes, static_cast<std::uint16_t>(version));
     WriteLe16(bytes, 0U);
@@ -1217,6 +1243,7 @@ std::vector<std::uint8_t> SerializeBackupRecord(const BackupRecord& record) {
     if (record.archive_anchor) {
         bytes.insert(bytes.end(), record.archive_anchor->chain.begin(), record.archive_anchor->chain.end());
         WriteLe64(bytes, record.archive_anchor->seal);
+        if (version == 4U) WriteLe64(bytes, record.archive_anchor->captured_through_ms);
     }
     WriteLe32(bytes, Crc32(bytes));
     if (bytes.size() > kMaxBackupRecordBytes)
@@ -1231,7 +1258,7 @@ BackupRecord ParseBackupRecord(const std::vector<std::uint8_t>& bytes) {
         ReadLe32(bytes, bytes.size() - 4U) != Crc32(bytes.data(), bytes.size() - 4U)) throw std::runtime_error("invalid backup marker or checksum");
     Reader reader(bytes, bytes.size() - 4U);
     const auto version = reader.U16();
-    if ((version < 1U || version > 3U) || reader.U16() != 0U) throw std::runtime_error("unsupported backup marker version");
+    if ((version < 1U || version > 4U) || reader.U16() != 0U) throw std::runtime_error("unsupported backup marker version");
     BackupRecord record; record.created_at_ms = reader.U64(); auto tables = reader.U32();
     if (tables > reader.left() / 28U) throw std::runtime_error("truncated backup tables");
     for (std::uint32_t i = 0; i < tables; ++i) { BackupTableCut cut; cut.name = reader.String(); cut.epoch = reader.Id(); cut.revision = reader.U64(); record.tables.push_back(std::move(cut)); }
@@ -1239,7 +1266,7 @@ BackupRecord ParseBackupRecord(const std::vector<std::uint8_t>& bytes) {
     for (std::uint32_t i = 0; i < files; ++i) { BackupFileRecord file; file.relative_path = ParseInventoryPath(reader.String()); file.size = reader.U64(); file.crc32 = reader.U32(); record.files.push_back(std::move(file)); }
     if (version >= 2U) {
         const auto skipped = reader.U32();
-        const std::size_t anchor_bytes = version == 3U ? StoreId{}.size() + sizeof(std::uint64_t) : 0U;
+        const std::size_t anchor_bytes = version < 3U ? 0U : StoreId{}.size() + (version == 4U ? 2U : 1U) * sizeof(std::uint64_t);
         if (reader.left() < anchor_bytes || (version == 2U && skipped == 0U) ||
             skipped > (reader.left() - anchor_bytes) / 25U)
             throw std::runtime_error("truncated skipped backup chunks or archive anchor");
@@ -1255,8 +1282,12 @@ BackupRecord ParseBackupRecord(const std::vector<std::uint8_t>& bytes) {
             record.skipped.push_back(std::move(chunk));
         }
     }
-    if (version == 3U) {
+    if (version >= 3U) {
         record.archive_anchor = BackupRecord::ArchiveAnchor{reader.Id(), reader.U64()};
+        if (version == 4U) {
+            record.archive_anchor->captured_through_ms = reader.U64();
+            if (record.archive_anchor->captured_through_ms == 0U) throw std::runtime_error("missing backup archive capture time");
+        }
     }
     if (reader.left() != 0U) throw std::runtime_error("backup marker has trailing bytes");
     ValidateRecord(record);
@@ -1374,9 +1405,12 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
 void ValidateBackupContents(const std::filesystem::path& root, const BackupRecord& record, const BackupCancel& cancelled) {
     ValidateInventory(root, record, true, cancelled);
 }
-void ValidateBackupInventory(const std::filesystem::path& root, const BackupRecord& record) { ValidateInventory(root, record, false); }
+void ValidateBackupInventory(const std::filesystem::path& root, const BackupRecord& record, std::uint64_t* max_wal_time_ms) {
+    ValidateInventory(root, record, false, {}, max_wal_time_ms);
+}
 void SyncBackupTree(const std::filesystem::path& root, const BackupCancel& cancelled) { SyncTreeImpl(root, cancelled); }
-void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase) {
+void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase,
+    BackupGuardSyncFailure failure_policy, BackupTestHook* hook) {
     SafeDirectory directory;
     directory.Open(root, false);
     const auto failpoint = [&](std::string_view suffix) {
@@ -1391,9 +1425,12 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
     directory.Remove(guard);
     CrashAtFailpoint(crash_remove.c_str());
     try {
+        if (hook) hook->Run(BackupTestHook::Point::kAfterRestoreGuardRemoval, {}, 0U);
         if (ConsumeFailpointEnv(sync_fail.c_str())) throw std::runtime_error("injected publication completion sync failure");
         directory.Sync();
     } catch (const std::exception& completion) {
+        if (failure_policy == BackupGuardSyncFailure::kPreserve)
+            throw BackupPublicationUnknownError(std::string("publication outcome is unknown; installed restore was preserved: ") + completion.what());
         try {
             if (ConsumeFailpointEnv(reinstate_fail.c_str())) throw std::runtime_error("injected guard reinstatement failure");
             PublishSafeFile(directory, guard, {'C', 'K', 'I', 'N'});

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -64,6 +65,9 @@ class PreparedTxnBlockStage {
     void AppendSpans(ChunkCoord coord, std::size_t merge_gap, WalFrameBuilder& frame,
         std::pmr::memory_resource* memory) const;
     [[nodiscard]] const ChunkColumnState* Metadata(ChunkCoord coord) const;
+    // Preview the index input under the chunk lock, restoring the original
+    // bytes before the caller can publish or roll back the transaction.
+    void WithIndexPostImage(ChunkCoord coord, const std::function<void(const ChunkVars&)>& visit) const;
     // The runtime coordinator applies only after the disk decision.
     void ApplyForCommit() noexcept;
     void ApplyEdits(bool irrevocable) noexcept;

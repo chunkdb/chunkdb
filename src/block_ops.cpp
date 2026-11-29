@@ -3,6 +3,7 @@
 #include "block_checks.hpp"
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunk_vars_storage.hpp"
 #include "eviction.hpp"
@@ -162,6 +163,7 @@ TxnKeep ChunkStore::PrepareTxnKeepLocked(
     };
 }
 
+template <bool Indexed>
 void ChunkStore::FinishOrdinaryMutationLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
@@ -181,21 +183,25 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     }
     // Group commit counts mutations, whatever number of records each one
     // appended (docs/STORAGE_FORMAT.md Section 5).
-    ThrowIfDurabilityPoisoned();
-    EnterStatementDecision();
-    chunk->pending_wal_flush_updates += 1;
-    chunk->pending_updates += 1;
-    chunk->wal_bytes += appended_bytes;
+    const auto flush_indexes = CommitWithSecondaryIndexes<Indexed>(reserved_version,
+        [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
+        [&](const auto& publish) {
+            ThrowIfDurabilityPoisoned();
+            EnterStatementDecision();
+            chunk->pending_wal_flush_updates += 1;
+            chunk->pending_updates += 1;
+            chunk->wal_bytes += appended_bytes;
 
-    const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
-    // While a background checkpoint replaces the chunk's files (relaxed mode
-    // only), the batch waits for it; that checkpoint flushes it when it ends.
-    if (sync_required ||
-        (chunk->pending_wal_flush_updates >= wal_group_commit_updates_ && !chunk->checkpoint_io)) {
-        // Throws with the WAL file already neutralized on failure; the
-        // caller rolls back memory, batch, and counters.
-        FlushWalBatch(chunk_coord, chunk, sync_required);
-    }
+            const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
+            // In relaxed mode a background checkpoint may own the files and
+            // will flush the batch when it ends.
+            if (sync_required ||
+                (chunk->pending_wal_flush_updates >= wal_group_commit_updates_ && !chunk->checkpoint_io)) {
+                // The caller rolls back memory, batch, and counters on failure.
+                FlushWalBatch(chunk_coord, chunk, sync_required);
+            }
+            publish();
+        });
 
     // Commit point passed: in synced modes the records are durable, in
     // relaxed mode they are accepted into the group-commit batch. From here
@@ -233,7 +239,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
         }
     }
     try {
-        MaybeCheckpointChunk(chunk_coord, chunk);
+        MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
     } catch (...) {
         try {
             LogMessage(
@@ -280,13 +286,15 @@ void ChunkStore::SetBlockBitsAtAddress(const ChunkCoord& chunk_coord, std::size_
             "the block's bits are being narrowed to " + ColumnTypeName(pending->type) + ", which does not hold this value");
     }
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitChunkBacklogLocked(lock, *regular_chunk);
-    WriteBlockBitsLocked(chunk_coord, regular_chunk, block_index, bits, true);
+    WithSecondaryIndexMutation([&]<bool Indexed>() {
+        const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+        auto lock = LockStatementChunk(regular_chunk->mutex);
+        AwaitChunkBacklogLocked(lock, *regular_chunk);
+        WriteBlockBitsLocked<Indexed>(chunk_coord, regular_chunk, block_index, bits, true);
+    });
 }
 
-template <class... Pinned>
+template <bool Indexed, class... Pinned>
 void ChunkStore::WriteBlockBitsLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& regular_chunk,
@@ -320,7 +328,8 @@ void ChunkStore::WriteBlockBitsLocked(
     const bool payload_changed = next_bytes != previous_bytes;
     const bool presence_changed = previous_presence_byte != next_presence_byte;
     // A write that publishes a message commits even when it changes nothing.
-    const FeedMessage* const message = WriteMessage();
+    const auto* metadata = WriteMetadataForWal();
+    const auto* message = metadata ? metadata->message : nullptr;
     if (!payload_changed && !presence_changed && message == nullptr) {
         return;
     }
@@ -364,7 +373,7 @@ void ChunkStore::WriteBlockBitsLocked(
         else commit_time_ms = (pinned_commit_time_ms, ...);
         // One mutation is one WAL frame, applied all-or-nothing on replay.
         WalFrameBuilder frame(&regular_chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, metadata ? metadata->tag : nullptr);
         if (payload_changed) {
             frame.AppendSpan(
                 static_cast<std::uint32_t>(begin_byte),
@@ -381,7 +390,7 @@ void ChunkStore::WriteBlockBitsLocked(
         const std::size_t appended_bytes = frame.Finish(reserved_version, commit_time_ms);
         feed.Capture(regular_chunk->wal_batch, appended_bytes);
 
-        FinishOrdinaryMutationLocked(
+        FinishOrdinaryMutationLocked<Indexed>(
             chunk_coord,
             regular_chunk,
             appended_bytes,
@@ -487,28 +496,30 @@ ChunkMutationResult ChunkStore::UnsetBlockAtAddress(const ChunkCoord& chunk_coor
         throw std::invalid_argument("store is read-only");
     }
     ThrowIfDurabilityPoisoned();
-    if (!geometry_.layout().bit_string_blocks()) {
-        auto& write = PrepareUnsetBlockWrite(block_index);
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
+        if (!geometry_.layout().bit_string_blocks()) {
+            auto& write = PrepareUnsetBlockWrite(block_index);
+            const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+            auto lock = LockStatementChunk(regular_chunk->mutex);
+            AwaitChunkBacklogLocked(lock, *regular_chunk);
+            if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
+                return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
+            }
+            WriteBlockColumnsLocked<Indexed>(chunk_coord, regular_chunk, block_index, write, false);
+            return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+        }
+
+        const std::string zero_bits(geometry_.config().block_bits, '0');
+
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
         AwaitChunkBacklogLocked(lock, *regular_chunk);
         if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
         }
-        WriteBlockColumnsLocked(chunk_coord, regular_chunk, block_index, write, false);
+        WriteBlockBitsLocked<Indexed>(chunk_coord, regular_chunk, block_index, zero_bits, false);
         return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
-    }
-
-    const std::string zero_bits(geometry_.config().block_bits, '0');
-
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitChunkBacklogLocked(lock, *regular_chunk);
-    if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
-        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
-    }
-    WriteBlockBitsLocked(chunk_coord, regular_chunk, block_index, zero_bits, false);
-    return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+    });
 }
 
 void ChunkStore::RequireBitStringBlocks() const {
@@ -568,17 +579,19 @@ ChunkMutationResult ChunkStore::SetBlockAtAddress(const ChunkCoord& chunk_coord,
     // Every value is checked before the chunk is touched.
     auto& write = PrepareSetBlockWrite(values, block_index);
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitChunkBacklogLocked(lock, *regular_chunk);
-    if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
-        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
-    }
-    if (!BlockPresent(regular_chunk->presence_bitmap, block_index)) {
-        AddNewBlockColumns(write, block_index);
-    }
-    WriteBlockColumnsLocked(chunk_coord, regular_chunk, block_index, write, true);
-    return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
+        const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+        auto lock = LockStatementChunk(regular_chunk->mutex);
+        AwaitChunkBacklogLocked(lock, *regular_chunk);
+        if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
+            return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
+        }
+        if (!BlockPresent(regular_chunk->presence_bitmap, block_index)) {
+            AddNewBlockColumns(write, block_index);
+        }
+        WriteBlockColumnsLocked<Indexed>(chunk_coord, regular_chunk, block_index, write, true);
+        return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+    });
 }
 
 template <typename Assignment>
@@ -1112,7 +1125,7 @@ void ChunkStore::PrepareTxnChunkState(ChunkState& state, const ChunkVars& curren
         current_chunk_columns ? current_chunk_columns->variable_bytes : 0U);
 }
 
-template <class... Pinned>
+template <bool Indexed, class... Pinned>
 void ChunkStore::WriteBlockColumnsLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
@@ -1254,7 +1267,8 @@ void ChunkStore::WriteBlockColumnsLocked(
         }
     }
     // A write that publishes a message commits even when it changes nothing.
-    const FeedMessage* const message = WriteMessage();
+    const auto* metadata = WriteMetadataForWal();
+    const auto* message = metadata ? metadata->message : nullptr;
     if (!presence_changed && var_update.empty() && std::none_of(ranges.begin(), ranges.end(), changed) &&
         message == nullptr) {
         return;
@@ -1306,7 +1320,7 @@ void ChunkStore::WriteBlockColumnsLocked(
         else commit_time_ms = (pinned_commit_time_ms, ...);
         // One mutation is one WAL frame, applied all-or-nothing on replay.
         WalFrameBuilder frame(&chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, metadata ? metadata->tag : nullptr);
         for (const auto& range : ranges) {
             if (changed(range)) {
                 frame.AppendSpan(
@@ -1331,7 +1345,7 @@ void ChunkStore::WriteBlockColumnsLocked(
         const std::size_t appended_bytes = frame.Finish(reserved_version, commit_time_ms);
         feed.Capture(chunk->wal_batch, appended_bytes);
 
-        FinishOrdinaryMutationLocked(chunk_coord, chunk, appended_bytes, reserved_version, commit_time_ms, &keep,
+        FinishOrdinaryMutationLocked<Indexed>(chunk_coord, chunk, appended_bytes, reserved_version, commit_time_ms, &keep,
             presence_changed ? (present ? chunk->present_blocks + 1U : chunk->present_blocks - 1U) : chunk->present_blocks);
         feed.Commit();
     } catch (...) {
@@ -1660,16 +1674,19 @@ std::uint64_t ChunkStore::ApplyChunkState(
     CanonicalizeAbsentBlocks(geometry_, presence_bitmap, &payload);
     RequirePendingFits(payload, presence_bitmap);
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitChunkBacklogLocked(lock, *regular_chunk);
-    RequirePendingNotNullKept(regular_chunk->vars, presence_bitmap);
-    // Values of blocks the state makes absent go.
-    auto var_update = VarUpdateForState(regular_chunk->vars, presence_bitmap);
-    return ApplyChunkStateLocked(
-        chunk_coord, regular_chunk, std::move(payload), std::move(presence_bitmap), std::move(var_update));
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> std::uint64_t {
+        const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+        auto lock = LockStatementChunk(regular_chunk->mutex);
+        AwaitChunkBacklogLocked(lock, *regular_chunk);
+        RequirePendingNotNullKept(regular_chunk->vars, presence_bitmap);
+        // Values of blocks the state makes absent go.
+        auto var_update = VarUpdateForState(regular_chunk->vars, presence_bitmap);
+        return ApplyChunkStateLocked<Indexed>(
+            chunk_coord, regular_chunk, std::move(payload), std::move(presence_bitmap), std::move(var_update));
+    });
 }
 
+template <bool Indexed>
 std::uint64_t ChunkStore::ApplyChunkStateLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& regular_chunk,
@@ -1693,7 +1710,8 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
     // a record.
     const bool first_write = force_write && !regular_chunk->written;
     // A write that publishes a message commits even an unchanged state.
-    const FeedMessage* const message = WriteMessage();
+    const auto* metadata = WriteMetadataForWal();
+    const auto* message = metadata ? metadata->message : nullptr;
     const bool unchanged = !payload_changed && !presence_changed && var_update.empty() && !metadata_changed && !first_write;
     if (unchanged && message == nullptr) {
         return regular_chunk->version;
@@ -1735,7 +1753,7 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
         // A full-chunk replace can span several records; the frame makes the
         // whole replace atomic across crash recovery.
         WalFrameBuilder frame(&regular_chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, metadata ? metadata->tag : nullptr);
         const bool log_payload = payload_changed || first_write;
         // An unchanged state keeps its presence as the frame's record.
         const bool log_presence = presence_changed || first_write || unchanged;
@@ -1762,7 +1780,7 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
         // Last in the try: it throws only before its commit point, and only
         // after that point does it take the replaced vectors, so the catch
         // below always restores them intact.
-        FinishOrdinaryMutationLocked(
+        FinishOrdinaryMutationLocked<Indexed>(
             chunk_coord,
             regular_chunk,
             appended_bytes,
@@ -1790,6 +1808,13 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
     feed.Commit();
     return regular_chunk->version;
 }
+
+template std::uint64_t ChunkStore::ApplyChunkStateLocked<false>(
+    const ChunkCoord&, const std::shared_ptr<RegularChunk>&, std::vector<std::uint8_t>, std::vector<std::uint8_t>,
+    VarUpdate, std::shared_ptr<const ChunkColumnState>, bool);
+template std::uint64_t ChunkStore::ApplyChunkStateLocked<true>(
+    const ChunkCoord&, const std::shared_ptr<RegularChunk>&, std::vector<std::uint8_t>, std::vector<std::uint8_t>,
+    VarUpdate, std::shared_ptr<const ChunkColumnState>, bool);
 
 VarUpdate ChunkStore::VarUpdateForState(const ChunkVars& current, const std::vector<std::uint8_t>& presence) {
     VarUpdate update;
@@ -1992,35 +2017,37 @@ ChunkMutationResult ChunkStore::WriteBlockDecided(std::int64_t x, std::int64_t y
         block_index = geometry_.LocalBlockIndex(local_x, local_y);
     }
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitChunkBacklogLocked(lock, *regular_chunk);
-    // The block as it is now, read under the lock the write keeps.
-    const bool present = BlockPresent(regular_chunk->presence_bitmap, block_index);
-    std::optional<std::vector<ColumnValue>> values;
-    if (present) values = DecodeBlockSlots(geometry_.layout(), regular_chunk->payload, regular_chunk->vars, block_index, block_slots);
-    std::vector<ColumnValue> chunk_columns;
-    if (read_chunk_columns) chunk_columns = ChunkColumnValues(regular_chunk->chunk_columns.get());
-    // NOW() is the commit time: issued here and taken by the write.
-    const std::uint64_t commit_time_ms = NextCommitTimeMs(*regular_chunk);
-    std::vector<ColumnAssignment> assignments;
-    const BlockWriteView view{.values = values ? &*values : nullptr, .chunk_columns = chunk_columns,
-        .version = ReportedVersion(regular_chunk->version), .commit_time_ms = commit_time_ms, .written = regular_chunk->written};
-    if (!decide(view, assignments)) {
-        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
-    }
-    if (!remove) {
-        auto& write = PrepareSetBlockWrite(assignments, block_index);
-        if (!present) AddNewBlockColumns(write, block_index);
-        WriteBlockColumnsLocked(chunk_coord, regular_chunk, block_index, write, true, commit_time_ms);
-    } else if (!geometry_.layout().bit_string_blocks()) {
-        WriteBlockColumnsLocked(
-            chunk_coord, regular_chunk, block_index, PrepareUnsetBlockWrite(block_index), false, commit_time_ms);
-    } else {
-        const std::string zero_bits(geometry_.config().block_bits, '0');
-        WriteBlockBitsLocked(chunk_coord, regular_chunk, block_index, zero_bits, false, commit_time_ms);
-    }
-    return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
+        const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+        auto lock = LockStatementChunk(regular_chunk->mutex);
+        AwaitChunkBacklogLocked(lock, *regular_chunk);
+        // The block as it is now, read under the lock the write keeps.
+        const bool present = BlockPresent(regular_chunk->presence_bitmap, block_index);
+        std::optional<std::vector<ColumnValue>> values;
+        if (present) values = DecodeBlockSlots(geometry_.layout(), regular_chunk->payload, regular_chunk->vars, block_index, block_slots);
+        std::vector<ColumnValue> chunk_columns;
+        if (read_chunk_columns) chunk_columns = ChunkColumnValues(regular_chunk->chunk_columns.get());
+        // NOW() is the commit time: issued here and taken by the write.
+        const std::uint64_t commit_time_ms = NextCommitTimeMs(*regular_chunk);
+        std::vector<ColumnAssignment> assignments;
+        const BlockWriteView view{.values = values ? &*values : nullptr, .chunk_columns = chunk_columns,
+            .version = ReportedVersion(regular_chunk->version), .commit_time_ms = commit_time_ms, .written = regular_chunk->written};
+        if (!decide(view, assignments)) {
+            return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
+        }
+        if (!remove) {
+            auto& write = PrepareSetBlockWrite(assignments, block_index);
+            if (!present) AddNewBlockColumns(write, block_index);
+            WriteBlockColumnsLocked<Indexed>(chunk_coord, regular_chunk, block_index, write, true, commit_time_ms);
+        } else if (!geometry_.layout().bit_string_blocks()) {
+            WriteBlockColumnsLocked<Indexed>(
+                chunk_coord, regular_chunk, block_index, PrepareUnsetBlockWrite(block_index), false, commit_time_ms);
+        } else {
+            const std::string zero_bits(geometry_.config().block_bits, '0');
+            WriteBlockBitsLocked<Indexed>(chunk_coord, regular_chunk, block_index, zero_bits, false, commit_time_ms);
+        }
+        return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+    });
 }
 
 }  // namespace chunkdb

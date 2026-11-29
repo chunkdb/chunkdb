@@ -363,7 +363,8 @@ std::vector<std::uint8_t> LoadFile(const std::filesystem::path& path, std::uint6
 }
 
 std::optional<std::vector<std::uint8_t>> ReadOptionalRegularFile(
-    const std::filesystem::path& path, std::uint64_t limit, std::string_view what) {
+    const std::filesystem::path& path, std::uint64_t limit, std::string_view what,
+    void (*after_open)(const std::filesystem::path&)) {
     std::optional<SharedFileHandle> input;
     try {
         input.emplace(path);
@@ -373,6 +374,7 @@ std::optional<std::vector<std::uint8_t>> ReadOptionalRegularFile(
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(std::string(what) + ": " + error.what());
     }
+    if (after_open) after_open(path);
     return ReadBoundedFile(*input, path, limit, what);
 }
 

@@ -172,8 +172,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             tables = inventory();
         }
         // Record the last published archive seal before sampling table revisions.
+        bool time_certified_anchor = false;
         if (!stream && archiver_) {
-            const auto seal = archiver_->BackupSeal();
+            const auto seal = archiver_->BackupSeal(&time_certified_anchor);
             if (seal != 0U) record.archive_anchor = BackupRecord::ArchiveAnchor{archiver_->ChainId(), seal};
         }
         const auto current = ReadDataDirManifest(config_.data_dir);
@@ -355,6 +356,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 save(table_root / kFeedSlotsFileName, SerializeFeedSlotRecords(*slots));
             }
             record.tables.push_back({table->name(), store.store_id_, cut});
+            if (time_certified_anchor)
+                record.archive_anchor->captured_through_ms = std::max(record.archive_anchor->captured_through_ms,
+                    store.last_commit_time_ms_.load(std::memory_order_acquire));
             hook(BackupTestHook::Point::kAfterPin, table->name(), cut);
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_PIN_ONCE");
         }
@@ -369,6 +373,10 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         if (std::filesystem::exists(config_.data_dir / kMigrationsFileName))
             save(std::string(kMigrationsFileName), LoadFile(config_.data_dir / kMigrationsFileName, kMaxMigrationRecordsBytes));
         if (const auto users = ReadUsersFile(config_.data_dir)) save(kUsersFileName, EncodeUsers(*users));
+        if (time_certified_anchor)
+            record.archive_anchor->captured_through_ms = std::max({record.archive_anchor->captured_through_ms,
+                record.archive_anchor->seal, record.created_at_ms, UnixMillisNow(),
+                archive_time_floor_ms_.load(std::memory_order_acquire)});
     }
     hook(BackupTestHook::Point::kBeforeCopy);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_COPY_ONCE");

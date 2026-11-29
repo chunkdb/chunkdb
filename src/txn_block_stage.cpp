@@ -336,6 +336,28 @@ const ChunkColumnState* PreparedTxnBlockStage::Metadata(ChunkCoord coord) const 
     return FindEdit(coord).metadata.get();
 }
 
+void PreparedTxnBlockStage::WithIndexPostImage(ChunkCoord coord,
+    const std::function<void(const ChunkVars&)>& visit) const {
+    assert(phase_ == Phase::kBound);
+    const auto& chunk = FindEdit(coord);
+    const auto index = static_cast<std::size_t>(&chunk - chunks_.data());
+    const auto first = std::lower_bound(edits_.begin(), edits_.end(), index,
+        [](const ByteEdit& edit, std::size_t key) { return edit.chunk < key; });
+    const auto last = std::upper_bound(first, edits_.end(), index,
+        [](std::size_t key, const ByteEdit& edit) { return key < edit.chunk; });
+    struct Preview {
+        const TxnBlockMutableChunk& target;
+        std::span<const ByteEdit> edits;
+        ~Preview() {
+            for (const auto& edit : edits) (edit.presence ? target.presence : target.payload)[edit.offset] = edit.before;
+        }
+    };
+    const Preview preview{chunk.target, std::span<const ByteEdit>(first, last)};
+    for (const auto& edit : preview.edits)
+        (edit.presence ? chunk.target.presence : chunk.target.payload)[edit.offset] = edit.after;
+    visit(chunk.replacement_policy.get() ? chunk.replacement : *chunk.target.vars);
+}
+
 void PreparedTxnBlockStage::AppendSpans(ChunkCoord coord, std::size_t merge_gap,
     WalFrameBuilder& frame, std::pmr::memory_resource* memory) const {
     const auto& chunk = FindEdit(coord);

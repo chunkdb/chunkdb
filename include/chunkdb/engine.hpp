@@ -69,7 +69,8 @@ struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
         kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
-        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck };
+        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck,
+        kBeforePromotionReply };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -227,6 +228,8 @@ struct SessionTransaction {
     // The message a write's PUBLISH gave, which COMMIT publishes; at most
     // kMaxFeedMessageBytes, outside `bytes`.
     std::optional<FeedMessage> message{};
+    // The effective tag captured by BEGIN, including a possible empty tag.
+    std::optional<std::string> tag{};
     // Set when a statement got CONFLICT: the snapshot, writes and message are
     // gone, and every statement but COMMIT and ROLLBACK answers this reply,
     // so a statement sent after the conflict never runs outside the
@@ -548,7 +551,7 @@ class CommandEngine {
         AuthAudit& audit);
     // The HELLO map that ends a login; `server_signature` is the SCRAM
     // server-final message, empty without a user.
-    [[nodiscard]] std::string HelloReply(const SessionState& session, std::string_view server_signature) const;
+    [[nodiscard]] std::string HelloReply(SessionState& session, std::string_view server_signature) const;
     // The per-source failure tracking of logins: the reply for a banned
     // source (empty when not banned), a failed login (AUTH_FAILED), and a
     // successful one.
@@ -590,7 +593,7 @@ class CommandEngine {
     [[nodiscard]] std::string HandleMetrics() const;
 
     // Transactions (engine_cql.cpp, docs/design/TRANSACTIONS_DESIGN.md).
-    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only);
+    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only, const std::string* tag);
     [[nodiscard]] std::string TxnCommit(SessionState& session);
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
@@ -626,7 +629,7 @@ class CommandEngine {
     // TxnLease inside a transaction, which COMMIT checks; otherwise
     // AcquireNamedTable for a data write, refused with DISK_FULL while
     // TableCatalog::RequireDiskRoom refuses the table.
-    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
+    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table, std::string_view verb);
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
     // Adds chunks to the transaction's read set, or throws past its limit
     // leaving it as it was. Point batches arbitrate cancellation just before publication.

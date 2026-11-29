@@ -231,7 +231,7 @@ SessionHelloOptions ParseHelloOptions(
                     reinterpret_cast<const std::uint8_t*>(value.data()), value.size()))) invalid();
             result.client_name = std::move(value);
         } else {
-            if (value.size() > 256U) invalid();
+            if (value.size() > kMaxWriteTagBytes) invalid();
             result.default_tag = std::move(value);
         }
     }
@@ -859,7 +859,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
                 if (parameter == nullptr) continue;
                 std::size_t limit = 0U;
                 if (option.name == "client_name") limit = std::min(config_.max_line_bytes, kMaxLoginLineBytes);
-                else if (option.name == "default_tag") limit = 256U;
+                else if (option.name == "default_tag") limit = kMaxWriteTagBytes;
                 else if (option.name == "statement_timeout_ms") limit = 8U;
                 else continue;
                 request.parameter_limits[parameter->index - 1U] = limit;
@@ -944,6 +944,10 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     if (dynamic_cast<const TableFencedError*>(&error) != nullptr) {
         return Protocol::Error("INTERNAL", error.what());
     }
+    if (dynamic_cast<const SecondaryIndexRecoveryRequiredError*>(&error) != nullptr)
+        return Protocol::Error("INTERNAL", error.what(), {{"reason", "index_recovery_required"}});
+    if (dynamic_cast<const IndexDdlCommittedError*>(&error) != nullptr)
+        return Protocol::Error("INTERNAL", error.what(), {{"reason", "index_ddl_committed"}});
     if (dynamic_cast<const MigrationConflictError*>(&error) != nullptr)
         return Protocol::Error("MIGRATION_MISMATCH", error.what());
     if (dynamic_cast<const FeedSlotFiltersError*>(&error) != nullptr)
@@ -1171,14 +1175,15 @@ std::optional<std::string> CommandEngine::AdmitUserStatement(SessionState& sessi
         {{"reason", "statements_per_sec"}, {"retry_after_ms", std::to_string(result.retry_after_ms)}});
 }
 
-std::string CommandEngine::HelloReply(const SessionState& session, std::string_view server_signature) const {
+std::string CommandEngine::HelloReply(SessionState& session, std::string_view server_signature) const {
     std::string reply;
+    const bool defer_tag = session.hello_options.default_tag && !catalog_->WriteTagsEnabled();
     const auto& limits = catalog_->query_limits();
     const auto entry = [&reply](std::string_view key, std::uint64_t value) {
         Protocol::AppendBulk(reply, key);
         Protocol::AppendInteger(reply, value);
     };
-    Protocol::AppendMapHeader(reply, 14);
+    Protocol::AppendMapHeader(reply, 15);
     entry("protocol", kProtocolVersion);
     Protocol::AppendBulk(reply, "server_version");
     Protocol::AppendBulk(reply, config_.server_version);
@@ -1216,6 +1221,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         {"block_selection", 18},
         {"channel_binding", 9},
         {"connection_controls", 7},
+        {"failover"},
         {"feed_progress", 3},
         {"lineage", 6},
         {"messages", 20},
@@ -1236,7 +1242,9 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         {"watch_area_replace", 17},
         {"watch_catalog", 14},
         {"watch_channel", 23},
-        {"block_batches"},
+        {"block_batches", 25},
+        {"secondary_indexes", 26},
+        {"write_tags"},
     }));
     static_assert([] {
         for (std::size_t i = 0; i < kFeatures.size(); ++i) {
@@ -1252,22 +1260,29 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     Protocol::AppendArrayHeader(reply, kFeatures.size());
     for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
     Protocol::AppendBulk(reply, "options");
-    Protocol::AppendMapHeader(reply, session.hello_options.client_name ? 2U : 1U);
+    Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
+        (session.hello_options.default_tag && !defer_tag ? 1U : 0U));
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));
     if (session.hello_options.client_name) {
         Protocol::AppendBulk(reply, "client_name");
         Protocol::AppendBulk(reply, *session.hello_options.client_name);
     }
+    if (session.hello_options.default_tag && !defer_tag) {
+        Protocol::AppendBulk(reply, "default_tag");
+        Protocol::AppendBulk(reply, *session.hello_options.default_tag);
+    }
     Protocol::AppendBulk(reply, "not_applied");
-    Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size() +
-        (session.hello_options.default_tag ? 1U : 0U));
+    Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size() + (defer_tag ? 1U : 0U));
     const auto deferred = [&reply](std::string_view name, std::string_view reason) {
         Protocol::AppendBulk(reply, name);
         Protocol::AppendMapHeader(reply, 1);
         Protocol::AppendBulk(reply, "reason");
         Protocol::AppendBulk(reply, reason);
     };
-    if (session.hello_options.default_tag) deferred("default_tag", "implementation_pending");
+    if (defer_tag) {
+        deferred("default_tag", "feature_disabled");
+        session.hello_options.default_tag.reset();
+    }
     for (const auto& name : session.hello_options.unknown_options) deferred(name, "unknown_option");
     entry("idle_timeout_ms", session.idle_timeout_ms);
     Protocol::AppendBulk(reply, "limits");
@@ -1280,6 +1295,12 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     entry("max_returning_rows", kMaxReturningRows);
     entry("max_expression_nodes", 256U);
     entry("max_message_bytes", kMaxFeedMessageBytes);
+    Protocol::AppendBulk(reply, "replication");
+    Protocol::AppendMapHeader(reply, 2U);
+    Protocol::AppendBulk(reply, "role");
+    Protocol::AppendBulk(reply, catalog_->ReplicationRole());
+    Protocol::AppendBulk(reply, "read_only");
+    Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
     return reply;
 }
 
@@ -1293,6 +1314,7 @@ std::string CommandEngine::HandleMetrics() const {
 }
 
 std::string CommandEngine::RenderMetrics() const {
+    catalog_->StartTableStatsSampler();
     // Store counters per table; the cache is shared by them. A table that is
     // not open, such as one an exclusive statement holds or waits for, or one
     // that failed, is left out rather than waited for.
@@ -1317,11 +1339,16 @@ std::string CommandEngine::RenderMetrics() const {
         }
         auto& state = states.emplace_back(MetricsRegistry::TableState{.table = info.name, .fenced = false, .slot_frontier_frozen = std::nullopt});
         const auto lease = table->TryAcquire();
-        if (!lease.has_value()) {
-            continue;
-        }
-        tables.push_back(TableRuntimeStats{.table = info.name, .stats = lease->store().RuntimeStats()});
+        if (!lease) continue;
+        auto& store = lease->store();
+        const auto files = table->SampledFileStats();
+        TableRuntimeStats sample{.table = info.name, .stats = store.RuntimeStats(),
+            .present_blocks = store.SampledPresentBlocks(), .image_bytes = files.image_bytes,
+            .wal_bytes = files.wal_bytes, .archive_bytes = files.archive_bytes, .index_bytes = files.index_bytes,
+            .wal_archive_bytes = catalog_->SampledWalArchiveUsage(store.store_id()).bytes, .cache_bytes = store.LoadedChunkBytes(),
+            .feed_bytes = table->FeedBytes(*lease), .open_transactions = store.OpenTransactionCount()};
         state.slot_frontier_frozen = table->SlotFrontierFrozen(*lease);
+        tables.push_back(std::move(sample));
     }
     // Fences waits for no table.
     for (const auto& fence : catalog_->Fences(expiry_now)) {

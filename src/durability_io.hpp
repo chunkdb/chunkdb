@@ -116,6 +116,10 @@ std::error_code MovePathNoReplace(
 std::error_code MoveDirectoryNoReplace(
     const std::filesystem::path& from,
     const std::filesystem::path& to);
+// Detects different devices or volumes before a directory move. The move
+// can still be refused, for example at a bind mount of the same device.
+void RequireSameRenameFilesystem(
+    const std::filesystem::path& directory, const std::filesystem::path& target_parent);
 
 // Exchanges two existing directory entries in one atomic step: after a crash
 // both names hold their old entries or both hold the other's. Returns

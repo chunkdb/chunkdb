@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/wal_archive.hpp"
+#include "crypto.hpp"
 #include "feed_slot_records.hpp"
 
 namespace chunkdb {
@@ -28,13 +30,20 @@ class SharedFileInput;
 // and the chain file (docs/design/WAL_ARCHIVE.md).
 inline constexpr std::string_view kWalArchiveStagingName = ".chunkdb.archive";
 inline constexpr std::string_view kWalArchiveChainName = "chain";
+inline constexpr std::string_view kWalArchiveTimeFloorName = "time-floor";
+// Runs under the directory writer lock before any archived table opens.
+[[nodiscard]] std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, const StoreId& directory,
+    bool continuing_time_archive);
 
 struct WalArchiveFile {
     std::string name;
     std::uint64_t size = 0;
     std::uint32_t crc32 = 0;
+    std::optional<crypto::Sha256Digest> digest{};
     friend bool operator==(const WalArchiveFile&, const WalArchiveFile&) = default;
 };
+// A legacy inventory refines to a digest-bearing one when their length and CRC match.
+[[nodiscard]] bool SameWalArchiveFile(const WalArchiveFile& left, const WalArchiveFile& right) noexcept;
 
 enum class WalArchiveTableState : std::uint8_t { kUnsealed = 0U, kSealed = 1U, kBusy = 2U, kFenced = 3U, kDetached = 4U };
 [[nodiscard]] std::string_view WalArchiveStateName(WalArchiveTableState state) noexcept;
@@ -56,6 +65,7 @@ struct WalArchiveTableEntry {
     std::vector<WalArchiveFile> files;
     WalArchiveTableState state = WalArchiveTableState::kUnsealed;
     std::string reason{};
+    std::uint64_t deletion_floor = 0U;
     friend bool operator==(const WalArchiveTableEntry&, const WalArchiveTableEntry&) = default;
 };
 
@@ -70,22 +80,28 @@ struct WalArchiveRecord {
     std::string ledger;
     std::vector<WalArchiveTableEntry> tables;
     StoreId chain{};
+    std::optional<crypto::Sha256Digest> coverage{};
+    bool certified_time_bounds = false;
     friend bool operator==(const WalArchiveRecord&, const WalArchiveRecord&) = default;
 };
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeWalArchiveRecord(const WalArchiveRecord& record);
+// Freeze the published coverage separately from serialization of the seal's inventory.
+void SetWalArchiveCoverage(WalArchiveRecord& record);
 [[nodiscard]] WalArchiveRecord ParseWalArchiveRecord(const std::vector<std::uint8_t>& bytes);
 [[nodiscard]] WalArchiveRecord ReadWalArchiveRecord(const std::filesystem::path& path);
 // Returns a verified, rewound file opened without following descendant links.
 [[nodiscard]] std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesystem::path& directory,
-    const WalArchiveFile& expected);
+    const WalArchiveFile& expected, crypto::Sha256Digest* observed_digest = nullptr);
 [[nodiscard]] std::vector<std::uint8_t> ReadWalArchiveMetadata(const std::filesystem::path& directory,
     const std::string& name, std::string_view prefix, std::string_view suffix, std::uint64_t limit);
 // The chain file: the data-directory id and the capture time of the last
 // published record.
-[[nodiscard]] std::vector<std::uint8_t> SerializeWalArchiveChain(const StoreId& directory, std::uint64_t captured_ms);
+[[nodiscard]] std::vector<std::uint8_t> SerializeWalArchiveChain(const StoreId& directory, std::uint64_t captured_ms,
+    std::uint64_t certified_floor_ms = 0U);
 // The capture time a chain file of `directory` holds.
-[[nodiscard]] std::uint64_t ParseWalArchiveChain(const std::vector<std::uint8_t>& bytes, const StoreId& directory);
+[[nodiscard]] std::uint64_t ParseWalArchiveChain(const std::vector<std::uint8_t>& bytes, const StoreId& directory,
+    std::uint64_t* certified_floor_ms = nullptr);
 // `table.<epoch hex32>`, the directory of one table's archive files.
 [[nodiscard]] std::string WalArchiveTableDirName(const StoreId& epoch);
 // `directory.<data-directory id hex32>`, the directory of its seal records.
@@ -98,6 +114,19 @@ struct WalArchiveRecord {
 [[nodiscard]] std::optional<std::uint64_t> ParseWalArchiveRecordName(std::string_view name);
 // The epoch a `table.<epoch>` name holds; std::nullopt for another name.
 [[nodiscard]] std::optional<StoreId> ParseWalArchiveTableDirName(std::string_view name);
+// Offline restore planning over one chain's seals (capture time -> predecessor).
+// Zero for `selected_ms` takes the chain through the newest listed seal.
+[[nodiscard]] std::vector<std::uint64_t> WalArchiveRestoreChain(const std::map<std::uint64_t, std::uint64_t>& seals,
+    std::uint64_t anchor_ms, std::uint64_t selected_ms = 0U);
+struct WalArchiveRevisionSeal {
+    std::uint64_t captured_ms = 0U;
+    std::uint64_t revision = 0U;
+    std::uint64_t deletion_floor = 0U;
+    bool follower = false;
+};
+// `positions` contains only sealed positions for the backed-up epoch, in chain order.
+[[nodiscard]] WalArchiveRevisionSeal SelectWalArchiveRevision(std::span<const WalArchiveRevisionSeal> positions,
+    std::string_view table, std::uint64_t backup_revision, std::uint64_t requested_revision, std::uint64_t backup_floor = 0U);
 // The last revision of a sealed segment name `C_<coordinates>.<first>-<last>.wal`.
 [[nodiscard]] std::optional<std::uint64_t> WalArchiveSegmentLast(std::string_view name);
 // Also refuses an archive directory that contains the data directory or lies in it.
@@ -125,9 +154,10 @@ class WalArchiver {
     void Stop(bool final_pass) noexcept;
     // One pass now; rethrows its failure. `cancel` stops a wait for the
     // backup metadata gate.
-    void RunPass(std::stop_token cancel = {});
+    void RunPass(std::stop_token cancel = {}, bool sample_usage = true);
     [[nodiscard]] WalArchiveStatus Status() const;
-    [[nodiscard]] std::uint64_t BackupSeal() const;
+    [[nodiscard]] WalArchiveUsage SampledUsage(const StoreId& epoch) const;
+    [[nodiscard]] std::uint64_t BackupSeal(bool* time_certified) const;
     [[nodiscard]] const StoreId& ChainId() const noexcept { return chain_id_; }
 
   private:
@@ -142,14 +172,16 @@ class WalArchiver {
         std::vector<TableCapture> tables;
         std::string users;
         std::string ledger;
+        std::uint64_t captured_ms = 0U;
     };
 
     void Run(std::stop_token stop);
-    void RunPassLogged(std::stop_token cancel) noexcept;
+    void RunPassLogged(std::stop_token cancel, bool sample_usage = true) noexcept;
     void Pass(std::stop_token cancel);
     // Ships a seal record staged before a crash and makes it the chain's last.
     void FinishStagedRecords();
     [[nodiscard]] CatalogCapture CaptureCatalog(std::stop_token cancel);
+    [[nodiscard]] std::optional<ChunkStore::ArchiveSeal> TrySampleTimeCut(Table& table, ChunkStore& store);
     // Stages `bytes` as `<directory>/<name>` unless that file is already staged.
     void StageBytes(const std::filesystem::path& directory, const std::string& name, const std::vector<std::uint8_t>& bytes);
     void UseLastCapture(WalArchiveTableEntry& entry) const;
@@ -164,9 +196,11 @@ class WalArchiver {
         std::set<std::filesystem::path> files{};
     };
     [[nodiscard]] RetentionPlan PlanRetention(WalArchiveRecord& record) const;
-    void ApplyRetention(const RetentionPlan& plan) const;
-    void ResumeRetention() const;
+    void ApplyRetention(const RetentionPlan& plan);
+    void ResumeRetention();
     [[nodiscard]] std::uint64_t StagedBytes() const;
+    void SampleUsage(std::stop_token stop);
+    void InvalidateUsage(const StoreId& epoch);
     // Ships the local file `source` as `<relative_dir>/<name>`.
     [[nodiscard]] WalArchiveFile Ship(const std::filesystem::path& source, const std::string& relative_dir,
         const std::string& name);
@@ -188,6 +222,8 @@ class WalArchiver {
     std::uint64_t predecessor_ms_ = 0U;
     // The capture time of the last record this process tried to publish.
     std::uint64_t last_attempt_ms_ = 0U;
+    std::uint64_t persisted_time_floor_ms_ = 0U;
+    const bool time_enabled_;
     // Names already shipped by this process, so unchanged manifests, users
     // and ledger files are not shipped again each pass. Under pass_mutex_.
     std::map<StoreId, std::string> shipped_manifests_;
@@ -196,6 +232,18 @@ class WalArchiver {
     std::string shipped_ledger_;
     mutable std::mutex status_mutex_;
     WalArchiveStatus status_;
+    // The worker advances these cursors under pass_mutex_, between archive
+    // mutations. Readers of the published values take only usage_mutex_.
+    struct UsageScan {
+        std::optional<std::filesystem::file_time_type> modified{};
+        std::filesystem::directory_iterator next{};
+        std::uint64_t bytes = 0U;
+        std::optional<std::uint64_t> complete_bytes{};
+        bool seen_directory = false;
+    };
+    std::map<StoreId, UsageScan> usage_scans_;
+    mutable std::mutex usage_mutex_;
+    std::map<StoreId, std::optional<std::uint64_t>> published_usage_;
     std::mutex wait_mutex_;
     std::condition_variable_any wait_cv_;
     std::jthread worker_;

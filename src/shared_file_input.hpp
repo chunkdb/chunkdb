@@ -84,7 +84,9 @@ class FileSizeLimitError : public std::range_error {
     using std::range_error::range_error;
 };
 
+// If supplied, the hook runs after regular-file admission and before sizing.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadOptionalRegularFile(
-    const std::filesystem::path& path, std::uint64_t limit, std::string_view what);
+    const std::filesystem::path& path, std::uint64_t limit, std::string_view what,
+    void (*after_open)(const std::filesystem::path&) = nullptr);
 
 }  // namespace chunkdb

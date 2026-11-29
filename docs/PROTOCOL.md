@@ -65,6 +65,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `not_applied` | Map of requested option names to maps containing `reason`. |
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
 | `limits` | Map of area, transaction, watch, returning, expression and message ceilings. |
+| `replication` | Map holding the local `role` and Boolean `read_only`. |
 
 An authenticated connection waiting for its next request closes at `idle_timeout_ms`. An open transaction can expire separately under its own duration limit.
 
@@ -75,7 +76,9 @@ Keys are case-insensitive. Duplicates and invalid known values receive INVALID_A
 Unknown keys are accepted and reported with `reason=unknown_option`.
 Before authentication HELLO takes at most 12 parameters; a HELLO with more receives PROTOCOL and closes without its frames being read.
 
-`default_tag` accepts text, bytes or a parameter of at most 256 bytes. It has no effect on writes and is reported in `not_applied` with `reason=implementation_pending`.
+When the data directory has `write_tags` enabled, the applied `default_tag` appears in `options` as bulk bytes, including a zero-length value when explicitly supplied.
+Before activation, HELLO reports a requested `default_tag` in `not_applied` with `reason=feature_disabled`. Reconnect after activation to apply it.
+HELLO takes it as a text literal, hex byte literal, or binary parameter of at most 256 bytes. NULL is invalid.
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 Options become visible only after authentication succeeds.
 
@@ -107,6 +110,9 @@ The HELLO reply advertises the following capabilities.
 - `watch_channel`
 - `slot_members`
 - `block_batches`
+- `secondary_indexes`
+- `failover`
+- `write_tags`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -125,6 +131,12 @@ The `replication_watch` feature permits WATCH table REPLICATION and its single-t
 The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
 The `slot_members` feature advertises WATCH SLOT MEMBER, generation-qualified ACK, and the rebalance push.
 The `block_batches` feature permits [GET BLOCKS with a point list](#block-batches) and [SET CHUNK BLOCKS](reference/CHUNKS.md#edit-several-blocks-in-one-chunk).
+The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](reference/TABLES.md#secondary-indexes) for fixed-width block columns.
+An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
+RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
+Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
+The `failover` feature adds `PROMOTE TABLE`, the HELLO `replication` map, and `role` and `epoch` to the entries in SHOW STATUS `tables`.
+The HELLO role is a bulk string. `primary` means only primary tables or an empty catalog, `follower` means only follower tables, and `mixed` means both. `unknown` means a table is out of service, including after feed cleanup fails, or the catalog requires migration or feature recovery. The `read_only` Boolean reports the server's access mode independently. HELLO reports local state at login. Check the target table's serving state before routing writes.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
@@ -155,7 +167,8 @@ An unauthenticated user or an idle statement is represented by NULL in its field
 The `state` values are `handshake`, `idle`, `queued`, `running`, `writing`, `watch`, and `closing`.
 `progress` is NULL unless the active statement reports progress. RESTORE TABLE, BACKUP STREAM and CHECK TABLE report integers `files_done`, `files_total`, `bytes_done`, and `bytes_total`, in that order.
 RESTORE TABLE reports files and bytes copied while the statement runs. BACKUP STREAM reports file contents sent to the transport, including while its state is `writing` and excluding headers, checksums and framing.
-CHECK TABLE uses the file fields for chunk counts and reports zero for both byte fields. Progress clears when the statement completes.
+CHECK TABLE uses the file fields for chunk counts and reports zero for both byte fields.
+CREATE INDEX reports `chunks_done` and `chunks_total` as unsigned integers, with all four file and byte counters set to zero. Progress clears when the statement completes.
 The reply includes every authorized connection within a 1048576-byte response limit or fails with `OUT_OF_RANGE reason=response_limit` without a partial listing.
 When the server's output reserve for listings is held by unread listings, it receives `BUSY reason=reply_budget`; logins and other replies do not draw from that reserve.
 Users control sessions belonging to their current user incarnation; ADMIN on `*` may control every session, and MONITOR may list every session.
@@ -184,6 +197,17 @@ The statement timeout includes preparation and transfer up to admission of the t
 Each encoded buffer starts its output progress deadline when it is ready to send. Successful writes renew that deadline while bytes remain. A stalled buffer closes the connection even after the terminal frame is admitted.
 Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.
 
+## Manual promotion
+
+`PROMOTE TABLE t` returns a map with bulk strings `table`, `epoch` and `parent_epoch`, and an unsigned `fork_revision`. Epochs are 32 lowercase hexadecimal digits. The server encodes the success reply before publishing the decision and returns it once the new epoch is durable and serving the table name.
+`SET BLOCK`, `DELETE BLOCK` and `SET CHUNK` on a follower return `INVALID_ARGUMENT reason=follower` before disk admission. Promotion of an already writable table returns `INVALID_ARGUMENT reason=not_follower`. An unconfirmed publication or failure opening the durable successor returns `OUTCOME_UNKNOWN stage=table_promotion table=...`. Recover the table and inspect its role and epoch before retrying.
+Clients should refresh version tokens when the epoch changes. Resume table watches using an epoch and revision together. Rediscovery after transport loss leaves the outcome of an unanswered mutation unresolved.
+
+## WAL archive restore
+
+To roll a backup forward with `chunkdb_restore --archive`, use an anchored server-directory backup from `BACKUP TO`. `--seal-ms` accepts format-3 and newer seals. `--until-revision` needs a format-4 or newer anchor. For `--until-time`, run `ENABLE FEATURE 'wal_archive_time'`, restart the archive writer, and take the backup after a format-5 seal. `SHOW STATUS` adds an integer `time_bound_ms` to each sealed table in `archive.tables`. A positive value certifies commit times strictly below that value. Zero means the seal certified only the table revision. See [Incremental backup and point-in-time restore by revision](BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision) and [Restore an incremental backup by commit time](BACKUP.md#restore-an-incremental-backup-by-commit-time).
+The archive samples catalog names, manifests, grants and the migrations ledger under a single metadata decision boundary. To restore a time cut that includes writes from a schema newer than the selected catalog seal, the tool needs a seal with the exact applied schema at or before the certifying seal.
+
 ## Parameters
 
 A lexical scan counts `$n` tokens outside quoted literals and identifiers, independently of whether the statement parses.
@@ -205,10 +229,12 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | Expression | The type of the column operand it meets ([Conditions](CQL.md#conditions)). |
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
+| TAG $n | The write tag as 0–256 binary bytes. |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK, DELETE BLOCK and SET CHUNK BLOCKS, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. The binary form of SET CHUNK has a separate chunk-form bound.
-An oversized typed frame ordinarily closes the connection with PROTOCOL. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=invalid_argument`.
+For SET BLOCK, DELETE BLOCK and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
+The TAG allowance applies even to an empty tag frame. Each header is checked before its payload is read or allocated. NULL frames add no payload bytes. SET CHUNK with a chunk-form parameter has its own form bound. Small values remain accepted when their columns allow larger maxima.
+An oversized typed frame ordinarily closes the connection with `PROTOCOL reason=parameter_frame_limit`. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=statement_parameter_limit`.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
 Recoverable HELLO syntax and option errors drain their frames before replying, so a later handshake remains correctly framed.
@@ -220,7 +246,11 @@ A bounded fixed-width value of the wrong length returns INVALID_ARGUMENT and pre
 
 ## Read metadata
 
-DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by `checks` and `fenced` when present. Column maps contain `id`, `name`, `type`, `null`, `required`, and `default`, in that order.
+DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by any of `checks`, `indexes`, and `fenced` in that order. Column maps contain `id`, `name`, `type`, `null`, `required`, and `default`, in that order.
+An indexed table also returns `indexes`, an array of maps with bulk strings `name` and `column`, null `prefix`, and bulk string `state` equal to `ready`.
+In WATCH CATALOG both index statements produce a table event with `action=alter` and the updated DESCRIBE map without `revision`.
+When the server cannot confirm the table manifest replacement is durable, index DDL returns `OUTCOME_UNKNOWN stage=index_manifest`. The catalog revision remains unsettled and the table needs recovery.
+A durable definition followed by a reopen failure returns INTERNAL with `reason=index_ddl_committed`. Indexed mutations return INTERNAL with `reason=index_recovery_required` after an index layer fails closed. In both cases RECOVER TABLE reopens the table.
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
 Inside a transaction, DESCRIBE's snapshot `revision` is informational. COMMIT validates chunk observations from data statements.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
@@ -229,6 +259,8 @@ If tombstone compaction fences a table during publication, the reason is `tombst
 The frontier includes terminal reservation gaps but never crosses an unfinished producer.
 
 SHOW TABLE STATS returns a map that includes `present_blocks` as an unsigned integer. It counts present block positions across the table, including present blocks with zero or NULL values. Each transaction publishes its changes to `chunks` and `present_blocks` together. See [Table stats](reference/CHUNKS.md#table-stats) for the other fields.
+
+The table stats map has 22 entries. `epoch` and `wal_archive_state` are bulk strings. `revision` and `wal_archive_bytes` are unsigned integers or null. The other fields are unsigned integers. `archive_bytes` retains its local feed archive meaning. `wal_archive_bytes` comes from the archiver's last complete observation of continuous archive WALs at the directory destination or in local command staging. `wal_archive_state` is `disabled`, `available` or `unavailable`. Only `available` carries a numeric `wal_archive_bytes`, which is zero for an empty archive.
 
 | GET clauses | Encoded value |
 | --- | --- |
@@ -287,9 +319,21 @@ The rows are read under the write's lock and the reply is written after that loc
 A connection that closes after the commit point and before the whole reply arrives leaves the outcome unknown to the client: the write may be applied.
 Read the block to inspect its state before deciding whether to resend the write after a lost reply.
 
+## Write tags
+
+`TAG $n` is the final clause of SET BLOCK, DELETE BLOCK, and every SET CHUNK form, after any IF, RETURNING, and PUBLISH clauses.
+The parameter is a bulk frame of 0 to 256 bytes. A NULL tag parameter receives INVALID_ARGUMENT. A declared frame length over 256 receives `PROTOCOL reason=parameter_frame_limit` and closes the connection before the body is read.
+An explicit tag overrides the HELLO `default_tag` on a standalone write, including when the explicit tag is empty.
+Inside a read-write transaction, `BEGIN TAG $n` takes precedence over the HELLO default, and plain BEGIN captures that default if supplied.
+All its writes use this one tag. An explicit statement tag must match byte for byte, including presence. A mismatch receives INVALID_ARGUMENT and leaves the transaction open without staging the statement.
+BEGIN READ ONLY takes no TAG clause and ignores the HELLO default.
+
+An effective tag on a write requires the table's `write_tags` feature. Before an administrator runs `ENABLE FEATURE 'write_tags'`, a write with an explicit tag receives `INVALID_ARGUMENT reason=feature_disabled`.
+Tags do not change write replies or cause a commit on their own. They accompany successful changes in live delivery and durable-slot catch-up.
+
 ## Messages
 
-`PUBLISH 'channel' message` at the end of SET BLOCK, DELETE BLOCK or SET CHUNK publishes a message in the write's commit; see [Blocks](reference/BLOCKS.md#publish).
+`PUBLISH 'channel' message` on SET BLOCK, DELETE BLOCK or SET CHUNK publishes a message in the write's commit; see [Blocks](reference/BLOCKS.md#publish).
 The reply is the write's usual reply; a write that publishes always commits, even when its data are unchanged.
 Inside a transaction the write stages the message and COMMIT publishes it; a transaction publishes at most one.
 The change of that commit carries the message, see [WATCH](#watch-and-durable-slots), and a slot replays it from retained history.
@@ -387,7 +431,8 @@ The following list notation describes push elements, rather than literal wire by
 
 When no catalog change is pending for a watch, `progress` can advance it past one or more invisible revisions, as described in [WATCH CATALOG](reference/FEED.md#watch-catalog).
 
-Change and chunks frames encode `tag` and `txn` as null. A schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
+The `tag` in a change or chunks push is bulk bytes (possibly empty) for a tagged commit, or null for an untagged commit. `txn` is null.
+A schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
 The trailing `messages` element is specific to change and chunks pushes. Replication commits carry ten elements.
 Resync lineage fields are null when no parent lineage is recorded.
 
@@ -430,6 +475,7 @@ Every nonnull form retains that chunk's producing version and time, which can pr
 Each `chunk_changes` row contains the active chunk coordinates followed by complete before and after metadata rows.
 A null metadata before row means no prior written identity, or NO BEFORE was requested. NO BEFORE encodes both block and metadata before positions as null.
 Block projections preserve all metadata columns; empty metadata domains emit no metadata-change rows.
+CHUNKS pushes that carry a tag are delivered individually, including when the watch is lagging.
 
 A slot permits one watch per partition; a slot created without PARTITIONS has one, and `WATCH ... SLOT 's' PARTITION p, ...` holds some partitions of a partitioned slot, see [partitions](reference/FEED.md#partitions).
 A watch asking for a partition another watch holds receives SLOT_BUSY, and a lost slot receives SLOT_LOST.
@@ -496,6 +542,7 @@ Disjoint block changes in one chunk can commit with separate revisions. [Transac
 | fatal | All other and unknown codes | Correct the request or resolve the reported condition. |
 
 MIGRATION_MISMATCH identifies different text under a recorded migration name.
+MIGRATE returns SYNTAX with the step number for data writes and unknown commands inside a unit. Metadata steps that name different tables or grant targets receive INVALID_ARGUMENT. A refused unit executes no steps and adds no SHOW MIGRATIONS row. See [Migrations](reference/MIGRATIONS.md).
 CHECK_FAILED includes `check`, the CHECK constraint a write or ADD CHECK found false; nothing changes.
 SLOT_BUSY identifies an attached requested partition or a takeover in progress. SLOT_LOST identifies unavailable retained history, a dropped projected column or a slot removed during a watch.
 `BUSY reason=large_chunk_cache_full` means a new large-chunk cache container could not fit in the shared pool; the request applied no mutation.
@@ -580,7 +627,7 @@ An ordinary error can use the same code and leave the connection usable, includi
 | `watch_protocol` | PROTOCOL | An open watch receives invalid or disallowed input. |
 | `watch_access_lost` | NO_TABLE, PERMISSION_DENIED | The open watch's authorization is revoked. |
 | `watch_table_dropped` | NO_TABLE | The table of a non-slot watch was dropped. |
-| `watch_feed_failed` | INTERNAL | A table or catalog watch feed fails or stops, or a table leaves service for recovery, migration recovery, rename, or swap. |
+| `watch_feed_failed` | INTERNAL | A table or catalog watch feed fails or stops, or the watched table leaves service for recovery, migration recovery, rename, swap, or promotion. |
 | `slot_watch_failed` | INTERNAL, NO_TABLE, OUT_OF_RANGE, OUTCOME_UNKNOWN, SLOT_LOST | An open slot watch fails. `slot_reason` gives the known loss cause and `stage` gives the publication stage when applicable. |
 | `ack_timeout` | TIMEOUT | The oldest outstanding slot mutation reached its ACK deadline. |
 | `slot_takeover` | KILLED | Another connection took over the slot. |

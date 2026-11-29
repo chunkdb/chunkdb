@@ -33,6 +33,8 @@ struct WalArchiveTableStatus {
     std::string name;
     // The table's seal point in the last published seal record.
     std::uint64_t revision = 0;
+    // A nonzero bound certifies WAL times strictly below it.
+    std::uint64_t time_bound_ms = 0;
 };
 
 struct WalArchiveStatus {
@@ -46,6 +48,11 @@ struct WalArchiveStatus {
     std::vector<WalArchiveTableStatus> tables{};
     // Bytes of the files waiting in the data directory to be shipped.
     std::uint64_t staged_bytes = 0;
+};
+
+struct WalArchiveUsage {
+    const char* state = "disabled";
+    std::optional<std::uint64_t> bytes{};
 };
 
 }  // namespace chunkdb

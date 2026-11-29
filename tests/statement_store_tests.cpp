@@ -854,7 +854,8 @@ void LoadedChunkBytesCountsRetainedBuffers() {
         resident->wal_batch.capacity();
     const auto scratch = resident->scratch_before.capacity();
     assert(scratch != 0U);
-    assert(store.LoadedChunkBytes() == fixed + scratch);
+    const auto charged_on_load = store.LoadedChunkBytes();
+    assert(charged_on_load > 0U && charged_on_load < fixed + scratch);
     {
         std::unique_lock lock(resident->mutex);
         resident->vars.reserve(2U, 128U);
@@ -863,6 +864,8 @@ void LoadedChunkBytesCountsRetainedBuffers() {
     assert(resident->vars.encoded_size() == 0U);
     const auto vars = detail::ChunkVarsStorageAccess::BufferAllocationBytes(resident->vars);
     assert(vars >= 128U + 2U * sizeof(std::uint32_t));
+    assert(store.LoadedChunkBytes() == charged_on_load);
+    store.CheckpointForTests(0, 0);
     assert(store.LoadedChunkBytes() == fixed + scratch + vars);
 }
 // Chunk model statements wait for a contended chunk lock with their stop, and
@@ -892,7 +895,6 @@ void ChunkModelStatementsStop() {
         };
         stops([&] { (void)store.TransformChunkState({0, 0, 0}, std::nullopt, false, [](ChunkState& state) { state.payload[0] = 2U; }); });
         stops([&] { (void)store.GetBlockWithVersion3DAt(*snapshot, 0, 0, 0); });
-        stops([&] { (void)store.LoadedChunkBytes(); });
         resident->mutex.unlock();
         assert(store.GetBlockBits3D(0, 0, 0) == "1000");
         StatementControl control(StatementControl::Clock::now(), 0U);

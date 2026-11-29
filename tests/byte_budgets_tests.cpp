@@ -199,11 +199,13 @@ void CheckpointGrowthQueuesEviction(bool fence_before_eviction) {
     release.set_value();
     assert(eviction_finished.wait_for(5s) == std::future_status::ready);
     MaintenancePool::SetTurnEndHookForTests(nullptr);
-    const auto stats = table->Acquire()->store().RuntimeStats();
+    const auto lease = table->Acquire();
+    const auto stats = lease->store().RuntimeStats();
     if (fence_before_eviction) {
         assert(resources.CacheBytes() > resources.max_cache_bytes() && stats.evictions == 0U);
     } else {
         assert(resources.CacheBytes() <= resources.max_cache_bytes() && stats.evictions == 1U);
+        assert(lease->store().LoadedChunkBytes() == 0U);
     }
 }
 

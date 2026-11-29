@@ -993,6 +993,56 @@ void TestGroupFrameAdmission() {
     assert(rejected && state.payload == state_before && !state.written && state.version == 0U);
 }
 
+void TestWriteTagFrames() {
+    const chunkdb::FeatureFlags enabled{.incompat = kBaseFeatures.incompat |
+        chunkdb::kFeatureWriteTags | chunkdb::kFeatureFeedSlots};
+    const std::uint8_t value = 0xAAU;
+    const std::vector<Record> records{Span(0U, {value})};
+    {
+        Bytes frame;
+        chunkdb::WalFrameBuilder builder(&frame, 1U);
+        builder.AppendSpan(0U, &value, 1U);
+        (void)builder.Finish(7U, 99U);
+        assert(frame == BuildFrame(7U, 99U, {}, records));
+        assert(!chunkdb::InspectFeedFrame(frame, kGeometry, enabled).tag);
+    }
+    for (const auto& tag : {std::string{}, std::string("\0\xff", 2U), std::string(chunkdb::kMaxWriteTagBytes, 't')}) {
+        Bytes frame;
+        chunkdb::WalFrameBuilder builder(&frame, 1U, {}, {}, false, nullptr, &tag);
+        builder.AppendSpan(0U, &value, 1U);
+        (void)builder.Finish(7U, 99U);
+        assert(frame == BuildFrame(7U, 99U, Tlv(chunkdb::kWalTlvWriteTag, Bytes(tag.begin(), tag.end())), records));
+        assert(chunkdb::InspectFeedFrame(frame, kGeometry, enabled).tag == tag);
+        auto wal = Header();  // A WAL that predates activation keeps its header.
+        Append(&wal, frame);
+        Bytes payload, presence;
+        assert(Replay(wal, &payload, &presence, enabled).applied_frames == 1U && payload[0] == value);
+        const auto disabled = Replay(wal, &payload, &presence);
+        assert(disabled.stop_reason == "tlv_write_tag_without_feature" && disabled.applied_frames == 0U);
+        assert(!disabled.stopped_at_crash_tail && payload[0] == 0U);
+    }
+    const auto reject = [&](const Bytes& metadata, std::uint16_t flags, std::string_view reason) {
+        auto wal = Header();
+        Append(&wal, BuildFrame(7U, 99U, metadata, records, flags));
+        Bytes payload, presence;
+        const auto result = Replay(wal, &payload, &presence, enabled);
+        assert(result.stop_reason == reason && result.applied_frames == 0U && !result.stopped_at_crash_tail);
+        assert(payload[0] == 0U);
+    };
+    auto duplicate = Tlv(chunkdb::kWalTlvWriteTag, {});
+    Append(&duplicate, Tlv(chunkdb::kWalTlvWriteTag, {'t'}));
+    reject(duplicate, 0U, "tlv_duplicate_write_tag");
+    reject(Tlv(chunkdb::kWalTlvWriteTag, Bytes(chunkdb::kMaxWriteTagBytes + 1U, 0U)), 0U, "tlv_write_tag_invalid");
+    reject(Tlv(chunkdb::kWalTlvWriteTag, {}), chunkdb::kWalFrameGc, "tlv_write_tag_invalid");
+    const std::string oversized(chunkdb::kMaxWriteTagBytes + 1U, 't');
+    Bytes batch{1U, 2U};
+    const auto before = batch;
+    bool refused = false;
+    try { chunkdb::WalFrameBuilder builder(&batch, 1U, {}, {}, false, nullptr, &oversized); }
+    catch (const std::invalid_argument&) { refused = true; }
+    assert(refused && batch == before);
+}
+
 void TestCommitTimeSurvivesReload() {
     ScopedTempDir dir("chunkdb-wal-commit-time");
     const auto config = StoreConfig(dir.path(), chunkdb::DurabilityMode::kFsyncWal);
@@ -1072,5 +1122,6 @@ int main(int argc, char** argv) {
     TestSlotCollectionCannotDeletePresentState();
     TestSlotFrameGuards();
     TestGroupFrameAdmission();
+    TestWriteTagFrames();
     return 0;
 }

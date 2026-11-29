@@ -33,6 +33,7 @@
 #include "chunk_store_internal.hpp"
 #include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
+#include "wal_replay.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -47,6 +48,7 @@ constexpr std::array<const char*, 4U> kPoints{
 constexpr std::array<DurabilityMode, 3U> kModes{
     DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint};
 const FeedMessage kTransactionMessage{"orders.paid", std::string("\0\xff", 2U)};
+const std::string kTransactionTag("txn\0tag", 7U);
 
 // A crash before or after a slot record replace (docs/design/SLOT_PARTITIONS.md).
 constexpr std::array<const char*, 2U> kRecordPoints{
@@ -263,7 +265,7 @@ int CrashPublishingTransaction(const std::filesystem::path& path, DurabilityMode
     auto second = store.ReadChunkStateAt(*snapshot, 1, 0);
     txn_test::SetCounter(&first, 11U);
     txn_test::SetCounter(&second, 22U);
-    ScopedWriteMessage publishing(&kTransactionMessage);
+    ScopedWriteMetadata publishing(WriteMetadata{.message = &kTransactionMessage, .tag = &kTransactionTag});
     txn_test::ScopedEnv armed(point, "1");
     (void)store.CommitTransaction(*snapshot, {}, {{{0, 0}, std::move(first)}, {{1, 0}, std::move(second)}});
     return 3;
@@ -354,7 +356,7 @@ using Row = std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>
 
 void Value(const std::optional<std::vector<ColumnValue>>& actual, std::optional<std::uint32_t> value) {
     assert(actual.has_value() == value.has_value());
-    if (value) assert(*actual == std::vector<ColumnValue>{BitsValue{Bits(*value)}});
+    if (value) assert(MatchesBitsRow(actual, *value));
 }
 
 std::vector<FeedPosition> Rows(Table& table, FeedPosition start, const std::vector<Row>& expected) {
@@ -454,21 +456,36 @@ void Case(const std::string& executable, DurabilityMode mode, bool base, bool em
     }
 }
 
-void TransactionMessageFollowsCommitPoint(const std::string& executable) {
-    for (const auto mode : kModes) for (const bool committed : {false, true}) {
-        const auto* point = committed ? "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE" :
-            "CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE";
-        test::ScopedTempDir directory("chunkdb-feed-message-commit-crash");
+void TransactionMetadataFollowsCommitPoint(const std::string& executable) {
+    constexpr const char* after_first_frame = "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES";
+    constexpr std::pair<const char*, bool> points[]{
+        {after_first_frame, false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", true},
+    };
+    for (const auto mode : kModes) for (const auto& [point, committed] : points) {
+        test::ScopedTempDir directory("chunkdb-feed-commit-metadata-crash");
         const auto config = CrashConfig(directory.path(), mode);
         FeedPosition start;
-        {
+        const auto [geometry, features] = [&] {
             TableCatalog catalog(config);
-            start = CreateDefault(catalog)->CreateFeedSlot("consumer").position;
-        }
+            const auto table = CreateDefault(catalog);
+            start = table->CreateFeedSlot("consumer").position;
+            const auto lease = table->Acquire();
+            return std::pair{lease->store().geometry(), lease->store().features()};
+        }();
         const auto exit_code = RunChild(executable, {"--crash-publish", directory.path().string(), DurabilityModeName(mode), point});
         if (exit_code != kCrashExit)
-            throw std::runtime_error("message crash child did not reach " + std::string(point) + " mode=" +
+            throw std::runtime_error("metadata crash child did not reach " + std::string(point) + " mode=" +
                 DurabilityModeName(mode) + " exit=" + std::to_string(exit_code));
+        if (std::string_view(point) == after_first_frame) {
+            const auto root = directory.path() / "tables/default";
+            const auto wal = LoadFile(ChunkWalPath(root, geometry, {0, 0}));
+            const auto header = ChunkWalHeaderBytes(geometry.dims());
+            assert(wal.size() > header && !std::filesystem::exists(ChunkWalPath(root, geometry, {1, 0})));
+            const std::vector<std::uint8_t> frame(wal.begin() + static_cast<std::ptrdiff_t>(header), wal.end());
+            assert(InspectFeedFrame(frame, geometry, features).tag == kTransactionTag);
+        }
 
         TableCatalog catalog(config);
         const auto table = catalog.Find("default");
@@ -496,10 +513,12 @@ void TransactionMessageFollowsCommitPoint(const std::string& executable) {
             assert(entry && entry->position.revision == revision && revision > start.revision);
             assert(entry->blocks.size() == 2U && entry->messages.size() == 1U);
             assert(entry->messages.front() == kTransactionMessage);
+            assert(entry->tag && *entry->tag == kTransactionTag);
+            assert(entry->protocol_frame && entry->protocol_frame->find("$7\r\n" + kTransactionTag + "\r\n") != std::string::npos);
         }
         const auto following = reader.Next();
         assert(following && following->position.revision == following_revision);
-        assert(following->blocks.size() == 1U && following->messages.empty());
+        assert(following->blocks.size() == 1U && following->messages.empty() && !following->tag);
         assert(!reader.Next());
     }
 }
@@ -602,7 +621,7 @@ int main(int argc, char** argv) {
                 ++count;
             }
         std::cout << count << " archive crash scenarios passed\n";
-        TransactionMessageFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
+        TransactionMetadataFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
         for (const auto* point : kRecordPoints)
             for (const std::string_view step : {"create", "ack"}) PartitionCase(std::filesystem::absolute(argv[0]).string(), point, step);
         std::cout << "partition record crash scenarios passed\n";
