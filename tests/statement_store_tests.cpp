@@ -155,7 +155,6 @@ void TransactionSyncFailureRejectsWaitingWriter() {
         constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
         store.ArmTxnPauseForTests(point);
         txn_test::ScopedEnv publish_fault("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        txn_test::ScopedEnv sync_fault("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE", "1");
         std::promise<void> before_replace;
         std::promise<void> allow_replace;
         auto may_replace = allow_replace.get_future();

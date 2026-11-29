@@ -41,7 +41,7 @@ A value longer than its prefix still has one entry; values sharing a prefix sort
 
 ## Structure
 
-An index has an in-memory delta and up to 8 immutable runs on disk, newest first.
+The component keeps its in-memory delta in one map keyed by chunk coordinates and holds up to 8 immutable runs on disk, newest first.
 A run holds its entries sorted, and a chunk table: every chunk the run covers with the revision whose state produced its entries.
 A chunk's entries come from the newest layer that covers it, the delta included; older layers' entries for that chunk are ignored when read and dropped when runs merge.
 The delta covers each chunk written since the newest run was published: the chunk's full entry set, ordered, with its revision.
@@ -49,15 +49,11 @@ An in-memory map from chunk coordinates to the newest covering layer serves both
 Runs merge when there are more than 8, or when the delta's entries reach a quarter of the base run's; a merge writes one run and drops the inputs.
 An entry removed after an open snapshot is kept, marked with its removal revision, in the delta and in every run a flush or merge writes from it, while any open snapshot predates that revision; current reads skip it and snapshot reads before its removal see it.
 
-## Write maintenance
+## Planned write maintenance
 
 Every path that publishes a chunk state does the maintenance under the chunk's exclusive lock, before the write completes its producer bound, next to the coordinate index publication: SET BLOCK, DELETE BLOCK, SET CHUNK, conditional writes, transaction COMMIT, expiry and the area writes of #145.
 A table without indexes checks one empty list per published chunk and does nothing else.
-A chunk entering the delta copies its entry set from the old state, at a cost of one key per present block of the chunk and the index.
-After that a write changes only the entries of the blocks it changed: each path already knows them (a block, a projection, the transaction's block deltas, or the whole chunk for SET CHUNK).
-Each changed block costs, per index, the old and new key encodings and two ordered-map updates under the index's mutex, sharded by key hash into 16 parts.
-Read-your-writes holds because a write's new entries are in the delta before the write is acknowledged; a removed entry may linger as a candidate, which the check discards.
-The delta is bounded by `index_delta_bytes`, 64 MiB per table by default; above it the maintenance pool flushes it to a run, and above twice that writers wait for the flush as they wait for checkpoints.
+The component's `Replace` operation stores the complete entry set for a chunk in the delta. Current reads through the component use the delta before older runs. The caller supplies replacements and initiates flushing.
 
 ## Durability
 
@@ -68,9 +64,7 @@ Generation allocation advances past the manifest and surviving runs, and writer 
 Runs and manifests are written in every durability mode; they are a cache of chunk state and never carry a write that its chunk lost.
 A run may cover a chunk state that the chunk's WAL later loses in relaxed mode; recovery then finds a different revision for that chunk and rebuilds its entries.
 Within one epoch and clock a revision is never reissued, because the store clock reserves ranges durably before issuing them, so an equal revision means the same chunk state.
-A new epoch (RESTORE TABLE or a fork) or a rebuilt clock breaks that, so each of them rebuilds the index: a manifest whose epoch differs from the table's is treated as missing, and `chunkdb_admin rebuild-version-clock` removes the index manifests of every table whose clock it rebuilds.
-SWAP TABLES moves each table with its epoch and its index directory, so its indexes stay valid.
-FLUSH WAL does not flush indexes; the next open repairs what the runs miss.
+The component rebuilds when a manifest's epoch differs from the supplied table epoch. The proposed table integration must account for a restore or clock rebuild invalidating the revision comparison.
 
 ## Recovery
 
@@ -109,17 +103,12 @@ No index change is ever a group member, so a group's record and its durability d
 
 ## Backup, restore and verify
 
-BACKUP copies index definitions with the table manifest but not index runs; a restored table builds its indexes at open.
-The component's verifier checks each run's checksums and order and compares current entries against the supplied chunk state.
-`chunkdb_verify` does not invoke the component yet.
+The table manifest and BACKUP have no secondary-index definitions. Copying definitions and rebuilding from restored chunk state are part of the proposed integration.
+The component's verifier checks each run's checksums and order and compares current entries against the supplied chunk state. It is exercised directly by component tests.
 The crash tests interrupt run publication, manifest publication, merge and rebuild and compare recovered entries with entries derived from a test chunk source.
 The layer tests exercise retention and pruning across a supplied snapshot revision.
 End-to-end coverage for table recovery, backup and restore, and indexed queries belongs to the planned table integration.
 
 ## Limits
 
-Indexes per table: 16.
-Key: 256 bytes before encoding.
-Delta: `index_delta_bytes`, default 67108864, per table.
-Runs per index: 8 before a merge.
-GET BLOCKS: LIMIT up to 1024 rows, and the reply within `--max-area-response-bytes`.
+The component caps keys at 256 bytes before encoding and merges around its eight-run bound. The proposed table and query limits are 16 indexes per table and 1024 rows per indexed GET BLOCKS page, subject to `--max-area-response-bytes`.

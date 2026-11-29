@@ -6,6 +6,8 @@
 #include <ios>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <utility>
@@ -441,16 +443,19 @@ void PassWaitsForFailedBoundarySync() {
         const auto records = TablePath(directory.path()) / kFeedSlotsFileName;
         const auto before = LoadFile(records);
         SetBlocks(*table, {{0, 0}}, 1U);
-        auto lease = table->Acquire();
-        auto& store = lease->store();
         SyncPause pause(FeedSlotTestHook::Point::kBeforeSync);
         if (slot_pass) FeedSlotTestAccess::SetHook(*table, &pause);
-        else store.ArmBarrierBeforeDrainPauseForTests();
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        if (!slot_pass) store.ArmBarrierBeforeDrainPauseForTests();
         auto pass = std::async(std::launch::async, [&] {
-            return txn_test::Throws([&] {
+            try {
                 if (slot_pass) FeedSlotTestAccess::Sync(*table);
                 else store.WalBarrier();
-            });
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).starts_with("store is fail-closed");
+            }
+            return false;
         });
         if (slot_pass) (void)pause.Wait();
         else assert(store.WaitForBarrierBeforeDrainForTests());
@@ -461,17 +466,25 @@ void PassWaitsForFailedBoundarySync() {
             const auto state = store.ReadChunkState(0, 0);
             auto payload = state.payload;
             payload[0] ^= 1U;
-            return txn_test::Throws([&] {
+            try {
                 (void)store.CasChunkStateBytes(0, 0, state.version, payload, state.presence_bitmap);
-            });
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).starts_with("the write was not applied: a WAL boundary sync failed:");
+            }
+            return false;
         });
         assert(store.WaitForWalBoundarySyncPauseForTests());
         if (slot_pass) pause.Release();
         else store.ResumeBarrierBeforeDrainForTests();
         const bool waited = store.WaitForWalBoundarySyncWaiterForTests();
         store.ResumeWalBoundarySyncForTests();
-        assert(waited && boundary.get() && pass.get());
-        FeedSlotTestAccess::SetHook(*table, nullptr);
+        const bool boundary_rejected = boundary.get();
+        const bool pass_rejected = pass.get();
+        // Clearing the hook drains leases under exclusive table admission.
+        lease.reset();
+        if (slot_pass) FeedSlotTestAccess::SetHook(*table, nullptr);
+        assert(waited && boundary_rejected && pass_rejected);
+        assert(catalog.Fence("default").has_value());
         assert(LoadFile(records) == before);
         assert(table->ListFeedSlots().front().durable_watermark == start.revision);
     }
@@ -766,7 +779,6 @@ void SlotRecordsStartupAndTemporaryCleanup() {
     assert(txn_test::Throws([&] { TableCatalog catalog(config); }));
 }
 
-#if defined(__APPLE__)
 void SyncFailureFreezesFrontier() {
     ScopedTempDir directory("chunkdb-feed-slots-sync-failure");
     TableCatalog catalog(Configuration(directory.path()));
@@ -784,7 +796,6 @@ void SyncFailureFreezesFrontier() {
     { auto lease = table->Acquire();
       assert(txn_test::Throws([&] { lease->store().SetBlockBits(0, 0, Bits(2U)); })); }
 }
-#endif
 }  // namespace
 
 int main() {
@@ -802,7 +813,5 @@ int main() {
     LimitLossKeepsFastSlotAndSurvivesRestart();
     SlotRecordSyncFailureFreezesFrontier();
     SlotRecordsStartupAndTemporaryCleanup();
-#if defined(__APPLE__)
     SyncFailureFreezesFrontier();
-#endif
 }

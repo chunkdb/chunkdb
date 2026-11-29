@@ -568,7 +568,9 @@ void UnparseableRecordNeedsEveryTable() {
     const auto refused = e.engine->Execute(owner, "MIGRATE 'hidden' ALTER TABLE own ADD COLUMN flag u8 NULL");
     Error(refused, "PERMISSION_DENIED");
     assert(refused.find("own_text") == std::string::npos);
-    assert(e.Run("SHOW MIGRATIONS").find("own_text") != std::string::npos);
+    const auto admin_listing = e.Run("SHOW MIGRATIONS");
+    assert(admin_listing.starts_with("*2\r\n") && admin_listing.find("own_text") != std::string::npos);
+    assert(admin_listing.ends_with("$7\r\noutcome\r\n$7\r\napplied\r\n$5\r\nsteps\r\n_\r\n"));
     Error(e.Run("MIGRATE 'hidden' ALTER TABLE own ADD COLUMN flag u8 NULL"), "MIGRATION_MISMATCH");
 }
 
@@ -598,11 +600,13 @@ struct Pause : MigrationTestHook {
     bool prepared = false, release = false;
     Point pause_at = Point::kPrepared;
     std::size_t arrivals = 0U, user_entries = 0U, table_entries = 0U;
+    bool listing = false;
     void Run(Point point, std::string_view) override {
         std::unique_lock lock(mutex);
         if (point == Point::kBeforeAdmission) { ++arrivals; cv.notify_all(); }
         if (point == Point::kBeforeUserUpdate) { ++user_entries; cv.notify_all(); }
         if (point == Point::kBeforeTableExclusive) { ++table_entries; cv.notify_all(); }
+        if (point == Point::kBeforeListingAdmission) { listing = true; cv.notify_all(); }
         if (point == pause_at && !prepared) {
             prepared = true; cv.notify_all(); cv.wait(lock, [&] { return release; });
         }
@@ -612,8 +616,37 @@ struct Pause : MigrationTestHook {
     void WaitAdmission() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return arrivals >= 1U; }); }
     void WaitUser() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return user_entries >= 1U; }); }
     void WaitTableSecond() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return table_entries >= 2U; }); }
+    void WaitListing() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return listing; }); }
     void Release() { std::lock_guard lock(mutex); release = true; cv.notify_all(); }
 };
+
+void ListingUsesRightsAtLedgerAdmission() {
+    test::ScopedTempDir dir("chunkdb-migrations-listing-admission");
+    Engine e(dir.path(), true);
+    Reply(e.Run(kCreate), "+OK\r\n");
+    const auto verifier = scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations);
+    e.users->Create("limited", verifier, true);
+    e.users->Grant("limited", "realm", Right::kAdmin);
+    SessionState limited;
+    assert(test::LoginOnEngine(*e.engine, limited, "limited", "pw").front() == '%');
+
+    Pause pause;
+    e.catalog->SetMigrationTestHook(&pause);
+    auto migration = std::async(std::launch::async, [&] {
+        return e.Run("MIGRATE 'revoke_admin' ALTER TABLE realm ADD COLUMN a u8 NULL; REVOKE ADMIN ON realm FROM limited");
+    });
+    pause.WaitPrepared();
+    auto listed = std::async(std::launch::async, [&] { return e.engine->Execute(limited, "SHOW MIGRATIONS"); });
+    pause.WaitListing();
+    // The listing reached catalog admission while the revocation was still unpublished.
+    pause.Release();
+    Reply(migration.get(), "+applied\r\n");
+    Reply(listed.get(), "*0\r\n");
+    e.catalog->SetMigrationTestHook(nullptr);
+    const auto user = e.users->Find("limited");
+    assert(user && user->manages_users && RightOn(*user, "realm") == Right::kWrite);
+    assert(e.Run("SHOW MIGRATIONS").starts_with("*1\r\n%6\r\n"));
+}
 
 void ConcurrentNameAndDdl() {
     test::ScopedTempDir dir("chunkdb-migrations-concurrent");
@@ -686,8 +719,8 @@ void UserAndSlotFencing() {
     }
 }
 
-void OrdinaryDropGrantFencing() {
-    test::ScopedTempDir dir("chunkdb-migrations-normal-drop");
+void OrdinaryMoveGrantFencing(bool rename, bool unit) {
+    test::ScopedTempDir dir("chunkdb-migrations-normal-move");
     Engine e(dir.path(), true);
     Reply(e.Run(kCreate), "+OK\r\n");
     e.users->Create("limited", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
@@ -695,18 +728,30 @@ void OrdinaryDropGrantFencing() {
     SessionState second;
     assert(test::LoginOnEngine(*e.engine, second, "admin", "admin-password").front() == '%');
     Pause pause;
-    pause.pause_at = MigrationTestHook::Point::kBeforeUserUpdate;
+    // DROP and RENAME publish their journal directly. The catalog's kPrepared
+    // hook pauses the move with the journal durable and both locks held.
     e.catalog->SetMigrationTestHook(&pause);
-    e.users->SetMigrationTestHook(&pause);
-    auto drop = std::async(std::launch::async, [&] { return e.Run("DROP TABLE realm"); });
+    auto move = std::async(std::launch::async, [&] {
+        return e.Run(rename ? "ALTER TABLE realm RENAME TO renamed" : "DROP TABLE realm");
+    });
     pause.WaitPrepared();
-    auto grant = std::async(std::launch::async, [&] { return e.engine->Execute(second, "MIGRATE 'grant' GRANT WRITE ON realm TO limited"); });
+    const auto pending = ReadMigrationJournal(dir.path());
+    assert(pending && pending->catalog_operation && pending->table == "realm");
+    assert(pending->directory_action == (rename ? MigrationDirectoryAction::kRename : MigrationDirectoryAction::kDrop));
+    assert(e.users->Find("limited")->grants.at("realm") == Right::kRead);
+    std::string statement = "MIGRATE 'grant' GRANT WRITE ON realm TO limited";
+    if (unit) statement += "; GRANT READ ON realm TO admin";
+    auto grant = std::async(std::launch::async, [&] { return e.engine->Execute(second, statement); });
     pause.WaitAdmission();
-    assert(grant.wait_for(30ms) == std::future_status::timeout);
     pause.Release();
-    Reply(drop.get(), "+OK\r\n"); Reply(grant.get(), "+applied\r\n");
-    e.users->SetMigrationTestHook(nullptr); e.catalog->SetMigrationTestHook(nullptr);
-    assert(e.users->Find("limited")->grants.at("realm") == Right::kWrite);
+    Reply(move.get(), "+OK\r\n");
+    Reply(grant.get(), "+applied\r\n");
+    e.catalog->SetMigrationTestHook(nullptr);
+    const auto grants = e.users->Find("limited")->grants;
+    assert(grants.at("realm") == Right::kWrite && !e.catalog->Find("realm"));
+    if (rename) assert(e.catalog->Find("renamed") && grants.at("renamed") == Right::kRead);
+    if (unit) assert(e.users->Find("admin")->grants.at("realm") == Right::kRead);
+    assert(e.catalog->Migrations().size() == 1U && !ReadMigrationJournal(dir.path()));
 }
 
 // A watch rechecks READ from the published rights view: a migration holding
@@ -843,6 +888,7 @@ void UnboundMetadataRefused() {
 
 void FailedDecisionAndRecovery() {
     test::ScopedTempDir dir("chunkdb-migrations-failure");
+    const std::string unit = "MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL; CREATE SLOT 'after' ON realm COLUMNS (extra)";
     {
         Engine e(dir.path(), true);
         Reply(e.Run(kCreate), "+OK\r\n");
@@ -851,7 +897,7 @@ void FailedDecisionAndRecovery() {
         pause.pause_at = MigrationTestHook::Point::kAfterDecision;
         e.catalog->SetMigrationTestHook(&pause);
         txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
-        auto migration = std::async(std::launch::async, [&] { return e.Run("MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL"); });
+        auto migration = std::async(std::launch::async, [&] { return e.Run(unit); });
         pause.WaitPrepared();
         auto blocked = std::async(std::launch::async, [&] { try { (void)table->Acquire(); } catch (const std::runtime_error&) { return true; } return false; });
         assert(blocked.wait_for(30ms) == std::future_status::timeout);
@@ -869,8 +915,12 @@ void FailedDecisionAndRecovery() {
     }
     Engine e(dir.path(), true);
     assert(!ReadMigrationJournal(dir.path()));
-    assert(e.catalog->Find("realm")->Info().schema.version == 2U);
-    Reply(e.Run("MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+skipped\r\n");
+    const auto table = e.catalog->Find("realm");
+    assert(table->Info().schema.version == 2U && table->ListFeedSlots().size() == 1U);
+    const auto listed = e.Run("SHOW MIGRATIONS");
+    assert(listed.starts_with("*1\r\n%6\r\n") && listed.find("$5\r\nsteps\r\n*2\r\n") != std::string::npos);
+    Reply(e.Run(unit), "+skipped\r\n");
+    Reply(e.Run("SHOW MIGRATIONS"), listed);
 }
 
 class LeaseDrainHook final : public MigrationTestHook {
@@ -1160,7 +1210,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-records") { LedgerLimit(false); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-bytes") { LedgerLimit(true); return 0; }
     ConditionalDdl(); ConditionalColumnsRefusePoisonedStore(); ConditionalJournalValidationAndRecovery();
-    UsersProgressDuringDropLeaseDrain(); GrammarAndRecords(); NarrowingAndSlots(); SlotOwnersInMigrations(); NarrowingScanOutsideCatalogAdmission(); NarrowingRefusalLeavesNoTrace(); NarrowingEndFailureFences(); RightsAndDrop(); RecordedNamesFollowRights(); UnparseableRecordNeedsEveryTable(); ListingWithoutAdminSkipsLedger(); ConcurrentNameAndDdl(); UserAndSlotFencing(); OrdinaryDropGrantFencing(); RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
-    UnitRejectsMissingJournalParticipants(); ConditionalUnitUsesConcurrentCreate(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget();
+    UsersProgressDuringDropLeaseDrain(); GrammarAndRecords(); NarrowingAndSlots(); SlotOwnersInMigrations(); NarrowingScanOutsideCatalogAdmission(); NarrowingRefusalLeavesNoTrace(); NarrowingEndFailureFences(); RightsAndDrop(); RecordedNamesFollowRights(); UnparseableRecordNeedsEveryTable(); ListingWithoutAdminSkipsLedger(); ConcurrentNameAndDdl(); UserAndSlotFencing();
+    RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
+    ListingUsesRightsAtLedgerAdmission(); UnitRejectsMissingJournalParticipants(); ConditionalUnitUsesConcurrentCreate(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget();
     LedgerLimit(false); LedgerLimit(true);
+    OrdinaryMoveGrantFencing(false, false); OrdinaryMoveGrantFencing(false, true); OrdinaryMoveGrantFencing(true, true);
 }

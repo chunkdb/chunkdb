@@ -22,6 +22,7 @@
 #endif
 
 #include "chunkdb/engine.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "change_feed.hpp"
 #include "chunk_store_internal.hpp"
@@ -413,6 +414,12 @@ void ConditionalWalRepairIsDefinite() {
     const auto version = original_write.substr(1U, original_write.size() - 3U);
     const auto original_chunk = f.Run("GET CHUNK 0 0 FROM t");
     Expect(original_chunk, "$");
+    const auto intent = [&] {
+        const auto lease = f.catalog->Require("t")->Acquire();
+        const auto& store = lease->store();
+        const auto wal = ChunkWalPath(store.data_dir(), store.geometry(), store.geometry().BlockToChunk(0, 0));
+        return ConditionalIntentPathForWal(store.data_dir(), wal);
+    }();
     {
         constexpr const char* repair_failpoint = "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE";
         txn_test::ScopedEnv append("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
@@ -421,6 +428,7 @@ void ConditionalWalRepairIsDefinite() {
         const char* remaining = std::getenv(repair_failpoint);
         assert(remaining == nullptr || remaining[0] == '\0');
     }
+    assert(!std::filesystem::exists(intent));
     assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
     assert(f.Run("RECOVER TABLE t") == "+OK\r\n");
     assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);

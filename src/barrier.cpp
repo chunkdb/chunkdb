@@ -16,10 +16,10 @@
 #include <vector>
 
 #include "checkpoint.hpp"
-#include "durability_io.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/logging.hpp"
+#include "durability_io.hpp"
 #include "store_manifest.hpp"
 #include "wal_writer.hpp"
 
@@ -67,7 +67,9 @@ void SyncEach(const std::vector<std::filesystem::path>& paths, const Sync& sync)
         }
         failed.store(true, std::memory_order_release);
     };
+    auto* const sync_state = ScopedDurabilitySync::Current();
     const auto work = [&]() noexcept {
+        const ScopedDurabilitySync sync_scope(sync_state);
         while (!failed.load(std::memory_order_acquire)) {
             const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
             if (index >= paths.size()) {
@@ -106,17 +108,16 @@ void SyncEach(const std::vector<std::filesystem::path>& paths, const Sync& sync)
 // checkpoint deleted the WAL) is skipped; durability of the removal is
 // covered by syncing the parent directory.
 void SyncFilesIfPresent(const std::vector<std::filesystem::path>& files) {
-    // Deterministic fault hook: fail one file sync, possibly on another
-    // thread, so a test can prove the failure still reaches the caller. It
-    // is read here, once, so the sync threads never touch the environment.
+#ifdef CHUNKDB_FAILPOINTS
+    // Read the environment once, on the barrier thread.
     std::atomic<bool> inject_failure{
         ConsumeFailpointEnv("CHUNKDB_FAILPOINT_BARRIER_FILE_SYNC_FAIL_ONCE")};
     SyncEach(files, [&inject_failure](const std::filesystem::path& path) {
-        if (inject_failure.exchange(false, std::memory_order_relaxed)) {
-            throw std::runtime_error("injected barrier file sync failure: " + path.string());
-        }
-        (void)SyncFilePathIfPresent(path);
+        (void)SyncFilePathIfPresent(path, inject_failure.exchange(false, std::memory_order_relaxed));
     });
+#else
+    SyncEach(files, [](const std::filesystem::path& path) { (void)SyncFilePathIfPresent(path); });
+#endif
 }
 
 void SyncDirIfPresent(const std::filesystem::path& path) {
@@ -911,8 +912,8 @@ void ChunkStore::WalBarrier() {
     // artifacts out of the set to sync them itself, holding only the chunk.
     // Until its syncs end they are in flight, and the drain includes them, so
     // this barrier syncs them as well and never relies on a sync it does not
-    // wait for; a boundary that ended before the drain made them durable or
-    // put them back.
+    // wait for; a boundary that ended before the drain made them durable,
+    // put them back before any sync failure, or fenced the store.
     // Appends after the drain only add bytes behind the ones this barrier
     // must make durable, and a sync covers them whenever it runs. Setting the
     // floor before the syncs succeed only makes later checkpoints stricter.
@@ -972,6 +973,7 @@ void ChunkStore::WalBarrier() {
     }
 
     try {
+        const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
         // Deterministic fault hook for barrier durability tests: fail after the
         // bookkeeping has been drained so the retry-retention path is exercised
         // without needing a real filesystem fault.
@@ -986,9 +988,8 @@ void ChunkStore::WalBarrier() {
         if (drained.overflow) stats_wal_barrier_full_syncs_.fetch_add(1, std::memory_order_relaxed);
     } catch (const SyncFailedError& error) {
         fail_sync(error, &drained);
-    } catch (...) {
-        // Restore the drained bookkeeping so a retried barrier still covers
-        // the artifacts this one failed to sync.
+    } catch (const std::exception&) {
+        // Preserve the drained work for a retry if the table is still healthy.
         RestoreUnsynced(std::move(drained));
         throw;
     }

@@ -4,6 +4,7 @@
 #include <exception>
 #include <filesystem>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "statement_control.hpp"
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
@@ -649,6 +651,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         if (changes.empty()) throw std::logic_error("a transaction's message has no written chunk");
     }
 
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     if (replicated != nullptr) ReserveReplicatedRevision(replicated->revision);
 
     // Each WAL's size becomes a durable boundary the transaction can go back
@@ -808,22 +811,14 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             if (!replaced) {
                 throw;
             }
-            // The commit form is visible: never go back from here. Complete
-            // the directory sync it is missing.
+            // The visible commit form may survive a crash. Keep it for
+            // recovery without confirming it with a second directory sync.
+            ScopedDurabilitySync::Fail();
+            commit_durable = false;
             try {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE")) {
-                    throw std::runtime_error("injected transaction commit-intent completion sync failure");
-                }
-                SyncDirectoryPath(intent_dir);
-            } catch (...) {
-                // Nothing here may throw into the rollback below: the commit
-                // form is visible.
-                commit_durable = false;
-                try {
-                    commit_sync_error = CurrentExceptionMessage();
-                } catch (...) {
-                    commit_sync_error.clear();
-                }
+                commit_sync_error = CurrentExceptionMessage();
+            } catch (const std::bad_alloc&) {
+                commit_sync_error.clear();
             }
         }
     } catch (...) {
@@ -831,6 +826,14 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         // Nothing is committed: the WALs go back to their boundaries, then
         // the intent goes. While the intent stays, the next start truncates
         // every WAL it lists, so none of them may take another write.
+        if (durability_poisoned_.load(std::memory_order_acquire)) {
+            // The durable rollback intent still owns these boundaries.
+            // Keep the generation open and let recovery neutralize the WALs.
+            for (const auto& change : changes) change.target->chunk->wal_repair_failed = true;
+            throw std::runtime_error(
+                "the transaction was not applied: " + error +
+                "; the store is fail-closed until RECOVER TABLE or a restart");
+        }
         std::string repair_error;
         for (auto& change : changes) {
             if (!change.append_started) {
@@ -897,6 +900,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
 
     // Memory takes the new states; the replaced ones go to the history (into
     // nodes made before the intent) for older snapshots. Moves only.
+    CoordinateStatsDelta stats_delta;
     for (auto& change : changes) {
         auto& chunk = *change.target->chunk;
         ChunkState previous{
@@ -915,8 +919,9 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         chunk.version = version;
         chunk.written = true;
         chunk.commit_time_ms = commit_time_ms;
-        chunk.present_blocks = PresentBlockCount(chunk.presence_bitmap);
-        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()), version);
+        const auto before_count = std::exchange(chunk.present_blocks, PresentBlockCount(chunk.presence_bitmap));
+        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()),
+            version, before_count, chunk.present_blocks, &stats_delta);
         chunk.pending_updates += 1;
         chunk.wal_bytes += change.bytes.size();
         if (keep_states) {
@@ -924,6 +929,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             txn_history_->Publish(change.keep.node);
         }
     }
+    coordinate_index_->PublishStatsDelta(stats_delta);
     if (!commit_durable) {
         // A writer waiting on one of these chunks may have passed the table
         // check. Recovery may still cut its WAL back to the rollback intent.

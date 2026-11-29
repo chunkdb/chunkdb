@@ -14,6 +14,7 @@
 #include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "chunkdb/bit_codec.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
@@ -74,6 +75,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // WAL can be gone after a power loss, leaving an intent that cannot be
     // applied. A relaxed write, or a process that crashed, may also have
     // left the image this frame's value records apply over without a sync.
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false);
 
     // Reserve the version token before anything about this mutation can become
@@ -100,6 +102,10 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     const auto saved_pending_updates = chunk->pending_updates;
     const auto saved_wal_bytes = chunk->wal_bytes;
     const auto saved_pending_wal_flush_updates = chunk->pending_wal_flush_updates;
+    const WriteOutcomeUnknownError unknown_outcome(
+        "the conditional write may or may not be applied: its commit record could not be made durable"
+        "; the store is fail-closed until RECOVER TABLE or a restart",
+        WriteOutcomeUnknownError::Stage::kConditionalCommitSync);
     SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);
     std::filesystem::path rollback_intent_path;
     try {
@@ -153,7 +159,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // One mutation, whatever its record count.
         chunk->pending_wal_flush_updates += 1;
         if (sync_required || chunk->pending_wal_flush_updates >= wal_group_commit_updates_) {
-            FlushWalBatch(chunk_coord, chunk, sync_required);
+            FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kConditional);
         }
 
         chunk->pending_updates += 1;
@@ -190,6 +196,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         chunk->wal_bytes = saved_wal_bytes;
         chunk->pending_wal_flush_updates = saved_pending_wal_flush_updates;
         try {
+            ThrowIfDurabilityPoisoned();
             // Synced in every mode before the intent goes: once it is gone,
             // nothing else would cut the rejected frame off after a crash.
             TruncateWalTail(chunk_coord, chunk, committed_wal_size, /*force_sync=*/true);
@@ -229,24 +236,27 @@ bool ChunkStore::ApplyFullChunkStateLocked(
                 // log line is missing.
             }
         }
-        snapshot_write.Finish();
         if (const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error);
             outcome != nullptr && outcome->stage() == "wal_append_repair") {
             // Local repair removed the tail, or the durable rollback intent
             // still owns it. Either way recovery cannot apply this write.
+            chunk->wal_repair_failed = true;
+            PoisonDurability(std::string());
+            snapshot_write.Finish();
             throw std::runtime_error(
                 "the conditional write was rejected after WAL append repair failed; "
                 "reopen the store with RECOVER TABLE or a restart");
         }
+        snapshot_write.Finish();
         throw;
     }
 
     chunk->version = reserved_version;
     chunk->written = true;
     chunk->commit_time_ms = commit_time_ms;
-    chunk->present_blocks = PresentBlockCount(chunk->presence_bitmap);
+    const auto before_count = std::exchange(chunk->present_blocks, PresentBlockCount(chunk->presence_bitmap));
     keep.coordinate.Publish(chunk->present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk->chunk_columns.get()),
-        reserved_version);
+        reserved_version, before_count, chunk->present_blocks);
     // Still under the chunk's lock, so no read sees the new state without
     // the kept one. No rollback needs the replaced state any more: it is
     // freed before the checkpoint serializes the new one.
@@ -258,6 +268,9 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     std::vector<std::uint8_t>().swap(previous_payload);
     std::vector<std::uint8_t>().swap(previous_presence);
     feed.Commit();
+    if (!commit_record_durable) {
+        throw unknown_outcome;
+    }
     // Past the commit point a failed warning must not turn the committed
     // mutation into a command error. Called inside a handler: names the
     // exception being handled.
@@ -279,44 +292,11 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     try {
         ClearCommittedConditionalIntent(rollback_intent_path);
     } catch (...) {
-        if (!commit_record_durable) {
-            // The CKRC replace was visible but its first directory sync did
-            // not complete. A successful sync now makes either the retained
-            // CKRC or its already-visible unlink durable; both recover as
-            // committed. Never enter the rollback path after CKRC is visible.
-            try {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CONDITIONAL_COMMIT_RETRY_SYNC_FAIL_ONCE")) {
-                    throw std::runtime_error("injected commit intent retry sync failure");
-                }
-                SyncDirectoryPath(rollback_intent_path.parent_path());
-                commit_record_durable = true;
-            } catch (const std::exception& completion_error) {
-                chunk->wal_repair_failed = true;
-                durability_poisoned_.store(true, std::memory_order_release);
-                const std::string reason =
-                    "visible commit intent could not be made durable after "
-                    "cleanup failure on chunk (" +
-                    std::to_string(chunk_coord.x) + "," +
-                    std::to_string(chunk_coord.y) + "): " +
-                    completion_error.what();
-                PoisonDurability(reason);
-                // Past the commit point: the write is applied in memory and
-                // a restart may keep it or not, so the error must not read
-                // as "not applied".
-                throw WriteOutcomeUnknownError(
-                    "the conditional write on chunk (" + std::to_string(chunk_coord.x) + "," +
-                    std::to_string(chunk_coord.y) +
-                    ") may or may not be applied: its commit record could not be made durable (" +
-                    completion_error.what() + "); the store is fail-closed until RECOVER TABLE or a restart",
-                    WriteOutcomeUnknownError::Stage::kConditionalCommitSync);
-            }
-        }
         // The mutation is committed. CKRC is safe if retained: startup removes
         // it without truncating any WAL bytes. If the unlink survives, normal
         // replay reaches the same committed state.
         log_committed("conditional mutation committed but intent cleanup was incomplete");
     }
-    (void)commit_record_durable;
 
     try {
         MaybeCheckpointChunk(chunk_coord, chunk);
