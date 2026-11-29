@@ -467,6 +467,8 @@ Each partition's `peer` and `last_ack_ms` describe its current watch and are nul
 The slot's `acked` is the lowest partition position.
 See [SHOW SLOTS](reference/FEED.md#returns) and its [notes](reference/FEED.md#notes) for when `peer`, `last_ack_ms` and `filters.areas` are null.
 CREATE SLOT persists its channel filter. WATCH SLOT inherits an omitted CHANNEL clause and requires an explicitly supplied set to equal the stored set, ignoring order and repeats.
+Standalone CREATE SLOT and DROP SLOT accept `IF EPOCH 'epoch'` after the table name. The quoted epoch has 32 hexadecimal digits.
+A different epoch returns INVALID_ARGUMENT before any slot change, including with IF EXISTS or IF NOT EXISTS. The check and slot operation address the same table object.
 CHUNKS pushes use `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`.
 A CHUNKS push of a commit that published a message appends `messages` after `txn`.
 Each chunk is `[cx,cy,version,form_or_null]` or `[cx,cy,cz,version,form_or_null]`; a null form represents deletion.

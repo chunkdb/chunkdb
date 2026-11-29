@@ -1,13 +1,15 @@
 # Protocol benchmark
 
 `chunkdb_server_bench --help` lists workload, connection and reporting options.
-Default workloads and JSON fields stay unchanged when these additions are unused.
+Spawned-server reports include `chunk_lock_mode`, a boolean `failpoints` for compiled-in test failure injection, and `commit_time_mode` (`wall-clock` or `constant`). For an external server, the two modes are `"unknown"` and `failpoints` is `null`.
+`--password-file` reads a password from the first line, accepting LF or CRLF endings and requiring a nonempty value.
 
 - With `--server-mode spawn`, `--chunk-blocks N` (1–1024, default 16) sets both chunk dimensions of `default`, and `--block-bits M` (1–65535, default 16) sets the width of its single `bits(M)` column.
 - The fixed chunk payload, `ceil(N * N * M / 8)` bytes, must fit in 64 MiB.
 - In spawn mode, a `SET BLOCK` write uses a packed binary parameter when the inline bits literal would exceed the request-line limit.
 - `--with none|version|schema|both` defaults to `none`; GET BLOCK gets selected metadata, GET AREA gets schema metadata with `schema` or `both`, and GET CHUNK stays unchanged.
-- `--watch <table>[:N][:slots]` starts N subscriptions (default 1) after each untimed grid fill and consumes pushes through UNWATCH completion; with `slots`, each owns a durable slot with the watch mode's filters, acknowledges what it reads, counts its initial schema push in `watch_other`, and drops the slot afterwards.
+- `--watch <table>[:N][:slots]` starts N subscriptions (default 1) after each untimed grid fill and consumes pushes through UNWATCH completion. With `slots`, each subscription creates a uniquely named durable slot, acknowledges what it reads, and counts its initial schema push in `watch_other`. A fresh connection drops the slots after the watchers close.
+- Slot watches use `IF EPOCH` for creation and cleanup. External servers must support the clause. If creation is unconfirmed or the table identity cannot be verified during cleanup, the benchmark fails and reports the table, epoch, and slot.
 - `--watch-mode ordinary|progress|filtered|chunks` defaults to `ordinary`; other modes require `--watch default`.
 - `ordinary` delivers mutations, `progress` excludes workload positions with AREA -1 -1 TO -1 -1, `filtered` selects chunk 0,0 and column bits with NO BEFORE, and `chunks` delivers whole chunk forms.
 - `--watch-delivery strict|measure` defaults to `strict`, where a resync or a drain longer than `--io-timeout-ms` fails the run; `measure` requires `--watch` and is meant for measuring many subscribers.
@@ -22,7 +24,7 @@ Default workloads and JSON fields stay unchanged when these additions are unused
 
 Ordinary throughput includes worker creation, connection and HELLO, but excludes fill, watch setup and final draining.
 Ordinary latency starts after sending a request and ends after validating its reply; takeover latency covers a whole ownership cycle.
-`watch_duration_s` starts after the accepted WATCH start and ends after UNWATCH completion, excluding setup; `watch_bytes` excludes negotiation/start replies and includes UNWATCH completion.
+`watch_duration_s` starts after WATCH acceptance and ends when the watch reader validates the UNWATCH reply. Slot cleanup follows the measured watch window. `watch_bytes` covers the same interval including the UNWATCH reply.
 
 Report-only results add `response_bytes`, `metadata_envelopes`, `watch_bytes`, `watch_changes`, `watch_progress`, `watch_chunks`, `watch_other` and `watch_duration_s`.
 `metadata_envelopes` counts wrapped reads, while watch event counters count fully consumed push frames; watch counters and `watch_bytes` add up all watches, and `watch_duration_s` is the longest watch's.
@@ -72,6 +74,18 @@ Use the same relaxed-mode settings and sample coordinates on both builds. In an 
 Time one ordinary `SET BLOCK` per sampled chunk that replaces the note with a 4096-byte value, and validate every reply. Each sampled write grows the encoded variable buffer. Run the same paired repetitions and report requests/s and p50/p99 alongside the fixed-column cases.
 
 After a rebase, that growth updates the buffer policy's byte bookkeeping and takes atomic references when allocating and when freeing a policy-backed buffer. The transaction account has already been released.
+
+## Local benchmarks
+
+`chunkdb_bench`, `chunkdb_large_world_bench` and `chunkdb_chunk_map_bench` create a private workspace under `--data-dir PATH`, which defaults to the system temporary directory. On POSIX the parent must be owned by the running user or root, and a parent writable by other users must have the sticky bit. Windows workspaces use a protected owner-only ACL.
+
+Each store directory is checked and cleaned independently. The outer workspace is removed only when empty, so a replaced run directory is preserved. Pass `--keep-data` to retain the workspace at the reported path. `chunkdb_bench` places the raw and typed stores inside that workspace.
+
+Large-world repeats close their stores before cleanup, after the measured work. In `sparse-writes`, `--close-store` includes the close time in the report.
+
+Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
+
+`chunkdb_compression_bench` accepts raw states up to 64 MiB and at most 8,388,608 iterations. The iteration limit bounds both latency sample buffers to 128 MiB together.
 
 ## Shared maintenance
 

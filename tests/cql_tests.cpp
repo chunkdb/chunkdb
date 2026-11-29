@@ -218,6 +218,7 @@ void TestConditionalObjects() {
     ExpectError("CREATE TABLE IF NOT UNKNOWN t (a u8) CHUNK 4 x 4", "expected EXISTS");
     ExpectError("DROP TABLE IF NOT EXISTS t", "expected EXISTS");
     ExpectError("CREATE SLOT 's' ON t IF NOT EXISTS", "expected the end of the statement");
+    ExpectError("DROP SLOT 's' ON t IF EXISTS", "expected the end of the statement");
     const auto migration = Get<cql::Migrate>("MIGRATE 'init' CREATE TABLE IF NOT EXISTS t (a u8) CHUNK 4 x 4");
     assert(std::get<cql::CreateTable>(migration.statement).if_not_exists);
     ExpectError("CREATE TABLE IF EXISTS t (a u8) CHUNK 4 x 4", "expected NOT, got 'EXISTS'");
@@ -1140,13 +1141,19 @@ void TestMigrationSteps() {
     ExpectError("MIGRATE 's' TRUNCATE TABLE t", "MIGRATE step 1 at column 13: unknown statement 'TRUNCATE'");
     ExpectError("MIGRATE 's' DROP TABLE t; TRUNCATE TABLE u", "MIGRATE step 2 at column 27: unknown statement 'TRUNCATE'");
     ExpectError("MIGRATE 's' DROP TABLE t; ALTER TABLE t RENAME TO u", "MIGRATE cannot rename a table");
+    ExpectError("MIGRATE 's' CREATE SLOT 's' ON t IF EPOCH '00000000000000000000000000000001'",
+        "MIGRATE does not take IF EPOCH");
+    ExpectError("MIGRATE 's' ALTER TABLE t ADD COLUMN a u8 NULL; "
+        "DROP SLOT 's' ON t IF EPOCH '00000000000000000000000000000001'", "MIGRATE does not take IF EPOCH");
     ExpectError("MIGRATE 's' DROP TABLE t DROP TABLE u; DROP TABLE v", "expected the end of the statement");
     // A `;` inside a quoted value or a CHECK condition belongs to its step.
     const auto quoted = Get<cql::Migrate>(
         "MIGRATE 'quoted' ALTER TABLE t ADD COLUMN s text(8) DEFAULT 'a;b'; ALTER TABLE t ADD CHECK (s <> 'x;y')");
     assert(quoted.then.size() == 1U);
     const auto& added = std::get<cql::AddColumn>(std::get<cql::AlterTable>(quoted.statement).change);
-    assert(added.column.default_value == cql::Literal(cql::Text{.value = "a;b"}));
+    const auto& default_value = added.column.default_value;
+    const auto* default_text = default_value ? std::get_if<cql::Text>(&*default_value) : nullptr;
+    assert(default_text != nullptr && default_text->value == "a;b");
     assert(std::get<cql::AddCheck>(std::get<cql::AlterTable>(quoted.then[0]).change).check.expression == "s <> 'x;y'");
     // `;` separates steps of MIGRATE only.
     ExpectError("DROP TABLE t; DROP TABLE u", "column 13: unexpected ';'");

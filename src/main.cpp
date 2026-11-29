@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -32,6 +31,7 @@
 #include "audit_log.hpp"
 #include "crypto.hpp"
 #include "scram.hpp"
+#include "secret_file.hpp"
 #include "user_registry.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/uri.hpp"
@@ -90,24 +90,6 @@ std::size_t ParseSize(const std::string& value, const char* field_name) {
         throw std::invalid_argument(std::string("invalid ") + field_name + ": " + value);
     }
     return static_cast<std::size_t>(parsed);
-}
-
-// The first line of a file holding a secret (a password), without its line
-// ending.
-std::string ReadSecretFile(const std::string& path, const char* what) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::invalid_argument(std::string("failed to open ") + what + " file: " + path);
-    }
-    std::string secret;
-    std::getline(input, secret);
-    if (!secret.empty() && secret.back() == '\r') {
-        secret.pop_back();
-    }
-    if (secret.empty()) {
-        throw std::invalid_argument(std::string(what) + " file is empty: " + path);
-    }
-    return secret;
 }
 
 bool IsLoopbackBindAddress(const std::string& host) {
@@ -487,7 +469,7 @@ int main(int argc, char** argv) {
             }
             std::optional<std::string> password;
             if (admin_password_file.has_value()) {
-                password = ReadSecretFile(*admin_password_file, "admin password");
+                password = chunkdb::ReadFirstLineSecret(*admin_password_file, "admin password");
             } else if (env_password != nullptr && env_password[0] != '\0') {
                 password = env_password;
             }

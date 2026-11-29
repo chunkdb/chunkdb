@@ -184,6 +184,10 @@ struct BenchmarkReport {
     // The chunk locks of the spawned server (this build); "unknown" against
     // an external one.
     std::string chunk_lock_mode = "unknown";
+    // Whether test failure injection is compiled into the spawned server.
+    std::optional<bool> failpoints = std::nullopt;
+    // The spawned server's commit-time mode; unknown against an external server.
+    std::string commit_time_mode = "unknown";
     std::string source_commit = "unknown";
     std::string source_state = "unknown";
     std::string benchmark_source_sha256;

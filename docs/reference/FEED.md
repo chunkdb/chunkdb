@@ -93,8 +93,8 @@ OK
 ## Syntax
 
 ```text
-CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n] [CHANNEL 'name' [, 'name' ...]]
-DROP SLOT [IF EXISTS] 'name' ON table
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n] [CHANNEL 'name' [, 'name' ...]]
+DROP SLOT [IF EXISTS] 'name' ON table [IF EPOCH 'epoch']
 SHOW SLOTS [ON table] [PREFIX 'name']
 WATCH table [SLOT 'name'] [PARTITION p [, p ...] | MEMBER 'worker'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER] [CHANNEL 'name' [, 'name' ...]]
 WATCH CATALOG [AFTER epoch revision]
@@ -130,6 +130,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
   Its owner needs READ; another user also needs ADMIN on `*`, with or without AFTER or TAKEOVER, for as long as the watch lasts.
 - `CHANNEL` accepts up to 64 quoted channel names of 1 to 63 bytes matching `[a-z_][a-z0-9_.]*`. A change qualifies when its commit publishes on any of these channels.
 - `MEMBER` joins a partitioned slot's group under a quoted worker name. It requires ACK TIMEOUT and disallows PARTITION, AFTER and TAKEOVER. See [Member groups](#member-groups).
+- `IF EPOCH`: require the named table to match the quoted 32-digit hexadecimal epoch from DESCRIBE or WATCH. Use it in standalone CREATE SLOT and DROP SLOT, including conditional no-ops.
 
 ## Returns
 
@@ -175,10 +176,11 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 | TIMEOUT reason=ack_timeout | At a clean frame boundary, the slot watch reports an expired ACK deadline before closing. | Resume from the last applied position. |
 | SLOT_BUSY | `reason=group_active` means a manual watch conflicts with a member group. `reason=member_busy` means the member name already has a watch or reservation. `reason=group_full` means no unreserved partition is available to a new member. | Release the conflicting watch or wait for its reservation to expire. |
 | INVALID_ARGUMENT reason=slot_generation | The ACK generation is missing or mismatches the member's watch, or an ACK for a manual watch includes a generation. | Use the generation supplied by the current member watch. |
+| INVALID_ARGUMENT | CREATE SLOT or DROP SLOT names a table with a different epoch from IF EPOCH. | Verify the intended table and its epoch before trying again. |
 
 ## Notes
 
-CREATE SLOT accepts an AREA list, COLUMNS, NO BEFORE, CHUNKS, OWNER, PARTITIONS, and CHANNEL once each, in any order after ON.
+CREATE SLOT accepts an AREA list, COLUMNS, NO BEFORE, CHUNKS, OWNER, PARTITIONS, and CHANNEL once each, in any order after the table name and optional IF EPOCH clause.
 WATCH table accepts its options once each in any order. COLUMNS on both statements accepts parentheses around its names. SHOW SLOTS accepts ON and PREFIX in either order.
 Under `--auth none`, CREATE SLOT without OWNER records no owner.
 A slot without a recorded owner takes the user of its first authenticated attachment, saved before the watch starts. Concurrent attachments use the saved owner when checking access.

@@ -115,6 +115,9 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                         {"source_commit", S(build)},
                         {"source_state", S("clean")},
                         {"build_type", S("Release")},
+                        {"chunk_lock_mode", S("shared-mutex")},
+                        {"failpoints", Value::Bool(false)},
+                        {"commit_time_mode", S("wall-clock")},
                         {"benchmark_source_sha256", S(Hex64('a'))},
                         {"chunk_width_blocks", I(3)},
                         {"chunk_height_blocks", I(3)},
@@ -244,7 +247,8 @@ bc::Hooks FakeHooks(MainResult& result, const Value& after_rate) {
 }
 
 // run_main of the earlier suite: a matching control, then the comparison.
-MainResult RunMain(const std::vector<std::string>& arguments, const Value& after_rate = I(100)) {
+MainResult RunMain(const std::vector<std::string>& arguments, const Value& after_rate = I(100),
+                   std::string_view constant_side = {}, bool matching_source = false) {
     const std::int64_t runs = std::stoll(Option(arguments, "--runs", "15"));
     std::vector<std::string> wanted;
     const std::string profiles = Option(arguments, "--profiles", "relaxed,fsync-wal");
@@ -277,7 +281,14 @@ MainResult RunMain(const std::vector<std::string>& arguments, const Value& after
     args.insert(args.end(), arguments.begin(), arguments.end());
     std::ostringstream out;
     std::ostringstream err;
-    result.status = bc::Main(args, FakeHooks(result, after_rate), out, err);
+    auto hooks = FakeHooks(result, after_rate);
+    hooks.run_once = [run = hooks.run_once, constant_side, matching_source](const bc::RunRequest& request) {
+        auto sample = run(request);
+        if (request.build_dir == constant_side) At(sample, "report").Set("commit_time_mode", S("constant"));
+        if (matching_source) At(sample, "report").Set("source_commit", S(std::string(40, 'a')));
+        return sample;
+    };
+    result.status = bc::Main(args, hooks, out, err);
     result.out = out.str();
     result.err = err.str();
     std::filesystem::remove_all(directory);
@@ -304,6 +315,12 @@ void TestMissingMetricsAndInvalidValuesAreRejected() {
     const std::vector<std::function<void(Value&)>> changes = {
         [](Value& r) { r.Set("io_timeout_ms", I(30000)); },
         [](Value& r) { r.Erase("benchmark_source_sha256"); },
+        [](Value& r) { r.Erase("chunk_lock_mode"); },
+        [](Value& r) { r.Set("chunk_lock_mode", S("unknown")); },
+        [](Value& r) { r.Erase("failpoints"); },
+        [](Value& r) { r.Set("failpoints", I(0)); },
+        [](Value& r) { r.Erase("commit_time_mode"); },
+        [](Value& r) { r.Set("commit_time_mode", S("unknown")); },
         [](Value& r) { r.Set("benchmark_source_sha256", S("wrong")); },
         [](Value& r) { Row(r, 0).Set("throughput_req_s", F(std::nan(""))); },
         [](Value& r) { Row(r, 0).Set("throughput_blocks_s", I(200)); },
@@ -370,18 +387,50 @@ void TestMedianRangePercentilesAndLoad() {
     assert(At(paired, "decision").AsString() == "regression criterion not met");
 }
 
-void TestGeometryBuildTypeAndBinaryMutationAreRejected() {
-    for (const auto& [field, value] : std::vector<std::pair<std::string, Value>>{{"chunk_width_blocks", I(4)},
-                                                                                 {"build_type", S("Debug")}}) {
+void TestBuildMismatchAndBinaryMutationAreRejected() {
+    for (const auto& [field, value] : std::vector<std::pair<std::string, Value>>{
+             {"chunk_width_blocks", I(4)}, {"build_type", S("Debug")},
+             {"chunk_lock_mode", S("serial-mutex")}, {"failpoints", Value::Bool(true)},
+             {"commit_time_mode", S("constant")}}) {
         Value after = Sample("after");
         At(after, "report").Set(field, value);
         const Value samples = Samples({Sample()}, {after});
-        assert(Contains(Throws([&] { (void)Summarize(samples); }).what(), "same geometry and build type"));
+        assert(Contains(Throws([&] { (void)Summarize(samples); }).what(), "same " + field));
+
+        Value changed = Sample("before", "relaxed", 100, 2, 64, 1338);
+        At(changed, "report").Set(field, value);
+        const Value drift = Samples({Sample(), changed}, {Sample("after"), Sample("after", "relaxed", 100, 2, 64, 1338)});
+        assert(Contains(Throws([&] { (void)Summarize(drift); }).what(), "changed between runs"));
     }
     Value changed = Sample();
     changed.Set("binary_sha256", S(Hex64('c')));
     const Value samples = Samples({Sample(), changed}, {Sample("after"), Sample("after")});
     assert(Contains(Throws([&] { (void)Summarize(samples); }).what(), "changed between runs"));
+}
+
+void TestCommitTimeExperimentRequiresOptInAndDirection() {
+    const auto ordinary = RunMain({"--runs", "1", "--profiles", "relaxed"}, I(100), "before");
+    assert(ordinary.status == 1 && Contains(ordinary.err, "same commit_time_mode"));
+
+    const std::vector<std::string> args = {"--runs", "1", "--profiles", "relaxed", "--commit-time-experiment"};
+    const auto experiment = RunMain(args, I(100), "before", true);
+    assert(experiment.status == 0 && Contains(experiment.out, "kind: commit-time-experiment"));
+    assert(Contains(experiment.out, "commit time constant") && Contains(experiment.out, "commit time wall-clock"));
+    const auto reversed = RunMain(args, I(100), "after", true);
+    assert(reversed.status == 1 && Contains(reversed.err, "requires constant before and wall-clock after"));
+    const auto same = RunMain(args, I(100), "", true);
+    assert(same.status == 1 && Contains(same.err, "requires constant before and wall-clock after"));
+
+    const auto changed = RunMain(args, I(100), "before");
+    assert(changed.status == 1 && Contains(changed.err, "matching clean source provenance"));
+
+    auto watched = args;
+    watched.insert(watched.end(), {"--watch", "default"});
+    const auto asymmetric = RunMain(watched, I(100), "before", true);
+    assert(asymmetric.status == 2 && Contains(asymmetric.err, "requires symmetric WATCH settings"));
+    assert(asymmetric.calls.empty());
+    watched[watched.size() - 2U] = "--watch-both";
+    assert(RunMain(watched, I(100), "before", true).status == 0);
 }
 
 void TestReportOnlyExitZeroAndRelaxedDropExitOne() {
@@ -873,7 +922,8 @@ int main() {
     TestMissingMetricsAndInvalidValuesAreRejected();
     TestSerializedDurationAndRateRoundingAreValid();
     TestMedianRangePercentilesAndLoad();
-    TestGeometryBuildTypeAndBinaryMutationAreRejected();
+    TestBuildMismatchAndBinaryMutationAreRejected();
+    TestCommitTimeExperimentRequiresOptInAndDirection();
     TestReportOnlyExitZeroAndRelaxedDropExitOne();
     TestDefaultFifteenAlternatingPairsAndWatch();
     TestSubscriberBudgetUsesMatchedWatchesAndControl();

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
-#include <fstream>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -12,11 +11,8 @@
 
 #include "chunkdb/logging.hpp"
 #include "scram.hpp"
+#include "secret_file.hpp"
 #include "server_socket.hpp"
-
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
 
 #ifdef CHUNKDB_WITH_OPENSSL
 #include <openssl/err.h>
@@ -65,21 +61,7 @@ struct Value {
 }  // namespace
 
 std::string ReadPasswordFile(const std::string& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot open the password file " + path);
-#ifndef _WIN32
-    struct stat status {};
-    if (::stat(path.c_str(), &status) != 0) throw std::runtime_error("cannot read the mode of the password file " + path);
-    if ((status.st_mode & 077) != 0) {
-        throw std::runtime_error("the password file " + path +
-                                 " is accessible by group or others; make it readable by its owner only (chmod 600)");
-    }
-#endif
-    std::string password;
-    std::getline(input, password);
-    if (!password.empty() && password.back() == '\r') password.pop_back();
-    if (password.empty()) throw std::runtime_error("the password file " + path + " has an empty first line");
-    return password;
+    return ReadFirstLineSecret(path, "the password", true);
 }
 
 struct ChunkConnection::State {
