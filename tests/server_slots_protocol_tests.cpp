@@ -2960,6 +2960,59 @@ void FencedWatch(bool tls) {
     const auto reply = observer->Command("PING"); Error(reply, "INTERNAL");
     assert(reply.value == "ERR INTERNAL reason=internal " + std::string(kMigrationRecoveryRequiredMessage));
 }
+void MigrationRecoveryEndsOrdinaryWatch(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t"));
+    const auto revision = Set(*writer, 7); assert(Change(NextChange(*watch)) == revision);
+    txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
+    const auto migration = writer->Command("MIGRATE 'fence' ALTER TABLE t ADD COLUMN extra u8 NULL");
+    assert(migration.type == '-' && migration.value.starts_with("ERR OUTCOME_UNKNOWN stage=migration_completion "));
+    const auto terminal = watch->Read();
+    assert(terminal.type == '-' &&
+        terminal.value == "ERR INTERNAL reason=watch_feed_failed " + std::string(kMigrationRecoveryRequiredMessage));
+    Closed(*watch);
+}
+
+void DropUserDuringSlotAttach(bool tls) {
+    struct Pause final : CommandEngineTestHook {
+        void Run(Point point, std::string_view table) override {
+            if (point != Point::kBeforeSlotWatchUserRecheck || table != "t") return;
+            std::unique_lock lock(mutex);
+            reached = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
+        void Wait() {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, 10s, [&] { return reached; }));
+        }
+        void Release() {
+            { std::lock_guard lock(mutex); released = true; }
+            changed.notify_all();
+        }
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool reached = false, released = false;
+    } pause;
+    Harness harness(tls, true);
+    auto admin = harness.Connect(); Create(*admin, " OWNER reader");
+    const std::array<std::uint8_t, 16> salt{};
+    const auto verifier = scram::FormatVerifier(test::PrepareLoginVerifier("pw", salt, scram::kMinIterations));
+    admin->Ok("CREATE USER reader VERIFIER '" + verifier + "'");
+    admin->Ok("GRANT READ ON t TO reader");
+    Client reader(harness.port, tls); reader.Login("reader", "pw");
+    harness.engine().SetHookForTests(&pause);
+    Cleanup cleanup([&] { pause.Release(); harness.engine().SetHookForTests(nullptr); });
+    reader.Send("WATCH t SLOT 'consumer'\r\nPING\r\n");
+    pause.Wait();
+    admin->Ok("DROP USER reader");
+    pause.Release();
+    const auto reply = reader.Read();
+    assert(reply.type == '-' && reply.value == "ERR AUTH_REQUIRED reason=user_dropped the user of this connection was dropped; log in again");
+    Closed(reader);
+}
+
 void FencedCancelledAck(bool tls) {
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
     auto writer = harness.Connect(); Create(*writer);
@@ -3105,7 +3158,9 @@ int main(int argc, char** argv) {
             std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " feed share groups passed\n";
             continue;
         }
-        run("migration-fence-watch", FencedWatch); run("migration-fence-cancelled-ACK", FencedCancelledAck);
+        run("migration-fence-watch", FencedWatch);
+        run("migration-fence-ordinary-watch", MigrationRecoveryEndsOrdinaryWatch);
+        run("migration-fence-cancelled-ACK", FencedCancelledAck);
         if (fence_only) {
             std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " migration fence groups passed\n";
             continue;
@@ -3118,6 +3173,7 @@ int main(int argc, char** argv) {
         run("reconnect-revoke", ReconnectAfterRevoke); run("reconnect-ACK-timeout", ReconnectAfterAckTimeout); run("reconnect-write-deadline", ReconnectAfterWriteDeadline);
         run("durable-gate", DurableGate); run("lost-and-drop", LostAndDrop); run("replacement", ReplacementClaim);
         run("terminal-ACK", TerminalErrorBeforeAck);
+        run("drop-user-during-slot-attach", DropUserDuringSlotAttach);
         run("chunk-forms", ChunkForms);
         run("persistent-filters", PersistentFilterDelivery);
         run("several-area-slot", SeveralAreaSlot);

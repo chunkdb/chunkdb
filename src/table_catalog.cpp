@@ -59,8 +59,6 @@ constexpr const char* kFenceRecovery = "a recovery could not reopen it";
 constexpr const char* kFenceNarrowing = "a column narrowing could not be ended";
 
 // How watches of a table that left service end.
-constexpr const char* kWatchFenced = "watched table is fenced; watch it again after RECOVER TABLE";
-constexpr const char* kWatchRecovered = "watched table was recovered; watch it again to resume";
 
 [[nodiscard]] std::string FencedMessage(std::string_view table, std::string_view reason) {
     return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
@@ -395,7 +393,10 @@ bool Table::ExpireFeedLinger(std::stop_token cancelled) {
             }
         }
         // Keep the store alive if Resume or geometry publication throws.
-        if (migration_health_->failed.load(std::memory_order_acquire)) EndExclusive(nullptr, options_);
+        if (migration_health_->failed.load(std::memory_order_acquire)) {
+            watch_end_cause_.store(FeedEndCause::kMigrationRecovery, std::memory_order_release);
+            EndExclusive(nullptr, options_);
+        }
         else EndExclusive(store, options_, /*check_feed_error=*/true);
         return expires;
     } catch (const std::exception& error) {
@@ -420,7 +421,7 @@ void Table::QuarantineFeedLinger(const std::exception& error, std::shared_ptr<Ch
         if (store_) store_->maintenance_stop_.store(true, std::memory_order_release);
         feed_cleanup_failed_.store(true, std::memory_order_release);
     }
-    ended_.store(kWatchFenced, std::memory_order_release);
+    watch_end_cause_.store(FeedEndCause::kFenced, std::memory_order_release);
     cv_.notify_all();
     if (admitted) {
         if (!store) { std::lock_guard lock(mutex_); store = store_; }
@@ -431,7 +432,7 @@ void Table::QuarantineFeedLinger(const std::exception& error, std::shared_ptr<Ch
             catch (const std::exception& cleanup_error) { report(cleanup_error); }
         }
         if (feed_) {
-            try { feed_->End(kWatchFenced); }
+            try { feed_->End(FeedEndCause::kFenced); }
             catch (const std::exception& cleanup_error) { report(cleanup_error); }
         }
     }
@@ -519,6 +520,7 @@ void Table::ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed) {
     ScopeExit serving([&] {
         if (migration_health_->failed.load(std::memory_order_acquire)) {
             store.reset();
+            watch_end_cause_.store(FeedEndCause::kMigrationRecovery, std::memory_order_release);
             EndExclusive(nullptr, options_);
         } else EndExclusive(std::move(store), options_);
     });
@@ -1142,7 +1144,8 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
         store->feed_.store(nullptr, std::memory_order_seq_cst);
         store->feed_watchers_active_.store(false, std::memory_order_release);
         store->feed_slots_->Stop();
-        if (feed_) feed_->End(kWatchFenced);
+        watch_end_cause_.store(FeedEndCause::kFenced, std::memory_order_release);
+        if (feed_) feed_->End(FeedEndCause::kFenced);
         {
             std::lock_guard lock(mutex_);
             store_ = std::move(store);
@@ -1160,7 +1163,7 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
     if (store && store->feed_slots_->active() && store->access_mode_ == AccessMode::kReadWrite && !feed_)
         feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes(), store->resources_->feed_budget());
     if (feed_) {
-        if (store == nullptr) feed_->End(ended_.load(std::memory_order_acquire));
+        if (store == nullptr) feed_->End(watch_end_cause_.load(std::memory_order_acquire));
         else if (!feed_->attached()) feed_->Resume(*store);
         if (store && check_feed_error) feed_->RethrowError();
     }
@@ -1742,7 +1745,7 @@ void TableCatalog::FenceTable(Table& table, const TableOptions& options, FenceNo
         auto inserted = fenced_.insert(std::move(fence));
         if (!inserted.inserted) inserted.position->second = std::move(inserted.node.mapped());
     }
-    table.ended_.store(kWatchFenced, std::memory_order_release);
+    table.watch_end_cause_.store(FeedEndCause::kFenced, std::memory_order_release);
     table.EndExclusive(nullptr, options);
 }
 
@@ -1788,7 +1791,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         if (store) {
             serving.Dismiss();
             store.reset();
-            RetireTable(*table, options);
+            RetireTable(*table, options, FeedEndCause::kMigrationRecovery);
         }
         migration_health_->Check();
     }
@@ -1895,7 +1898,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     // Connections holding the old table find the recovered one; its watches
     // end and resume on it.
     if (table) {
-        table->ended_.store(kWatchRecovered, std::memory_order_release);
+        table->watch_end_cause_.store(FeedEndCause::kRecovered, std::memory_order_release);
         table->EndExclusive(nullptr, options);
     }
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "table recovered", {{"table", table_name}});
@@ -2125,7 +2128,8 @@ void TableCatalog::RemoveDroppedTree(const std::filesystem::path& dropped) noexc
     }
 }
 
-void TableCatalog::RetireTable(Table& table, const TableOptions& options) {
+void TableCatalog::RetireTable(Table& table, const TableOptions& options, FeedEndCause cause) {
+    table.watch_end_cause_.store(cause, std::memory_order_release);
     {
         std::unique_lock lock(tables_mutex_);
         const auto it = tables_.find(table.name_);
@@ -2188,7 +2192,7 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     if (migration_health_->failed.load(std::memory_order_acquire)) {
         admission.Dismiss();
         store.reset();
-        RetireTable(*table, options);
+        RetireTable(*table, options, FeedEndCause::kMigrationRecovery);
         migration_health_->Check();
     }
     // Until the version floor is raised, any failure serves the table again.
@@ -2217,7 +2221,7 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     admission.Dismiss();
     bool gone = false;
     ScopeExit retire([&] {
-        if (gone) RetireTable(*table, options);
+        if (gone) RetireTable(*table, options, FeedEndCause::kDropped);
         else FenceTable(*table, options, std::move(fence));
     });
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
@@ -2262,7 +2266,7 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
             e.what());
     }
     retire.Dismiss();
-    RetireTable(*table, options);
+    RetireTable(*table, options, FeedEndCause::kDropped);
     // Keep grant cleanup inside catalog admission: a migration creating or
     // granting the same name must follow the entire DROP operation.
     if (users) users->ForgetTable(table->name_);
@@ -2531,7 +2535,7 @@ void TableCatalog::RewriteManifest(
     if (migration_health_->failed.load(std::memory_order_acquire)) {
         restore.Dismiss();
         store.reset();
-        RetireTable(table, previous);
+        RetireTable(table, previous, FeedEndCause::kMigrationRecovery);
         migration_health_->Check();
     }
     // A fail-closed store keeps state in memory that its files lack (a failed

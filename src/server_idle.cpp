@@ -120,6 +120,18 @@ void IdleIo::Reply(ServerConnection& connection, std::string response, bool list
     }
 }
 
+void IdleIo::ReplyStopped(ServerConnection& connection, StatementStopReason reason) {
+    if (reason == StatementStopReason::kKilled) {
+        connection.killed_statement_reply = true;
+        connection.session.close_after_reply = true;
+        // Return any reservation for the abandoned reply before admitting
+        // this small control reply.
+        connection.reply_credit.reset();
+        connection.reply_credit_bytes = 0U;
+    }
+    Reply(connection, StatementStoppedReply(reason));
+}
+
 bool IdleIo::ReserveReply(ServerConnection& connection, std::size_t bytes, bool control) {
     return ReserveReply(connection, bytes, control ? *control_output_credit_ : *data_output_credit_);
 }
@@ -486,7 +498,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
             timeout_ms != 0U ? now() : std::chrono::steady_clock::time_point{}, timeout_ms);
         if (worker) {
             if (!control->Start()) {
-                Reply(connection, StatementStoppedReply(*control->TakeQueuedStop()));
+                ReplyStopped(connection, *control->TakeQueuedStop());
                 return true;
             }
             if (control->deadline()) {
@@ -494,8 +506,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
                     std::lock_guard lock(mutex_);
                     if (!server_.running_.load()) {
                         (void)control->RequestStop(StatementStopReason::kKilled);
-                        connection.session.close_after_reply = true;
-                        Reply(connection, StatementStoppedReply(StatementStopReason::kKilled));
+                        ReplyStopped(connection, StatementStopReason::kKilled);
                         return true;
                     }
                     incoming_statements_.push_back({connection.shared_from_this(), control});
@@ -542,7 +553,7 @@ void IdleIo::CheckStatements() {
             tracked.statement.reset();
             const bool queued = std::exchange(connection->worker_queued, false);
             try {
-                Reply(*connection, StatementStoppedReply(*stopped));
+                ReplyStopped(*connection, *stopped);
                 if (connection->record->killed.load()) connection->session.close_after_reply = true;
                 if (queued) clients_returned_.push_back(connection);
                 else touched_.push_back(connection);
@@ -949,10 +960,15 @@ bool IdleIo::Progress(ServerConnection& connection) {
 }
 
 void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
+    using Phase = ServerConnection::Phase;
     bool alive = true;
-    if (connection->record->killed.load() &&
-        (connection->phase != ServerConnection::Phase::kReply ||
-         (!connection->irreversible_reply && !connection->record->self_kill_reply.load()))) alive = false;
+    if (connection->record->killed.load()) {
+        // The control request can arrive after this pass scanned queued
+        // stops. Leave an undispatched statement for the next scan.
+        if (connection->phase == Phase::kReady) return;
+        alive = connection->phase == Phase::kReply && (connection->irreversible_reply ||
+            connection->killed_statement_reply || connection->record->self_kill_reply.load());
+    }
     try { if (alive) alive = Progress(*connection); }
     catch (const std::invalid_argument& error) {
         alive = RejectProtocol(*connection, error);
@@ -960,7 +976,6 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
         alive = RejectProtocol(*connection, error);
     }
     const auto now = std::chrono::steady_clock::now();
-    using Phase = ServerConnection::Phase;
     if (alive && !connection->session.greeted && !DelayedLoginReply(*connection) &&
         now >= connection->handshake_deadline) {
         if (connection->phase == Phase::kTls || connection->phase == Phase::kProxy) {

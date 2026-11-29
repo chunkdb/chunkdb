@@ -2299,6 +2299,53 @@ class RateQueueHook : public IdleQueuePressureHook {
     bool queued_ = false;
 };
 
+void TestKillQueuedWriteReplies() {
+    RateQueueHook hook;
+    auto config = BaseServerConfig(); config.worker_threads = 1U;
+    ServerHarness harness("kill-queued-write", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { RateQueueHook& hook; ~Release() { hook.Release(); } } release{hook};
+    RawClient worker("127.0.0.1", harness.port); worker.Hello();
+    RawClient target("127.0.0.1", harness.port); target.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(target).at("connection_id"));
+    RawClient controller("127.0.0.1", harness.port); controller.Hello();
+    hook.SetTarget(id);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    worker.SendLine("PING"); hook.WaitWorker();
+    target.SendBytes("SET BLOCK 0 0 IN default bits = b'1000'\r\nPING\r\n");
+    hook.WaitQueued();
+    controller.SendLine("KILL CONNECTION " + std::to_string(id));
+    assert(controller.ReadReply() == "%1\r\n$6\r\nkilled\r\n#t\r\n");
+    assert(target.ReadLine() == "-ERR CANCELLED applied=false reason=connection_killed connection killed before the statement commit decision\r\n");
+    assert(target.WaitForClose(std::chrono::seconds(5)) && target.Received().empty());
+    hook.Release();
+    assert(worker.ReadLine() == "+PONG\r\n");
+    controller.SendLine("GET BLOCK 0 0 FROM default");
+    assert(controller.ReadLine() == "_\r\n");
+}
+
+void TestKillRunningWriteReplies() {
+    auto config = BaseServerConfig(); config.worker_threads = 1U;
+    ServerHarness harness("kill-running-write", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient controller("127.0.0.1", harness.port); controller.Hello();
+    controller.SendLine("SET BLOCK 0 0 IN default bits = b'1000'");
+    const auto version = ReadVersion(controller);
+    RawClient target("127.0.0.1", harness.port); target.SendLine("HELLO 3");
+    const auto id = ReadHelloReply(target).at("connection_id");
+    auto lease = harness.catalog->Require("default")->Acquire();
+    auto& store = lease->store();
+    store.ArmConditionalMutationPauseForTests(chunkdb::ConditionalMutationPausePoint::kAfterWalAppend);
+    struct Resume { chunkdb::ChunkStore& store; ~Resume() { store.ResumeConditionalMutationForTests(); } } resume{store};
+    const auto form = ChunkFormOf(std::string("\x01\0", 2U), std::string("\x02", 1U) + std::string(7U, '\0'));
+    target.SendBytes("SET CHUNK 0 0 IN default $1 IF VERSION " + std::to_string(version) + "\r\n" + Frame(form) + "PING\r\n");
+    assert(store.WaitForConditionalMutationPauseForTests());
+    controller.SendLine("KILL CONNECTION " + id);
+    assert(controller.ReadReply() == "%1\r\n$6\r\nkilled\r\n#t\r\n");
+    store.ResumeConditionalMutationForTests();
+    assert(target.ReadLine() == "-ERR CANCELLED applied=false reason=connection_killed connection killed before the statement commit decision\r\n");
+    assert(target.WaitForClose(std::chrono::seconds(5)) && target.Received().empty());
+    assert(store.GetBlockBits(0, 0) == "1000");
+}
+
 void TestConnectionListingTrimsStatementWhitespace() {
     RateQueueHook hook;
     auto config = BaseServerConfig(); config.worker_threads = 1U;
@@ -2361,7 +2408,7 @@ void TestMonitorListsConnectionsWithoutControl() {
     assert(bot.ReadLine() == "+PONG\r\n");
     bot.SendBytes("KILL CONNECTION " + std::to_string(bot_id) + "\r\nPING\r\n");
     assert(bot.ReadReply() == "%2\r\n$6\r\nkilled\r\n#t\r\n$6\r\nreason\r\n$9\r\nself_kill\r\n");
-    assert(bot.WaitForClose(std::chrono::seconds(5)));
+    assert(bot.WaitForClose(std::chrono::seconds(5)) && bot.Received().empty());
 }
 
 class ShutdownPublicationHook : public RateQueueHook {
@@ -5980,7 +6027,7 @@ void TestAggregateInputRefusals() {
     hook.WaitGranted(1U);
     refused.SendBytes("SET BLOCK 1 0 IN default bits = $1\r\n$-1\r\nPING\r\n");
     assert(refused.ReadLine() == "-ERR BUSY reason=request_line_budget aggregate request line byte bound reached\r\n");
-    assert(refused.WaitForClose(std::chrono::seconds(5)));
+    assert(refused.WaitForClose(std::chrono::seconds(5)) && refused.Received().empty());
     holder.SendBytes("$1\r\n\x01\r\n");
     assert(ReadVersion(holder) != 0U);
 
@@ -9035,6 +9082,8 @@ int main(int argc, char** argv) {
         run("TestRefusedDispatchWakesAfterPop", TestRefusedDispatchWakesAfterPop);
         run("TestQueuedCancellationConsumesUserRate", TestQueuedCancellationConsumesUserRate);
         run("TestConnectionListingTrimsStatementWhitespace", TestConnectionListingTrimsStatementWhitespace);
+        run("TestKillQueuedWriteReplies", TestKillQueuedWriteReplies);
+        run("TestKillRunningWriteReplies", TestKillRunningWriteReplies);
         run("TestMonitorListsConnectionsWithoutControl", TestMonitorListsConnectionsWithoutControl);
         run("TestStopPublicationGapClosesQueuedOwner", TestStopPublicationGapClosesQueuedOwner);
         run("TestOrdinaryWatchRateRepliesAreBounded", TestOrdinaryWatchRateRepliesAreBounded);

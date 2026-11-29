@@ -3,6 +3,7 @@
 #include "backup.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
+#include "statement_control.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -16,7 +17,6 @@
 
 namespace chunkdb {
 class ChunkServer;
-class StatementControl;
 struct ServerConnection;
 
 // The bound of a worker's first wait after a reply on a plain POSIX socket,
@@ -76,6 +76,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     void ReleaseKept(ServerConnection& connection);
     // listing: a SHOW CONNECTIONS reply, charged to the listing reserve.
     void Reply(ServerConnection& connection, std::string response, bool listing = false);
+    void ReplyStopped(ServerConnection& connection, StatementStopReason reason);
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, bool control);
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, server_detail::ConnectionByteBudget& pool);
     bool RejectProtocol(ServerConnection& connection, const std::exception& error);

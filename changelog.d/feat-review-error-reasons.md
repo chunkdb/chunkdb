@@ -1,1 +1,2 @@
 - Add stable reasons to protocol replies that close a connection, and include the required right and table scope in permission errors (#353)
+- Send a terminal refusal when KILL stops a queued or running statement before its decision and the socket can carry the reply. Distinguish watch retirement for migration recovery from a table drop (#353)

@@ -55,10 +55,11 @@ bool ChunkServer::HandleClient(
                 const auto stopped = control->Complete();
                 connection->parameters.clear();
                 connection->payload_credit.reset();
-                io->Reply(*connection, stopped ? StatementStoppedReply(*stopped) :
-                    Protocol::Error("BUSY", "reply admission budget is full", {{"reason", "reply_budget"}}));
+                if (stopped) io->ReplyStopped(*connection, *stopped);
+                else io->Reply(*connection, Protocol::Error("BUSY", "reply admission budget is full", {{"reason", "reply_budget"}}));
                 return park();
             }
+            std::optional<StatementStopReason> stopped;
             {
                 ScopedStatementControl context(control.get());
                 bool close_on_stream_error = false;
@@ -82,19 +83,23 @@ bool ChunkServer::HandleClient(
                     engine_->Execute(session, connection->request_line, connection->parameters,
                         &connection->reply_continuation, &reserve_reply, &transport);
                 if (close_on_stream_error) return false;
-                bool decision_entered = false;
-                if (const auto stopped = control->Complete(&decision_entered)) {
+                stopped = control->Complete(&connection->irreversible_reply);
+                if (stopped) {
                     connection->reply_continuation.reset();
-                    connection->response = StatementStoppedReply(*stopped);
+                    if (*stopped != StatementStopReason::kKilled) connection->response = StatementStoppedReply(*stopped);
                     session.watch.reset();
                     session.catalog_watch.reset();
                     if (session.slot_watch) session.slot_watch->Cancel();
                     session.slot_watch.reset();
                 }
-                connection->irreversible_reply = decision_entered;
             }
             connection->parameters.clear();
             connection->payload_credit.reset();
+            if (stopped == StatementStopReason::kKilled) {
+                // A started stream already returned through close_on_stream_error.
+                io->ReplyStopped(*connection, *stopped);
+                return park();
+            }
             const auto encoded_buffer = connection->response.capacity() + (connection->reply_continuation ? 65536U : 0U);
             if (connection->record->killed.load() && !connection->irreversible_reply) return false;
             if (!io->ReserveReply(*connection, encoded_buffer, false)) {

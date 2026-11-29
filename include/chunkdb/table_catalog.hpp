@@ -456,9 +456,8 @@ class Table : public std::enable_shared_from_this<Table> {
     std::shared_ptr<MaintenancePool> expiry_pool_;
     std::shared_ptr<MaintenanceTask> expiry_task_;
     std::atomic<bool> feed_cleanup_failed_{false};
-    // Why watches of a table that left service end, when not dropped: a static
-    // text, set before the exclusive section that ends them.
-    std::atomic<const char*> ended_{nullptr};
+    // Published before the exclusive section ends watches on this table.
+    std::atomic<FeedEndCause> watch_end_cause_{FeedEndCause::kStopped};
     const std::shared_ptr<MigrationHealth> migration_health_;
     Geometry geometry_;
 
@@ -816,7 +815,7 @@ class TableCatalog {
     void RemoveDroppedTree(const std::filesystem::path& dropped) noexcept;
     // Ends an exclusive section with the table out of service: removed from
     // the catalog and gone for every connection holding it.
-    void RetireTable(Table& table, const TableOptions& options);
+    void RetireTable(Table& table, const TableOptions& options, FeedEndCause cause);
     struct Fenced {
         // nullptr for a table that never served.
         std::shared_ptr<Table> table;

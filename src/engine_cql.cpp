@@ -2067,6 +2067,8 @@ std::string CommandEngine::ExecuteStatement(
                         .notify = session.watch_options.notify,
                     };
                     if (watch.slot) {
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchUserRecheck, watch.table);
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
                         // A user dropped since the right check must not become an owner.
                         if (config_.require_auth && !user) throw UserDroppedError();
@@ -3035,7 +3037,7 @@ std::string CommandEngine::ExecuteStatement(
                         hook->Run(CommandEngineTestHook::Point::kAfterRestoreUserRead, restore.name);
                     if (config_.require_auth && (user == nullptr || !user->manages_users) && !HasAdminOnEveryTable(user)) {
                         if (user == nullptr || !chunkdb::HasServerRight(*user, ServerRight::kBackup))
-                            throw PermissionDeniedError("BACKUP or MANAGES USERS or ADMIN", "*",
+                            throw PermissionDeniedError("MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)", restore.name,
                                 "BACKUP, MANAGES USERS or ADMIN on *");
                         if (const auto right = RightOn(*user, restore.name); !right.has_value() || *right < Right::kAdmin)
                             throw PermissionDeniedError("ADMIN", restore.name);
@@ -3258,10 +3260,7 @@ std::string CommandEngine::ExecuteStatement(
                                 ? config_.users->SetOwnVerifier(alter.user, incarnation, verifier())
                                 : alter.added_verifier ? config_.users->AddOwnVerifier(alter.user, incarnation, verifier())
                                 : config_.users->DropOwnOldVerifier(alter.user, incarnation);
-                            if (!current) {
-                                session.close_after_reply = true;
-                                throw UserDroppedError();
-                            }
+                            if (!current) throw UserDroppedError();
                             return Protocol::SimpleString("OK");
                         }
                         RequireManagesUsers(session);
@@ -3393,6 +3392,9 @@ std::string CommandEngine::ExecuteStatement(
             session.transaction->Abort(reply);
         }
         return reply;
+    } catch (const UserDroppedError& e) {
+        session.close_after_reply = true;
+        return ErrorReply(e);
     } catch (const std::exception& e) {
         return ErrorReply(e);
     }

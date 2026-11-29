@@ -70,7 +70,7 @@ An interrupted BACKUP STREAM without its complete trailer is unusable for restor
 
 An ordinary rejected mutation changes nothing, except when its error explicitly reports an unknown write outcome.
 An unknown outcome means the durable decision could not be confirmed.
-A `CANCELLED reason=connection_killed applied=false` reply confirms the statement stopped before its commit decision. When a connection closes without a complete reply after the decision, the client may have an unknown outcome. See [connection-closing replies](PROTOCOL.md#connection-closing-replies).
+A `CANCELLED reason=connection_killed applied=false` reply confirms that a queued or running statement stopped before its commit decision. When a connection closes without a complete reply after the decision, the client may have an unknown outcome. See [connection-closing replies](PROTOCOL.md#connection-closing-replies).
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
 

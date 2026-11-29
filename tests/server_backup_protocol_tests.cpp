@@ -565,8 +565,19 @@ void RestoreStatement() {
     const auto verifier = scram::FormatVerifier(test::PrepareLoginVerifier("pw", salt, scram::kMinIterations));
     admin->Ok("CREATE USER operator VERIFIER '" + verifier + "'");
     admin->Ok("GRANT ADMIN ON t TO operator");
+    admin->Ok("GRANT READ ON by_table_admin TO operator");
     Client user(harness.port, false); user.Login("operator", "pw");
-    Error(user.Command(restore + " AS by_table_admin"), "PERMISSION_DENIED");
+    {
+        const auto denied = user.Command(restore + " AS by_table_admin");
+        assert(denied.type == '-' && denied.value == "ERR PERMISSION_DENIED reason=permission_denied "
+            "right=MANAGES%20USERS%20or%20ADMIN%20on%20*%20or%20(BACKUP%20and%20ADMIN%20on%20table) table=by_table_admin "
+            "BACKUP, MANAGES USERS or ADMIN on *; ask an administrator to grant this right");
+        admin->Ok("GRANT BACKUP ON * TO operator");
+        const auto missing_admin = user.Command(restore + " AS by_table_admin");
+        assert(missing_admin.type == '-' && missing_admin.value == "ERR PERMISSION_DENIED reason=permission_denied "
+            "right=ADMIN table=by_table_admin ADMIN on by_table_admin; ask an administrator to grant this right");
+        admin->Ok("REVOKE BACKUP ON * FROM operator");
+    }
     admin->Ok("GRANT ADMIN ON * TO operator");
     assert(user.Command(restore + " AS by_admin").type == '%');
     admin->Ok("REVOKE ADMIN ON * FROM operator");

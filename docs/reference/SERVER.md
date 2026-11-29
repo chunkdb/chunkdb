@@ -69,7 +69,7 @@ KILL CONNECTION id
 
 | Error | When | What to do |
 | --- | --- | --- |
-| PERMISSION_DENIED | FLUSH lacks WRITE on a table, metrics lack MONITOR and wildcard ADMIN, RELOAD TLS lacks wildcard ADMIN, backup lacks BACKUP and MANAGES USERS, or RESTORE TABLE lacks MANAGES USERS and wildcard ADMIN, and BACKUP or ADMIN on the new name. | Request access. |
+| PERMISSION_DENIED | The user lacks a required grant. RESTORE TABLE accepts MANAGES USERS, ADMIN on `*`, or both BACKUP and ADMIN on the destination. | Check `right` and `table`, then request access. |
 | TABLE_EXISTS | RESTORE TABLE names a table that exists. | Restore under another name with AS. |
 | BUSY | Another backup is running. | Wait for it to finish. |
 | INVALID_ARGUMENT | Backup configuration, destination or source is invalid, the backup has no such table, or its features or stored options differ from what this server serves. | Follow [Backup and restore](../BACKUP.md). |
@@ -109,6 +109,7 @@ An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains
 A listing that exceeds the response limit returns OUT_OF_RANGE without a partial listing.
 Missing, idle, self-cancelled, and decision-entered statements return `cancelled: false`.
 Killing a connection preserves the real outcome of a statement that already entered its decision boundary.
+When KILL wins before the decision on a queued or running statement, the target can receive `CANCELLED reason=connection_killed applied=false` before closing. See [connection-closing replies](../PROTOCOL.md#connection-closing-replies).
 Self-KILL returns its reply before closing the connection.
 These statements also run inside an open or aborted transaction and on a read-only server.
 

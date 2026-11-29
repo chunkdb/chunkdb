@@ -407,11 +407,11 @@ void ChangeFeed::ResizeBudget(std::size_t budget) {
     cv_.notify_all();
     Notify();
 }
-void ChangeFeed::End(const char* ended) {
+void ChangeFeed::End(FeedEndCause cause) {
     Pause();
     std::lock_guard lock(mutex_);
     closed_ = true;
-    if (ended != nullptr) ended_ = ended;
+    if (cause != FeedEndCause::kStopped) end_cause_ = cause;
     ClearRing();
     // End runs after the exclusive lease drained and the sender joined.
     ClearProducerBuffers();
@@ -971,9 +971,7 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
             auto entry = std::make_shared<FeedEntry>();
             entry->kind = FeedEntry::Kind::kEnd;
             entry->position = {epoch_, watermark_};
-            if (ended_ != nullptr)
-                entry->protocol_frame = std::make_shared<const std::string>(Protocol::Error("INTERNAL", ended_,
-                    {{"reason", "watch_feed_failed"}}));
+            entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEnd(end_cause_));
             sub.position_ = entry->position;
             sub.ended_ = true;
             return entry;

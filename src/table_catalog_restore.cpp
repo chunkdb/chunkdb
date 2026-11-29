@@ -239,7 +239,6 @@ constexpr const char* kFenceSwapUnknown = "a failed swap could not make its exch
 constexpr const char* kFenceSwapReopen = "a swap could not open it under its new name";
 constexpr const char* kFenceSwapRefusedReopen = "a refused swap could not reopen it";
 constexpr const char* kFenceNameFloorUnknown = "a name floor replacement could not be made durable";
-constexpr const char* kWatchSwapped = "watched table was swapped; watch it again";
 
 // `path` below `from`, moved below `to`; any other path unchanged.
 std::string MovedPath(const std::string& path, const std::string& from, const std::string& to) {
@@ -462,7 +461,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
             "swapped tables could not be made durable; both are fenced until RECOVER TABLE or a restart",
             {{"tables", names[0] + "," + names[1]}, {"error", error.what()}});
         for (std::size_t i = 0; i < stores.size(); ++i) {
-            tables[i]->ended_.store(kWatchSwapped, std::memory_order_release);
+            tables[i]->watch_end_cause_.store(FeedEndCause::kSwapped, std::memory_order_release);
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
         throw;
@@ -484,7 +483,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     // Connections holding the old tables find the swapped ones; their
     // watches end, and a watch by name resumes by lineage or resyncs.
     for (std::size_t i = 0; i < swapped.size(); ++i) {
-        tables[i]->ended_.store(kWatchSwapped, std::memory_order_release);
+        tables[i]->watch_end_cause_.store(FeedEndCause::kSwapped, std::memory_order_release);
         if (swapped[i]) {
             {
                 std::unique_lock lock(tables_mutex_);
@@ -512,7 +511,6 @@ namespace {
 constexpr const char* kFenceRenameUnknown = "a rename could not make it durable";
 constexpr const char* kFenceRenameReopen = "a rename could not open it under its new name";
 constexpr const char* kFenceRenameRefusedReopen = "a refused rename could not reopen it";
-constexpr const char* kWatchRenamed = "watched table was renamed; watch it again";
 
 }  // namespace
 
@@ -636,7 +634,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
         LogMessage(LogLevel::kError, LogComponent::kStore,
             "renamed table could not be made durable; both names are fenced until RECOVER TABLE or a restart",
             {{"table", from}, {"name", to}, {"error", error.what()}});
-        table->ended_.store(kWatchRenamed, std::memory_order_release);
+        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
         old_fence.mapped().reason = kFenceRenameUnknown;
         old_fence.mapped().epoch.reset();
         {
@@ -670,7 +668,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
             "renamed table could not be opened under its new name; it is fenced until RECOVER TABLE or a restart",
             {{"table", from}, {"name", to}, {"error", error.what()}});
         fence.mapped().reason = kFenceRenameReopen;
-        table->ended_.store(kWatchRenamed, std::memory_order_release);
+        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
         FenceTable(*table, options, std::move(fence));
         // The rename is durable, so the old name is free and keeps no grants.
         if (users) {
@@ -692,7 +690,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
         entry.mapped() = std::move(renamed);
         tables_.insert(std::move(entry));
     }
-    table->ended_.store(kWatchRenamed, std::memory_order_release);
+    table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
     table->EndExclusive(nullptr, options);
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "table renamed",
         {{"table", from}, {"name", to}, {"store_id", StoreIdHex(table->store_id())}});

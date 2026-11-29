@@ -59,6 +59,9 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::uint64_t io_token = 0U;
     bool worker_queued = false;
     bool irreversible_reply = false;
+    // The socket owner is sending the bounded refusal for a KILL that won
+    // before the statement's decision. This reply always closes the socket.
+    bool killed_statement_reply = false;
     // A statement its worker parsed, started and published; it runs next.
     std::shared_ptr<StatementControl> started_statement;
     // Set while the worker that keeps this connection has it blocking with

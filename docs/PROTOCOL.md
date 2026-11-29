@@ -37,7 +37,7 @@ Binding data that differs from what the server sees receives `AUTH_FAILED reason
 With `--auth-channel-binding require` a login that is not bound receives `AUTH_REQUIRED reason=channel_binding`; an unbound login of a user that requires binding fails like a wrong password.
 The client verifies the server-final signature before accepting the session.
 Wrong passwords and unknown names receive AUTH_FAILED with the same message.
-A connection closes after 5 failed HELLO or AUTH attempts.
+The default limit is five failed HELLO or AUTH attempts per connection. The attempt that reaches `--auth-max-failures-per-connection` keeps its error code and message and closes with `reason=auth_failure_limit`. Use `login_reason` for the underlying diagnosis. A binding mismatch on that attempt sends `AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding`.
 A source address is an IPv4 address or an IPv6 /64.
 After 5 AUTH_FAILED replies to one source address, that address is banned for 1 second.
 When a ban ends, the address's failures are reset, so it again has 5 failures before the next ban.
@@ -115,6 +115,7 @@ Users control sessions belonging to their current user incarnation; ADMIN on `*`
 Missing, idle, decision-entered and self targets return false.
 An accepted cancellation normally ends that statement with `CANCELLED applied=false` and leaves the connection available for its next request. During a started BACKUP STREAM reply it closes the connection.
 `KILL CONNECTION id` returns `{killed: bool}` and closes the target after any decision-entered statement completes.
+If KILL wins before a queued or running statement enters its decision and its reply has yet to start, the server attempts a bounded `CANCELLED applied=false reason=connection_killed` reply on the target before closing.
 An accepted self-KILL adds `reason: "self_kill"` to the reply map before closing.
 KILL closes a pending read-only reply immediately and releases its retained state.
 WATCH has completed its initiating statement, so CANCEL returns false and KILL releases its subscription and slot ownership.
@@ -342,8 +343,9 @@ PROTOCOL, AUTH_REQUIRED and AUTH_FAILED describe greeting/authentication failure
 UNKNOWN_COMMAND identifies an unavailable statement.
 SYNTAX, INVALID_ARGUMENT and OUT_OF_RANGE describe parsing, validation and response/ledger limits.
 INVALID_ARGUMENT also refuses a statement the server configuration rules out, such as a write on a server started with `--read-only`.
-PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the required grant, such as `WRITE` or `MANAGES USERS`. Alternatives use ` or `; combined requirements use ` and ` with parentheses for grouping.
+PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the required grant, such as `WRITE` or `MANAGES USERS`. Alternatives use ` or `. Combined requirements use ` and ` with parentheses for grouping.
 `table` gives the table name, `*` for a wildcard grant, or an empty value when the check has no specific table scope. `MIGRATION ACCESS` refers to the permissions for a recorded migration and carries an empty `table` to keep its targets private.
+RESTORE TABLE can report `right=MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)` with the destination name in `table`. In that expression, `on table` refers to the named destination. If the user has BACKUP and lacks ADMIN on the destination, the reply gives `right=ADMIN` and the destination name.
 NO_TABLE also hides tables on which a user has no rights.
 
 TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
@@ -433,7 +435,7 @@ An ordinary error can use the same code and leave the connection usable, includi
 | `watch_protocol` | PROTOCOL | An open watch receives invalid or disallowed input. |
 | `watch_access_lost` | NO_TABLE, PERMISSION_DENIED | The open watch's authorization is revoked. |
 | `watch_table_dropped` | NO_TABLE | The table of a non-slot watch was dropped. |
-| `watch_feed_failed` | INTERNAL | A table or catalog watch feed fails or a table feed is retired during recovery. |
+| `watch_feed_failed` | INTERNAL | A table or catalog watch feed fails or stops, or a table leaves service for recovery, migration recovery, rename, or swap. |
 | `slot_watch_failed` | INTERNAL, NO_TABLE, OUT_OF_RANGE, OUTCOME_UNKNOWN, SLOT_LOST | An open slot watch fails. `slot_reason` gives the known loss cause and `stage` gives the publication stage when applicable. |
 | `ack_timeout` | TIMEOUT | The oldest outstanding slot mutation reached its ACK deadline. |
 | `slot_takeover` | KILLED | Another connection took over the slot. |

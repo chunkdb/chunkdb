@@ -32,6 +32,8 @@ std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const Fee
     std::span<const FeedArea> areas, const std::optional<std::vector<std::uint32_t>>& ids,
     bool no_before, const std::vector<Column>& columns);
 std::string EncodeFeedEntry(const FeedEntry& entry);
+std::string_view FeedEndMessage(FeedEndCause cause);
+std::string EncodeFeedEnd(FeedEndCause cause);
 std::size_t FeedEntryRetainedBytes(const FeedEntry& entry);
 std::size_t FeedRowRetainedBytes(const std::optional<std::vector<ColumnValue>>& row);
 // Lower bounds of the bytes EncodeFeedEntry writes for one row, for one block or chunk change, and for one chunk
