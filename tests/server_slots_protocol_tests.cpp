@@ -5,6 +5,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <new>
 
 #include "chunkdb/logging.hpp"
 #include "server_slots_test_utils.hpp"
@@ -442,6 +443,105 @@ void Takeover(bool tls) {
     replacement->Line("ACK " + std::to_string(second)); Unwatch(*replacement);
     assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == second);
 }
+void TakeoverBeforeFeedActivation(bool tls) {
+    struct Schedule final : TakeoverSchedule {
+        void Run(Point point, std::size_t bytes) override {
+            if (point != Point::kBeforeIoScan) {
+                TakeoverSchedule::Run(point, bytes);
+                return;
+            }
+            std::unique_lock lock(mutex);
+            if (scanning) return;
+            scanning = true; changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
+        bool scanning = false;
+    } schedule;
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto old = harness.Connect();
+    auto replacement = harness.Connect();
+    FeedDeliveryTestAccess::SetHook(harness.server(), &schedule);
+    Cleanup clear([&] { schedule.Release(); FeedDeliveryTestAccess::SetHook(harness.server(), nullptr); });
+    schedule.Wait(schedule.scanning, "feed I/O paused before scanning incoming watches");
+    const auto initial = Start(old->Command("WATCH t SLOT 'consumer'"));
+    replacement->Line("WATCH t SLOT 'consumer' TAKEOVER");
+    // The old WATCH has replied, and feed I/O still cannot activate it.
+    // The replacement must fence the claim in this interval.
+    schedule.Wait(schedule.fenced, "takeover of the acknowledged watch before feed activation");
+    schedule.Release();
+    assert(Start(replacement->Read()) == initial);
+    const auto terminal = old->Read();
+    Error(terminal, "KILLED");
+    assert(terminal.value.find("reason=slot_takeover") != std::string::npos);
+    Closed(*old);
+    Unwatch(*replacement);
+}
+void TakeoverIdleAdoptionFailure(bool tls) {
+    struct Schedule final : TakeoverSchedule {
+        void Run(Point point, std::size_t value) override {
+            if (point == Point::kBeforeReplyBufferWrite) {
+                std::unique_lock lock(mutex);
+                if (writing) return;
+                writing = true;
+                changed.notify_all();
+                changed.wait(lock, [&] { return released; });
+            } else if (point == Point::kBeforeIdleWatchAdoption) {
+                std::lock_guard lock(mutex);
+                if (failed) return;
+                failed = true;
+                throw std::bad_alloc();
+            } else if (point == Point::kAfterRunningStopPublication && value != 0U) {
+                std::lock_guard lock(mutex);
+                stopping = true;
+                changed.notify_all();
+            } else TakeoverSchedule::Run(point, value);
+        }
+        bool writing = false, failed = false, stopping = false;
+    } schedule;
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto old = harness.Connect();
+    auto replacement = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &schedule);
+    Cleanup release([&] { schedule.Release(); });
+    old->Line("WATCH t SLOT 'consumer'");
+    // Takeover eligibility is published before the worker attempts the reply.
+    // Hold that worker here so idle I/O can dispatch the replacement first.
+    schedule.Wait(schedule.writing, "old WATCH reply before idle adoption");
+    replacement->Line("WATCH t SLOT 'consumer' TAKEOVER");
+    schedule.Wait(schedule.fenced, "takeover fence before idle adoption");
+    schedule.Release();
+    schedule.Wait(schedule.stopping, "idle adoption failure stopped the server");
+    schedule.Wait(schedule.closed, "failed idle adoption closed the displaced socket");
+    { std::lock_guard lock(schedule.mutex); assert(schedule.failed); }
+    // Restart joins every worker, including the one waiting for the old socket.
+    harness.Restart();
+    auto next = harness.Connect();
+    (void)Start(next->Command("WATCH t SLOT 'consumer'"));
+    Unwatch(*next);
+}
+
+void SlotWatchReplyEncodingFailure(bool tls) {
+    struct Failure final : CommandEngineTestHook {
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kBeforeSlotWatchReply && !failed.exchange(true)) throw std::bad_alloc();
+        }
+        std::atomic<bool> failed{false};
+    } failure;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 0ms, {}, 1U);
+    auto writer = harness.Connect(); Create(*writer);
+    auto watch = harness.Connect();
+    harness.engine().SetHookForTests(&failure);
+    Cleanup clear([&] { harness.engine().SetHookForTests(nullptr); });
+    Error(watch->Command("WATCH t SLOT 'consumer'"), "INTERNAL");
+    assert(failure.failed.load());
+    assert(watch->Command("PING").value == "PONG");
+    assert(!Boolean(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "attached")));
+    (void)Start(writer->Command("WATCH t SLOT 'consumer'"));
+    Unwatch(*writer);
+}
+
 void TakeoverFence(bool tls) {
     for (const bool drop : {false, true}) {
         TakeoverSchedule schedule;
@@ -451,6 +551,7 @@ void TakeoverFence(bool tls) {
         auto old = SlotWatch::Create(table, "consumer", {});
         try { (void)SlotWatch::Create(table, "consumer", {}, true); assert(false); }
         catch (const FeedSlotBusyError& error) { assert(error.reason() == "takeover_pending"); }
+        old->MarkTakeoverReady();
         old->Activate();
         const auto first = Set(*writer, 7), second = Set(*writer, 8);
         FeedSlotTestAccess::Sync(*table);
@@ -624,7 +725,9 @@ void SlotRecordOutcome(bool tls) {
     Harness harness(tls);
     auto writer = harness.Connect(); Create(*writer);
     const auto table = harness.catalog->Find("t");
-    auto old = SlotWatch::Create(table, "consumer", {}); old->Activate();
+    auto old = SlotWatch::Create(table, "consumer", {});
+    old->MarkTakeoverReady();
+    old->Activate();
     const auto first = Set(*writer, 7); FeedSlotTestAccess::Sync(*table);
     old->Sent(first); assert(old->Ack(first) == SlotWatch::AckResult::kAccepted);
     SlotAckDeadlineTestAccess::Hook(*old, &schedule);
@@ -3585,6 +3688,9 @@ int main(int argc, char** argv) {
         run("slot-record-outcome", SlotRecordOutcome);
         run("takeover-fence", TakeoverFence); run("takeover", Takeover); run("takeover-rights", TakeoverRights); run("takeover-UNWATCH-return", TakeoverUnwatchReturn); run("takeover-stalled-socket", TakeoverStalledSocket);
         run("takeover-cancellation", TakeoverCancellation);
+        run("takeover-before-feed-activation", TakeoverBeforeFeedActivation);
+        run("takeover-idle-adoption-failure", TakeoverIdleAdoptionFailure);
+        run("slot-watch-reply-encoding-failure", SlotWatchReplyEncodingFailure);
         run("lifecycle", Lifecycle); run("rights", Rights); run("watch-revoke", WatchRevoke); run("watch-revoke-dimensional", WatchRevokeDimensional); run("watch-ACK-revoke", WatchAckRevoke); run("watch-dropped-user", WatchDroppedUser); run("slot-owners", SlotOwners); run("first-attach-owner", FirstAttachOwner); run("archive-handover", ArchiveHandover);
         run("reconnect-revoke", ReconnectAfterRevoke); run("reconnect-ACK-timeout", ReconnectAfterAckTimeout); run("reconnect-write-deadline", ReconnectAfterWriteDeadline);
         run("durable-gate", DurableGate); run("lost-and-drop", LostAndDrop); run("replacement", ReplacementClaim);

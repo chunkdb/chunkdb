@@ -105,10 +105,16 @@ bool ChunkServer::HandleClient(
                 io->Reply(*connection, Protocol::Error("BUSY", "reply capture budget is full", {{"reason", "reply_budget"}}));
                 return park();
             }
-            // Failed watch admission returns capacity before the refusal is sent.
-            if (connection->watch_slot && !session.Watching()) {
-                connection->watch_slot = false;
-                watch_count_.fetch_sub(1U);
+            if (connection->watch_slot) {
+                // Failed watch admission returns capacity before the refusal is sent.
+                if (!session.Watching()) {
+                    connection->watch_slot = false;
+                    watch_count_.fetch_sub(1U);
+                } else if (session.slot_watch && connection->response.starts_with('%')) {
+                    // The reply can be observed before the feed I/O thread starts
+                    // delivery. From here the socket goes to that thread or closes.
+                    session.slot_watch->MarkTakeoverReady();
+                }
             }
             connection->response_offset = 0U;
             { std::lock_guard lock(connection->record->mutex); connection->record->state = "writing"; }

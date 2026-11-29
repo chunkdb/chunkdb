@@ -892,7 +892,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         {
             std::lock_guard lock(old->owner_mutex);
             owner = old->owner.lock();
-            if (!owner || !owner->io_ready_.load(std::memory_order_acquire))
+            if (!owner || !owner->takeover_ready_.load(std::memory_order_acquire))
                 throw FeedSlotBusyError("feed slot owner is attaching or returning", "takeover_pending");
             if (auto* hook = owner->hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeTakeoverReservation, 0U);

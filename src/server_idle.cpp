@@ -1042,8 +1042,7 @@ void IdleIo::Run() {
     using Clock = std::chrono::steady_clock;
     using Phase = ServerConnection::Phase;
     struct Owned {
-        Owned(std::shared_ptr<ServerConnection> client, std::uint64_t token)
-            : connection(std::move(client)), deadline(token) {}
+        explicit Owned(std::uint64_t token) : deadline(token) {}
         std::shared_ptr<ServerConnection> connection;
         ConnectionDeadlines::Entry deadline;
     };
@@ -1078,10 +1077,16 @@ void IdleIo::Run() {
             "connection transport terminated", {{"error", error.what()}});
         server_.Stop();
     };
-    const auto own = [&](std::shared_ptr<ServerConnection> connection) {
+    const auto own = [&](std::shared_ptr<ServerConnection>& connection) {
         const auto token = ++next_token;
         connection->io_token = token;
-        clients.try_emplace(token, std::move(connection), token);
+        if (connection->session.slot_watch)
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeIdleWatchAdoption, 0U);
+        // Even a rehash failure must leave the socket where shutdown can
+        // close it and notify a takeover waiting for its closure.
+        auto& adopted = clients.try_emplace(token, token).first->second;
+        adopted.connection = std::move(connection);
         serve.push_back(token);
     };
     const auto mark = [&](const std::shared_ptr<ServerConnection>& connection, std::vector<std::uint64_t>& into) {
@@ -1137,12 +1142,12 @@ void IdleIo::Run() {
                 }
             }
             backup_arrived.clear();
-            for (auto& connection : arrived) own(std::move(connection));
+            for (auto& connection : arrived) own(connection);
             arrived.clear();
             for (const auto& weak : touched) if (const auto connection = weak.lock()) mark(connection, serve);
             touched.clear();
             CheckStatements();
-            for (auto& connection : clients_returned_) own(std::move(connection));
+            for (auto& connection : clients_returned_) own(connection);
             clients_returned_.clear();
             for (const auto& connection : touched_) mark(connection, serve);
             touched_.clear();
@@ -1214,6 +1219,8 @@ void IdleIo::Run() {
         }
     } catch (const std::exception& error) {
         // Only the poller, wake-ups and the scan itself fail here.
+        for (const auto& connection : arrived) if (connection) server_.CloseClient(*connection);
+        for (const auto& connection : clients_returned_) if (connection) server_.CloseClient(*connection);
         fail(error);
     }
     // The poller will not wait again. Workers can close their borrowed sockets,

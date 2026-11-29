@@ -49,6 +49,8 @@ FLUSH WAL is a barrier: writes acknowledged after it starts may need another bar
 Changing a table's durability mode first flushes pending writes.
 A later checkpoint cannot discard state protected by a successful barrier.
 
+When `WATCH ... SLOT ... TAKEOVER` replaces a watch, the server durably publishes the previous watch's last accepted ACK and closes its connection before replying successfully. See [Feed statements](reference/FEED.md#notes).
+
 Clean shutdown attempts pending barrier work for tables that are still writable and logs failure.
 It does not replace receiving a successful explicit FLUSH WAL.
 After a crash, a new barrier cannot recover writes already lost.

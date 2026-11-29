@@ -34,6 +34,7 @@ struct FeedDeliveryTestHook {
         kBeforeBufferedStatementPublication, kBeforeTakeoverReservation, kBeforeWorkerIdleWait, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
+        kBeforeIdleWatchAdoption,
         kBeforeIoPoll }; // kBeforeIoPoll passes the number of watch sockets polled.
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
@@ -141,7 +142,9 @@ class SlotWatch {
     AckResult Ack(std::uint64_t revision);
     void Unwatch();
     void Cancel() noexcept;
-    // True when the watch was not active yet.
+    // The statement worker calls this before writing a successful WATCH SLOT reply.
+    void MarkTakeoverReady() noexcept;
+    // True when the feed I/O thread first enables delivery.
     bool Activate();
     // Only the catch-up worker calls these operations. A step returns false
     // when it changed nothing: it waits for an event that wakes the worker.
@@ -158,7 +161,7 @@ class SlotWatch {
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
-    std::atomic<bool> io_ready_{false};
+    std::atomic<bool> takeover_ready_{false};
     SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
         FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors);
     // `filtered`: the source already contains only what this watch sends.
