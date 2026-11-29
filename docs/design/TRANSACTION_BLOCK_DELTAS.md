@@ -1,7 +1,7 @@
 # Transaction block observations and deltas
 
 This document describes the row ownership and rebasing primitives of [#136](https://github.com/chunkdb/chunkdb/issues/136).
-[Transaction snapshots and commits](TRANSACTIONS_DESIGN.md) describes their use by the single-table COMMIT path.
+[Transaction snapshots and commits](TRANSACTIONS_DESIGN.md) describes how COMMIT validates block observations across tables and rebases deltas in the one written table.
 
 ## Owned rows and snapshots
 

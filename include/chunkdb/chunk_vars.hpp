@@ -124,6 +124,8 @@ class ChunkVars {
     // kVarMaxChunkBytesLimit bytes. Which columns and values the table
     // allows is the caller's to check.
     [[nodiscard]] static ChunkVars Decode(const std::uint8_t* data, std::size_t size, std::size_t block_count);
+    // Checks the same encoding without keeping bytes or an entry index.
+    static void ValidateEncoding(std::span<const std::uint8_t> bytes, std::size_t block_count);
 
     friend bool operator==(const ChunkVars& lhs, const ChunkVars& rhs) noexcept {
         return lhs.data_ == rhs.data_;

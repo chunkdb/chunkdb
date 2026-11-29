@@ -410,13 +410,16 @@ void TestTransactionReadSet() {
     (void)VersionOf(f.Run("SET BLOCK 0 0 IN bank coins = 1"));
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 9 9 IN bank coins = 2 * 3"), "_\r\n");
+    assert(f.session.transaction->read_chunks == 0U);
     ExpectReply(f.Run("SET BLOCK 0 0 IN bank coins = coins + 1"), "_\r\n");
+    assert(f.session.transaction->read_chunks == 1U);
     (void)VersionOf(f.Run(other, "SET BLOCK 1 0 IN bank coins = 7"));
     (void)VersionOf(f.Run("COMMIT"));
     ExpectReply(f.Coins(), Int(2));
     ExpectReply(f.Coins(1, 0), Int(7));
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("SET BLOCK 9 9 IN bank a = chunk.status"), "_\r\n");
+    assert(f.session.transaction->tables.at("bank").read_set.contains(chunkdb::ChunkCoord{2, 2}));
     (void)VersionOf(f.Run(other, "SET BLOCK 8 8 IN bank coins = 7"));
     ExpectError(f.Run("COMMIT"), "CONFLICT");
 }

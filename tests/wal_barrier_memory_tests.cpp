@@ -59,8 +59,8 @@ struct UnsyncedTestAccess {
         if (!dir.empty()) dirs.emplace_back(dir);
         return store.ForgetUnsynced({std::filesystem::path(file)}, dirs);
     }
-    static void Finish(ChunkStore& store, const ChunkStore::UnsyncedArtifacts& forgotten, bool synced) {
-        store.FinishForgottenUnsynced(forgotten, synced);
+    static void FinishSynced(ChunkStore& store, const ChunkStore::UnsyncedArtifacts& forgotten) {
+        store.FinishForgottenUnsynced(forgotten, /*restore=*/false);
     }
     static ChunkStore::UnsyncedArtifacts Take(ChunkStore& store) { return store.TakeUnsynced(); }
     static void Restore(ChunkStore& store, ChunkStore::UnsyncedArtifacts drained) {
@@ -155,7 +155,7 @@ void TestFailedDrainKeepsTrackedFiles() {
         for (const auto& file : before.files) assert(synced.Contains(file));
         for (const auto& file : forgotten.files) assert(synced.Contains(file));
     }
-    Access::Finish(store, forgotten, true);
+    Access::FinishSynced(store, forgotten);
     assert(store.UnsyncedTrackedCountForTests() == 0U);
 }
 
@@ -178,7 +178,7 @@ void TestFailedDrainKeepsOverflow() {
     store.WalBarrier();
     assert(store.RuntimeStats().wal_barrier_full_syncs == full_syncs + 1U);
     assert(!store.UnsyncedOverflowFlagForTests());
-    Access::Finish(store, forgotten, true);
+    Access::FinishSynced(store, forgotten);
 }
 
 // Whichever allocation of the drain fails, the set stays as it was; the
@@ -207,7 +207,7 @@ void TestEveryDrainAllocationFailure() {
         break;
     }
     assert(failures > 0);
-    Access::Finish(store, forgotten, true);
+    Access::FinishSynced(store, forgotten);
     store.WalBarrier();
     assert(store.UnsyncedTrackedCountForTests() == 0U);
 }
@@ -246,14 +246,14 @@ void TestDrainIntoEmptySetKeepsOverflow() {
         break;
     }
     assert(failures > 0);
-    Access::Finish(store, forgotten, true);
+    Access::FinishSynced(store, forgotten);
     const auto full_syncs = store.RuntimeStats().wal_barrier_full_syncs;
     store.WalBarrier();
     assert(store.RuntimeStats().wal_barrier_full_syncs == full_syncs + 1U);
     assert(!store.UnsyncedOverflowFlagForTests());
 }
 
-// Whichever allocation of the restore after a failed sync fails, the set
+// Whichever allocation of the restore after a pre-sync failure fails, the set
 // is back as it was or the overflow flag is set, and the next barrier syncs
 // every drained file or the whole data directory.
 void TestEveryRestoreAllocationFailure() {

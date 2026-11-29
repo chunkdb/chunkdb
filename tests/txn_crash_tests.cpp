@@ -268,6 +268,7 @@ void ExpectAllOrNone(const std::filesystem::path& dir, DurabilityMode mode, bool
     {
         ChunkStore store(CrashConfig(dir, mode));
         assert(!HasTxnIntent(dir));
+        assert(store.CoordinateStats().present_blocks == (committed ? 3U : 2U));
         const auto a = ReadCounter(store, kA);
         const auto b = ReadCounter(store, kB);
         const auto c = ReadCounter(store, kC);
@@ -422,6 +423,7 @@ int RunCommit3DChild(const std::filesystem::path& dir, DurabilityMode mode, cons
 void ExpectAllOrNone3D(const std::filesystem::path& dir, DurabilityMode mode, bool committed) {
     ChunkStore store(Crash3DConfig(dir, mode));
     assert(!HasTxnIntent(dir));
+    assert(store.CoordinateStats().present_blocks == (committed ? 3U : 2U));
     if (committed) {
         assert(Counter3D(store, kA3) == 10U && Counter3D(store, kB3) == 20U && Counter3D(store, kC3) == 30U);
         assert(Tag(store, kA3) == 11U && Tag(store, kB3) == 21U && Tag(store, kC3) == 31U);
@@ -573,6 +575,7 @@ void TestUnconditionalWholeStateCrash(const std::string& executable) {
                 assert(reserved != 0U);
                 ChunkStore store(Crash3DConfig(dir.path(), mode));
                 assert(!HasRollbackIntent(dir.path()));
+                assert(store.CoordinateStats().present_blocks == (applied && target == "c" ? 3U : 2U));
                 const auto state = store.ReadChunkState(coord);
                 if (applied) {
                     assert(state.written && state.version == reserved);
@@ -590,6 +593,37 @@ void TestUnconditionalWholeStateCrash(const std::string& executable) {
                 assert(store.WriteChunkState(coord, next, std::nullopt).version > reserved);
             }
         }
+    }
+}
+
+void RunRelaxedInputChild(const std::filesystem::path& dir, bool flush) {
+    const auto config = CrashConfig(dir, DurabilityMode::kRelaxed);
+    auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
+    chunkdb::CommandEngine engine({.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%14\r\n"));
+    assert(engine.Execute(session, "CREATE TABLE input (n u16 REQUIRED) CHUNK 4 x 4\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "CREATE TABLE derived (n u16 REQUIRED) CHUNK 4 x 4\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN input n = 7\r\n").starts_with(':'));
+    if (flush) assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "BEGIN\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "GET BLOCK 0 0 FROM input\r\n") == "*1\r\n:7\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN derived n = 14\r\n") == "_\r\n");
+    assert(engine.Execute(session, "COMMIT\r\n").starts_with(':'));
+    chunkdb::ExitAbruptly(kCrashExit);
+}
+
+void TestRelaxedInputDurability(const std::string& executable) {
+    for (const bool flush : {false, true}) {
+        ScopedTempDir dir("chunkdb-txn-relaxed-input");
+        assert(RunChild(executable, {"--relaxed-input-child", dir.path().string(), flush ? "flush" : "batch"}) == kCrashExit);
+        const auto config = CrashConfig(dir.path(), DurabilityMode::kRelaxed);
+        auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
+        chunkdb::CommandEngine engine({.require_auth = false}, catalog);
+        chunkdb::SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%14\r\n"));
+        assert(engine.Execute(session, "GET BLOCK 0 0 FROM derived\r\n") == "*1\r\n:14\r\n");
+        assert(engine.Execute(session, "GET BLOCK 0 0 FROM input\r\n") == (flush ? "*1\r\n:7\r\n" : "_\r\n"));
     }
 }
 
@@ -614,6 +648,10 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--recovery-crash-child") {
         return RunRecoveryChild(argv[2], ParseMode(argv[3]));
     }
+    if (argc == 4 && std::string(argv[1]) == "--relaxed-input-child") {
+        RunRelaxedInputChild(argv[2], std::string(argv[3]) == "flush");
+        return 3;
+    }
     TestCrashAtEveryFailpoint(argv[0]);
     TestSparseCommitCrash(argv[0]);
     TestSparseCommitAppendFailure();
@@ -621,5 +659,6 @@ int main(int argc, char** argv) {
     TestDimensionalMetadataCrash(argv[0]);
     TestDimensionalAutocommitMetadataCrash(argv[0]);
     TestUnconditionalWholeStateCrash(argv[0]);
+    TestRelaxedInputDurability(argv[0]);
     return 0;
 }

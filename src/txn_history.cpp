@@ -29,6 +29,8 @@ thread_local std::vector<const void*> g_thread_chunk_locks;
             return "the kept states for open transactions reached the table's or the server's byte limit";
         case TxnConflictReason::kTableChanged:
             return "the table was altered or dropped during the transaction";
+        case TxnConflictReason::kSnapshotBusy:
+            return "the table was busy during transaction snapshot capture";
     }
     return "transaction conflict";
 }
@@ -45,6 +47,8 @@ const char* TxnConflictReasonName(TxnConflictReason reason) noexcept {
             return "history_limit";
         case TxnConflictReason::kTableChanged:
             return "table_changed";
+        case TxnConflictReason::kSnapshotBusy:
+            return "snapshot_busy";
     }
     return "unknown";
 }

@@ -27,11 +27,11 @@ error: OUT_OF_RANGE reason=out_of_range column coins does not hold -1: u16 holds
 ## Syntax
 
 ```text
-SET BLOCK x y [z] IN table column = value [, ...] [IF VERSION version | IF condition] [RETURNING [OLD | NEW] (* | column, ...)]
-DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [OLD] (* | column, ...)]
+SET BLOCK x y [z] IN table column = value [, ...] [IF VERSION version | IF condition] [RETURNING [OLD | NEW] (* | column, ...)] [PUBLISH 'channel' message]
+DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [OLD] (* | column, ...)] [PUBLISH 'channel' message]
 ```
 
-A `value` and a `condition` follow [Conditions](../CQL.md#conditions): columns, `chunk.column`, positions, `NOW()`, typed `$n` parameters and the same operators, types and NULL rules.
+A `value` and a `condition` follow [Conditions](../CQL.md#conditions). The same condition rules apply to WHERE in GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS. See [Blocks](BLOCKS.md#publish) for PUBLISH.
 
 ## In writes
 
@@ -40,7 +40,7 @@ The condition and every value read the block once, under the lock of the write, 
 All values read the block as it was before the statement: `a = b, b = a` swaps two columns.
 A refused statement changes nothing and produces no feed change.
 
-- A false or unknown condition answers `CONDITION_FAILED current=<version>` with the chunk's version.
+- A false or unknown condition without RETURNING answers `CONDITION_FAILED current=<version> reason=condition_failed`. `current` is zero when the chunk has no version.
 - A value outside its column's type is OUT_OF_RANGE: integers never wrap or clamp, a finite float beyond f32 is refused, and text or bytes must fit the column; floats round to nearest when assigned to f32.
 - NULL for a column without NULL is INVALID_ARGUMENT; count from an absent block with `COALESCE(count, 0) + 1`.
 - A float is never assigned to an integer column.

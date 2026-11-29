@@ -205,10 +205,12 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     chunk->version = reserved_version;
     chunk->written = true;
     chunk->commit_time_ms = commit_time_ms;
-    chunk->present_blocks = next_present_blocks ? *next_present_blocks : PresentBlockCount(chunk->presence_bitmap);
+    const auto before_count = std::exchange(chunk->present_blocks,
+        next_present_blocks ? *next_present_blocks : PresentBlockCount(chunk->presence_bitmap));
     if (keep != nullptr)
         keep->coordinate.Publish(chunk->present_blocks != 0U ||
-            ChunkColumnsPopulated(geometry_, chunk->chunk_columns.get()), reserved_version);
+            ChunkColumnsPopulated(geometry_, chunk->chunk_columns.get()), reserved_version,
+            before_count, chunk->present_blocks);
     if (!chunk->chunk_columns) chunk->chunk_columns = geometry_.default_chunk_columns();
     // Still under the chunk's lock, so no read sees the new state without
     // the kept one.
@@ -542,8 +544,21 @@ ChunkMutationResult ChunkStore::SetBlock3D(std::int64_t x, std::int64_t y, std::
     return SetBlockAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]), values, expected_version);
 }
 
+ChunkMutationResult ChunkStore::SetBlockByIndex(std::int64_t x, std::int64_t y, std::int64_t z,
+    const std::vector<BlockColumnValue>& values, std::optional<std::uint64_t> expected_version) {
+    if (geometry_.dims() == 3U) {
+        const auto coord = geometry_.BlockToChunk(x, y, z);
+        const auto local = geometry_.BlockToLocal(x, y, z);
+        return SetBlockAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]), values, expected_version);
+    }
+    const auto coord = geometry_.BlockToChunk(x, y);
+    const auto [local_x, local_y] = geometry_.BlockToLocal(x, y);
+    return SetBlockAtAddress(coord, geometry_.LocalBlockIndex(local_x, local_y), values, expected_version);
+}
+
+template <typename Assignment>
 ChunkMutationResult ChunkStore::SetBlockAtAddress(const ChunkCoord& chunk_coord, std::size_t block_index,
-    const std::vector<ColumnAssignment>& values, std::optional<std::uint64_t> expected_version) {
+    const std::vector<Assignment>& values, std::optional<std::uint64_t> expected_version) {
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("store is read-only");
     }
@@ -564,8 +579,9 @@ ChunkMutationResult ChunkStore::SetBlockAtAddress(const ChunkCoord& chunk_coord,
     return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
 }
 
+template <typename Assignment>
 ChunkStore::BlockWrite& ChunkStore::PrepareSetBlockWrite(
-    const std::vector<ColumnAssignment>& values,
+    const std::vector<Assignment>& values,
     std::size_t block_index) const {
     const auto& layout = geometry_.layout();
     const auto& columns = layout.schema().columns;
@@ -575,15 +591,21 @@ ChunkStore::BlockWrite& ChunkStore::PrepareSetBlockWrite(
     auto& write = ThreadBlockWrite();
     write.given.assign(columns.size(), 0U);
     for (const auto& assignment : values) {
-        const std::size_t index = layout.FindColumn(assignment.column);
-        if (index == std::string_view::npos) {
-            throw std::invalid_argument("the table has no column " + assignment.column);
-        }
+        const std::size_t index = [&] {
+            if constexpr (std::is_same_v<Assignment, BlockColumnValue>) {
+                return assignment.index;
+            } else {
+                const auto found = layout.FindColumn(assignment.column);
+                if (found == std::string_view::npos)
+                    throw std::invalid_argument("the table has no column " + assignment.column);
+                return found;
+            }
+        }();
+        const auto& column = columns[index];
         if (write.given[index] != 0U) {
-            throw std::invalid_argument("column " + assignment.column + " is given twice");
+            throw std::invalid_argument("column " + column.name + " is given twice");
         }
         write.given[index] = 1U;
-        const auto& column = columns[index];
         const auto* fixed = layout.FixedColumnAt(index);
         const bool null = std::holds_alternative<std::monostate>(assignment.value);
         if (const auto& pending = layout.schema().pending;
@@ -824,8 +846,22 @@ void ChunkStore::SetBlockInState3D(ChunkState& state, std::int64_t x, std::int64
         geometry_.checks() != nullptr ? std::optional(geometry_.BlockToChunk(x, y, z)) : std::nullopt);
 }
 
+void ChunkStore::SetBlockInStateByIndex(ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z,
+    const std::vector<BlockColumnValue>& values) const {
+    if (geometry_.dims() == 3U) {
+        const auto local = geometry_.BlockToLocal(x, y, z);
+        SetBlockInStateAtIndex(state, geometry_.LocalBlockIndex(local[0], local[1], local[2]), values,
+            geometry_.checks() != nullptr ? std::optional(geometry_.BlockToChunk(x, y, z)) : std::nullopt);
+        return;
+    }
+    const auto [local_x, local_y] = geometry_.BlockToLocal(x, y);
+    SetBlockInStateAtIndex(state, geometry_.LocalBlockIndex(local_x, local_y), values,
+        geometry_.checks() != nullptr ? std::optional(geometry_.BlockToChunk(x, y)) : std::nullopt);
+}
+
+template <typename Assignment>
 void ChunkStore::SetBlockInStateAtIndex(ChunkState& state, std::size_t block_index,
-    const std::vector<ColumnAssignment>& values, const std::optional<ChunkCoord>& coord) const {
+    const std::vector<Assignment>& values, const std::optional<ChunkCoord>& coord) const {
     auto& write = PrepareSetBlockWrite(values, block_index);
     if (!BlockPresent(state.presence_bitmap, block_index)) {
         AddNewBlockColumns(write, block_index);
@@ -866,6 +902,12 @@ void ChunkStore::SetBlockInStateAtIndex(ChunkState& state, std::size_t block_ind
         restore();
     }
     ApplyBlockWriteToState(state, block_index, write, true);
+}
+
+void ChunkStore::SetTxnBlockInState(ChunkState& state, const ChunkCoord& coord, std::size_t block_index,
+    const std::vector<ColumnAssignment>& values) const {
+    SetBlockInStateAtIndex(state, block_index, values,
+        geometry_.checks() != nullptr ? std::optional(coord) : std::nullopt);
 }
 
 void ChunkStore::WriteEditsToPayload(std::vector<std::uint8_t>& payload, std::size_t block_index, const BlockWrite& write) {
