@@ -349,6 +349,12 @@ bool RemovePublicationTemporary(const std::filesystem::path& path, const std::st
 
 }  // namespace
 
+bool IsSecondaryIndexDataFile(const std::string& name) {
+    std::uint64_t generation = 0U;
+    return name == kManifestName || (RunGeneration(name, &generation) &&
+        std::string_view(name).substr(kRunPrefix.size()) == std::to_string(generation));
+}
+
 void RequireIndexableColumn(const Column& column, std::uint32_t prefix) {
     switch (column.type.kind) {
         case ColumnKind::kText:

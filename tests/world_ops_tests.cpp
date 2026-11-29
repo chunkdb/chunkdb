@@ -1360,6 +1360,14 @@ void TestMetricsTableStates() {
 void TestMetricNamesFixed() {
     std::vector<chunkdb::TableRuntimeStats> tables(1);
     tables[0].table = "t";
+    tables[0].present_blocks = 0U;
+    tables[0].image_bytes = 0U;
+    tables[0].wal_bytes = 0U;
+    tables[0].archive_bytes = 0U;
+    tables[0].index_bytes = 0U;
+    tables[0].cache_bytes = 0U;
+    tables[0].feed_bytes = 0U;
+    tables[0].open_transactions = 0U;
     const std::vector<chunkdb::MetricsRegistry::TableState> states = {
         {.table = "t", .fenced = false, .slot_frontier_frozen = false}};
     // The expiry metrics appear for a table with an expire_column.
@@ -1429,6 +1437,14 @@ void TestMetricNamesFixed() {
         {"chunkdb_empty_chunk_gcs_total", {"counter", {"table"}}},
         {"chunkdb_unique_loaded_chunks_total", {"counter", {"table"}}},
         {"chunkdb_txn_history_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_present_blocks", {"gauge", {"table"}}},
+        {"chunkdb_table_image_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_index_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_cache_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_feed_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_open_transactions", {"gauge", {"table"}}},
         {"chunkdb_txn_history_copies_total", {"counter", {"table"}}},
         {"chunkdb_txn_history_copied_bytes_total", {"counter", {"table"}}},
         {"chunkdb_table_fenced", {"gauge", {"table"}}},

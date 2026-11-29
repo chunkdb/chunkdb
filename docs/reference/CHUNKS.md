@@ -178,21 +178,20 @@ Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one ta
 ## Table stats
 
 SHOW TABLE STATS needs READ on the table, or MONITOR.
-`chunks` counts populated chunks, the ones SCAN CHUNKS lists; `loaded_chunks` counts the table's chunks held in the chunk cache.
-`present_blocks` counts occupied block positions, including blocks with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. A writer reads the total from its coordinate index without loading chunk data. Each transaction publishes its changes to `chunks` and `present_blocks` together. A read-only server refreshes the index from committed storage as it does for scans.
-`cache_bytes` estimates the memory of loaded chunk objects and their retained payload, presence, text and bytes values and offsets, chunk columns, WAL batch, and write scratch buffers.
-Shared chunk-column state is counted for each loaded chunk that references it.
-The server's cache byte limit uses this estimate at each load and checkpoint, while SHOW TABLE STATS measures the current buffers.
-`history_bytes` counts the chunk states kept for open transactions. `open_transactions` counts the snapshots still registered for the table, including transactions that have yet to read it.
-`files` and `disk_bytes` count the regular files under the table's directory and their sizes, WAL, images, feed archive and index files included.
-Of `disk_bytes`, `image_bytes` and `wal_bytes` count live chunk images and WALs at their canonical coordinate paths.
-`archive_bytes` counts regular files under `.chunkdb.feed/`, including retained WALs, pinned base images, and base descriptors.
-`index_bytes` counts the coordinate inventory, shard logs, and per-chunk count files.
-`slots` counts durable slots, lost ones included; `watches` counts open watches, slot watches included; `feed_bytes` counts the memory of the changes the live feed buffers for them.
-The counts come from memory, except `cache_bytes`, which visits the table's loaded chunks one at a time while the statement uses the table, and the file counts, which list the table's directory once: their cost grows with the number of loaded chunks and of files.
-Cancellation and statement timeouts interrupt a wait for a loaded chunk.
-The listing runs after the statement stops using the table, so no other statement waits for it, and a statement timeout stops it.
-A file written or removed during the listing may or may not be counted; a table dropped before it returns NO_TABLE, and a SWAP TABLES, or a DROP TABLE and CREATE TABLE of the same name, during it may count the other table's files.
+
+| Field | What it measures and when it changes |
+| --- | --- |
+| `chunks`, `present_blocks`, `tombstones` | The coordinate index's counts of populated chunks, occupied block positions and currently retained deletions. `present_blocks` includes positions with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. A writer reads the counts in constant time. A read-only server refreshes the index from committed storage as it does for scans. Each transaction publishes its changes to `chunks` and `present_blocks` together. |
+| `loaded_chunks`, `cache_bytes` | The count of cached chunks and the table's share of the cache budget estimate. The estimate includes chunk objects, payload, presence, variable values and offsets, chunk columns, WAL batch and write scratch allocations. Each referencing chunk is charged for shared chunk-column state. The charge is refreshed at cache load, read-only refresh and checkpoint, and released when the cached instance is freed. Between those events it can lag changes to the buffers. |
+| `slots`, `watches`, `feed_bytes` | Durable slots including lost slots, open watches including slot watches, and the table's current live feed memory charge. |
+| `history_bytes`, `open_transactions` | The current charge for retained chunk states, including bookkeeping, and the number of snapshots still registered for this table. A transaction can hold a snapshot of the table before accessing it. |
+| `files`, `disk_bytes` | Regular files under the table's directory and the sum of their lengths, including the local feed archive, metadata and auxiliary files. |
+| `image_bytes`, `wal_bytes` | Lengths of live checkpoint images and live WALs at canonical coordinate paths. |
+| `index_bytes` | Lengths of the coordinate inventory, shard logs and per-chunk count files, plus secondary index manifests and run files in immediate subdirectories of `indexes/`. |
+| `archive_bytes` | Null when continuous WAL archiving is disabled. With `--archive-dir` it sums sealed WAL lengths in the table epoch's directory at the destination. With `--archive-command` it sums sealed WAL lengths staged locally for shipment. This number excludes base images, descriptors and the local feed archive. |
+
+Outside a read-only index refresh, the in-memory counts take constant time to sample. The statement releases its table lease before listing regular files and reading their lengths. Work grows with the number of entries under the table directory and in the one archive directory sampled, when configured. Cancellation and statement timeouts stop the listings between entries.
+The file totals are observations made during the listing. Concurrent changes can affect what is counted. A table dropped before the listing returns NO_TABLE. A concurrent SWAP TABLES or recreation under the same name can cause the local file counts to come from the replacement table.
 
 ## Downsampled areas
 

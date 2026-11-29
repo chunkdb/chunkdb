@@ -132,6 +132,7 @@ class WalArchiver {
     // backup metadata gate.
     void RunPass(std::stop_token cancel = {});
     [[nodiscard]] WalArchiveStatus Status() const;
+    [[nodiscard]] std::filesystem::path TableWalDirectory(const StoreId& epoch) const;
     [[nodiscard]] std::uint64_t BackupSeal() const;
     [[nodiscard]] const StoreId& ChainId() const noexcept { return chain_id_; }
 

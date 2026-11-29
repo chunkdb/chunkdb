@@ -319,6 +319,9 @@ void TestAgainstServer(Fixture& fixture) {
     auto body = Body(response);
     assert(body.find("\nchunkdb_up 1\n") != std::string::npos);
     assert(body.find("\nchunkdb_checkpoints_total{table=\"terrain\"} ") != std::string::npos);
+    assert(body.find("\nchunkdb_table_present_blocks{table=\"terrain\"} 0\n") != std::string::npos);
+    assert(body.find("\nchunkdb_table_index_bytes{table=\"terrain\"} ") != std::string::npos);
+    assert(body.find("chunkdb_table_archive_bytes{table=") == std::string::npos);
     assert(body.find("# TYPE chunkdb_commands_total counter\n") != std::string::npos);
     // Kept connection: a second scrape works too.
     assert(StatusLine(Scrape(port)) == "HTTP/1.1 200 OK");

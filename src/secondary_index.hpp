@@ -25,6 +25,7 @@
 namespace chunkdb {
 
 inline constexpr std::string_view kIndexesDirectoryName = "indexes";
+[[nodiscard]] bool IsSecondaryIndexDataFile(const std::string& name);
 // The most bytes of a value a key holds: a text or bytes column with a
 // larger max needs a PREFIX, a wider bits(N) column cannot be indexed.
 inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;

@@ -183,6 +183,7 @@ add_library(chunkdb_core STATIC
     src/zrle.cpp
     src/secondary_index.cpp
     src/table_disk_guard.cpp
+    src/table_stats.cpp
     src/wal_archive.cpp
 )
 

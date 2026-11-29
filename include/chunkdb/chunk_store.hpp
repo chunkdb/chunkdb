@@ -1248,10 +1248,9 @@ class ChunkStore {
         const ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z) const;
 
     [[nodiscard]] std::size_t ApproxLoadedChunkCount() const;
-    // Estimates loaded chunk memory from the chunk objects and their payload,
-    // presence, variable values, chunk columns, WAL and scratch buffers.
-    // Visits one chunk at a time with a cancellable read lock.
-    [[nodiscard]] std::uint64_t LoadedChunkBytes() const;
+    // This store's share of the cache byte budget estimate, refreshed at load,
+    // read-only refresh and checkpoint, and released with the cached instance.
+    [[nodiscard]] std::uint64_t LoadedChunkBytes() const noexcept;
     // The bytes of the chunk states kept for open transactions, and the
     // transactions with a snapshot of this store (BeginTxnSnapshot) that
     // neither ended nor were ended by a limit.
@@ -1906,6 +1905,7 @@ class ChunkStore {
         // The shared cache byte count (StoreResources::CacheBytes), which a
         // dying instance leaves by its cache_charge.
         std::shared_ptr<std::atomic<std::uint64_t>> cache_bytes;
+        std::atomic<std::uint64_t> table_cache_bytes{0U};
     };
     // Owns every RegularChunk the cache loads. It shares the registry rather
     // than pointing at the store, because the WAL stream pool of another

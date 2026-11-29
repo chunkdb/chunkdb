@@ -1,0 +1,2 @@
+- SHOW TABLE STATS reports sealed WAL bytes at the directory archive destination or in local command staging, with `archive_bytes` null when continuous archiving is disabled. `index_bytes` includes secondary index manifests and runs, and `cache_bytes` uses the table's share of the cache budget estimate (#149)
+- SHOW METRICS exposes table-labelled gauges for present blocks, live image and WAL bytes, archive and index bytes, cache and feed bytes, and open transaction snapshots (#149)

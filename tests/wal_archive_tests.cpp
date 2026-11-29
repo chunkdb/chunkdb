@@ -68,6 +68,14 @@ std::vector<std::filesystem::path> Files(const std::filesystem::path& directory,
     return files;
 }
 
+std::uint64_t TableArchiveBytes(CommandEngine& engine, SessionState& session) {
+    const auto reply = engine.Execute(session, "SHOW TABLE STATS default\r\n");
+    constexpr std::string_view key = "$13\r\narchive_bytes\r\n:";
+    const auto at = reply.find(key);
+    assert(reply.starts_with("%20\r\n") && at != std::string::npos);
+    return std::stoull(reply.substr(at + key.size()));
+}
+
 std::vector<WalArchiveRecord> Records(const std::filesystem::path& archive, const StoreId& directory) {
     std::vector<WalArchiveRecord> records;
     for (const auto& path : Files(archive / WalArchiveDirectoryDirName(directory), ""))
@@ -1007,21 +1015,31 @@ void Retention() {
     const auto root = std::filesystem::canonical(temporary.path());
     const auto data = root / "data", archive = root / "archive";
     auto config = ArchiveConfig(data, archive);
-    config.wal_archive.retention = std::chrono::milliseconds(1);
-    TableCatalog catalog(config);
-    AwaitFirstPass(catalog);
-    const auto table = CreateDefault(catalog);
+    config.wal_archive.retention = std::chrono::hours(1);
+    const auto catalog = std::make_shared<TableCatalog>(config);
+    WalArchiveTestAccess::Stop(*catalog);
+    const auto table = CreateDefault(*catalog);
     const auto directory = ReadDataDirManifest(data)->data_dir_id;
+    const auto files = archive / WalArchiveTableDirName(table->store_id());
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    assert(TableArchiveBytes(engine, session) == 0U);
+    std::uint64_t before = 0U;
     for (std::uint32_t value = 1U; value <= 3U; ++value) {
         Write(*table, 0, 0, value);
-        catalog.RunArchivePass();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        catalog->RunArchivePass();
+        const auto reported = TableArchiveBytes(engine, session);
+        std::uint64_t size = 0U;
+        for (const auto& segment : Files(files, ".wal")) size += std::filesystem::file_size(segment);
+        assert(reported > before && reported == size);
+        before = reported;
     }
-    catalog.RunArchivePass();
+    WalArchiveTestAccess::AgeSeals(*catalog, std::chrono::hours(2));
+    catalog->RunArchivePass();
     // The newest record older than the bound and every later one stay.
     const auto records = Records(archive, directory);
     assert(records.size() == 2U);
-    const auto files = archive / WalArchiveTableDirName(table->store_id());
     for (const auto& segment : Files(files, ".wal")) {
         const auto name = segment.filename().string();
         assert(std::any_of(records.begin(), records.end(), [&](const auto& record) {
@@ -1029,7 +1047,12 @@ void Retention() {
             return entry && std::any_of(entry->files.begin(), entry->files.end(), [&](const auto& file) { return file.name == name; });
         }));
     }
-    assert(Files(files, ".wal").size() == 1U);
+    const auto segments = Files(files, ".wal");
+    assert(segments.size() == 1U);
+    const auto retained = TableArchiveBytes(engine, session);
+    assert(retained < before && retained == std::filesystem::file_size(segments.front()));
+    assert(engine.RenderMetrics().find("\nchunkdb_table_archive_bytes{table=\"default\"} " +
+        std::to_string(retained) + "\n") != std::string::npos);
 }
 
 void RetentionPreservesRepeatedFiles() {
@@ -1127,22 +1150,32 @@ void CommandArchive() {
         copies.string() + "/$(dirname '%f')\" && cp \"%p\" \"" + copies.string() + "/%f\"";
     StoreId epoch{};
     {
-        TableCatalog catalog(config);
-        const auto table = CreateDefault(catalog);
+        const auto catalog = std::make_shared<TableCatalog>(config);
+        WalArchiveTestAccess::Stop(*catalog);
+        const auto table = CreateDefault(*catalog);
         epoch = table->store_id();
         Write(*table, 0, 0, 1U);
-        Throws([&] { catalog.RunArchivePass(); });
-        const auto status = catalog.ArchiveStatus();
+        Throws([&] { catalog->RunArchivePass(); });
+        const auto status = catalog->ArchiveStatus();
         assert(status && status->mode == "command" && status->error);
         // The sealed segment waits staged for the next pass.
-        assert(Files(data / std::string(kWalArchiveStagingName) / WalArchiveTableDirName(epoch), ".wal").size() == 1U);
+        const auto segments = Files(data / kWalArchiveStagingName / WalArchiveTableDirName(epoch), ".wal");
+        assert(segments.size() == 1U);
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(TableArchiveBytes(engine, session) == std::filesystem::file_size(segments.front()));
         assert(Files(data / "tables/default" / kFeedArchiveDirName, ".wal").empty());
     }
     AtomicWrite(ready, {1U}, true, true);
     {
-        TableCatalog catalog(config);
-        catalog.RunArchivePass();
-        assert(!catalog.ArchiveStatus()->error);
+        const auto catalog = std::make_shared<TableCatalog>(config);
+        catalog->RunArchivePass();
+        assert(!catalog->ArchiveStatus()->error);
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(TableArchiveBytes(engine, session) == 0U);
     }
     assert(!std::filesystem::exists(data / std::string(kWalArchiveStagingName) / WalArchiveTableDirName(epoch)));
     assert(Files(copies / WalArchiveTableDirName(epoch), ".wal").size() == 1U);

@@ -329,6 +329,7 @@ class Table : public std::enable_shared_from_this<Table> {
     // and the bytes the live feed buffers, under `lease`, a lease of this
     // table.
     [[nodiscard]] FeedCounts CountFeeds(const Lease& lease) const;
+    [[nodiscard]] std::size_t FeedBytes(const Lease& lease) const;
     // Whether the durable frontier of this table's slots stopped advancing,
     // under `lease`, a lease of this table: it has a slot that is not lost
     // and its store is fail-closed after a durability failure, which stops
@@ -758,6 +759,9 @@ class TableCatalog {
     void SetBackupHookForTests(BackupTestHook* hook) noexcept { backup_hook_.store(hook, std::memory_order_release); }
     // std::nullopt without WAL archiving.
     [[nodiscard]] std::optional<WalArchiveStatus> ArchiveStatus() const;
+    // Directory of retained WALs in directory mode, or of pending shipments
+    // in command mode. No directory is exposed when archiving is disabled.
+    [[nodiscard]] std::optional<std::filesystem::path> ArchiveTableWalDirectory(const StoreId& epoch) const;
     // Runs one archive pass now, as the archiver does every interval, and
     // rethrows its failure.
     void RunArchivePass();

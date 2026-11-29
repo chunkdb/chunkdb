@@ -137,10 +137,12 @@ struct Fixture {
     std::unique_ptr<CommandEngine> engine;
     chunkdb::SessionState session;
 
-    explicit Fixture(std::chrono::milliseconds slot_sync_interval = chunkdb::kDefaultSlotSyncInterval) {
+    explicit Fixture(std::chrono::milliseconds slot_sync_interval = chunkdb::kDefaultSlotSyncInterval,
+        std::chrono::milliseconds feed_linger = std::chrono::seconds(30)) {
         chunkdb::CatalogConfig config;
         config.data_dir = dir.path();
         config.slot_sync_interval = slot_sync_interval;
+        config.feed_linger = feed_linger;
         catalog = std::make_shared<chunkdb::TableCatalog>(config);
         (void)catalog->Create("world", kWorldGeometry, chunkdb::TableOptions{}, World());
         (void)catalog->Create("plain", kPlainGeometry, chunkdb::TableOptions{});
@@ -1100,7 +1102,7 @@ std::uint64_t MapInteger(const std::string& reply, const std::string& key) {
 }
 
 void TestTableStats() {
-    Fixture f;
+    Fixture f(chunkdb::kDefaultSlotSyncInterval, std::chrono::milliseconds(0));
     const auto empty = f.Run("SHOW TABLE STATS plain");
     assert(empty.starts_with("%20\r\n") && MapInteger(empty, "chunks") == 0U && MapInteger(empty, "loaded_chunks") == 0U);
     assert(MapInteger(empty, "present_blocks") == 0U);
@@ -1108,8 +1110,8 @@ void TestTableStats() {
     assert(MapInteger(empty, "files") >= 1U && MapInteger(empty, "disk_bytes") > 0U); // Its manifest at least.
     // No image, WAL, cached chunk, feed or transaction yet; the coordinate
     // index inventory exists from creation.
-    assert(MapInteger(empty, "image_bytes") == 0U && MapInteger(empty, "wal_bytes") == 0U &&
-        MapInteger(empty, "archive_bytes") == 0U);
+    assert(MapInteger(empty, "image_bytes") == 0U && MapInteger(empty, "wal_bytes") == 0U);
+    assert(Contains(empty, "$13\r\narchive_bytes\r\n_\r\n"));
     assert(MapInteger(empty, "index_bytes") > 0U && MapInteger(empty, "cache_bytes") == 0U);
     assert(MapInteger(empty, "feed_bytes") == 0U && MapInteger(empty, "history_bytes") == 0U);
     assert(MapInteger(empty, "open_transactions") == 0U);
@@ -1123,6 +1125,7 @@ void TestTableStats() {
     assert(MapInteger(written, "slots") == 1U && MapInteger(written, "watches") == 1U);
     assert(MapInteger(written, "files") > MapInteger(empty, "files") && MapInteger(written, "disk_bytes") > MapInteger(empty, "disk_bytes"));
     assert(MapInteger(written, "cache_bytes") > 0U);
+    assert(MapInteger(f.Run("SHOW TABLE STATS world"), "cache_bytes") == 0U);
     // The live feed holds a change once its reader has it.
     (void)VersionOf(f.Run("SET BLOCK 1 1 IN plain bits = b'000000000001'"));
     assert(subscription->Next(std::chrono::seconds(10)) != nullptr);
@@ -1130,18 +1133,29 @@ void TestTableStats() {
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "feed_bytes") > 0U);
     subscription.reset();
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "watches") == 0U);
-    // A transaction counts once it reads the table, and a write keeps for its
-    // snapshot the state it replaces.
+    ExpectReply(f.Run("DROP SLOT 'consumer' ON plain"), "+OK\r\n");
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "feed_bytes") == 0U);
+    // The first data statement captures both snapshots, even though the
+    // transaction accesses only world. A write to plain retains the old state.
     chunkdb::SessionState reader;
     ExpectReply(f.engine->Execute(reader, "HELLO 3\r\n").substr(0, 5), "%14\r\n");
     ExpectReply(f.engine->Execute(reader, "BEGIN\r\n"), "+OK\r\n");
-    (void)f.engine->Execute(reader, "GET BLOCK 0 0 FROM plain\r\n");
-    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 1U);
-    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000011'"));
-    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 3U);
-    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "history_bytes") > 0U);
-    ExpectReply(f.engine->Execute(reader, "ROLLBACK\r\n"), "+OK\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 0U);
+    ExpectReply(f.engine->Execute(reader, "GET BLOCK 0 0 FROM world\r\n"), "_\r\n");
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 1U);
+    assert(MapInteger(f.Run("SHOW TABLE STATS world"), "open_transactions") == 1U);
+    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000011'"));
+    const auto retained = f.Run("SHOW TABLE STATS plain");
+    assert(MapInteger(retained, "present_blocks") == 3U);
+    assert(MapInteger(retained, "history_bytes") > 0U);
+    const auto metrics = f.Run("SHOW METRICS");
+    for (const std::string field : {"present_blocks", "image_bytes", "wal_bytes", "index_bytes", "cache_bytes", "feed_bytes", "open_transactions"})
+        assert(Contains(metrics, "\nchunkdb_table_" + field + "{table=\"plain\"} " + std::to_string(MapInteger(retained, field)) + "\n"));
+    assert(Contains(metrics, "\nchunkdb_txn_history_bytes{table=\"plain\"} " + std::to_string(MapInteger(retained, "history_bytes")) + "\n"));
+    assert(!Contains(metrics, "chunkdb_table_archive_bytes{table="));
+    ExpectReply(f.engine->Execute(reader, "ROLLBACK\r\n"), "+OK\r\n");
+    const auto rolled_back = f.Run("SHOW TABLE STATS plain");
+    assert(MapInteger(rolled_back, "open_transactions") == 0U && MapInteger(rolled_back, "history_bytes") == 0U);
     (void)VersionOf(f.Run("DELETE BLOCK 0 0 FROM plain"));
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "present_blocks") == 2U);
     assert(MapInteger(f.Run("SHOW TABLE STATS world"), "chunks") == 0U);
@@ -1198,9 +1212,17 @@ void TestTableStatsFileBytes() {
         store.CheckpointForTests(0, 2);
     }
     (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000001'"));
+    table->Acquire()->store().WalBarrier();
+    const auto first_write = f.Run("SHOW TABLE STATS plain");
+    assert(MapInteger(first_write, "image_bytes") == 0U && MapInteger(first_write, "wal_bytes") > 0U);
     ExpectReply(f.Run("CREATE SLOT 'consumer' ON plain"), "+OK\r\n");
+    const auto baseline = f.Run("SHOW TABLE STATS plain");
+    assert(MapInteger(baseline, "image_bytes") > 0U && MapInteger(baseline, "wal_bytes") == 0U);
+    assert(MapInteger(baseline, "index_bytes") > MapInteger(first_write, "index_bytes"));
     const auto archived = VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000011'"));
     (void)VersionOf(f.Run("SET BLOCK 4 0 IN plain bits = b'000000000001'"));
+    table->Acquire()->store().WalBarrier();
+    const auto uncheckpointed = f.Run("SHOW TABLE STATS plain");
     {
         auto lease = table->Acquire();
         auto& store = lease->store();
@@ -1220,14 +1242,16 @@ void TestTableStatsFileBytes() {
     assert(fs::is_regular_file(live_count));
     const auto indexes = fs::file_size(root / "chunkdb.index") + fs::file_size(root / "L_0_1" / "chunkdb.index") +
         fs::file_size(live_count);
-    const auto check_buckets = [&](const std::string& stats) {
+    const auto check_buckets = [&](const std::string& stats, std::uint64_t expected_indexes) {
         assert(MapInteger(stats, "image_bytes") == images);
         assert(MapInteger(stats, "wal_bytes") == wals);
-        assert(MapInteger(stats, "archive_bytes") == archives);
-        assert(MapInteger(stats, "index_bytes") == indexes);
+        assert(Contains(stats, "$13\r\narchive_bytes\r\n_\r\n"));
+        assert(MapInteger(stats, "index_bytes") == expected_indexes);
+        assert(MapInteger(stats, "disk_bytes") >= images + wals + archives + expected_indexes);
     };
     const auto before = f.Run("SHOW TABLE STATS plain");
-    check_buckets(before);
+    check_buckets(before, indexes);
+    assert(wals < MapInteger(uncheckpointed, "wal_bytes"));
 
     // A valid chunk name under the wrong shard, a noncanonical shard,
     // a non-coordinate stem, and an unrelated index directory are plain files.
@@ -1236,18 +1260,35 @@ void TestTableStatsFileBytes() {
         root / "L_misc" / "C_0_0.chk",
         root / "L_0_0" / u8"notes-\u00e9.chk",
         root / "indexes" / "other.index",
+        root / "indexes" / "1" / "run-1.tmp",
+        root / "indexes" / "1" / "run-01",
     };
-    for (const auto& path : unrelated) {
+    const auto write_file = [](const auto& path) {
         fs::create_directories(path.parent_path());
         std::ofstream output(path, std::ios::binary);
         output.put('x');
         output.close();
         assert(output);
-    }
+    };
+    for (const auto& path : unrelated) write_file(path);
     const auto after = f.Run("SHOW TABLE STATS plain");
-    check_buckets(after);
+    check_buckets(after, indexes);
     assert(MapInteger(after, "files") == MapInteger(before, "files") + unrelated.size());
     assert(MapInteger(after, "disk_bytes") == MapInteger(before, "disk_bytes") + unrelated.size());
+
+    write_file(root / "indexes" / "1" / "manifest");
+    write_file(root / "indexes" / "1" / "run-1");
+    check_buckets(f.Run("SHOW TABLE STATS plain"), indexes + 2U);
+    assert(fs::remove(root / "indexes" / "1" / "run-1"));
+    check_buckets(f.Run("SHOW TABLE STATS plain"), indexes + 1U);
+
+    (void)VersionOf(f.Run("DELETE BLOCK 0 0 FROM plain"));
+    table->Acquire()->store().CheckpointForTests(0, 0);
+    const auto collected = f.Run("SHOW TABLE STATS plain");
+    assert(MapInteger(collected, "image_bytes") == 0U && MapInteger(collected, "wal_bytes") == wals);
+    assert(MapInteger(collected, "tombstones") == 2U && !fs::exists(live_count));
+    (void)VersionOf(f.Run("SET BLOCK 0 0 IN plain bits = b'000000000001'"));
+    assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "tombstones") == 1U);
 }
 
 void TestShowStatus() {

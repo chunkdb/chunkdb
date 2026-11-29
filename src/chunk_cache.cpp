@@ -160,6 +160,7 @@ void ChunkStore::RegularChunkDeleter::operator()(RegularChunk* chunk) const noex
         }
     }
     if (registry->cache_bytes) registry->cache_bytes->fetch_sub(chunk->cache_charge, std::memory_order_relaxed);
+    registry->table_cache_bytes.fetch_sub(chunk->cache_charge, std::memory_order_relaxed);
     delete chunk;
 }
 
@@ -176,9 +177,9 @@ void ChunkStore::RechargeCacheLocked(RegularChunk& chunk) noexcept {
     if (!chunk.cache_owned) return;
     const std::size_t charge = ChunkCacheAllocationBytes(chunk);
     if (charge == chunk.cache_charge) return;
-    auto& bytes = *resources_->cache_bytes_;
-    if (charge > chunk.cache_charge) bytes.fetch_add(charge - chunk.cache_charge, std::memory_order_relaxed);
-    else bytes.fetch_sub(chunk.cache_charge - charge, std::memory_order_relaxed);
+    const auto delta = static_cast<std::uint64_t>(charge) - static_cast<std::uint64_t>(chunk.cache_charge);
+    resources_->cache_bytes_->fetch_add(delta, std::memory_order_relaxed);
+    live_chunk_instances_->table_cache_bytes.fetch_add(delta, std::memory_order_relaxed);
     chunk.cache_charge = charge;
 }
 

@@ -222,6 +222,8 @@ The frontier includes terminal reservation gaps but never crosses an unfinished 
 
 SHOW TABLE STATS returns a map that includes `present_blocks` as an unsigned integer. It counts present block positions across the table, including present blocks with zero or NULL values. Each transaction publishes its changes to `chunks` and `present_blocks` together. See [Table stats](reference/CHUNKS.md#table-stats) for the other fields.
 
+The table stats map has 20 entries. `epoch` is a bulk string and `revision` is an unsigned integer or null. The other fields are unsigned integers, with `archive_bytes` encoded as null when continuous WAL archiving is disabled. `image_bytes`, `wal_bytes` and `index_bytes` describe files under the table directory. `archive_bytes` describes sealed WALs at the configured directory destination or in local command staging. `cache_bytes`, `feed_bytes`, `history_bytes` and `open_transactions` report engine accounting for the table.
+
 | GET clauses | Encoded value |
 | --- | --- |
 | BLOCK without metadata | Row array, or null. |

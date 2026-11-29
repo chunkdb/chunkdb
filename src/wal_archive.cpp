@@ -870,6 +870,10 @@ WalArchiveStatus WalArchiver::Status() const {
     return status_;
 }
 
+std::filesystem::path WalArchiver::TableWalDirectory(const StoreId& epoch) const {
+    return (destination_.empty() ? staging_ : destination_) / WalArchiveTableDirName(epoch);
+}
+
 std::uint64_t WalArchiver::BackupSeal() const {
     const auto chain = staging_ / kWalArchiveChainName;
     if (!std::filesystem::exists(chain)) return 0U;
