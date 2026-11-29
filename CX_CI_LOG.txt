@@ -1,8 +1,0 @@
-Compile gate (GCC 15, -Werror, Release, all targets, Linux) failed on your last turn before it was pushed. Compiler output:
-
-BUILD FAILED (GCC 15, -Werror)
-src/engine_cql.cpp:3022:39: error: could not convert ‘{{"path", <expression error>}, {"error", io->std::system_error::std::runtime_error.std::runtime_error::what()}}’ from ‘<brace-enclosed initializer list>’ to ‘std::initializer_list<chunkdb::LogField>’
-src/engine_cql.cpp:3023:43: error: ‘target’ was not declared in this scope
-src/feed_archive.cpp:516:42: error: ‘class chunkdb::SharedFileInput’ has no member named ‘Image’
-Call sites named by the diagnostics:
-build 617s
