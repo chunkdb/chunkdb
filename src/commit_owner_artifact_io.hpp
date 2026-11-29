@@ -11,6 +11,7 @@
 #include "commit_group_journal.hpp"
 #include "commit_group_owner_format.hpp"
 #include "commit_group_wal.hpp"
+#include "commit_owner_value_format.hpp"
 
 namespace chunkdb {
 
@@ -29,6 +30,11 @@ struct CommitOwnerRootArtifact {
 struct CommitOwnerPageArtifact {
     CommitOwnerObjectRef reference;
     CommitOwnerPage value;
+};
+struct CommitOwnerSelectedObservation {
+    CommitOwnerGroupValue group{};
+    CommitOwnerMemberValue member{};
+    std::optional<CommitOwnerObservation> capsule{};
 };
 struct CommitJournalInventoryArtifact {
     CommitOwnerObjectRef reference;
@@ -133,6 +139,8 @@ class CommitOwnerArtifactIo {
         const CommitGroupLiveWalVisitor& visit_wal) const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
+    [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
+        const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;
     [[nodiscard]] static std::shared_ptr<CommitOwnerArtifactIo> OpenBootstrapDirectory(const std::filesystem::path& directory);
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadBootstrapBytes() const;

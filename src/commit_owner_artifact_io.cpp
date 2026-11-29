@@ -72,6 +72,9 @@ void CheckReference(const CommitOwnerObjectRef& reference, CommitOwnerObjectKind
     switch (kind) {
         case CommitOwnerObjectKind::kRoot: bounded = bytes == kCommitOwnerRootBytes; break;
         case CommitOwnerObjectKind::kPage: bounded = bytes >= kCommitOwnerEmptyPageBytes && bytes <= kMaxCommitOwnerPageBytes; break;
+        case CommitOwnerObjectKind::kGroupValue: case CommitOwnerObjectKind::kObservation:
+            bounded = bytes >= kCommitOwnerHeaderBytes + 4U && bytes <= kMaxCommitOwnerPageBytes; break;
+        case CommitOwnerObjectKind::kMemberValue: bounded = bytes == kCommitOwnerMemberBytes; break;
         case CommitOwnerObjectKind::kJournalInventory: bounded = bytes == kCommitJournalInventoryBytes; break;
         case CommitOwnerObjectKind::kIdInventory:
             bounded = bytes >= kCommitIdInventoryHeaderBytes + 4U && bytes <= kMaxCommitIdInventoryBytes; break;
@@ -958,6 +961,99 @@ CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std:
     RequireNoPendingMetadataAt(table, label);
     return proofs;
 }
+
+class ObservationTrees {
+  public:
+    ObservationTrees(const Native& objects, const std::filesystem::path& label, const CommitOwnerScope& scope)
+        : objects_(objects), label_(label), scope_(scope) {}
+
+    std::optional<CommitOwnerSelectedObservation> Select(const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const {
+        auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
+        ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
+        const auto group_ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerGroupKey(key.group_id));
+        if (!group_ref) return {};
+        auto group = ParseCommitOwnerGroup(Read(*group_ref, CommitOwnerObjectKind::kGroupValue, root.generation),
+            scope_, root.generation, key.group_id);
+        if (key.ordinal >= group.members.count) Damage("observation ordinal is outside the selected member set");
+        const auto encoded = EncodeCommitOwnerMemberKey(key);
+        const auto member_ref = FindSetLeaf(group.members, CommitOwnerTreeKind::kMembers, group.generation, encoded);
+        if (!member_ref) Damage("selected observation member is missing");
+        auto member = ParseCommitOwnerMember(Read(*member_ref, CommitOwnerObjectKind::kMemberValue, group.generation),
+            scope_, group.generation);
+        if (member.group_id != key.group_id || member.ordinal != key.ordinal || member.member_count != group.members.count ||
+            member.decision_sha256 != group.decision_sha256) Damage("selected observation member binding differs");
+        const auto ref = FindSetLeaf(group.observations, CommitOwnerTreeKind::kObservations, group.generation, encoded);
+        std::optional<CommitOwnerObservation> capsule;
+        if (ref) {
+            capsule = ParseCommitOwnerObservation(Read(*ref, CommitOwnerObjectKind::kObservation, group.generation),
+                scope_, group.generation, key);
+            ValidateCommitOwnerObservationBinding(*capsule, member);
+        } else if (member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U) {
+            Damage("selected observation capsule is missing");
+        }
+        return CommitOwnerSelectedObservation{std::move(group), std::move(member), std::move(capsule)};
+    }
+
+  private:
+    std::vector<std::uint8_t> Read(const CommitOwnerObjectRef& ref, CommitOwnerObjectKind kind, std::uint64_t generation) const {
+        CheckReference(ref, kind);
+        const auto name = Hex(ref.sha256);
+        const auto path = label_ / name;
+        const auto file = OpenChild(objects_, name, false, false, false, false, path);
+        auto bytes = ReadChecked(file, scope_, kind, ref, generation);
+        RequireChildBinding(objects_, file, name, false, path);
+        return bytes;
+    }
+
+    CommitOwnerPage ReadPage(const CommitOwnerObjectRef& ref, CommitOwnerTreeKind tree, std::uint64_t generation) const {
+        return ParseCommitOwnerPage(Read(ref, CommitOwnerObjectKind::kPage, generation), scope_, tree, generation);
+    }
+
+    CommitOwnerPage ReadChild(const CommitOwnerPage& parent, std::size_t index, std::uint64_t generation) const {
+        const auto& ref = parent.children[index].page;
+        auto child = ReadPage(ref, parent.tree, generation);
+        ValidateCommitOwnerChild(parent, index, child, ref, generation);
+        return child;
+    }
+
+    std::optional<CommitOwnerObjectRef> FindLeaf(CommitOwnerPage page, std::uint64_t generation,
+        std::span<const std::uint8_t> key) const {
+        while (page.prefix.size() <= key.size() && std::equal(page.prefix.begin(), page.prefix.end(), key.begin())) {
+            if (page.node != CommitOwnerNodeKind::kBranch) return page.value;
+            const auto edge = key[page.prefix.size()];
+            const auto child = std::lower_bound(page.children.begin(), page.children.end(), edge,
+                [](const auto& entry, auto byte) { return entry.edge < byte; });
+            if (child == page.children.end() || child->edge != edge) break;
+            page = ReadChild(page, static_cast<std::size_t>(child - page.children.begin()), generation);
+        }
+        return {};
+    }
+
+    void HashSet(const CommitOwnerPage& page, std::uint64_t generation, std::span<const std::uint8_t> key,
+        CommitOwnerSetHasher& hash, std::optional<CommitOwnerObjectRef>& found) const {
+        if (page.value) {
+            hash.Add(page.prefix, *page.value);
+            if (std::equal(page.prefix.begin(), page.prefix.end(), key.begin(), key.end())) found = page.value;
+        }
+        // Each checked child has a longer prefix, bounding recursion by key width.
+        for (std::size_t i = 0U; i < page.children.size(); ++i) HashSet(ReadChild(page, i, generation), generation, key, hash, found);
+    }
+
+    std::optional<CommitOwnerObjectRef> FindSetLeaf(const CommitOwnerSet& set, CommitOwnerTreeKind tree,
+        std::uint64_t generation, std::span<const std::uint8_t> key) const {
+        const auto page = ReadPage(set.root, tree, generation);
+        ValidateCommitOwnerSetRoot(set, tree, scope_, page, set.root, generation);
+        CommitOwnerSetHasher hash(tree);
+        std::optional<CommitOwnerObjectRef> found;
+        HashSet(page, generation, key, hash, found);
+        if (hash.count() != set.count || hash.Finish() != set.sha256) Damage("selected observation set digest or count differs");
+        return found;
+    }
+
+    const Native& objects_;
+    const std::filesystem::path& label_;
+    const CommitOwnerScope& scope_;
+};
 }  // namespace
 
 struct CommitGroupJournalFile::Impl {
@@ -1531,6 +1627,17 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     RequireNoPendingMetadata();
     if (ReadManifestBytes(true) != catalog_bytes) Damage("catalog manifest changed during proof admission");
     return proofs;
+}
+
+std::optional<CommitOwnerSelectedObservation> CommitOwnerArtifactIo::ReadSelectedObservation(
+    const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const {
+    RequireNoPendingMetadata();
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    auto selected = ObservationTrees(objects, label, impl_->scope).Select(root, key);
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    RequireNoPendingMetadata();
+    return selected;
 }
 
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,

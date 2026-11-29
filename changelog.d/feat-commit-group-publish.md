@@ -5,3 +5,4 @@
 - Detect later records under damaged recovery lengths, preserve delimited binary messages, and reject a WAL tail rewrite during discovery. (#136)
 - Verify retained-empty and never-written commit-group rollback anchors against committed coordinate-index cuts. (#136)
 - Preserve embedded binary values and check disputed extents for intact later WAL frames and journal decisions. (#136)
+- Bind selected recovery observation capsules to checked owner trees and exact certified journal decisions. (#136)

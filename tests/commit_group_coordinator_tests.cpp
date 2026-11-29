@@ -839,6 +839,211 @@ void RecoveryEmptyAnchors() {
     f.Sentinel();
 }
 
+struct RecoveryObservationFixture {
+    Path root_path{};
+    CommitOwnerRoot empty{};
+    CommitOwnerRoot selected{};
+    CommitOwnerGroupValue group{};
+    std::array<CommitOwnerMemberValue, 2U> members{};
+    std::array<CommitOwnerObservation, 2U> capsules{};
+    std::array<CommitOwnerObjectRef, 2U> member_refs{};
+    std::array<CommitOwnerObjectRef, 2U> capsule_refs{};
+
+    RecoveryObservationFixture(const Path& root, const CommitOwnerRoot& initial, CommitOwnerArtifactIo& io)
+        : root_path(root), empty(initial), selected(empty) {
+        selected.generation = empty.generation + 1U;
+        CommitGroupDecision decision;
+        decision.directory_id = kScope.directory_id;
+        decision.id = kRecoveryGroup;
+        decision.versions.push_back({kRecoveryEpoch, 12U, "alpha"});
+        for (const auto& coord : kRecoveryCoords) {
+            CommitGroupMember member;
+            member.table_epoch = kRecoveryEpoch;
+            member.coord = coord;
+            member.kind = CommitGroupMemberKind::kObserved;
+            member.revision = 12U;
+            member.commit_time_ms = 34U;
+            member.schema_version = 1U;
+            decision.members.push_back(member);
+        }
+        const auto raw = SerializeCommitGroupDecision(decision);
+        const auto context = empty.reference_context;
+        std::uint64_t end = 0U;
+        {
+            auto journal = io.OpenJournal(context);
+            (void)journal.Scan(io.ReadJournalInventory(empty.journal_inventory).value);
+            end = journal.Append(raw);
+            journal.Sync();
+        }
+        const CommitJournalCut cut{end, kRecoveryGroup, CommitRecordKind::kDecision,
+            crypto::Sha256Of(LoadFile(Leaf(root, context)))};
+        selected.journal_inventory = io.StageJournalInventory({context, 2U, cut}).reference;
+        selected.reference_replay = cut;
+
+        group.scope = kScope;
+        group.generation = selected.generation;
+        group.group_id = kRecoveryGroup;
+        group.decision_sha256 = crypto::Sha256Of(raw);
+        group.source = CommitOwnerJournalRecord{context, CommitRecordKind::kDecision, kCommitJournalHeaderBytes,
+            raw.size(), group.decision_sha256};
+        for (std::size_t i = 0U; i < members.size(); ++i) {
+            members[i] = {kScope, selected.generation, kRecoveryGroup, group.decision_sha256, i, members.size(),
+                {kRecoveryEpoch, 2U, kRecoveryCoords[i]}, CommitGroupMemberKind::kObserved, 12U, 34U, 1U};
+            capsules[i] = {kScope, selected.generation, members[i], CommitOwnerNativeRef{CommitOwnerNativeKind::kImage, 1024U, {9U}}};
+            member_refs[i] = SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(members[i]));
+            capsule_refs[i] = SaveObject(CommitOwnerObjectKind::kObservation, SerializeCommitOwnerObservation(capsules[i]));
+        }
+        group.members = Set(io, CommitOwnerTreeKind::kMembers, member_refs);
+        group.owners = Set(io, CommitOwnerTreeKind::kOwnerEdges, {});
+        group.observations = Set(io, CommitOwnerTreeKind::kObservations, capsule_refs);
+        selected.group_tree = GroupPage(io, group);
+    }
+
+    Path ObjectPath(const CommitOwnerObjectRef& ref) const {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string name;
+        for (const auto byte : ref.sha256) { name.push_back(digits[byte >> 4U]); name.push_back(digits[byte & 15U]); }
+        return root_path / kObjects / name;
+    }
+
+    CommitOwnerObjectRef SaveObject(CommitOwnerObjectKind kind, std::span<const std::uint8_t> bytes) const {
+        const CommitOwnerObjectRef ref{kind, bytes.size(), crypto::Sha256Of(bytes)};
+        AtomicWrite(ObjectPath(ref), Bytes(bytes.begin(), bytes.end()), true, true);
+        return ref;
+    }
+
+    CommitOwnerPage LeafPage(CommitOwnerTreeKind tree, std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) const {
+        CommitOwnerPage page;
+        page.scope = kScope;
+        page.generation = selected.generation;
+        page.tree = tree;
+        page.node = CommitOwnerNodeKind::kLeaf;
+        page.prefix.assign(key.begin(), key.end());
+        page.subtree_keys = 1U;
+        page.subtree_bytes = kCommitOwnerEmptyPageBytes + key.size() + kCommitOwnerReferenceBytes + ref.bytes;
+        page.value = ref;
+        return page;
+    }
+
+    CommitOwnerSet Set(CommitOwnerArtifactIo& io, CommitOwnerTreeKind tree, std::span<const CommitOwnerObjectRef> values) const {
+        CommitOwnerSetHasher hash(tree);
+        CommitOwnerPage page;
+        page.scope = kScope;
+        page.generation = selected.generation;
+        page.tree = tree;
+        if (values.size() == 2U) {
+            // Ordinals zero and one share all key bytes before the last edge.
+            const auto first = EncodeCommitOwnerMemberKey({kRecoveryGroup, 0U});
+            page.node = CommitOwnerNodeKind::kBranch;
+            page.prefix.assign(first.begin(), first.end() - 1);
+            page.subtree_bytes += page.prefix.size() + 72U * values.size();
+            for (std::size_t i = 0U; i < values.size(); ++i) {
+                const auto key = EncodeCommitOwnerMemberKey({kRecoveryGroup, i});
+                const auto leaf = LeafPage(tree, key, values[i]);
+                const auto ref = io.StagePage(leaf).reference;
+                page.children.push_back({key.back(), leaf.subtree_keys, leaf.subtree_bytes, ref});
+                page.subtree_keys += leaf.subtree_keys;
+                page.subtree_bytes += leaf.subtree_bytes;
+                hash.Add(key, values[i]);
+            }
+        } else {
+            assert(values.empty());
+        }
+        return {io.StagePage(page).reference, page.subtree_keys, page.subtree_bytes, hash.Finish()};
+    }
+
+    CommitOwnerObjectRef GroupPage(CommitOwnerArtifactIo& io, const CommitOwnerGroupValue& value) const {
+        const auto ref = SaveObject(CommitOwnerObjectKind::kGroupValue, SerializeCommitOwnerGroup(value));
+        const auto key = EncodeCommitOwnerGroupKey(value.group_id);
+        return io.StagePage(LeafPage(CommitOwnerTreeKind::kGroups, key, ref)).reference;
+    }
+};
+
+void RecoverySelectedObservations() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    const CommitOwnerMemberKey key{kRecoveryGroup, 0U};
+    const auto find = [&] { return owner.FindRecoveryObservation(key); };
+    RejectWith("requires an ACTIVE owner", [&] { (void)find(); });
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(files.empty));
+    assert(!find());
+    const auto select = [&](const CommitOwnerRoot& root) { Save(f.root / kRoot, SerializeCommitOwnerRoot(root)); };
+    select(files.selected);
+    assert(find() == files.capsules[0]);
+    assert(owner.FindRecoveryObservation({kRecoveryGroup, 1U}) == files.capsules[1]);
+    assert(!owner.FindRecoveryObservation({{7U}, 0U}));
+    RejectWith("outside the selected member set", [&] { (void)owner.FindRecoveryObservation({kRecoveryGroup, 2U}); });
+    const CommitGroupCoordinator reader(f.root, kScope);
+    RejectWith("requires the exclusive writer", [&] { (void)reader.FindRecoveryObservation(key); });
+    RejectWith("nonempty owner trees", [&] { (void)owner.AdmitSelection(files.selected); });
+
+    auto bad = files.selected;
+    bad.reference_replay = files.empty.reference_replay;
+    select(bad);
+    RejectWith("past the selected reference replay cut", [&] { (void)find(); });
+    bad.journal_inventory = files.empty.journal_inventory;
+    select(bad);
+    RejectWith("differs from the certified decision", [&] { (void)find(); });
+    auto group = files.group;
+    const auto source = std::get<CommitOwnerJournalRecord>(group.source);
+    group.source = CommitOwnerSealSource{source.bytes + 108U, {0xABU}};
+    bad = files.selected;
+    bad.group_tree = files.GroupPage(io, group);
+    select(bad);
+    RejectWith("requires a decision in the selected journal generation", [&] { (void)find(); });
+
+    group = files.group;
+    group.observations.sha256.front() ^= 1U;
+    bad.group_tree = files.GroupPage(io, group);
+    select(bad);
+    RejectWith("set digest or count differs", [&] { (void)find(); });
+
+    group = files.group;
+    group.observations = files.Set(io, CommitOwnerTreeKind::kObservations, {});
+    bad.group_tree = files.GroupPage(io, group);
+    select(bad);
+    RejectWith("selected observation capsule is missing", [&] { (void)find(); });
+
+    group = files.group;
+    auto page = io.ReadPage(group.members.root, CommitOwnerTreeKind::kMembers, group.generation).value;
+    page.children.back().page = page.children.front().page;
+    group.members.root = io.StagePage(page).reference;
+    bad.group_tree = files.GroupPage(io, group);
+    select(bad);
+    RejectWith("child prefix, context or digest binding", [&] { (void)find(); });
+
+    auto capsule = files.capsules[0];
+    ++capsule.member.commit_time_ms;
+    auto refs = files.capsule_refs;
+    refs[0] = files.SaveObject(CommitOwnerObjectKind::kObservation, SerializeCommitOwnerObservation(capsule));
+    group = files.group;
+    group.observations = files.Set(io, CommitOwnerTreeKind::kObservations, refs);
+    bad.group_tree = files.GroupPage(io, group);
+    select(bad);
+    RejectWith("original observation membership binding", [&] { (void)find(); });
+
+    auto member_refs = files.member_refs;
+    member_refs[0] = files.SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(capsule.member));
+    group.members = files.Set(io, CommitOwnerTreeKind::kMembers, member_refs);
+    bad.group_tree = files.GroupPage(io, group);
+    select(bad);
+    RejectWith("covered member producing binding", [&] { (void)find(); });
+
+    select(files.selected);
+    const auto path = files.ObjectPath(files.capsule_refs[0]);
+    const auto capsule_bytes = LoadFile(path);
+    auto damaged = capsule_bytes;
+    damaged.back() ^= 1U;
+    Save(path, damaged);
+    RejectWith("object raw digest mismatch", [&] { (void)find(); });
+    assert(LoadFile(path) == damaged);
+    Save(path, capsule_bytes);
+    assert(find() == files.capsules[0]);
+    f.Sentinel();
+}
+
 void RecoveryMembership() {
     Fixture f;
     CommitGroupCoordinator writer(f.root, kScope, f.lock, false);
@@ -1269,6 +1474,42 @@ void EmptyAnchorCrashBoundaries(const Path& executable) {
         assert(!std::filesystem::exists(files.native.image_path) && !std::filesystem::exists(files.native.wal_path));
     }
 }
+
+[[noreturn]] void CrashObservationSelection(const Path& root, bool publish) {
+    ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+    CommitGroupCoordinator owner(root, kScope, lock, false);
+    CommitOwnerArtifactIo io(root, kScope, lock, false);
+    // The fixture selects an ACTIVE root only to exercise the reader.
+    const auto select = [&](const CommitOwnerRoot& value) {
+        const auto bytes = SerializeCommitOwnerRoot(value);
+        AtomicWrite(root / kRoot, Bytes(bytes.begin(), bytes.end()), true, true);
+    };
+    const auto empty = PrepareRecoveryFixture(root, owner);
+    select(empty);
+    const RecoveryObservationFixture files(root, empty, io);
+    if (publish) select(files.selected);
+    ExitAbruptly(86);
+}
+
+void ObservationCrashBoundaries(const Path& executable) {
+    for (const bool publish : {false, true}) {
+        test::ScopedTempDir temporary("chunkdb-group-observation-crash");
+        const auto root = std::filesystem::canonical(temporary.path());
+        assert(CrashChild(executable, root, publish ? 1U : 0U, "--observation-proof-crash") == 86);
+        const auto canonical = LoadFile(root / kRoot);
+        ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+        CommitGroupCoordinator owner(root, kScope, lock, false);
+        const auto selected = owner.ReadOwner();
+        assert(selected && selected->value.state == CommitOwnerState::kActive);
+        const auto journal_path = Leaf(root, selected->value.reference_context);
+        const auto journal = LoadFile(journal_path);
+        assert(journal.size() > kCommitJournalHeaderBytes);
+        const auto capsule = owner.FindRecoveryObservation({kRecoveryGroup, 0U});
+        assert(capsule.has_value() == publish);
+        if (capsule) assert(capsule->member.coverage.coord == kRecoveryCoords[0] && capsule->member.revision == 12U);
+        assert(LoadFile(root / kRoot) == canonical && LoadFile(journal_path) == journal);
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1279,6 +1520,8 @@ int main(int argc, char** argv) {
         CrashNativeProof(argv[2], static_cast<NativeProofCrashPoint>(std::stoul(argv[3])));
     if (argc == 4 && std::string_view(argv[1]) == "--empty-anchor-crash")
         CrashEmptyAnchor(argv[2], static_cast<EmptyAnchorCrashPoint>(std::stoul(argv[3])));
+    if (argc == 4 && std::string_view(argv[1]) == "--observation-proof-crash")
+        CrashObservationSelection(argv[2], std::stoul(argv[3]) != 0U);
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"absent", Absent}, Case{"bootstrap", Bootstrap}, Case{"inactive-generation", InactiveGeneration},
         Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection},
@@ -1286,6 +1529,7 @@ int main(int argc, char** argv) {
         Case{"recovery-scratch-write-failure", RecoveryScratchWriteFailure},
         Case{"recovery-membership", RecoveryMembership}, Case{"recovery-native-proofs", RecoveryNativeProofs},
         Case{"recovery-empty-anchors", RecoveryEmptyAnchors},
+        Case{"recovery-selected-observations", RecoverySelectedObservations},
         Case{"standalone-recovery-native-proofs", StandaloneRecoveryNativeProofs}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
@@ -1295,6 +1539,7 @@ int main(int argc, char** argv) {
             const auto executable = std::filesystem::absolute(argv[0]);
             NativeProofCrashBoundaries(executable);
             EmptyAnchorCrashBoundaries(executable);
+            ObservationCrashBoundaries(executable);
             return 0;
         }
         return 2;

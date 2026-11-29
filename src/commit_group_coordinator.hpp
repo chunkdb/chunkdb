@@ -97,6 +97,11 @@ class CommitGroupCoordinator {
     [[nodiscard]] CommitGroupRecoveryNativeProofs VerifyRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
 
+    // With exclusive quiescence, bind the selected capsule to a certified decision in
+    // the current journal. A missing group or a member requiring no capsule
+    // returns none. Native producing-state admission belongs to replay.
+    [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
+
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims
     // the feature; late initialization of an existing directory is forbidden.
@@ -112,6 +117,8 @@ class CommitGroupCoordinator {
     void ValidateActivation(const CommitGroupActivation& candidate) const;
 
   private:
+    [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
+        const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     CommitOwnerScope scope_;

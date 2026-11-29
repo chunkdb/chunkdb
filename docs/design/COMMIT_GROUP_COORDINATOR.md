@@ -55,6 +55,8 @@ After the paired scan rechecks the native bindings, the membership pass streams 
 
 `VerifyRecoveryNativeProofs` checks a changed decision member's canonical rollback anchor and any declared certified pre-group WAL prefix. It uses the managed label from the caller's native inventory, or the standalone root, and matches the manifest scope, epoch and dimensions before deriving the chunk paths. Image anchors bind exact image bytes. Empty anchors require an absent image and use the committed coordinate-index selection. The coordinator rechecks the canonical owner around the read. The planner still needs to join these facts to the other sources and resolve any earlier GROUP frames before it can authorize replay or repair.
 
+`FindRecoveryObservation` resolves one ordinal under the canonical ACTIVE root and exclusive quiescence. It follows the selected group path, validates both sets of pages and their ordered key and reference digests, and parses the requested member and capsule by exact native object length and SHA-256. It matches the group's source to a certified decision at or below the selected reference replay cut in the current journal generation, compares the capsule and member with that decision, and rechecks the canonical owner before returning. This point lookup scans the journal and the two sets for the requested group. The other leaf values, native producing state, seals, coverage, and retained owner edges require further admission.
+
 ## Verification
 
 `chunkdb_verify --data-dir <path>` checks the canonical INACTIVE root of a catalog or standalone store whose manifest claims `commit_groups` before checking chunk artifacts.

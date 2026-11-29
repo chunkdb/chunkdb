@@ -1,7 +1,9 @@
 #include "commit_group_coordinator.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "process_lock.hpp"
 #include "store_manifest.hpp"
@@ -48,13 +50,18 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
     if (root.scope != scope_) Fail("owner root names another scope");
     if (root.state == CommitOwnerState::kPending) Fail("pending owner replacement is not admitted by this build");
     if (root.state != CommitOwnerState::kActive) Fail("owner root has no selections");
-    // Native tree traversal and replacement plans are not yet admitted.
+    // Observation lookup alone cannot admit all coverage and owner references.
     for (const auto tree : {CommitOwnerTreeKind::kCoverage, CommitOwnerTreeKind::kGroups}) {
         const auto& reference = tree == CommitOwnerTreeKind::kCoverage ? root.coverage_tree : root.group_tree;
         const auto page = io_.ReadPage(reference, tree, root.generation);
         ValidateCommitOwnerRootPage(root, tree, page.value, page.reference);
         if (page.value.node != CommitOwnerNodeKind::kEmpty) Fail("nonempty owner trees are not admitted by this build");
     }
+    return AdmitJournalSelection(root, visit, binding);
+}
+
+CommitGroupSelection CommitGroupCoordinator::AdmitJournalSelection(const CommitOwnerRoot& root,
+    const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const {
     CommitGroupSelection selection{io_.ReadJournalInventory(root.journal_inventory), {}, {}};
     const auto& context = selection.journal.value.context;
     // The named generation stays pinned while both cursors are admitted.
@@ -136,6 +143,40 @@ CommitGroupRecoveryNativeProofs CommitGroupCoordinator::VerifyRecoveryNativeProo
     const auto current = ReadOwner();
     if (!current || current->reference != owner->reference) Fail("canonical owner changed during recovery proof verification");
     return proofs;
+}
+
+std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObservation(const CommitOwnerMemberKey& key) const {
+    if (!writable_) Fail("recovery observation requires the exclusive writer");
+    const auto owner = ReadOwner();
+    if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("recovery observation requires an ACTIVE owner");
+    auto selected = io_.ReadSelectedObservation(owner->value, key);
+    if (selected) {
+        const auto* source = std::get_if<CommitOwnerJournalRecord>(&selected->group.source);
+        if (!source || source->kind != CommitRecordKind::kDecision || source->context != owner->value.reference_context)
+            Fail("observation requires a decision in the selected journal generation");
+        bool found = false;
+        crypto::Sha256Digest binding{};
+        (void)AdmitJournalSelection(owner->value, [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
+            if (record.offset != source->offset) return;
+            const auto* decision = std::get_if<CommitGroupDecision>(&value);
+            if (!certified || !decision || record.bytes != source->bytes || record.sha256 != source->sha256)
+                Fail("observation source differs from the certified decision");
+            const auto cut = owner->value.reference_replay.bytes;
+            if (record.offset > cut || record.bytes > cut - record.offset)
+                Fail("observation source is past the selected reference replay cut");
+            const auto observed = std::count_if(decision->members.begin(), decision->members.end(), [](const auto& member) {
+                return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
+            });
+            ValidateCommitOwnerGroupBinding(selected->group, {decision->directory_id, decision->id, record.sha256,
+                decision->durability, decision->members.size(), static_cast<std::uint64_t>(observed)});
+            ValidateCommitOwnerMemberBinding(selected->member, key, selected->member.coverage, *decision, record.sha256);
+            found = true;
+        }, &binding);
+        if (!found) Fail("observation source is absent from the certified journal");
+    }
+    const auto current = ReadOwner();
+    if (!current || current->reference != owner->reference) Fail("canonical owner changed during recovery observation");
+    return selected ? std::move(selected->capsule) : std::nullopt;
 }
 
 CommitOwnerStagedArtifact CommitGroupCoordinator::InstallInactiveOwner() {
