@@ -24,11 +24,13 @@ OK
 
 ## Guarantees
 
-- Your first executable statement after BEGIN, including PING or DESCRIBE, captures one directory cut. A table that cannot be included stays unavailable for that attempt. If it was busy during capture, using it returns `CONFLICT reason=snapshot_busy`.
+- Your first executable statement after BEGIN, including PING or DESCRIBE, captures one directory cut for tables you have READ access to. A table that cannot be included stays unavailable for that attempt. If it was busy during capture, using it returns `CONFLICT reason=snapshot_busy`.
+- Start a new transaction to include a table you gain access to after capture.
 - Reads see the captured revision of their table and your own pending writes to that table.
 - The first staged write selects the transaction's write table. A write to a second table returns `INVALID_ARGUMENT` and leaves the earlier writes staged.
 - Other connections see none of your changes before COMMIT.
 - COMMIT with writes checks every chunk you read or wrote, including reads from other tables, for intervening changes.
+- DESCRIBE's snapshot revision is informational. COMMIT checks the described table's identity and snapshot registration. A data write elsewhere in that table only conflicts if it changes a chunk in the transaction's read or write set.
 - COMMIT checks that the tables you used still have their original identities and snapshot owners. DROP, SWAP and RENAME wait while COMMIT holds their table leases.
 - A successful COMMIT survives a crash in every durability mode.
 - A conflict applies none of your transaction's writes; retry the complete operation.
@@ -57,12 +59,13 @@ A long scan beside heavy writes therefore costs memory up to `--txn-history-byte
 | Duration from BEGIN | 5000 ms, `--txn-max-duration-ms` |
 | Written chunks in one table | 1024, `--txn-max-written-chunks` |
 | Distinct table and chunk-coordinate pairs read, except READ ONLY | 8192, `--txn-max-read-chunks` |
-| Private written chunks per transaction | 16777216 bytes, `--txn-max-bytes` |
-| Private written chunks across transactions | 268435456 bytes, `--txn-total-bytes` |
+| Snapshot bookkeeping and private written chunks per transaction | 16777216 bytes, `--txn-max-bytes` |
+| Snapshot bookkeeping and private written chunks across transactions | 268435456 bytes, `--txn-total-bytes` |
 | Earlier chunk states per table | 67108864 bytes, `--txn-history-bytes` |
 | Earlier chunk states across tables | no limit, `--txn-history-total-bytes` |
 
 Exceeding a chunk-count, area-response or write-memory limit rejects the statement and leaves the transaction open without adding its reads or writes.
+Capture reserves its bookkeeping budget before registering snapshots. If the budget is full, the first statement fails with INVALID_ARGUMENT and can be retried when capacity is available.
 SET CHUNK is checked against the written-chunk and write-memory limits before the form is decoded, by the smallest size the chunk state it writes can take.
 A form over a limit receives INVALID_ARGUMENT for that limit, even when it is also malformed.
 History pressure ends the oldest transactions with CONFLICT; past `--txn-history-total-bytes`, those of the table whose write needs room.

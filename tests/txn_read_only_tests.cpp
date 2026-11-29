@@ -379,15 +379,18 @@ struct PausedWrite {
     }
 };
 
+struct ScanWait final : chunkdb::FeedTestHook {
+    std::promise<void> waiting;
+    void Run(Point point, std::uint64_t) override {
+        if (point == Point::kBeforeCompletionWait) waiting.set_value();
+    }
+    void Wait() { assert(waiting.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready); }
+};
+
 // A direct store snapshot can include an unfinished version. The scan
 // checks its producer and reaches the wait before that writer is released.
 void TestScanWaitsForIncludedWrites() {
-    struct ScanWait final : chunkdb::FeedTestHook {
-        std::promise<void> waiting;
-        void Run(Point point, std::uint64_t) override {
-            if (point == Point::kBeforeCompletionWait) waiting.set_value();
-        }
-    } hook;
+    ScanWait hook;
     Fixture f;
     const auto first = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
     PausedWrite paused(f, &hook);
@@ -396,7 +399,7 @@ void TestScanWaitsForIncludedWrites() {
     assert(store.GetBlockWithVersionAt(*snapshot, 0, 0).version == first);
     chunkdb::ChunkIdentityScanPage page;
     std::thread scanner([&] { page = store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U); });
-    assert(hook.waiting.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    hook.Wait();
     const auto version = paused.Finish();
     scanner.join();
     assert(page.entries.size() == 2U && page.entries[0].version == first && page.entries[1].version == version);
@@ -417,7 +420,8 @@ void TestScanWaitEnds() {
         ExpectReply(f.Run(reader, "ROLLBACK"), "+OK\r\n");
         (void)paused.Finish();
     }
-    PausedWrite paused(f);
+    ScanWait hook;
+    PausedWrite paused(f, &hook);
     auto& store = paused.Store();
     const auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(60));
     chunkdb::StatementControl control(std::chrono::steady_clock::now(), 0U);
@@ -431,6 +435,7 @@ void TestScanWaitEnds() {
             stopped = error.reason() == chunkdb::StatementStopReason::kCancelled;
         }
     });
+    hook.Wait();
     assert(control.RequestStop(chunkdb::StatementStopReason::kCancelled));
     scanner.join();
     assert(stopped);

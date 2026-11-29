@@ -1867,17 +1867,7 @@ std::string CommandEngine::ExecuteStatement(
         if (auto* txn = session.transaction.get(); txn != nullptr && !txn->captured &&
             !SessionControl(parsed.statement) && !std::holds_alternative<cql::Begin>(parsed.statement) &&
             !std::holds_alternative<cql::Commit>(parsed.statement) && !std::holds_alternative<cql::Rollback>(parsed.statement)) {
-            SessionTransaction::Tables tables;
-            for (auto& captured : catalog_->CaptureTxnSnapshots(TxnRemaining(*txn), StatementStopToken())) {
-                auto& entry = tables[captured.name];
-                entry.table = std::move(captured.table);
-                entry.snapshot = std::move(captured.snapshot);
-                entry.unavailable = std::move(captured.unavailable);
-            }
-            CheckStatementCancellation();
-            (void)TxnRemaining(*txn);
-            txn->tables.swap(tables);
-            txn->captured = true;
+            CaptureTxnTables(session, *txn);
         }
         // After a statement that can change the catalog, finished or failed,
         // catalog watches receive what changed.
@@ -2263,6 +2253,7 @@ std::string CommandEngine::ExecuteStatement(
                         auto& txn = *session.transaction;
                         auto& table = TxnTable(txn, get.table);
                         const ChunkCoord coord = BlockCoord(store.geometry(), get.x, get.y, get.z);
+                        RequireTxnPointReadRoom(txn, table, coord);
                         const auto own = table.writes.find(coord);
                         if (own != table.writes.end()) values = get.dims == 3U
                             ? store.BlockInState3D(own->second, get.x, get.y, get.z)
@@ -2401,6 +2392,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (session.transaction != nullptr) {
                         auto& txn = *session.transaction;
                         auto& table = TxnTable(txn, get.table);
+                        RequireTxnPointReadRoom(txn, table, coord);
                         const auto own = table.writes.find(coord);
                         private_state = own != table.writes.end();
                         state = own != table.writes.end() ? own->second
@@ -3604,21 +3596,30 @@ Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string&
     return lease;
 }
 
+namespace {
+[[nodiscard]] std::invalid_argument TxnReadChunksError(std::size_t limit) {
+    return std::invalid_argument("a transaction reads at most " + std::to_string(limit) + " chunks");
+}
+}
+
+void CommandEngine::RequireTxnPointReadRoom(
+    const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const {
+    const auto limit = catalog_->query_limits().txn_max_read_chunks;
+    if (!txn.read_only && txn.read_chunks >= limit && !table.read_set.contains(coord))
+        throw TxnReadChunksError(limit);
+}
+
 void CommandEngine::TxnRead(SessionTransaction& txn, SessionTxnTable& table, std::span<const ChunkCoord> coords) const {
     if (txn.read_only) {
         table.touched = true;
         return;
     }
     const auto limit = catalog_->query_limits().txn_max_read_chunks;
-    const auto too_many = [&] {
-        throw std::invalid_argument(
-            "a transaction reads at most " + std::to_string(limit) + " chunks");
-    };
-    if (txn.read_chunks > limit) too_many();
+    if (txn.read_chunks > limit) throw TxnReadChunksError(limit);
     std::set<ChunkCoord, ChunkCoordLess> additions;
     for (const auto& coord : coords) {
         if (table.read_set.contains(coord) || additions.contains(coord)) continue;
-        if (additions.size() >= limit - txn.read_chunks) too_many();
+        if (additions.size() >= limit - txn.read_chunks) throw TxnReadChunksError(limit);
         additions.insert(coord);
     }
     txn.read_chunks += additions.size();
@@ -3634,17 +3635,63 @@ namespace {
 
 [[nodiscard]] std::invalid_argument TxnMaxBytesError(std::size_t bytes, std::size_t limit) {
     return std::invalid_argument(
-        "the transaction's changes would take " + std::to_string(bytes) + " bytes, more than --txn-max-bytes (" +
+        "the transaction would take " + std::to_string(bytes) + " bytes, more than --txn-max-bytes (" +
         std::to_string(limit) + ")");
 }
 
 [[nodiscard]] std::invalid_argument TxnTotalBytesError(std::size_t limit) {
     return std::invalid_argument(
         "open transactions hold more than --txn-total-bytes (" + std::to_string(limit) +
-        ") of changes; try again later");
+        ") for snapshots and changes; try again later");
 }
 
+struct SnapshotBudgetFull final : std::invalid_argument {
+    explicit SnapshotBudgetFull(std::size_t limit) : std::invalid_argument(TxnTotalBytesError(limit)) {}
+};
+
 }  // namespace
+
+void CommandEngine::CaptureTxnTables(SessionState& session, SessionTransaction& txn) {
+    const User* user = CurrentUser(session);
+    struct Reservation {
+        TxnBudget& budget;
+        std::size_t bytes = 0U;
+        ~Reservation() { budget.bytes.fetch_sub(bytes); }
+    };
+    const auto capture = [&] {
+        Reservation reserved{txn_budget_};
+        const auto reserve_entry = [&](const std::string& name) {
+            if (config_.require_auth && (!user || !RightOn(*user, name))) return false;
+            const auto amount = SessionTransaction::SnapshotTableBytes(name);
+            if (amount > config_.txn_max_bytes || reserved.bytes > config_.txn_max_bytes - amount)
+                throw std::invalid_argument("the transaction's snapshot would exceed --txn-max-bytes (" +
+                    std::to_string(config_.txn_max_bytes) + ")");
+            if (!txn_budget_.TryReserve(amount, config_.txn_total_bytes))
+                throw SnapshotBudgetFull(config_.txn_total_bytes);
+            reserved.bytes += amount;
+            return true;
+        };
+        SessionTransaction::Tables tables;
+        for (auto& captured : catalog_->CaptureTxnSnapshots(TxnRemaining(txn), StatementStopToken(), reserve_entry)) {
+            auto& entry = tables[std::move(captured.name)];
+            entry.table = std::move(captured.table);
+            entry.snapshot = std::move(captured.snapshot);
+            entry.unavailable = std::move(captured.unavailable);
+        }
+        CheckStatementCancellation();
+        (void)TxnRemaining(txn);
+        txn.tables.swap(tables);
+        txn.bytes += std::exchange(reserved.bytes, 0U);
+        txn.captured = true;
+    };
+    try { capture(); }
+    catch (const SnapshotBudgetFull&) {
+        // Expired attempts can release history and large private copies.
+        // Do that outside the directory lock before trying the reservation again.
+        EndExpiredTransactions();
+        capture();
+    }
+}
 
 void CommandEngine::RequireTxnRoom(
     const SessionTransaction& txn,
@@ -3663,7 +3710,10 @@ void CommandEngine::RequireTxnRoom(
     // TxnWrite reserves the growth; this only refuses one that cannot fit
     // now, after ending expired transactions as TxnWrite does.
     if (after > before) {
-        const auto fits = [&] { return txn_budget_.bytes.load() + (after - before) <= config_.txn_total_bytes; };
+        const auto fits = [&] {
+            const auto used = txn_budget_.bytes.load();
+            return used <= config_.txn_total_bytes && after - before <= config_.txn_total_bytes - used;
+        };
         if (!fits()) {
             EndExpiredTransactions();
             if (!fits()) {
@@ -3715,11 +3765,7 @@ void CommandEngine::TxnWrite(
         if (after > before) {
             const std::size_t grown = after - before;
             const auto charge = [&] {
-                if (txn_budget_.bytes.fetch_add(grown) + grown <= config_.txn_total_bytes) {
-                    return true;
-                }
-                txn_budget_.bytes.fetch_sub(grown);
-                return false;
+                return txn_budget_.TryReserve(grown, config_.txn_total_bytes);
             };
             // Transactions past their duration hold their bytes until their
             // session's next statement; ending them may make room.
@@ -3912,6 +3958,7 @@ std::string CommandEngine::BlockWriteWithExpressions(
     auto& entry = TxnTable(txn, table);
     const ChunkCoord coord = BlockCoord(geometry, x, y, z);
     RequireTxnMessageRoom(txn, message);
+    if (plan.reads_chunk) RequireTxnPointReadRoom(txn, entry, coord);
     // Decided against the transaction's own copy of the chunk, or the block
     // at the snapshot, before the chunk joins the transaction's writes: a
     // refused statement takes no write room and copies nothing.

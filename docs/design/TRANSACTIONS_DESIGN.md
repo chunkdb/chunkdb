@@ -25,5 +25,5 @@ Cleanup after durable commit cannot turn success into rejection; an ambiguous du
 Recovery is idempotent and read-only observers obey the decision without modifying files.
 Feed publication groups the frames under one revision and completes postcommit bookkeeping before releasing its producer bound.
 
-Limits bound duration, chunk counts, private bytes and retained history; [server flags](../SERVER_FLAGS.md) list defaults.
+Limits bound duration, chunk counts, snapshot bookkeeping, private writes and retained history. [Server flags](../SERVER_FLAGS.md) lists defaults.
 Plain reads remain per chunk; only transaction reads provide a common snapshot across those chunks.

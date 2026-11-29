@@ -581,7 +581,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // Loaded and pinned before any is locked: a load may evict, and a
     // pinned chunk is never evicted.
     for (auto& target : targets) {
-        target.chunk = target.store->GetOrLoadRegularChunk(target.coord);
+        target.chunk = target.store->GetOrLoadRegularChunk(target.coord, snapshot.deadline_);
     }
 
     struct HeldLocks {

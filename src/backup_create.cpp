@@ -274,7 +274,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 std::unique_lock registry_lock(store.large_chunks_mutex_);
                 const auto registered = store.large_chunks_.find(lc);
                 std::shared_ptr<ChunkStore::LargeChunk> large;
-                std::unique_lock<std::mutex> large_lock;
+                std::unique_lock<ChunkStore::CacheMutex> large_lock;
                 if (registered != store.large_chunks_.end()) {
                     large = registered->second;
                     large_lock = std::unique_lock(large->mutex);

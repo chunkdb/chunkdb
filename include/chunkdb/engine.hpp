@@ -140,11 +140,17 @@ struct ChunkCoordLess {
 struct SessionTransaction;
 class BackupStreamTransport;
 
-// An engine's open transactions and the bytes of their private copies.
+// An engine's open transactions and their charged bytes.
 struct TxnBudget {
-    // The bytes of the private copies of all open transactions
-    // (--txn-total-bytes).
+    // The private copies and snapshot entries of all open transactions.
     std::atomic<std::size_t> bytes{0};
+    [[nodiscard]] bool TryReserve(std::size_t amount, std::size_t limit) {
+        auto used = bytes.load();
+        while (used <= limit && amount <= limit - used) {
+            if (bytes.compare_exchange_weak(used, used + amount)) return true;
+        }
+        return false;
+    }
     // Guards `open` and each open transaction's `in_statement`.
     std::mutex mutex;
     std::list<SessionTransaction*> open;
@@ -165,6 +171,12 @@ struct SessionTxnTable {
 // past --txn-max-duration-ms, so its bytes do not wait for the client.
 struct SessionTransaction {
     using Tables = std::map<std::string, SessionTxnTable, std::less<>>;
+    // Charge the persistent entry and history registration, both pass
+    // vectors, and room for their nodes, names and retained errors.
+    [[nodiscard]] static constexpr std::size_t SnapshotTableBytes(std::string_view name) noexcept {
+        return sizeof(Tables::value_type) + sizeof(TxnSnapshot) + 3U * sizeof(CatalogTxnSnapshot) +
+            32U * sizeof(void*) + 4U * name.size();
+    }
     // Registers the transaction in `budget`.
     SessionTransaction(TxnBudget* budget, std::chrono::steady_clock::time_point started);
     SessionTransaction(const SessionTransaction&) = delete;
@@ -187,7 +199,7 @@ struct SessionTransaction {
     std::size_t read_chunks = 0;
     // Points into tables after the first successfully staged write.
     SessionTxnTable* writer = nullptr;
-    // The bytes of the private writes, also counted in budget->bytes.
+    // The bytes of private writes and snapshot entries, also in budget->bytes.
     std::size_t bytes = 0;
     // The message a write's PUBLISH gave, which COMMIT publishes; at most
     // kMaxFeedMessageBytes, outside `bytes`.
@@ -559,6 +571,7 @@ class CommandEngine {
     // snapshot; its next statement answers CONFLICT reason=duration.
     void EndExpiredTransactions();
     [[nodiscard]] std::chrono::milliseconds TxnRemaining(const SessionTransaction& txn) const;
+    void CaptureTxnTables(SessionState& session, SessionTransaction& txn);
     [[nodiscard]] static SessionTxnTable& TxnTable(SessionTransaction& txn, const std::string& table);
     [[nodiscard]] Table::Lease LeaseTxnEntry(const SessionTransaction& txn, const SessionTxnTable& table);
     // A statement leases the original table and checks that it still owns
@@ -568,6 +581,7 @@ class CommandEngine {
     // AcquireNamedTable for a data write, refused with DISK_FULL while
     // TableCatalog::RequireDiskRoom refuses the table.
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
+    void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
     // Adds chunks to the transaction's read set, or throws past its limit
     // leaving it as it was.
     void TxnRead(SessionTransaction& txn, SessionTxnTable& table, std::span<const ChunkCoord> coords) const;

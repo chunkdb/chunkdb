@@ -92,11 +92,11 @@ The configured positive area bounds appear as both `max_area_chunks`/`max_respon
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
 The read bound counts distinct table and chunk-coordinate pairs and applies to ordinary BEGIN. READ ONLY keeps no chunk read set.
 
-BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut and records errors for tables unavailable at that cut.
+BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut for tables the session can read and records errors for authorized tables unavailable at that cut. The server charges snapshot bookkeeping to the transaction and server byte limits before registering snapshots.
 An authorized statement that uses a table that was busy or advanced during capture receives `CONFLICT reason=snapshot_busy`.
 COMMIT with writes returns the written table's revision, or null when it publishes nothing. A write to a second table returns `INVALID_ARGUMENT reason=invalid_argument` and leaves the earlier writes staged.
 COMMIT with writes checks for intervening changes to chunks read or written across the participating tables and returns `CONFLICT reason=chunk_changed` if one changed.
-Predecision chunk-lock and checkpoint waits can return `CONFLICT reason=duration` if the transaction deadline expires.
+Predecision cache-admission, chunk-lock and checkpoint waits can return `CONFLICT reason=duration` if the transaction deadline expires.
 Earlier relaxed writes used as inputs have their own durability boundary. See the [durability contract](DURABILITY_CONTRACT.md).
 An absent or changed snapshot table can return `CONFLICT reason=table_changed` on a table statement or COMMIT. See [Transaction statements](reference/TRANSACTION_STATEMENTS.md).
 
@@ -177,6 +177,7 @@ A bounded fixed-width value of the wrong length returns INVALID_ARGUMENT and pre
 ## Read metadata
 
 DESCRIBE returns `epoch`, `revision`, `dims`, and `chunk_columns` with the schema.
+Inside a transaction, DESCRIBE's snapshot `revision` is informational. COMMIT validates chunk observations from data statements.
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
 DESCRIBE of a fenced table adds `fenced` with its reason and encodes its frontier as null.

@@ -74,6 +74,11 @@ struct BackupTestAccess {
         std::unique_lock lock(gate.mutex_);
         assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.exclusive_waiters_ != 0U; }));
     }
+    static void WaitForMetadataDdl(TableCatalog& catalog) {
+        auto& gate = catalog.backup_metadata_gate_;
+        std::unique_lock lock(gate.mutex_);
+        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.shared_waiters_ != 0U; }));
+    }
 };
 }
 namespace {
@@ -821,6 +826,57 @@ void CommitDuringBackup(BackupTestHook::Point point) {
     catalog->SetBackupHookForTests(nullptr);
     assert(run("GET BLOCK 0 0 FROM dst") == "*1\r\n:1\r\n");
 }
+
+void CommitWhileDdlWaitsForBackup(bool waits_for_pin) {
+    ScopedTempDir temp("chunkdb-backup-ddl-and-commit");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto catalog = std::make_shared<TableCatalog>(Config(root / "source"));
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
+    SessionState txn;
+    const auto run = [&](std::string_view line) { return engine.Execute(txn, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with('%'));
+    assert(run("CREATE TABLE src (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE dst (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE spare (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("GET BLOCK 0 0 FROM src") == "_\r\n");
+    assert(run("SET BLOCK 0 0 IN dst n = 1") == "_\r\n");
+    Pause linking(BackupTestHook::Point::kAfterCut, "spare");
+    catalog->SetBackupHookForTests(&linking);
+    auto backup = std::async(std::launch::async, [&] { return catalog->BackupTo(root / "backup", {}); });
+    linking.Wait();
+    struct DdlArrival final : MigrationTestHook {
+        std::promise<void> arrived;
+        void Run(Point at, std::string_view table) override {
+            if (at == Point::kBeforeTableExclusive && table == "spare") arrived.set_value();
+        }
+    } ddl_arrival;
+    if (waits_for_pin) catalog->SetMigrationTestHook(&ddl_arrival);
+    auto ddl = std::async(std::launch::async, [&] {
+        if (waits_for_pin) {
+            auto options = catalog->default_options();
+            options.wal_group_commit_updates = 32U;
+            catalog->SetOptions("spare", options);
+        } else catalog->Drop("spare");
+    });
+    if (waits_for_pin) assert(ddl_arrival.arrived.get_future().wait_for(10s) == std::future_status::ready);
+    else BackupTestAccess::WaitForMetadataDdl(*catalog);
+    auto commit = std::async(std::launch::async, [&] {
+        const auto reply = run("COMMIT");
+        assert(reply.starts_with(':'));
+        assert(run("BEGIN READ ONLY") == "+OK\r\n");
+        assert(run("GET BLOCK 0 0 FROM dst") == "*1\r\n:1\r\n");
+        return run("COMMIT");
+    });
+    const bool finished = commit.wait_for(10s) == std::future_status::ready;
+    const bool ddl_still_waiting = ddl.wait_for(0s) == std::future_status::timeout;
+    linking.Release();
+    assert(finished && ddl_still_waiting && commit.get() == "_\r\n");
+    assert(backup.get().tables.size() == 3U);
+    ddl.get();
+    catalog->SetMigrationTestHook(nullptr);
+    catalog->SetBackupHookForTests(nullptr);
+}
 void ColdPinAndStagingAlias() {
     ScopedTempDir temp("chunkdb-backup-cold-pin");
     const auto root = std::filesystem::canonical(temp.path());
@@ -1504,6 +1560,8 @@ int main(int argc, char** argv) {
     CommitDuringBackup(BackupTestHook::Point::kBeforeStagingCreate);
     CommitDuringBackup(BackupTestHook::Point::kAfterCut);
     CommitDuringBackup(BackupTestHook::Point::kBeforeCopy);
+    CommitWhileDdlWaitsForBackup(false);
+    CommitWhileDdlWaitsForBackup(true);
     RetainedIdentityCutAndRestore();
     FailedIndexRefusesBackup();
     CancelBetweenBoundedWalReplayReads();

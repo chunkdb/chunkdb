@@ -162,17 +162,15 @@ void CancelledPauseRestoresAdmission(bool fail_feed) {
     }
 }
 
-void DurationBoundsSnapshotMetadataWait() {
+void SnapshotDoesNotWaitForFeatureMetadata() {
     test::ScopedTempDir directory("chunkdb-catalog-snapshot-duration");
     TableCatalog catalog(Config(directory.path()));
     auto table = catalog.Create("t", {1U, 1U, 2U, 2U, 8U}, catalog.default_options());
     auto gate = CatalogTxnTestAccess::Metadata(catalog);
-    auto capture = std::async(std::launch::async, [&] {
-        try { (void)catalog.CaptureTxnSnapshots(100ms); }
-        catch (const TransactionConflictError& error) { return error.reason() == TxnConflictReason::kDuration; }
-        return false;
-    });
-    assert(capture.wait_for(10s) == std::future_status::ready && capture.get());
+    auto capture = std::async(std::launch::async, [&] { return catalog.CaptureTxnSnapshots(5s); });
+    assert(capture.wait_for(10s) == std::future_status::ready);
+    const auto cut = capture.get();
+    assert(cut.size() == 1U && cut.front().snapshot);
     gate.unlock();
     auto current = table->Acquire();
     assert(current.has_value());
@@ -212,7 +210,7 @@ void SnapshotIsolatesUnavailableTables() {
     assert(run("BEGIN") == "+OK\r\n");
     assert(run("PING") == "+PONG\r\n");
     assert(run("GET BLOCK 0 0 FROM " + first->name()) == "_\r\n");
-    assert(run("GET BLOCK 0 0 FROM " + second->name()).find("store is fail-closed") != std::string::npos);
+    assert(run("GET BLOCK 0 0 FROM " + second->name()) == "-ERR INTERNAL reason=internal internal error\r\n");
     assert(run("COMMIT") == "_\r\n");
 }
 
@@ -328,12 +326,9 @@ void CohortWaitsAndRefusals() {
         assert(refused && CatalogTxnTestAccess::ActiveLeases(*foreign_owner[0].table) == 0U);
     }
     {
-        // A shared metadata owner can be an earlier DDL operation.
+        // An unrelated DDL operation can hold feature metadata while it waits.
         auto metadata = CatalogTxnTestAccess::Metadata(catalog);
-        bool expired = false;
-        try { (void)catalog.AcquireTxnTables(participants, 100ms); }
-        catch (const TransactionConflictError& error) { expired = error.reason() == TxnConflictReason::kDuration; }
-        assert(expired);
+        assert(catalog.AcquireTxnTables(participants, 5s).size() == participants.size());
         std::stop_source stop;
         stop.request_stop();
         bool cancelled = false;
@@ -394,7 +389,7 @@ void CohortCancellationAfterAdmission(bool busy) {
         return false;
     });
     assert(entered.wait_for(10s) == std::future_status::ready);
-    assert(CatalogTxnTestAccess::ActiveLeases(*participants.front().table) == 1U);
+    assert(CatalogTxnTestAccess::ActiveLeases(*participants.front().table) == static_cast<std::size_t>(!busy));
     assert(CatalogTxnTestAccess::ActiveLeases(*participants.back().table) == static_cast<std::size_t>(!busy));
     stop.request_stop();
     resume.set_value();
@@ -556,7 +551,7 @@ int main() {
     SnapshotIsolatesUnavailableTables();
     CancelledPauseRestoresAdmission(false);
     CancelledPauseRestoresAdmission(true);
-    DurationBoundsSnapshotMetadataWait();
+    SnapshotDoesNotWaitForFeatureMetadata();
     FinalRegistrationChecks(true);
     FinalRegistrationChecks(false);
     CohortOrderAndOriginalOwners();

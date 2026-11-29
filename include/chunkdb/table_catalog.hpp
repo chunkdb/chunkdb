@@ -388,6 +388,7 @@ class Table : public std::enable_shared_from_this<Table> {
         std::shared_ptr<Table> table_;
     };
     [[nodiscard]] AdmissionPause PauseAdmission(std::stop_token cancelled);
+    [[nodiscard]] std::optional<Lease> TryAcquireForTransaction();
     [[nodiscard]] std::optional<Lease> AcquireUntil(
         std::chrono::steady_clock::time_point deadline, std::stop_token cancelled);
     void ResumeAdmission() noexcept;
@@ -567,8 +568,11 @@ class TableCatalog {
     // Captures one common directory boundary before the first transaction
     // statement. Callers hold no table lease. A table without a certified
     // snapshot contributes its captured error for later authorized use.
+    // An optional callback filters names and reserves their credit before
+    // any snapshot is registered. It runs under the shared directory mutex.
     [[nodiscard]] std::vector<CatalogTxnSnapshot> CaptureTxnSnapshots(
-        std::chrono::milliseconds max_duration, std::stop_token cancelled = {});
+        std::chrono::milliseconds max_duration, std::stop_token cancelled = {},
+        const std::function<bool(const std::string&)>& reserve_entry = {});
     // Admits a statement on its original table. The participant owns the
     // table for the lifetime of the returned lease.
     [[nodiscard]] Table::Lease AcquireTxnTable(const CatalogTxnParticipant& participant,
@@ -838,6 +842,7 @@ class TableCatalog {
     void RequireUnusedEpoch(const StoreId& epoch, std::string_view except = {}) const;
     // RetireTable, with the table's name fenced until RecoverTable.
     void FenceTable(Table& table, const TableOptions& options, FenceNode fence);
+    [[nodiscard]] static std::string FencedMessage(std::string_view table, std::string_view reason);
     void ThrowIfFenced(std::string_view name) const;
     using ServedNode = std::map<std::string, std::shared_ptr<Table>, std::less<>>::node_type;
     [[nodiscard]] static ServedNode PrepareServed(const std::string& name);

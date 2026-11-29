@@ -62,11 +62,6 @@ constexpr const char* kFenceNarrowing = "a column narrowing could not be ended";
 constexpr const char* kWatchFenced = "watched table is fenced; watch it again after RECOVER TABLE";
 constexpr const char* kWatchRecovered = "watched table was recovered; watch it again to resume";
 
-[[nodiscard]] std::string FencedMessage(std::string_view table, std::string_view reason) {
-    return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
-           "; run RECOVER TABLE " + std::string(table);
-}
-
 [[nodiscard]] std::string OptionMismatchMessage(const std::string& mismatches) {
     return "server option flags differ from the options tables store:" + mismatches +
            ". A table keeps the options it was created with: omit the flag, pass the "
@@ -1670,6 +1665,11 @@ std::vector<TableInfo> TableCatalog::List() const {
 std::size_t TableCatalog::TableCount() const {
     std::shared_lock lock(tables_mutex_);
     return tables_.size();
+}
+
+std::string TableCatalog::FencedMessage(std::string_view table, std::string_view reason) {
+    return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
+           "; run RECOVER TABLE " + std::string(table);
 }
 
 std::shared_ptr<Table> TableCatalog::Require(std::string_view name) const {

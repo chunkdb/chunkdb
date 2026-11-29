@@ -793,6 +793,8 @@ enum class CachePausePoint {
     kLargeChunkAfterReservation,
     // Failed-load retirement is published, before the last local owner leaves.
     kLargeChunkAfterRetirement,
+    // A writable cache miss owns the container and is about to read files.
+    kColdChunkBeforeLoad,
     kCount,
 };
 
@@ -1526,10 +1528,35 @@ class ChunkStore {
         std::shared_ptr<StoreResources> owner_;
     };
 
-    struct LargeChunk {
-        explicit LargeChunk(LargeChunkReservation reservation) : reservation(std::move(reservation)) {}
-        LargeChunkReservation reservation;
+    // Cache locks keep the native mutex on the ordinary path. A store shares
+    // one wake-up channel for the transaction waiters on its cache locks.
+    struct CacheLockWait {
         std::mutex mutex;
+        std::condition_variable changed;
+        void Wake() noexcept;
+    };
+    class CacheMutex {
+      public:
+        explicit CacheMutex(CacheLockWait& wait) : wait_(wait) {}
+        void lock() { mutex_.lock(); }
+        bool try_lock() { return mutex_.try_lock(); }
+        void unlock() noexcept {
+            mutex_.unlock();
+            if (waiters_.load() != 0U) wait_.Wake();
+        }
+        [[nodiscard]] bool lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token stop);
+
+      private:
+        CacheLockWait& wait_;
+        std::mutex mutex_;
+        std::atomic<std::size_t> waiters_{0U};
+    };
+
+    struct LargeChunk {
+        LargeChunk(LargeChunkReservation reservation, CacheLockWait& wait)
+            : reservation(std::move(reservation)), mutex(wait) {}
+        LargeChunkReservation reservation;
+        CacheMutex mutex;
         std::unordered_map<ChunkCoord, std::shared_ptr<RegularChunk>, ChunkCoordHash> chunks;
         // Set under `mutex` when this container is dropped from
         // `large_chunks_` because it went empty. A thread that fetched this
@@ -1790,7 +1817,8 @@ class ChunkStore {
     std::unordered_set<std::string> wal_parent_dir_preparing_;
     std::size_t wal_parent_dir_waiters_ = 0;
 
-    mutable std::mutex large_chunks_mutex_;
+    mutable CacheLockWait cache_lock_wait_;
+    mutable CacheMutex large_chunks_mutex_{cache_lock_wait_};
     std::unordered_map<LargeChunkCoord, std::shared_ptr<LargeChunk>, LargeChunkCoordHash> large_chunks_;
     std::vector<LargeChunkCoord> eviction_large_chunk_ring_;
     // The last RegularChunk handed out per coordinate. If a fresh load finds
@@ -1854,9 +1882,14 @@ class ChunkStore {
         std::pair<std::uint64_t, std::uint64_t> read_only_generation{};
     };
 
-    [[nodiscard]] std::shared_ptr<LargeChunk> GetOrCreateLargeChunk(const LargeChunkCoord& large_coord);
-    void RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected);
-    [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord);
+    [[nodiscard]] static std::unique_lock<CacheMutex> LockCache(
+        CacheMutex& mutex, std::optional<std::chrono::steady_clock::time_point> deadline);
+    [[nodiscard]] std::shared_ptr<LargeChunk> GetOrCreateLargeChunk(const LargeChunkCoord& large_coord,
+        std::optional<std::chrono::steady_clock::time_point> deadline);
+    void RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected,
+        bool nonblocking = false);
+    [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);
