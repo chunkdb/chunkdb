@@ -287,6 +287,23 @@ void Refusals() {
         assert(catalog.Find("t_restored") == nullptr);
         assert(Throws<std::invalid_argument>([&] { catalog.SwapTables("t", "default"); }).find("read-only") != std::string::npos);
     }
+    {
+        // A recognized table feature still has to be enabled at the destination.
+        auto config = source.Config();
+        config.data_dir = source.root / "without-messages";
+        { TableCatalog initialized(config); }
+        auto directory = *ReadDataDirManifest(config.data_dir);
+        assert((directory.features.incompat & kFeatureMessages) != 0U);
+        directory.features.incompat &= ~kFeatureMessages;
+        AtomicWrite(DataDirManifestPath(config.data_dir), SerializeDataDirManifest(directory), true, true);
+        TableCatalog destination(config);
+        assert(Throws<std::invalid_argument>([&] { (void)destination.RestoreTable(source.Request()); })
+                   .find("but this data directory gives its tables") != std::string::npos);
+        assert(destination.TableCount() == 0U && destination.Fences().empty());
+        assert(destination.EnableFeature("messages"));
+        (void)destination.RestoreTable(source.Request());
+        assert(destination.Find("t_restored") != nullptr);
+    }
 }
 
 // Copy a backup into `copy` and damage it with `damage`; the restore is

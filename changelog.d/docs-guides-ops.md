@@ -1,0 +1,1 @@
+- Add the 2.0 operations guide and clarify durable feed rebuilds, partitioned slot resume, write durability and compatibility guarantees. (#68)

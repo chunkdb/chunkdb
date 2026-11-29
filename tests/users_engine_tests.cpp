@@ -608,6 +608,22 @@ void TestRenameGrantFailures() {
     assert(!revoked_inside);
     // The REVOKE came after the rename, when the old name had no grants.
     assert(grants().size() == 1U && grants().at("store") == chunkdb::Right::kWrite);
+
+    PauseRenameGrants cleanup;
+    std::optional<chunkdb::txn_test::ScopedEnv> fail_cleanup;
+    cleanup.at_forget = [&] { fail_cleanup.emplace("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_WRITE_FAIL_ONCE", "1"); };
+    const auto epoch = server.catalog->Find("store")->store_id();
+    server.users->SetMigrationTestHook(&cleanup);
+    const auto failed = server.Run(admin, "ALTER TABLE store RENAME TO final");
+    server.users->SetMigrationTestHook(nullptr);
+    assert(fail_cleanup.has_value());
+    fail_cleanup.reset();
+    ExpectError(failed, "INTERNAL");
+    assert(failed.find("was renamed to 'final', but its grants on the old name could not be removed") != std::string::npos);
+    assert(server.catalog->Find("store") == nullptr && server.catalog->Find("final")->store_id() == epoch);
+    assert(grants().at("store") == chunkdb::Right::kWrite && grants().at("final") == chunkdb::Right::kWrite);
+    ExpectReply(server.Run(admin, "REVOKE WRITE ON store FROM bot"), "+OK\r\n");
+    assert(!grants().contains("store") && grants().at("final") == chunkdb::Right::kWrite);
 }
 
 // A rename moves only the grants on the table's own name: prefix grants

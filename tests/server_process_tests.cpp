@@ -685,6 +685,30 @@ std::string Bits(unsigned char low, unsigned char high) {
     return std::string("*1\r\n$2\r\n") + static_cast<char>(low) + static_cast<char>(high) + "\r\n";
 }
 
+// A baseline scan includes relaxed writes still in memory. With no slot
+// maintenance, only the explicit barrier can preserve this batch on restart.
+void TestRelaxedScanBaselineAfterCrash(const std::string& binary) {
+    for (const bool flush : {false, true}) {
+        chunkdb::test::ScopedTempDir dir("chunkdb-process-relaxed-baseline");
+        const auto data = dir.path() / "data";
+        {
+            ServerProcess writer(binary, data);
+            assert(Command(writer.port(), "CREATE TABLE t (bits bits(16)) CHUNK 2 x 2") == "+OK\r\n");
+            assert(Command(writer.port(), "SET BLOCK 0 0 IN t bits = b'1111000011110000'").starts_with(":"));
+            assert(Command(writer.port(), "FLUSH WAL") == "+OK\r\n");
+
+            const auto revision = Command(writer.port(), "SET BLOCK 0 0 IN t bits = b'0000111100001111'");
+            assert(revision.starts_with(":"));
+            const auto scan = Command(writer.port(), "SCAN CHUNKS FROM t WITH DATA");
+            assert(scan.starts_with("%5\r\n$6\r\nchunks\r\n*1\r\n*4\r\n:0\r\n:0\r\n" + revision));
+            assert(Command(writer.port(), "GET BLOCK 0 0 FROM t") == Bits(0xf0, 0xf0));
+            if (flush) assert(Command(writer.port(), "FLUSH WAL") == "+OK\r\n");
+        } // The process fixture kills and reaps the writer without shutdown.
+        ServerProcess reopened(binary, data);
+        assert(Command(reopened.port(), "GET BLOCK 0 0 FROM t") == (flush ? Bits(0xf0, 0xf0) : Bits(0x0f, 0x0f)));
+    }
+}
+
 // What a --read-only server refuses: every statement that changes data,
 // schema, users, rights or slots, and those that need a writer.
 void ExpectReadOnlyRefusals(int port) {
@@ -742,6 +766,7 @@ void TestReadOnlyNextToWriter(const std::string& binary) {
     assert(scan == scan_prefix + scan_epoch + "\r\n$8\r\nposition\r\n_\r\n$23\r\nretained_deletion_floor\r\n:0\r\n");
     assert(Command(reader.port(), "GET CHUNK 0 0 FROM default").rfind("$", 0) == 0);
     assert(Command(reader.port(), "GET AREA 0 0 TO 1 1 FROM default").rfind("*1\r\n*3\r\n:0\r\n:0\r\n$", 0) == 0);
+    assert(Command(reader.port(), "GET BLOCKS 0 0 TO 0 0 FROM default").starts_with("*1\r\n*3\r\n:0\r\n:0\r\n$"));
     assert(Command(reader.port(), "SHOW METRICS").find("chunkdb_") != std::string::npos);
     assert(Command(reader.port(), "SHOW SLOTS") == "*0\r\n");
     assert(Command(reader.port(), "SHOW MIGRATIONS") == "*0\r\n");
@@ -967,6 +992,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     TestResetPeersDoNotKillTheServer(argv[1]);
+    TestRelaxedScanBaselineAfterCrash(argv[1]);
     TestReadOnlyNextToWriter(argv[1]);
     TestReadOnlyRefusesRecovery(argv[1]);
     TestReadOnlyBackup(argv[1]);
