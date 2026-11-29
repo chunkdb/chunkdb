@@ -47,6 +47,8 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::unique_ptr<server_detail::ParameterFrameDecoder> frames;
     std::vector<std::optional<std::string>> parameters;
     std::size_t response_offset = 0U;
+    std::size_t response_replies = 1U; // Logical replies in the current output buffer.
+    bool worker_admission_refusal = false; // Check its deadline when the I/O owner takes it back.
     int response_write_size = 0;
     std::unique_ptr<ReplyContinuation> reply_continuation;
     std::shared_ptr<server_detail::ConnectionByteBudget::Credit> line_credit, payload_credit;

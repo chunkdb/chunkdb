@@ -10,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 
 #include "chunkdb/table_catalog.hpp"
 #include "feed_protocol.hpp"
@@ -22,7 +23,8 @@ class StatementControl;
 class FeedSlotGroup;
 
 // Isolated delivery schedule hook. Install before test writes and retain it
-// until the server stops; callbacks never change delivery decisions.
+// until the server stops. Transport fixtures can script received chunks and
+// shorten a write while exercising the real parser and socket handoff.
 struct FeedDeliveryTestHook {
     enum class Point { kBeforeIoDrain, kBeforeIoJoin, kAfterIoJoin, kBeforeCatchUpJoin, kAfterCatchUpJoin,
         kBeforeWorkerJoin, kAfterWorkerJoin, kBeforeClientShutdown, kAfterClientShutdown, kBeforeClientIdleRead,
@@ -39,9 +41,11 @@ struct FeedDeliveryTestHook {
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
         kBeforeIoPoll, // Passes the number of watch sockets polled.
-        kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply };
+        kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
+    virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
+    virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
     // Only the archive open diagnostic uses this duration.
     virtual std::chrono::steady_clock::duration ArchiveOpenElapsed(std::chrono::steady_clock::duration elapsed) const noexcept { return elapsed; }
 };
