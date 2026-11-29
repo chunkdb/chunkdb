@@ -111,7 +111,8 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
         // Null for a drop.
         const std::string* data = nullptr;
     };
-    [[nodiscard]] std::string Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events) const;
+    [[nodiscard]] std::string Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events,
+        bool whole = false) const;
     // The whole catalog at revision_; cached until the next push. Under mutex_.
     [[nodiscard]] std::shared_ptr<const std::string> Whole(bool users);
     // Drops the published records and the history; under mutex_.
@@ -137,6 +138,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     std::set<CatalogSubscription*> subscriptions_;
     // The published records; valid while built_.
     bool built_ = false;
+    bool table_inventory_complete_ = false;
     std::map<CatalogKey, CatalogValue> records_;
     // The revision of the published records.
     std::uint64_t revision_ = 0U;

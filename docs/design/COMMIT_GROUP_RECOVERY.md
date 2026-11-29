@@ -84,6 +84,23 @@ A declared member count is only a consistency claim; allocation and plan cardina
 Private checked pages and a bounded cache hold the recovery catalogue, so the scan does not require a whole-WAL buffer or an unbounded in-memory member map.
 A plan-storage failure refuses recovery before changing original files.
 
+The per-WAL discovery reader is implemented for a pinned, measured live WAL supplied with its admitted table context.
+It uses the ordinary WAL parser and streams each complete GROUP frame to a private visitor with its epoch, dimensions, coordinate, producing identity, group reference, offset, length and raw SHA-256.
+It distinguishes an interrupted creation from a header-only WAL and reports the last complete boundary above a valid header.
+It checks later framing after an incomplete TLV header only where a complete TLV prefix and the preceding header and body CRCs independently establish the boundary. Bytes inside a torn binary message are insufficient evidence.
+Other unverified header failures use the live-WAL later-header check. A complete invalid frame or evidence of later framing refuses discovery.
+It checks increasing revisions and nondecreasing schemas before reporting a member. Structural validation keeps the frame bytes, bounded metadata scratch and the two spans needed to check a collection reset. It avoids replay descriptors and copies of the frame's variable values.
+A scan shares compact block shapes across a table's WALs, derived in one reverse pass over the admitted schema changes. Chunk-column records use a single cached schema row for the last requested version.
+A decision check binds those facts to its exact changed member, including the ordinal and claimed count.
+
+The live discovery pass uses a quiescent exclusive writer and a canonical ACTIVE root. It checks the catalog and its managed table manifests, or the standalone manifest, against the owner scope and refuses duplicate table epochs, pending metadata files and pending schema changes in the manifest.
+It enumerates through pinned directory handles, opens only canonical live WAL paths relative to those handles, and checks placement against the manifest geometry. It visits orphan WALs without consulting the coordinate index.
+Each WAL is measured and scanned on the same native handle. The pass rechecks its extent and name binding while the handle is pinned.
+After visiting all tables, it reopens the canonical names and checks a streamed digest of directory identities, manifest bytes, WAL identities, native timestamps and extents. A changed enumeration also refuses the observation.
+Plan admission must revalidate that inventory against the same canonical owner and namespace while retaining exclusive, quiescent ownership through its use.
+The caller discards all visits on refusal. The live scan retains a bounded frame and directory enumeration buffers, and holds the managed table names and epochs separately from the streamed member facts.
+History-only epochs and archives still require their selected owner proofs. Anchor and prefix replay, transitive cuts and whole-group decisions still precede any authorization to replay or trim.
+
 A group with no checked decision is discovered from its surviving frames even when some logical members never reached disk.
 Its first frame on every discovered coordinate is a rollback boundary, and the complete preceding prefix is admitted over that coordinate's checked durable image or retained-empty state.
 A valid header with no preceding producing frame is an unwritten base; retaining that header after rollback does not invent a producing identity.

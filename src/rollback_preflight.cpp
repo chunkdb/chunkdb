@@ -5,6 +5,7 @@
 
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "feed_slot_records.hpp"
 #include "shared_file_input.hpp"
 #include "txn_intent_format.hpp"
 #include "wal_replay.hpp"
@@ -38,6 +39,23 @@ std::vector<std::uint8_t> LoadRecoveryTxnIntent(const std::filesystem::path& pat
         throw std::runtime_error("transaction intent changed while being read: " + path.string());
     checked([&] { ValidateCheckedTxnIntent(bytes, expected_dims, expected_table_id); });
     return bytes;
+}
+
+void ValidateRollbackArchiveAliases(const std::filesystem::path& data_dir, const Geometry& geometry,
+    const std::map<ChunkCoord, std::uint64_t>& cuts) {
+    if (cuts.empty()) return;
+    const auto directory = data_dir / kFeedArchiveDirName;
+    if (!std::filesystem::exists(directory)) return;
+    for (const auto& item : std::filesystem::directory_iterator(directory)) {
+        const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
+        if (!name) continue;
+        const auto cut = cuts.find(name->coord);
+        if (cut == cuts.end()) continue;
+        const auto live = ChunkWalPath(data_dir, geometry, name->coord);
+        if (std::filesystem::exists(live) && std::filesystem::equivalent(live, item.path()) &&
+            std::filesystem::file_size(item.path()) > cut->second)
+            throw std::runtime_error("aliased archived WAL extends past its rollback cut: " + item.path().string());
+    }
 }
 
 void ValidateRollbackWalBoundary(const std::filesystem::path& data_dir, const Geometry& geometry,

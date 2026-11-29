@@ -351,12 +351,14 @@ void TestBoundedPasses() {
     }
     assert(passes == 3U && deleted == 4U);
     assert(Present(server, "e", 5) == 16);
+    assert(store.CoordinateStats().present_blocks == 16U);
     assert(server.Get("8 0", "e", "v") == Int(1U));
     // A later sweep with a later clock takes the later times.
     g_now = 9'000U;
     const auto all = store.ExpireBlocks(column, false, {}, 64U, g_now.load());
     assert(!all.more && all.chunks == 5U && all.deleted == 6U);
     assert(Present(server, "e", 5) == 10);
+    assert(store.CoordinateStats().present_blocks == 10U);
 }
 
 // Sweeps on the maintenance pool: many chunks take several turns, each

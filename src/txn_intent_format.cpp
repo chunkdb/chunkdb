@@ -174,30 +174,25 @@ TxnIntent ParseCheckedTxnIntent(
 }
 
 std::string CanonicalConditionalIntentFileName(const Geometry& geometry, const ChunkCoord& coord) {
-    const auto relative = ChunkWalPath({}, geometry, coord).generic_string();
-    std::string name;
-    name.reserve(relative.size() + 10U);
-    for (const auto c : relative) {
-        if (c == '/') name += "__";
-        else name += c;
-    }
-    return name + ".rollback";
+    auto name = LargeChunkDirectory({}, geometry.ChunkToLarge(coord), geometry.dims()).string();
+    name += "__";
+    name += ChunkFileStem(coord, geometry.dims());
+    name += ".wal.rollback";
+    return name;
 }
 
 bool ParseConditionalIntentFileName(std::string_view name, const Geometry& geometry, ChunkCoord* out) {
-    // Two coordinate stems, at most 20 chars per signed i64, their axis
-    // separators, the flattened directory separator and both suffixes.
-    if (out == nullptr || name.size() > 17U + 42U * geometry.dims() || !name.ends_with(".rollback"))
-        return false;
-    const auto flattened = name.substr(0, name.size() - 9U);
-    const auto separator = flattened.find("__");
-    if (separator == std::string_view::npos || flattened.find("__", separator + 2U) != std::string_view::npos)
-        return false;
-    const auto relative = std::filesystem::path(flattened.substr(0, separator)) /
-                          std::filesystem::path(flattened.substr(separator + 2U));
+    constexpr std::string_view suffix = ".wal.rollback";
+    if (out == nullptr || !name.ends_with(suffix)) return false;
+    name.remove_suffix(suffix.size());
+    const auto separator = name.find("__");
+    if (separator == std::string_view::npos) return false;
+
+    LargeChunkCoord large;
     ChunkCoord coord;
-    if (!ParseChunkFilePath(relative, geometry, &coord) || relative.extension() != ".wal" ||
-        CanonicalConditionalIntentFileName(geometry, coord) != name)
+    if (!ParseLargeChunkName(name.substr(0, separator), geometry.dims(), &large) ||
+        !ParseChunkFileStem(name.substr(separator + 2U), geometry.dims(), &coord) ||
+        large != geometry.ChunkToLarge(coord))
         return false;
     *out = coord;
     return true;

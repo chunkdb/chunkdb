@@ -3,6 +3,7 @@
 #include "backup.hpp"
 #include "catalog_feed.hpp"
 #include "chunk_store_internal.hpp"
+#include "durability_io.hpp"
 #include "source_address.hpp"
 
 #include <algorithm>
@@ -41,6 +42,16 @@
 namespace chunkdb {
 
 namespace {
+#ifdef CHUNKDB_FAILPOINTS
+thread_local const std::chrono::steady_clock::time_point* auth_clock_for_tests = nullptr;
+#endif
+
+[[nodiscard]] std::chrono::steady_clock::time_point AuthNow() noexcept {
+#ifdef CHUNKDB_FAILPOINTS
+    if (auth_clock_for_tests != nullptr) return *auth_clock_for_tests;
+#endif
+    return std::chrono::steady_clock::now();
+}
 
 // Hard bound on distinct tracked auth-failure sources. When the table is
 // full, the least-recently-updated entry is evicted so an address spray
@@ -334,6 +345,17 @@ std::string CommandEngine::Execute(
     std::unique_ptr<ReplyContinuation>* continuation,
     const std::function<void(std::size_t)>* reserve_reply,
     BackupStreamTransport* backup_stream) {
+    return ExecutePlanned(session, line, parameters, continuation, reserve_reply, backup_stream, nullptr);
+}
+
+std::string CommandEngine::ExecutePlanned(
+    SessionState& session,
+    std::string_view line,
+    std::span<const std::optional<std::string>> parameters,
+    std::unique_ptr<ReplyContinuation>* continuation,
+    const std::function<void(std::size_t)>* reserve_reply,
+    BackupStreamTransport* backup_stream,
+    const cql::Parsed* planned) {
     if (continuation) continuation->reset();
     if (!std::exchange(session.request_admitted, false))
         if (auto refused = AdmitUserStatement(session, line)) return std::move(*refused);
@@ -416,14 +438,9 @@ std::string CommandEngine::Execute(
     {
         // The session's transaction belongs to this statement until it ends.
         // A continuation owns copies of what it sends, never the snapshot.
-        struct TxnStatement {
-            CommandEngine& engine;
-            SessionState& session;
-            bool started;
-            ~TxnStatement() { engine.TxnStatementDone(session, started); }
-        } txn_statement{*this, session, TxnStatementStart(session)};
+        TxnStatement txn_statement{*this, session, TxnStatementStart(session)};
         response = ExecuteStatement(session, line, parameters, command_class, logged ? &info : nullptr,
-            continuation, reserve_reply, backup_stream);
+            continuation, reserve_reply, backup_stream, planned);
     }
     ObserveReply(command_class, started, response, std::exchange(session.refused_write, std::string_view{}));
     if (logged && info.verb != nullptr) {
@@ -439,6 +456,11 @@ std::string CommandEngine::RejectPayload(SessionState& session, std::string_view
     // Whatever the planned rejection, a connection that lost its user gets
     // the same reply as from Execute.
     if (std::string lost = AnswerLostUser(session, line, started); !lost.empty()) return lost;
+    if (session.transaction != nullptr) {
+        TxnStatement transaction{*this, session, TxnStatementStart(session)};
+        auto command_class = MetricsRegistry::CommandClass::kOther;
+        response = ExecuteStatement(session, line, {}, command_class, nullptr, nullptr, nullptr, nullptr, nullptr, &response);
+    }
     const auto name = ExtractCommandName(line);
     const bool auth = Protocol::CommandEquals(name, "HELLO") || (!session.greeted && Protocol::CommandEquals(name, "AUTH"));
     if (!session.greeted) {
@@ -462,6 +484,11 @@ std::string CommandEngine::LostWatchReply(bool user_dropped, const std::string& 
 std::string CommandEngine::LostCatalogWatchReply(bool user_dropped) {
     if (user_dropped) return ErrorReply(UserDroppedError());
     return ErrorReply(PermissionDeniedError("MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users"));
+}
+
+std::string CommandEngine::LostReplicationWatchReply(bool user_dropped) {
+    if (user_dropped) return ErrorReply(UserDroppedError());
+    return ErrorReply(PermissionDeniedError("REPLICATION on *"));
 }
 
 std::string CommandEngine::LostUserReply(SessionState& session) const {
@@ -622,12 +649,18 @@ void CommandEngine::ObserveReply(
     }
 }
 
+#ifdef CHUNKDB_FAILPOINTS
+void SetAuthClockForTests(const std::chrono::steady_clock::time_point* now) noexcept {
+    auth_clock_for_tests = now;
+}
+#endif
+
 std::string CommandEngine::AuthBanReply(SessionState& session) {
     if (session.remote_address.empty() || config_.max_auth_failures_per_ip == 0) {
         return {};
     }
     const std::string failure_key = SourceAddressKey(session.remote_address);
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = AuthNow();
     std::chrono::steady_clock::time_point until;
     {
         std::lock_guard lock(auth_failures_mutex_);
@@ -639,11 +672,11 @@ std::string CommandEngine::AuthBanReply(SessionState& session) {
     }
     session.close_after_reply = true;
     if (config_.auth_failure_delay_ms > 0) {
-        session.reply_not_before = std::chrono::steady_clock::now() +
+        session.reply_not_before = AuthNow() +
             std::chrono::milliseconds(config_.auth_failure_delay_ms);
     }
     const auto remaining = std::max<std::int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(
-        until - std::max(std::chrono::steady_clock::now(), session.reply_not_before)).count());
+        until - std::max(AuthNow(), session.reply_not_before)).count());
     return Protocol::Error("RATE_LIMITED", "temporary auth ban", {
         {"reason", "auth_ban"}, {"retry_after_ms", std::to_string(remaining)}});
 }
@@ -663,7 +696,7 @@ void CommandEngine::RecordAuthSuccess(SessionState& session, std::string_view us
         if (own == by_user.end()) return;
         it->second.failures -= own->second;
         by_user.erase(own);
-        if (it->second.failures == 0 && it->second.banned_until <= std::chrono::steady_clock::now())
+        if (it->second.failures == 0 && it->second.banned_until <= AuthNow())
             auth_failures_by_ip_.erase(it);
     }
 }
@@ -671,7 +704,7 @@ void CommandEngine::RecordAuthSuccess(SessionState& session, std::string_view us
 std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_view user, bool channel_mismatch) {
     const bool track_remote_ip = !session.remote_address.empty() && config_.max_auth_failures_per_ip > 0;
     const std::string failure_key = track_remote_ip ? SourceAddressKey(session.remote_address) : std::string();
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = AuthNow();
     std::chrono::milliseconds auth_failure_delay{0};
     ++session.failed_auth_attempts;
     if (session.failed_auth_attempts >= config_.max_auth_failures) {
@@ -742,7 +775,7 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
         }
     }
     if (auth_failure_delay.count() > 0) {
-        session.reply_not_before = std::chrono::steady_clock::now() + auth_failure_delay;
+        session.reply_not_before = AuthNow() + auth_failure_delay;
     }
     if (channel_mismatch) {
         return Protocol::Error(
@@ -757,6 +790,13 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
 CommandEngine::PayloadRequest CommandEngine::PlanPayload(
     SessionState& session,
     std::string_view line) const {
+    return PlanPayloadWithSyntaxCache(session, line, {});
+}
+
+CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
+    SessionState& session,
+    std::string_view line,
+    const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const {
     const auto name = ExtractCommandName(line);
     if (Protocol::CommandEquals(name, "HELLO") && cql::MayHaveParameters(line)) {
         const auto count = cql::CountParameterTokens(line);
@@ -816,7 +856,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayload(
                 .reject_response = Protocol::Error("PROTOCOL", "expected HELLO 3"), .frame_count = 0U};
         return PayloadRequest{};
     }
-    return PlanParameters(session, line);
+    return PlanParameters(session, line, block_syntax_budget);
 }
 
 std::string CommandEngine::ErrorReply(const std::exception& error) {
@@ -942,8 +982,9 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
             return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}, {"table", outcome->table()}});
         return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}});
     }
+    const auto* sync = dynamic_cast<const SyncFailedError*>(&error);
     if (const auto* io = dynamic_cast<const std::system_error*>(&error);
-        io != nullptr && io->code() == std::errc::no_space_on_device)
+        io != nullptr && io->code() == std::errc::no_space_on_device && (!sync || !sync->fenced_table()))
         return Protocol::Error("DISK_FULL", "storage has no free space; free space before retrying", {{"reason", "disk_full"}});
     LogMessage(
         LogLevel::kError,
@@ -1119,28 +1160,61 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     }
     entry("connection_id", session.connection_id);
     Protocol::AppendBulk(reply, "features");
-    Protocol::AppendArrayHeader(reply, 21);
-    Protocol::AppendBulk(reply, "protocol_foundation");
-    Protocol::AppendBulk(reply, "ordered_versions");
-    Protocol::AppendBulk(reply, "read_metadata");
-    Protocol::AppendBulk(reply, "feed_progress");
-    Protocol::AppendBulk(reply, "slot_filters");
-    Protocol::AppendBulk(reply, "slot_takeover");
-    Protocol::AppendBulk(reply, "lineage");
-    Protocol::AppendBulk(reply, "connection_controls");
-    Protocol::AppendBulk(reply, "statement_timeout");
-    Protocol::AppendBulk(reply, "channel_binding");
-    Protocol::AppendBulk(reply, "area_paging");
-    Protocol::AppendBulk(reply, "area_scale");
-    Protocol::AppendBulk(reply, "read_only_transactions");
-    Protocol::AppendBulk(reply, "returning");
-    Protocol::AppendBulk(reply, "watch_catalog");
-    Protocol::AppendBulk(reply, "slot_areas");
-    Protocol::AppendBulk(reply, "scan_area");
-    Protocol::AppendBulk(reply, "watch_area_replace");
-    Protocol::AppendBulk(reply, "block_selection");
-    Protocol::AppendBulk(reply, "replication_apply");
-    Protocol::AppendBulk(reply, "messages");
+    struct Feature {
+        std::string_view name{};
+        std::size_t wire_position = std::string_view::npos;
+    };
+    static constexpr auto in_wire_order = [](auto features) {
+        std::sort(features.begin(), features.end(), [](const Feature& lhs, const Feature& rhs) {
+            if (lhs.wire_position != rhs.wire_position) return lhs.wire_position < rhs.wire_position;
+            return lhs.name < rhs.name;
+        });
+        return features;
+    };
+    // Add new capabilities alphabetically without a wire position. The
+    // unnumbered names follow the frozen prefix in alphabetical order.
+    // Before shipping them, freeze their positions in that emitted order.
+    static constexpr auto kFeatures = in_wire_order(std::to_array<Feature>({
+        {"area_paging", 10},
+        {"area_scale", 11},
+        {"block_selection", 18},
+        {"channel_binding", 9},
+        {"connection_controls", 7},
+        {"feed_progress", 3},
+        {"lineage", 6},
+        {"messages", 20},
+        {"ordered_versions", 1},
+        {"protocol_foundation", 0},
+        {"read_metadata", 2},
+        {"read_only_transactions", 12},
+        {"replication_apply", 19},
+        {"replication_watch", 22},
+        {"returning", 13},
+        {"scan_area", 16},
+        {"slot_areas", 15},
+        {"slot_filters", 4},
+        {"slot_members", 24},
+        {"slot_partitions", 21},
+        {"slot_takeover", 5},
+        {"statement_timeout", 8},
+        {"watch_area_replace", 17},
+        {"watch_catalog", 14},
+        {"watch_channel", 23},
+        {"block_batches"},
+    }));
+    static_assert([] {
+        for (std::size_t i = 0; i < kFeatures.size(); ++i) {
+            const auto position = kFeatures[i].wire_position;
+            if (position != std::string_view::npos && position != i) return false;
+        }
+        return true;
+    }(), "frozen HELLO feature positions must be unique and contiguous");
+    static_assert([] {
+        const auto features = in_wire_order(std::to_array<Feature>({{"zulu"}, {"middle", 0}, {"alpha"}}));
+        return features[0].name == "middle" && features[1].name == "alpha" && features[2].name == "zulu";
+    }(), "unnumbered HELLO features must follow the frozen prefix in name order");
+    Protocol::AppendArrayHeader(reply, kFeatures.size());
+    for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, session.hello_options.client_name ? 2U : 1U);
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));

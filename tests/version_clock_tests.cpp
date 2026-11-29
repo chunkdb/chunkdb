@@ -1,8 +1,8 @@
 // Version clock ceiling extension: the next reserved range is written on the
 // extension thread while writers take tokens below the durable ceiling, a
 // writer at the ceiling waits for the write in flight instead of starting
-// another, a failed early write is written again by the writer that needs
-// its ceiling, and a crash during an extension leaves a valid clock above
+// another, a failed preparation can be retried, and a failed live directory
+// sync fences waiting writers. A crash during an extension leaves a valid clock above
 // every issued token.
 
 #include <atomic>
@@ -265,6 +265,29 @@ void TestFailedDirectorySyncKeepsPreviousCeiling() {
     assert(store.RuntimeStats().version_clock_extensions == before.version_clock_extensions + 1U);
 }
 
+void TestBackgroundDirectorySyncFailureFencesWaitingWriter() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-version-clock-background-sync-failure");
+    WaitHook hook;
+    chunkdb::ChunkStore store(Config(dir.path()));
+    store.SetVersionClockWaitHookForTests(&hook);
+    const auto ceiling = HoldExtension(store);
+    ReserveThrough(store, ceiling - kLead + 1U, ceiling - 1U);
+
+    auto waiter = std::async(std::launch::async, [&] { return store.ReserveChunkVersionForTests(); });
+    hook.WaitForWriter();
+    SetFailpoint("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE");
+    store.ResumeVersionClockExtensionForTests(false);
+    assert(waiter.wait_for(kWaitTimeout) == std::future_status::ready);
+    try {
+        (void)waiter.get();
+        assert(false);
+    } catch (const std::runtime_error& error) {
+        assert(std::string_view(error.what()).find("fail-closed") != std::string_view::npos);
+    }
+    assert(store.VersionClockCeilingForTests() == ceiling);
+    assert(store.RuntimeStats().version_clock_extensions == 1U);
+}
+
 // Fill the current range before letting the extension reach its crash point.
 int RunCrashChild(const std::filesystem::path& data_dir, const std::string& point) {
     chunkdb::ChunkStore store(Config(data_dir));
@@ -336,6 +359,7 @@ int main(int argc, char** argv) {
     TestWaiterUsesPublishedRangeWhileNextExtensionIsHeld();
     TestFailedExtensionIsWrittenByTheWriterAtTheCeiling();
     TestFailedDirectorySyncKeepsPreviousCeiling();
+    TestBackgroundDirectorySyncFailureFencesWaitingWriter();
     TestCloseWaitsForTheExtensionInFlight();
     return 0;
 }

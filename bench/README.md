@@ -56,6 +56,23 @@ When both flags are enabled, the CPU fields stay at the result's top level, and 
 
 See [artifact formats](artifacts/README.md) for stored results.
 
+## WAL archive
+
+When WAL archiving is enabled, JSON reports include `archive_enabled` and `archive_interval_ms`.
+
+`chunkdb_server_bench --server-mode spawn --port 0 --archive-dir NEW_PATH` measures the same workloads while the spawned server archives sealed WAL segments to `NEW_PATH` every `--archive-interval-ms` (1000 by default).
+Compare it with the same command without `--archive-dir`, with matching `--durability-mode`, clients and requests.
+
+## Variable growth after a transaction
+
+For the block-rebase budget comparison, add a paired plain `SET BLOCK` case after a transaction has installed a variable section. The fixed-column workloads do not grow that storage.
+
+Use the same relaxed-mode settings and sample coordinates on both builds. In an untimed pass, create a table with `CHUNK 1 x 1` and columns `n u8, note text(4096) NULL`, seed each sampled chunk with `note = 'x'`, then change each sampled note to `'y'` in transactions within the written-chunk limit. Keep the sampled cohort resident and finish setup before timing. Use fresh chunks in each trial so the setup leaves a small variable buffer.
+
+Time one ordinary `SET BLOCK` per sampled chunk that replaces the note with a 4096-byte value, and validate every reply. Each sampled write grows the encoded variable buffer. Run the same paired repetitions and report requests/s and p50/p99 alongside the fixed-column cases.
+
+After a rebase, that growth updates the buffer policy's byte bookkeeping and takes atomic references when allocating and when freeing a policy-backed buffer. The transaction account has already been released.
+
 ## Shared maintenance
 
 `chunkdb_maintenance_bench --data-dir NEW_PATH` runs separate 1, 100 and 1,000 table cases with background maintenance enabled.
@@ -63,7 +80,7 @@ See [artifact formats](artifacts/README.md) for stored results.
 `--flushes N` sets the number of timed barriers after one write to every table and of timed barriers with nothing to sync.
 `--background-maintenance off` measures the default server configuration, where only barriers use the pool.
 The defaults are 200,000 writes, 20 flushes and two workers.
-Run measurements on the benchmark server through its `measure.sh` wrapper, one `--tables` case per process so memory figures are not shared between cases.
+Record the hardware, operating system and `chunkdb_maintenance_bench` command. Run one `--tables` case per process to measure each case's memory use independently.
 The executable creates only a new data-directory path and leaves its data for inspection.
 
 Each JSON row records the request count, write duration, writes per second and the duration in milliseconds of the first catalog WAL barrier after the write window.
