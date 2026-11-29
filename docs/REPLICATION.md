@@ -11,6 +11,32 @@ export PRIMARY_URI=chunk://admin@127.0.0.1:4242/
 export FOLLOWER_URI=chunk://admin@127.0.0.1:4243/
 ```
 
+Grant the separate REPLICATION right to the example administrator on each server.
+
+```sh
+chunk-cli --uri "$PRIMARY_URI" 'GRANT REPLICATION ON * TO admin'
+chunk-cli --uri "$FOLLOWER_URI" 'GRANT REPLICATION ON * TO admin'
+```
+
+In a fresh administrator session, the grant appears under `server_rights` in SHOW USERS.
+
+```cql docs-check
+GRANT REPLICATION ON * TO admin
+SHOW USERS
+```
+
+```output
+OK
+1)
+  name = admin
+  manages_users = true
+  requires_channel_binding = false
+  verifiers = 1
+  grants:
+    * = ADMIN
+  server_rights = [REPLICATION]
+```
+
 On the primary, create the example table. Keep its schema unchanged and hold application writes until replication capture is open.
 
 ```cql docs-check
@@ -29,16 +55,22 @@ test -n "$epoch" &&
   chunk-cli --uri "$FOLLOWER_URI" "CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH follower = '$epoch'"
 ```
 
-Open the feed on a dedicated primary connection with REPLICATION on `*`.
+Have the relay send this statement on a dedicated primary protocol connection with REPLICATION on `*`.
 
 ```cql
 WATCH world REPLICATION
 ```
 
-The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. For a single saved push in `push.resp`, the CLI can send that parameter.
+The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. The [loopback capture example](REPLICATION_CAPTURE.md) saves one complete wire push to `push.resp`. Send the saved frame to the follower with the CLI.
 
 ```sh
 chunk-cli --uri "$FOLLOWER_URI" --in push.resp 'APPLY $1'
+```
+
+For human inspection, use an ordinary watch on the primary. The CLI renders changes as text or JSON. Use the protocol connection for binary replication frames.
+
+```sh
+chunk-cli --uri "$PRIMARY_URI" watch world
 ```
 
 The relay must stop on `resync`, a schema or maintenance push it cannot apply, or an APPLY error. Forwarding later data or progress after a gap can advance the follower's position past missing changes. After `OUTCOME_UNKNOWN`, recover the table or restart the follower, then retry the same push. See [WATCH REPLICATION and APPLY](reference/FEED.md#watch-replication).

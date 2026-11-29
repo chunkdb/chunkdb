@@ -1373,10 +1373,11 @@ void TestArchiveRestoreCannotSeedFollower(const std::string& binary, const std::
     const auto archive = dir.path() / "archive";
     const auto target = dir.path() / "restored";
     auto options = kReplicationOptions;
-    options.insert(options.end(), {"--archive-dir", archive.string(), "--backup-dir", backups.string()});
+    options.insert(options.end(), {"--archive-dir", archive.string(), "--backup-dir", backups.string(),
+        "--archive-interval-ms", "86400000"});
     std::string epoch;
     std::uint64_t base = 0;
-    std::uint64_t archived = 0;
+    std::uint64_t restore_cut = 0;
     {
         ServerProcess primary(binary, data, options);
         Client writer(primary.port());
@@ -1390,30 +1391,44 @@ void TestArchiveRestoreCannotSeedFollower(const std::string& binary, const std::
         ServerProcess primary(binary, data, options);
         Client writer(primary.port());
         writer.Hello();
+        // Finish the startup pass before either write so the first seal that
+        // covers the requested revision is the shutdown seal covering both.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            const auto status = writer.Command("SHOW STATUS");
+            const auto& archive_status = Field(status, "archive");
+            assert(Field(archive_status, "error").type == '_');
+            if (Number(Field(archive_status, "last_seal_ms")) != 0U) break;
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("archive startup pass did not publish a seal");
+        }
         const auto backup = writer.Command("BACKUP TO 'snapshot'");
         const auto& cuts = Field(backup, "cuts").items;
         assert(cuts.size() == 1U);
         const auto cut = Start(cuts.front());
         assert(cut.first == epoch && cut.second >= base);
-        archived = WriteBlock(writer, 2, 22);
-        assert(archived > cut.second);
-        StopCleanly(primary);  // Seal the archived suffix before offline restore.
+        restore_cut = WriteBlock(writer, 2, 22);
+        assert(restore_cut > cut.second);
+        // The two revisions share a chunk WAL, so restore has to cut the segment.
+        assert(WriteBlock(writer, 3, 33) > restore_cut);
+        StopCleanly(primary);
     }
 
     const auto result = RunToExit(restore, dir.path() / "restore.log",
         {(backups / "snapshot").string(), target.string(), "--archive", archive.string(),
-            "--until-revision", std::to_string(archived), "--table", "t"}, 0);
+            "--until-revision", std::to_string(restore_cut), "--table", "t"}, 0);
     ServerProcess restored(binary, target, kReplicationOptions);
     Client recovered(restored.port());
     recovered.Hello();
     const auto [restored_epoch, restored_revision] = Start(recovered.Command("DESCRIBE t"));
-    assert(restored_epoch != epoch);
+    assert(restored_epoch != epoch && restored_revision == restore_cut);
     // The restore takes a writer lock and logs its acquisition before the summary.
-    const auto summary = "restored table t: epoch " + restored_epoch + " at revision " + std::to_string(archived) + "\n";
+    const auto summary = "restored table t: epoch " + restored_epoch + " at revision " + std::to_string(restore_cut) + "\n";
     assert(result == summary || result.ends_with('\n' + summary));
     CheckRole(recovered, "primary", restored_epoch);
     CheckBlock(recovered, 0, 11);
     CheckBlock(recovered, 2, 22);
+    CheckBlock(recovered, 3, std::nullopt);
     Error(recovered.Command("PROMOTE TABLE t"), "INVALID_ARGUMENT reason=not_follower ");
 
     ServerProcess primary(binary, data, options);
@@ -1421,22 +1436,24 @@ void TestArchiveRestoreCannotSeedFollower(const std::string& binary, const std::
     Client watch(primary.port());
     writer.Hello();
     watch.Hello();
-    assert(Start(watch.Command(After(kWatchReplication, epoch, archived))) == std::make_pair(epoch, archived));
+    assert(Start(watch.Command(After(kWatchReplication, epoch, restore_cut))) == std::make_pair(epoch, restore_cut));
     const auto capture = Start(writer.Command("DESCRIBE t"));
-    assert(capture.first == epoch && capture.second > archived);
+    assert(capture.first == epoch && capture.second > restore_cut);
     (void)CheckResync(watch, epoch, capture.second);
-    const auto live = WriteBlock(writer, 4, 33);
+    CheckBlock(writer, 3, 33);
+    const auto live = WriteBlock(writer, 4, 44);
     Error(Apply(recovered, NextReplication(watch, epoch, live)), "NO_TABLE ");
     CheckBlock(recovered, 0, 11);
     CheckBlock(recovered, 2, 22);
+    CheckBlock(recovered, 3, std::nullopt);
     CheckBlock(recovered, 4, std::nullopt);
-    CheckBlock(writer, 4, 33);
+    CheckBlock(writer, 4, 44);
 
     Client restored_watch(restored.port());
     restored_watch.Hello();
     (void)Start(restored_watch.Command(After("WATCH t", epoch, live)));
     const auto lineage = CheckResync(restored_watch, restored_epoch, restored_revision).first;
-    assert(lineage.items[3].value == epoch && Number(lineage.items[4]) == archived);
+    assert(lineage.items[3].value == epoch && Number(lineage.items[4]) == restore_cut);
 }
 
 void TestRebuildFromCapturedPushes(const std::string& binary) {

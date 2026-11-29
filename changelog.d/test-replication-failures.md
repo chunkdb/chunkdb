@@ -1,1 +1,1 @@
-- Document asynchronous follower setup, lag monitoring, promotion, rebuild limits and write durability, and cover failover failures with process tests (#155)
+- Document asynchronous follower setup, binary push capture, lag monitoring, promotion, rebuild limits and write durability. Cover failover failures and the WAL archive restore cutoff with process tests (#155)
