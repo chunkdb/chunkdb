@@ -1,36 +1,41 @@
-# Durability
+# Durability contract
 
-Durability means an acknowledged change survives a crash or power loss.
-Each table records its durability mode.
-Your filesystem and device must honor the required sync and atomic publication operations.
+Durability means an acknowledged change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
 
-Restore publishes its checked successor clock and immediate-parent lineage inside a guarded private copy before exposing the new epoch.
-An ordinary table that takes a name by RESTORE TABLE, SWAP TABLES or RENAME TO records a name floor above every chunk version a table of that name gave before, synced before the name changes, and opens its version clock above it.
-Each written chunk of an ordinary table reports the higher of its stored revision and the name floor, so IF VERSION refuses a version from an earlier table of the name and accepts the token from a fresh read while its version still matches.
-Follower tables retain the primary's revisions and take data writes through APPLY.
-Revisions used as positions keep their stored values: SCAN CHUNKS SINCE, feed and slot positions, the versions in feed entries, lineage fork revisions and the catalog revision.
-Committed revisions keep their values; missing chunks after a later crash do not prove that replay history remains available.
+## What success means
 
-## Guarantees
+A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk image. In the synced modes, the server syncs the image and its directory entry before removing the WAL it replaces.
 
-| Operation | Success guarantees |
+| Operation | After a successful reply |
 | --- | --- |
-| Ordinary write, relaxed | Applied in memory; power loss can lose acknowledged writes, and a process crash can lose those not yet written to the WAL, up to four checkpoint intervals per chunk while a background checkpoint syncs it. |
-| Ordinary write, fsync-wal | The WAL and required directory entries are synced before success. A checkpoint syncs its image and directory before it removes the WAL. Failure to write or publish the image leaves the synced WAL in place ([Disk full](#disk-full)). |
-| Ordinary write, fsync-checkpoint | The same as fsync-wal. |
-| FLUSH WAL, every mode | All writes acknowledged before its arrival are durable in every table. |
-| Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
-| BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
-| RESTORE TABLE | The restored table is durable and complete under its name, or nothing is published. |
-| SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
-| ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably; after a crash it has one of the two names. |
-| APPLY of a data commit, every mode | The supplied commit is durable on the receiving follower. Progress alone can be lost on restart before promotion. |
+| Write in `relaxed` | The change is applied in memory. A process crash can lose changes still in a WAL batch. Power loss can also lose written but unsynced changes. |
+| Write in `fsync-wal` | The WAL and required directory entries are synced before success. |
+| Write in `fsync-checkpoint` | The same acknowledgement and checkpoint durability as `fsync-wal`. |
+| Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
+| Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
+| FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
 | PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
 
-The **WAL**, or write-ahead log, records changes used during recovery.
-A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
-Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
-A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
+A checkpoint that publishes a changed coordinate-index count syncs its image and directory even in relaxed mode, then syncs the replacement count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A failure specific to publishing or removing the derived count file leaves the WAL in place and the table serving. A later checkpoint retries the publication or collects the empty chunk.
+
+Conditional SET CHUNK makes its rollback boundary durable before attempting the change. In relaxed mode its new data can still be lost. A message shares its publishing write or transaction's durability. A checkpoint can discard message history once the WAL is no longer needed. Slot delivery stays within the durable frontier, and saved ACKs govern retention. CHANNEL filters are persisted with the slot and apply to live delivery and replay. Filtered commits still count toward retention. Slot progress can advance through processed revisions while a later commit waits for durability, after any earlier merged CHUNKS frame is sent.
+
+## Transaction inputs and writes
+
+A transaction may read several tables and write one. COMMIT validates recorded reads from other tables under shared chunk locks held through publication of the write table. DESCRIBE's snapshot revision adds no chunk read dependency. A validation conflict occurs before the writer publishes the intent covering its changed chunks.
+
+The writer prepares rebased block edits under the chunk locks before publishing the rollback intent and installs the prepared edits after publishing the committed intent. COMMIT uses synced transaction intents. The commit-group owner remains INACTIVE and startup replay refuses GROUP frames. See [Commit group storage](STORAGE_FORMAT.md#commit-group-owner).
+
+COMMIT makes its own writes durable. Earlier relaxed writes that supplied inputs can still be lost. To preserve the inputs as well, coordinate with the input writers and run FLUSH WAL after their writes and before BEGIN, keeping the inputs stable until the snapshot is captured. Synced durability on the input tables also protects those writes.
+
+DROP TABLE, SWAP TABLES and RENAME TO wait for COMMIT's leases. If the catalog change wins admission first, a transaction that used the changed table conflicts at COMMIT. See [Transactions](TRANSACTIONS.md).
+
+## Slot member handoffs
+
+A member handoff fences new ACKs from the retiring generation and flushes its accepted ACKs through the durable frontier before granting any of its partitions to another watch. UNWATCH, ACK timeout and disconnect use the same forced record publication. The handoff receives the result of that publication before releasing the claim.
+If the flush fails with accepted ACKs still unwritten, the group refuses new watches with that failure. An ambiguous slot record publication reports `OUTCOME_UNKNOWN stage=slot_records` and requires table recovery or a writer restart. A definite failure in the group can be cleared by restarting the writer.
+If archive cleanup fails after the final ACK is confirmed, the retiring watch can report the cleanup error. A successor can still start from the saved position when the slot remains usable.
+After restart, members join from the exact positions in the atomic slot record. An ACK that had yet to reach that record can replay its changes. Membership changes preserve each partition's position and resync flag except where a flushed ACK advances it.
 
 ## Replication and loss of a primary
 
@@ -54,115 +59,77 @@ OK
 OK
 ```
 
-FLUSH WAL is a barrier: writes acknowledged after it starts may need another barrier.
-Changing a table's durability mode first flushes pending writes.
-A later checkpoint cannot discard state protected by a successful barrier.
+A successful barrier protects its state through later checkpoints. Changing a table's durability mode flushes pending WAL batches before reopening it. Clean shutdown attempts barrier work on writable tables and logs failures. A barrier after restart cannot recover writes already lost in a crash. A successful slot TAKEOVER durably saves the previous watch's accepted ACK and closes its connection before replying.
 
-Clean shutdown attempts pending barrier work for tables that are still writable and logs failure.
-It does not replace receiving a successful explicit FLUSH WAL.
-After a crash, a new barrier cannot recover writes already lost.
+Barrier time grows with the files and directories written without sync since the preceding barrier. The server uses up to 16 sync threads per table and schedules table barriers on the shared maintenance pool. Above 65,536 tracked entries a table syncs the affected large-chunk directories and their files. Above 65,536 such directories it syncs the entire table. On Windows, checkpoint publication and WAL rollback that need the publication lock wait for the barrier's syncs.
 
-## Barrier cost
+## WAL archive
 
-FLUSH WAL and clean shutdown sync each file and directory written without a sync since the previous barrier.
-In relaxed mode that is about one sync per chunk written since then, so their time grows with the number of changed chunks.
-The syncs run on up to 16 threads per table.
-FLUSH WAL schedules table barriers on the shared maintenance pool; `--maintenance-workers` bounds the number of tables flushing concurrently.
-If a table fails, the other submitted tables still finish before the error is returned.
-Outside Windows, writes and checkpoints continue while they run.
-On Windows, a write that checkpoints its chunk or undoes a failed WAL append waits until the syncs end.
-Above 65,536 tracked files and directories, a table tracks its changed large-chunk directories (`L_<lx>_<ly>`) instead, and the barrier syncs every file in each of them.
-Above 65,536 changed large-chunk directories, the barrier syncs every file and directory of the table.
+With `--archive-dir` or `--archive-command`, checkpoints sync their images in every mode and keep WALs as sealed segments. The writer attempts an archive pass at startup, every `--archive-interval-ms`, and at clean shutdown. A pass samples a completed revision per table, syncs WALs, and checkpoints each chunk whose live WAL holds a change through that cut.
+
+A published seal certifies that the sealed table's WAL through its recorded revision is durable in segments listed by that record or earlier records in its chain. The time bound applies to later revisions whose commit time was taken after their revision. An in-flight conditional or expression write can have taken its time before its revision, and follower tables report a zero time bound because APPLY supplies primary commit times.
+
+A busy, fenced or otherwise unsealed table carries its last published position if available. A pending catalog recovery decision prevents a new seal until writer restart. Writes beyond the newest certified position and changes a dropped table made after its last seal have no archive durability guarantee.
+
+A failed shipment leaves staged files on the writer for a later pass. The writer durably stages the seal before shipping and advances the chain only after successful shipment. With `--archive-command`, a successful command acknowledges durable storage at the destination. Startup with archiving resumes interrupted shipment on the same chain. Startup without archiving ends the chain. See [WAL archive flags](SERVER_FLAGS.md#wal-archive).
+
+## Backup and name changes
+
+| Operation | Publication and recovery |
+| --- | --- |
+| Multi-table backup | One cut across the table data includes committed transactions whole. Later writes can proceed while pinned files are copied. |
+| BACKUP TO | Success publishes synced data and a verified inventory. SKIP DAMAGED explicitly omits and records damaged chunks. |
+| BACKUP STREAM | Uses the same cut and inventory rules. The receiver needs a validated container and the complete stream terminator. Durability of a locally saved file depends on the receiver syncing it and its parent directory. |
+| Offline restore and RESTORE TABLE | Publish complete data with fresh table epochs after staging, including `chunkdb_restore --table`. An interrupted or unconfirmed publication requires checking the destination. A failed online restore can fence the new name. |
+| SWAP TABLES | Flushes both tables before exchanging the names and persists the exchange before success. Linux and macOS require an atomic directory exchange. On Windows the writer syncs a swap guard before moving either table and startup finishes a surviving guard before serving. |
+| ALTER TABLE ... RENAME TO | Flushes the table before durably moving it. After crash recovery it has one of the two names, with the grants on that name. |
+| Offline quarantine | Syncs the saved files and record before removing the live WAL and then the image. After an interruption the chunk can be whole, without its WAL, or gone. Rerun quarantine before opening the writer. |
+| DROP TABLE | Success durably removes the table and its exact grants. After crash recovery both remain or both are gone. |
+
+Restore persists a successor clock in the staged copy before exposing the new epoch. Restored chunks keep their stored revisions and commit times. The immediate parent and fork revision identify the backup cut. An ordinary table that takes a name through restore, swap or rename can report a higher chunk version to invalidate earlier conditional-write tokens. Feed revisions, SCAN CHUNKS SINCE positions and lineage keep their stored values. Followers keep the primary's revisions. A failed name change can still invalidate a token, so read it again before a conditional write.
 
 ## Failures
 
-An interrupted BACKUP STREAM without its complete trailer is unusable for restore. A complete input is validated before offline restore publishes its guarded destination.
+A stalled BACKUP STREAM can hit its output deadline even after the terminator is queued. Offline restore validates a complete input before publishing. An online RESTORE TABLE whose source path is missing returns INVALID_ARGUMENT before staging a table.
 
-An ordinary rejected mutation changes nothing, except when its error explicitly reports an unknown write outcome.
-An unknown outcome means the durable decision could not be confirmed.
-Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
-A failed rollback also requires that recovery before durability-changing operations resume.
+An ordinary rejected write is unapplied unless the server reports OUTCOME_UNKNOWN. An unknown outcome means the durable result could not be confirmed. A visible conditional or transaction commit marker whose directory sync fails is left for recovery. Cleanup failure after a durable commit preserves the committed reply. If a required intent-cleanup or live-data checkpoint sync fails at that point, later writes are fenced.
 
-Named migrations use a durable decision containing their metadata change and completion record.
-After an unknown migration outcome, restart and retry the same name and text.
-Checkpoint or collection failures do not silently weaken synced durability.
+A required sync failure on a live WAL, image or authoritative table metadata, including a directory sync to publish it, fences that table for writes, barriers and slot advancement. A later successful sync alone cannot establish durability for data the failed writeback may have discarded. Coherent reads can remain available. Use [RECOVER TABLE](reference/TABLES.md#notes) or restart the writer, then determine the application outcome before retrying.
 
-A required sync can fail after the kernel has cleared dirty pages. A subsequent sync may succeed even though the failed writeback never reached storage.
-A failed sync of a live WAL, image, metadata record or directory fences its table for writes, barriers and feed-slot advancement until RECOVER TABLE or a writer restart. Reads can continue where the table still has a coherent state.
-An unpublished temporary file can be discarded and written again to a fresh file. If a users-file replacement was visible when publication failed, the next users change first writes a fresh copy of the in-memory record.
-If a conditional or transaction commit marker becomes visible before its directory sync fails, the operation reports an unknown outcome and leaves the marker for recovery.
-If the decision was already durable when an intent cleanup or checkpoint sync failed, the operation still reports the committed result. The failure fences subsequent writes.
+FLUSH WAL waits for submitted table barriers even if one fails. An unknown outcome takes precedence over a definite error. A failed sync gives `OUTCOME_UNKNOWN stage=barrier_sync` with the affected table. WAL repair failure can report `stage=wal_append_repair`. A pre-sync error can be retried while the table is healthy. SWAP stops before exchanging the names if either participant's barrier fails and identifies the table if the barrier outcome is unknown.
 
-A failed sync during FLUSH WAL reports `OUTCOME_UNKNOWN stage=barrier_sync` with the affected table.
-The server finishes the other tables' barriers before returning. A failure before the sync can be retried while the table is healthy.
+A failed sync of private staging can be retried with fresh files. A visible users-file replacement with uncertain durability reports `OUTCOME_UNKNOWN stage=users_record`. The next users change first persists the visible state in a fresh file. An unconfirmed migration or feature activation fences the catalog and requires writer restart. A named migration has one durable decision for all its steps and its completion record. A crash before the decision leaves the steps unapplied and the ledger unchanged. SHOW MIGRATIONS snapshots the caller's rights with the completed ledger and fails during pending recovery. After restart, retry the same name and text. It returns `skipped` if already recorded and keeps the original `applied` record.
 
-### Syncs outside an open table
+CREATE TABLE and RESTORE TABLE try to withdraw a failed publication and fence the name if withdrawal fails. A failed sync of a backup destination leaves the source tables' admission unchanged. A backup with its incomplete guard is treated as interrupted.
 
-| Context | Failure and recovery |
-| --- | --- |
-| Users file | An unpublished replacement can be retried with a fresh file. A visible replacement with an unconfirmed directory sync reports `OUTCOME_UNKNOWN stage=users_record`. The registry keeps the visible users state and writes it to a fresh file before another users change can succeed. A sync failure opening the registry refuses startup. |
-| Named migration and feature activation records | A failed private preparation can be discarded. After a decision becomes visible, a sync failure fences the catalog until writer restart, which checks and completes any retained decision. Named migrations can then be retried by the same name and text. |
-| Data directory manifest | A sync failure during first publication refuses startup. A failed version-floor update stops DROP before it moves the table. A later attempt writes a fresh manifest and only a successful publication advances the in-memory floor. Feature activation follows the catalog fence above. |
-| Backup and restore staging | A failed sync aborts the copy or its publication. A fresh attempt writes fresh output files, and a copy that still has its incomplete guard is treated as interrupted. A failed destination sync leaves the source tables' admission unchanged. |
-| Table directory publication | CREATE and RESTORE TABLE attempt to retire a failed publication and fence the name if they cannot. An unconfirmed name-floor replacement fences that table before SWAP or RENAME moves it. A failed sync after DROP moves a table reserves the name until recovery. A failed sync after a swap or rename fences the affected names. An unconfirmed promotion decision or move fences the affected name. Recovery of a guarded swap or promotion writes a fresh copy of any retained decision before continuing. |
-| Slot records and version clock | Startup initialization and recovery refuse table opening on a sync failure. A failure in a private restored copy aborts that copy. SWAP uses a fence for each closed participant while writing its slot marks. A live slot record or clock publication uses its open table's fence. A failed offline clock rebuild returns an error to the operator. |
-| Recovery and rollback | Failed startup repairs refuse writer opening. An already fenced table can still repair a rejected WAL tail or publish a fresh snapshot close record where read-only replay is coherent. Those operations leave the durability fence in force. |
+Outside MIGRATE, DROP TABLE and RENAME TO journal grant changes before the directory move. Recovery applies the grants if the move happened and discards the journal if the table stayed in place. A failure to complete or discard that journal can fence the catalog until writer restart. An unconfirmed DROP move reserves the name. A failed name-floor sync fences the affected table before a SWAP or RENAME moves it. If compaction publication fails, the server fences the table until recovery and releases DDL and feature metadata admission before logging the failure.
 
-Malformed WAL headers and interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
+An unconfirmed promotion decision or move fences the affected name. Recovery of a guarded swap or promotion writes a fresh copy of any retained decision before continuing.
 
-Keep `chunkdb.version` and `.chunkdb.initialized` with every table's artifacts.
-With both records missing, a writer refuses chunk artifacts or a startup inventory that is capped or unavailable.
-It leaves revision and recovery records unchanged; restore a consistent backup, [rebuild the clock](REBUILD_VERSION_CLOCK.md) offline with `chunkdb_admin rebuild-version-clock`, or reinitialize the whole store.
-A missing or malformed clock beside a valid initialized marker, or a malformed marker, is also refused and has the same remedies.
-Read-only inspection remains available and reports an unknown completed revision as null.
+Writer recovery can trim a crash-shaped incomplete WAL tail or roll back to a recorded boundary. Malformed headers and interior frames are refused. Recovery and offline feed replay validate canonical WAL names in conditional intents and every complete nonzero rollback prefix. They refuse conflicting cuts or aliased archives beyond a cut before touching WALs or replaying revisions. A zero cut syncs the existing WAL directory before removing its intent even when the WAL was already unlinked.
 
-## Catalog revision
+Keep `chunkdb.version` and `.chunkdb.initialized` with the table. A missing or invalid clock in an initialized table, an invalid initialized marker, or both records missing with chunk artifacts or an uncertain inventory refuses writer opening. Verification also reports missing clock records as an error when it finds chunk artifacts or cannot complete the inventory. Startup leaves the revision and recovery records unchanged. Restore a consistent backup or [rebuild the version clock offline](REBUILD_VERSION_CLOCK.md) after resolving any inventory access or traversal error. Read-only inspection reports an unknown completed revision as null.
 
-With `catalog_revision`, the catalog revision record is synced before a catalog statement changes anything and again before its revision is published to WATCH CATALOG.
-A crash between the two moves the next start to a new revision, so a published revision never names two catalog states; see [catalog revision](design/CATALOG_REVISION.md).
-A failed catalog revision write leaves the record to be written anew before it can cover another change or publish a revision.
-A filesystem rollback or a cold copy of the data directory keeps the catalog epoch, so a consumer must not resume against it with AFTER.
+With `catalog_revision`, the writer records an in-progress revision before a catalog change and persists the completed revision before publishing it to WATCH CATALOG. A crash with a surviving in-progress record advances the revision at startup. A failed revision record write must be repaired with a new write before the record can cover another change or publish a revision. Filesystem rollback and cold copies preserve the epoch, so reconnect without AFTER after either.
 
 ## Disk full
 
-An ordinary block or chunk write that answers `DISK_FULL reason=disk_full` is unapplied in every mode.
-If its failed append reached the WAL, the WAL is cut back to its prior length before this reply.
+A block or chunk write rejected with `DISK_FULL reason=disk_full` is unapplied. A failed append is rolled back before that reply. Earlier synced-mode acknowledgements are durable. Earlier relaxed writes can stay in memory awaiting another flush or eviction and a crash can lose them. FLUSH WAL returns DISK_FULL while a pending batch cannot be appended for lack of space.
 
-| Mode | Writes acknowledged before it |
-| --- | --- |
-| relaxed | Kept in memory and in the WAL batch; the next batch flush, eviction or FLUSH WAL writes them again. While writing the batch meets ENOSPC, FLUSH WAL answers DISK_FULL, and a crash before then loses them. |
-| fsync-wal, fsync-checkpoint | Already durable. |
+If writing or closing a COMMIT WAL frame runs out of space and rollback succeeds, COMMIT also returns DISK_FULL and applies nothing. If rollback fails, recovery removes the rejected transaction's records. An ordinary write whose failed append cannot be cut back can have an unknown outcome. Both repair failures fence further changes. A WAL hard-linked by a backup can need free space for a shortened replacement.
 
-If writing or closing a COMMIT WAL frame reports ENOSPC and rollback succeeds, COMMIT answers `DISK_FULL reason=disk_full` in every mode and leaves the transaction unapplied.
-A checkpoint image that cannot be written leaves the chunk's image and WAL as they were; the write that started the checkpoint stays acknowledged, in fsync-checkpoint mode too, the server log reports the failure, and a later write or eviction tries again.
-The WAL grows until a checkpoint succeeds.
-A recoverable ENOSPC during WAL append or checkpoint image creation leaves the table serving.
-A WAL that a backup on the same file system hard-links is cut back by writing a shortened copy, which itself needs free space.
-When a WAL cannot be cut back, the table refuses changes until RECOVER TABLE or a restart.
-An ordinary write whose records may remain answers OUTCOME_UNKNOWN.
-A COMMIT answers INTERNAL and is unapplied because recovery removes its records.
-A statement whose eviction of a chunk from its own table could not cut back the WAL answers INTERNAL and is also unapplied.
-A failed file or directory sync during FLUSH WAL leaves the table refusing changes until RECOVER TABLE or a restart, since a retried sync can succeed after the system dropped the unwritten data.
-The table's error is `OUTCOME_UNKNOWN stage=barrier_sync`, or `OUTCOME_UNKNOWN stage=wal_append_repair` if the WAL cutback also fails.
-FLUSH WAL waits for barriers on all serving tables, even after a failure, and reports an unknown outcome with its `table` name before any definite error.
-SWAP TABLES stops at its first failed barrier before exchanging the names and reports `table` if that barrier's outcome is unknown.
+When a checkpoint image cannot be written, the existing image and WAL stay available. The server logs the failure. The write that triggered the checkpoint stays acknowledged under its mode and a later write or eviction can retry the checkpoint. The four-interval background checkpoint threshold triggers inline work or a wait. It gives no fixed limit on data at risk when checkpointing or storage fails.
 
-Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the table option `max_disk_bytes` to bound one table; see [Server flags](SERVER_FLAGS.md#disk-space).
+## Replication watch
 
-## Platforms and scope
+WATCH REPLICATION delivers commits through the live completed frontier with the producing operation's durability. Collection and compaction pushes follow durable publication of their coordinate-index decisions and have separate live resume positions. If a published maintenance decision cannot produce a replication entry, replication history requires resync while the durable decision and ordinary feed and slot frontier keep their guarantees. Replication history is in memory. A position outside retained capture requires rebuilding the mirror. Follower APPLY makes each accepted data push durable on the follower. See [Replication watch](reference/FEED.md#watch-replication).
 
-- Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
-- macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations.
-- Windows requires FlushFileBuffers, native file IDs for scoped live-artifact syncs, and the directory-sync capability used by publication and snapshot bookkeeping.
-- Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
-- On Linux and macOS, SWAP TABLES requires an atomic directory exchange and syncs `tables/` before acknowledging success.
-- On Windows, SWAP TABLES requires the exclusive writer lock. It syncs a guard record before moving either table, syncs the completed moves, then removes the record and syncs its removal before acknowledging success.
-- Asynchronous replication supports durable APPLY on a follower and manual promotion. Synchronous quorum durability and automatic election are planned.
+## Platform requirements
 
-On Windows, a crash before guard publication leaves both names as they were. A guard that survives a crash tells the next writer to finish the swap by table identity before it opens any tables.
-An error before publication or a failed first move whose guard was durably removed leaves the tables under their old names. A failure that leaves the outcome unresolved fences both names. RECOVER TABLE on either name finishes a retained guard and opens that name. Restarting opens both.
-Read-only and multi-process starts refuse a pending guard, and `chunkdb_verify` reports it as recovery pending or damaged. Read-only startup also refuses admission if a guarded table move changed the publication generation while it opened the catalog.
+Linux uses fdatasync for files where supported and fsync as needed, including for directories. macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations. Windows requires FlushFileBuffers, native file IDs for scoped syncs and directory-sync support. Required publication and sync failures are reported even in relaxed mode where the operation requires them.
 
-`chunkdb_verify` inspects files without modifying them. A writer start performs recovery.
-See [Storage format](STORAGE_FORMAT.md), [Backup and restore](BACKUP.md), and [Limitations](KNOWN_LIMITATIONS.md).
-Implementation details are in [Persistence design](design/PERSISTENCE.md).
+On Windows a crash before guard publication leaves both names as they were. Startup finishes a surviving guard by table identity. An unresolved swap can fence both names. RECOVER TABLE on either name can finish a pending swap and reopen that name. Recover the second name separately or restart the writer.
+
+A read-only or multi-process start refuses a pending swap or promotion. Read-only startup also refuses admission if a guarded table move changed the publication generation while it opened the catalog. `chunkdb_verify` inspects the files without repairing them and reports a retained guard as recovery pending or damaged.
+
+Asynchronous replication supports durable single-table APPLY and manual promotion. Primary acknowledgements carry the primary's local durability guarantee. Synchronous quorum durability and automatic election are planned. See [Operations](OPERATIONS.md), [Storage format](STORAGE_FORMAT.md) and [Compatibility](COMPATIBILITY.md).

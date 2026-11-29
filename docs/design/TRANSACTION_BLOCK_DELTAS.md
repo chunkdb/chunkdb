@@ -1,7 +1,7 @@
 # Transaction block observations and deltas
 
-This foundation implements the row ownership and rebasing rules of [#136](https://github.com/chunkdb/chunkdb/issues/136) and [Commit groups](COMMIT_GROUPS.md).
-It adds row and delta primitives without wiring session vectors, command dispatch, group publication or WAL decisions.
+This document describes the row ownership and rebasing primitives of [#136](https://github.com/chunkdb/chunkdb/issues/136).
+[Transaction snapshots and commits](TRANSACTIONS_DESIGN.md) describes how COMMIT validates block observations across tables and rebases deltas in the one written table.
 
 ## Owned rows and snapshots
 
@@ -53,18 +53,15 @@ It records the current variable-data capacity exposed by `ChunkVars::Encode`, bu
 An unavailable exact capacity or materialization bound is represented explicitly and cannot authorize physical mutation admission.
 The planner never calls `ChunkVars::Merge` or `ApplyVarUpdate`, clones a fixed payload or presence array, allocates a producing revision, appends WAL or publishes a group.
 
-Physical application is separate required coordinator work before runtime activation of these deltas.
-That owner must reserve and charge every variable-section materialization and retained undo buffer before allocation, including whole-section copies made by multi-value `ApplyVarUpdate`.
-It must retain those charges until the corresponding prepared or undo memory is released, rather than exempting it as existing storage.
-It also captures and reserves any current-chunk before state required by registered snapshots before the first in-place edit.
-All fixed-byte, presence and variable undo must then be prepared, nonallocating and nonthrowing, and failure must restore every earlier applied row before releasing any commit lock.
-Row assignment does not evaluate CHECK constraints: the owner that applies these rows must evaluate the checks for every row it changes under the commit locks, as `CommitTransaction` does for whole chunk states, before the first in-place edit.
-No physical application API is exposed by this foundation, so a valid sparse plan cannot stand in for that missing admission and rollback owner.
+[Physical staging](TRANSACTION_BLOCK_STAGING.md) reserves and charges variable replacements, byte edits and any before-state required by registered snapshots.
+The coordinator validates CHECK constraints against the rebased rows before intent publication and applies the stage under the commit locks after publishing the committed intent.
 
 An explicit chunk or area operation promotes its affected chunks to the snapshot's whole producing-revision dependency.
 Promotion prepares a charged marker and incorporates earlier row deltas into the caller's admitted whole-chunk private state before removing sparse entries.
 A failed promotion leaves the sparse journal unchanged, and later block statements use the promoted private state rather than creating another sparse entry.
-Promoted chunks require exact whole-revision validation even when a later state has equal row values.
+The session records promoted dependencies in the whole-chunk read and write sets. They require exact whole-revision validation even when a later state has equal row values.
+Promoted variable sections use the transaction allocation account for both encoded bytes and the offset vector. Shrinking the logical section keeps any remaining buffer capacity charged until it is freed or published.
+The journal preserves first-write intent across a later deletion of the same block. An empty result can therefore initialize a never-written chunk with the same metadata and variable-byte admission as a present first row.
 
 ## Failure checks
 

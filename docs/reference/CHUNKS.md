@@ -102,31 +102,32 @@ selection:
 - `cx`, `cy`, `cz`: signed chunk coordinates, from -9223372036854775808 to 9223372036854775807, rather than block coordinates.
 - Supply exactly the table's number of axes, including when `cz` is zero.
 - `TO`: inclusive opposite corner; endpoints must be ordered on every axis.
-- `RADIUS`: nonnegative distance in chunks; the area contains coordinates whose sum of squared active-axis offsets is at most radius².
+- `RADIUS`: distance in chunks from zero through 9223372036854775807. The area contains coordinates whose sum of squared active-axis offsets is at most radius².
 - `BLOCKS`: the blocks from one corner to the other in block coordinates, inclusive and ordered on every axis; it covers the chunks that hold any of them and keeps only these blocks of each.
 - `COLUMNS`: a block-column projection in requested order; chunk metadata remains complete.
-- `WITH SCHEMA`: return `[schema_version, entries]`, including the schema version when no chunks match.
-- `$1`: a complete chunk form supplied through your client; see [Protocol](../PROTOCOL.md#chunk-form).
-- `IF VERSION`: an equality check against the destination chunk's current version.
+- `WITH SCHEMA`: return `[schema_version, result]` for either an array or a page, including when no chunks match.
+- `$1`: a chunk form supplied through your client. It must match the COLUMNS projection when given. See [Protocol](../PROTOCOL.md#chunk-form).
+- `IF VERSION`: a literal unsigned 64-bit version checked for equality against the destination chunk's current version.
 - `IF ABSENT`: require an unpopulated destination, including a retained empty chunk; conditions are unavailable inside transactions.
 - `META`: update named chunk columns atomically, preserving blocks and unnamed metadata.
 - `AFTER`: exclude this position and all earlier positions in coordinate order.
-- `LIMIT`: requested cells per area page, or maximum positions per scan page; scans default to at most 1024.
+- `LIMIT`: requested cells per area page, or maximum positions per scan page. The scan range is 1 through 1024 and its default is 1024.
 - `SCALE k USING`: return each chunk downsampled by k with the named reduction; see [Downsampled areas](#downsampled-areas).
 - `AREA`: in SCAN CHUNKS, list only the chunks inside the range or ball, in the same order.
 - AREA and AREA AROUND must immediately follow the table name in SCAN CHUNKS.
+- SCAN CHUNKS accepts BLOCKS among its trailing options, with no AREA selector. Its COLUMNS can be parenthesized.
 - `SINCE`: include current identities with producing revisions greater than this value, including retained deletions.
 - `WHERE`: keep only blocks for which a [condition](../CQL.md#conditions) is true; see [Filter a scan](#filter-a-scan).
 - With WHERE or BLOCKS, each form holds only the matching blocks, and GET and scans without SINCE omit chunks with no matching blocks.
 - `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
-- `PUBLISH`: publish a message in the write's commit, as for [blocks](BLOCKS.md#publish); a message parameter follows the chunk form, as `$2`.
+- `PUBLISH` publishes a message in the write's commit as for [blocks](BLOCKS.md#publish). For example, use `$2` for the message when `$1` is the chunk form. Frames bind by parameter number.
 
 ## Returns
 
-- GET CHUNK: version, schema version, and presence count; `--blocks` adds individual values.
+- GET CHUNK returns a binary form. The CLI summarizes version, schema version, commit time and presence. `--blocks` adds individual values.
 - Unwritten chunk: `NULL`, with no version token.
 - SET CHUNK: destination chunk version; the input's version and time do not select the committed identity.
-- GET AREA and GET BLOCKS: populated chunks, including metadata-only chunks unless WHERE or BLOCKS leaves them out, in lexicographic coordinate order.
+- GET AREA and GET BLOCKS return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
 - SCAN CHUNKS: `chunks`, `more`, `epoch`, `position`, and `retained_deletion_floor`; with WHERE or BLOCKS, `after` follows `more`.
 - Each scan row contains the active chunk coordinates and the version used by IF VERSION, followed by a form or null when WITH DATA is present.
 - For a written chunk in an ordinary table, the returned version is its producing revision or the table's name floor, whichever is higher.
@@ -137,7 +138,7 @@ selection:
 - On a server started with `--read-only`, `position` is null.
 - Pass the first page's `epoch` and `position` to WATCH AFTER to follow later changes; see [Resume a consumer](../FEED_RESUME.md).
 - COMPACT TOMBSTONES: the retained-deletion floor after completion.
-- SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, and `feed_bytes`.
+- SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, `present_blocks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, and `feed_bytes`.
 
 ## Errors
 
@@ -146,13 +147,15 @@ selection:
 | NO_TABLE | The table is absent or inaccessible. | Create it or request access. |
 | PERMISSION_DENIED | You lack READ or WRITE. | Request access. |
 | SCHEMA_MISMATCH | Your chunk uses another schema version. | Read DESCRIBE and encode again. |
-| VERSION_MISMATCH | The destination changed. | Read it again and recompute. |
+| VERSION_MISMATCH | The destination version differs, or IF ABSENT found it populated. The reply includes `current`. | Read it again and recompute. |
 | INVALID_ARGUMENT | The geometry, values, or arguments are invalid. | Check the table and syntax. |
 | INVALID_ARGUMENT | You run SET CHUNK on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | SYNTAX | SCAN CHUNKS uses SINCE with WHERE or BLOCKS and omits WITH DATA, or has a condition that does not parse. | Add WITH DATA and check the [condition rules](../CQL.md#conditions). |
 | INVALID_ARGUMENT | WHERE names an unknown column, mixes types, has a parameter with no column to take its type from or of the wrong size, or divides an integer by zero. | Check DESCRIBE and the condition. |
 | INVALID_ARGUMENT | SCALE does not divide every chunk side, or a column type does not accept the reduction. | Choose another factor, reduction or COLUMNS. |
-| OUT_OF_RANGE | The area or response exceeds a limit. | Read a smaller area. |
+| INVALID_ARGUMENT | An unpaged area exceeds the requested-cell limit, or the page LIMIT or AFTER is invalid for the selector. | Check the page arguments or read smaller areas. |
+| OUT_OF_RANGE | The encoded area reply exceeds its limit, or the first scan candidate exceeds the scan's data budget. | Read a smaller area or scan with a narrower result. |
+| INVALID_ARGUMENT | Encoded scan rows exceed the scan reply byte limit. | Request fewer rows or read chunk forms individually with GET CHUNK. |
 | OUT_OF_RANGE reason=area_entry_too_large | One chunk cannot fit the response limit. | Read it with GET CHUNK or fewer COLUMNS; continue AFTER it. |
 | RESYNC_REQUIRED reason=history_lost | SINCE is below the retained-deletion floor. | Rebuild the consumer's state and resume at an admitted position. |
 
@@ -176,14 +179,15 @@ Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one ta
 
 SHOW TABLE STATS needs READ on the table, or MONITOR.
 `chunks` counts populated chunks, the ones SCAN CHUNKS lists; `loaded_chunks` counts the table's chunks held in the chunk cache.
+`present_blocks` counts occupied block positions, including blocks with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. A writer reads the total from its coordinate index without loading chunk data. Each transaction publishes its changes to `chunks` and `present_blocks` together. A read-only server refreshes the index from committed storage as it does for scans.
 `cache_bytes` estimates the memory of loaded chunk objects and their retained payload, presence, text and bytes values and offsets, chunk columns, WAL batch, and write scratch buffers.
 Shared chunk-column state is counted for each loaded chunk that references it.
 The server's cache byte limit uses this estimate at each load and checkpoint, while SHOW TABLE STATS measures the current buffers.
-`history_bytes` counts the chunk states kept for open transactions; `open_transactions` counts the open transactions that have used the table; one that a limit ended no longer counts.
+`history_bytes` counts the chunk states kept for open transactions. `open_transactions` counts the snapshots still registered for the table, including transactions that have yet to read it.
 `files` and `disk_bytes` count the regular files under the table's directory and their sizes, WAL, images, feed archive and index files included.
 Of `disk_bytes`, `image_bytes` and `wal_bytes` count live chunk images and WALs at their canonical coordinate paths.
 `archive_bytes` counts regular files under `.chunkdb.feed/`, including retained WALs, pinned base images, and base descriptors.
-`index_bytes` counts the coordinate inventory and shard logs.
+`index_bytes` counts the coordinate inventory, shard logs, and per-chunk count files.
 `slots` counts durable slots, lost ones included; `watches` counts open watches, slot watches included; `feed_bytes` counts the memory of the changes the live feed buffers for them.
 The counts come from memory, except `cache_bytes`, which visits the table's loaded chunks one at a time while the statement uses the table, and the file counts, which list the table's directory once: their cost grows with the number of loaded chunks and of files.
 Cancellation and statement timeouts interrupt a wait for a loaded chunk.
@@ -213,7 +217,7 @@ A column of another type is refused with INVALID_ARGUMENT before any chunk is re
 The form keeps the chunk version, commit time, schema version and complete chunk columns, and adds section 7 with k and the reduction; see [Protocol](../PROTOCOL.md#chunk-form).
 SET CHUNK refuses a downsampled form.
 SCALE works with COLUMNS, WITH SCHEMA, LIMIT, AFTER and transactions, and the response limit counts the downsampled forms.
-LIMIT, AFTER and `max_area_chunks` still count requested chunk positions, not samples.
+LIMIT and `max_area_chunks` count chunk positions. AFTER is a chunk coordinate. BLOCKS and WHERE select blocks before reduction.
 
 ## Tombstones
 
@@ -225,6 +229,7 @@ BEFORE n forgets eligible retained tombstones through `min(n - 1, completed_revi
 Forgetting a tombstone removes its version token and permanently raises the cumulative deletion floor.
 Requests below that floor receive `RESYNC_REQUIRED` with `floor`, `epoch`, and a known current frontier.
 Compaction does not discard a durable slot's independently retained history.
+A failure during publication, including a checkpoint failure, fences the table before the server logs the cause. Use RECOVER TABLE or restart the writer to bring the table back into service.
 
 ## Filter a scan
 
@@ -311,5 +316,5 @@ after = NULL
 (empty)
 ```
 
-SCAN CHUNKS returns at most 1024 identities and at most 67108864 encoded bytes per page.
+SCAN CHUNKS returns at most 1024 identities per page. Its separate 67108864-byte budget can end a page early or refuse a row that cannot fit. `--max-area-response-bytes` does not change that scan budget.
 Chunk values follow [Tables](TABLES.md#limits) and [Server flags](../SERVER_FLAGS.md).

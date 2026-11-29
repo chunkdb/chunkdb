@@ -410,7 +410,7 @@ void PendingPromotion::VerifyInventory() const {
         return bytes;
     };
     const auto record = ParseBackupRecord(checked_file(inventory, seal.size, kMaxBackupRecordBytes, seal.digest));
-    if (record.created_at_ms != 0U || !record.tables.empty())
+    if (record.created_at_ms != 0U || !record.tables.empty() || !record.skipped.empty() || record.archive_anchor)
         throw std::runtime_error("invalid promotion inventory: " + inventory.string());
     (void)checked_file(StoreManifestPath(successor), seal.manifest_size, kStoreManifestMaxSize, seal.manifest_digest);
     std::map<std::filesystem::path, const BackupFileRecord*> expected;

@@ -325,18 +325,24 @@ void InPlaceEncodingMatchesSections() {
     const ChunkFormScale scale{.factor = 1U, .reduction = ChunkFormReduction::kMax};
     const std::vector<std::vector<std::size_t>> projections{{}, {2U, 0U}, {4U, 3U, 1U}, {2U}, {0U}};
     for (const auto& projection : projections) {
-        for (const bool private_state : {false, true}) {
-            for (const ChunkFormScale* with : {static_cast<const ChunkFormScale*>(nullptr), &scale}) {
+        for (const ChunkFormScale* with : {static_cast<const ChunkFormScale*>(nullptr), &scale}) {
+            const SectionedChunkStateEncoding encoding(geometry, state, kVarMaxChunkBytesLimit, projection, with);
+            for (const bool private_state : {false, true}) {
                 const auto expected = ReferenceForm(geometry, state, projection, private_state, with);
                 const auto bytes = EncodeSectionedChunkState(geometry, state, kVarMaxChunkBytesLimit, projection,
                     private_state, std::numeric_limits<std::uint32_t>::max(), with);
                 assert(bytes == expected);
+                assert(encoding.size() == expected.size());
+                assert(encoding.Encode(private_state, expected.size()) == expected);
                 assert(SectionedChunkStateBytes(geometry, state, kVarMaxChunkBytesLimit, projection, with) == bytes.size());
                 (void)EncodeSectionedChunkState(geometry, state, kVarMaxChunkBytesLimit, projection, private_state, bytes.size(), with);
                 Reject([&] { (void)EncodeSectionedChunkState(geometry, state, kVarMaxChunkBytesLimit, projection,
                     private_state, bytes.size() - 1U, with); });
             }
         }
+    }
+    for (const auto& projection : std::vector<std::vector<std::size_t>>{{1U, 1U}, {5U}}) {
+        Reject([&] { (void)SectionedChunkStateBytes(geometry, state, kVarMaxChunkBytesLimit, projection); });
     }
     // Without chunk columns the form has no metadata section.
     const auto plain = Shape(Schema({MakeColumn(1, "n", ColumnKind::kUnsigned, 8, true)}), {}, 9U);

@@ -423,6 +423,29 @@ void TestApplyTxnTables() {
     assert(DescribeField(follower.Run("DESCRIBE g"), "revision") == ":4");
 }
 
+void TestReplicationWatchOnFollower() {
+    Pair pair;
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    const auto first = FormVersion(Form(pair.follower.Run("GET CHUNK 0 0 FROM f")));
+
+    auto watcher = Greeted(*pair.follower.engine);
+    const auto reply = pair.follower.engine->Execute(*watcher,
+        "WATCH f REPLICATION AFTER " + pair.epoch + " " + std::to_string(first) + "\r\n");
+    assert(reply.starts_with("%2\r\n") && watcher->watch);
+    pair.ExpectSameRevision();
+
+    assert(pair.primary.Run("SET BLOCK 1 0 IN t n = 2").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    const auto next = watcher->watch->Next(std::chrono::seconds(5));
+    assert(next && next->kind == FeedEntry::Kind::kReplication && next->protocol_frame);
+    const auto push = DecodeReplicationValue(*next->protocol_frame);
+    assert(push.type == '>' && push.items.size() == 10U && push.items[0].text == "replication");
+    assert(push.items[2].unsigned_value == first + 1U && push.items[9].type == '_');
+    pair.ExpectSameChunk(0, 0);
+    pair.ExpectSameRevision();
+}
+
 void TestFollowerRevisionCeiling() {
     Pair pair;
     auto& follower = pair.follower;
@@ -717,6 +740,7 @@ void TestFollowerCheckpoint() {
     assert(pair.follower.Run("ALTER TABLE f SET checkpoint_updates = 1") == "+OK\r\n");
     assert(pair.primary.Run("SET BLOCK 2 0 IN t n = 3").front() == ':');
     assert(pair.ApplyForms({{1, 0}}) == "+applied\r\n");
+    assert(pair.follower.Run("SHOW TABLE STATS f").find("$14\r\npresent_blocks\r\n:1\r\n") != std::string::npos);
     assert(pair.primary.Run("DELETE BLOCK 2 0 FROM t").front() == ':');
     assert(pair.ApplyForms({{1, 0}}) == "+applied\r\n");
     pair.ExpectSameChunk(1, 0);
@@ -725,6 +749,7 @@ void TestFollowerCheckpoint() {
     pair.ExpectSameChunk(1, 0);
     pair.ExpectSameRevision();
     assert(pair.follower.Run("SHOW TABLE STATS f").find("$10\r\ntombstones\r\n:0\r\n") != std::string::npos);
+    assert(pair.follower.Run("SHOW TABLE STATS f").find("$14\r\npresent_blocks\r\n:0\r\n") != std::string::npos);
 }
 
 // The primary's commit of two chunks, as one push.
@@ -1076,6 +1101,7 @@ void TestPromoteClassifiesSourceEntries() {
     const auto source = follower.dir.path() / "tables" / "f";
     const auto push = TwoChunkCommit(pair);
     assert(follower.Apply(push) == "+applied\r\n");
+    follower.catalog->Require("f")->Acquire()->store().CheckpointForTests(0, 0);
     const auto before = Form(follower.Run("GET CHUNK 0 0 FROM f"));
     SaveBytes(source / "L_notes", {1U});
     follower.Restart();
@@ -1087,6 +1113,7 @@ void TestPromoteClassifiesSourceEntries() {
     assert(DescribeField(follower.Run("DESCRIBE f"), "epoch") == pair.epoch);
     assert(follower.Run("PROMOTE TABLE f").starts_with("%4\r\n"));
     assert(Form(follower.Run("GET CHUNK 0 0 FROM f")).substr(16U) == before.substr(16U));
+    assert(follower.Run("SHOW TABLE STATS f").find("$14\r\npresent_blocks\r\n:2\r\n") != std::string::npos);
 }
 
 void TestPromoteCopyAllowsOtherCatalogChanges() {
@@ -1417,6 +1444,7 @@ void TestRestoreFollowerWritable() {
     assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 6").front() == ':');
     assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
     auto& follower = pair.follower;
+    follower.catalog->Require("f")->Acquire()->store().CheckpointForTests(0, 0);
     assert(follower.Run("BACKUP TO 'b1'").front() == '%');
     assert(follower.Run("RESTORE TABLE f FROM 'b1' AS g").front() == '%');
     const auto describe = follower.Run("DESCRIBE g");
@@ -1424,6 +1452,7 @@ void TestRestoreFollowerWritable() {
     assert(DescribeField(describe, "epoch") != pair.epoch);
     const auto cut = std::stoull(DescribeField(describe, "revision").substr(1U));
     assert(follower.Run("GET CHUNK 0 0 FROM g") == pair.primary.Run("GET CHUNK 0 0 FROM t"));
+    assert(follower.Run("SHOW TABLE STATS g").find("$14\r\npresent_blocks\r\n:1\r\n") != std::string::npos);
     const auto written = follower.Run("SET BLOCK 1 1 IN g n = 7");
     assert(written.front() == ':' && std::stoull(written.substr(1U)) > cut);
     // The follower itself stays a follower.
@@ -1499,6 +1528,7 @@ int main(int argc, char** argv) {
     TestDuplicateEpochRefusesStartup();
     TestApplyForms();
     TestApplyTxnTables();
+    TestReplicationWatchOnFollower();
     TestFollowerRevisionCeiling();
     TestApplyRows();
     TestApplyCommitTimeAndExpiry();

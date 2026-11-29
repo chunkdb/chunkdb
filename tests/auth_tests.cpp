@@ -16,12 +16,25 @@
 #include "catalog_test_utils.hpp"
 #include "chunkdb/engine.hpp"
 #include "login_helpers.hpp"
+#include "test_utils.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/typed_chunk_form.hpp"
 
 namespace {
 
 using Parameters = std::vector<std::optional<std::string>>;
+
+class AuthClock {
+  public:
+    AuthClock() { chunkdb::SetAuthClockForTests(&now_); }
+    ~AuthClock() { chunkdb::SetAuthClockForTests(nullptr); }
+    AuthClock(const AuthClock&) = delete;
+    AuthClock& operator=(const AuthClock&) = delete;
+    void Advance(std::chrono::milliseconds elapsed) { now_ += elapsed; }
+
+  private:
+    std::chrono::steady_clock::time_point now_{std::chrono::seconds(1)};
+};
 
 std::filesystem::path TempDataDir() {
     const auto base = std::filesystem::temp_directory_path();
@@ -69,9 +82,24 @@ std::shared_ptr<chunkdb::TableCatalog> BuildCatalog(const std::filesystem::path&
     return catalog;
 }
 
+void TestPersistedAdministratorName() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-auth-persisted-admin");
+    const auto catalog = BuildCatalog(dir.path());
+    (void)chunkdb::test::MakeUsers(dir.path(), "ops", "secret");
+    const auto users = chunkdb::test::MakeUsers(dir.path(), "admin", "secret");
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.users = users}, catalog);
+
+    chunkdb::SessionState wrong_name;
+    assert(chunkdb::test::LoginOnEngine(engine, wrong_name, "admin", "secret").starts_with("-ERR AUTH_FAILED "));
+    chunkdb::SessionState existing_admin;
+    assert(chunkdb::test::LoginOnEngine(engine, existing_admin, "ops", "secret").starts_with("%"));
+    assert(engine.Execute(existing_admin, "PING\r\n") == "+PONG\r\n");
+}
+
 }  // namespace
 
 int main() {
+    TestPersistedAdministratorName();
     const auto data_dir = TempDataDir();
 
     {
@@ -249,41 +277,46 @@ int main() {
         assert(FailedLoginOnEngine(engine, brute, "admin").rfind("-ERR AUTH_FAILED", 0) == 0);
         assert(brute.close_after_reply);
 
-        chunkdb::CommandEngine throttled_engine(
-            chunkdb::EngineConfig{
-                .require_auth = true,
-                .users = users,
-                .max_auth_failures = 10,
-                .max_auth_failures_per_ip = 2,
-                .auth_failure_delay_ms = 0,
-                .auth_failure_ban_ms = 10,
-            },
-            catalog);
+        {
+            AuthClock clock;
+            constexpr std::size_t kBanDurationMs = 10U;
+            chunkdb::CommandEngine throttled_engine(
+                chunkdb::EngineConfig{
+                    .require_auth = true,
+                    .users = users,
+                    .max_auth_failures = 10,
+                    .max_auth_failures_per_ip = 2,
+                    .auth_failure_delay_ms = 0,
+                    .auth_failure_ban_ms = kBanDurationMs,
+                },
+                catalog);
 
-        chunkdb::SessionState first_client;
-        first_client.remote_address = "203.0.113.10";
-        assert(LoginOnEngine(throttled_engine, first_client, "admin", "no1").rfind("-ERR AUTH_FAILED", 0) == 0);
-        assert(LoginOnEngine(throttled_engine, first_client, "admin", "no2").rfind("-ERR AUTH_FAILED", 0) == 0);
-        assert(!first_client.close_after_reply);
+            chunkdb::SessionState first_client;
+            first_client.remote_address = "203.0.113.10";
+            assert(LoginOnEngine(throttled_engine, first_client, "admin", "no1").rfind("-ERR AUTH_FAILED", 0) == 0);
+            assert(LoginOnEngine(throttled_engine, first_client, "admin", "no2").rfind("-ERR AUTH_FAILED", 0) == 0);
+            assert(!first_client.close_after_reply);
 
-        // The right password from a banned source is refused at HELLO.
-        chunkdb::SessionState blocked_client;
-        blocked_client.remote_address = "203.0.113.10";
-        const auto ban_reply = LoginOnEngine(throttled_engine, blocked_client, "admin", "secret");
-        constexpr std::string_view ban_prefix = "-ERR RATE_LIMITED reason=auth_ban retry_after_ms=";
-        assert(ban_reply.starts_with(ban_prefix));
-        std::uint64_t retry_ms = 0;
-        const auto parsed_retry = std::from_chars(ban_reply.data() + ban_prefix.size(),
-            ban_reply.data() + ban_reply.size(), retry_ms);
-        assert(parsed_retry.ec == std::errc{} && *parsed_retry.ptr == ' ' && retry_ms <= 10U);
-        assert(blocked_client.close_after_reply);
-        assert(!blocked_client.authenticated);
+            // The right password from a banned source is refused at HELLO.
+            chunkdb::SessionState blocked_client;
+            blocked_client.remote_address = "203.0.113.10";
+            const auto ban_reply = LoginOnEngine(throttled_engine, blocked_client, "admin", "secret");
+            constexpr std::string_view ban_prefix = "-ERR RATE_LIMITED reason=auth_ban retry_after_ms=";
+            assert(ban_reply.starts_with(ban_prefix));
+            std::uint64_t retry_ms = 0;
+            const auto parsed_retry = std::from_chars(ban_reply.data() + ban_prefix.size(),
+                ban_reply.data() + ban_reply.size(), retry_ms);
+            assert(parsed_retry.ec == std::errc{} && parsed_retry.ptr != ban_reply.data() + ban_reply.size() &&
+                *parsed_retry.ptr == ' ' && retry_ms == kBanDurationMs);
+            assert(blocked_client.close_after_reply);
+            assert(!blocked_client.authenticated);
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        chunkdb::SessionState later_client;
-        later_client.remote_address = "203.0.113.10";
-        assert(LoginOnEngine(throttled_engine, later_client, "admin", "secret").rfind("%15\r\n", 0) == 0);
-        assert(later_client.authenticated);
+            clock.Advance(std::chrono::milliseconds(kBanDurationMs + 1U));
+            chunkdb::SessionState later_client;
+            later_client.remote_address = "203.0.113.10";
+            assert(LoginOnEngine(throttled_engine, later_client, "admin", "secret").rfind("%15\r\n", 0) == 0);
+            assert(later_client.authenticated);
+        }
 
         // A login whose HELLO came before its source was banned does not
         // finish after it. The ban outlasts the test, so load cannot lift it.
@@ -474,6 +507,8 @@ int main() {
         {
             // An ended ban resets the source's failures: one later failure
             // does not ban it again.
+            AuthClock clock;
+            constexpr std::size_t kBanDurationMs = 50U;
             chunkdb::CommandEngine period_engine(
                 chunkdb::EngineConfig{
                     .require_auth = true,
@@ -481,7 +516,7 @@ int main() {
                     .max_auth_failures = 10,
                     .max_auth_failures_per_ip = 2,
                     .auth_failure_delay_ms = 0,
-                    .auth_failure_ban_ms = 50,
+                    .auth_failure_ban_ms = kBanDurationMs,
                 },
                 catalog);
             const auto attempt = [&](const std::optional<std::string>& password) {
@@ -492,7 +527,7 @@ int main() {
             assert(attempt(std::nullopt).rfind("-ERR AUTH_FAILED", 0) == 0);
             assert(attempt(std::nullopt).rfind("-ERR AUTH_FAILED", 0) == 0);
             assert(attempt("guest-pw").starts_with("-ERR RATE_LIMITED reason=auth_ban retry_after_ms="));
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            clock.Advance(std::chrono::milliseconds(kBanDurationMs + 1U));
             assert(attempt(std::nullopt).rfind("-ERR AUTH_FAILED", 0) == 0);
             assert(attempt("guest-pw").rfind("%15\r\n", 0) == 0);
         }

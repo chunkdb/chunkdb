@@ -76,6 +76,8 @@ namespace chunkdb {
 
 
 StartupRecoveryScan ScanStartupRecovery(const std::filesystem::path& data_dir, std::uint64_t file_limit) {
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_STARTUP_INVENTORY_LOW_CAP_ONCE"))
+        file_limit = std::min(file_limit, std::uint64_t{1});
     StartupRecoveryScan result;
     std::error_code exists_ec;
     if (!std::filesystem::exists(data_dir, exists_ec) || exists_ec) {
@@ -549,6 +551,8 @@ ChunkStore::ChunkStore(StoreConfig config)
             throw std::runtime_error("chunkdb.slots requires the feed slots storage feature");
         if (slots && slots->filter_format && (features_.incompat & kFeatureSlotFilters) == 0U)
             throw std::runtime_error("chunkdb.slots filters require the slot filters storage feature");
+        if (slots && slots->partition_format && (features_.incompat & kFeatureSlotPartitions) == 0U)
+            throw std::runtime_error("chunkdb.slots partitions require the slot partitions storage feature");
         if (config.allow_multiple_processes && slots &&
             std::any_of(slots->slots.begin(), slots->slots.end(), [](const auto& slot) { return !slot.lost; }))
             throw std::invalid_argument("feed slots require a single-process table");
@@ -578,7 +582,8 @@ ChunkStore::ChunkStore(StoreConfig config)
             RaiseVersionClockToFloor();
         }
         FinishSnapshotGenerationRecovery();
-        feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval);
+        feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
+            config.wal_archive && access_mode_ == AccessMode::kReadWrite);
     } catch (...) {
         // AcquireProcessLock starts the metadata heartbeat. A throwing
         // constructor does not run ChunkStore's destructor, so release the

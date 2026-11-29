@@ -32,6 +32,38 @@ void WriteHeader(std::uint8_t* at, VarKey key, std::size_t value_bytes) noexcept
     return "column " + std::to_string(key.column_id) + " block " + std::to_string(key.block_index);
 }
 
+template <typename Visit>
+void VisitEncodedVars(std::span<const std::uint8_t> bytes, std::size_t block_count, const Visit& visit) {
+    const auto size = bytes.size();
+    const auto* data = bytes.data();
+    if (size > kVarMaxChunkBytesLimit) {
+        throw std::invalid_argument(
+            "VARS section of " + std::to_string(size) + " bytes exceeds " + std::to_string(kVarMaxChunkBytesLimit));
+    }
+    std::optional<VarKey> previous;
+    for (std::size_t at = 0U; at < size;) {
+        if (size - at < kVarEntryHeaderBytes) {
+            throw std::invalid_argument("VARS entry header extends past the section");
+        }
+        const VarKey key{.column_id = ReadU32(data + at), .block_index = ReadU32(data + at + 4U)};
+        const auto value_bytes = ReadU32(data + at + 8U);
+        if (key.block_index >= block_count) {
+            throw std::invalid_argument(
+                "VARS entry for " + KeyText(key) + ", the chunk has " + std::to_string(block_count) + " blocks");
+        }
+        if (previous && key <= *previous) {
+            throw std::invalid_argument(
+                "VARS keys are not strictly ascending (" + KeyText(key) + " after " + KeyText(*previous) + ")");
+        }
+        if (size - at - kVarEntryHeaderBytes < value_bytes) {
+            throw std::invalid_argument("VARS value of " + KeyText(key) + " extends past the section");
+        }
+        visit(at);
+        previous = key;
+        at += kVarEntryHeaderBytes + value_bytes;
+    }
+}
+
 }  // namespace
 
 void RequireValidVarLimit(std::size_t max_chunk_bytes) {
@@ -183,35 +215,16 @@ ChunkVars ChunkVars::Merge(const ChunkVars& base, const std::vector<VarChange>& 
 }
 
 ChunkVars ChunkVars::Decode(const std::uint8_t* data, std::size_t size, std::size_t block_count) {
-    if (size > kVarMaxChunkBytesLimit) {
-        throw std::invalid_argument(
-            "VARS section of " + std::to_string(size) + " bytes exceeds " + std::to_string(kVarMaxChunkBytesLimit));
-    }
     ChunkVars vars;
-    vars.data_.assign(data, data + size);
-    std::size_t at = 0;
-    while (at < size) {
-        if (size - at < kVarEntryHeaderBytes) {
-            throw std::invalid_argument("VARS entry header extends past the section");
-        }
-        const VarKey key{.column_id = ReadU32(data + at), .block_index = ReadU32(data + at + 4U)};
-        const std::uint32_t value_bytes = ReadU32(data + at + 8U);
-        if (key.block_index >= block_count) {
-            throw std::invalid_argument(
-                "VARS entry for " + KeyText(key) + ", the chunk has " + std::to_string(block_count) + " blocks");
-        }
-        if (!vars.offsets_.empty() && key <= vars.KeyAt(vars.offsets_.back())) {
-            throw std::invalid_argument(
-                "VARS keys are not strictly ascending (" + KeyText(key) + " after " +
-                KeyText(vars.KeyAt(vars.offsets_.back())) + ")");
-        }
-        if (size - at - kVarEntryHeaderBytes < value_bytes) {
-            throw std::invalid_argument("VARS value of " + KeyText(key) + " extends past the section");
-        }
+    VisitEncodedVars(std::span(data, size), block_count, [&](std::size_t at) {
         vars.offsets_.push_back(static_cast<std::uint32_t>(at));
-        at += kVarEntryHeaderBytes + value_bytes;
-    }
+    });
+    if (size != 0U) vars.data_.assign(data, data + size);
     return vars;
+}
+
+void ChunkVars::ValidateEncoding(std::span<const std::uint8_t> bytes, std::size_t block_count) {
+    VisitEncodedVars(bytes, block_count, [](std::size_t) {});
 }
 
 std::size_t VarsSizeAfter(const ChunkVars& vars, const VarUpdate& update) {
