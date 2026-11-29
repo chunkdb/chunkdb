@@ -511,13 +511,11 @@ void LayersFollowChunkState() {
             }
             // A manifest larger than any manifest is refused before it is read.
             {
-                const auto saved = path / "saved";
-                std::filesystem::copy_file(SecondaryIndex::ManifestPath(path), saved);
                 std::ofstream(SecondaryIndex::ManifestPath(path), std::ios::binary | std::ios::trunc)
                     << std::string(1000U, 'x');
                 auto [index, report] = open(identity);
-                assert(!report.rebuilt.empty() && index->Verify(model.Source()).empty());
-                std::filesystem::remove(saved);
+                assert(report.rebuilt == "index manifest is larger than any manifest");
+                assert(index->Verify(model.Source()).empty());
             }
             // Another table epoch, or a missing manifest, rebuilds.
             {
@@ -1293,6 +1291,27 @@ void SpillRunStreamsSortedEntries() {
     check(reopened);  // Opening also validates the streamed block index.
 }
 
+void ChunkBlockBatchesMaintainIndexes() {
+    test::ScopedTempDir directory("chunkdb-index-block-batch");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1") == "+OK\r\n");
+    assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    const auto root = directory.path() / "tables" / "t";
+    const auto lease = fixture.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    const std::vector<ChunkCoord> coords{{0, 0}, {1, 0}};
+
+    assert(fixture.Run("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=7), (SET 1 0 n=8)").starts_with(":"));
+    (void)CheckTableRun(root, store, coords, {7U, 8U});
+    assert(fixture.Run("SET CHUNK 1 0 IN t BLOCKS (SET 4 0 n=10) IF ABSENT").starts_with(":"));
+    (void)CheckTableRun(root, store, coords, {7U, 8U, 10U});
+    assert(fixture.Run("BEGIN") == "+OK\r\n");
+    assert(fixture.Run("SET CHUNK 0 0 IN t BLOCKS (DELETE 0 0), (SET 1 0 n=9)") == "_\r\n");
+    assert(fixture.Run("COMMIT").starts_with(":"));
+    (void)CheckTableRun(root, store, coords, {9U, 10U});
+}
+
 void InlineCheckpointUsesMutationIndexSelection() {
     test::ScopedTempDir directory("chunkdb-index-inline-checkpoint");
     TableFixture fixture(directory.path());
@@ -1891,6 +1910,7 @@ int main(int argc, char** argv) {
     TableWritesAndRecovery();
     IndexedWritesReserveBeforeEncoding();
     SpillRunStreamsSortedEntries();
+    ChunkBlockBatchesMaintainIndexes();
     InlineCheckpointUsesMutationIndexSelection();
     IndexedWritersAdmitBeforeTakingChunkLocks();
     RecoverFailedIndexCheckpoint();

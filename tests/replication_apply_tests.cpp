@@ -843,19 +843,41 @@ void TestApplyRollbackCanRetry() {
     ExpectWholeOrNothing(pair, push, false);
 }
 
-// A commit record that cannot be made durable answers OUTCOME_UNKNOWN; after
-// a restart the push is skipped, since the commit stands.
+// Refuse a resend until recovery resolves the uncertain commit record.
 void TestOutcomeUnknownResend() {
     Pair pair;
     const auto push = TwoChunkCommit(pair);
     {
         ScopedEnv rename("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        ScopedEnv sync("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE", "1");
-        ExpectError(pair.follower.Apply(push), "OUTCOME_UNKNOWN ");
+        ExpectError(pair.follower.Apply(push), "OUTCOME_UNKNOWN stage=transaction_commit_sync ");
     }
+    assert(pair.follower.catalog->Fence("f").has_value());
+    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
+    ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision)), "INTERNAL ");
     pair.follower.Restart();
     ExpectWholeOrNothing(pair, push, true);
     ExpectReplayedCommit(pair, push, true);
+}
+
+void TestApplyResendOnSnapshotFence() {
+    Pair pair;
+    const auto push = TwoChunkCommit(pair);
+    const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
+    {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_SNAPSHOT_GENERATION_END_FAIL_ONCE", "1");
+        assert(pair.follower.Apply(push) == "+applied\r\n");
+    }
+    const auto fence = pair.follower.catalog->Fence("f");
+    assert(fence && fence->reason.find("snapshot") != std::string::npos);
+    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision + 1U)), "INTERNAL ");
+    {
+        const auto lease = pair.follower.catalog->Require("f")->Acquire();
+        assert(lease && lease->store().CompletedRevision() == revision);
+    }
+    pair.follower.Restart();
+    ExpectWholeOrNothing(pair, push, true);
 }
 
 constexpr int kCrashExit = 86;
@@ -1025,6 +1047,7 @@ int main(int argc, char** argv) {
     TestApplyRollbackCanRetry();
     TestAppliedAuthorSurvivesReopen();
     TestOutcomeUnknownResend();
+    TestApplyResendOnSnapshotFence();
     TestRestoreFollowerWritable();
     TestFollowerAfterNameMoves();
     return 0;

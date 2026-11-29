@@ -1097,6 +1097,10 @@ class ChunkStore {
     [[nodiscard]] ChunkMutationResult TransformChunkState(
         const ChunkCoord& chunk_coord, std::optional<std::uint64_t> expected_version,
         bool if_absent, const std::function<void(ChunkState&)>& transform);
+    // Edit an isolated chunk as above, using the ordinary WAL path without IF.
+    [[nodiscard]] ChunkMutationResult EditChunkBlocks(
+        const ChunkCoord& chunk_coord, std::optional<std::uint64_t> expected_version,
+        bool if_absent, const std::function<void(ChunkState&)>& edit);
 
     // Returns the conditional-write version, or zero for a chunk without a
     // producing commit. ScanChunkIdentities exposes stored revisions.
@@ -1235,6 +1239,7 @@ class ChunkStore {
     // `commit_time_ms`, also an unchanged one, whole or not at all, and is
     // durable when this returns, as CommitTransaction. Both return false,
     // changing nothing, when `revision` is not above CompletedRevision().
+    // Apply admission rejects fenced stores before checking that revision.
     [[nodiscard]] std::unique_lock<std::mutex> LockReplicationApply();
     [[nodiscard]] bool ApplyReplicatedCommit(
         std::uint64_t revision, std::uint64_t commit_time_ms, std::vector<TxnChunkWrite> writes);
@@ -1323,8 +1328,9 @@ class ChunkStore {
     void ResumeBarrierBeforeDrainForTests();
     // Pauses the next rollback boundary once it has taken its chunk's
     // artifacts out of the unsynced set, before it syncs them.
-    void ArmWalBoundarySyncPauseForTests();
+    void ArmWalBoundarySyncPauseForTests(bool after_failure = false);
     [[nodiscard]] bool WaitForWalBoundarySyncPauseForTests();
+    [[nodiscard]] bool WaitForWalBoundarySyncWaiterForTests();
     void ResumeWalBoundarySyncForTests();
     void ArmCheckpointBeforeWalRemovalPauseForTests();
     [[nodiscard]] bool WaitForCheckpointBeforeWalRemovalForTests();
@@ -1433,6 +1439,7 @@ class ChunkStore {
     friend class ChangeFeed;
     friend class FeedWriteGuard;
     friend struct FeedTestAccess;
+    friend struct TxnSnapshotTestAccess;
     friend class FeedSlots;
     friend struct FeedSlotTestAccess;
     friend struct BackupTestAccess;
@@ -1489,6 +1496,7 @@ class ChunkStore {
     [[nodiscard]] UnsyncedArtifacts TakeUnsynced();
     // Returns the number of file sync attempts, including files found by sweeps.
     [[nodiscard]] std::size_t SyncUnsynced(const UnsyncedArtifacts& drained);
+    [[nodiscard]] std::unique_lock<std::shared_mutex> LockWalBoundarySyncCompletion();
 
     class SnapshotGenerationWriteGuard {
       public:
@@ -1808,6 +1816,9 @@ class ChunkStore {
     // Serializes concurrent WalBarrier callers so each caller's guarantee
     // covers everything acknowledged before its own call began.
     mutable std::mutex wal_barrier_mutex_;
+    // Boundaries hold a shared lock until their native sync result is known.
+    // A barrier or slot pass takes it exclusively at its completion point.
+    std::shared_mutex wal_boundary_sync_mutex_;
     mutable std::mutex durability_hook_mutex_;
     std::condition_variable durability_hook_cv_;
     bool barrier_after_drain_armed_ = false;
@@ -1820,8 +1831,10 @@ class ChunkStore {
     bool barrier_before_drain_reached_ = false;
     bool barrier_before_drain_resumed_ = false;
     std::atomic<bool> wal_boundary_sync_pause_armed_{false};
+    bool wal_boundary_sync_pause_on_failure_ = false;
     bool wal_boundary_sync_pause_reached_ = false;
     bool wal_boundary_sync_pause_resumed_ = false;
+    bool wal_boundary_sync_waiter_ = false;
     bool checkpoint_before_wal_remove_armed_ = false;
     bool checkpoint_before_wal_remove_reached_ = false;
     bool checkpoint_before_wal_remove_resumed_ = false;
@@ -2207,7 +2220,11 @@ class ChunkStore {
     void PoisonDurability(std::string reason) noexcept;
     void ThrowIfDurabilityPoisoned() const;
     [[nodiscard]] std::unique_ptr<TxnSnapshot> RegisterTxnSnapshot(std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] bool SnapshotGenerationFailed() const;
 
+    [[nodiscard]] ChunkMutationResult TransformChunkStateImpl(
+        const ChunkCoord& coord, std::optional<std::uint64_t> expected_version, bool if_absent,
+        const std::function<void(ChunkState&)>& transform, bool conditional);
     // The conditional write path (IF VERSION, IF ABSENT, CAS and chunk
     // transformations): a durable rollback boundary before the change and a
     // durable commit decision; in relaxed mode the frame may stay batched, so
@@ -2260,10 +2277,16 @@ class ChunkStore {
     // it; a failed preparation is not recorded.
     void EnsureImageDirectoryPrepared(const std::filesystem::path& directory);
 
+    enum class WalFlushMode { kLive, kConditional, kEviction, kClose };
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        bool force_sync);
+        bool force_sync,
+        bool allow_pool = true,
+        WalFlushMode mode = WalFlushMode::kLive);
+    static void SyncRemovedWalDirectory(
+        const std::filesystem::path& wal_path,
+        bool inject_failure = false);
     // Before a conditional write or a transaction names the WAL's size as a
     // rollback boundary: writes the chunk's batch with a sync and, unless
     // this process already made them durable (wal_boundary_durable), syncs
@@ -2300,6 +2323,7 @@ class ChunkStore {
         bool force_sync);
     [[nodiscard]] std::filesystem::path WriteConditionalRollbackIntent(
         const ChunkCoord& chunk_coord,
+        RegularChunk& chunk,
         std::uint64_t committed_size);
     [[nodiscard]] bool PublishConditionalCommitIntent(
         const std::filesystem::path& intent_path,
@@ -2310,22 +2334,37 @@ class ChunkStore {
     void PauseWalOpenForTests(const ChunkCoord& chunk);
     void PauseCacheForTests(CachePausePoint point, const ChunkCoord& chunk);
     void PauseWalDirPrepareForTests();
-    void PauseWalBoundarySyncForTests();
+    void PauseWalBoundarySyncForTests(bool failed = false);
     void NoteCheckpointPublishAttemptForTests();
     void PauseConditionalMutationForTests(
         ConditionalMutationPausePoint point);
     void PauseReadOnlySnapshotForTests(
         std::size_t collection,
         ReadOnlySnapshotArtifact artifact);
-    void FlushWalBatchForEviction(
+    enum class WalAppendKind { kPooledBatch, kTemporaryBatch, kTransaction };
+    // The parent is prepared by the caller before reserving a pooled slot.
+    void OpenWalAppendFile(
         const ChunkCoord& chunk_coord,
-        const std::shared_ptr<RegularChunk>& chunk,
-        bool force_sync);
+        WalAppendStream& stream,
+        const std::filesystem::path& path,
+        bool first_create,
+        WalAppendKind kind,
+        bool& artifact_touched,
+        std::span<const std::uint8_t> inline_header = {});
+    void AppendWalRecords(
+        WalAppendStream& stream,
+        const std::filesystem::path& path,
+        std::span<const std::uint8_t> bytes,
+        WalAppendKind kind);
+    static void SyncWalAppend(
+        const std::filesystem::path& path,
+        const std::filesystem::path* new_wal_parent);
     void EnsureWalAppendStream(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        bool* first_create,
-        bool* artifact_touched);
+        bool& first_create,
+        std::filesystem::path& wal_parent,
+        bool& artifact_touched);
     void EnsureWalParentDirectoryCached(
         const std::filesystem::path& wal_parent_path,
         bool force_refresh,
@@ -2384,8 +2423,8 @@ class ChunkStore {
     template <typename Assignment>
     [[nodiscard]] ChunkMutationResult SetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
         const std::vector<Assignment>& values, std::optional<std::uint64_t> expected_version);
-    [[nodiscard]] std::optional<std::vector<ColumnValue>> GetBlockAtAddress(const ChunkCoord& coord, std::size_t index);
-    [[nodiscard]] BlockReadMetadata GetBlockWithVersionAtAddress(const ChunkCoord& coord, std::size_t index);
+    [[nodiscard]] BlockReadMetadata ReadBlockAtAddress(const ChunkCoord& coord, std::size_t index,
+        bool with_version, const TxnSnapshot* snapshot = nullptr);
     // With `coord`, the table has checks: the block must pass them, and a
     // block that fails leaves `state` as it was.
     template <typename Assignment>
@@ -2523,7 +2562,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         const std::vector<std::uint8_t>& bytes,
-        bool new_wal);
+        bool new_wal,
+        bool& artifact_touched);
 
     void MaybeCheckpointChunk(
         const ChunkCoord& chunk_coord,

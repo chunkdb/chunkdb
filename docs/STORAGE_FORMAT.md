@@ -75,6 +75,7 @@ Entries in `tables/` with invalid names are ignored; a table directory with a va
 Creation prepares a complete table under `.chunkdb.staging/`, publishes it by a rename that cannot replace an existing table, then syncs both parents.
 RESTORE TABLE builds its table the same way: it copies the backed-up table under `.chunkdb.staging/`, rebinds it to a new epoch and syncs it before that rename.
 `chunkdb_restore --table` does the same offline; with `--area` it first removes from the copy the images, WALs and coordinate-index records of chunks outside the area, rewriting each changed log and the inventory with synced atomic replacement.
+When the named backup path is missing at source resolution, RESTORE TABLE returns INVALID_ARGUMENT before creating a staged table.
 SWAP TABLES syncs both tables' WALs, closes them, and marks their slots to resync.
 Linux and macOS exchange the directories atomically and sync `tables/`. Windows uses the [swap guard](#swap-guard).
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
@@ -426,6 +427,7 @@ A WAL begins with a `48 + 8 * dims` byte header.
 It contains `CHKWALOG` (8 bytes), format tag `2:u16`, reserved zero `u16`, dimensions `u8`, three zero bytes, and three feature sets (`u32` each).
 Then come table StoreId (16 bytes), each active chunk coordinate (`i64`), and CRC32 over all preceding header bytes.
 The writer creates the header in one append; the body consists of mutation frames.
+An eviction that flushes a batch through a temporary stream checks the close before completing the flush. If the write or close fails, the writer retains the batch and attempts to restore the previous WAL extent.
 
 One frame represents a block mutation, a whole-chunk mutation, or one written chunk of a transaction.
 
@@ -641,10 +643,19 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 4. CRC32 over all preceding bytes.
 
 Before mutation, writers establish a durable baseline and publish the rollback intent.
-After syncing the new WAL frames, atomic synced replacement with a committed intent commits the operation.
+If repair or a required sync of an earlier WAL batch fails while establishing that baseline, the command writes no new intent or frames and the table stays fenced until recovery.
+If publication of a conditional rollback intent fails and durable cleanup cannot be confirmed, the writer fences the chunk under its lock. Recovery may still truncate the WAL to the intent's boundary.
+Atomic synced replacement with a committed intent commits the operation.
+Transactions always sync the new WAL frames before that replacement. Conditional chunk writes do so in synced modes.
+A relaxed conditional chunk write may still hold the new frame in the WAL batch.
+`SET CHUNK ... BLOCKS` uses this conditional intent path with IF and the ordinary WAL path without IF.
+A changing block batch writes one existing-format WAL frame. The conditional frame contains the full payload and presence spans. An ordinary frame includes the spans that changed, or both on the first write.
+Either path includes a variable-value replacement record when those values change and the message TLV when the batch publishes one.
+If a transaction's committed intent is visible but its directory sync remains unconfirmed, the writer retains the intent and fences its changed chunks before giving up their locks. Recovery may still see the prior rollback intent.
 Every changed transaction chunk uses the same revision and commit time.
 The transaction's authorized snapshot vector, bookkeeping and chunk read dependencies are held in memory. When a transaction reads other tables and writes one, the intent and its WAL frames belong to the written table and contain only its written chunks.
 For rebased block writes, existing SPAN, VAR_PUT and VAR_DEL records describe the changes from the locked current chunk. First-write chunk columns use the existing chunk-column record.
+Read-only transactions use retained in-memory chunk states and create no transaction intent.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.
 Overlapping rollback decisions for one coordinate must agree on the committed cut. A nonzero cut must end at the end of the WAL header or a complete valid frame. Writer recovery checks cuts before mutation, and disk-scanning feed replay checks every cut before returning any revisions.
@@ -652,6 +663,7 @@ It resolves conditional intents first, then transaction intents.
 
 Rollback truncates or removes each WAL to its recorded boundary. A missing or shorter nonzero prefix is damage.
 For a zero cut, recovery syncs the WAL directory if it exists before clearing the intent, including when a previous attempt already unlinked the WAL.
+For a zero-cut conditional intent whose WAL directory is absent, the writer syncs that directory's parent before clearing the intent.
 If the live WAL also has an archived name, recovery and disk-scanning feed replay refuse an archived extent past the rollback cut, including a zero cut.
 Committed intents preserve WAL effects, including WALs subsequently checkpointed away; removal and directory sync finish recovery idempotently.
 Failure repairing an uncommitted operation fences the affected store until recovery; post-commit cleanup does not turn a committed operation into a rejected one.
@@ -710,6 +722,7 @@ Slot creation counts 64 bytes of owner space for every ownerless record, includi
 Admission also counts the channel lists, including the zero count for any slot without CHANNEL when the file uses header flag `0x8`.
 A first authenticated attach to an older file returns OUT_OF_RANGE if its owner would exceed 1 MiB. The slot remains unowned.
 A partitioned slot's written revision is the lowest partition position and its resync flag is set exactly when a partition's is; every position is at or below the watermark.
+Member names, assignments, ACK generations and timeout reservations are process-local. A handoff uses the partition positions and flags in this record. Reopening starts with an empty group, fresh generation tokens, and the saved partition positions.
 Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.
 The owner flag needs no header flag or feature bit.
 The dimensions byte is 2 or 3 and must match the owning table.
@@ -920,6 +933,7 @@ Restore removes the backup marker and publishes the destination with its incompl
 ### Backup stream file
 
 The file is the concatenation of the nonempty [BACKUP STREAM bulk payloads](PROTOCOL.md#backup-stream), in order. The server sends each encoded buffer under its own output progress deadline. Integers are little-endian.
+The file begins only after a successful BACKUP STREAM start reply. A [connection-closing reply](PROTOCOL.md#connection-closing-replies) sent at admission is a protocol error frame outside the file.
 
 1. Header `CKST`, version `1:u16`, reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`, file count `u32`.
 2. One descriptor per table. Name length `u32`, name bytes, epoch (16 bytes), completed revision cut `u64`.

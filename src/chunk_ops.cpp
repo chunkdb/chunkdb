@@ -112,7 +112,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     std::filesystem::path rollback_intent_path;
     try {
         rollback_intent_path =
-            WriteConditionalRollbackIntent(chunk_coord, committed_wal_size);
+            WriteConditionalRollbackIntent(chunk_coord, *chunk, committed_wal_size);
     } catch (...) {
         snapshot_write.Finish();
         throw;
@@ -161,7 +161,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // One mutation, whatever its record count.
         chunk->pending_wal_flush_updates += 1;
         if (sync_required || chunk->pending_wal_flush_updates >= wal_group_commit_updates_) {
-            FlushWalBatch(chunk_coord, chunk, sync_required);
+            FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kConditional);
         }
 
         chunk->pending_updates += 1;
@@ -183,9 +183,13 @@ bool ChunkStore::ApplyFullChunkStateLocked(
             [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
             [&](const auto& publish) {
                 commit_record_durable = PublishConditionalCommitIntent(rollback_intent_path, committed_wal_size);
+                if (!commit_record_durable && durability_poisoned_.load(std::memory_order_acquire)) {
+                    // Recovery may still find the rollback form of this intent.
+                    chunk->wal_repair_failed = true;
+                }
                 publish();
             });
-    } catch (...) {
+    } catch (const std::exception& error) {
         // CKRB still owns the prior boundary, so fully roll back memory and
         // the WAL tail. If local repair cannot finish, startup repeats the
         // repair before replay and the live store is poisoned.
@@ -237,6 +241,17 @@ bool ChunkStore::ApplyFullChunkStateLocked(
                 // The store is fail-closed already; only the reason or the
                 // log line is missing.
             }
+        }
+        if (const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error);
+            outcome != nullptr && outcome->stage() == "wal_append_repair") {
+            // Local repair removed the tail, or the durable rollback intent
+            // still owns it. Either way recovery cannot apply this write.
+            chunk->wal_repair_failed = true;
+            PoisonDurability(std::string());
+            snapshot_write.Finish();
+            throw std::runtime_error(
+                "the conditional write was rejected after WAL append repair failed; "
+                "reopen the store with RECOVER TABLE or a restart");
         }
         snapshot_write.Finish();
         throw;
@@ -539,13 +554,24 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
 ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
     std::optional<std::uint64_t> expected_version, bool if_absent,
     const std::function<void(ChunkState&)>& transform) {
+    return TransformChunkStateImpl(coord, expected_version, if_absent, transform, /*conditional=*/true);
+}
+
+ChunkMutationResult ChunkStore::EditChunkBlocks(const ChunkCoord& coord,
+    std::optional<std::uint64_t> expected_version, bool if_absent, const std::function<void(ChunkState&)>& edit) {
+    return TransformChunkStateImpl(coord, expected_version, if_absent, edit, expected_version.has_value() || if_absent);
+}
+
+ChunkMutationResult ChunkStore::TransformChunkStateImpl(const ChunkCoord& coord,
+    std::optional<std::uint64_t> expected_version, bool if_absent,
+    const std::function<void(ChunkState&)>& transform, bool conditional) {
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     if (!transform) throw std::invalid_argument("chunk transformation must be present");
     ThrowIfDurabilityPoisoned();
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto chunk = GetOrLoadRegularChunk(coord);
         auto lock = LockStatementChunk(chunk->mutex);
-        // The conditional path syncs the WAL and publishes an intent naming it.
+        // Whole-state writes wait for the checkpoint that owns these files.
         AwaitStatementChunkFilesLocked(lock, *chunk);
         if (expected_version && ReportedVersion(chunk->version) != *expected_version)
             return {.ok = false, .version = ReportedVersion(chunk->version)};
@@ -560,6 +586,11 @@ ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
         if (geometry_.chunk_schema().columns.empty()) next.chunk_columns.reset();
         VarUpdate variables;
         if (next.vars.Encode() != chunk->vars.Encode()) variables.replace = std::move(next.vars);
+        if (!conditional) {
+            const auto version = ApplyChunkStateLocked<Indexed>(coord, chunk, std::move(next.payload),
+                std::move(next.presence_bitmap), std::move(variables), std::move(next.chunk_columns), /*force_write=*/true);
+            return {.ok = true, .version = ReportedVersion(version)};
+        }
         (void)ApplyFullChunkStateLocked<Indexed>(coord, chunk, std::move(next.payload), std::move(next.presence_bitmap),
             std::move(variables), std::move(next.chunk_columns), true);
         return {.ok = true, .version = ReportedVersion(chunk->version)};

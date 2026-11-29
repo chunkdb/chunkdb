@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
-#include <unordered_set>
 
 #include "chunkdb/chunk_columns.hpp"
 #include "sectioned_chunk_form.hpp"
@@ -74,7 +74,7 @@ void CheckBlockState(const Geometry& geometry, const ChunkState& state) {
     layout.RequireValidVars(state.vars, state.presence_bitmap);
 }
 
-std::shared_ptr<const ChunkColumnState> Metadata(const Geometry& geometry, const ChunkState& state) {
+const std::shared_ptr<const ChunkColumnState>& Metadata(const Geometry& geometry, const ChunkState& state) {
     if (state.chunk_columns) return state.chunk_columns;
     if (state.written && geometry.chunk_columns_require_initialization())
         Invalid("written chunk is missing required metadata");
@@ -98,63 +98,71 @@ void AddVar(Bytes& output, std::size_t begin, VarKey key, Span value, std::size_
 
 void AddVar(Bytes& output, VarKey key, Span value, std::size_t bound) { AddVar(output, 0U, key, value, bound); }
 
-struct EncodingPlan {
-    std::shared_ptr<const ChunkColumnState> metadata;
-    std::vector<std::size_t> indexes;
-    std::unordered_set<std::uint32_t> selected_vars;
-    std::size_t count = 0U;
-    std::size_t fixed_size = 0U;
-    std::size_t validity_size = 0U;
-    std::size_t variable_size = 0U;
-    std::size_t total_size = 0U;
-};
+}  // namespace
 
-EncodingPlan PlanEncoding(
+SectionedChunkStateEncoding::SectionedChunkStateEncoding(
     const Geometry& geometry, const ChunkState& state, std::size_t max_variable_bytes,
-    std::span<const std::size_t> projection, bool scaled) {
+    std::span<const std::size_t> projection, const ChunkFormScale* scale)
+    : geometry_(geometry), state_(state), max_variable_bytes_(max_variable_bytes),
+      projection_(projection), scale_(scale) {
     CheckBlockState(geometry, state);
-    EncodingPlan plan;
-    plan.metadata = Metadata(geometry, state);
-    VariableBound(state.vars.encoded_size(), MetadataBytes(geometry, plan.metadata), max_variable_bytes);
+    const auto& metadata = Metadata(geometry, state);
+    metadata_ = metadata.get();
+    VariableBound(state.vars.encoded_size(), MetadataBytes(geometry, metadata), max_variable_bytes);
     const auto& layout = geometry.layout();
     const auto blocks = geometry.ChunkBlockCount();
-    plan.indexes = Columns(layout, projection);
-    for (const auto index : plan.indexes) {
-        if (const auto* fixed = layout.FixedColumnAt(index)) {
-            ++plan.count;
-            plan.fixed_size += (blocks * fixed->width + 7U) / 8U;
-            if (layout.schema().columns[index].nullable) plan.validity_size += state.presence_bitmap.size();
-        } else plan.selected_vars.insert(layout.schema().columns[index].id);
+    if (!projection.empty()) {
+        std::bitset<kMaxColumnsPerTable> seen;
+        for (const auto index : projection) {
+            if (index >= layout.schema().columns.size() || seen.test(index))
+                Invalid("invalid or duplicate block projection");
+            seen.set(index);
+        }
     }
-    for (const auto entry : state.vars) if (plan.selected_vars.contains(entry.key.column_id))
-        plan.variable_size += kVarEntryHeaderBytes + entry.value.size();
-    const auto metadata_size = plan.metadata ? plan.metadata->bytes.size() : 0U;
-    const auto section_count = 2U + static_cast<unsigned>(plan.fixed_size != 0U) +
-        static_cast<unsigned>(plan.validity_size != 0U) + static_cast<unsigned>(plan.variable_size != 0U) +
-        static_cast<unsigned>(metadata_size != 0U) + static_cast<unsigned>(scaled);
-    plan.total_size = 36U + 12U * section_count + state.presence_bitmap.size() + plan.fixed_size +
-        plan.validity_size + plan.variable_size + metadata_size + 4U + 24U * plan.count + (scaled ? 8U : 0U);
-    return plan;
+    columns_ = projection.empty() ? layout.schema().columns.size() : projection.size();
+    for (std::size_t slot = 0U; slot < columns_; ++slot) {
+        const auto index = ColumnAt(slot);
+        if (const auto* fixed = layout.FixedColumnAt(index)) {
+            ++fixed_count_;
+            fixed_size_ += (blocks * fixed->width + 7U) / 8U;
+            if (layout.schema().columns[index].nullable) validity_size_ += state.presence_bitmap.size();
+        } else if (!projection.empty()) selected_vars_.insert(layout.schema().columns[index].id);
+    }
+    if (projection.empty()) {
+        variable_size_ = state.vars.encoded_size();
+    } else {
+        for (const auto entry : state.vars) if (selected_vars_.contains(entry.key.column_id))
+            variable_size_ += kVarEntryHeaderBytes + entry.value.size();
+    }
+    const auto metadata_size = metadata_ ? metadata_->bytes.size() : 0U;
+    const auto section_count = 2U + static_cast<unsigned>(fixed_size_ != 0U) +
+        static_cast<unsigned>(validity_size_ != 0U) + static_cast<unsigned>(variable_size_ != 0U) +
+        static_cast<unsigned>(metadata_size != 0U) + static_cast<unsigned>(scale != nullptr);
+    total_size_ = 36U + 12U * section_count + state.presence_bitmap.size() + fixed_size_ +
+        validity_size_ + variable_size_ + metadata_size + 4U + 24U * fixed_count_ + (scale ? 8U : 0U);
 }
-}  // namespace
 
 std::size_t SectionedChunkStateBytes(const Geometry& geometry, const ChunkState& state,
     std::size_t max_variable_bytes, std::span<const std::size_t> projection, const ChunkFormScale* scale) {
-    return PlanEncoding(geometry, state, max_variable_bytes, projection, scale != nullptr).total_size;
+    return SectionedChunkStateEncoding(geometry, state, max_variable_bytes, projection, scale).size();
 }
 
 std::vector<std::uint8_t> EncodeSectionedChunkState(
     const Geometry& geometry, const ChunkState& state, std::size_t max_variable_bytes,
     std::span<const std::size_t> projection, bool private_state, std::size_t max_form_bytes,
     const ChunkFormScale* scale) {
-    const auto plan = PlanEncoding(geometry, state, max_variable_bytes, projection, scale != nullptr);
-    if (plan.total_size > std::min(max_form_bytes, static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())))
+    return SectionedChunkStateEncoding(geometry, state, max_variable_bytes, projection, scale)
+        .Encode(private_state, max_form_bytes);
+}
+
+std::vector<std::uint8_t> SectionedChunkStateEncoding::Encode(bool private_state, std::size_t max_form_bytes) const {
+    if (total_size_ > std::min(max_form_bytes, static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())))
         Invalid("chunk form exceeds its byte limit");
-    const auto& layout = geometry.layout();
-    const auto blocks = geometry.ChunkBlockCount();
-    const Span payload(state.payload);
-    const auto presence_size = state.presence_bitmap.size();
-    const auto metadata_size = plan.metadata ? plan.metadata->bytes.size() : 0U;
+    const auto& layout = geometry_.layout();
+    const auto blocks = geometry_.ChunkBlockCount();
+    const Span payload(state_.payload);
+    const auto presence_size = state_.presence_bitmap.size();
+    const auto metadata_size = metadata_ ? metadata_->bytes.size() : 0U;
     // Each body is written straight into the form, in section order, so the
     // chunk's bytes are copied once.
     std::array<ChunkFormSectionLength, 7U> sections{};
@@ -163,40 +171,48 @@ std::vector<std::uint8_t> EncodeSectionedChunkState(
         if (length != 0U) sections[section_count++] = {static_cast<std::uint16_t>(kind), length};
     };
     sections[section_count++] = {static_cast<std::uint16_t>(ChunkFormSectionKind::kPresence), presence_size};
-    add(ChunkFormSectionKind::kFixedValues, plan.fixed_size);
-    add(ChunkFormSectionKind::kNullBits, plan.validity_size);
-    add(ChunkFormSectionKind::kVariableValues, plan.variable_size);
+    add(ChunkFormSectionKind::kFixedValues, fixed_size_);
+    add(ChunkFormSectionKind::kNullBits, validity_size_);
+    add(ChunkFormSectionKind::kVariableValues, variable_size_);
     add(ChunkFormSectionKind::kChunkColumns, metadata_size);
-    add(ChunkFormSectionKind::kBlockSpans, 4U + 24U * plan.count);
+    add(ChunkFormSectionKind::kBlockSpans, 4U + 24U * fixed_count_);
     // scale:u32, reduction:u16, then the reserved zero u16.
-    if (scale != nullptr) add(ChunkFormSectionKind::kScale, 8U);
+    if (scale_ != nullptr) add(ChunkFormSectionKind::kScale, 8U);
     ChunkFormHeader header;
-    header.flags = static_cast<std::uint16_t>((projection.empty() ? 0U : kChunkFormProjected) |
+    header.flags = static_cast<std::uint16_t>((projection_.empty() ? 0U : kChunkFormProjected) |
                                              (private_state ? kChunkFormPrivate : 0U));
     header.schema_version = layout.schema().version;
-    if (!private_state) { header.chunk_version = state.version; header.commit_time_ms = state.commit_time_ms; }
+    if (!private_state) { header.chunk_version = state_.version; header.commit_time_ms = state_.commit_time_ms; }
     Bytes out;
     const auto total = AppendChunkFormHead(&out, header, std::span(sections.data(), section_count), max_form_bytes);
-    out.insert(out.end(), state.presence_bitmap.begin(), state.presence_bitmap.end());
-    for (const auto index : plan.indexes) {
+    out.insert(out.end(), state_.presence_bitmap.begin(), state_.presence_bitmap.end());
+    for (std::size_t slot = 0U; slot < columns_; ++slot) {
+        const auto index = ColumnAt(slot);
         const auto* span = layout.FixedColumnAt(index);
         if (span == nullptr) continue;
         const auto values = payload.subspan(span->values, (blocks * span->width + 7U) / 8U);
         out.insert(out.end(), values.begin(), values.end());
     }
-    for (const auto index : plan.indexes) {
+    for (std::size_t slot = 0U; slot < columns_; ++slot) {
+        const auto index = ColumnAt(slot);
         const auto* span = layout.FixedColumnAt(index);
         if (span == nullptr || !layout.schema().columns[index].nullable) continue;
         const auto nulls = payload.subspan(span->validity, presence_size);
         out.insert(out.end(), nulls.begin(), nulls.end());
     }
-    const auto vars_begin = out.size();
-    for (const auto entry : state.vars) if (plan.selected_vars.contains(entry.key.column_id))
-        AddVar(out, vars_begin, entry.key, entry.value, max_variable_bytes);
-    if (metadata_size != 0U) out.insert(out.end(), plan.metadata->bytes.begin(), plan.metadata->bytes.end());
-    Put32(out, static_cast<std::uint32_t>(plan.count));
+    if (projection_.empty()) {
+        const auto vars = state_.vars.EncodedBytes();
+        if (!vars.empty()) out.insert(out.end(), vars.begin(), vars.end());
+    } else {
+        const auto vars_begin = out.size();
+        for (const auto entry : state_.vars) if (selected_vars_.contains(entry.key.column_id))
+            AddVar(out, vars_begin, entry.key, entry.value, max_variable_bytes_);
+    }
+    if (metadata_size != 0U) out.insert(out.end(), metadata_->bytes.begin(), metadata_->bytes.end());
+    Put32(out, static_cast<std::uint32_t>(fixed_count_));
     std::size_t fixed_at = 0U, validity_at = 0U;
-    for (const auto index : plan.indexes) {
+    for (std::size_t slot = 0U; slot < columns_; ++slot) {
+        const auto index = ColumnAt(slot);
         const auto& column = layout.schema().columns[index];
         const auto* span = layout.FixedColumnAt(index);
         if (span == nullptr) continue;
@@ -210,13 +226,14 @@ std::vector<std::uint8_t> EncodeSectionedChunkState(
         fixed_at += length;
         if (column.nullable) validity_at += presence_size;
     }
-    if (scale != nullptr) {
-        Put32(out, scale->factor);
-        Put32(out, static_cast<std::uint32_t>(scale->reduction));
+    if (scale_ != nullptr) {
+        Put32(out, scale_->factor);
+        Put32(out, static_cast<std::uint32_t>(scale_->reduction));
     }
     // The directory was written from the plan: bodies of other lengths would
     // misplace every section after them.
-    if (out.size() != total) throw std::logic_error("chunk form bodies differ from their planned lengths");
+    if (out.size() != total || total != total_size_)
+        throw std::logic_error("chunk form bodies differ from their planned lengths");
     return out;
 }
 

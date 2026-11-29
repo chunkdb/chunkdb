@@ -155,7 +155,7 @@ int main() {
         // Other protocol versions are refused and the connection closes.
         for (const char* other : {"HELLO 2", "HELLO 4", "HELLO", "HELLO 2 TABLE default"}) {
             chunkdb::SessionState hello;
-            assert(engine.Execute(hello, std::string(other) + "\r\n") == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+            assert(engine.Execute(hello, std::string(other) + "\r\n") == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
             assert(hello.close_after_reply && !hello.greeted);
         }
 
@@ -169,13 +169,13 @@ int main() {
                               "CHUNKSCAN", "USE default", "INFO", "TABLEINFO default", "WALFLUSH", "QUIT"};
         for (const char* command : removed) {
             chunkdb::SessionState early;
-            assert(engine.Execute(early, std::string(command) + "\r\n") == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+            assert(engine.Execute(early, std::string(command) + "\r\n") == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
             assert(early.close_after_reply);
         }
         // AUTH now continues HELLO 3 USER; alone it closes the connection.
         {
             chunkdb::SessionState early;
-            assert(engine.Execute(early, "AUTH x\r\n") == "-ERR PROTOCOL reason=protocol AUTH follows HELLO 3 USER <name> $1\r\n");
+            assert(engine.Execute(early, "AUTH x\r\n") == "-ERR PROTOCOL reason=auth_without_hello AUTH follows HELLO 3 USER <name> $1\r\n");
             assert(early.close_after_reply);
         }
         assert(engine.Execute(session, "hello 3\r\n").rfind("%14\r\n", 0) == 0);

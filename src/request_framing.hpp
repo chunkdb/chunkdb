@@ -106,6 +106,11 @@ struct PendingLineBuffer {
     }
 };
 
+class ParameterFrameLimitError : public std::invalid_argument {
+  public:
+    using std::invalid_argument::invalid_argument;
+};
+
 // What a request's parameter frames may hold, from PlanPayload.
 struct ParameterFrameRules {
     // Frames to read.

@@ -926,6 +926,12 @@ bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failur
 void SyncDirectoryPath(const std::filesystem::path& path, bool inject_failure) {
     if (SyncDirectoryAt(path, false, inject_failure)) NoteDirectorySynced(path);
 }
+
+bool SyncDirectoryPathIfPresent(const std::filesystem::path& path, bool inject_failure) {
+    if (!SyncDirectoryAt(path, true, inject_failure)) return false;
+    NoteDirectorySynced(path);
+    return true;
+}
 #endif
 
 void SyncParentDirectory(const std::filesystem::path& path) {

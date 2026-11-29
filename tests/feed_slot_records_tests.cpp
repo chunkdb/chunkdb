@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <functional>
 #include <stdexcept>
@@ -243,8 +244,13 @@ void AdmissionBounds() {
     for (std::size_t at = 32U; at < 36U; ++at) bytes[at] = 0xffU;
     Checksum(bytes);
     Reject([&] { (void)ParseFeedSlotRecords(bytes, epoch); });
+    bytes = SerializeFeedSlotRecords(records);
     bytes.resize(1024U * 1024U + 1U, 0U);
-    Reject([&] { (void)ParseFeedSlotRecords(bytes, epoch); });
+    Checksum(bytes);
+    std::string size_error;
+    try { (void)ParseFeedSlotRecords(bytes, epoch); }
+    catch (const std::runtime_error& error) { size_error = error.what(); }
+    assert(size_error == "invalid chunkdb.slots: size");
     for (std::size_t i = 0U; i < 1024U; ++i) {
         FeedSlotRecord slot{"slot_" + std::to_string(i), 0U, false};
         slot.filters.column_ids.emplace();
@@ -587,6 +593,29 @@ void PartitionedAreaRecords() {
     Reject([&] { (void)ParseFeedSlotRecords(truncated, epoch); });
 }
 
+void MemberAssignment() {
+    FeedSlotAssignments members{{"alpha", {}}};
+    BalanceFeedSlotMembers(members, 7U);
+    assert(members.at("alpha") == (std::vector<std::uint16_t>{0U, 1U, 2U, 3U, 4U, 5U, 6U}));
+    members["bravo"] = {};
+    BalanceFeedSlotMembers(members, 7U);
+    assert(members == (FeedSlotAssignments{{"alpha", {0U, 1U, 2U, 3U}}, {"bravo", {4U, 5U, 6U}}}));
+    members["charlie"] = {};
+    BalanceFeedSlotMembers(members, 7U);
+    assert(members == (FeedSlotAssignments{{"alpha", {0U, 1U, 2U}}, {"bravo", {4U, 5U}}, {"charlie", {3U, 6U}}}));
+    members.erase("bravo");
+    BalanceFeedSlotMembers(members, 7U);
+    assert(members == (FeedSlotAssignments{{"alpha", {0U, 1U, 2U, 4U}}, {"charlie", {3U, 5U, 6U}}}));
+    const std::array<std::uint16_t, 2> reserved{1U, 5U};
+    members = {{"alpha", {0U, 2U, 4U}}, {"bravo", {3U, 6U}}};
+    const auto already_balanced = members;
+    BalanceFeedSlotMembers(members, 7U, reserved);
+    assert(members == already_balanced);
+    members["charlie"] = {};
+    BalanceFeedSlotMembers(members, 7U, reserved);
+    assert(members == (FeedSlotAssignments{{"alpha", {0U, 2U}}, {"bravo", {3U, 6U}}, {"charlie", {4U}}}));
+}
+
 }  // namespace
 
-int main() { Records(); Filters(); SeveralAreas(); Dimensions(); AdmissionBounds(); Owners(); Partitions(); PartitionedAreaRecords(); Channels(); }
+int main() { Records(); Filters(); SeveralAreas(); Dimensions(); AdmissionBounds(); Owners(); Partitions(); PartitionedAreaRecords(); Channels(); MemberAssignment(); }

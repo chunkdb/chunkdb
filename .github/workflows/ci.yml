@@ -354,7 +354,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Provisional 10-minute margin over the 30-minute estimate. Check it against
+    # completed runs with cold and warm caches, including the benchmark snapshot.
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
@@ -375,10 +377,18 @@ jobs:
       - name: ccache
         uses: ./.github/actions/ccache
         with:
-          name: windows
+          name: windows-plain
+
+      - name: Reset ccache statistics for this build
+        shell: msys2 {0}
+        run: ccache --zero-stats
 
       - name: Quick Gate (smoke)
         shell: msys2 {0}
+        env:
+          # Keep concurrency modest for the storage and server tests.
+          CTEST_PARALLEL_LEVEL: '2'
+          NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
           chmod +x scripts/test/quick.sh
           BUILD_DIR=build CHUNKDB_WITH_TLS=OFF CHUNKDB_WERROR=ON CMAKE_GENERATOR=Ninja scripts/test/quick.sh || {
@@ -442,7 +452,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Use the same provisional limit and measure the full TLS job separately,
+    # including the TLS test cases and handshake check.
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
@@ -466,8 +478,15 @@ jobs:
         with:
           name: windows-tls
 
+      - name: Reset ccache statistics for this build
+        shell: msys2 {0}
+        run: ccache --zero-stats
+
       - name: Quick Gate (smoke, TLS ON)
         shell: msys2 {0}
+        env:
+          CTEST_PARALLEL_LEVEL: '2'
+          NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
           chmod +x scripts/test/quick.sh
           BUILD_DIR=build-tls CHUNKDB_WITH_TLS=ON CHUNKDB_WERROR=ON CMAKE_GENERATOR=Ninja scripts/test/quick.sh || {

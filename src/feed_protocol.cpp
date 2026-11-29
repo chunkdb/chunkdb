@@ -1,4 +1,5 @@
 #include "feed_protocol.hpp"
+#include "chunkdb/migration_health.hpp"
 #include "chunkdb/protocol.hpp"
 #include "store_manifest.hpp"
 #include "chunkdb/feed_slots.hpp"
@@ -471,8 +472,28 @@ std::string EncodeReplicationCompact(FeedPosition position, std::uint64_t before
     return out;
 }
 
+std::string_view FeedEndMessage(FeedEndCause cause) {
+    switch (cause) {
+        case FeedEndCause::kStopped: return "watched feed was stopped; watch it again";
+        case FeedEndCause::kDropped: return "watched table was dropped";
+        case FeedEndCause::kFenced: return "watched table is fenced; watch it again after RECOVER TABLE";
+        case FeedEndCause::kRecovered: return "watched table was recovered; watch it again to resume";
+        case FeedEndCause::kSwapped: return "watched table was swapped; watch it again";
+        case FeedEndCause::kRenamed: return "watched table was renamed; watch it again";
+        case FeedEndCause::kMigrationRecovery: return kMigrationRecoveryRequiredMessage;
+    }
+    throw std::logic_error("unknown watch end cause");
+}
+
+std::string EncodeFeedEnd(FeedEndCause cause) {
+    if (cause == FeedEndCause::kDropped)
+        return Protocol::Error("NO_TABLE", FeedEndMessage(cause), {{"reason", "watch_table_dropped"}});
+    return Protocol::Error("INTERNAL", FeedEndMessage(cause), {{"reason", "watch_feed_failed"}});
+}
+
 std::string EncodeFeedEntry(const FeedEntry& entry) {
-    if (entry.kind == FeedEntry::Kind::kEnd) return Protocol::Error("NO_TABLE", "watched table was dropped");
+    if (entry.kind == FeedEntry::Kind::kEnd)
+        return entry.protocol_frame ? *entry.protocol_frame : EncodeFeedEnd(FeedEndCause::kStopped);
     if (entry.kind == FeedEntry::Kind::kResync) return EncodeFeedResync(entry.position, std::nullopt);
     if (entry.kind != FeedEntry::Kind::kProgress) ValidateDims(entry.dims);
     std::string out;

@@ -441,6 +441,31 @@ void TestTransactionRefusalTakesNoWriteRoom() {
     ExpectReply(f.Coins(8, 8), Int(4));
 }
 
+void TestWriteLimitAndReadDependencies() {
+    chunkdb::QueryLimits limits;
+    limits.txn_max_written_chunks = 1U;
+    Fixture f(limits);
+    SessionState writer;
+    f.Hello(writer);
+    (void)VersionOf(f.Run(writer, "SET BLOCK 8 8 IN bank coins = 4"));
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run("SET BLOCK 0 0 IN bank coins = 1"), "_\r\n");
+    ExpectError(f.Run("SET BLOCK 8 8 IN bank coins = 5 IF coins = 4"),
+                "INVALID_ARGUMENT a transaction writes at most 1 chunks");
+    (void)VersionOf(f.Run(writer, "SET BLOCK 8 8 IN bank coins = 6"));
+    (void)VersionOf(f.Run("COMMIT"));
+    ExpectReply(f.Coins(), Int(1));
+
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run("SET BLOCK 0 0 IN bank coins = 2"), "_\r\n");
+    ExpectError(f.Run("SET BLOCK 8 8 IN bank coins = 5 IF chunk.status = 0"),
+                "INVALID_ARGUMENT a transaction writes at most 1 chunks");
+    (void)VersionOf(f.Run(writer, "SET BLOCK 8 8 IN bank coins = 7"));
+    ExpectError(f.Run("COMMIT"), "CONFLICT reason=chunk_changed");
+    ExpectReply(f.Coins(), Int(1));
+    ExpectReply(f.Coins(8, 8), Int(7));
+}
+
 // IF VERSION $n: the version as a u64 parameter (docs/DESIGN-2.0.md E1).
 void TestVersionParameter() {
     Fixture f;
@@ -644,6 +669,7 @@ int main() {
     TestConcurrentWriters();
     TestTransactionReadSet();
     TestTransactionRefusalTakesNoWriteRoom();
+    TestWriteLimitAndReadDependencies();
     TestVersionParameter();
     TestDecisionDecodesItsColumns();
     TestNameFloorVersions();
