@@ -1,7 +1,7 @@
 #include "fuzz_common.hpp"
 #include "cql.hpp"
 #include "scram.hpp"
-#include "server_io.hpp"
+#include "request_framing.hpp"
 
 namespace {
 // Feed the actual connection buffer/framing reader in small fragments. EOF

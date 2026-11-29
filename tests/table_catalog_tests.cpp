@@ -23,6 +23,7 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "store_manifest.hpp"
+#include "statement_control.hpp"
 #include "populated_index_format.hpp"
 #include "feature_flags.hpp"
 #include "chunk_store_internal.hpp"
@@ -132,6 +133,61 @@ void TestSymlinkedTableEntry() {
     std::filesystem::create_directory_symlink(owned / "elsewhere", owned / "tables" / "linked");
     assert(Contains(ErrorOf([&] { TableCatalog catalog(Config(owned)); }), "redirected managed table directory"));
 #endif
+}
+
+void TestInterruptedOperationsRequireWriterLockForCleanup() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-interrupted-operations");
+    const auto exclusive = Config(dir.path());
+    { TableCatalog catalog(exclusive); }
+
+    const auto staging = dir.path() / ".chunkdb.staging" / "creating.0123456789abcdef";
+    const auto dropped = dir.path() / ".chunkdb.dropped" / "dropping.0123456789abcdef";
+    for (const auto& operation : {staging, dropped}) {
+        std::filesystem::create_directories(operation);
+        std::ofstream(operation / "sentinel") << "in use";
+    }
+    auto shared = exclusive;
+    shared.allow_multiple_processes = true;
+    {
+        TableCatalog catalog(shared);
+        assert(std::filesystem::is_regular_file(staging / "sentinel"));
+        assert(std::filesystem::is_regular_file(dropped / "sentinel"));
+    }
+    {
+        TableCatalog catalog(exclusive);
+        assert(!std::filesystem::exists(staging));
+        assert(!std::filesystem::exists(dropped));
+    }
+}
+
+void TestMixedWriterModesCannotRaceTablePublication() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-mixed-writers");
+    const auto exclusive = Config(dir.path());
+    auto shared = exclusive;
+    shared.allow_multiple_processes = true;
+    const auto active_writer = "already has an active writer";
+    {
+        TableCatalog writer(shared);
+        // A second shared writer can join the newly initialized catalog.
+        TableCatalog peer(shared);
+        bool entered = false;
+        bool observed_stage = false;
+        const auto staging = dir.path() / ".chunkdb.staging";
+        chunkdb::ScopedDecisionHook hook([&] {
+            const auto before = Names(staging);
+            assert(before.size() == 1U && before.front().starts_with("creating."));
+            assert(Contains(ErrorOf([&] { TableCatalog cleanup(exclusive); }), active_writer));
+            assert(Names(staging) == before);
+            observed_stage = true;
+        }, entered);
+        assert(writer.Create("creating", kDefaultGeometry, writer.default_options()));
+        assert(entered && observed_stage && writer.Find("creating"));
+    }
+    {
+        TableCatalog writer(exclusive);
+        assert(writer.Find("creating"));
+        assert(Contains(ErrorOf([&] { TableCatalog peer(shared); }), active_writer));
+    }
 }
 
 void TestNewDataDirectoryStartsEmpty() {
@@ -1466,6 +1522,8 @@ int main(int argc, char** argv) {
     chunkdb::SetLogLevel(chunkdb::LogLevel::kWarn);
     TestConditionalCatalogOperations();
     TestNewDataDirectoryStartsEmpty();
+    TestInterruptedOperationsRequireWriterLockForCleanup();
+    TestMixedWriterModesCannotRaceTablePublication();
     TestSymlinkedTableEntry();
     TestTablesWithDifferentGeometry();
     TestTableNames();
