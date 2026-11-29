@@ -17,7 +17,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <random>
@@ -685,30 +684,6 @@ void BringToCurrentSchema(
     for (std::uint64_t step = version + 1U; step <= current.schema().version; ++step) {
         TranslateChunk(geometry.LayoutAt(step - 1U), geometry.LayoutAt(step), presence, payload, vars);
     }
-}
-
-std::vector<std::uint8_t> LoadFile(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("failed to open file: " + path.string());
-    }
-
-    input.seekg(0, std::ios::end);
-    const std::streamoff size = input.tellg();
-    if (size < 0) {
-        throw std::runtime_error("failed to read file size: " + path.string());
-    }
-
-    input.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    if (!bytes.empty()) {
-        input.read(reinterpret_cast<char*>(bytes.data()), size);
-    }
-    if (!input.good() && !input.eof()) {
-        throw std::runtime_error("failed to read file: " + path.string());
-    }
-
-    return bytes;
 }
 
 }  // namespace chunkdb

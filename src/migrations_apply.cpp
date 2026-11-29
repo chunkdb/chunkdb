@@ -12,20 +12,17 @@
 namespace chunkdb {
 namespace {
 
-void Crash(const char* key) {
-    if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
-}
 
 void ApplyFile(const std::filesystem::path& root, const MigrationFileChange& file, std::size_t index) {
     const auto prefix = "CHUNKDB_FAILPOINT_CRASH_MIGRATION_FILE_" + std::to_string(index);
-    Crash((prefix + "_BEFORE_PUBLISH_ONCE").c_str());
+    CrashAtFailpoint((prefix + "_BEFORE_PUBLISH_ONCE").c_str());
     // Each replacement is atomic and synced, after validation of every participant.
     const auto sync_failure = "CHUNKDB_FAILPOINT_MIGRATION_FILE_" + std::to_string(index) + "_SYNC_FAIL_ONCE";
     // A migration that changes grants republishes chunkdb.users, which keeps
     // the owner-only mode WriteUsersFile gives it.
     AtomicWrite(
         root / file.path, file.after, true, true, nullptr, sync_failure.c_str(), false);
-    Crash((prefix + "_AFTER_PUBLISH_ONCE").c_str());
+    CrashAtFailpoint((prefix + "_AFTER_PUBLISH_ONCE").c_str());
 }
 
 }  // namespace
@@ -44,7 +41,7 @@ void ApplyValidatedJournal(const std::filesystem::path& root, const MigrationJou
         // The directory move decided the operation; only the users file is left.
         if (!CatalogOperationMoved(root, journal)) throw std::logic_error("catalog operation completed before its move");
         for (std::size_t i = 0; i < journal.files.size(); ++i) ApplyFile(root, journal.files[i], i);
-        Crash("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_PENDING_REMOVE_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_PENDING_REMOVE_ONCE");
         if (!std::filesystem::remove(root / kMigrationPendingFileName))
             throw std::runtime_error("catalog operation journal disappeared before completion");
         SyncDirectoryPath(root);
@@ -64,21 +61,21 @@ void ApplyValidatedJournal(const std::filesystem::path& root, const MigrationJou
         const bool create = journal.directory_action == MigrationDirectoryAction::kCreate;
         const auto& source = create ? operation : live;
         const auto& target = create ? live : operation;
-        Crash("CHUNKDB_FAILPOINT_CRASH_MIGRATION_DIRECTORY_BEFORE_PUBLISH_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_DIRECTORY_BEFORE_PUBLISH_ONCE");
         if (std::filesystem::exists(source)) {
             const auto error = MoveDirectoryNoReplace(source, target);
             if (error) throw std::runtime_error("cannot publish migration directory: " + error.message());
         }
-        Crash("CHUNKDB_FAILPOINT_CRASH_MIGRATION_DIRECTORY_AFTER_PUBLISH_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_DIRECTORY_AFTER_PUBLISH_ONCE");
         SyncDirectoryPath(root / "tables");
         SyncDirectoryPath(operation_parent);
     }
     for (std::size_t i = first; i < journal.files.size(); ++i) ApplyFile(root, journal.files[i], i);
-    Crash("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_PENDING_REMOVE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_PENDING_REMOVE_ONCE");
     if (!std::filesystem::remove(root / kMigrationPendingFileName))
         throw std::runtime_error("migration decision disappeared before completion");
     SyncDirectoryPath(root);
-    Crash("CHUNKDB_FAILPOINT_CRASH_MIGRATION_AFTER_PENDING_REMOVE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_AFTER_PENDING_REMOVE_ONCE");
 }
 
 }  // namespace

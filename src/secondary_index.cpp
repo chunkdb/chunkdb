@@ -38,10 +38,9 @@ constexpr std::size_t kMaxEncodedKeyBytes = 2U * kMaxIndexKeyBytes + 2U;
 constexpr std::size_t kMaxEntryBytes = 2U + kMaxEncodedKeyBytes + 3U * 8U + 12U;
 constexpr std::size_t kMaxBlockBody = kBlockBytes - 1U + kMaxEntryBytes;
 constexpr std::string_view kManifestName = "manifest";
-constexpr std::string_view kManifestTemporaryName = "manifest.tmp";
+constexpr std::string_view kLegacyManifestTemporaryName = "manifest.tmp";
 constexpr std::string_view kRunPrefix = "run-";
 
-void Crash(const char* point) { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
 
 bool BlockFull(std::size_t entries, std::size_t bytes) noexcept {
     return entries == kBlockEntries || bytes >= kBlockBytes;
@@ -375,14 +374,6 @@ class RunReader {
 // The largest manifest: its fixed fields, kMaxIndexRuns runs and the CRC.
 constexpr std::uint64_t kMaxManifestBytes = 60U + kMaxIndexRuns * 48U + 4U;
 
-std::vector<std::uint8_t> LoadWhole(const std::filesystem::path& path) {
-    SharedFileInput input(path);
-    if (!input) throw std::runtime_error("index manifest cannot be opened");
-    const auto size = FileBytes(input);
-    if (size > kMaxManifestBytes) throw std::runtime_error("index manifest is larger than any manifest");
-    return ReadRange(input, 0U, size, "index manifest");
-}
-
 bool RunGeneration(const std::string& name, std::uint64_t* generation) {
     if (!name.starts_with(kRunPrefix)) return false;
     const auto suffix = std::string_view(name).substr(kRunPrefix.size());
@@ -395,9 +386,8 @@ bool RunGeneration(const std::string& name, std::uint64_t* generation) {
 }
 
 bool RemovePublicationTemporary(const std::filesystem::path& path, const std::string& name) {
-    // Like CleanupAtomicTmpArtifacts, remove only known temporary names here.
-    // The sole index writer owns both the fixed manifest name and the run temps.
-    if (name != kManifestTemporaryName) {
+    // The sole index writer owns current and legacy manifest temps and run temps.
+    if (name != kLegacyManifestTemporaryName && !name.starts_with("manifest.tmp.")) {
         const auto suffix = name.find(".tmp.", kRunPrefix.size());
         std::uint64_t generation = 0U;
         if (suffix == std::string::npos || !RunGeneration(name.substr(0U, suffix), &generation)) return false;
@@ -668,9 +658,14 @@ void SecondaryIndex::Clear() noexcept {
 void SecondaryIndex::LoadOrThrow(bool load_runs) {
     Clear();
     const auto path = ManifestPath(directory_);
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) throw std::runtime_error("the index has no manifest");
-    auto manifest = ParseIndexManifest(LoadWhole(path));
+    std::optional<std::vector<std::uint8_t>> image;
+    try {
+        image = ReadOptionalRegularFile(path, kMaxManifestBytes, "index manifest");
+    } catch (const FileSizeLimitError&) {
+        throw FileSizeLimitError("index manifest is larger than any manifest");
+    }
+    if (!image) throw std::runtime_error("the index has no manifest");
+    auto manifest = ParseIndexManifest(*image);
     issued_ = std::max(issued_, manifest.generation);
     if (!load_runs) return;
     const auto& identity = manifest.identity;
@@ -858,7 +853,7 @@ void SecondaryIndex::RebuildFromSource(const IndexChunkSource& source) {
         if (rebuild_delta_bytes_ != 0U && delta_bytes_ >= rebuild_delta_bytes_) Flush();
     });
     Merge();
-    Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE");
     CheckCancelled();
     SetState(IndexState::kReady);
     RemoveUnlisted();
@@ -1086,7 +1081,7 @@ IndexRunRef SecondaryIndex::WriteRunFile(const std::filesystem::path& path, std:
     if (durable) {
         AtomicWriteStream(path, produce, true, true);
         ref.sha256 = digest.Finish();
-        Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE");
     } else {
         WriteAtomicTempFile(path, produce, false, false);
     }
@@ -1213,22 +1208,13 @@ void SecondaryIndex::PublishManifest(IndexManifest next) {
     CheckCancelled();
     RequireWriter();
     next.identity = identity_;
-    EnsureDirectoryPathExists(directory_, true);
-    // A synced temporary manifest replaces the old one atomically. Discard
-    // the sole writer's fixed temporary before creating it exclusively.
-    const auto path = ManifestPath(directory_);
-    const auto temporary = directory_ / kManifestTemporaryName;
-    std::filesystem::remove(temporary);
-    WriteAtomicTempFile(temporary, SerializeIndexManifest(next), true, true);
-    Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_MANIFEST_BEFORE_RENAME_ONCE");
-    // From here the manifest on disk may already be the new one while memory
-    // still holds the old layers: the index fails closed until reopened.
-    failed_ = true;
-    if (const auto error = ReplacePathAtomically(temporary, path); error)
-        throw std::system_error(error, "failed to publish index manifest " + path.string());
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE"))
-        throw std::runtime_error("injected failure after replacing the index manifest");
-    SyncDirectoryPath(directory_);
+    AtomicWrite(ManifestPath(directory_), SerializeIndexManifest(next), true, true, nullptr,
+        "CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", true, [this] {
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_MANIFEST_BEFORE_RENAME_ONCE");
+            // Once replacement starts, disk and memory may disagree. Fence
+            // every failed publication at this stage until the index reopens.
+            failed_ = true;
+        });
     manifest_ = std::move(next);
 }
 
@@ -1351,7 +1337,7 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     next.runs = {ref};
     run_entries_.reserve(1U);
     PublishManifest(std::move(next));
-    Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE");
     ResetDelta();
     for (auto at = covers_.begin(); at != covers_.end();) {
         if (at->second.revision == 0U) at = covers_.erase(at);

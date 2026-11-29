@@ -2,12 +2,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 
 #include "chunk_store_internal.hpp"
-#include "feed_archive.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "shared_file_input.hpp"
 #include "wal_replay.hpp"
 
 namespace chunkdb {
@@ -100,8 +101,13 @@ void FeedWalPrefixIndex::SeedFile(const std::filesystem::path& root, const Geome
             schema_version = image.schema_version;
         }
         if (std::filesystem::exists(wal_path)) {
-            const auto replay = ReplayWal(ReadFeedSnapshotFile(wal_path), geometry, coord, epoch, features,
-                revision, schema_version, &payload, &presence, &vars, &boundaries, &chunk_columns);
+            SharedFileInput wal(wal_path);
+            const auto measured_bytes = wal.Size();
+            std::function<void()> read_checkpoint;
+            if constexpr (kFailpointsCompiled)
+                read_checkpoint = [&] { FeedWalPrefixTestAccess::Run(FeedWalPrefixTestHook::Point::kWalRead, coord); };
+            const auto replay = ReplayWalStream(wal, measured_bytes, geometry, coord, epoch, features,
+                revision, schema_version, &payload, &presence, &vars, &boundaries, &chunk_columns, read_checkpoint);
             if (!replay.torn_creation) {
                 if (!replay.replayable || (replay.tail_truncated_or_corrupt && !replay.stopped_at_crash_tail))
                     throw std::runtime_error("feed WAL cannot be replayed: " + replay.stop_reason);

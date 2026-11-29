@@ -135,6 +135,7 @@ struct SetBlock {
     std::shared_ptr<const Returning> returning;
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
+    Parameter tag{};
 };
 struct DeleteBlock {
     std::int64_t x = 0;
@@ -149,6 +150,7 @@ struct DeleteBlock {
     std::shared_ptr<const Returning> returning;
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
+    Parameter tag{};
 };
 struct GetChunk {
     std::int64_t chunk_x = 0;
@@ -177,6 +179,7 @@ struct SetChunk {
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
     std::vector<ChunkBlockEdit> blocks{};
+    Parameter tag{};
 };
 // A chunk range or ball, or with `blocks` a range of block coordinates
 // (BLOCKS); dims selects whether z0 and z1 participate.
@@ -470,6 +473,7 @@ struct ShowUsers {};
 // BEGIN READ ONLY: reads only, without a read set (docs/reference/TRANSACTION_STATEMENTS.md).
 struct Begin {
     bool read_only = false;
+    Parameter tag{};
 };
 struct Commit {};
 struct Rollback {};

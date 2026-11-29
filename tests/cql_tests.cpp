@@ -1086,6 +1086,22 @@ void TestPublish() {
     ExpectError("SET BLOCK 0 0 IN t a = 1 PUBLISH 'c' 'x' PUBLISH 'd' 'y'", "expected the end of the statement, got 'PUBLISH'");
 }
 
+void TestWriteTags() {
+    assert(Get<cql::Begin>("BEGIN TAG $1", 1).tag.index == 1U);
+    assert(Get<cql::Begin>("BEGIN").tag.index == 0U);
+    const auto plain = Get<cql::SetBlock>("SET BLOCK 0 0 IN t a = $1 TAG $2", 2);
+    assert(plain.tag.index == 2U && plain.values.size() == 1U && !plain.expressions);
+    assert(Get<cql::SetBlock>(
+        "SET BLOCK 0 0 IN t a = $1 IF a > 0 RETURNING NEW a PUBLISH 'orders' $2 TAG $3", 3).tag.index == 3U);
+    assert(Get<cql::DeleteBlock>("DELETE BLOCK 0 0 FROM t TAG $1", 1).tag.index == 1U);
+    assert(Get<cql::SetChunk>("SET CHUNK 0 0 IN t COLUMNS a $1 IF ABSENT TAG $2", 2).tag.index == 2U);
+    assert(Get<cql::SetChunk>("SET CHUNK 0 0 IN t META status = $1 TAG $2", 2).tag.index == 2U);
+    ExpectError("BEGIN TAG x'00'", "TAG takes a parameter");
+    ExpectError("BEGIN TAG $2", "without gaps");
+    ExpectError("BEGIN READ ONLY TAG $1", "expected the end of the statement");
+    ExpectError("SET BLOCK 0 0 IN t a = $1 TAG $1", "$1 is used twice");
+}
+
 }  // namespace
 
 void TestHelloOptions() {
@@ -1180,5 +1196,6 @@ int main() {
     TestMigrationSteps();
     TestBlockBatches();
     TestPublish();
+    TestWriteTags();
     return 0;
 }

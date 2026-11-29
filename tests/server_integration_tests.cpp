@@ -4869,7 +4869,7 @@ void CheckHelloNegotiation(std::uint16_t port) {
         client.SendBytes("HELLO 3 WITH future=$1,CLIENT_NAME=$2,statement_timeout_ms=0,default_tag=x'00'\r\n$8\r\nPING\r\nxx\r\n$3\r\napp\r\nPING\r\n");
         const auto hello = ReadHelloReply(client);
         assert(hello.at("protocol") == "3" && std::stoull(hello.at("connection_id")) != 0U);
-        assert(hello.at("options") == "%2" && hello.at("not_applied") == "%2");
+        assert(hello.at("options") == "%3" && hello.at("not_applied") == "%1");
         assert(hello.at("idle_timeout_ms") == "1234");
         assert(client.ReadLine() == "+PONG\r\n");
     }
@@ -6075,7 +6075,7 @@ void TestReadRelatedChunksAtOneCut() {
     assert(run(reader, entities_read) == entities_before);
     assert(run(reader, terrain_read) == terrain_before);
     assert(run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities") ==
-        "-ERR INVALID_ARGUMENT reason=invalid_argument area exceeds its requested-chunk limit; use LIMIT\r\n");
+        "-ERR INVALID_ARGUMENT reason=invalid_argument area exceeds its limit of 1 requested chunks; use LIMIT\r\n");
     const auto page = run(reader, "GET AREA 1 -1 TO 2 -1 FROM entities LIMIT 1");
     assert(page.find("*3\r\n:1\r\n:-1\r\n" + entities_before) != std::string::npos);
     assert(run(reader, "AGGREGATE AREA 1 -1 TO 2 -1 FROM entities COUNT(*)") ==
@@ -7133,14 +7133,13 @@ void TestServerHarnessStartupFailure() {
     // The harness waits for its own listener and never probes the occupied one.
     assert(!occupied.HasPendingConnection());
     RethrowBackgroundServerError();
-    // The same holds when another listener takes the port while the server
-    // is stopped: Restart reports the listen failure instead of probing it.
+    // Restart reports the listen failure instead of probing another listener.
     {
         ServerHarness harness("harness-restart-taken-port", BaseStoreConfig(),
             chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+        const OccupiedPort taken;
         harness.server->Stop();
         harness.JoinStopped();
-        const OccupiedPort taken;
         harness.saved_server_config.port = taken.port();
         const auto restarted = Clock::now();
         std::string reported;
@@ -7150,7 +7149,7 @@ void TestServerHarnessStartupFailure() {
             reported = error.what();
         }
         assert(reported.find("port is already in use") != std::string::npos &&
-            reported.find(std::to_string(harness.port)) != std::string::npos);
+            reported.find(std::to_string(taken.port())) != std::string::npos);
         // Reported by Run, not after the 3 s listener wait.
         assert(Clock::now() - restarted < std::chrono::seconds(3));
         assert(!taken.HasPendingConnection());

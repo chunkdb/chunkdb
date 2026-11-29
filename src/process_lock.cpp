@@ -289,9 +289,8 @@ ProcessLock::HeartbeatClock::time_point ProcessLock::WriteWriterMetadata(void (*
     const std::string text = BuildWriterMetadata(UnixMillisNow());
     const std::vector<std::uint8_t> bytes(text.begin(), text.end());
 
-    // The heartbeat runs on its own thread; it must not consume the generic
-    // ATOMICWRITE failpoints a test has armed for a concurrent data-path write,
-    // or that write silently succeeds and the test observes a missing failure.
+    // Leave data-path atomic write and replacement failpoints armed for the
+    // operation a test is exercising.
     AtomicWrite(
         meta_path_,
         bytes,
@@ -300,7 +299,9 @@ ProcessLock::HeartbeatClock::time_point ProcessLock::WriteWriterMetadata(void (*
         /*out_replaced=*/nullptr,
         /*after_rename_failpoint=*/nullptr,
         /*enable_generic_failpoints=*/false,
-        before_replace);
+        before_replace,
+        /*after_replace_crash_failpoint=*/nullptr,
+        /*enable_replace_failpoints=*/false);
     return sampled_at;
 }
 

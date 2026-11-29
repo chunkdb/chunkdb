@@ -124,6 +124,7 @@ Block and chunk writes and unknown commands receive `SYNTAX` with the step numbe
 ## Limits
 
 The migration ledger holds at most 16384 records and 16777216 bytes. A recorded statement is at most 65536 bytes, subject to the request-line limit.
+Migrations that change grants accept users images up to the 64 MiB users file limit.
 Existing names remain retryable when the ledger is full.
 Migrations require the server's data-directory writer lock.
 

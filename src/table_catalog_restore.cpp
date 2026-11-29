@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <limits>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 #include "backup.hpp"
@@ -50,9 +51,6 @@ class ScopeExit {
     bool active_ = true;
 };
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
-}
 
 std::string OperationName(const std::string& table) {
     return table + "." + StoreIdHex(NewStoreId()).substr(0, 16);
@@ -179,7 +177,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         served.incompat &= ~kFeatureCommitGroups;
         auto restored = TableScopedFeatures(manifest.features);
         restored.incompat &= ~kFeatureCommitGroups;
-        if (restored.incompat != served.incompat)
+        const auto add_write_tags = (served.incompat & ~restored.incompat & kFeatureWriteTags) != 0U;
+        const auto rebound_incompat = restored.incompat | (add_write_tags ? kFeatureWriteTags : 0U);
+        if (rebound_incompat != served.incompat)
             throw std::invalid_argument("the backed-up table has features " + DescribeFeatures(TableScopedFeatures(manifest.features)) +
                 " but this data directory gives its tables " + DescribeFeatures(served));
         options = DecodeTableOptions(manifest.options);
@@ -199,11 +199,12 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         result.bytes = copy.bytes;
         const auto owner = commit_owner_context_ ? std::optional(commit_owner_context_->scope()) : std::nullopt;
         if (owner != directory_manifest->commit_owner) throw std::runtime_error("destination commit owner scope changed");
-        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled);
+        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled, add_write_tags);
         manifest.store_id = result.epoch;
         manifest.commit_owner = owner;
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;
         else manifest.features.incompat &= ~kFeatureCommitGroups;
+        if (add_write_tags) manifest.features.incompat |= kFeatureWriteTags;
         manifest.lineage = TableLineage{result.parent_epoch, result.fork_revision};
         manifest.follower.reset();
         std::ostringstream findings;
@@ -237,7 +238,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     } catch (const std::exception& error) {
         std::error_code cleanup_ec;
         std::filesystem::remove_all(staging, cleanup_ec);
-        LogMessage(LogLevel::kWarn, LogComponent::kStore, "table restore failed; nothing was published",
+        const auto* io = dynamic_cast<const std::system_error*>(&error);
+        const auto level = io && io->code() == std::errc::no_space_on_device ? LogLevel::kError : LogLevel::kWarn;
+        LogMessage(level, LogComponent::kStore, "table restore failed; nothing was published",
             {{"table", request.name}, {"error", error.what()}});
         if (request.cancelled.stop_requested()) throw std::runtime_error("RESTORE TABLE cancelled; nothing was restored");
         throw;

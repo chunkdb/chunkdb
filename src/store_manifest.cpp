@@ -296,41 +296,18 @@ void AppendOption(std::vector<std::uint8_t>& out, std::uint16_t type, std::uint6
 std::atomic<StoreManifestReadHook*> manifest_read_hook{nullptr};
 #endif
 
-// Size and read the same open file. In particular, replacing the directory
-// entry can neither change what this read parses nor bypass its size limit.
 std::optional<std::vector<std::uint8_t>> ReadManifestFile(
-    const std::filesystem::path& path,
-    std::size_t max_size,
-    const char* what) {
-    std::error_code status_error;
-    const auto status = std::filesystem::symlink_status(path, status_error);
-    if (status_error == std::errc::no_such_file_or_directory || (!status_error && !std::filesystem::exists(status)))
-        return std::nullopt;
-    if (status_error) throw std::filesystem::filesystem_error(std::string("cannot inspect ") + what, path, status_error);
-    if (!std::filesystem::is_regular_file(status))
-        throw std::runtime_error(std::string(what) + " " + path.string() + " is not a regular file");
+    const std::filesystem::path& path, std::size_t max_size, const char* what) {
     try {
-        SharedFileInput input(path);
 #ifdef CHUNKDB_FAILPOINTS
-        if (auto* hook = manifest_read_hook.load(std::memory_order_acquire)) hook->AfterOpen(path);
+        return ReadOptionalRegularFile(path, max_size, what, [](const std::filesystem::path& opened) {
+            if (auto* hook = manifest_read_hook.load(std::memory_order_acquire)) hook->AfterOpen(opened);
+        });
+#else
+        return ReadOptionalRegularFile(path, max_size, what);
 #endif
-        input.seekg(0, std::ios::end);
-        const std::streamoff size = input.tellg();
-        if (size < 0) throw std::runtime_error("cannot size the open manifest");
-        if (static_cast<std::uint64_t>(size) > max_size)
-            throw std::runtime_error("damaged (size is " + std::to_string(size) + " bytes, more than " +
-                std::to_string(max_size) + "); restore it from a backup of this data directory");
-        input.seekg(0, std::ios::beg);
-        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-        if ((!bytes.empty() && !input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) ||
-            input.peek() != std::char_traits<char>::eof() || input.bad())
-            throw std::runtime_error("size changed while reading the open manifest");
-        return bytes;
-    } catch (const std::system_error& error) {
-        if (error.code() == std::errc::no_such_file_or_directory) return std::nullopt;
-        throw;
-    } catch (const std::runtime_error& error) {
-        throw std::runtime_error(std::string("cannot read ") + what + " " + path.string() + ": " + error.what());
+    } catch (const FileSizeLimitError& error) {
+        throw std::runtime_error(std::string(error.what()) + "; restore it from a backup of this data directory");
     }
 }
 

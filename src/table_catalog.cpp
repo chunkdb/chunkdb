@@ -149,11 +149,6 @@ class ScopeExit {
     bool active_ = true;
 };
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
 }  // namespace
 
@@ -1403,6 +1398,17 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
     cv_.notify_all();
 }
 
+#ifdef CHUNKDB_FAILPOINTS
+namespace {
+thread_local BackupTestHook* catalog_startup_backup_hook = nullptr;
+}
+void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept { catalog_startup_backup_hook = hook; }
+void RunCatalogStartupBackupHookForTests() {
+    if (catalog_startup_backup_hook)
+        catalog_startup_backup_hook->Run(BackupTestHook::Point::kAfterStartupGuardCheck, {}, 0U);
+}
+#endif
+
 TableCatalog::TableCatalog(CatalogConfig config) : TableCatalog(std::move(config), nullptr) {}
 
 TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook)
@@ -1412,8 +1418,10 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         throw std::invalid_argument("data_dir must not be empty");
     }
     config_.data_dir = std::filesystem::weakly_canonical(config_.data_dir);
-    // Read-only admission must precede any writer-lock or recovery records.
-    if (const auto users = ReadUsersFileImage(config_.data_dir)) ValidateUsersImage(*users);
+    // Validate existing users before a writer creates lock or recovery records.
+    if (config_.access_mode == AccessMode::kReadWrite) {
+        if (const auto users = ReadUsersFileImage(config_.data_dir)) ValidateUsersImage(*users);
+    }
     if (config_.feed_buffer_bytes == 0U) throw std::invalid_argument("feed_buffer_bytes must be positive");
     if (config_.slot_max_bytes == 0U) throw std::invalid_argument("slot_max_bytes must be positive");
     if (config_.disk_check_interval.count() <= 0)
@@ -1421,6 +1429,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (config_.feed_linger.count() < 0 || config_.feed_linger.count() > std::numeric_limits<std::int32_t>::max())
         throw std::invalid_argument("feed_linger must be 0..2147483647 milliseconds");
     RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
+#ifdef CHUNKDB_FAILPOINTS
+    RunCatalogStartupBackupHookForTests();
+#endif
     RequireValidTableOptions(config_.default_options);
     if (config_.wal_archive.enabled()) {
         RequireWalArchiveOutside(config_.wal_archive, config_.data_dir);
@@ -1463,6 +1474,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const bool shared_writer = writable && config_.allow_multiple_processes;
     if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
+    if (process_lock_) RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
 
     const auto publication_generation = writable ? std::optional<StoreId>{}
         : ReadTablePublicationGeneration(config_.data_dir);
@@ -1479,7 +1491,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         // First open can need a temporary exclusive lock to publish the
         // manifest. Now exclude exclusive writers for the catalog lifetime.
         shared_process_lock_ = std::make_unique<ProcessLock>(config_.data_dir, ProcessLock::Mode::kShared);
+        RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
         require_recovery_lock();
+    }
+    if (!writable) {
+        if (const auto users = ReadUsersFileImage(config_.data_dir)) ValidateUsersImage(*users);
     }
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
@@ -1493,6 +1509,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     else RequireNoPendingTableSwap(config_.data_dir);
     if (config_.wal_archive.enabled()) {
         auto manifest = *ReadDataDirManifest(config_.data_dir);
+        if ((manifest.features.incompat & kFeatureWalArchiveTime) != 0U)
+            archive_time_floor_ms_.store(PrepareWalArchiveTimeFloor(config_.data_dir, manifest.data_dir_id, true),
+                std::memory_order_relaxed);
         if ((manifest.features.incompat & kFeatureWalArchive) == 0U) {
             manifest.features.incompat |= kFeatureWalArchive;
             AtomicWrite(DataDirManifestPath(config_.data_dir), SerializeDataDirManifest(manifest), true, true);
@@ -1500,7 +1519,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     }
     commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
     if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
-    version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
+    const auto directory = ReadDataDirManifest(config_.data_dir);
+    version_floor_ = DataDirVersionFloor(*directory);
+    write_tags_enabled_.store((directory->features.incompat & kFeatureWriteTags) != 0U, std::memory_order_relaxed);
     if (writable) {
         EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
         RemoveInterruptedOperations();
@@ -1609,8 +1630,14 @@ void TableCatalog::OpenDataDirManifest() {
                 if (!manifest || CommitOwnerBootstrap::ReadPending(data_dir)) throw;
             }
         }
-        if (owner) manifest = CommitOwnerBootstrap::InitializeDirectory(data_dir, *owner);
+        if (owner) {
+            RequireNotBackupDirectory(data_dir, config_.access_mode);
+            manifest = CommitOwnerBootstrap::InitializeDirectory(data_dir, *owner);
+        }
     }
+    // Offline restore publishes the catalog manifest after the other entries.
+    // Read-only and unlocked opens check the guard after observing that manifest.
+    if (!process_lock_) RequireNotBackupDirectory(data_dir, config_.access_mode);
     try {
         RequireOpenableFeatures(manifest->features, config_.access_mode);
     } catch (const std::exception& e) {
@@ -1860,7 +1887,10 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
         (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);
     try {
-        return std::make_shared<ChunkStore>(std::move(store_config));
+        auto store = std::make_shared<ChunkStore>(std::move(store_config));
+        if (const auto floor = archive_time_floor_ms_.load(std::memory_order_acquire); floor != 0U)
+            store->last_commit_time_ms_.store(floor, std::memory_order_relaxed);
+        return store;
     } catch (const IndexRecoveryError& error) {
         throw IndexRecoveryError("table '" + name + "': " + error.what());
     } catch (const std::exception& e) {
@@ -3410,6 +3440,10 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                 "CHUNKDB_FAILPOINT_FEATURE_ACTIVATION_SYNC_FAIL_ONCE", true, EnterStatementDecision);
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ACTIVATION_AFTER_PUBLISH_ONCE");
         } else {
+            // Persist the floor before the activation decision. A running
+            // archiver begins certifying time only on the next startup.
+            if (feature->incompat == kFeatureWalArchiveTime && config_.wal_archive.enabled())
+                (void)PrepareWalArchiveTimeFloor(config_.data_dir, directory->data_dir_id, false);
             WriteFeatureActivationJournal(config_.data_dir, journal, &published);
             CompleteFeatureActivationJournal(config_.data_dir, journal, process_lock_.get());
             if (feature->incompat == kFeatureCommitGroups) {
@@ -3418,6 +3452,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             }
             if (feature->table_scoped)
                 for (auto& participant : participants) participant.store->features_.incompat |= feature->incompat;
+            if (feature->incompat == kFeatureWriteTags)
+                write_tags_enabled_.store(true, std::memory_order_release);
         }
     } catch (const std::exception& error) {
         if (!published) throw;

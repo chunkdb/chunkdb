@@ -32,7 +32,6 @@ namespace {
 
 constexpr std::array<std::uint8_t, 4> kRollbackIntentMagic = {'C', 'K', 'R', 'B'};
 constexpr std::array<std::uint8_t, 4> kCommittedIntentMagic = {'C', 'K', 'R', 'C'};
-constexpr std::size_t kRollbackIntentRecordSize = 16;
 constexpr std::string_view kRollbackIntentSuffix = ".rollback";
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeConditionalIntent(
@@ -84,16 +83,6 @@ std::filesystem::path ConditionalIntentPath(
     return ConditionalIntentDirectory(data_dir) / CanonicalConditionalIntentFileName(geometry, coord);
 }
 
-namespace {
-
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
-
-}  // namespace
-
 bool TryParseConditionalRollbackIntent(
     const std::vector<std::uint8_t>& bytes,
     std::uint64_t* out_committed_wal_size) {
@@ -110,13 +99,11 @@ bool TryParseConditionalIntent(
 }
 
 std::vector<std::uint8_t> ReadConditionalIntentBytes(const std::filesystem::path& path) {
-    SharedFileInput input(path);
-    std::vector<std::uint8_t> bytes(kRollbackIntentRecordSize);
-    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (input.gcount() != static_cast<std::streamsize>(bytes.size()) ||
-        input.peek() != std::char_traits<char>::eof() || input.bad())
+    SharedFileHandle input(path);
+    const auto size = input.Size();
+    if (size != kRollbackIntentRecordSize)
         throw std::runtime_error("invalid conditional rollback intent length: " + path.string());
-    return bytes;
+    return ReadMeasuredFile(input, size, path);
 }
 
 ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path) {

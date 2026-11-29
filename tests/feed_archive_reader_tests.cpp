@@ -15,6 +15,11 @@
 #include "feed_protocol.hpp"
 #include "feature_flags.hpp"
 #include "test_utils.hpp"
+#include "shared_file_input.hpp"
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include "txn_history.hpp"
 #include "wal_writer.hpp"
 
@@ -515,6 +520,21 @@ void ArchivesOpenOnlyWhenReached() {
     assert(reader.position().revision == 2U);
 }
 
+void ArchiveReplayKeepsAdmittedGeneration() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const auto archive = fixture.Archive({}, 2U, 3U);
+    Save(archive, fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 9U)}));
+    auto reader = fixture.Reader(0U, 3U);
+    assert(reader.Next()->position.revision == 2U);
+    std::filesystem::rename(archive, fixture.directory.path() / "previous.wal");
+    Save(archive, fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 99U)}));
+    const auto next = reader.Next();
+    assert(next && next->position.revision == 3U);
+    Equal(next->blocks[0].after, 9U);
+    assert(!reader.Next());
+}
+
 void CapturedLiveCursorIgnoresFutureSchemaImage() {
     for (const bool already_published : {false, true}) for (const bool archived : {false, true}) {
         Fixture fixture;
@@ -554,6 +574,43 @@ void LiveBaseClassificationValidatesHeader() {
     Save(image, bytes);
     fixture.ImageBase(coord, 2U, 1U); // Valid outer SHA leaves the bad header CRC as the admission guard.
     Reject([&] { (void)fixture.Reader(0U, 2U); });
+}
+void WholeFileAdmission() {
+    test::ScopedTempDir directory("chunkdb-whole-file");
+    const auto path = directory.path() / "file";
+    assert(!ReadOptionalRegularFile(path, 4U, "test file"));
+    const std::vector<std::uint8_t> expected{1U, 2U, 3U, 4U};
+    Save(path, expected);
+    assert(ReadOptionalRegularFile(path, 4U, "test file") == expected);
+    Reject([&] { (void)ReadOptionalRegularFile(path, 3U, "test file"); });
+    SharedFileHandle input(path);
+    const auto size = input.Size();
+    Reject([&] { (void)ReadMeasuredFile(input, size + 1U, path); });
+    Reject([&] { (void)ReadMeasuredFile(input, size - 1U, path); });
+    assert(ReadMeasuredFile(input, size, path) == expected);
+
+#ifndef _WIN32
+    assert(input.ReadAt(2U, 2U) == (std::vector<std::uint8_t>{3U, 4U}));
+    std::uint8_t first{};
+    assert(input.Read({&first, 1U}) == 1U && first == 1U); // pread leaves the offset alone.
+#endif
+    {
+        std::ofstream append(path, std::ios::binary | std::ios::app);
+        append.put('\0');
+        append.close();
+        assert(append.good());
+    }
+    Reject([&] { (void)ReadMeasuredFile(input, size, path); });
+#ifndef _WIN32
+    const auto link = directory.path() / "link";
+    std::filesystem::create_symlink(path, link);
+    Reject([&] { SharedFileInput linked(link); });
+    Reject([&] { (void)LoadFile(link); });
+    std::filesystem::remove(path);
+    Reject([&] { (void)ReadOptionalRegularFile(link, 4U, "dangling link"); });
+    assert(::mkfifo(path.c_str(), 0600) == 0);
+    Reject([&] { SharedFileInput fifo(path); });
+#endif
 }
 }  // namespace
 
@@ -597,4 +654,6 @@ int main() {
     CapturedLiveCursorIgnoresFutureSchemaImage();
     LiveBaseClassificationValidatesHeader();
     GroupFrameRefusedAtArchiveAdmission();
+    ArchiveReplayKeepsAdmittedGeneration();
+    WholeFileAdmission();
 }

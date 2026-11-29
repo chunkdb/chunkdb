@@ -778,6 +778,7 @@ class TableCatalog {
     // failure is rethrown afterwards.
     [[nodiscard]] bool EnableFeature(std::string_view name);
     [[nodiscard]] CatalogFeatureStatus FeatureStatus();
+    [[nodiscard]] bool WriteTagsEnabled() const noexcept { return write_tags_enabled_.load(std::memory_order_acquire); }
     void WalBarrier();
     // Callers hold no table leases. A multi-table backup drains admitted
     // leases to capture its common cut before linking the pinned files.
@@ -983,6 +984,7 @@ class TableCatalog {
     std::mutex backup_mutex_;
     // Slow metadata admission only; ordinary read/write leases do not take it.
     BackupMaintenanceGate feature_metadata_gate_;
+    std::atomic<bool> write_tags_enabled_{false};
     // Named schema operations cannot straddle backup metadata capture.
     // Ordinary table DDL retains its per-table admission. Copying holds no gate.
     BackupMaintenanceGate backup_metadata_gate_;
@@ -991,6 +993,8 @@ class TableCatalog {
     // The data directory's version floor (see DataDirVersionFloor); changed
     // under operations_mutex_.
     std::uint64_t version_floor_ = 0;
+    // Seed reopened stores before any lease can issue a commit time.
+    std::atomic<std::uint64_t> archive_time_floor_ms_{0U};
     // Staging directory names of running restores and migration creates, which
     // RECOVER TABLE leaves alone; changed under operations_mutex_.
     std::set<std::string, std::less<>> active_staging_;

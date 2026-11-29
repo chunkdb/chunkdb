@@ -4,6 +4,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <string_view>
 #include <vector>
@@ -33,14 +34,16 @@ class WalFrameBuilder {
     // `schema_version` is the version the records are laid out by; above 1
     // it is written as the frame's SCHEMA TLV. A non-null `message` is
     // written as its MESSAGE TLV; the caller has checked the table's
-    // `messages` feature.
+    // `messages` feature. A non-null `write_tag` is written as WRITE_TAG;
+    // the caller has checked the table's `write_tags` feature.
     WalFrameBuilder(
         std::vector<std::uint8_t>* batch,
         std::uint64_t schema_version,
         const std::vector<std::uint8_t>& tag = {},
         std::optional<std::string_view> user = std::nullopt,
         bool gc = false,
-        const FeedMessage* message = nullptr);
+        const FeedMessage* message = nullptr,
+        const std::string* write_tag = nullptr);
     WalFrameBuilder(std::vector<std::uint8_t>* batch, std::uint64_t schema_version,
         const std::vector<std::uint8_t>& tag, std::optional<std::string_view> user,
         bool gc, const WalGroupRef& group);

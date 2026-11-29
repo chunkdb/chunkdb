@@ -161,7 +161,7 @@ See [Server flags](../SERVER_FLAGS.md#persisted-table-options) for option defaul
 - DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by any of `checks`, `indexes`, and `fenced` in that order. Each check has `name` and `expression`. Each column map has `id`, `name`, `type`, `null`, `required`, and `default`. `default` is null for an omitted default and the string `COMMIT_TIME` for DEFAULT COMMIT_TIME.
   The options map has `durability_mode`, `checkpoint_updates`, `checkpoint_wal_bytes`, `wal_group_commit_updates`, `checkpoint_compression`, `var_max_chunk_bytes`, `feed_buffer_bytes`, and `slot_max_bytes`, followed by any of `follower` (true), `expire_column` and `max_disk_bytes`.
 - SHOW STATUS returns `version` (HELLO's `server_version`), `uptime_ms`, `read_only`, `directory`, `tables`, `fenced`, and `activation_pending`. The `directory` map contains `enabled`, `compat`, `ro_compat`, and `incompat`. Each `tables` entry has `name`, `state`, `reason`, and those same four feature fields, `role` (`primary` or `follower`), and `epoch`. Each `fenced` entry has `name` and `reason`.
-  With `--archive-dir` or `--archive-command`, SHOW STATUS appends `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name` and seal `revision`).
+  With `--archive-dir` or `--archive-command`, SHOW STATUS appends `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name`, seal `revision` and `time_bound_ms`). A positive time bound certifies WAL commit times strictly below it. Zero means the seal certifies only the revision.
 - PROMOTE TABLE returns `table`, the new `epoch`, the previous `parent_epoch`, and the `fork_revision` through which the follower had applied.
 
 The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.
@@ -179,7 +179,7 @@ DROP INDEX [IF EXISTS] name ON table
 ```
 
 Both statements return `OK` and require ADMIN on the named table. They run on a read-write server with exclusive access to the data directory, outside transactions and migration units.
-Before the first CREATE INDEX, an administrator with ADMIN on `*` must run ENABLE FEATURE 'secondary_indexes'. Restoring an indexed table also requires this activation and a single-writer destination.
+Before the first CREATE INDEX, an administrator with ADMIN on `*` must run ENABLE FEATURE 'secondary_indexes'. `RESTORE TABLE` of an indexed table requires that feature in the destination catalog and a single writer.
 Index names are lowercase identifiers of at most 63 bytes, unique within the table. A table can have up to 16 indexes, each on one fixed-width block column with a key at most 256 bytes.
 Drop an index before dropping, renaming or changing the type of its column.
 Followers can have local index definitions, and APPLY maintains their entries.
@@ -408,7 +408,7 @@ A `frozen` table is fenced and has a slot that is not lost: its store failed clo
 Its protected snapshot refuses unhealthy serving state instead of guessing whether activation completed.
 `ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
 
-New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, and `slot_partitions`.
+New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, `slot_partitions`, and `write_tags`.
 `commit_groups` installs the INACTIVE [commit owner](../STORAGE_FORMAT.md#commit-group-owner). [Transactions](TRANSACTION_STATEMENTS.md) can read several tables and commit writes to one.
 `catalog_revision` keeps the [catalog revision](FEED.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.

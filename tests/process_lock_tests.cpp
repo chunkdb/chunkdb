@@ -434,22 +434,27 @@ void TestOversizedWriterMetadataIsPreserved() {
 
 void TestHeartbeatDoesNotConsumeAtomicWriteFailpoints() {
     // The heartbeat thread rewrites writer.meta through AtomicWrite every
-    // 250 ms. A generic ATOMICWRITE failpoint armed for a data-path write must
-    // survive those background writes, otherwise the heartbeat consumes it and
-    // the data-path write the test meant to fail succeeds instead.
+    // 250 ms. Failpoints armed for data-path writes must survive those
+    // background writes, including failures at replacement.
     chunkdb::test::ScopedTempDir temp_dir("chunkdb-process-lock-test-heartbeat-failpoint");
     const auto& data_dir = temp_dir.path();
-    constexpr const char* kFailpoint = "CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_WRITE_FAIL_ONCE";
+    constexpr const char* kFailpoints[] = {
+        "CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_WRITE_FAIL_ONCE",
+        "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_TRANSIENT_ONCE",
+        "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE",
+    };
 
-    auto store = std::make_unique<chunkdb::ChunkStore>(BuildConfig(data_dir));
+    auto writer = std::make_unique<chunkdb::ProcessLock>(data_dir);
     const auto before = WaitReadMeta(data_dir);
     const std::string heartbeat_before = before.at("heartbeat_ms");
 
+    for (const auto* failpoint : kFailpoints) {
 #ifdef _WIN32
-    _putenv_s(kFailpoint, "1");
+        assert(_putenv_s(failpoint, "1") == 0);
 #else
-    setenv(kFailpoint, "1", 1);
+        assert(setenv(failpoint, "1", 1) == 0);
 #endif
+    }
 
     // Wait for at least two heartbeat rewrites after arming the failpoint.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -467,15 +472,16 @@ void TestHeartbeatDoesNotConsumeAtomicWriteFailpoints() {
     }
     assert(advanced >= 2);
 
-    const char* still_armed = std::getenv(kFailpoint);
-    const bool consumed_by_heartbeat = still_armed == nullptr || still_armed[0] == '\0';
+    writer.reset();
+    for (const auto* failpoint : kFailpoints) {
+        const auto* still_armed = std::getenv(failpoint);
+        assert(still_armed != nullptr && still_armed[0] != '\0');
 #ifdef _WIN32
-    _putenv_s(kFailpoint, "");
+        assert(_putenv_s(failpoint, "") == 0);
 #else
-    unsetenv(kFailpoint);
+        assert(unsetenv(failpoint) == 0);
 #endif
-    assert(!consumed_by_heartbeat);
-    store.reset();
+    }
 }
 
 void TestWriterHeartbeatWatchdog(bool block_refresh) {

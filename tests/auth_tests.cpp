@@ -127,7 +127,7 @@ int main() {
             assert(options.hello_options.client_name == "unit client");
             assert(options.hello_options.statement_timeout_ms == 0U);
             assert(options.hello_options.default_tag == std::string("\0\xff", 2));
-            assert(reply.find("$22\r\nimplementation_pending\r\n") != std::string::npos);
+            assert(reply.find("$11\r\ndefault_tag\r\n$2\r\n" + std::string("\0\xff", 2U) + "\r\n$11\r\nnot_applied\r\n%1\r\n") != std::string::npos);
             assert(reply.find("$15\r\nidle_timeout_ms\r\n:1234\r\n") != std::string::npos);
             assert(reply.find("$11\r\nmax_watches\r\n:7\r\n") != std::string::npos);
             chunkdb::SessionState second;

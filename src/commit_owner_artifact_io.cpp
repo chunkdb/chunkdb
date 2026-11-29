@@ -27,8 +27,7 @@
 #include "table_swap_guard.hpp"
 
 #ifdef _WIN32
-#include <windows.h>
-#include <winternl.h>
+#include "windows_relative_io.hpp"
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -86,26 +85,16 @@ void CheckReference(const CommitOwnerObjectRef& reference, CommitOwnerObjectKind
 using NativeHandle = HANDLE;
 const NativeHandle kInvalid = INVALID_HANDLE_VALUE;
 struct NativeApi {
-    using Create = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
-        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
     using Set = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
-    using Error = ULONG (WINAPI*)(NTSTATUS);
-    Create create;
-    Set set;
-    Error error;
+    Set set = nullptr;
     NativeApi() {
         const auto module = GetModuleHandleW(L"ntdll.dll");
         if (module == nullptr) NativeError("find native owner I/O module");
-        const auto create_address = GetProcAddress(module, "NtCreateFile");
+        (void)GetWindowsRelativeOpenApi();
         const auto set_address = GetProcAddress(module, "NtSetInformationFile");
-        const auto error_address = GetProcAddress(module, "RtlNtStatusToDosError");
-        if (!create_address || !set_address || !error_address) Damage("native relative I/O capability unavailable");
-        static_assert(sizeof(create) == sizeof(create_address));
+        if (!set_address) Damage("native relative I/O capability unavailable");
         static_assert(sizeof(set) == sizeof(set_address));
-        static_assert(sizeof(error) == sizeof(error_address));
-        std::memcpy(&create, &create_address, sizeof(create));
         std::memcpy(&set, &set_address, sizeof(set));
-        std::memcpy(&error, &error_address, sizeof(error));
     }
 };
 const NativeApi& Api() { static const NativeApi api; return api; }
@@ -198,32 +187,23 @@ Native OpenChild(const Native& parent, const std::string& name, bool directory, 
     if (name.empty() || name.find_first_of("/\\") != std::string::npos || name == "." || name == "..")
         Damage("invalid internal leaf name");
 #ifdef _WIN32
-    const auto& api = Api();
     const std::wstring wide(name.begin(), name.end());
-    if (wide.size() > std::numeric_limits<USHORT>::max() / sizeof(wchar_t)) Damage("oversized internal leaf");
-    UNICODE_STRING leaf{};
-    leaf.Length = static_cast<USHORT>(wide.size() * sizeof(wchar_t)); leaf.MaximumLength = leaf.Length;
-    leaf.Buffer = const_cast<PWSTR>(wide.data());
-    OBJECT_ATTRIBUTES attributes{}; attributes.Length = sizeof(attributes);
-    attributes.RootDirectory = parent.get(); attributes.ObjectName = &leaf;
-    attributes.Attributes = 0x40U;  // OBJ_CASE_INSENSITIVE.
     std::optional<OwnerOnlySecurity> security;
-    if (create) { security.emplace(label, directory); attributes.SecurityDescriptor = security->attributes()->lpSecurityDescriptor; }
+    if (create) security.emplace(label, directory);
     ACCESS_MASK access = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
     if (!metadata_only) access |= GENERIC_READ;
     if (writable) access |= GENERIC_WRITE;
     if (create && !directory) access |= DELETE;
     const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | (directory && !directory_rename ? 0U : FILE_SHARE_DELETE);
-    constexpr ULONG open_reparse = 0x00200000U, synchronous = 0x20U;
-    HANDLE handle = INVALID_HANDLE_VALUE; IO_STATUS_BLOCK status{};
-    const auto result = api.create(&handle, access, &attributes, &status, nullptr, FILE_ATTRIBUTE_NORMAL,
-        share, create ? 2U : 1U, open_reparse | synchronous | (directory ? 1U : 0x40U), nullptr, 0U);
-    if (result < 0) {
-        const auto error = api.error(result);
-        if (missing_ok && error == ERROR_FILE_NOT_FOUND) return {};
-        NativeError("open relative owner object", error);
+    const auto opened = OpenWindowsRelative(parent.get(), wide, access, share, create ? 2U : 1U,
+        kRelativeOpenReparsePoint | kRelativeSynchronousIo |
+            (directory ? kRelativeDirectoryFile : kRelativeNonDirectoryFile),
+        security ? security->attributes()->lpSecurityDescriptor : nullptr);
+    if (opened.handle == INVALID_HANDLE_VALUE) {
+        if (missing_ok && opened.error == ERROR_FILE_NOT_FOUND) return {};
+        NativeError("open relative owner object", opened.error);
     }
-    Native file(handle);
+    Native file(opened.handle);
 #else
     (void)metadata_only;
     (void)directory_rename;
@@ -347,7 +327,7 @@ bool Publish(const Native& directory, const Native& source, const std::string& t
     const auto result = Api().set(source.get(), &status, rename, static_cast<ULONG>(storage.size()),
         static_cast<FILE_INFORMATION_CLASS>(10));
     if (result >= 0) return true;
-    const auto error = Api().error(result);
+    const auto error = GetWindowsRelativeOpenApi().error(result);
     if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) return false;
     NativeError("publish relative owner object", error);
 #else

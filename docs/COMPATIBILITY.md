@@ -32,7 +32,9 @@ Starting a writer with `--archive-dir` or `--archive-command` durably enables th
 
 `ENABLE FEATURE 'secondary_indexes'` records incompatibility bit `0x1000` in the directory manifest. Older binaries refuse the directory from that point, including after its last index is dropped. CREATE INDEX also records the bit and option 17 in the affected table manifest so detached tables keep the same admission check. DROP INDEX clears the table bit and option when its last index is dropped.
 
-<!-- Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes). -->
+Enable `wal_archive_time` explicitly and restart with the same archive configuration to publish time certificates. The bit remains set when archiving stops.
+
+<!-- Next free incompatibility bit is 0x2000. -->
 
 | Bit mask | Feature | Scope and owned metadata | Rollback backup |
 |---|---|---|---|
@@ -48,14 +50,22 @@ Starting a writer with `--archive-dir` or `--archive-command` durably enables th
 | `0x200` | `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before the feature was enabled. |
 | `0x800` | `wal_archive` | Directory: continuous WAL archive chains. | Before the feature was enabled. |
 | `0x1000` | `secondary_indexes` | Directory: index activation. Tables: index definitions and derived runs. | Before the feature was enabled. |
+| `0x4000` | `wal_archive_time` | Directory: durable time floor for certified WAL archive bounds. | Before the feature was enabled. |
+| `0x400` | `write_tags` | Directory and tables: WRITE_TAG WAL metadata of tagged commits. | Before the feature was enabled. |
 
 The [slot file header](STORAGE_FORMAT.md#feed-slots-and-archives) requires support for each recorded flag. Flag `0x2` marks multi-area slots, `0x4` marks partition records, and `0x8` marks channel filters. The partition flag stays set after it is first written. Clients check HELLO for `slot_partitions` before using PARTITIONS or PARTITION, and for `watch_channel` before using CHANNEL. Use a backup predating any feature or flag the target binary lacks. With `commit_groups`, a named table entry that is a symlink or junction refuses opening. Without that feature, the server skips such an entry with a warning.
+
+An older binary can refuse a pending migration that exceeds its previous journal or users image limit. Finish migration recovery with the newer binary before downgrading.
 
 The directory records the enabled features and each table manifest records its table features. Writer startup completes a surviving activation decision. Read-only startup refuses a pending decision. If publication is uncertain, the server returns OUTCOME_UNKNOWN and fences serving until recovery. A directory without a manifest that has undecided creation temporary files is refused and those files are kept. Use an empty directory for a fresh store.
 
 ## Restore and resume
 
 Restore keeps committed revisions and creates new table epochs with the backed-up epoch and cut as their immediate lineage. A parent position can continue only when the server can prove the required replay prefix, including an exact fork with no missing changes. A backup holds state at its cut. It excludes archived catch-up history. After a later crash or restart, the absence of chunk files cannot prove the prefix is complete. A watch without sufficient history receives resync with the lineage.
+
+Archive restore by exact seal accepts format 3 and newer. Revision restore needs a format-4 or newer anchor. Time restore needs a fresh directory backup taken after a format-5 seal. A tool that lacks `wal_archive_time` cannot open directories or backups that record it.
+
+Before shipping its first covered seal, the writer durably upgrades the local archive session. A format-3 writer refuses to resume that session with either archive option. Starting without archiving ends the chain and allows an older writer if it supports all recorded directory features.
 
 ## Stable boundaries
 

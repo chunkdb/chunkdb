@@ -27,11 +27,6 @@ namespace chunkdb {
 
 namespace {
 
-void CrashAtRecoveryFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
 }  // namespace
 
@@ -237,7 +232,7 @@ void ChunkStore::RecoverTransactionIntents(bool validate_only) {
                     }
                 }
                 SyncFilePath(wal_path);
-                CrashAtRecoveryFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_RECOVERY_AFTER_TRUNCATE_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_RECOVERY_AFTER_TRUNCATE_ONCE");
             }
         }
         // Committed frames remain valid if a checkpoint has removed their WAL.

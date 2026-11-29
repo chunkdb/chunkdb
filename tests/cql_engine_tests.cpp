@@ -360,6 +360,7 @@ void TestHello() {
         "block_batches",
         "secondary_indexes",
         "failover",
+        "write_tags",
     };
     constexpr std::string_view kWirePrefix[]{
         "protocol_foundation",
@@ -412,9 +413,10 @@ void TestHello() {
         assert(erased == 1U);
         if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
         else if (wire_position == std::size(kWirePrefix)) assert(name == "failover");
+        else if (wire_position == std::size(kWirePrefix) + 1U) assert(name == "write_tags");
         ++wire_position;
     }
-    assert(wire_position == std::size(kWirePrefix) + 1U);
+    assert(wire_position == std::size(kWirePrefix) + 2U);
     assert(feature_bytes.starts_with("$7\r\noptions\r\n"));
     assert(hello.ends_with("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nprimary\r\n$9\r\nread_only\r\n#f\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
@@ -604,6 +606,14 @@ void TestPlanParametersBoundsTheirTotal() {
     assert(plan.parameter_limits == std::vector<std::size_t>(5, chunkdb::kMaxVariableValueBytes));
     assert(plan.parameter_bytes_limit == chunkdb::kVarMaxChunkBytesLimit + chunkdb::kMaxColumnsPerTable * 8U);
     ExpectError(f.Run(line, Parameters{"a", "b", "c", "d", "e"}), "column b is given twice");
+
+    const auto tagged = f.engine->PlanPayload(f.session, line + " TAG $6\r\n");
+    assert(tagged.plan == Plan::kParameters && tagged.parameter_limits.size() == 6U);
+    assert(tagged.parameter_limits.back() == 256U && tagged.parameter_bytes_limit == 67117312U);
+    const auto publishing = f.engine->PlanPayload(f.session, line + " PUBLISH 'orders' $6 TAG $7\r\n");
+    assert(publishing.plan == Plan::kParameters && publishing.parameter_limits.size() == 7U);
+    assert(publishing.parameter_limits[5] == chunkdb::kMaxFeedMessageBytes && publishing.parameter_limits[6] == 256U);
+    assert(publishing.parameter_bytes_limit == tagged.parameter_bytes_limit + chunkdb::kMaxFeedMessageBytes);
 
     // Many fixed-width parameters stay well inside it.
     assert(f.engine->PlanPayload(f.session, "SET BLOCK 0 0 IN big f = $1, b = $2\r\n").plan == Plan::kParameters);
@@ -1654,7 +1664,7 @@ void TestShowStatus() {
     const auto status = f.Run("SHOW STATUS");
     assert(status.starts_with("%7\r\n$7\r\nversion\r\n$4\r\ntest\r\n$9\r\nuptime_ms\r\n:"));
     assert(Contains(status, "\r\n$9\r\nread_only\r\n#f\r\n$9\r\ndirectory\r\n%4\r\n"));
-    assert(Contains(status, "$8\r\nmessages\r\n$15\r\nslot_partitions\r\n"));
+    assert(Contains(status, "$8\r\nmessages\r\n$15\r\nslot_partitions\r\n$10\r\nwrite_tags\r\n"));
     assert(Contains(status, "$6\r\ntables\r\n*2\r\n%9\r\n$4\r\nname\r\n$5\r\nplain\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(Contains(status, "%9\r\n$4\r\nname\r\n$5\r\nworld\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(status.ends_with("$6\r\nfenced\r\n*0\r\n$18\r\nactivation_pending\r\n#f\r\n"));

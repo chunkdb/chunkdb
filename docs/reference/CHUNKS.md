@@ -82,9 +82,9 @@ The metadata write populates the chunk before any block exists.
 
 ```text
 GET CHUNK cx cy [cz] FROM table [COLUMNS column, ...]
-SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
-SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
-SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
+SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
+SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
+SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
     [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition]
 SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
@@ -126,6 +126,7 @@ edit:
 - With WHERE or BLOCKS, each form holds only the matching blocks, and GET and scans without SINCE omit chunks with no matching blocks.
 - `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
 - `PUBLISH` publishes a message in the write's commit as for [blocks](BLOCKS.md#publish). For example, use `$2` for the message when `$1` is the chunk form. Frames bind by parameter number.
+- `TAG $n` supplies the commit's [write tag](../PROTOCOL.md#write-tags) as a parameter of 0 to 256 bytes.
 
 ## Returns
 
@@ -307,13 +308,15 @@ A change to a chunk column carries no blocks, so a condition on `chunk.column` n
 
 ## Limits
 
-GET AREA defaults to at most 4096 requested chunk cells and 67108864 encoded response bytes.
+GET AREA and GET BLOCKS with TO default to at most 4096 requested chunk cells and 67108864 encoded response bytes.
 Configure these positive bounds with `--max-area-chunks` and `--max-area-response-bytes`; HELLO reports their effective values.
 Without LIMIT or AFTER, a larger selector or response is refused.
+The chunk bound applies before WHERE filters the selection. Chunk-bound errors include the configured maximum.
 LIMIT or AFTER returns a map with `chunks`, `more` and `after` instead of the plain chunk array.
 WITH SCHEMA wraps that map as `[schema_version, page]`.
 The page visits at most LIMIT requested cells, including empty cells, and returns only populated chunks.
-An omitted LIMIT uses `max_area_chunks`; an explicit limit must be positive and no greater than that value.
+An omitted LIMIT uses `max_area_chunks`. The parser accepts an unsigned 64-bit integer for LIMIT and returns `SYNTAX` for a malformed value such as `-1`.
+A parsed LIMIT of zero or above `max_area_chunks` returns `INVALID_ARGUMENT` with the configured maximum.
 When `more` is true, resume the same selector strictly AFTER the returned coordinate; when it is false, `after` is null.
 AFTER must have the table's exact coordinate arity and lie inside the requested range or Euclidean ball.
 An empty page can advance across an empty region, and the response-byte bound can end a page before its requested cell count.

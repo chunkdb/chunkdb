@@ -53,7 +53,6 @@ struct StagingCleanup {
 void Save(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     AtomicWrite(path, bytes, false, false, nullptr, nullptr, false);
 }
-void Crash(const char* point) { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
 
 struct RetainedBackupIndex {
     Geometry geometry;
@@ -89,7 +88,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         PrepareBackupTarget(config_.data_dir, target, backup_hook_.load(std::memory_order_acquire), options.backup_directory);
         EnsureBackupDirectory(target / "tables");
         hook(BackupTestHook::Point::kAfterTargetGuard);
-        Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_TARGET_GUARD_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_TARGET_GUARD_ONCE");
     }
     const auto source_id = [&] {
         if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
@@ -113,9 +112,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     // Arm cleanup only after this invocation successfully creates the directory.
     StagingCleanup staging{stage_path};
     SyncDirectoryPath(stage_parent);
-    Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_CREATE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_CREATE_ONCE");
     WriteBackupStagingOwner(staging.path, source_id);
-    Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_OWNER_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_OWNER_ONCE");
     const auto capture = stream ? staging.path / "capture" : staging.path;
     std::vector<PinnedFile> files;
     BackupRecord record;
@@ -173,8 +172,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             tables = inventory();
         }
         // Record the last published archive seal before sampling table revisions.
+        bool time_certified_anchor = false;
         if (!stream && archiver_) {
-            const auto seal = archiver_->BackupSeal();
+            const auto seal = archiver_->BackupSeal(&time_certified_anchor);
             if (seal != 0U) record.archive_anchor = BackupRecord::ArchiveAnchor{archiver_->ChainId(), seal};
         }
         const auto current = ReadDataDirManifest(config_.data_dir);
@@ -217,7 +217,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         }
         // Freeze the root manifest while feature admission is still held.
         // The table pins preserve the stores while their own files are linked.
-        const auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir));
+        const auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize);
         if (cut_admission.owns_lock()) cut_admission.unlock();
         else feature_metadata.unlock();
         for (auto& entry : tables) {
@@ -241,7 +241,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                     options.cancelled, std::ref(waiting));
                 CheckCancelled(options.cancelled);
             }
-            Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_CUT_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_CUT_ONCE");
             require_healthy();
             // Snapshot resident large names first: an eviction may move a
             // batched-only chunk to disk and retire its registry entry. Its
@@ -340,14 +340,14 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 }
             }
             hook(BackupTestHook::Point::kAfterFlush, table->name(), cut);
-            Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_FLUSH_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_FLUSH_ONCE");
             require_healthy();
-            save(table_root / "table.manifest", LoadFile(StoreManifestPath(store.data_dir_)));
+            save(table_root / "table.manifest", LoadFile(StoreManifestPath(store.data_dir_), kStoreManifestMaxSize));
             const auto ceiling = store.version_clock_ceiling_.load(std::memory_order_acquire);
             if (ceiling <= cut) throw std::runtime_error("backup clock does not exceed its revision cut");
             save(table_root / "chunkdb.version", SerializeVersionClockRecord(ceiling));
             save(table_root / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(2U));
-            const auto initialized = LoadFile(store.data_dir_ / ".chunkdb.initialized");
+            const auto initialized = LoadFile(store.data_dir_ / ".chunkdb.initialized", kInitializedMarkerRecordSize);
             if (!IsValidInitializedStoreMarker(initialized)) throw std::runtime_error("backup initialized marker is damaged");
             save(table_root / ".chunkdb.initialized", initialized);
             if (auto slots = ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims())) {
@@ -356,8 +356,11 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 save(table_root / kFeedSlotsFileName, SerializeFeedSlotRecords(*slots));
             }
             record.tables.push_back({table->name(), store.store_id_, cut});
+            if (time_certified_anchor)
+                record.archive_anchor->captured_through_ms = std::max(record.archive_anchor->captured_through_ms,
+                    store.last_commit_time_ms_.load(std::memory_order_acquire));
             hook(BackupTestHook::Point::kAfterPin, table->name(), cut);
-            Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_PIN_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_PIN_ONCE");
         }
         migration_health_->Check();
         save("chunkdb.manifest", catalog_manifest);
@@ -368,11 +371,15 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         }
         (void)ReadMigrationRecords(config_.data_dir);
         if (std::filesystem::exists(config_.data_dir / kMigrationsFileName))
-            save(std::string(kMigrationsFileName), LoadFile(config_.data_dir / kMigrationsFileName));
+            save(std::string(kMigrationsFileName), LoadFile(config_.data_dir / kMigrationsFileName, kMaxMigrationRecordsBytes));
         if (const auto users = ReadUsersFile(config_.data_dir)) save(kUsersFileName, EncodeUsers(*users));
+        if (time_certified_anchor)
+            record.archive_anchor->captured_through_ms = std::max({record.archive_anchor->captured_through_ms,
+                record.archive_anchor->seal, record.created_at_ms, UnixMillisNow(),
+                archive_time_floor_ms_.load(std::memory_order_acquire)});
     }
     hook(BackupTestHook::Point::kBeforeCopy);
-    Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_COPY_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_COPY_ONCE");
     const auto copy_target = stream ? staging.path / "copy" : target;
     if (stream) EnsureBackupDirectory(copy_target / "tables");
     std::map<std::string, std::unique_ptr<RetainedBackupIndex>> retained_indexes;
@@ -421,7 +428,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             return ParseChunkFilePath(file.relative.lexically_relative(std::filesystem::path("tables") / table_name),
                        retained_indexes.at(table_name)->geometry, &coord) && damaged.contains({table_name, coord});
         });
-        Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_SKIP_DAMAGED_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_SKIP_DAMAGED_ONCE");
     }
     for (auto& file : files) {
         CheckCancelled(options.cancelled);
@@ -480,7 +487,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             options.cancelled, backup_hook_.load(std::memory_order_acquire)));
     }
     hook(BackupTestHook::Point::kAfterCopy);
-    Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_COPY_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_COPY_ONCE");
     if (!stream) {
         RemoveBackupStaging(staging.path);
         staging.path.clear();

@@ -46,6 +46,7 @@ Unknown options are lexically parsed, accepted and reported as not applied; they
 Parameters in WITH follow the same framing rules as all other parameters, independently of SCRAM's authentication parameter.
 Before authentication HELLO carries at most 12 parameters, enough for `$1` of USER, every known option and eight unknown ones; more receive `PROTOCOL` and close without their frames being read.
 Unset session options use server defaults where applicable.
+An explicit TAG on a standalone write or BEGIN overrides `default_tag`, including an empty tag. Inside a transaction, a statement tag must match the tag chosen by BEGIN.
 
 | Limit key | Value and ownership |
 | --- | --- |
@@ -59,7 +60,8 @@ Unset session options use server defaults where applicable.
 | `max_message_bytes` | 16384 bytes per published message. |
 
 HELLO advertises the names listed in the [protocol reference](../PROTOCOL.md#transport-and-greeting). The expression grammar and CHUNKS coalescing are implemented and have no `expressions` or `feed_coalescing` capability names.
-The server reports the effective statement timeout in `options`. A requested `default_tag` remains in `not_applied` with `reason=implementation_pending`.
+The connection model reports the effective statement timeout in `options`. A supplied default tag appears in `options` if `write_tags` is enabled in the directory at HELLO. Before activation it appears in `not_applied` with `reason=feature_disabled`.
+The current write path stores tags in [WAL frame metadata](../STORAGE_FORMAT.md#frames-and-records).
 
 ## Grammar-independent framing (A3)
 
@@ -171,7 +173,7 @@ Catalog events are extensible maps with `kind`, `action`, `name`, `table`, and `
 WATCH CATALOG emits this envelope; [the feed reference](../reference/FEED.md#watch-catalog) defines each event's data map and authorization.
 `txn` is a nullable unsigned u64 directory counter, encoded as an integer or big number under the boundary rule above.
 It has the same type in change, chunks, catalog, repeated-ID and SHOW COMMIT replies.
-Current change pushes send `tag=null`, `txn=null`, and `chunk_changes=[]`; later owners fill these fields without moving them.
+Change and chunks pushes send the commit's bulk-byte tag or null in `tag`. Current pushes use null in `txn`.
 Task 53's repeated-ID reply is `{repeated:true,txn,versions}`, and SHOW COMMIT is `{txn,versions,durable}` or null: canonical D5 includes txn.
 
 ## Progress and durable consumer ownership (A8)
@@ -313,10 +315,8 @@ Rollback to a build lacking an enabled incompatibility feature requires an expli
 
 ## Session and lineage handoffs
 
-1. **A2 applied keys.** Session negotiation applies client_name and statement_timeout_ms and reports default_tag in `not_applied` with `reason=implementation_pending`.
-   Timeout cancellation activates `statement_timeout_ms`; durable commit groups activate `default_tag`.
-   Each activation moves the key into `options` and adds its capability to `features`, preserving the HELLO reply shape.
-   A retained value never appears as applied before real semantics exist; activation does not require another handshake.
+1. **A2 applied keys.** Session negotiation reports client_name when given, the effective statement_timeout_ms and any active default_tag in `options`.
+   HELLO lists `statement_timeout` and `write_tags` in `features`. A table must enable the `write_tags` storage feature before it accepts a tagged write.
 2. **A9 continuation.** A parent position at/below the fork continues only when its required replay prefix survives, or it is exactly at the fork.
    Otherwise the consumer receives the lineage-bearing resync and rebuilds; a compatible ancestor does not justify skipping missing changes.
    Backups retain the state cut without catch-up history.
