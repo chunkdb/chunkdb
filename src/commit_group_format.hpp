@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/types.hpp"
@@ -115,13 +116,14 @@ struct CommitRecordHeader {
 using CommitJournalReader = std::function<void(std::uint64_t offset, std::span<std::uint8_t> bytes)>;
 
 struct CommitDecisionExtent {
-    std::uint64_t measured_payload_end = kCommitRecordHeaderBytes;
+    // Record-relative half-open range of available binary tag bytes.
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> tag{};
     std::optional<std::uint64_t> checked_record_end{};
 };
 
 // The caller supplies an admitted header with a missing or failed trailer.
-// Field extents delimit payload bytes for a search for complete later records.
 // Only the original final checksum establishes a corrected record boundary.
+// A bounded binary tag can contain a nested candidate even without a trailer.
 [[nodiscard]] CommitDecisionExtent RecoverCommitDecisionExtent(
     std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read);
 
@@ -191,6 +193,7 @@ struct CommitIdInventoryHeader {
     std::span<const std::uint8_t> bytes, const CommitGroupId& expected_directory);
 // Reuse the decision member encoding in the private recovery catalogue. Its
 // enclosing scratch record supplies the checksum and the group context.
+void ValidateCommitGroupMember(const CommitGroupMember& member);
 [[nodiscard]] std::array<std::uint8_t, kCommitGroupMemberBytes> EncodeCommitGroupMember(
     const CommitGroupMember& member, std::uint64_t ordinal);
 [[nodiscard]] CommitGroupMember DecodeCommitGroupMember(

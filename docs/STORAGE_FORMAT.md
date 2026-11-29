@@ -475,8 +475,8 @@ Other invalid headers are damage; interrupted creation contributes no frames and
 A trailing incomplete or bad-checksum frame can be discarded if it has the shape of an interrupted append.
 Ordinary replay treats an incomplete TLV header at the end as a crash tail. Binary TLV values can themselves contain checksum-valid frame headers.
 For an incomplete TLV header, group discovery can establish a separate boundary from a complete TLV prefix and the original header CRC under the corrected length, followed by a checked header at the resulting frame end. This check uses the earlier header's extent even if its body CRC fails.
-If that check cannot establish a boundary, a later frame with a complete extent and both CRCs makes the suffix ambiguous and discovery refuses it. A complete candidate wholly enclosed by a structurally delimited MESSAGE payload is part of that payload, including when the enclosing header CRC is torn.
-With a checked header and an incomplete body or failed body CRC, the WAL record extents and original body CRC can establish a different frame end. If that check fails, discovery searches for a complete checked frame after the delimited records, and also checks for later headers when the declared extent fits in the file.
+If that check cannot establish a boundary, a later frame with a complete extent and both CRCs makes the suffix ambiguous and discovery refuses it. A candidate wholly enclosed by the available portion of a structurally delimited MESSAGE payload is part of that payload.
+With a checked header and an incomplete body or failed body CRC, the WAL record extents and original body CRC can establish a different frame end. If that check fails, discovery searches the disputed body for complete checked frames and checks for later headers beyond the declared extent if it fits. It excludes candidates wholly enclosed by the available portion of a VAR_PUT value when the record length and inline value length agree and fit the checked body.
 A checksum-valid malformed frame or evidence of later framing is damage and is not repaired.
 Accepted frames are atomic even when their bodies are large; a discarded frame contributes no records.
 
@@ -545,7 +545,8 @@ A final CRC32 covers the header and all entries; entry count and total length ar
 Replacement fields are nonzero only for a pending compaction decision.
 
 Each listed `L_<coordinates>/chunkdb.index` starts with `CKIX`, format tag `1:u16`, dimensions `u8`, zero `u8`, table identity, active large coordinates, and CRC32.
-Records contain total length `u32`, kind `u8` (1 live, 2 deleted, 3 forget), three zero bytes, active chunk coordinates, producing revision `u64`, time `u64`, schema revision `u64`, and CRC32.
+Records contain total length `u32`, kind `u8` (1 live, 2 deleted, 3 forget), a three-byte little-endian count field, active chunk coordinates, producing revision `u64`, time `u64`, schema revision `u64`, and CRC32.
+The version 1 record has a zero count field. A version 2 live record stores `2` in bits 21–23 and the present-block count in bits 0–20, bounded by the table's blocks per chunk. Deleted and forget records retain their version 1 encoding and imply zero present blocks.
 The inventory's committed boundary must cover a complete valid header and whole records; a shorter log or any invalid record inside that boundary is damage.
 Only unpublished bytes beyond an admitted boundary may be removed during recovery.
 Live hints do not fabricate data or suppress newer committed images or WAL frames.
@@ -621,7 +622,7 @@ An existing root, or one that arrives during that publication, is admitted only 
 Each temporary is synced before its no-replace publication, the published name is reopened and checked against the temporary's native object and exact bytes, and the file and then its directory are synced; a name is durable only after that directory sync.
 Every byte at or below an inventory's certified cut must match its digest and last record; any failure there is damage.
 Above the cut, a failed header checksum triggers a search for later checksum-valid record framing starting one byte after the candidate.
-After a failed final checksum or a declaration past EOF, discovery checks whether the decision payload fields and final checksum establish a shorter extent. If the checksum fails to establish that boundary, discovery also searches for a complete record with both checksums beyond the delimited payload fields, even when the declared end is at or past EOF.
+After a failed final checksum or a declaration past EOF, discovery checks whether the decision payload fields and final checksum establish a shorter extent. If the checksum fails to establish that boundary, discovery searches the disputed payload for complete records with both checksums, even when the declared end is at or past EOF. It excludes candidates wholly enclosed by the available bytes of a bounded binary tag within the checked envelope.
 A failure with evidence of later framing is damage.
 A checksum-valid record with an invalid structure, a seal record, conflicting decisions and a receipt without its matching decision are damage.
 No path truncates a journal tail in this build.

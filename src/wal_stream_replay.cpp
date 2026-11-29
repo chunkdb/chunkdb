@@ -62,15 +62,13 @@ class StreamSource final : public wal_detail::GroupReplaySource {
     }
 
     bool HasLaterFrameHeader(std::size_t cursor) override { return HasLaterFrame(cursor, false); }
-    bool HasLaterCompleteFrame(std::size_t cursor,
-        std::optional<std::pair<std::size_t, std::size_t>> payload) override {
+    bool HasLaterCompleteFrame(std::size_t cursor, const PayloadContains& contains) override {
         constexpr auto minimum = kWalFrameFixedHeaderSize + kWalFrameHeaderCrcSize + kWalFrameTrailerSize;
-        return size_ - cursor > minimum && HasLaterFrame(cursor, true, payload);
+        return size_ - cursor > minimum && HasLaterFrame(cursor, true, contains);
     }
 
   private:
-    bool HasLaterFrame(std::size_t cursor, bool require_body,
-        std::optional<std::pair<std::size_t, std::size_t>> payload = {}) {
+    bool HasLaterFrame(std::size_t cursor, bool require_body, const PayloadContains& contains = {}) {
         std::vector<std::uint8_t> block(kScanBytes + kWalFrameMagicSize - 1U);
         std::vector<std::uint8_t> candidate;
         for (auto position = cursor + 1U; position < size_;) {
@@ -93,8 +91,8 @@ class StreamSource final : public wal_detail::GroupReplaySource {
                 if (!require_body) return true;
                 const auto body_size = ReadLe32(candidate, 28U);
                 const auto total = static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
-                if (payload && at >= payload->first && at < payload->second && total <= payload->second - at)
-                    continue;
+                if (total > size_ - at || total > kMaxWalFrameBytes) continue;
+                if (contains && contains(at, static_cast<std::size_t>(total))) continue;
                 if (HasCheckedBody(at, header_size, body_size)) return true;
             }
             position += step;
@@ -103,8 +101,6 @@ class StreamSource final : public wal_detail::GroupReplaySource {
     }
 
     bool HasCheckedBody(std::size_t at, std::size_t header_size, std::uint32_t body_size) {
-        const auto total = static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
-        if (total > size_ - at || total > kMaxWalFrameBytes) return false;
         const auto body_start = at + header_size;
         std::array<std::uint8_t, kScanBytes> block;
         std::uint32_t crc = 0U;

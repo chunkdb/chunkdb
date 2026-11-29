@@ -211,6 +211,24 @@ void TailShapes() {
         swallowed.bytes[swallowed.ends[2] - 1U] ^= 0x01U;
         reject_swallowed();
     }
+    // Even a plausible request descriptor cannot move the search past C.
+    auto requesting = ParseCommitGroupDecision(b, kDirectory);
+    requesting.txn = 1U;
+    requesting.request = CommitRequestBinding{.user = "principal", .id = {1U}};
+    for (const bool has_request : {false, true}) {
+        auto swallowed = base;
+        swallowed.Add(has_request ? SerializeCommitGroupDecision(requesting) : b).Add(c);
+        const auto declared = swallowed.bytes.size() - cut + 1U;
+        Put(swallowed.bytes, cut + 8U, declared, 8U);
+        Put(swallowed.bytes, cut + 48U, declared - 68U, 8U);
+        Put(swallowed.bytes, cut + 60U, Crc32(swallowed.bytes.data() + cut, 60U), 4U);
+        constexpr std::size_t payload_prefix = kCommitRecordHeaderBytes + 88U;
+        const auto id_bytes = has_request ? 1U : 0U;
+        Put(swallowed.bytes, cut + kCommitRecordHeaderBytes + 40U,
+            swallowed.bytes.size() - cut - payload_prefix - id_bytes, 4U);
+        RejectWith("framing continues at offset " + std::to_string(swallowed.ends[2]),
+            [&] { (void)Scan(swallowed.bytes, inventory); });
+    }
     // A zeroed seal header leaves its nested decision header valid, so the scan
     // reports later framing; no build writes seals into a live journal.
     auto seal = base; seal.Add(Seal(b)); std::fill_n(seal.bytes.begin() + static_cast<std::ptrdiff_t>(cut), 64U, 0U);
@@ -226,6 +244,15 @@ void TailShapes() {
     embedded_torn.bytes.pop_back();
     tail(embedded_torn.bytes, cut);
     embedded_crc.bytes.back() ^= 0x01U; tail(embedded_crc.bytes, cut);
+    auto tag = header;
+    tag.push_back(0xA5U);
+    auto torn_tag = base;
+    torn_tag.Add(Decision(kB, 1U, tag));
+    torn_tag.bytes.resize(torn_tag.bytes.size() - 5U);  // Lose one value byte and the trailer.
+    tail(torn_tag.bytes, cut);
+    const auto separate = torn_tag.bytes.size();
+    torn_tag.Add(c);
+    RejectWith("framing continues at offset " + std::to_string(separate), [&] { (void)Scan(torn_tag.bytes, inventory); });
     // A seal is refused wherever its header is valid, even when its body is torn.
     auto whole_seal = base; whole_seal.Add(Seal(b));
     RejectWith("seal records are not admitted", [&] { (void)Scan(whole_seal.bytes, inventory); });

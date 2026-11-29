@@ -122,7 +122,7 @@ The pure API accepts already measured prefix facts so a filesystem caller need n
 The journal scanner streams one journal generation through a reader, applies the [tail rule](COMMIT_GROUPS.md#recovery-and-checkpoints) above the cut and proves each requested cursor at a complete record boundary within the cut.
 Its recovery visitor receives decoded decisions and matching receipts from both sides of the cut, with exact record extents, raw digests and journal-byte certification. The caller keeps these facts private until the scan and its enclosing observation succeed.
 When the declared decision's final checksum fails or its extent runs past EOF, the scanner can infer a shorter extent from the payload counts and lengths. It restores the extent fields and header checksum for the final checksum comparison, then starts the search for later framing at the independently checked boundary if one is found.
-If the original final checksum cannot confirm that boundary, the scanner looks for a complete record with both checksums beyond the delimited payload fields. That search can find a later record even if the earlier declared extent reaches EOF.
+If the original final checksum cannot confirm that boundary, the scanner searches the disputed payload for complete records with both checksums. It excludes candidates wholly contained within the available portion of a bounded binary tag. Unchecked principal, member and result lengths cannot move the start of that search.
 
 ## Retained-ID inventory
 

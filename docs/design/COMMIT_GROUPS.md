@@ -92,7 +92,7 @@ If such a suffix contains a later group's member, the recovery plan includes tha
 Rollback never guesses or silently replaces an invalid preceding prefix.
 A checked synced decision or durability receipt with a missing required member is damage rather than an undecided crash tail.
 Above the certified cut, a failed append with evidence of later framing is damage. After a failed header checksum, the search for a later header starts at the next byte.
-After a failed final checksum or a checked declaration past EOF, a decision's payload fields and final checksum can independently establish a shorter extent. The search starts at that boundary when established. Otherwise it looks for a complete checked record beyond the delimited payload fields and checks for later headers from the declared end if it fits. With an unchecked outer header, a nested checksum-valid header can still cause refusal.
+After a failed final checksum or a checked declaration past EOF, a decision's payload fields and final checksum can independently establish a shorter extent. The search starts at that boundary when established. Otherwise it looks for complete checked records in the disputed payload, excluding only candidates wholly enclosed by a bounded binary tag. It also checks for later headers from the declared end if it fits. With an unchecked outer header, a nested checksum-valid header can still cause refusal.
 A checksum-valid record with an invalid identity or structure, any failure at or below the cut, a shortened certified prefix and conflicting decisions refuse recovery without repair.
 The journal scanner in this build also refuses any seal record and any receipt without an earlier matching decision; seal placement is not decided yet.
 

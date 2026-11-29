@@ -1499,7 +1499,7 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
         Damage("certified pre-group WAL prefix exceeds the pre-group boundary");
     if (member.certified_prefix.bytes > std::numeric_limits<std::uint64_t>::max() / 8U)
         Damage("certified pre-group WAL prefix exceeds SHA-256 message limit");
-    (void)EncodeCommitGroupMember(member, 0U);
+    ValidateCommitGroupMember(member);
 
     RequireNoPendingMetadata();
     if (scope.role == CommitOwnerRole::kStandalone) {

@@ -746,6 +746,12 @@ void RecoveryEmptyAnchors() {
     const auto verify = [&](const CommitGroupMember& member) { return owner.VerifyRecoveryNativeProofs("alpha", member); };
     RejectWith("missing rollback coordinate inventory", [&] { (void)verify(files.unwritten); });
     Save(files.inventory_path, files.Inventory());
+    auto invalid_member = files.unwritten;
+    invalid_member.rollback_base.revision = 2U;
+    RejectWith("never-written rollback base has state", [&] { (void)verify(invalid_member); });
+    invalid_member.rollback_base.kind = static_cast<CommitRollbackBaseKind>(0xFFU);
+    invalid_member.rollback_base.schema_version = 1U;
+    RejectWith("rollback base identity", [&] { (void)verify(invalid_member); });
     const auto unwritten = verify(files.unwritten);
     assert(unwritten.rollback_anchor == CommitRollbackBase{} && !unwritten.wal_prefix);
     assert(!std::filesystem::exists(files.log_path.parent_path()));
@@ -774,6 +780,28 @@ void RecoveryEmptyAnchors() {
     Save(files.log_path, files.log);
     const auto retained = verify(files.retained);
     assert(retained.rollback_anchor == files.retained.rollback_base && !retained.wal_prefix);
+    {
+        // A v2 live count in the same committed shard is checked by the point
+        // proof and still goes to the full reader's accounting callback.
+        auto mixed = files.log;
+        const ChunkIndexRecord counted{.kind = ChunkIndexKind::kLive, .coord = kRecoveryCoords[1U],
+            .revision = 3U, .commit_time_ms = 21U, .schema_version = 1U, .present_blocks = 1U};
+        const auto raw = SerializeChunkIndexRecord(counted, files.geometry, files.large);
+        mixed.insert(mixed.end(), raw.begin(), raw.end());
+        Save(files.log_path, mixed);
+        Save(files.inventory_path, files.Inventory(mixed.size()));
+        assert(verify(files.retained).rollback_anchor == files.retained.rollback_base);
+        std::istringstream input(std::string(mixed.begin(), mixed.end()));
+        unsigned visits = 0U;
+        const auto checked = ReadChunkIndexLog(input, mixed.size(), files.geometry, kRecoveryEpoch, files.large, mixed.size(),
+            [&](const ChunkIndexRecord& record) {
+                assert(record.coord == counted.coord && record.revision == counted.revision && record.present_blocks == 1U);
+                ++visits;
+            });
+        assert(checked.empty_boundaries.at(files.deletion.coord).revision == files.deletion.revision && visits == 1U);
+        Save(files.log_path, files.log);
+        Save(files.inventory_path, selected);
+    }
     RejectWith("conflicts with a committed empty boundary", [&] { (void)verify(files.unwritten); });
     for (auto field : {&CommitRollbackBase::revision, &CommitRollbackBase::commit_time_ms, &CommitRollbackBase::schema_version}) {
         auto wrong = files.retained;

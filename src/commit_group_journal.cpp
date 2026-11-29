@@ -49,10 +49,13 @@ std::vector<std::uint8_t> ReadRecord(const CommitJournalReader& read, std::uint6
     return record;
 }
 bool CheckedRecordAt(const CommitJournalReader& read, std::span<const std::uint8_t> header,
-    std::uint64_t at, std::uint64_t available) {
+    std::uint64_t at, std::uint64_t available, std::uint64_t invalid,
+    const std::optional<std::pair<std::uint64_t, std::uint64_t>>& tag) {
     const auto bytes = group_scratch::Load<std::uint64_t>(header, 8U);
     if (bytes < kHeader + 4U || bytes > available || bytes > kMaxCommitSealBytes ||
         group_scratch::Load<std::uint64_t>(header, 48U) != bytes - kHeader - 4U) return false;
+    const auto relative = at - invalid;
+    if (tag && relative >= tag->first && relative < tag->second && bytes <= tag->second - relative) return false;
     auto crc = Crc32(header.data(), header.size());
     std::array<std::uint8_t, kSearchWindow> block;
     const auto payload_end = bytes - 4U;
@@ -70,7 +73,8 @@ bool CheckedRecordAt(const CommitJournalReader& read, std::span<const std::uint8
 // From a checked boundary, a checked header suffices. In an ambiguous
 // region require the candidate's complete extent and both checksums.
 void RequireNoLaterFraming(const CommitJournalReader& read, std::uint64_t invalid, std::uint64_t from,
-    std::uint64_t end, bool require_complete = false) {
+    std::uint64_t end, bool require_complete = false,
+    const std::optional<std::pair<std::uint64_t, std::uint64_t>>& tag = {}) {
     std::vector<std::uint8_t> window;
     for (std::uint64_t at = from; at < end && end - at >= kHeader;) {
         const auto amount = static_cast<std::size_t>(std::min<std::uint64_t>(kSearchWindow, end - at));
@@ -78,7 +82,7 @@ void RequireNoLaterFraming(const CommitJournalReader& read, std::uint64_t invali
         read(at, window);
         for (std::size_t i = 0U; i + kHeader <= amount; ++i) {
             const auto header = std::span(window).subspan(i, kHeader);
-            if (FramedHeader(header) && (!require_complete || CheckedRecordAt(read, header, at + i, end - at - i)))
+            if (FramedHeader(header) && (!require_complete || CheckedRecordAt(read, header, at + i, end - at - i, invalid, tag)))
                 Fail("framing continues at offset " + At(at + i) + " after an invalid record at offset " + At(invalid));
         }
         if (amount == end - at) break;
@@ -244,8 +248,10 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
                     [&](std::uint64_t at, std::span<std::uint8_t> bytes) { read(offset + at, bytes); });
                 if (extent.checked_record_end) {
                     next = std::min(next, offset + *extent.checked_record_end);
-                } else if (offset + extent.measured_payload_end < next) {
-                    RequireNoLaterFraming(read, offset, offset + extent.measured_payload_end, measured, true);
+                } else {
+                    // An unchecked inner length can cover later records. Search
+                    // the disputed range, excluding only bounded binary tags.
+                    RequireNoLaterFraming(read, offset, offset + kHeader, measured, true, extent.tag);
                 }
             }
             RequireNoLaterFraming(read, offset, next, measured);

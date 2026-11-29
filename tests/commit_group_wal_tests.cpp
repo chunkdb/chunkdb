@@ -67,6 +67,16 @@ void RefreshFrameBodyCrc(Bytes& frame) {
     WriteLe32(frame, Crc32(frame.data() + at, frame.size() - at));
 }
 
+void PutFrameU32(Bytes& frame, std::size_t at, std::uint32_t value) {
+    for (unsigned i = 0U; i < 4U; ++i) frame[at + i] = static_cast<std::uint8_t>(value >> (i * 8U));
+}
+
+void SetFrameBodyBytes(Bytes& frame, std::uint32_t size) {
+    PutFrameU32(frame, 28U, size);
+    const auto crc_at = FrameBodyOffset(frame) - kWalFrameHeaderCrcSize;
+    PutFrameU32(frame, crc_at, Crc32(frame.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize));
+}
+
 template <typename F>
 void RejectWith(std::string_view reason, F&& action) {
     bool refused = false;
@@ -212,12 +222,7 @@ void CutsAndDamage() {
     // EOF. Neither declaration can hide the complete following frame.
     const auto reject_overlap = [&](std::uint32_t extension, std::string_view reason) {
         auto overlap = Frame(3U);
-        const auto body_size = ReadLe32(overlap, 28U) + extension;
-        for (unsigned i = 0U; i < 4U; ++i) overlap[28U + i] = static_cast<std::uint8_t>(body_size >> (i * 8U));
-        const auto crc_at = FrameBodyOffset(overlap) - kWalFrameHeaderCrcSize;
-        const auto crc = Crc32(overlap.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize);
-        for (unsigned i = 0U; i < kWalFrameHeaderCrcSize; ++i)
-            overlap[crc_at + i] = static_cast<std::uint8_t>(crc >> (i * 8U));
+        SetFrameBodyBytes(overlap, ReadLe32(overlap, 28U) + extension);
         wal = prefix;
         Append(wal, overlap);
         Append(wal, following_group);
@@ -227,6 +232,16 @@ void CutsAndDamage() {
     };
     reject_overlap(12U, "frame_crc_mismatch");
     reject_overlap(static_cast<std::uint32_t>(following_group.size()) + 1U, "partial_frame_body");
+
+    auto swallowed = Frame(3U);
+    const auto body = FrameBodyOffset(swallowed);
+    const auto available = static_cast<std::uint32_t>(swallowed.size() + following_group.size() - body);
+    SetFrameBodyBytes(swallowed, available + 1U);
+    PutFrameU32(swallowed, body + 1U, available - static_cast<std::uint32_t>(kWalRecordHeaderSize));
+    wal = prefix;
+    Append(wal, swallowed);
+    Append(wal, following_group);
+    RejectWith("partial_frame_body", [&] { (void)Scan(wal, geometry); });
 
     // Neither length can establish the earlier extent. The complete later
     // GROUP frame still makes the suffix ambiguous and prevents a crash cut.
@@ -286,7 +301,9 @@ void DamagedBodyContainingFrame() {
 
     Bytes outer;
     WalFrameBuilder writer(&outer, 2U);
-    writer.AppendVarPut({2U, 0U}, following);
+    auto value = following;
+    value.push_back(0xA5U);
+    writer.AppendVarPut({2U, 0U}, value);
     (void)writer.Finish(2U, 20U);
     auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
     const auto cut = wal.size();
@@ -299,6 +316,12 @@ void DamagedBodyContainingFrame() {
     assert(tail.frames.empty() && tail.scan.end == CommitGroupWalEnd::kCrashTail && tail.scan.complete_bytes == cut);
 
     wal.resize(next);
+    Append(wal, following);
+    RejectWith("frame_crc_mismatch", [&] { (void)Scan(wal, geometry); });
+
+    wal.resize(next - kWalFrameTrailerSize - 1U);  // Cut inside VAR_PUT after the embedded frame.
+    const auto partial = Scan(wal, geometry);
+    assert(partial.frames.empty() && partial.scan.end == CommitGroupWalEnd::kCrashTail && partial.scan.complete_bytes == cut);
     Append(wal, following);
     RejectWith("frame_crc_mismatch", [&] { (void)Scan(wal, geometry); });
 }
@@ -337,15 +360,14 @@ void TornPublishContainingFrame() {
     auto prefix = BuildWalHeader(kCoord, kTable, features);
     Append(prefix, Frame(1U));
     const auto cut = prefix.size();
-    const auto interrupted = [&](std::span<const std::uint8_t> payload) {
+    const auto interrupted = [&](std::span<const std::uint8_t> payload, std::size_t missing_value_bytes = 0U) {
         const FeedMessage message{.channel = "updates", .payload = std::string(payload.begin(), payload.end())};
         Bytes outer;
         WalFrameBuilder writer(&outer, 1U, {}, {}, false, &message);
         const std::uint8_t value = 8U;
         writer.AppendSpan(0U, &value, 1U);
         (void)writer.Finish(2U, 20U);
-        // Keep the whole MESSAGE and discard the outer header CRC and body.
-        outer.resize(FrameBodyOffset(outer) - kWalFrameHeaderCrcSize);
+        outer.resize(FrameBodyOffset(outer) - kWalFrameHeaderCrcSize - missing_value_bytes);
         auto wal = prefix;
         Append(wal, outer);
         return wal;
@@ -364,6 +386,13 @@ void TornPublishContainingFrame() {
     auto separate = wal;
     Append(separate, embedded);
     RejectWith("frame_header_crc_mismatch", [&] { (void)Scan(separate, geometry, features); });
+    auto value = embedded;
+    value.push_back(0xA5U);
+    auto torn = interrupted(value, 1U);
+    const auto partial = Scan(torn, geometry, features);
+    assert(partial.frames.empty() && partial.scan.end == CommitGroupWalEnd::kCrashTail && partial.scan.complete_bytes == cut);
+    Append(torn, embedded);
+    RejectWith("frame_header_crc_mismatch", [&] { (void)Scan(torn, geometry, features); });
     for (const bool stream : {false, true}) {
         ChunkState state;
         state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);

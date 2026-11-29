@@ -106,9 +106,9 @@ struct VarRecordOrder {
 };
 
 [[nodiscard]] bool ValidMessageValue(const std::vector<std::uint8_t>& wal, std::size_t at, std::size_t size) {
-    if (size == 0U) return false;
+    if (size == 0U || at == wal.size()) return false;
     const std::size_t channel = wal[at];
-    return channel != 0U && channel <= size - 1U && size - 1U - channel <= kMaxFeedMessageBytes &&
+    return channel != 0U && channel <= size - 1U && channel < wal.size() - at && size - 1U - channel <= kMaxFeedMessageBytes &&
         IsValidFeedChannel(std::string_view(reinterpret_cast<const char*>(wal.data() + at + 1U), channel));
 }
 
@@ -496,7 +496,8 @@ template <bool KeepReplay = true>
     return false;
 }
 
-// A complete, structurally delimited MESSAGE can precede a torn header CRC.
+// The TLV and its enclosing header delimit the available MESSAGE payload,
+// including when some of the payload or header CRC is missing.
 // Only a candidate fully contained in its binary payload is excluded.
 [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> DelimitedMessagePayload(
     const wal_detail::FrameWindow& window, std::size_t file_offset) {
@@ -504,18 +505,19 @@ template <bool KeepReplay = true>
     const auto start = window.offset;
     if (wal.size() - start < kWalFrameFixedHeaderSize || ReadLe16(wal, start + 20U) != 0U) return {};
     const auto tlv_end = start + kWalFrameFixedHeaderSize + ReadLe16(wal, start + 22U);
-    if (tlv_end > wal.size()) return {};
+    const auto available = std::min(tlv_end, wal.size());
     std::optional<std::pair<std::size_t, std::size_t>> payload;
-    for (auto at = start + kWalFrameFixedHeaderSize; at < tlv_end;) {
-        if (tlv_end - at < kWalTlvHeaderSize) return {};
+    for (auto at = start + kWalFrameFixedHeaderSize; available - at >= kWalTlvHeaderSize;) {
         const auto body = at + kWalTlvHeaderSize;
         const auto length = ReadLe16(wal, at + 2U);
         if (length > tlv_end - body) return {};
         if (ReadLe16(wal, at) == kWalTlvMessage) {
             if (payload || !ValidMessageValue(wal, body, length)) return {};
-            payload.emplace(file_offset + (body - start) + 1U + wal[body], file_offset + (body - start) + length);
+            payload.emplace(file_offset + (body - start) + 1U + wal[body],
+                file_offset + (std::min(body + length, available) - start));
         }
         at = body + length;
+        if (at >= available) break;
     }
     return payload;
 }
@@ -535,17 +537,36 @@ template <bool KeepReplay = true>
         if (size > wal.size() - value) break;
         end = value + size;
     }
-    const auto payload_end = offset + (end - start);
     if (count != 0U && records == count && wal.size() - end >= kWalFrameTrailerSize &&
         Crc32(wal.data() + body, end - body) == ReadLe32(wal, end)) {
         // The original body CRC establishes this boundary independently of
         // the declared body length, which can point inside the later frame.
-        return source.HasLaterFrameHeader(payload_end + kWalFrameTrailerSize - 1U);
+        return source.HasLaterFrameHeader(offset + (end - start) + kWalFrameTrailerSize - 1U);
     }
-    // The record extents bound the payloads already traversed. In the
-    // remaining ambiguous region require a complete, independently checked frame.
+    // Unchecked record lengths cannot advance the search start. Only exempt
+    // VAR_PUT values whose separate value length agrees with the record length
+    // and fits the checked body. The search visits candidates in byte order.
+    const auto body_end = start + declared_bytes - kWalFrameTrailerSize;
+    const auto available = std::min(body_end, wal.size());
+    const auto contains = [&, at = body, i = 0U](std::size_t candidate, std::size_t bytes) mutable {
+        const auto position = start + (candidate - offset);
+        for (; i < count && available - at >= kWalRecordHeaderSize; ++i) {
+            const auto value = at + kWalRecordHeaderSize;
+            const auto extent = ReadLe32(wal, at + 1U);
+            if (extent > body_end - value || position < value) break;
+            const auto next = value + extent;
+            if (position < next) {
+                return wal[at] == kWalRecordVarPut && extent >= kVarEntryHeaderBytes &&
+                    available - value >= kVarEntryHeaderBytes && extent - kVarEntryHeaderBytes == ReadLe32(wal, value + 8U) &&
+                    position >= value + kVarEntryHeaderBytes && position < available && bytes <= std::min(next, available) - position;
+            }
+            if (next >= available) break;
+            at = next;
+        }
+        return false;
+    };
     return (declared_bytes < source.Size() - offset && source.HasLaterFrameHeader(offset + declared_bytes - 1U)) ||
-        source.HasLaterCompleteFrame(payload_end - 1U);
+        source.HasLaterCompleteFrame(offset + (body - start) - 1U, contains);
 }
 
 // Applies a frame's value records the way spans apply: blindly, so a WAL
@@ -846,7 +867,9 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
                     const bool later = reason == "frame_header_crc_mismatch" && !payload
                         ? source.HasLaterFrameHeader(offset)
                         : HasFrameAfterDamagedTlvLength(window.bytes, window.offset) ||
-                            source.HasLaterCompleteFrame(offset, payload);
+                            source.HasLaterCompleteFrame(offset, [&](std::size_t at, std::size_t bytes) {
+                                return payload && at >= payload->first && at < payload->second && bytes <= payload->second - at;
+                            });
                     if (!later)
                         return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
                 } else if (reaches_end || !source.HasLaterFrameHeader(offset)) {

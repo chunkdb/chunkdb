@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <utility>
 
@@ -29,8 +30,8 @@ class GroupReplaySource : public ReplaySource {
   public:
     // A complete extent with independently checked header and body CRCs.
     // A candidate wholly enclosed by a known payload is part of that payload.
-    virtual bool HasLaterCompleteFrame(std::size_t position,
-        std::optional<std::pair<std::size_t, std::size_t>> payload = {}) = 0;
+    using PayloadContains = std::function<bool(std::size_t position, std::size_t bytes)>;
+    virtual bool HasLaterCompleteFrame(std::size_t position, const PayloadContains& contains = {}) = 0;
 };
 
 WalReplayResult ReplayFromSource(ReplaySource& source, const Geometry& geometry,

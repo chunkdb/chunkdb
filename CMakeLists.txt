@@ -360,6 +360,13 @@ endif()
 if(CHUNKDB_BUILD_TESTS)
     enable_testing()
 
+    # A crash registration also supplies its executable target to the CI build.
+    function(chunkdb_add_crash_test name target)
+        add_test(NAME ${name} COMMAND ${target} ${ARGN})
+        set_tests_properties(${name} PROPERTIES LABELS "crash")
+        set_property(GLOBAL PROPERTY "CHUNKDB_CRASH_TARGET_${name}" "${target}")
+    endfunction()
+
     add_executable(chunkdb_backup_test tests/backup_tests.cpp)
     target_link_libraries(chunkdb_backup_test PRIVATE chunkdb_tools)
     add_test(NAME backup COMMAND chunkdb_backup_test)
@@ -367,8 +374,8 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_backup_crash_test tests/backup_crash_tests.cpp)
     target_link_libraries(chunkdb_backup_crash_test PRIVATE chunkdb_tools)
-    add_test(NAME backup_crash COMMAND chunkdb_backup_crash_test)
-    set_tests_properties(backup_crash PROPERTIES TIMEOUT 300 LABELS "crash")
+    chunkdb_add_crash_test(backup_crash chunkdb_backup_crash_test)
+    set_tests_properties(backup_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_backup_migrations_test tests/backup_migrations_tests.cpp)
     target_link_libraries(chunkdb_backup_migrations_test PRIVATE chunkdb_tools)
@@ -397,8 +404,8 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_restore_crash_test tests/restore_crash_tests.cpp)
     target_link_libraries(chunkdb_restore_crash_test PRIVATE chunkdb_tools)
     add_dependencies(chunkdb_restore_crash_test chunkdb_restore)
-    add_test(NAME restore_crash COMMAND chunkdb_restore_crash_test)
-    set_tests_properties(restore_crash PROPERTIES TIMEOUT 300 LABELS "crash")
+    chunkdb_add_crash_test(restore_crash chunkdb_restore_crash_test)
+    set_tests_properties(restore_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_restore_table_test tests/restore_table_tests.cpp)
     target_link_libraries(chunkdb_restore_table_test PRIVATE chunkdb_tools)
@@ -407,7 +414,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_restore_table_crash_test tests/restore_table_crash_tests.cpp)
     target_link_libraries(chunkdb_restore_table_crash_test PRIVATE chunkdb_tools)
-    add_test(NAME restore_table_crash COMMAND chunkdb_restore_table_crash_test)
+    chunkdb_add_crash_test(restore_table_crash chunkdb_restore_table_crash_test)
     set_tests_properties(restore_table_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_geometry_bit_test tests/geometry_bit_tests.cpp)
@@ -442,13 +449,12 @@ if(CHUNKDB_BUILD_TESTS)
         target_link_options(chunkdb_commit_owner_value_format_test PRIVATE -static-libstdc++ -static-libgcc)
     endif()
     # The crash children of the owner artifacts and the coordinator run in the crash label.
-    add_test(NAME commit_owner_artifact_io_crash COMMAND chunkdb_commit_owner_artifact_io_test --case crash)
-    add_test(NAME commit_group_journal_append_crash COMMAND chunkdb_commit_owner_artifact_io_test --case journal-append-crash)
-    set_tests_properties(commit_owner_artifact_io_crash commit_group_journal_append_crash PROPERTIES TIMEOUT 300)
-    add_test(NAME commit_group_coordinator_crash COMMAND chunkdb_commit_group_coordinator_test --case crash)
-    add_test(NAME commit_group_recovery_inputs_crash COMMAND chunkdb_commit_group_coordinator_test --case recovery-input-crash)
-    add_test(NAME commit_group_native_proofs_crash COMMAND chunkdb_commit_group_coordinator_test --case native-proof-crash)
-    set_tests_properties(commit_group_coordinator_crash commit_group_recovery_inputs_crash commit_group_native_proofs_crash PROPERTIES TIMEOUT 300)
+    chunkdb_add_crash_test(commit_owner_artifact_io_crash chunkdb_commit_owner_artifact_io_test --case crash)
+    set_tests_properties(commit_owner_artifact_io_crash PROPERTIES TIMEOUT 300)
+    chunkdb_add_crash_test(commit_group_coordinator_crash chunkdb_commit_group_coordinator_test --case crash)
+    set_tests_properties(commit_group_coordinator_crash PROPERTIES TIMEOUT 300)
+    chunkdb_add_crash_test(commit_group_journal_append_crash chunkdb_commit_owner_artifact_io_test --case journal-append-crash)
+    set_tests_properties(commit_group_journal_append_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_area_paging_test tests/area_paging_tests.cpp)
     target_link_libraries(chunkdb_area_paging_test PRIVATE chunkdb_core)
@@ -460,6 +466,10 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_area_scale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME area_scale COMMAND chunkdb_area_scale_test)
     set_tests_properties(area_scale PROPERTIES TIMEOUT 60 LABELS "smoke")
+
+    chunkdb_add_crash_test(commit_group_recovery_inputs_crash chunkdb_commit_group_coordinator_test --case recovery-input-crash)
+    chunkdb_add_crash_test(commit_group_native_proofs_crash chunkdb_commit_group_coordinator_test --case native-proof-crash)
+    set_tests_properties(commit_group_recovery_inputs_crash commit_group_native_proofs_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_aggregate_test tests/aggregate_tests.cpp)
     target_link_libraries(chunkdb_aggregate_test PRIVATE chunkdb_core)
@@ -486,9 +496,9 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_table_tombstones_test PRIVATE chunkdb_tools)
 
     # Crash children of the coordinate index and tombstone compaction run in the crash label.
-    add_test(NAME chunk_coordinate_index_crash COMMAND chunkdb_chunk_coordinate_index_test --crash-boundaries)
-    add_test(NAME table_tombstones_crash COMMAND chunkdb_table_tombstones_test --crash-children)
-    add_test(NAME secondary_index_crash COMMAND chunkdb_secondary_index_test --crash-boundaries)
+    chunkdb_add_crash_test(chunk_coordinate_index_crash chunkdb_chunk_coordinate_index_test --crash-boundaries)
+    chunkdb_add_crash_test(table_tombstones_crash chunkdb_table_tombstones_test --crash-children)
+    chunkdb_add_crash_test(secondary_index_crash chunkdb_secondary_index_test --crash-boundaries)
     set_tests_properties(chunk_coordinate_index_crash table_tombstones_crash secondary_index_crash PROPERTIES TIMEOUT 300)
 
     add_test(NAME cql_chunk_model_3d COMMAND chunkdb_cql_chunk_model_test --3d)
@@ -623,7 +633,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_expiry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME expiry COMMAND chunkdb_expiry_test)
     if(NOT WIN32)
-        add_test(NAME expiry_crash COMMAND chunkdb_expiry_test --crash)
+        chunkdb_add_crash_test(expiry_crash chunkdb_expiry_test --crash)
         set_tests_properties(expiry_crash PROPERTIES TIMEOUT 60)
     endif()
     set_tests_properties(expiry PROPERTIES TIMEOUT 60)
@@ -699,12 +709,12 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
-    add_test(NAME migrations_crash COMMAND chunkdb_migrations_crash_test)
+    chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
     set_tests_properties(migrations_crash PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_catalog_revision_crash_test tests/catalog_revision_crash_tests.cpp)
     target_link_libraries(chunkdb_catalog_revision_crash_test PRIVATE chunkdb_core)
-    add_test(NAME catalog_revision_crash COMMAND chunkdb_catalog_revision_crash_test)
+    chunkdb_add_crash_test(catalog_revision_crash chunkdb_catalog_revision_crash_test)
     set_tests_properties(catalog_revision_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_migrations_engine_test tests/migrations_engine_tests.cpp)
@@ -713,7 +723,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_recover_table_test tests/recover_table_tests.cpp)
     target_link_libraries(chunkdb_recover_table_test PRIVATE chunkdb_core)
-    add_test(NAME recover_table COMMAND chunkdb_recover_table_test)
+    chunkdb_add_crash_test(recover_table chunkdb_recover_table_test)
     set_tests_properties(recover_table PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_cql_engine_test tests/cql_engine_tests.cpp)
@@ -813,7 +823,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_version_clock_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_version_clock_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME version_clock COMMAND chunkdb_version_clock_test)
-    add_test(NAME version_clock_crash COMMAND chunkdb_version_clock_test --crash-boundaries)
+    chunkdb_add_crash_test(version_clock_crash chunkdb_version_clock_test --crash-boundaries)
     set_tests_properties(version_clock_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_block_selection_test tests/block_selection_tests.cpp)
@@ -1080,17 +1090,14 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_durability_crash_hardening_test tests/durability_crash_hardening_tests.cpp)
     target_link_libraries(chunkdb_durability_crash_hardening_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_durability_crash_hardening_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    add_test(NAME durability_crash_hardening COMMAND chunkdb_durability_crash_hardening_test)
+    chunkdb_add_crash_test(durability_crash_hardening chunkdb_durability_crash_hardening_test)
 
     add_executable(
         chunkdb_snapshot_generation_linger_test
         tests/snapshot_generation_linger_tests.cpp
     )
     target_link_libraries(chunkdb_snapshot_generation_linger_test PRIVATE chunkdb_core)
-    add_test(
-        NAME snapshot_generation_linger
-        COMMAND chunkdb_snapshot_generation_linger_test
-    )
+    chunkdb_add_crash_test(snapshot_generation_linger chunkdb_snapshot_generation_linger_test)
 
     add_executable(chunkdb_txn_history_test tests/txn_history_tests.cpp)
     target_link_libraries(chunkdb_txn_history_test PRIVATE chunkdb_core)
@@ -1153,7 +1160,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_crash_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
-    add_test(NAME txn_crash COMMAND chunkdb_txn_crash_test)
+    chunkdb_add_crash_test(txn_crash chunkdb_txn_crash_test)
 
     add_executable(chunkdb_txn_kill_test tests/txn_kill_tests.cpp)
     target_link_libraries(chunkdb_txn_kill_test PRIVATE chunkdb_core)
@@ -1204,7 +1211,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_feed_slots_crash_test tests/feed_slots_crash_tests.cpp)
     target_link_libraries(chunkdb_feed_slots_crash_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_feed_slots_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    add_test(NAME feed_slots_crash COMMAND chunkdb_feed_slots_crash_test)
+    chunkdb_add_crash_test(feed_slots_crash chunkdb_feed_slots_crash_test)
     set_tests_properties(feed_slots_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_feed_slots_durability_test tests/feed_slots_durability_tests.cpp)
@@ -1231,7 +1238,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_replication_apply_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_apply_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_apply COMMAND chunkdb_replication_apply_test)
-    add_test(NAME replication_apply_crash COMMAND chunkdb_replication_apply_test --crash)
+    chunkdb_add_crash_test(replication_apply_crash chunkdb_replication_apply_test --crash)
 
     # Documentation checks (scripts/test/docker-quickstart.sh and the CI docs job).
     add_library(chunkdb_docs_check_lib STATIC tests/docs_check.cpp)
@@ -1589,39 +1596,30 @@ if(CHUNKDB_BUILD_TESTS)
         concurrency_eviction_stress
         hot_contention_eviction_cycle_stress
     )
-    # Keep in sync with the build targets in .github/workflows/durability-crash.yml.
-    set(CHUNKDB_CRASH_TESTS
-        backup_crash
-        restore_crash
-        migrations_crash
-        feed_slots_crash
-        durability_crash_hardening
-        snapshot_generation_linger
-        txn_crash
-        chunk_coordinate_index_crash
-        table_tombstones_crash
-        commit_owner_artifact_io_crash
-        commit_group_journal_append_crash
-        commit_group_coordinator_crash
-        commit_group_recovery_inputs_crash
-        commit_group_native_proofs_crash
-        recover_table
-        version_clock_crash
-        restore_table_crash
-        replication_apply_crash
-        catalog_revision_crash
-        secondary_index_crash
-    )
-    if(NOT WIN32)
-        list(APPEND CHUNKDB_CRASH_TESTS expiry_crash)
-    endif()
-
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_SMOKE_TESTS server_tls_error_queue)
     endif()
     set_tests_properties(${CHUNKDB_SMOKE_TESTS} PROPERTIES LABELS "smoke")
     set_tests_properties(${CHUNKDB_STRESS_TESTS} PROPERTIES LABELS "stress")
-    set_tests_properties(${CHUNKDB_CRASH_TESTS} PROPERTIES LABELS "crash")
+
+    # Check that every crash-labelled test has a build target in the workflow.
+    set(CHUNKDB_CRASH_TARGETS "")
+    get_property(CHUNKDB_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
+    foreach(CHUNKDB_TEST IN LISTS CHUNKDB_REGISTERED_TESTS)
+        get_property(CHUNKDB_TEST_LABELS TEST "${CHUNKDB_TEST}" PROPERTY LABELS)
+        if("crash" IN_LIST CHUNKDB_TEST_LABELS)
+            get_property(CHUNKDB_CRASH_TARGET GLOBAL PROPERTY "CHUNKDB_CRASH_TARGET_${CHUNKDB_TEST}")
+            if(NOT TARGET "${CHUNKDB_CRASH_TARGET}")
+                message(FATAL_ERROR "Register crash test '${CHUNKDB_TEST}' with chunkdb_add_crash_test.")
+            endif()
+            list(APPEND CHUNKDB_CRASH_TARGETS "${CHUNKDB_CRASH_TARGET}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES CHUNKDB_CRASH_TARGETS)
+    list(SORT CHUNKDB_CRASH_TARGETS)
+    string(JOIN " " CHUNKDB_CRASH_COMMAND_TARGETS ${CHUNKDB_CRASH_TARGETS})
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/crash-test-targets.txt"
+        CONTENT "${CHUNKDB_CRASH_COMMAND_TARGETS}\n" NEWLINE_STYLE UNIX)
 endif()
 
 if(CHUNKDB_ENABLE_PACKAGING)
