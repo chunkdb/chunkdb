@@ -1,1 +1,1 @@
-- Fix the catalog revision crash test so it injects the DROP TABLE directory-sync failure even when the temporary directory path contains a symlink (#130)
+- Exercise DROP TABLE recovery in the catalog revision crash test through a symlinked path on POSIX, with an interruption between the two directory syncs (#130)

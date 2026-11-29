@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -129,8 +130,16 @@ void CrashAfterAuthModeChange(const std::string& executable) {
 
 void GrantRecoveryInvalidatesDropRevision() {
     test::ScopedTempDir dir("chunkdb-catalog-grant-recovery");
-    // The observer sees the catalog's canonical path, even if TMPDIR uses a symlink.
-    const auto root = std::filesystem::canonical(dir.path());
+#ifdef _WIN32
+    const auto catalog_path = dir.path();
+#else
+    const auto data = dir.path() / "data";
+    const auto catalog_path = dir.path() / "alias";
+    std::filesystem::create_directory(data);
+    std::filesystem::create_directory_symlink(data.filename(), catalog_path);
+#endif
+    // The catalog resolves the alias before passing the path to the observer.
+    const auto root = std::filesystem::canonical(catalog_path);
     const auto original = root / "tables" / "doomed";
     {
         Engine seed(root, true);
@@ -142,12 +151,12 @@ void GrantRecoveryInvalidatesDropRevision() {
         // Authentication is disabled, so the startup digest covers no users.
         // With no active watch, the failed DROP can leave a settled revision
         // on disk even though the table is fenced and the journal is pending.
-        Engine e(root);
+        Engine e(catalog_path);
         {
             struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
             SetDirectorySyncObserverForTests([&](const auto& path) {
                 if (path == original.parent_path() && !std::filesystem::exists(original))
-                    throw std::runtime_error("injected DROP directory sync failure");
+                    throw std::runtime_error("injected DROP interruption before syncing .chunkdb.dropped");
             });
             Error(e.Run("DROP TABLE doomed"), "INTERNAL");
         }
@@ -158,7 +167,7 @@ void GrantRecoveryInvalidatesDropRevision() {
     }
     const auto journal = ReadMigrationJournal(root);
     assert(journal && journal->catalog_operation && journal->directory_action == MigrationDirectoryAction::kDrop);
-    // Model a restart where the directory move whose sync failed was lost.
+    // Restore the source directory to model a restart that did not retain the move.
     std::filesystem::rename(root / ".chunkdb.dropped" / journal->operation_name, original);
     Engine reopened(root);
     assert(reopened.catalog->Find("doomed") && !ReadMigrationJournal(root));
