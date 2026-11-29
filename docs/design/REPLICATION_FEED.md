@@ -1,7 +1,7 @@
 # Replication feed
 
 `WATCH t REPLICATION` streams everything a mirror needs to keep a copy of table `t` identical to the primary: same epoch, revisions, chunk versions, values, tombstones and schema (DESIGN-2.0 F3, #146 box 3).
-`APPLY` (box 4) consumes it; the follower program comes after 2.0.
+[Single-table APPLY](REPLICATION_APPLY.md) (box 4) accepts its commit and progress pushes; the follower program comes after 2.0.
 
 ## Statement
 
@@ -9,7 +9,7 @@
 It takes no AREA, COLUMNS, NO BEFORE, CHUNKS or SLOT: a mirror needs the whole table.
 HELLO adds feature `replication_watch`.
 The reply is `{epoch, revision}` as for WATCH. AFTER resumes within a continuous interval of replication capture, and a position the live history no longer holds receives `resync` (the mirror then copies the table again).
-A new capture on a table with existing history uses a fresh clock revision as its lower bound, since an unobserved collection can occur at an otherwise unchanged data revision.
+A new capture on a primary with existing history uses a fresh clock revision as its lower bound, since an unobserved collection can occur at an otherwise unchanged data revision. Followers start capture at their current revision because their checkpoints keep empty chunks and only APPLY advances their revisions.
 `AFTER epoch 0` continues on a table with no commit and no schema change, whatever its revision: a new table's clock starts at the directory's version floor, so its revision can be above 0 before its first commit.
 A follower seeded from a backup resumes `AFTER epoch cut`; the program starts the replication watch before BACKUP, so the cut stays in the live history.
 Durable gap-free delivery through slots is not part of this box: a mirror that must survive primary restarts without a copy uses a slot when slots accept REPLICATION (later, if needed).
@@ -19,6 +19,12 @@ Durable gap-free delivery through slots is not part of this box: a mirror that m
 One push per commit, in commit order, with every chunk the commit changed:
 
 `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`
+
+The sender uses ten fields, with `tag` and `txn` null for the current single-table APPLY.
+APPLY also accepts its original nine-field single-table form, which omits `txn_tables`.
+When present, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.
+The sender uses null for single-table commits so they can apply to a follower with a different name.
+`PUBLISH` messages are carried by ordinary `change` and `chunks` pushes (see [messages](MESSAGES.md)).
 
 Every commit that took a revision is sent, also one whose writes changed no value: each chunk it wrote is listed, since the chunk took the revision as its version.
 Each chunk is `[cx, cy(, cz), version, kind, data]`:
@@ -35,23 +41,24 @@ Other pushes on the same stream:
 
 ## WATCH CATALOG marker
 
-The whole-catalog event of WATCH CATALOG gains an eighth element, `whole` (true; false in every other catalog event), so APPLY CATALOG can drop followers whose epoch the whole catalog no longer lists; arrays grow at the end, so older clients ignore it.
+The eighth element, `whole`, marks a catalog snapshot with complete table membership. The reader captures the name-to-table mapping under one catalog lock, so a concurrent rename never omits the table's epoch. Changes and snapshots with unread table identities carry false. APPLY CATALOG can use the marker to drop followers whose epoch is absent. The field is appended so older clients can ignore it.
 
 ## Capture
 
 The writer path is unchanged: SET BLOCK keeps its one-row preimage, chunk writes their whole-chunk preimage.
 The sender uses the existing WAL replay to encode chunk forms and parameter rows. It reuses a changed block's decoded values for the ordinary `change` push.
-The encoded frame is shared by every replication watch of the table and charged to the live ring. Replication encoding is active while watched, or while the last replication watch's history lingers with no other subscriptions.
+The encoded frame is shared by every replication watch of the table. Ordinary and replication entries have separate histories and share the live feed budget. An oversized decoded entry makes a gap in its own history. The sender skips ordinary row expansion while only replication history is needed. Replication encoding is active while watched, or while the last replication watch's history lingers with no other subscriptions.
 
 For a replication watch the decoder lists every chunk a frame wrote, changed or not, and a commit whose writes changed no value is sent rather than dropped as an empty change.
-Collection and COMPACT TOMBSTONES append a feed entry after the coordinate-index decision. They take separate clock revisions while replication capture is enabled, so a resume after the last data revision can still receive the maintenance event. Pending events merge below the same drained cut as writes, including during a store reopen.
+Collection and COMPACT TOMBSTONES append a feed entry after the coordinate-index decision. They take separate clock revisions while replication capture is enabled, so a resume after the last data revision can still receive the maintenance event. Before reserving a revision, maintenance publishes a bound for the sender and then releases the feed lock. The sender merges maintenance and writes in order, including during a store reopen. If an entry cannot be recorded, replication watchers resync and the ordinary slot frontier continues independently.
 Schema entries take a revision on the live ring. The replication stream has a push with `checks` and `step` for each version, including intermediate versions introduced in one reopen.
+
+Deletes by expiry (E8, `expire_column`, #279) use the chunk path, so they arrive as `form` chunks with `user` `@expire`. Followers receive these deletions through APPLY.
 
 ## What waits elsewhere
 
 - `tag`, `txn` and `txn_tables` are null in the single-table stream. A future group push uses the nullable u64 `txn` and names its members in `txn_tables` so APPLY GROUP can recognize a complete group.
-- Deletes by expiry (E8, `expire_column`, #279) use the chunk path with user `@expire` and are sent as `form` chunks when that producer is enabled.
-- `APPLY`, follower tables and their refusals are box 4.
+- Follower application of schema, collection, compaction and catalog pushes is planned in [replication apply](REPLICATION_APPLY.md).
 
 ## Costs
 

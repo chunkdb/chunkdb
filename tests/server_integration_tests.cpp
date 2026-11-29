@@ -6919,6 +6919,58 @@ template <typename Client> void TestWatchProtocol(bool tls) {
     writer.SendLine("WATCH default"); assert(!FeedStart(ReadFeedReply(writer)).empty());
     writer.SendLine("PING"); assert(writer.ReadLine().rfind("-ERR PROTOCOL", 0) == 0);
 }
+void TestPublishParameterFraming() {
+    auto config = BaseServerConfig();
+    config.feed_progress_ms = 60000;
+    ServerHarness harness("publish-parameters", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient writer("127.0.0.1", harness.port);
+    writer.Hello();
+    RawClient watch("127.0.0.1", harness.port);
+    watch.Hello();
+    watch.SendLine("WATCH default");
+    assert(!FeedStart(ReadFeedReply(watch)).empty());
+
+    const auto expect_message = [&](std::uint64_t revision, const std::string& payload) {
+        const auto change = ReadFeedReply(watch);
+        assert(change.type == '>' && change.items.size() == 11U && change.items[0].value == "change");
+        assert(change.items[2].value == std::to_string(revision));
+        const auto& messages = change.items.back();
+        assert(messages.type == '*' && messages.items.size() == 1U);
+        const auto& pair = messages.items.front();
+        assert(pair.type == '*' && pair.items.size() == 2U);
+        assert(pair.items[0].type == '$' && pair.items[0].value == "audit");
+        assert(pair.items[1].type == '$' && pair.items[1].value == payload);
+    };
+
+    constexpr std::size_t message_limit = 16384U;
+    std::string payload(message_limit, 'm');
+    payload.replace(0U, 3U, "\0\r\n", 3U);
+    const auto form = ChunkFormOf(std::string(2U, '\xff'), std::string(8U, '\x11'));
+    writer.SendBytes("SET CHUNK 0 0 IN default $1 PUBLISH 'audit' $2\r\n" + Frame(form) + Frame(payload) + "PING\r\n");
+    const auto first = ReadVersion(writer);
+    assert(writer.ReadLine() == "+PONG\r\n");
+    expect_message(first, payload);
+
+    // The server refuses the declared length without reading a body.
+    RawClient oversized("127.0.0.1", harness.port);
+    oversized.Hello();
+    oversized.SendBytes("DELETE BLOCK 0 0 FROM default PUBLISH 'audit' $1\r\n$" + std::to_string(message_limit + 1U) + "\r\n");
+    assert(oversized.ReadLine().starts_with("-ERR PROTOCOL "));
+    assert(oversized.WaitForClose(std::chrono::seconds(5)));
+    writer.SendLine("DELETE BLOCK 0 0 FROM default PUBLISH 'audit' '" + std::string(message_limit + 1U, 'm') + "'");
+    assert(writer.ReadLine().starts_with("-ERR SYNTAX "));
+    writer.SendLine("GET BLOCK 0 0 FROM default");
+    assert(writer.ReadReply() == BitsReply("\x01"));
+
+    const std::string deleted("\0\xff", 2U);
+    writer.SendBytes("DELETE BLOCK 0 0 FROM default PUBLISH 'audit' $1\r\n" + Frame(deleted));
+    const auto last = ReadVersion(writer);
+    assert(last > first);
+    expect_message(last, deleted);
+    writer.SendLine("GET BLOCK 0 0 FROM default");
+    assert(writer.ReadLine() == "_\r\n");
+}
+
 template <typename Client> void TestWatchDefaultProgress(bool tls) {
     auto config = BaseServerConfig(); config.tls_enabled = tls;
     assert(config.feed_progress_ms == 1000U);
@@ -7065,6 +7117,21 @@ void TestWatchPositionsAndRights() {
     RawClient multi("127.0.0.1", harness.port); multi.SetReadDeadline(std::chrono::seconds(15)); multi.Login();
     multi.SendLine("WATCH default"); assert(multi.ReadLine().rfind("-ERR INVALID_ARGUMENT", 0) == 0);
 }
+// The next catalog push, after any progress a statement without a change
+// the watch can see sent.
+template <typename Client> FeedReply ReadCatalogPush(Client& client) {
+    for (;;) {
+        auto reply = ReadFeedReply(client);
+        if (reply.type != '>' || reply.items.empty() || reply.items[0].value != "progress") return reply;
+    }
+}
+// A watch error, after any progress before it.
+template <typename Client> std::string ReadWatchError(Client& client) {
+    const auto reply = ReadCatalogPush(client);
+    assert(reply.type == '-');
+    return reply.value;
+}
+
 void TestWatchReplication() {
     auto config = AuthenticatedFeedServerConfig();
     config.feed_progress_ms = 60000U;
@@ -7132,23 +7199,23 @@ void TestWatchCatalogRights() {
 
     // Who ran a statement is shown with MANAGES USERS only.
     admin.SendLine("CREATE TABLE rights_t (n u8) CHUNK 4 x 4"); assert(admin.ReadLine() == "+OK\r\n");
-    const auto hidden = ReadFeedReply(ops);
+    const auto hidden = ReadCatalogPush(ops);
     assert(CatalogEvent(hidden, "table", "rights_t") != nullptr && hidden.items[4].type == '_');
-    const auto shown = ReadFeedReply(um);
+    const auto shown = ReadCatalogPush(um);
     assert(CatalogEvent(shown, "table", "rights_t") != nullptr && shown.items[4].value == kAdminUser);
-    assert(ReadFeedReply(gone).items[2].value == shown.items[2].value);
+    assert(ReadCatalogPush(gone).items[2].value == shown.items[2].value);
 
     // Losing MANAGES USERS ends a watch that shows users.
     admin.SendLine("ALTER USER um NO MANAGES USERS"); assert(admin.ReadLine() == "+OK\r\n");
-    assert(um.ReadLine().rfind("-ERR PERMISSION_DENIED", 0) == 0);
+    assert(ReadWatchError(um).rfind("ERR PERMISSION_DENIED", 0) == 0);
     assert(um.WaitForClose(std::chrono::seconds(5)));
     // A dropped user's watch ends.
     admin.SendLine("DROP USER gone"); assert(admin.ReadLine() == "+OK\r\n");
-    assert(gone.ReadLine().rfind("-ERR AUTH_REQUIRED", 0) == 0);
+    assert(ReadWatchError(gone).rfind("ERR AUTH_REQUIRED", 0) == 0);
     assert(gone.WaitForClose(std::chrono::seconds(5)));
     // The ADMIN watch saw neither user change and goes on.
     admin.SendLine("DROP TABLE rights_t"); assert(admin.ReadLine() == "+OK\r\n");
-    const auto dropped = ReadFeedReply(ops);
+    const auto dropped = ReadCatalogPush(ops);
     assert(dropped.items[5].items.size() == 1U && CatalogEvent(dropped, "table", "rights_t") != nullptr);
     ops.SendBytes("UNWATCH\r\nPING\r\n");
     assert(ops.ReadLine() == "+OK\r\n" && ops.ReadLine() == "+PONG\r\n");
@@ -7183,7 +7250,7 @@ void TestWatchCatalog() {
     assert(table != nullptr && FeedMap(*table, "action").value == "create" && FeedMap(*table, "table").type == '_');
     assert(CatalogEvent(whole, "user", kAdminUser) != nullptr && CatalogEvent(whole, "user", "mon") != nullptr);
     full.SendLine("WATCH AREA 0 0 TO 0 0");
-    assert(full.ReadLine().starts_with("-ERR INVALID_ARGUMENT"));
+    assert(ReadWatchError(full).starts_with("ERR INVALID_ARGUMENT"));
     // MONITOR without MANAGES USERS: no user records and no slot owners.
     mon.SendLine("WATCH CATALOG");
     assert(FeedStart(ReadFeedReply(mon)).substr(0, 32U) == epoch);
@@ -7191,7 +7258,7 @@ void TestWatchCatalog() {
     assert(CatalogEvent(limited, "table", "default") != nullptr && CatalogEvent(limited, "user", "mon") == nullptr);
 
     admin.SendLine("CREATE TABLE cat_t (n u8) CHUNK 4 x 4"); assert(admin.ReadLine() == "+OK\r\n");
-    const auto created = ReadFeedReply(full);
+    const auto created = ReadCatalogPush(full);
     assert(created.items[1].value == epoch && created.items[4].value == kAdminUser);
     assert(created.items[7].type == '#' && created.items[7].value == "f");
     const auto created_revision = std::stoull(created.items[2].value);
@@ -7200,19 +7267,19 @@ void TestWatchCatalog() {
     // DESCRIBE's map without the data revision.
     const auto& described = FeedMap(*table, "data");
     assert(described.type == '%' && described.items.size() == 18U && FeedMap(described, "version").value == "1");
-    const auto seen = ReadFeedReply(mon);
+    const auto seen = ReadCatalogPush(mon);
     assert(seen.items[2].value == created.items[2].value && CatalogEvent(seen, "table", "cat_t") != nullptr);
 
     admin.SendLine("ALTER TABLE cat_t ADD COLUMN m u16"); assert(admin.ReadLine() == "+OK\r\n");
-    const auto altered = ReadFeedReply(full);
+    const auto altered = ReadCatalogPush(full);
     table = CatalogEvent(altered, "table", "cat_t");
     assert(table != nullptr && FeedMap(*table, "action").value == "alter");
     assert(FeedMap(FeedMap(*table, "data"), "version").value == "2");
-    assert(CatalogEvent(ReadFeedReply(mon), "table", "cat_t") != nullptr);
+    assert(CatalogEvent(ReadCatalogPush(mon), "table", "cat_t") != nullptr);
 
     admin.SendLine("CREATE SLOT 'sub' ON cat_t AREA 2 3 TO 4 5, AREA -4 -3 TO -2 -1, AREA -4 -3 TO -2 -1");
     assert(admin.ReadLine() == "+OK\r\n");
-    const auto slot_full = ReadFeedReply(full);
+    const auto slot_full = ReadCatalogPush(full);
     const auto* slot = CatalogEvent(slot_full, "slot", "sub");
     assert(slot != nullptr && FeedMap(*slot, "action").value == "create" && FeedMap(*slot, "table").value == "cat_t");
     const auto& slot_data = FeedMap(*slot, "data");
@@ -7223,7 +7290,7 @@ void TestWatchCatalog() {
         {'*', "4", {{':', "2", {}}, {':', "3", {}}, {':', "4", {}}, {':', "5", {}}}},
     }};
     assert(FeedMap(filters, "area").type == '_' && FeedMap(filters, "areas") == expected_areas);
-    const auto slot_push = ReadFeedReply(mon);
+    const auto slot_push = ReadCatalogPush(mon);
     slot = CatalogEvent(slot_push, "slot", "sub");
     assert(slot != nullptr);
     const auto& monitor_slot = FeedMap(*slot, "data");
@@ -7235,31 +7302,47 @@ void TestWatchCatalog() {
 
     // A user change reaches only the watch that shows users.
     admin.SendLine("CREATE USER bob VERIFIER '" + verifier + "'"); assert(admin.ReadLine() == "+OK\r\n");
-    const auto bob_push = ReadFeedReply(full);
+    const auto bob_push = ReadCatalogPush(full);
     const auto* bob = CatalogEvent(bob_push, "user", "bob");
     assert(bob != nullptr && FeedMap(*bob, "action").value == "create" && FeedMap(FeedMap(*bob, "data"), "verifiers").value == "1");
     admin.SendLine("DROP TABLE cat_t"); assert(admin.ReadLine() == "+OK\r\n");
-    const auto dropped = ReadFeedReply(full);
+    const auto dropped = ReadCatalogPush(full);
     table = CatalogEvent(dropped, "table", "cat_t");
     slot = CatalogEvent(dropped, "slot", "sub");
     assert(table != nullptr && FeedMap(*table, "action").value == "drop" && FeedMap(*table, "data").type == '_');
     assert(slot != nullptr && FeedMap(*slot, "action").value == "drop");
-    const auto mon_dropped = ReadFeedReply(mon);
+    const auto mon_dropped = ReadCatalogPush(mon);
     assert(CatalogEvent(mon_dropped, "table", "cat_t") != nullptr && CatalogEvent(mon_dropped, "user", "bob") == nullptr);
     assert(mon_dropped.items[2].value == dropped.items[2].value);
+    // Every catalog statement that changed something took a revision; the
+    // refused ones took none.
     assert(std::stoull(dropped.items[2].value) == created_revision + 4U);
 
     // Losing MONITOR ends that watch; the other one receives the user change.
     admin.SendLine("REVOKE MONITOR ON * FROM mon"); assert(admin.ReadLine() == "+OK\r\n");
-    assert(mon.ReadLine().rfind("-ERR PERMISSION_DENIED", 0) == 0);
+    assert(ReadWatchError(mon).rfind("ERR PERMISSION_DENIED", 0) == 0);
     assert(mon.WaitForClose(std::chrono::seconds(5)));
-    const auto revoke_push = ReadFeedReply(full);
+    const auto revoke_push = ReadCatalogPush(full);
     const auto* revoked = CatalogEvent(revoke_push, "user", "mon");
     assert(revoked != nullptr && FeedMap(*revoked, "action").value == "alter");
     assert(FeedMap(FeedMap(*revoked, "data"), "server_rights").items.empty());
 
     full.SendBytes("UNWATCH\r\nPING\r\n");
     assert(full.ReadLine() == "+OK\r\n" && full.ReadLine() == "+PONG\r\n");
+
+    // The catalog revision survives a restart: a consumer at the last one
+    // continues without the whole catalog.
+    const auto position = epoch + " " + revoke_push.items[2].value;
+    harness.Restart();
+    RawClient resumed("127.0.0.1", harness.port); resumed.SetReadDeadline(std::chrono::seconds(15)); resumed.Login();
+    RawClient writer("127.0.0.1", harness.port); writer.SetReadDeadline(std::chrono::seconds(15)); writer.Login();
+    resumed.SetReadDeadline(std::chrono::seconds(15));
+    resumed.SendLine("WATCH CATALOG AFTER " + position);
+    assert(FeedStart(ReadFeedReply(resumed)) == position);
+    writer.SendLine("CREATE TABLE after_restart (n u8) CHUNK 4 x 4"); assert(writer.ReadLine() == "+OK\r\n");
+    const auto resumed_push = ReadFeedReply(resumed);
+    assert(resumed_push.items[1].value == epoch && resumed_push.items[5].items.size() == 1U);
+    assert(CatalogEvent(resumed_push, "table", "after_restart") != nullptr);
 
     // Another process could change the catalog without a push.
     harness.saved_store_config.allow_multiple_processes = true;
@@ -8283,6 +8366,7 @@ void TestFeedWatch() {
     run("TestWatchNoIdle<TlsClient>(true)", [] { TestWatchNoIdle<TlsClient>(true); });
     run("TestWatchSlowReader<TlsClient>(true)", [] { TestWatchSlowReader<TlsClient>(true); });
 #endif
+    run("TestPublishParameterFraming", TestPublishParameterFraming);
     run("TestWatchReplication()", [] { TestWatchReplication(); });
 #ifdef _WIN32
     if (failed_children != 0)

@@ -20,6 +20,7 @@ namespace chunkdb {
 namespace {
 std::atomic<std::uint64_t> g_feed_id{0};
 thread_local std::string_view g_write_user;
+thread_local const FeedMessage* g_write_message = nullptr;
 
 template <typename Change>
 std::size_t BlockValuesBytes(const Change& block) {
@@ -53,6 +54,21 @@ bool SameValues(const std::optional<std::vector<ColumnValue>>& a,
 ScopedWriteUser::ScopedWriteUser(std::string_view user) noexcept : previous_(g_write_user) { g_write_user = user; }
 ScopedWriteUser::~ScopedWriteUser() { g_write_user = previous_; }
 std::string_view CurrentWriteUser() noexcept { return g_write_user; }
+ScopedWriteMessage::ScopedWriteMessage(const FeedMessage* message) noexcept : previous_(g_write_message) {
+    g_write_message = message;
+}
+ScopedWriteMessage::~ScopedWriteMessage() { g_write_message = previous_; }
+const FeedMessage* CurrentWriteMessage() noexcept { return g_write_message; }
+bool IsValidFeedChannel(std::string_view channel) noexcept {
+    if (channel.empty() || channel.size() > kMaxFeedChannelBytes) return false;
+    for (std::size_t i = 0; i < channel.size(); ++i) {
+        const char c = channel[i];
+        if (c == '_' || (c >= 'a' && c <= 'z')) continue;
+        if (i > 0U && ((c >= '0' && c <= '9') || c == '.')) continue;
+        return false;
+    }
+    return true;
+}
 
 ChangeFeed::Producer::~Producer() {
     while (allocated != nullptr) {
@@ -255,15 +271,23 @@ bool ChangeFeed::ReserveCapture(std::size_t bytes) noexcept {
 bool ChangeFeed::ReserveWithEviction(std::size_t bytes) noexcept {
     bool reserved = Reserve(bytes);
     bool evicted = false;
-    while (!reserved && !ring_.empty()) {
-        floor_ = ring_.front().entry->position.revision;
-        Release(ring_.front().bytes);
-        ring_.pop_front();
+    while (!reserved && EvictOldest()) {
         evicted = true;
         reserved = Reserve(bytes);
     }
     if (evicted) { cv_.notify_all(); Notify(); }
     return reserved;
+}
+bool ChangeFeed::EvictOldest() noexcept {
+    auto& ordinary = ordinary_.entries;
+    auto& replication = replication_.entries;
+    if (ordinary.empty() && replication.empty()) return false;
+    auto& history = replication.empty() || (!ordinary.empty() &&
+        ordinary.front().entry->position.revision <= replication.front().entry->position.revision) ? ordinary_ : replication_;
+    history.floor = std::max(history.floor, history.entries.front().entry->position.revision);
+    Release(history.entries.front().bytes);
+    history.entries.pop_front();
+    return true;
 }
 void ChangeFeed::Lost(std::uint64_t revision) noexcept {
     auto until = lost_until_.load(std::memory_order_seq_cst);
@@ -276,7 +300,7 @@ void ChangeFeed::Wake() noexcept {
 void ChangeFeed::RunHook(FeedTestHook::Point point, std::uint64_t version) const {
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(point, version);
 }
-std::uint64_t ChangeFeed::Watermark() const {
+std::uint64_t ChangeFeed::Watermark(bool bound_maintenance) const {
     if (clock_ == nullptr) return watermark_;
     // Clock MUST precede the registry and every slot load. A new producer
     // missed by this scan cannot take a version below the sampled clock.
@@ -286,12 +310,16 @@ std::uint64_t ChangeFeed::Watermark() const {
         const auto bound = p->bound.load(std::memory_order_seq_cst);
         if (bound != 0U) lower = std::min(lower, bound);
     }
+    if (bound_maintenance) {
+        const auto bound = maintenance_bound_.load(std::memory_order_seq_cst);
+        if (bound != 0U) lower = std::min(lower, bound);
+    }
     return lower - 1U;
 }
 std::uint64_t ChangeFeed::CompletedWatermark() const {
     std::lock_guard lock(mutex_);
     if (error_) std::rethrow_exception(error_);
-    return Watermark();
+    return Watermark(false);
 }
 void ChangeFeed::Fail(std::exception_ptr error) {
     Pause();
@@ -301,9 +329,9 @@ void ChangeFeed::Fail(std::exception_ptr error) {
     cv_.notify_all();
     Notify();
 }
-void ChangeFeed::Resume(ChunkStore& store) {
+void ChangeFeed::Resume(ChunkStore& store, bool ordinary) {
     try {
-        ResumeImpl(store);
+        ResumeImpl(store, ordinary);
     } catch (const std::bad_alloc&) {
         Fail(std::current_exception());
     } catch (const std::logic_error&) {
@@ -321,10 +349,11 @@ bool ChangeFeed::HasError() const {
     return error_ != nullptr;
 }
 
-void ChangeFeed::ResumeImpl(ChunkStore& store) {
+void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
     RunHook(FeedTestHook::Point::kBeforeResume, 0U);
     std::lock_guard lock(mutex_);
     if (closed_) return;
+    ordinary_capture_ = ordinary;
     if (producers_ != store.write_producers_) {
         ClearProducerBuffers();
         producers_ = store.write_producers_;
@@ -332,12 +361,17 @@ void ChangeFeed::ResumeImpl(ChunkStore& store) {
     const auto clock = store.version_clock_.load(std::memory_order_seq_cst);
     // Exclusive control stopped writers and drained the old sender. Any
     // checkpoint that ran while paused precedes this reopen's schema step.
-    if (lost_until_.load(std::memory_order_seq_cst) == 0U) DrainMaintenance(clock - 1U);
+    const auto pending = maintenance_bound_.load(std::memory_order_seq_cst);
+    const auto through = (pending == 0U ? clock : std::min(clock, pending)) - 1U;
+    if (lost_until_.load(std::memory_order_seq_cst) == 0U && DrainMaintenance(through)) {
+        cv_.notify_all();
+        Notify();
+    }
     ceiling_ = store.version_clock_ceiling_.load(std::memory_order_acquire);
     if (!geometry_) {
-        floor_ = capturing_replication() ? replication_floor_ : clock - 1U;
-        watermark_ = floor_;
-        drained_watermark_ = floor_;
+        ordinary_.floor = clock - 1U;
+        watermark_ = clock - 1U;
+        drained_watermark_ = clock - 1U;
         lineage_ = store.lineage();
     } else if (geometry_->layout().schema().version != store.geometry().layout().schema().version) {
         const auto& blocks = store.geometry().layout().schema();
@@ -360,15 +394,20 @@ void ChangeFeed::ResumeImpl(ChunkStore& store) {
             schema->columns = block_schema.columns;
             schema->chunk_columns = chunk_schema.columns;
             schema->dims = store.geometry().dims();
-            std::shared_ptr<const FeedEntry> replication;
-            if (replicate) replication = ReplicationEntry(*schema, FeedEntry::Kind::kSchema,
-                EncodeReplicationSchema(*schema, block_schema, chunk_schema));
-            if (current) schema->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*schema));
             watermark_ = schema->position.revision;
-            const auto bytes = current ? EntryBytes(*schema) : EntryBytes(*replication);
-            std::shared_ptr<const FeedEntry> retained = current ? std::move(schema) : replication;
-            Append(std::move(retained), bytes, nullptr, true, std::move(replication));
+            if (current && ordinary_capture_) {
+                schema->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*schema));
+                Append(ordinary_, schema, EntryBytes(*schema));
+            } else if (!ordinary_capture_) ordinary_.floor = watermark_;
+            if (replicate) {
+                auto frame = ReplicationEntry(*schema, FeedEntry::Kind::kSchema,
+                    EncodeReplicationSchema(*schema, block_schema, chunk_schema));
+                const auto bytes = EntryBytes(*frame);
+                Append(replication_, std::move(frame), bytes);
+            }
         }
+        cv_.notify_all();
+        Notify();
     }
     geometry_ = store.geometry();
     features_ = store.features();
@@ -404,15 +443,11 @@ void ChangeFeed::ResizeBudget(std::size_t budget) {
     // old budget. Keep retained entries that fit and preserve subscriptions.
     ClearProducerBuffers();
     budget_.store(budget, std::memory_order_release);
-    while (bytes_.load(std::memory_order_relaxed) > budget && !ring_.empty()) {
-        floor_ = ring_.front().entry->position.revision;
-        Release(ring_.front().bytes);
-        ring_.pop_front();
-    }
+    while (bytes_.load(std::memory_order_relaxed) > budget && EvictOldest()) {}
     // Projection groups keep their shares of the new budget.
     std::erase_if(groups_, [](const auto& group) { return group.expired(); });
     group_count_.store(groups_.size(), std::memory_order_relaxed);
-    for (const auto& weak : groups_) if (auto group = weak.lock()) group->Trim(budget / groups_.size(), floor_, released);
+    for (const auto& weak : groups_) if (auto group = weak.lock()) group->Trim(budget / groups_.size(), ordinary_.floor, released);
     cv_.notify_all();
     Notify();
 }
@@ -431,49 +466,48 @@ void ChangeFeed::End(const char* ended) {
     Notify();
 }
 void ChangeFeed::ClearRing() {
-    for (const auto& entry : ring_) Release(entry.bytes);
-    ring_.clear();
-}
-void ChangeFeed::Append(std::shared_ptr<const FeedEntry> entry, std::size_t bytes, RawWrite* consumed, bool notify,
-                        std::shared_ptr<const FeedEntry> replication) {
-    // Sender/exclusive control only, with mutex_. Writers evict only through ReserveCapture.
-    if (replication && replication != entry) {
-        const auto extra = EntryBytes(*replication);
-        if (bytes <= budget() && extra <= budget() - bytes) bytes += extra;
-        else replication.reset();
+    for (auto* history : {&ordinary_, &replication_}) {
+        for (const auto& entry : history->entries) Release(entry.bytes);
+        history->entries.clear();
     }
+}
+void ChangeFeed::Append(History& history, std::shared_ptr<const FeedEntry> entry, std::size_t bytes, RawWrite* consumed) {
+    // Sender/exclusive control only, with mutex_. Writers evict only through ReserveCapture.
+    const auto revision = entry->position.revision;
+    if (!history.entries.empty() && revision <= history.entries.back().entry->position.revision)
+        throw std::logic_error("feed queue revisions are out of order");
+    if (bytes > budget()) { history.floor = std::max(history.floor, revision); return; }
     while (!Reserve(bytes)) {
-        if (ring_.empty()) {
-            if (consumed != nullptr && consumed->bytes != 0U) {
-                DiscardBuffers(*consumed);
-                continue;
-            }
-            if (ReclaimSpare(bytes)) continue;
-            Lost(entry->position.revision);
-            return;
+        if (EvictOldest()) continue;
+        if (consumed != nullptr && consumed->bytes != 0U) {
+            DiscardBuffers(*consumed);
+            continue;
         }
-        floor_ = ring_.front().entry->position.revision;
-        Release(ring_.front().bytes);
-        ring_.pop_front();
+        if (ReclaimSpare(bytes)) continue;
+        history.floor = std::max(history.floor, revision);
+        return;
     }
     try {
-        ring_.push_back({std::move(entry), bytes, std::move(replication)});
+        history.entries.push_back({std::move(entry), bytes});
     } catch (const std::bad_alloc&) {
         Release(bytes);
-        throw;
+        history.floor = std::max(history.floor, revision);
     }
-    if (notify) { cv_.notify_all(); Notify(); }
 }
 
 void ChangeFeed::EnableReplication(ChunkStore& store) {
-    std::lock_guard lock(mutex_);
     if (capturing_replication()) return;
-    replication_started_empty_ = !store.lineage() && store.geometry().layout().schema().version == 1U &&
+    const bool empty = !store.lineage() && store.geometry().layout().schema().version == 1U &&
         !store.HasWrittenChunkIdentities() && store.RetainedDeletionFloor() == 0U;
-    // When capture was off, a checkpoint could collect at the last data
-    // revision. Only a new cut proves the consumer starts after that gap.
-    replication_floor_ = replication_started_empty_ ? store.version_clock_.load(std::memory_order_seq_cst) - 1U
-        : store.NextChunkVersion();
+    // An uncaptured checkpoint can collect at the last data revision, so a
+    // populated primary needs a new cut. Followers do not collect locally
+    // and take their revisions only through APPLY.
+    const auto start = empty || store.follower()
+        ? store.version_clock_.load(std::memory_order_seq_cst) - 1U : store.NextChunkVersion();
+    std::lock_guard lock(mutex_);
+    replication_started_empty_ = empty;
+    replication_start_ = start;
+    replication_.floor = std::max(replication_.floor, replication_start_);
     replication_capture_.store(true, std::memory_order_release);
 }
 
@@ -486,26 +520,32 @@ void ChangeFeed::RecordCompaction(ChunkStore& store, std::uint64_t before) {
 }
 
 void ChangeFeed::RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* collected, std::uint64_t before) {
-    std::lock_guard lock(mutex_);
-    if (closed_ || error_) return;
     // Assign a separate cursor so AFTER can distinguish a delivered write
     // from the collection that follows it, even if the table goes idle.
-    // Holding mutex_ here orders enqueue with the sender's drain of this cut.
+    // Checkpoint publication serializes these reservations. Publish a bound
+    // before taking the token, so the sender cannot drain past it while the
+    // version clock syncs or the event is still being built.
+    {
+        std::lock_guard lock(mutex_);
+        if (closed_ || error_) return;
+        maintenance_bound_.store(store.version_clock_.load(std::memory_order_seq_cst), std::memory_order_seq_cst);
+    }
+    struct FinishReservation {
+        ChangeFeed& feed;
+        ~FinishReservation() {
+            feed.maintenance_bound_.store(0U, std::memory_order_seq_cst);
+            feed.Wake();
+        }
+    } finish{*this};
     std::uint64_t revision;
-    const auto fail_cursor = [&] {
-        // The index decision already exists. A cursor failure must end this
-        // feed rather than let a mirror continue across the missing record.
-        error_ = std::current_exception();
-        cv_.notify_all();
-        Notify();
-    };
     try {
+        RunHook(FeedTestHook::Point::kBeforeMaintenanceVersion, 0U);
         revision = store.NextChunkVersion();
     } catch (const std::runtime_error&) {
-        fail_cursor();
+        LoseMaintenance(store);
         return;
     } catch (const std::bad_alloc&) {
-        fail_cursor();
+        LoseMaintenance(store);
         return;
     }
     try {
@@ -516,18 +556,33 @@ void ChangeFeed::RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* co
             EncodeReplicationCollect(header, collected->coord, collected->revision, collected->commit_time_ms))
             : ReplicationEntry(header, FeedEntry::Kind::kCompact, EncodeReplicationCompact(header.position, before));
         const auto bytes = EntryBytes(*entry);
-        if (bytes > budget() || !ReserveWithEviction(bytes)) { Lost(revision); return; }
-        try {
-            maintenance_.push_back({entry, bytes, entry});
-        } catch (const std::bad_alloc&) {
-            Release(bytes);
-            throw;
+        {
+            std::lock_guard lock(mutex_);
+            if (closed_ || error_) return;
+            if (bytes <= budget() && ReserveWithEviction(bytes)) {
+                try {
+                    maintenance_.push_back({entry, bytes});
+                    return;
+                } catch (const std::bad_alloc&) {
+                    Release(bytes);
+                    throw;
+                }
+            }
         }
     } catch (const std::bad_alloc&) {
-        Lost(revision);
-        return;
+        // The index decision still needs a replication resync.
     }
-    Wake();
+    LoseMaintenance(store);
+}
+
+void ChangeFeed::LoseMaintenance(ChunkStore& store) {
+    std::lock_guard lock(mutex_);
+    const auto cut = *store.CompletedRevision();
+    maintenance_gap_ = cut;
+    replication_.floor = std::max(replication_.floor, cut);
+    ++replication_.reset;
+    cv_.notify_all();
+    Notify();
 }
 
 bool ChangeFeed::DrainMaintenance(std::uint64_t through, bool discard) {
@@ -538,17 +593,18 @@ bool ChangeFeed::DrainMaintenance(std::uint64_t through, bool discard) {
         if (discard) { Release(event.bytes); continue; }
         const auto revision = event.entry->position.revision;
         const auto bytes = event.bytes;
-        if (!ring_.empty() && revision <= ring_.back().entry->position.revision) {
+        auto& ring = replication_.entries;
+        if (!ring.empty() && revision <= ring.back().entry->position.revision) {
             Release(bytes);
             throw std::logic_error("feed maintenance revisions are out of order");
         }
         try {
-            ring_.push_back(std::move(event));
-            drained = true;
+            ring.push_back(std::move(event));
         } catch (const std::bad_alloc&) {
             Release(bytes);
-            Lost(revision);
+            replication_.floor = std::max(replication_.floor, revision);
         }
+        drained = true;
     }
     return drained;
 }
@@ -561,7 +617,16 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
     const auto& geometry = *geometry_;
     entry->dims = geometry.dims();
     const auto base_bytes = EntryBytes(*entry);
-    entry->chunk_forms_complete = chunk_watchers_.load(std::memory_order_acquire) != 0U &&
+    bool ordinary = ordinary_capture_;
+    const auto discard_ordinary = [&] {
+        ordinary = false;
+        entry->chunk_forms_complete = false;
+        decltype(entry->blocks){}.swap(entry->blocks);
+        decltype(entry->chunk_changes){}.swap(entry->chunk_changes);
+        decltype(entry->chunk_forms){}.swap(entry->chunk_forms);
+        decltype(entry->messages){}.swap(entry->messages);
+    };
+    entry->chunk_forms_complete = ordinary && chunk_watchers_.load(std::memory_order_acquire) != 0U &&
         std::all_of(write.frames.begin(), write.frames.begin() + static_cast<std::ptrdiff_t>(write.used), [](const auto& raw) { return !raw.block; });
     std::size_t value_bytes = 0U;
     for (std::size_t f = 0; f < write.used; ++f) {
@@ -598,27 +663,29 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
         }
         before.vars = ChunkVars::Decode(raw.vars.data(), raw.vars.size(), geometry.ChunkBlockCount());
         after = before;
-        const auto frame = ReplayFeedFrame(raw.wal, geometry, &after, features_);
+        auto frame = ReplayFeedFrame(raw.wal, geometry, &after, features_);
         if (frame.revision != write.revision || (f != 0U &&
             (frame.schema_version != entry->schema_version || frame.commit_time_ms != entry->commit_time_ms))) {
             throw std::logic_error("frames of a feed change disagree");
+        }
+        if (ordinary && frame.message) {
+            // One frame of a commit carries its message.
+            if (!entry->messages.empty()) throw std::logic_error("a feed change carries more than one message");
+            entry->messages.push_back(std::move(*frame.message));
+            value_bytes += entry->messages.capacity() * sizeof(FeedMessage) +
+                entry->messages.back().channel.capacity() + entry->messages.back().payload.capacity();
+            if (EntryBytes(*entry) > budget_) discard_ordinary();
         }
         entry->schema_version = frame.schema_version;
         entry->commit_time_ms = frame.commit_time_ms;
         if (f == 0U && capturing_replication()) replication = BeginReplicationCommit(*entry, write.used);
         const auto& layout = geometry.LayoutAt(frame.schema_version);
-        const std::optional<std::vector<ColumnValue>> unchanged_chunk_row;
-        const auto* replicated_chunk_row = &unchanged_chunk_row;
-        if (!geometry.chunk_schema().columns.empty()) {
-            FeedChunkChange change{.chunk = raw.coord, .before = {}, .after = {}};
-            if (before.written) change.before = DecodeChunkColumns(geometry.chunk_schema(), before.chunk_columns->bytes);
-            if (after.written) change.after = DecodeChunkColumns(geometry.chunk_schema(), after.chunk_columns->bytes);
-            if (!SameValues(change.before, change.after)) {
-                value_bytes += BlockValuesBytes(change);
-                entry->chunk_changes.push_back(std::move(change));
-                if (replication && raw.block) replicated_chunk_row = &entry->chunk_changes.back().after;
-                if (EntryBytes(*entry) > budget_) return {};
-            }
+        FeedChunkChange chunk_row{.chunk = raw.coord, .before = {}, .after = {}};
+        bool changed_chunk_row = false;
+        if (!geometry.chunk_schema().columns.empty() && (ordinary || (replication && raw.block))) {
+            if (before.written) chunk_row.before = DecodeChunkColumns(geometry.chunk_schema(), before.chunk_columns->bytes);
+            if (after.written) chunk_row.after = DecodeChunkColumns(geometry.chunk_schema(), after.chunk_columns->bytes);
+            changed_chunk_row = !SameValues(chunk_row.before, chunk_row.after);
         }
         if (entry->chunk_forms_complete || (replication && !raw.block)) {
             const bool populated = ChunkPopulated(geometry, after.presence_bitmap, after.chunk_columns.get());
@@ -626,7 +693,7 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
                 after.payload.size() + after.vars.encoded_size() + (after.chunk_columns ? after.chunk_columns->bytes.size() : 0U) : 128U;
             const auto held = EntryBytes(*entry);
             if (replication && (estimate > budget() || replication->size() > budget() - estimate)) replication.reset();
-            if (entry->chunk_forms_complete && (estimate > budget() || held > budget() - estimate)) return {};
+            if (entry->chunk_forms_complete && (estimate > budget() || held > budget() - estimate)) discard_ordinary();
             FeedChunkForm chunk{raw.coord, frame.revision, {}};
             if (populated && (replication || entry->chunk_forms_complete)) {
                 const auto form = EncodeSectionedChunkState(geometry, after, kVarMaxChunkBytesLimit);
@@ -639,7 +706,7 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
                 if (previous == entry->chunk_forms.end()) entry->chunk_forms.push_back(std::move(chunk));
                 else *previous = std::move(chunk);
                 const auto used = EntryBytes(*entry);
-                if (used > budget_) return {};
+                if (used > budget_) discard_ordinary();
                 value_bytes = used - base_bytes - entry->blocks.capacity() * sizeof(FeedBlockChange) -
                     entry->chunk_changes.capacity() * sizeof(FeedChunkChange);
             }
@@ -657,9 +724,16 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
             const auto z = geometry.dims() == 3U ? BlockCoordinate(raw.coord.z, config.chunk_depth_blocks,
                 b / (static_cast<std::size_t>(width) * height)) : std::optional<std::int64_t>(0);
             if (!x || !y || !z) throw std::logic_error("a captured block write has no absolute coordinates");
-            AppendReplicationBlock(*replication, *entry, raw.coord, *x, *y, *z, replicated_after, *replicated_chunk_row);
+            if (!changed_chunk_row) chunk_row.after.reset();
+            AppendReplicationBlock(*replication, *entry, raw.coord, *x, *y, *z, replicated_after, chunk_row.after);
         }
         if (replication && replication->size() > budget()) replication.reset();
+        if (!ordinary) continue;
+        if (changed_chunk_row) {
+            value_bytes += BlockValuesBytes(chunk_row);
+            entry->chunk_changes.push_back(std::move(chunk_row));
+            if (EntryBytes(*entry) > budget_) { discard_ordinary(); continue; }
+        }
         const bool same_vars = before.vars.Encode() == after.vars.Encode();
         // Full fixed-width chunks often repeat a row. Keep owned value vectors,
         // but decode that row only once; raw equality also preserves float bits.
@@ -726,7 +800,7 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
                 static_cast<std::uint32_t>(local_z)};
             value_bytes += BlockValuesBytes(block);
             if (base_bytes + value_bytes + (entry->blocks.size() + 1U) * sizeof(FeedBlockChange) +
-                entry->chunk_changes.capacity() * sizeof(FeedChunkChange) > budget_) return {};
+                entry->chunk_changes.capacity() * sizeof(FeedChunkChange) > budget_) { discard_ordinary(); break; }
             entry->blocks.push_back(std::move(block));
             if (memo_rows) {
                 const auto index = entry->blocks.size() - 1U;
@@ -734,15 +808,16 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
                 if (now) after_memo = {true, b, index};
             }
             if (base_bytes + value_bytes + entry->blocks.capacity() * sizeof(FeedBlockChange) +
-                entry->chunk_changes.capacity() * sizeof(FeedChunkChange) > budget_) return {};
+                entry->chunk_changes.capacity() * sizeof(FeedChunkChange) > budget_) { discard_ordinary(); break; }
         }
     }
-    entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
     std::shared_ptr<const FeedEntry> replica;
     if (replication) {
         *replication += "_\r\n_\r\n_\r\n"; // tag, txn and txn_tables
         replica = ReplicationEntry(*entry, FeedEntry::Kind::kReplication, std::move(*replication));
     }
+    if (ordinary) entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
+    else entry.reset();
     return {std::move(entry), std::move(replica)};
 }
 void ChangeFeed::Merge(std::uint64_t watermark) {
@@ -771,27 +846,25 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
         try {
             if (!reset) {
                 auto decoded = Decode(*write);
-                if (!decoded.entry) Lost(write->revision);
-                else {
-                    const auto bytes = EntryBytes(*decoded.entry);
-                    std::lock_guard lock(mutex_);
-                    DrainMaintenance(write->revision - 1U);
-                    if (!ring_.empty() && write->revision <= ring_.back().entry->position.revision) {
-                        throw std::logic_error("feed queue revisions are out of order");
-                    }
-                    Append(std::move(decoded.entry), bytes, write, false, std::move(decoded.replication));
-                    // A reader can start its next write as soon as mutex_ is
-                    // released. Return this capacity before publishing it.
-                    Recycle(*selected, write);
-                    write = nullptr;
-                    // Ring publication is immediate, but waking readers for
-                    // every frame makes the I/O thread park between frames.
-                    // Bound notifications by the same 64-entry batch as I/O,
-                    // and always notify the remainder at the end of this scan.
-                    if (++queued_since_notify == 64U) {
-                        notify_batch = true;
-                        queued_since_notify = 0U;
-                    }
+                const auto ordinary_bytes = decoded.entry ? EntryBytes(*decoded.entry) : 0U;
+                const auto replication_bytes = decoded.replication ? EntryBytes(*decoded.replication) : 0U;
+                std::lock_guard lock(mutex_);
+                DrainMaintenance(write->revision - 1U);
+                if (decoded.entry) Append(ordinary_, std::move(decoded.entry), ordinary_bytes, write);
+                else ordinary_.floor = std::max(ordinary_.floor, write->revision);
+                if (decoded.replication) Append(replication_, std::move(decoded.replication), replication_bytes, write);
+                else if (capturing_replication()) replication_.floor = std::max(replication_.floor, write->revision);
+                // A reader can start its next write as soon as mutex_ is
+                // released. Return this capacity before publishing it.
+                Recycle(*selected, write);
+                write = nullptr;
+                // Ring publication is immediate, but waking readers for
+                // every frame makes the I/O thread park between frames.
+                // Bound notifications by the same 64-entry batch as I/O,
+                // and always notify the remainder at the end of this scan.
+                if (++queued_since_notify == 64U) {
+                    notify_batch = true;
+                    queued_since_notify = 0U;
                 }
             }
         } catch (const std::bad_alloc&) {
@@ -811,8 +884,10 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
         // Idle headers and buffers must not keep a small feed full forever.
         ClearRing();
         (void)ReclaimSpare(budget_);
-        floor_ = watermark;
-        ++reset_;
+        ordinary_.floor = std::max(ordinary_.floor, watermark);
+        replication_.floor = std::max(replication_.floor, watermark);
+        ++ordinary_.reset;
+        ++replication_.reset;
         lost_until_.compare_exchange_strong(lost, 0U, std::memory_order_seq_cst);
     }
     // Publish only after every raw write up to this cut has entered the ring
@@ -955,8 +1030,9 @@ std::size_t FeedSubscription::buffer_bytes() const noexcept { return feed_->budg
 FeedPosition FeedSubscription::Resync() {
     {
         std::lock_guard lock(feed_->mutex_);
-        position_ = {feed_->epoch_, std::max(feed_->watermark_, feed_->Watermark())};
-        reset_ = feed_->reset_;
+        const auto& history = replication_ ? feed_->replication_ : feed_->ordinary_;
+        position_ = {feed_->epoch_, std::max({feed_->watermark_, feed_->Watermark(), history.floor})};
+        reset_ = history.reset;
         invalid_ = false;
     }
     // Outside the ring mutex: the group may free the items this read passed.
@@ -984,19 +1060,23 @@ FeedSubscription::~FeedSubscription() {
         feed_->group_count_.store(feed_->groups_.size(), std::memory_order_relaxed);
     }
     if (chunks_) feed_->chunk_watchers_.fetch_sub(1U, std::memory_order_acq_rel);
-    if (replication_) feed_->replication_watchers_.fetch_sub(1U, std::memory_order_acq_rel);
-    if (auto table = table_.lock()) table->ReleaseFeed(feed_);
+    if (auto table = table_.lock()) {
+        auto& watchers = replication_ ? feed_->replication_watchers_ : feed_->ordinary_watchers_;
+        watchers.fetch_sub(1U, std::memory_order_acq_rel);
+        table->ReleaseFeed(feed_);
+    }
 }
 std::optional<FeedPosition> FeedSubscription::Progress() {
     std::lock_guard lock(feed_->mutex_);
     if (feed_->error_) std::rethrow_exception(feed_->error_);
-    if (ended_ || feed_->closed_ || invalid_ || reset_ != feed_->reset_ ||
-        position_.revision < feed_->floor_ || feed_->lost_until_.load(std::memory_order_seq_cst) != 0U) return std::nullopt;
-    const auto next = std::upper_bound(feed_->ring_.begin(), feed_->ring_.end(), position_.revision,
+    const auto& history = replication_ ? feed_->replication_ : feed_->ordinary_;
+    if (ended_ || feed_->closed_ || invalid_ || reset_ != history.reset ||
+        position_.revision < history.floor || feed_->lost_until_.load(std::memory_order_seq_cst) != 0U) return std::nullopt;
+    const auto next = std::upper_bound(history.entries.begin(), history.entries.end(), position_.revision,
         [](std::uint64_t revision, const ChangeFeed::Retained& retained) {
             return revision < retained.entry->position.revision;
         });
-    if (next == feed_->ring_.end()) position_.revision = std::max(position_.revision, feed_->drained_watermark_);
+    if (next == history.entries.end()) position_.revision = std::max(position_.revision, feed_->drained_watermark_);
     return position_;
 }
 std::shared_ptr<const FeedEntry> FeedSubscription::Next(std::chrono::milliseconds timeout) {
@@ -1011,11 +1091,13 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     result->position_ = options.after.value_or(FeedPosition{epoch_, Watermark()});
     if (lineage_ && result->position_.epoch == lineage_->parent_epoch &&
         result->position_.revision <= lineage_->fork_revision) result->position_.epoch = epoch_;
+    const auto& history = options.replication ? replication_ : ordinary_;
     if (options.replication && replication_started_empty_ && result->position_ == FeedPosition{epoch_, 0U})
-        result->position_.revision = replication_floor_;
-    result->reset_ = reset_;
+        result->position_.revision = replication_start_;
+    result->reset_ = history.reset;
     result->invalid_ = result->position_.epoch != epoch_ || result->position_.revision >= ceiling_clock_->load(std::memory_order_acquire) ||
-        result->position_.revision < floor_ || (options.replication && result->position_.revision < replication_floor_) ||
+        result->position_.revision < history.floor ||
+        (options.replication && options.after && maintenance_gap_ && result->position_.revision <= *maintenance_gap_) ||
         result->position_.revision > Watermark();
     if (options.notify) {
         result->notify_ = std::make_shared<const std::function<void()>>(options.notify);
@@ -1026,7 +1108,8 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     if (options.chunks) chunk_watchers_.fetch_add(1U, std::memory_order_acq_rel);
     result->chunks_ = options.chunks;
     result->replication_ = options.replication;
-    if (options.replication) replication_watchers_.fetch_add(1U, std::memory_order_acq_rel);
+    auto& watchers = options.replication ? replication_watchers_ : ordinary_watchers_;
+    watchers.fetch_add(1U, std::memory_order_acq_rel);
     result->table_ = std::move(table);
     return result;
 }
@@ -1050,7 +1133,7 @@ void ChangeFeed::JoinGroup(FeedSubscription& sub, bool chunks, FeedProjectionGro
         // and what the ring floor passed; together they keep at most the budget.
         for (const auto& weak : groups_) {
             if (auto other = weak.lock(); other && other != group)
-                other->Trim(budget() / groups_.size(), floor_, released);
+                other->Trim(budget() / groups_.size(), ordinary_.floor, released);
         }
     }
     group_count_.store(groups_.size(), std::memory_order_relaxed);
@@ -1097,12 +1180,19 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
         // Group items pruned under mutex_ are freed after it is released.
         FeedProjectionGroup::Released released;
         std::unique_lock lock(mutex_);
-        const auto ready = [&] {
-            return error_ || closed_ || sub.invalid_ || sub.reset_ != reset_ || sub.position_.revision < floor_ ||
-                (lost_until_.load(std::memory_order_seq_cst) == 0U && !ring_.empty() &&
-                 ring_.back().entry->position.revision > sub.position_.revision);
+        const auto& history = sub.replication_ ? replication_ : ordinary_;
+        const auto resync = [&] {
+            return sub.invalid_ || sub.reset_ != history.reset || sub.position_.revision < history.floor;
         };
-        if (!ready() && !cv_.wait_until(lock, deadline, ready)) return nullptr;
+        const auto ready = [&] {
+            return error_ || closed_ || resync() ||
+                (lost_until_.load(std::memory_order_seq_cst) == 0U && !history.entries.empty() &&
+                 history.entries.back().entry->position.revision > sub.position_.revision);
+        };
+        if (!ready()) {
+            RunHook(FeedTestHook::Point::kBeforeNextWait, sub.position_.revision);
+            if (!cv_.wait_until(lock, deadline, ready)) return nullptr;
+        }
         if (error_) std::rethrow_exception(error_);
         if (closed_) {
             auto entry = std::make_shared<FeedEntry>();
@@ -1114,38 +1204,28 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
             sub.ended_ = true;
             return entry;
         }
-        if (sub.invalid_ || sub.reset_ != reset_ || sub.position_.revision < floor_) {
+        if (resync()) {
             auto entry = std::make_shared<FeedEntry>();
             entry->kind = FeedEntry::Kind::kResync;
-            entry->position = {epoch_, std::max(watermark_, Watermark())};
+            entry->position = {epoch_, std::max({watermark_, Watermark(), history.floor})};
             entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedResync(entry->position, lineage_));
             sub.position_ = entry->position;
-            sub.reset_ = reset_;
+            sub.reset_ = history.reset;
             sub.invalid_ = false;
             lock.unlock();
             sub.Track(entry->position.revision);
             return entry;
         }
         if (lost_until_.load(std::memory_order_seq_cst) != 0U) continue;
-        const auto next = std::upper_bound(ring_.begin(), ring_.end(), sub.position_.revision,
+        const auto next = std::upper_bound(history.entries.begin(), history.entries.end(), sub.position_.revision,
             [](std::uint64_t revision, const Retained& retained) {
                 return revision < retained.entry->position.revision;
             });
-        if (next == ring_.end()) return nullptr;
+        if (next == history.entries.end()) return nullptr;
         auto entry = next->entry;
         if (sub.replication_) {
-            if (!next->replication) {
-                sub.invalid_ = true;
-                continue;
-            }
             sub.position_ = entry->position;
-            return next->replication;
-        }
-        if (entry == next->replication) {
-            lock.unlock();
-            sub.Track(entry->position.revision);
-            sub.position_ = entry->position;
-            continue;
+            return entry;
         }
         if (sub.chunks_ && entry->kind == FeedEntry::Kind::kChange && !entry->chunk_forms_complete) {
             // Earlier ordinary-only captures contain one row, not a whole chunk.
@@ -1154,7 +1234,7 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
             continue;
         }
         // Another member of the projection group may already have projected it.
-        auto shared = sub.group_ ? sub.group_->Find(entry, floor_, released) : std::nullopt;
+        auto shared = sub.group_ ? sub.group_->Find(entry, history.floor, released) : std::nullopt;
         // Snapshot the historical schema under the sender's ring lock, then
         // project outside it. Ordinary unfiltered reads allocate no schema copy.
         std::vector<Column> columns;

@@ -62,17 +62,20 @@ GRANT and REVOKE wait for a running DROP TABLE or RENAME TO, so each applies bef
 MONITOR, BACKUP and REPLICATION are server rights, granted with `ON *`, for example `GRANT MONITOR ON * TO metrics`.
 They give no table rights and no user management.
 MONITOR reads server status: SHOW METRICS, SHOW STATUS, SHOW CONNECTIONS of every user, SHOW TABLE STATS and SHOW SLOTS on every table, and WATCH CATALOG.
-BACKUP runs BACKUP TO, and RESTORE TABLE under a name the user has ADMIN on; the backup may hold any table, and the restored table falls under the grants that match its new name.
+BACKUP permits BACKUP TO and BACKUP STREAM. It also permits RESTORE TABLE under a name the user has ADMIN on. A backup may hold any table, and the restored table falls under the grants that match its new name.
+REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and creates follower tables with CREATE TABLE ... WITH follower, together with the right CREATE TABLE needs.
 REPLICATION permits [WATCH table REPLICATION](reference/FEED.md#watch-replication) for any table.
 
 | Statement | Required right |
 | --- | --- |
-| GET BLOCK, GET CHUNK, GET AREA, SCAN CHUNKS, AGGREGATE, DESCRIBE, WATCH | READ on the table |
+| GET BLOCK, GET CHUNK, GET AREA, SCAN CHUNKS, AGGREGATE, DESCRIBE, ordinary WATCH | READ on the table |
 | SHOW TABLE STATS | READ on the table, or MONITOR |
 | WATCH SLOT on a slot another user owns | READ on the table and ADMIN on all tables |
 | SET BLOCK, DELETE BLOCK, SET CHUNK | WRITE on the table |
 | ALTER TABLE, DROP TABLE, RECOVER TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT | ADMIN on the table |
-| CREATE TABLE | ADMIN on the name, on a matching prefix, or on all tables |
+| CREATE TABLE | ADMIN on the name, on a matching prefix, or on all tables; WITH follower also needs REPLICATION |
+| APPLY | REPLICATION |
+| WATCH table REPLICATION | REPLICATION on `*` for the life of the watch |
 | SWAP TABLES | ADMIN on both tables |
 | ALTER TABLE ... RENAME TO | ADMIN on the table, and on the new name, a matching prefix, or all tables |
 | SHOW METRICS, SHOW STATUS | MONITOR, or ADMIN on all tables |
@@ -87,7 +90,7 @@ REPLICATION permits [WATCH table REPLICATION](reference/FEED.md#watch-replicatio
 | ACK | An open slot watch |
 | PING | None |
 | User management, SHOW USERS, GRANT, REVOKE | MANAGES USERS |
-| BACKUP TO | BACKUP, or MANAGES USERS |
+| BACKUP TO, BACKUP STREAM | BACKUP, or MANAGES USERS |
 | RESTORE TABLE | MANAGES USERS, ADMIN on all tables, or BACKUP and ADMIN on the new name |
 | MIGRATE | The inner statement's rights |
 
@@ -95,7 +98,8 @@ Changing your own password is the exception to the user-management requirement.
 A table with no rights for your user appears absent with NO_TABLE.
 Missing rights otherwise produce PERMISSION_DENIED.
 Rights changes affect existing connections immediately.
-An open watch whose user loses READ on its table ends as soon as the change is applied: the server sends NO_TABLE best-effort and closes the connection.
+An ordinary table watch, including a slot watch, ends when its user loses READ on the table. The server sends NO_TABLE best-effort and closes the connection.
+A replication watch continues through changes to table READ. Losing REPLICATION on `*` ends it with a best-effort PERMISSION_DENIED and closes the connection.
 A watch of a slot its user does not own ends the same way when that user loses ADMIN on `*`.
 Pushes not yet written to the socket are dropped; a push already partly written, or a socket that cannot take more, closes the connection without the error.
 An ACK the server processes after the change is applied is refused; one processed at the same moment may still be accepted.

@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <array>
 #include <cassert>
 #include <charconv>
@@ -14,8 +13,12 @@
 #include <vector>
 
 #include "chunkdb/engine.hpp"
+#include "chunk_store_internal.hpp"
+#include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
 #include "store_manifest.hpp"
+#include "table_expiry.hpp"
+#include "typed_chunk_form.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -129,6 +132,7 @@ struct Fixture {
         catalog([&] {
             auto config = feed_test::Config(dir.path());
             config.feed_linger = linger;
+            config.expiry_interval = std::chrono::milliseconds{0};
             return std::make_shared<TableCatalog>(config);
         }()),
         engine({.require_auth = false}, catalog) {
@@ -208,22 +212,24 @@ void ExactRowsAndForms() {
     assert(empty_write->position.revision == empty_version);
     assert(empty_push.items[6].items.front().items[3].text == "form");
     assert(empty_push.items[6].items.front().items[4].type == '_');
+}
 
-    // The current expiry producer uses this identity and the chunk path.
-    {
-        auto lease = table->Acquire();
-        const ScopedWriteUser expiry("@expire");
-        (void)lease->store().TransformChunkState({1, 0}, {}, false, [](ChunkState& state) {
-            std::fill(state.payload.begin(), state.payload.end(), 0U);
-            std::fill(state.presence_bitmap.begin(), state.presence_bitmap.end(), 0U);
-            state.vars = ChunkVars{};
-        });
-    }
+void ExpiryProducesForm() {
+    Fixture f("chunkdb-replication-expiry");
+    f.Ok("CREATE TABLE t (n u8, until u64) CHUNK 2 x 2 WITH expire_column = until");
+    auto table = f.catalog->Require("t");
+    auto replica = table->SubscribeFeed(Replication());
+    const auto written = Unsigned(Parse(f.Run("SET BLOCK 0 0 IN t n = 1, until = 1")));
+    assert(feed_test::Next(*replica)->position.revision == written);
+
+    ExpiryTestAccess::RunSweep(*f.catalog, "t");
     const auto expired = feed_test::Next(*replica);
     const auto expired_push = ReadCommit(*expired, 2U);
+    assert(expired->position.revision > written);
     assert(expired_push.items[4].text == "@expire");
     assert(expired_push.items[6].items.front().items[3].text == "form");
     assert(expired_push.items[6].items.front().items[4].type == '_');
+    assert(f.Run("GET BLOCK 0 0 FROM t") == "_\r\n");
 }
 
 void TransactionsAndSchema() {
@@ -360,6 +366,125 @@ void OrdersInlineCollectionAfterItsWrite() {
     assert(collect->kind == FeedEntry::Kind::kCollect && collect->position.revision > erased);
 }
 
+void CollectionCursorFailureKeepsSlotAndOrdinaryFeed() {
+    Fixture f("chunkdb-replication-cursor-failure");
+    f.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+    auto table = f.catalog->Require("t");
+    (void)table->CreateFeedSlot("consumer");
+    auto ordinary = table->SubscribeFeed();
+    auto replica = table->SubscribeFeed(Replication());
+    const auto written = Unsigned(Parse(f.Run("SET BLOCK 0 0 IN t n = 1")));
+    assert(feed_test::Next(*ordinary)->position.revision == written);
+    assert(feed_test::Next(*replica)->position.revision == written);
+    const auto erased = Unsigned(Parse(f.Run("DELETE BLOCK 0 0 FROM t")));
+    assert(feed_test::Next(*ordinary)->position.revision == erased);
+    const auto deletion = feed_test::Next(*replica)->position;
+    assert(deletion.revision == erased);
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_VERSION_RESERVE_FAIL_ONCE", "1");
+        auto lease = table->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+    }
+    assert(feed_test::Next(*replica)->kind == FeedEntry::Kind::kResync);
+    auto resumed = table->SubscribeFeed(Replication(deletion));
+    assert(feed_test::Next(*resumed)->kind == FeedEntry::Kind::kResync);
+    FeedSlotTestAccess::Sync(*table);
+    const auto next = Unsigned(Parse(f.Run("SET BLOCK 4 0 IN t n = 2")));
+    assert(feed_test::Next(*ordinary)->position.revision == next);
+    assert(feed_test::Next(*replica)->position.revision == next);
+    FeedSlotTestAccess::Sync(*table);
+    const auto slots = table->ListFeedSlots(false);
+    assert(slots.size() == 1U && slots.front().durable_watermark >= next);
+}
+
+void DenseChunkKeepsReplicationHistory(bool watch_ordinary) {
+    Fixture f("chunkdb-replication-dense");
+    f.Ok("CREATE TABLE t (n u8) CHUNK 1024 x 1024");
+    auto table = f.catalog->Require("t");
+    auto options = Replication();
+    if (watch_ordinary) options.buffer_bytes = 8U * 1024U * 1024U;
+    auto replica = table->SubscribeFeed(options);
+    std::unique_ptr<FeedSubscription> ordinary;
+    if (watch_ordinary) ordinary = table->SubscribeFeed({.buffer_bytes = options.buffer_bytes});
+    const auto geometry = table->geometry();
+    const ChunkState full{.version = 1U, .payload = std::vector<std::uint8_t>(geometry.ChunkPayloadBytes(), 7U),
+        .presence_bitmap = std::vector<std::uint8_t>(ChunkPresenceBitmapBytes(geometry), 0xffU), .vars = {}, .written = true};
+    const auto form = EncodeSectionedChunkState(geometry, full, kVarMaxChunkBytesLimit);
+    const std::array<std::optional<std::string>, 1> args{std::string(form.begin(), form.end())};
+    const auto revision = Unsigned(Parse(f.Run("SET CHUNK 0 0 IN t $1", args)));
+    const auto entry = feed_test::Next(*replica);
+    const auto push = ReadCommit(*entry, 2U);
+    const auto& chunk = push.items[6].items.front().items;
+    const auto get = f.Run("GET CHUNK 0 0 FROM t");
+    assert(entry->position.revision == revision && chunk[3].text == "form" && chunk[4].text == Parse(get).text);
+    if (ordinary) assert(feed_test::Next(*ordinary)->kind == FeedEntry::Kind::kResync);
+    assert(FeedTestAccess::BufferedBytes(*table) <= replica->buffer_bytes());
+}
+
+void CompactionWakesWaitingSubscriber() {
+    using namespace std::chrono_literals;
+    Fixture f("chunkdb-replication-compaction-wake");
+    f.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+    auto table = f.catalog->Require("t");
+    auto replica = table->SubscribeFeed(Replication());
+    (void)Unsigned(Parse(f.Run("SET BLOCK 0 0 IN t n = 1")));
+    (void)feed_test::Next(*replica);
+    const auto erased = Unsigned(Parse(f.Run("DELETE BLOCK 0 0 FROM t")));
+    (void)feed_test::Next(*replica);
+    {
+        auto lease = table->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+    }
+    assert(feed_test::Next(*replica)->kind == FeedEntry::Kind::kCollect);
+    feed_test::Pause pause(FeedTestHook::Point::kBeforeNextWait);
+    FeedTestAccess::SetHook(*table, &pause);
+    auto waiting = std::async(std::launch::async, [&] { return replica->Next(30s); });
+    (void)pause.Wait();
+    pause.Release();
+    assert(Unsigned(Parse(f.Run("COMPACT TOMBSTONES t BEFORE " + std::to_string(erased + 1U)))) == erased);
+    assert(waiting.wait_for(10s) == std::future_status::ready);
+    const auto result = waiting.get();
+    assert(result && result->kind == FeedEntry::Kind::kCompact);
+    FeedTestAccess::SetHook(*table, nullptr);
+}
+
+void MaintenanceReservationLeavesReadsUnblocked() {
+    using namespace std::chrono_literals;
+    Fixture f("chunkdb-replication-reservation");
+    f.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+    auto table = f.catalog->Require("t");
+    auto replica = table->SubscribeFeed(Replication());
+    (void)Unsigned(Parse(f.Run("SET BLOCK 0 0 IN t n = 1")));
+    (void)feed_test::Next(*replica);
+    const auto erased = Unsigned(Parse(f.Run("DELETE BLOCK 0 0 FROM t")));
+    assert(feed_test::Next(*replica)->position.revision == erased);
+
+    feed_test::Pause pause(FeedTestHook::Point::kBeforeMaintenanceVersion);
+    FeedTestAccess::SetHook(*table, &pause);
+    auto checkpoint = std::async(std::launch::async, [&] {
+        auto lease = table->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+    });
+    (void)pause.Wait();
+    auto reader = std::async(std::launch::async, [&] { return replica->Progress(); });
+    assert(reader.wait_for(10s) == std::future_status::ready);
+    const auto progress = reader.get();
+    assert(progress && progress->revision == erased);
+
+    auto writer = std::async(std::launch::async, [&] {
+        return Unsigned(Parse(f.Run("SET BLOCK 4 0 IN t n = 2")));
+    });
+    assert(writer.wait_for(10s) == std::future_status::ready);
+    const auto written = writer.get();
+    assert(FeedTestAccess::Watermark(*table) < written);
+    pause.Release();
+    checkpoint.get();
+    assert(feed_test::Next(*replica)->position.revision == written);
+    const auto collected = feed_test::Next(*replica);
+    assert(collected->kind == FeedEntry::Kind::kCollect && collected->position.revision > written);
+    FeedTestAccess::SetHook(*table, nullptr);
+}
+
 void RefusesFiltersAndSlots() {
     Fixture f("chunkdb-replication-options");
     f.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
@@ -413,10 +538,16 @@ void BoundedHistory() {
 
 int main() {
     ExactRowsAndForms();
+    ExpiryProducesForm();
     TransactionsAndSchema();
     CollectionAndCatchUp();
     OrdersConcurrentCommits();
     OrdersInlineCollectionAfterItsWrite();
+    CollectionCursorFailureKeepsSlotAndOrdinaryFeed();
+    DenseChunkKeepsReplicationHistory(false);
+    DenseChunkKeepsReplicationHistory(true);
+    CompactionWakesWaitingSubscriber();
+    MaintenanceReservationLeavesReadsUnblocked();
     RefusesFiltersAndSlots();
     ResyncsAcrossOrdinaryOnlyHistory();
     BoundedHistory();

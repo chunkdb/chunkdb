@@ -60,9 +60,9 @@ enum class ServerRight : std::uint8_t;
 
 // Deterministic command interleavings, following the feed hooks.
 struct CommandEngineTestHook {
-    enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kBeforeTxnBudgetReclaim,
+    enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
-        kBeforeCatalogRefresh };
+        kBeforeCatalogRefresh, kAfterCatalogMark, kAfterCatalogTablesCaptured };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -85,7 +85,7 @@ struct EngineConfig {
     // (--auth none, for local development), HELLO 3 logs in without a user,
     // with every right.
     bool require_auth = true;
-    // BACKUP destinations are relative to this directory; empty disables BACKUP.
+    // BACKUP TO destinations are relative to this directory; empty disables BACKUP TO.
     std::filesystem::path backup_dir{};
     std::shared_ptr<UserRegistry> users{};
     // Failed logins that close a connection; failed logins from one source
@@ -137,6 +137,7 @@ struct ChunkCoordLess {
 };
 
 struct SessionTransaction;
+class BackupStreamTransport;
 
 // An engine's open transactions and the bytes of their private copies.
 struct TxnBudget {
@@ -179,7 +180,10 @@ struct SessionTransaction {
     std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes{};
     // The bytes of `writes`, also counted in budget->bytes.
     std::size_t bytes = 0;
-    // Set when a statement got CONFLICT: the snapshot and the writes are
+    // The message a write's PUBLISH gave, which COMMIT publishes; at most
+    // kMaxFeedMessageBytes, outside `bytes`.
+    std::optional<FeedMessage> message{};
+    // Set when a statement got CONFLICT: the snapshot, writes and message are
     // gone, and every statement but COMMIT and ROLLBACK answers this reply,
     // so a statement sent after the conflict never runs outside the
     // transaction.
@@ -190,19 +194,21 @@ struct SessionTransaction {
         std::unique_ptr<TxnSnapshot> snapshot;
         std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes;
         std::set<ChunkCoord, ChunkCoordLess> read_set;
+        std::optional<FeedMessage> message{};
     };
 
     // Ends the transaction, keeping `reply` as the answer and releasing its
-    // bytes; the snapshot and the copies are returned, so a caller holding a
-    // lock can destroy them after releasing it.
+    // bytes; the snapshot, copies and message are returned, so a caller
+    // holding a lock can destroy them after releasing it.
     [[nodiscard]] Released Detach(std::string reply) {
-        Released released{std::move(snapshot), std::exchange(writes, {}), std::exchange(read_set, {})};
+        Released released{std::move(snapshot), std::exchange(writes, {}), std::exchange(read_set, {}),
+            std::exchange(message, std::nullopt)};
         budget->bytes.fetch_sub(bytes);
         bytes = 0;
         aborted = std::move(reply);
         return released;
     }
-    // Drops the snapshot and the writes, keeping `reply` as the answer.
+    // Drops the snapshot, writes and message, keeping `reply` as the answer.
     void Abort(std::string reply) { (void)Detach(std::move(reply)); }
 };
 
@@ -357,7 +363,8 @@ class CommandEngine {
         std::string_view line,
         std::span<const std::optional<std::string>> parameters = {},
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
-        const std::function<void(std::size_t)>* reserve_reply = nullptr);
+        const std::function<void(std::size_t)>* reserve_reply = nullptr,
+        BackupStreamTransport* backup_stream = nullptr);
     [[nodiscard]] std::string RejectPayload(SessionState& session, std::string_view line, std::string response);
     // The error that ends a watch whose user lost READ on `table`: NO_TABLE,
     // as a statement on a table the user cannot see gets, or AUTH_REQUIRED
@@ -403,6 +410,9 @@ class CommandEngine {
 
     EngineConfig config_;
     std::shared_ptr<TableCatalog> catalog_;
+    // APPLY's tables by epoch, checked against the catalog on each use.
+    mutable std::mutex epoch_tables_mutex_;
+    mutable std::map<StoreId, std::weak_ptr<Table>> epoch_tables_;
     std::shared_ptr<MetricsRegistry> metrics_;
     // SHOW STATUS reports the time since.
     const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
@@ -417,6 +427,8 @@ class CommandEngine {
     std::shared_ptr<CatalogFeed> catalog_feed_;
     // The records of the catalog feed (engine_cql.cpp).
     [[nodiscard]] CatalogState ReadCatalog(const CatalogScope& scope) const;
+    // Digest of the catalog inputs that can change at startup (engine_cql.cpp).
+    [[nodiscard]] std::array<std::uint8_t, 16> CatalogDigest() const;
 
     // The error reply for an exception a command threw.
     [[nodiscard]] static std::string ErrorReply(const std::exception& error);
@@ -429,7 +441,8 @@ class CommandEngine {
         MetricsRegistry::CommandClass& command_class,
         StatementLogInfo* info,
         std::unique_ptr<ReplyContinuation>* continuation,
-        const std::function<void(std::size_t)>* reserve_reply);
+        const std::function<void(std::size_t)>* reserve_reply,
+        BackupStreamTransport* backup_stream);
     // Writes the audit and slow-statement lines of a finished statement.
     void LogStatement(
         const SessionState& session,
@@ -492,6 +505,9 @@ class CommandEngine {
     // Whether the session's user holds `right`; every right without auth.
     [[nodiscard]] bool HasServerRight(SessionState& session, ServerRight right) const;
     // MONITOR, or ADMIN on `*`, which includes what MONITOR allows.
+    void RequireReplication(SessionState& session) const;
+    // The table APPLY writes into: the one whose epoch the push names.
+    [[nodiscard]] std::shared_ptr<Table> TableOfEpoch(const StoreId& epoch) const;
     void RequireMonitor(SessionState& session) const;
     // CREATE TABLE: ADMIN on the name, on a prefix of it, or on `*`.
     void RequireCreateRight(SessionState& session, const std::string& table) const;
