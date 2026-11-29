@@ -1,1 +1,1 @@
-- Pair checked commit-group journal records with live WAL discovery before planning recovery. (#136)
+- Pair checked commit-group journal records with live WAL discovery, bound the journal index memory, and distinguish torn payloads from later framing before planning recovery. (#136)

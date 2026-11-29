@@ -295,6 +295,52 @@ CommitRecordHeader InspectCommitGroupRecordHeader(Bytes bytes, const CommitGroup
     return header;
 }
 
+std::optional<std::uint64_t> RecoverCommitDecisionExtent(
+    std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read) {
+    constexpr auto start = kCommitRecordHeaderBytes + kDecisionPrefixBytes;
+    if (available < start + 4U) return {};
+    const auto payload_limit = std::min<std::uint64_t>(available, kMaxCommitDecisionBytes) - 4U;
+    std::array<std::uint8_t, kDecisionPrefixBytes> prefix{};
+    read(kCommitRecordHeaderBytes, prefix);
+    Reader fields(prefix);
+    (void)fields.Take(24U);  // Mode, flags, transaction and time.
+    const auto members = fields.UInt(8U);
+    const auto results = fields.UInt(8U);
+    const auto user = fields.UInt(4U), id = fields.UInt(4U), tag = fields.UInt(4U);
+    if (id > 64U || tag > 256U || user + id + tag > payload_limit - start) return {};
+    auto end = start + user + id + tag;
+    if (members > (payload_limit - end) / kCommitGroupMemberBytes) return {};
+    end += members * kCommitGroupMemberBytes;
+    if (results > (payload_limit - end) / kResultPrefixBytes) return {};
+    std::array<std::uint8_t, kResultPrefixBytes> result{};
+    for (std::uint64_t i = 0U; i < results; ++i) {
+        if (payload_limit - end < result.size()) return {};
+        read(end, result);
+        end += result.size();
+        const auto name = Reader(Bytes(result).subspan(24U)).UInt(4U);
+        if (name == 0U || name > payload_limit - end) return {};
+        end += name;
+    }
+
+    // Restoring the two lengths and the header CRC must reproduce the original
+    // final CRC at the independently measured trailer.
+    Writer(std::span(header).subspan(8U, 8U)).UInt(end + 4U, 8U);
+    Writer(std::span(header).subspan(48U, 8U)).UInt(end - kCommitRecordHeaderBytes, 8U);
+    PutCrc(header, 60U);
+    auto crc = Crc32(header.data(), header.size());
+    std::array<std::uint8_t, 64U * 1024U> block;
+    for (std::uint64_t at = kCommitRecordHeaderBytes; at < end;) {
+        const auto amount = static_cast<std::size_t>(std::min<std::uint64_t>(block.size(), end - at));
+        read(at, std::span(block).first(amount));
+        crc = Crc32Extend(crc, block.data(), amount);
+        at += amount;
+    }
+    std::array<std::uint8_t, 4U> trailer{};
+    read(end, trailer);
+    if (Reader(trailer).UInt(4U) != crc) return {};
+    return end + trailer.size();
+}
+
 std::vector<std::uint8_t> SerializeCommitGroupDecision(const CommitGroupDecision& decision) {
     std::vector<std::uint8_t> bytes(DecisionSize(decision));
     EnvelopeHeader(bytes, CommitRecordKind::kDecision, decision.directory_id, decision.id);

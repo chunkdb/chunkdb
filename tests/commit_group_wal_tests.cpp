@@ -201,7 +201,10 @@ void CutsAndDamage() {
     const auto unverified_tail = Scan(wal, geometry);
     assert(unverified_tail.scan.end == CommitGroupWalEnd::kCrashTail &&
         unverified_tail.scan.complete_bytes == prefix.size());
-    Append(wal, Frame(4U, WalGroupRef{{5U}, 1U, 0U}));
+    const auto following_group = Frame(4U, WalGroupRef{{5U}, 1U, 0U});
+    Append(wal, following_group);
+    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
+    wal[prefix.size() + oversized_tlv.size() - 1U] ^= 1U;
     RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
 
     wal = prefix;
@@ -241,6 +244,34 @@ void CutsAndDamage() {
     RejectWith("failed to read measured WAL extent", [&] {
         (void)ScanCommitGroupWal(short_input, prefix.size() + 1U, geometry, kCoord, kTable, kGrouped, [](const auto&) {});
     });
+}
+
+void DamagedBodyContainingFrame() {
+    const auto base = MakeGeometry();
+    const auto blocks = AddColumn(base.layout().schema(), {.id = 0U, .name = "data",
+        .type = {ColumnKind::kBytes, 1024U}, .nullable = true, .default_value = {}});
+    auto config = base.config();
+    config.block_bits = FixedBitsPerBlock(blocks);
+    const Geometry geometry(config, blocks);
+    const auto following = Frame(3U, WalGroupRef{kGroup, 1U, 0U}, 7U, 2U);
+
+    Bytes outer;
+    WalFrameBuilder writer(&outer, 2U);
+    writer.AppendVarPut({2U, 0U}, std::span(following).first(FrameBodyOffset(following)));
+    (void)writer.Finish(2U, 20U);
+    auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    const auto cut = wal.size();
+    Append(wal, outer);
+    const auto next = wal.size();
+    assert(Scan(wal, geometry).scan.complete_bytes == next);
+    wal.back() ^= 1U;
+    wal.resize(next + 128U, 0U);
+    const auto tail = Scan(wal, geometry);
+    assert(tail.frames.empty() && tail.scan.end == CommitGroupWalEnd::kCrashTail && tail.scan.complete_bytes == cut);
+
+    wal.resize(next);
+    Append(wal, following);
+    RejectWith("frame_crc_mismatch", [&] { (void)Scan(wal, geometry); });
 }
 
 void SchemaOrder() {
@@ -441,6 +472,7 @@ int main() {
     owner_artifact_allocation::CalibrateAligned();
     ExactMemberBinding();
     CutsAndDamage();
+    DamagedBodyContainingFrame();
     SchemaOrder();
     TornPublishContainingFrame();
     LongSchemaHistoryUsesCompactShapes();

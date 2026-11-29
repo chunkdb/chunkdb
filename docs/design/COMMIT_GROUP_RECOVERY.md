@@ -87,8 +87,8 @@ A plan-storage failure refuses recovery before changing original files.
 The per-WAL discovery reader is implemented for a pinned, measured live WAL supplied with its admitted table context.
 It uses the ordinary WAL parser and streams each complete GROUP frame to a private visitor with its epoch, dimensions, coordinate, producing identity, group reference, offset, length and raw SHA-256.
 It distinguishes an interrupted creation from a header-only WAL and reports the last complete boundary above a valid header.
-It checks later framing after an incomplete TLV header only where a complete TLV prefix and the preceding header and body CRCs independently establish the boundary. Bytes inside a torn binary message are insufficient evidence.
-Other unverified header failures use the live-WAL later-header check. A complete invalid frame or evidence of later framing refuses discovery.
+It checks later framing after an incomplete TLV header only where a complete TLV prefix and the preceding frame's header CRC with the corrected TLV length establish the boundary, even if that frame's body CRC fails. Bytes inside a torn binary message are insufficient evidence.
+After a body CRC failure with a checked header, the search begins at the declared frame end. Other unverified header failures use the live-WAL later-header check. A complete invalid frame or evidence of later framing refuses discovery.
 It checks increasing revisions and nondecreasing schemas before reporting a member. Structural validation keeps the frame bytes, bounded metadata scratch and the two spans needed to check a collection reset. It avoids replay descriptors and copies of the frame's variable values.
 A scan shares compact block shapes across a table's WALs, derived in one reverse pass over the admitted schema changes. Chunk-column records use a single cached schema row for the last requested version.
 A decision check binds those facts to its exact changed member, including the ordinal and claimed count.
@@ -106,6 +106,16 @@ Its first frame on every discovered coordinate is a rollback boundary, and the c
 A valid header with no preceding producing frame is an unwritten base; retaining that header after rollback does not invent a producing identity.
 All found members, overlapping later groups and their transitive rollback cuts are gathered and validated before any truncation, orphan cleanup or archive-alias normalization.
 A crash after different-table member appends but before decision append therefore cannot leave one table repaired while another still exposes the group.
+
+## Implementation handoff
+
+The input pass supplies checked journal records and managed live WAL facts from one owner. A whole-group planner needs both before it can distinguish an interrupted append from damage or let a constructor apply or discard any member. Two-chunk `COMMIT` still uses synced intents, and serving replay refuses unresolved GROUP frames.
+
+1. Admit the whole-group plan by joining decisions, receipts and exact members, checking anchors, prefixes and coverage, and closing over all dependent rollback cuts.
+2. Make group repair restart-safe, hand admitted replay to startup before any per-table trim, and use the same evidence for read-only admission and verification.
+3. Enable canonical ACTIVE publication under the owner permit with crash-safe checkpoint coverage, dependency settlement and journal retirement in place.
+4. Publish single-table groups in global lock order, with relaxed acknowledgement after decision append and synced acknowledgement after member sync and certified decision publication.
+5. Deliver the group at one feed position, then connect area and batch writes (#145) and follower `APPLY GROUP` (#146).
 
 ## Relaxed publication and durable metadata cuts
 

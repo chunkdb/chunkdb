@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -110,6 +111,14 @@ struct CommitRecordHeader {
     std::uint64_t payload_bytes = 0U;
     friend bool operator==(const CommitRecordHeader&, const CommitRecordHeader&) = default;
 };
+
+using CommitJournalReader = std::function<void(std::uint64_t offset, std::span<std::uint8_t> bytes)>;
+
+// The caller supplies an admitted decision header declaring more than the
+// available bytes. The reader is relative to that record. A shorter boundary
+// needs both the payload's field extents and its original final checksum.
+[[nodiscard]] std::optional<std::uint64_t> RecoverCommitDecisionExtent(
+    std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read);
 
 struct CommitJournalContext {
     CommitGroupId directory_id{};

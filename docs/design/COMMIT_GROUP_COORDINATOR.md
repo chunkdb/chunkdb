@@ -45,7 +45,9 @@ Journal records are admitted only as records: member frames, rollback bases and 
 
 `DiscoverRecoveryInputs` requires a quiescent exclusive writer and the canonical ACTIVE root. It admits that root's selection while streaming the selected journal's decoded decisions and receipts with their offsets, extents, raw digests and whether each falls within the selected certified cut. It then streams managed live WAL frames and boundary facts under the same owner. The certified flag describes journal bytes only, including for a relaxed decision whose member durability still needs a separate proof.
 
-The journal is measured and scanned through the same pinned handle. The coordinator checks its native journal directory and file identities, file timestamps and extent before and after that scan, then reopens the selected generation to recheck the binding after WAL enumeration. It also rechecks the current root, selected cut and live WAL bindings. `ValidateRecoveryInputs` repeats those binding checks before plan admission under the same quiescence. Callers discard all visitor results on any refusal, including a refusal after delivery. The scanner delivers one decoded record at a time and retains its existing index for checking decision and receipt uniqueness.
+The journal is measured and scanned through the same pinned handle. The coordinator checks its native journal directory and file identities, file timestamps and extent before and after that scan, then reopens the selected generation to recheck the binding after WAL enumeration. It also rechecks the current root, selected cut and live WAL bindings. `ValidateRecoveryInputs` repeats those binding checks before plan admission under the same quiescence. Callers discard all visitor results on any refusal, including a refusal after delivery.
+
+The scan delivers one decoded record at a time. A private temporary radix index holds one leaf and at most one branch per decision, with lookups bounded by the 128-bit key width. The scan returns cut and boundary facts without storing the uncertified suffix or append state in memory.
 
 ## Verification
 

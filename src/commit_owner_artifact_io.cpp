@@ -317,6 +317,25 @@ void WriteAt(const Native& file, std::uint64_t offset, std::span<const std::uint
         offset += amount; bytes = bytes.subspan(amount);
     }
 }
+Native OpenJournalScratch() {
+    const auto directory = std::filesystem::temp_directory_path();
+    const auto name = ".chunkdb-group-scan-" + Hex(crypto::RandomBytes(16U));
+    const auto path = directory / name;
+#ifdef _WIN32
+    OwnerOnlySecurity security(path);
+    Native file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0U, security.attributes(), CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+    if (!file) NativeError("create journal recovery scratch");
+    CheckType(file.get(), false);
+#else
+    const auto parent = OpenRoot(directory, false);
+    Native file(::openat(parent.get(), name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (!file) NativeError("create journal recovery scratch");
+    if (::unlinkat(parent.get(), name.c_str(), 0) != 0) NativeError("unlink journal recovery scratch");
+    RequireOwnerOnlyDescriptor(file.get(), path);
+#endif
+    return file;
+}
 void SyncFile(const Native& file, const std::filesystem::path& label) {
 #ifdef _WIN32
     SyncOwnerFileHandle(file.get(), label);
@@ -773,6 +792,25 @@ CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& cer
     if (impl_->writable) impl_->groups = scan.groups;
     impl_->tail = scan.complete_bytes != measured;
     impl_->end = impl_->tail ? std::nullopt : std::optional<std::uint64_t>(measured);
+    return scan;
+}
+CommitJournalScan CommitGroupJournalFile::ScanForRecovery(const CommitJournalInventory& certified,
+    std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) const {
+    if (impl_->writable) Damage("recovery scan requires a read-only journal view");
+    if (certified.context != impl_->context) Damage("inventory names another journal generation");
+    const auto& file = impl_->file;
+    const auto measured = Extent(file);
+    Native temporary;
+    const CommitJournalScratch scratch{
+        [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(temporary, offset, bytes); },
+        [&](std::uint64_t offset, std::span<const std::uint8_t> bytes) {
+            if (!temporary) temporary = OpenJournalScratch();
+            WriteAt(temporary, offset, bytes);
+        },
+    };
+    const auto read = [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(file, offset, bytes); };
+    auto scan = ScanCommitJournal(certified, measured, read, cursors, visit, &scratch);
+    if (Extent(file) != measured) Damage("journal changed during admission");
     return scan;
 }
 std::uint64_t CommitGroupJournalFile::Append(std::span<const std::uint8_t> record) {

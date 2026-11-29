@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -228,6 +229,7 @@ template <bool KeepReplay = true>
         return false;
     }
     const auto total = static_cast<std::size_t>(total64);
+    if constexpr (!KeepReplay) frame->size = total;  // Checked header extent, even if the body CRC fails.
     const std::size_t records_begin = cursor + header_size;
     const std::size_t records_end = records_begin + body_size;
     if (Crc32(wal.data() + records_begin, body_size) != ReadLe32(wal, records_end)) {
@@ -458,8 +460,8 @@ template <bool KeepReplay = true>
 
 // A partial TLV area can contain arbitrary FRM2 bytes. For discovery only,
 // look for a preceding frame boundary independently of the later header:
-// a complete TLV prefix, the original header CRC with the corrected length,
-// and the body CRC must all lead to that exact later header.
+// a complete TLV prefix and the original header CRC with the corrected length
+// must lead to that exact later header. The body may itself be damaged.
 [[nodiscard]] bool HasFrameAfterDamagedTlvLength(const std::vector<std::uint8_t>& wal, std::size_t at) {
     constexpr auto fixed = kWalFrameFixedHeaderSize;
     constexpr std::size_t length_at = 22U;
@@ -478,13 +480,12 @@ template <bool KeepReplay = true>
             if (later_crc <= wal.size() - kWalFrameHeaderCrcSize &&
                 Crc32(wal.data() + next + kWalFrameMagicSize, later_crc - next - kWalFrameMagicSize) == ReadLe32(wal, later_crc)) {
                 const auto length = end - at - fixed;
+                if (length > std::numeric_limits<std::uint16_t>::max() || next - at > kMaxWalFrameBytes) return false;
                 const std::array corrected{static_cast<std::uint8_t>(length), static_cast<std::uint8_t>(length >> 8U)};
                 auto crc = Crc32Extend(prefix_crc, corrected.data(), corrected.size());
                 crc = Crc32Extend(crc, wal.data() + at + length_at + corrected.size(),
                     end - at - length_at - corrected.size());
-                if (crc == ReadLe32(wal, end) &&
-                    Crc32(wal.data() + body, body_size) == ReadLe32(wal, body + body_size))
-                    return true;
+                if (crc == ReadLe32(wal, end)) return true;
             }
         }
         if (last - end < kWalTlvHeaderSize) break;
@@ -778,9 +779,12 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source
                 (features.incompat & kFeatureMessages) != 0U, &frame, &reason, &reaches_end, &intact,
                 source.Size() - offset, &schema)) {
             if (!intact) {
+                // With a checked header, scan after the declared frame, beginning
+                // with the byte immediately after the damaged body checksum.
+                const auto search_after = reason == "frame_crc_mismatch" ? offset + frame.size - 1U : offset;
                 const bool recovery_tail = reaches_end
                     ? reason != "partial_frame_header" || !HasFrameAfterDamagedTlvLength(window.bytes, window.offset)
-                    : !source.HasLaterFrameHeader(offset);
+                    : !source.HasLaterFrameHeader(search_after);
                 if (recovery_tail) return {CommitGroupWalEnd::kCrashTail, offset};
             }
             throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": " + reason);

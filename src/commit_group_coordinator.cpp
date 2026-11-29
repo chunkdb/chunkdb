@@ -64,7 +64,8 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
     // ID entries are bound to decisions only by the ID work, so none is admitted yet.
     if (selection.ids.header.entry_count != 0U) Fail("retained ID entries are not admitted by this build");
     const std::uint64_t cursors[] = {selection.ids.header.replay.bytes, root.reference_replay.bytes};
-    selection.scan = journal.Scan(selection.journal.value, cursors, visit);
+    selection.scan = binding ? journal.ScanForRecovery(selection.journal.value, cursors, visit)
+                             : journal.Scan(selection.journal.value, cursors);
     if (binding && journal.ReadBinding() != *binding) Fail("native journal changed during admission");
     ValidateCommitOwnerSelections(root, {selection.journal.reference, selection.journal.value, selection.scan.certified,
         selection.ids.reference, selection.ids.header, selection.scan.cursors[0], selection.scan.cursors[1]});

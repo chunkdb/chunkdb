@@ -69,6 +69,8 @@ class CommitGroupJournalFile {
     friend class CommitOwnerArtifactIo;
     friend class CommitGroupCoordinator;
     [[nodiscard]] crypto::Sha256Digest ReadBinding() const;
+    [[nodiscard]] CommitJournalScan ScanForRecovery(const CommitJournalInventory& certified,
+        std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) const;
     struct Impl;
     explicit CommitGroupJournalFile(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;

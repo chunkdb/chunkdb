@@ -126,6 +126,7 @@ A refused scan withdraws any end that the file admitted before it.
 An append requires the measured extent to equal that end, admits the complete record against the directory and the group rules of the generation, and writes it without syncing; a separate sync makes it durable.
 A failed write or sync fences that file object; only a fresh object whose scan from disk admits a new end can append again.
 Read-only views open both handles without write rights and refuse append and sync.
+The recovery scan opens a private scratch file on its first decision in the system temporary directory. POSIX unlinks its name before use, and Windows opens it with delete-on-close. Scratch files are never selected by an owner root. Scratch I/O or validation failure refuses the observation.
 Tail truncation is not implemented, so a generation with a tail above the cut cannot be appended to in this build.
 
 ## Canonical INACTIVE root

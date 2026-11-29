@@ -69,12 +69,12 @@ CommitJournalInventory Certify(const Bytes& bytes, std::uint64_t cut, const Comm
     return {context, 1U, {cut, group, kind, Prefix(bytes, cut)}};
 }
 CommitJournalScan Scan(const Bytes& bytes, const CommitJournalInventory& inventory,
-    std::vector<std::uint64_t> cursors = {}, const CommitJournalVisitor& visit = {}) {
+    std::vector<std::uint64_t> cursors = {}, const CommitJournalVisitor& visit = {}, const CommitJournalScratch* scratch = nullptr) {
     const CommitJournalReader read = [&](std::uint64_t at, std::span<std::uint8_t> out) {
         assert(at <= bytes.size() && out.size() <= bytes.size() - at);
         std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(at), out.size(), out.begin());
     };
-    return ScanCommitJournal(inventory, bytes.size(), read, cursors, visit);
+    return ScanCommitJournal(inventory, bytes.size(), read, cursors, visit, scratch);
 }
 
 void LeafName() {
@@ -215,6 +215,9 @@ void TailShapes() {
     // With a valid header the search starts after the declared body, so the
     // embedded header of a torn final record is not mistaken for later framing.
     auto embedded_crc = base; embedded_crc.Add(Decision(kB, 1U, Bytes(header.begin(), header.begin() + 64)));
+    auto embedded_torn = embedded_crc;
+    embedded_torn.bytes.pop_back();
+    tail(embedded_torn.bytes, cut);
     embedded_crc.bytes.back() ^= 0x01U; tail(embedded_crc.bytes, cut);
     // A seal is refused wherever its header is valid, even when its body is torn.
     auto whole_seal = base; whole_seal.Add(Seal(b));
@@ -251,6 +254,68 @@ void Groups() {
     RejectWith("conflicting decisions for one group at offset", [&] {
         (void)Scan(repeated.bytes, Certify(repeated.bytes, repeated.ends[2], kA, CommitRecordKind::kDecision));
     });
+}
+
+void RecoveryIndex() {
+    constexpr std::size_t count = 512U;
+    Journal journal;
+    const auto target = Decision(kA);
+    journal.Add(target);
+    const auto cut = Certify(journal.bytes, journal.ends.back(), kA, CommitRecordKind::kDecision);
+    for (std::size_t i = 0U; i < count; ++i) {
+        CommitGroupId group{0x30U};
+        group[1] = static_cast<std::uint8_t>(i);
+        group.back() = static_cast<std::uint8_t>(i >> 8U);
+        journal.Add(Decision(group));
+    }
+    const auto receipt = Receipt(kA, target);
+    journal.Add(receipt);
+
+    // Reserve the scratch outside the allocation guard, as the native scan
+    // does on disk. Writes must append or update a complete existing node.
+    Bytes storage(journal.bytes.size());
+    std::size_t used = 0U;
+    bool corrupt = false;
+    const CommitJournalScratch scratch{
+        [&](std::uint64_t at, std::span<std::uint8_t> out) {
+            assert(at <= used && out.size() <= used - at);
+            std::copy_n(storage.begin() + static_cast<std::ptrdiff_t>(at), out.size(), out.begin());
+            if (corrupt) out.back() ^= 1U;
+        },
+        [&](std::uint64_t at, std::span<const std::uint8_t> bytes) {
+            assert(at <= used && at + bytes.size() <= storage.size());
+            std::copy(bytes.begin(), bytes.end(), storage.begin() + static_cast<std::ptrdiff_t>(at));
+            used = std::max(used, static_cast<std::size_t>(at) + bytes.size());
+        },
+    };
+    std::size_t seen = 0U;
+    {
+        const owner_artifact_allocation::Guard bounded(4096U);
+        const auto scan = Scan(journal.bytes, cut, {cut.certified.bytes},
+            [&](const auto&, bool certified, const auto&) { assert(certified == (seen == 0U)); ++seen; }, &scratch);
+        assert(scan.complete_bytes == journal.bytes.size() && scan.certified.cut == cut.certified);
+        assert(scan.uncertified.empty() && scan.groups.empty());
+    }
+    assert(seen == count + 2U && used > 4096U);
+
+    const auto checked = [&](const Journal& input) {
+        used = 0U;
+        return Scan(input.bytes, cut, {}, {}, &scratch);
+    };
+    auto duplicate = journal;
+    duplicate.Add(receipt);
+    RejectWith("duplicate receipt", [&] { (void)checked(duplicate); });
+    duplicate = journal;
+    duplicate.Add(target);
+    RejectWith("conflicting decisions", [&] { (void)checked(duplicate); });
+    Journal wrong;
+    wrong.Add(target).Add(Receipt(kA, Decision(kA, 2U)));
+    RejectWith("has no matching decision", [&] { (void)checked(wrong); });
+    Journal missing;
+    missing.Add(target).Add(Receipt(kB, target));
+    RejectWith("has no matching decision", [&] { (void)checked(missing); });
+    corrupt = true;
+    RejectWith("invalid recovery scratch index node", [&] { (void)checked(journal); });
 }
 void InventoryBinding() {
     Journal journal; journal.Add(Decision(kA));
@@ -309,7 +374,8 @@ int main(int argc, char** argv) {
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"leaf-name", LeafName}, Case{"empty", Empty}, Case{"certified-suffix", CertifiedSuffix},
         Case{"recovery-records", RecoveryRecords}, Case{"truncation", Truncation}, Case{"certified-bytes", CertifiedBytes}, Case{"tail-shapes", TailShapes},
-        Case{"malformed", Malformed}, Case{"groups", Groups}, Case{"inventory-binding", InventoryBinding},
+        Case{"malformed", Malformed}, Case{"groups", Groups}, Case{"recovery-index", RecoveryIndex},
+        Case{"inventory-binding", InventoryBinding},
         Case{"oversized", Oversized}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
