@@ -190,14 +190,39 @@ bool FeedIo::Add(std::shared_ptr<ServerConnection> connection) {
     Wake();
     return true;
 }
-bool FeedIo::RegisterSlot(std::shared_ptr<SlotWatch> state) {
-    { std::lock_guard lock(catchup_mutex_);
-      if (!server_.running_.load() || slots_.size() >= server_.config_.max_watches) return false;
-      state->hook_.store(hook_.load(std::memory_order_acquire), std::memory_order_release);
-      slots_.push_back(std::move(state)); catchup_wake_ = true;
-      slot_count_.store(slots_.size(), std::memory_order_release); }
-    catchup_cv_.notify_one();
-    return true;
+class FeedIo::ReservedSlot final : public SlotWatchReservation {
+  public:
+    explicit ReservedSlot(std::shared_ptr<FeedIo> io) : io_(std::move(io)) {}
+    ~ReservedSlot() override {
+        if (!io_) return;
+        std::lock_guard lock(io_->catchup_mutex_);
+        --io_->reserved_slots_;
+    }
+    void Publish(std::shared_ptr<SlotWatch> state) noexcept override {
+        const auto io = std::move(io_);
+        {
+            std::lock_guard lock(io->catchup_mutex_);
+            --io->reserved_slots_;
+            // If shutdown already drained the worker, the connection owns
+            // cleanup. The worker never sees a watch whose bind is in flight.
+            if (io->catchup_stop_) return;
+            state->hook_.store(io->hook_.load(std::memory_order_acquire), std::memory_order_release);
+            io->slots_.push_back(std::move(state));
+            io->slot_count_.store(io->slots_.size(), std::memory_order_release);
+        }
+    }
+  private:
+    std::shared_ptr<FeedIo> io_;
+};
+
+std::unique_ptr<SlotWatchReservation> FeedIo::ReserveSlot() {
+    std::lock_guard lock(catchup_mutex_);
+    const auto used = slots_.size() + reserved_slots_;
+    if (!server_.running_.load() || used >= server_.config_.max_watches) return {};
+    slots_.reserve(used + 1U);
+    auto reservation = std::make_unique<ReservedSlot>(shared_from_this());
+    ++reserved_slots_;
+    return reservation;
 }
 void FeedIo::CatchUp() {
     const auto fail = [&](const std::exception& error) {
@@ -231,7 +256,7 @@ void FeedIo::CatchUp() {
       catch (const std::logic_error& error) { fail(error); }
       catch (const std::runtime_error& error) { fail(error); }
     std::vector<std::shared_ptr<SlotWatch>> states;
-    { std::lock_guard lock(catchup_mutex_); states.swap(slots_); slot_count_.store(0U, std::memory_order_release); }
+    { std::lock_guard lock(catchup_mutex_); catchup_stop_ = true; states.swap(slots_); slot_count_.store(0U, std::memory_order_release); }
     for (const auto& state : states) { state->Cancel(); state->WorkStep(); }
 }
 void FeedIo::Queue(Watch& watch, std::shared_ptr<const std::string> bytes, std::optional<std::uint64_t> revision, bool charged, bool excess) {
