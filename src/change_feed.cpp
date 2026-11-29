@@ -205,7 +205,13 @@ bool FeedProducerRegistry::WaitCompleted(std::atomic<std::uint64_t>& clock, std:
         ~Leave() { waiters.fetch_sub(1U, std::memory_order_seq_cst); }
     } leave{completion_waiters_};
     std::unique_lock lock(completion_mutex_);
-    return completion_cv_.wait_until(lock, stopped, deadline, [&] { return Completed(clock, through); });
+    return completion_cv_.wait_until(lock, stopped, deadline, [&] {
+        const bool completed = Completed(clock, through);
+#ifdef CHUNKDB_FAILPOINTS
+        if (!completed && completion_wait_probe_for_tests_) completion_wait_probe_for_tests_();
+#endif
+        return completed;
+    });
 }
 void FeedProducerRegistry::NotifyCompletionWaiters() noexcept {
     if (completion_waiters_.load(std::memory_order_seq_cst) == 0U) return;

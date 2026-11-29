@@ -67,6 +67,7 @@ Above 65,536 changed large-chunk directories, the barrier syncs every file and d
 ## Failures
 
 An interrupted BACKUP STREAM without its complete trailer is unusable for restore. A complete input is validated before offline restore publishes its guarded destination.
+An online RESTORE TABLE whose backup path is missing at source resolution returns INVALID_ARGUMENT before it stages or publishes a table.
 
 An ordinary rejected mutation changes nothing, except when its error explicitly reports an unknown write outcome.
 An unknown outcome means the durable decision could not be confirmed.

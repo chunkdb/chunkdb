@@ -17,6 +17,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
 #include "change_feed.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/logging.hpp"
@@ -1000,10 +1004,11 @@ void RunChild(const std::string& executable, const std::filesystem::path& data_d
     const int status = std::system(command.c_str());
 #ifdef _WIN32
     _putenv_s(failpoint, "");
+    assert(status == 86);
 #else
     unsetenv(failpoint);
+    assert(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 86);
 #endif
-    assert(status != 0);
 }
 
 void TestCrashBoundaries(const std::string& executable) {

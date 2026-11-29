@@ -41,6 +41,7 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "../src/chunk_store_internal.hpp"
+#include "chunk_file_header.hpp"
 #include "checkpoint.hpp"
 #include "test_utils.hpp"
 
@@ -253,7 +254,7 @@ void TestRadiusReads() {
 
 // ---- Conditional-mutation failure atomicity --------------------------------
 
-void TestBatchCheckpointFailureRollsBackAcrossRestart() {
+void TestBatchCheckpointFailureKeepsCommitAcrossReopen() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-batch-atomic");
     auto config = BaseConfig(dir.path());
     config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
@@ -284,7 +285,7 @@ void TestBatchCheckpointFailureRollsBackAcrossRestart() {
         assert(store.GetBlockBits(0, 0) == "01010");
     }
 
-    // 5. Crash-style restart: the rejected batch must remain absent.
+    // Reopening preserves the acknowledged batch and the later write.
     {
         chunkdb::ChunkStore recovered(config);
         assert(recovered.GetBlockBits(0, 0) == "01010");
@@ -292,11 +293,15 @@ void TestBatchCheckpointFailureRollsBackAcrossRestart() {
     }
 }
 
-void TestCasCheckpointFailureRollsBack() {
+void TestCasCheckpointFailureKeepsCommitAcrossReopen() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-cas-atomic");
     auto config = BaseConfig(dir.path());
     config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
     config.checkpoint_update_interval = 1;
+    const chunkdb::Geometry geometry(config.geometry);
+    const std::string payload(geometry.ChunkPayloadBits(), '0');
+    const std::string presence(geometry.ChunkBlockCount(), '1');
+    std::uint64_t committed_version = 0U;
 
     {
         chunkdb::ChunkStore store(config);
@@ -306,21 +311,26 @@ void TestCasCheckpointFailureRollsBack() {
 
         chunkdb::ChunkMutationResult result;
         {
-            ScopedEnv fp(
-                "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", "1");
+            constexpr const char* kFailpoint = "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE";
+            ScopedEnv fp(kFailpoint, "1");
             result = store.CasChunkState(
                 0,
                 0,
                 version,
-                std::string(store.geometry().ChunkPayloadBits(), '0'),
-                std::string(store.geometry().ChunkBlockCount(), '1'));
+                payload,
+                presence);
+            const char* armed = std::getenv(kFailpoint);
+            assert(armed == nullptr || armed[0] == '\0');
         }
-        assert(result.ok);
+        assert(result.ok && result.version > version);
+        committed_version = result.version;
         assert(store.GetChunkStateBits(0, 0) != state_before);
     }
     {
         chunkdb::ChunkStore recovered(config);
         assert(recovered.GetBlockBits(0, 0) == "00000");
+        assert(recovered.GetChunkStateBits(0, 0) == payload + "|" + presence);
+        assert(recovered.GetChunkVersion(0, 0) == committed_version);
     }
 }
 
@@ -1956,24 +1966,6 @@ void TestEvictionKeepsRecentlyUsedResident() {
 
 // ---- Scan contention fallback ----------------------------------------------
 
-constexpr const char* kNoCacheReadHold = "CHUNKDB_FAILPOINT_NOCACHE_READ_DISK_HOLD_MS_ONCE";
-
-// True once a read consumed the armed hold, that is while it sleeps inside
-// one attempt's disk read.
-bool WaitForNoCacheReadHold() {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (;;) {
-        const char* armed = std::getenv(kNoCacheReadHold);
-        if (armed == nullptr || armed[0] == '\0') {
-            return true;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-}
-
 // A scan whose disk read of a chunk is raced on every attempt falls back to
 // the cache path: the chunk is then cached, and the scan and the cached
 // state agree with the last write.
@@ -1992,32 +1984,32 @@ void TestScanContentionFallbackCachesTheChunk() {
     assert(!store.IsChunkLoadedForTests(0, 0));
     assert(store.IsChunkLoadedForTests(-16, 0));
 
-    SetEnvVar(kNoCacheReadHold, "1000");
-    chunkdb::ChunkScanPage page;
-    std::exception_ptr scan_error;
-    std::thread scan([&] {
-        try {
-            page = store.ScanPopulatedChunks(false, {}, 16);
-        } catch (...) {
-            scan_error = std::current_exception();
-        }
-    });
+    const chunkdb::ChunkCoord raced{0, 0};
+    constexpr auto before_disk = chunkdb::CachePausePoint::kNoCacheReadBeforeDisk;
+    constexpr auto before_wal = chunkdb::CachePausePoint::kNoCacheReadBeforeWal;
+    store.ArmCachePauseForTests(before_wal, raced);
+    auto scan = std::async(std::launch::async, [&] { return store.ScanPopulatedChunks(false, {}, 16); });
     // One raced attempt per kNoCacheReadAttempts in src/world_read.cpp.
     // Inside each hold, (0, 0) is loaded and evicted again: the eviction
     // makes the attempt retry, and the next attempt finds it uncached.
     const char* const values[] = {"10001", "10010", "10011"};
     for (std::size_t attempt = 0; attempt < std::size(values); ++attempt) {
-        assert(WaitForNoCacheReadHold());
+        assert(store.WaitForCachePauseForTests(before_wal));
         store.SetBlockBits(0, 0, values[attempt]);
         store.SetBlockBits(-64, 0, "01110");
         assert(!store.IsChunkLoadedForTests(0, 0));
-        if (attempt + 1 < std::size(values)) {
-            SetEnvVar(kNoCacheReadHold, "1000");
+        const bool next = attempt + 1U < std::size(values);
+        if (next) store.ArmCachePauseForTests(before_disk, raced);
+        store.ResumeCachePauseForTests(before_wal);
+        if (next) {
+            // Once the next attempt arrives, the previous WAL pause has
+            // returned and its slot can safely be rearmed.
+            assert(store.WaitForCachePauseForTests(before_disk));
+            store.ArmCachePauseForTests(before_wal, raced);
+            store.ResumeCachePauseForTests(before_disk);
         }
     }
-    scan.join();
-    UnsetEnvVar(kNoCacheReadHold);
-    assert(scan_error == nullptr);
+    const auto page = scan.get();
 
     // The fallback inserted the chunk into the cache.
     assert(store.IsChunkLoadedForTests(0, 0));
@@ -2279,10 +2271,6 @@ void TestLargeGeometryConditionalMutationIsAtomic() {
     }
 }
 
-// WAL file header and an untagged frame header (docs/STORAGE_FORMAT.md §4).
-constexpr std::size_t kWalHeaderBytes = 60U;
-constexpr std::size_t kFrameHeaderBytes = 36U;
-
 void TestTornFrameIsIgnoredAsAWhole() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-torn-frame");
     const auto config = LargeGeometryConfig(dir.path());
@@ -2301,19 +2289,16 @@ void TestTornFrameIsIgnoredAsAWhole() {
     // Cut the WAL in the middle of the second mutation's frame: replay must
     // drop the whole frame, never a prefix of its records.
     const auto full = ReadFileBytes(wal_path);
-    const auto after_first = [&] {
-        // Frame boundaries: header + (frame header + records + trailer) per
-        // mutation; recompute the first frame's end from its header. The
-        // frames carry no TLV field, so a frame header is 36 bytes with
-        // body_size at 28..32.
-        std::size_t cursor = kWalHeaderBytes;
-        const std::uint32_t body_size = static_cast<std::uint32_t>(full[cursor + 28]) |
-                                        (static_cast<std::uint32_t>(full[cursor + 29]) << 8) |
-                                        (static_cast<std::uint32_t>(full[cursor + 30]) << 16) |
-                                        (static_cast<std::uint32_t>(full[cursor + 31]) << 24);
-        return cursor + kFrameHeaderBytes + body_size + 4U;
-    }();
+    const auto first_frame = chunkdb::ChunkWalHeaderBytes(geometry.dims());
+    const auto first_record = first_frame + chunkdb::kWalFrameFixedHeaderSize + chunkdb::kWalFrameHeaderCrcSize;
+    assert(full.size() > first_record);
+    // These writes carry no frame TLVs. The body size is the last fixed field.
+    assert(chunkdb::ReadLe16(full, first_frame + 22U) == 0U);
+    const auto body_size = chunkdb::ReadLe32(full, first_frame + chunkdb::kWalFrameFixedHeaderSize - 4U);
+    const auto after_first = first_record + body_size + chunkdb::kWalFrameTrailerSize;
     assert(after_first < full.size());
+    assert(chunkdb::ReadLe64(full, first_frame + chunkdb::kWalFrameMagicSize) == first_version);
+    assert(chunkdb::ReadLe64(full, after_first + chunkdb::kWalFrameMagicSize) > first_version);
     const std::size_t cut = after_first + (full.size() - after_first) / 2U;
     std::vector<std::uint8_t> torn(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(cut));
     WriteFileBytes(wal_path, torn);
@@ -2327,26 +2312,30 @@ void TestTornFrameIsIgnoredAsAWhole() {
     // rather than applied at the wrong place. The first
     // record's offset follows its type (1 byte) and size (4 bytes).
     auto flipped = full;
-    const std::size_t first_record_offset_field = kWalHeaderBytes + kFrameHeaderBytes + 5U;
+    assert(full[first_record] == chunkdb::kWalRecordSpan);
+    const auto first_record_offset_field = first_record + chunkdb::kWalRecordHeaderSize;
     flipped[first_record_offset_field + 1] ^= 0x01U;
     // A flipped frame header field is caught by the header CRC.
     auto header_flip = full;
-    header_flip[kWalHeaderBytes + 5U] ^= 0x01U;  // revision byte
+    header_flip[first_frame + chunkdb::kWalFrameMagicSize] ^= 0x01U;  // revision byte
     // Either damages the first frame while the second, acknowledged one
     // follows it: that is not a crash artifact, so the load fails and the
     // file is left exactly as it is instead of losing the second frame.
-    for (const auto& damaged : {flipped, header_flip}) {
+    const auto require_checksum_failure = [&](const std::vector<std::uint8_t>& damaged, std::string_view reason) {
         WriteFileBytes(wal_path, damaged);
         bool refused = false;
         try {
             chunkdb::ChunkStore recovered(config);
             (void)recovered.ChunkExists(0, 0);
-        } catch (const std::exception& e) {
-            refused = std::string(e.what()).find("damaged before its end") != std::string::npos;
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find(
+                "damaged before its end (" + std::string(reason) + " at byte ") != std::string_view::npos;
         }
         assert(refused);
         assert(ReadFileBytes(wal_path) == damaged);
-    }
+    };
+    require_checksum_failure(flipped, "frame_crc_mismatch");
+    require_checksum_failure(header_flip, "frame_header_crc_mismatch");
 }
 
 void TestRevisionStableAcrossEviction() {
@@ -2473,8 +2462,8 @@ int main() {
     TestRangeExtremeCoordinatesTerminate();
     TestRangeByteBudget();
     TestRadiusReads();
-    TestBatchCheckpointFailureRollsBackAcrossRestart();
-    TestCasCheckpointFailureRollsBack();
+    TestBatchCheckpointFailureKeepsCommitAcrossReopen();
+    TestCasCheckpointFailureKeepsCommitAcrossReopen();
     TestVersionMonotonicAcrossManyReloads();
     TestExhaustedVersionClockRefusesEveryWrite();
     TestExhaustedVersionClockRefusesConcurrentWrites();

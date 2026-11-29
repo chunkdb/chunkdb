@@ -31,6 +31,7 @@
 #include "checkpoint.hpp"
 #include "txn_history.hpp"
 #include "store_manifest.hpp"
+#include "txn_snapshot_test_access.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
 
@@ -295,9 +296,9 @@ void TestConflicts() {
     }
     // A snapshot past its duration limit cannot commit.
     {
-        auto snapshot = store.BeginTxnSnapshot(std::chrono::milliseconds(1));
-        auto writes = Writes(store, *snapshot, {{kA, 50}});
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        auto live = store.BeginTxnSnapshot(kTxnDuration);
+        auto writes = Writes(store, *live, {{kA, 50}});
+        auto snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
         assert(ConflictReasonOf([&] { (void)store.CommitTransaction(*snapshot, {}, std::move(writes)); }) ==
                TxnConflictReason::kDuration);
         assert(ReadCounter(store, kA) == 10U);

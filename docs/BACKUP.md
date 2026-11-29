@@ -134,6 +134,7 @@ The server logs a warning for anything it cannot remove.
 - A fenced table: run RECOVER TABLE before taking another backup.
 - Unknown restore publication outcome: verify the destination before deciding whether to remove or use it.
 - RESTORE TABLE `TABLE_EXISTS`: restore under another name with AS.
+- RESTORE TABLE `INVALID_ARGUMENT` for a missing backup names the backup. Check its name relative to `--backup-dir`.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
 
 Stopping the server aborts unfinished backups. BACKUP TO continues after a client disconnect.

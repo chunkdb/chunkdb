@@ -7,7 +7,6 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -160,14 +159,6 @@ bool ChunkStore::ReadPopulatedChunkStateNoCache(
         PauseCacheForTests(CachePausePoint::kNoCacheReadBeforeDisk, chunk_coord);
 
         const auto eviction_removals_before = eviction_removals_.load(std::memory_order_acquire);
-        // Holds this attempt between the checks that bracket its disk read,
-        // so a test can load or evict the chunk inside it; re-arming the
-        // failpoint holds the next attempt too.
-        if (const auto hold =
-                ConsumeFailpointDelayMs("CHUNKDB_FAILPOINT_NOCACHE_READ_DISK_HOLD_MS_ONCE");
-            hold.count() > 0) {
-            std::this_thread::sleep_for(hold);
-        }
         std::string vars_problem;
         if (snapshot != nullptr) {
             // `chunk_coord` may be the target's own coordinate: only the state

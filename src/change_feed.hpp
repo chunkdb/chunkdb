@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -31,6 +32,9 @@ struct FeedTestHook {
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };
 struct FeedTestAccess {
+#ifdef CHUNKDB_FAILPOINTS
+    class CompletionWait;
+#endif
     static void SetHook(Table& table, FeedTestHook* hook);
     // Quiescent tests only: install before starting writers, remove after joining them.
     static void SetWriteHook(Table& table, FeedTestHook* hook);
@@ -270,6 +274,10 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
     std::atomic<std::uint32_t> completion_waiters_{0U};
     std::mutex completion_mutex_;
     std::condition_variable_any completion_cv_;
+#ifdef CHUNKDB_FAILPOINTS
+    // Observes a false wait predicate while the waiter holds completion_mutex_.
+    std::function<void()> completion_wait_probe_for_tests_;
+#endif
 };
 
 // Every mutation publishes its own producer bound through postcommit work.

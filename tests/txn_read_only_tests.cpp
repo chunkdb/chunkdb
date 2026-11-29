@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -20,8 +22,41 @@
 
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "change_feed.hpp"
 #include "statement_control.hpp"
+#include "txn_snapshot_test_access.hpp"
 #include "txn_test_utils.hpp"
+
+namespace chunkdb {
+class FeedTestAccess::CompletionWait {
+  public:
+    explicit CompletionWait(ChunkStore& store) : producers_(*store.write_producers_) {
+        std::lock_guard lock(producers_.completion_mutex_);
+        assert(!producers_.completion_wait_probe_for_tests_);
+        producers_.completion_wait_probe_for_tests_ = [this] {
+            if (saw_wait_) return;
+            saw_wait_ = true;
+            entered_.set_value();
+        };
+    }
+    ~CompletionWait() {
+        std::lock_guard lock(producers_.completion_mutex_);
+        producers_.completion_wait_probe_for_tests_ = {};
+    }
+    void Wait() {
+        assert(waiting_.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        // The probe ran under this mutex. The paused writer has yet to
+        // complete, so the scanner gives it up when it enters the wait.
+        std::lock_guard lock(producers_.completion_mutex_);
+    }
+
+  private:
+    FeedProducerRegistry& producers_;
+    std::promise<void> entered_;
+    std::future<void> waiting_ = entered_.get_future();
+    bool saw_wait_ = false;
+};
+}  // namespace chunkdb
 
 namespace {
 
@@ -352,14 +387,6 @@ struct PausedWrite {
         assert(Store().WaitForTxnPauseForTests(chunkdb::TxnPausePoint::kWriteAfterOpenCount));
     }
     chunkdb::ChunkStore& Store() { return f.catalog->Find("t")->Acquire()->store(); }
-    // Waits until `count` snapshots are registered.
-    void AwaitSnapshots(std::size_t count) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (f.RegisteredSnapshots() != count) {
-            assert(std::chrono::steady_clock::now() < deadline);
-            std::this_thread::yield();
-        }
-    }
     std::uint64_t Finish() {
         Store().ResumeTxnForTests(chunkdb::TxnPausePoint::kWriteAfterOpenCount);
         writer.join();
@@ -380,10 +407,9 @@ void TestScanWaitsForIncludedWrites() {
     ExpectReply(f.Run(reader, "GET BLOCK 0 0 FROM t"), Value(1));
     ExpectContains(f.Run(reader, "AGGREGATE AREA 0 0 TO 1 1 FROM t SUM(n)"), "$6\r\nsum(n)\r\n:1\r\n");
     std::string scanned;
+    chunkdb::FeedTestAccess::CompletionWait wait(paused.Store());
     std::thread scanner([&] { scanned = f.Run(reader, "SCAN CHUNKS FROM t"); });
-    // A scan cannot answer before the write completes.
-    paused.AwaitSnapshots(2U);
-    assert(scanned.empty());
+    wait.Wait();
     const auto version = paused.Finish();
     scanner.join();
     ExpectContains(scanned, "*2\r\n" + Row(0, 0, first) + Row(10, 10, version));
@@ -393,14 +419,27 @@ void TestScanWaitsForIncludedWrites() {
 
 // The transaction's duration and a stopped statement end the scan's wait.
 void TestScanWaitEnds() {
-    Fixture f({}, chunkdb::kDefaultTxnHistoryBytes, std::chrono::milliseconds(300));
+    Fixture f;
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
     {
         PausedWrite paused(f);
+        auto& store = paused.Store();
+        bool expired = false;
+        try {
+            const auto snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
+            (void)store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U);
+        } catch (const chunkdb::TransactionConflictError& error) {
+            expired = error.reason() == chunkdb::TxnConflictReason::kDuration;
+        }
+        assert(expired);
+
         SessionState reader;
         f.Hello(reader);
         ExpectReply(f.Run(reader, "BEGIN READ ONLY"), "+OK\r\n");
-        ExpectError(f.Run(reader, "SCAN CHUNKS FROM t"), "CONFLICT reason=duration");
+        ExpectReply(f.Run(reader, "GET BLOCK 0 0 FROM t"), Value(1));
+        reader.transaction->snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
+        ExpectReply(f.Run(reader, "SCAN CHUNKS FROM t"),
+            "-ERR CONFLICT reason=duration the transaction's duration limit passed while its snapshot waited for writes\r\n");
         ExpectReply(f.Run(reader, "ROLLBACK"), "+OK\r\n");
         (void)paused.Finish();
     }
@@ -409,26 +448,28 @@ void TestScanWaitEnds() {
     const auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(60));
     chunkdb::StatementControl control(std::chrono::steady_clock::now(), 0U);
     assert(control.Start());
-    bool stopped = false;
-    std::thread scanner([&] {
+    chunkdb::FeedTestAccess::CompletionWait wait(store);
+    auto scanner = std::async(std::launch::async, [&] {
         chunkdb::ScopedStatementControl scope(&control);
         try {
             (void)store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U);
         } catch (const chunkdb::StatementStoppedError& error) {
-            stopped = error.reason() == chunkdb::StatementStopReason::kCancelled;
+            return error.reason() == chunkdb::StatementStopReason::kCancelled;
         }
+        return false;
     });
+    wait.Wait();
     assert(control.RequestStop(chunkdb::StatementStopReason::kCancelled));
-    scanner.join();
-    assert(stopped);
+    assert(scanner.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    assert(scanner.get());
     (void)paused.Finish();
     // Once the write completed, the same snapshot scans without waiting.
     assert(store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U).entries.size() == 2U);
 }
 
 // Ordinary transactions move units between chunks while plain writes add
-// and empty another chunk; every read-only transaction sees the same total
-// in AGGREGATE, SCAN WITH DATA pages and point reads.
+// and empty another chunk. AGGREGATE sees the same total in every read-only
+// transaction, and SCAN WITH DATA sees one stable set of chunk coordinates.
 void TestReadersBesideWriters() {
     Fixture f;
     constexpr int kChunks = 4;

@@ -7,6 +7,7 @@
 #include "chunkdb/logging.hpp"
 #include "server_slots_test_utils.hpp"
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "verify.hpp"
@@ -483,7 +484,9 @@ void DropDuringListingAndPin(bool tls) {
     auto writer = harness.Connect(); writer->Ok("CREATE TABLE a (n u8) CHUNK 2 x 2");
     auto backup = harness.Connect(); harness.catalog->SetBackupHookForTests(&pause);
     backup->Line(Backup("snapshot")); pause.Wait();
-    writer->Line("DROP TABLE a"); pause.Release();
+    writer->Line("DROP TABLE a");
+    BackupTestAccess::WaitMetadata(*harness.catalog, true);
+    pause.Release();
     const auto response = backup->Read(); harness.catalog->SetBackupHookForTests(nullptr);
     const auto dropped = writer->Read();
     assert(dropped.type == '+' && dropped.value == "OK");
@@ -541,7 +544,12 @@ void RestoreStatement() {
     Error(admin->Command(restore), "TABLE_EXISTS");
     Error(admin->Command("RESTORE TABLE absent FROM " + Quoted("it's-snap") + " AS other"), "INVALID_ARGUMENT");
     Error(admin->Command("RESTORE TABLE t FROM '../escape' AS other"), "INVALID_ARGUMENT");
-    Error(admin->Command("RESTORE TABLE t FROM 'missing' AS other"), "INTERNAL");
+    const auto missing = admin->Command("RESTORE TABLE t FROM 'missing' AS other");
+    assert(missing.type == '-' &&
+        missing.value == "ERR INVALID_ARGUMENT reason=invalid_argument backup 'missing' does not exist under --backup-dir");
+    std::filesystem::create_directory(destinations.path() / "no-marker");
+    Error(admin->Command("RESTORE TABLE t FROM 'no-marker' AS other"), "INTERNAL");
+    assert(harness.catalog->Find("other") == nullptr);
     admin->Ok("BEGIN");
     Error(admin->Command(restore + " AS other"), "INVALID_ARGUMENT");
     admin->Ok("ROLLBACK");

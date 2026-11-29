@@ -1,0 +1,10 @@
+Compile gate (GCC 15, -Werror, Release, all targets, Linux) failed on your last turn before it was pushed. Compiler output:
+
+BUILD FAILED (GCC 15, -Werror)
+tests/txn_read_only_tests.cpp:31:8: error: redefinition of ‘struct chunkdb::FeedTestAccess’
+tests/txn_read_only_tests.cpp:412:30: error: ‘CompletionWait’ is not a member of ‘chunkdb::FeedTestAccess’
+tests/txn_read_only_tests.cpp:414:5: error: ‘wait’ was not declared in this scope; did you mean ‘std::__atomic_impl::wait’?
+tests/txn_read_only_tests.cpp:453:30: error: ‘CompletionWait’ is not a member of ‘chunkdb::FeedTestAccess’
+tests/txn_read_only_tests.cpp:463:5: error: ‘wait’ was not declared in this scope; did you mean ‘std::__atomic_impl::wait’?
+Call sites named by the diagnostics:
+build 320s

@@ -1330,6 +1330,7 @@ class ChunkStore {
     friend class ChangeFeed;
     friend class FeedWriteGuard;
     friend struct FeedTestAccess;
+    friend struct TxnSnapshotTestAccess;
     friend class FeedSlots;
     friend struct FeedSlotTestAccess;
     friend struct BackupTestAccess;

@@ -83,8 +83,9 @@ inline constexpr std::uint16_t kImageSectionFlagZrle = 1U;
 // append-only sequence of frames, one per mutation.
 inline constexpr std::uint8_t kWalMagic[kWalMagicSize] = {'C', 'H', 'K', 'W', 'A', 'L', 'O', 'G'};
 inline constexpr std::uint16_t kWalFormatVersion = 2;
-// magic, version u16, reserved u16, three u32 feature sets, store id,
-// chunk_x, chunk_y, header CRC.
+// The 2D header has magic, version u16, reserved u16, dimensions and three
+// reserved bytes, three u32 feature sets, store id, x and y, then its CRC.
+// A 3D header adds z before the CRC. Use ChunkWalHeaderBytes for either size.
 inline constexpr std::size_t kWalHeaderSize = 64U;
 inline constexpr std::uint64_t kMaxChunkImageFileBytes = 256ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint64_t kMaxChunkImageRawBytes = 256ULL * 1024ULL * 1024ULL;
