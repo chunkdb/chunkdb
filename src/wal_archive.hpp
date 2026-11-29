@@ -29,6 +29,9 @@ class SharedFileInput;
 // and the chain file (docs/design/WAL_ARCHIVE.md).
 inline constexpr std::string_view kWalArchiveStagingName = ".chunkdb.archive";
 inline constexpr std::string_view kWalArchiveChainName = "chain";
+inline constexpr std::string_view kWalArchiveTimeFloorName = "time-floor";
+// Runs under the directory writer lock before any archived table opens.
+[[nodiscard]] std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, bool continuing_time_archive);
 
 struct WalArchiveFile {
     std::string name;
@@ -76,6 +79,7 @@ struct WalArchiveRecord {
     std::vector<WalArchiveTableEntry> tables;
     StoreId chain{};
     std::optional<crypto::Sha256Digest> coverage{};
+    bool certified_time_bounds = false;
     friend bool operator==(const WalArchiveRecord&, const WalArchiveRecord&) = default;
 };
 
@@ -169,6 +173,7 @@ class WalArchiver {
         std::vector<TableCapture> tables;
         std::string users;
         std::string ledger;
+        std::uint64_t captured_ms = 0U;
     };
 
     void Run(std::stop_token stop);
@@ -177,6 +182,7 @@ class WalArchiver {
     // Ships a seal record staged before a crash and makes it the chain's last.
     void FinishStagedRecords();
     [[nodiscard]] CatalogCapture CaptureCatalog(std::stop_token cancel);
+    [[nodiscard]] std::optional<ChunkStore::ArchiveSeal> TrySampleTimeCut(Table& table, ChunkStore& store);
     // Stages `bytes` as `<directory>/<name>` unless that file is already staged.
     void StageBytes(const std::filesystem::path& directory, const std::string& name, const std::vector<std::uint8_t>& bytes);
     void UseLastCapture(WalArchiveTableEntry& entry) const;
@@ -215,6 +221,7 @@ class WalArchiver {
     std::uint64_t predecessor_ms_ = 0U;
     // The capture time of the last record this process tried to publish.
     std::uint64_t last_attempt_ms_ = 0U;
+    std::uint64_t persisted_time_floor_ms_ = 0U;
     // Names already shipped by this process, so unchanged manifests, users
     // and ledger files are not shipped again each pass. Under pass_mutex_.
     std::map<StoreId, std::string> shipped_manifests_;

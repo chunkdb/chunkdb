@@ -74,7 +74,7 @@ Entries in `tables/` with invalid names are ignored; a table directory with a va
 Creation prepares a complete table under `.chunkdb.staging/`, publishes it by a rename that cannot replace an existing table, then syncs both parents.
 RESTORE TABLE builds its table the same way: it copies the backed-up table under `.chunkdb.staging/`, rebinds it to a new epoch and syncs it before that rename.
 `chunkdb_restore --table` does the same offline; with `--area` it first removes from the copy the images, WALs and coordinate-index records of chunks outside the area, rewriting each changed log and the inventory with synced atomic replacement.
-During `--until-revision`, the destination's `.chunkdb.restore.incomplete` starts with the ASCII string `chunkdb archive revision restore` and a newline. It then contains a phase byte (0 for staging, 1 for fully installed), zero or more entries, and a little-endian CRC32 over the preceding bytes. Each entry has a name length `u8`, the top-level name bytes, a native volume or device `u64`, and a 16-byte native file identity. POSIX stores the inode as a little-endian `u64` followed by eight zero bytes. The guard is removed when publication completes.
+During `--until-revision` and `--until-time`, the destination's `.chunkdb.restore.incomplete` starts with the ASCII string `chunkdb archive revision restore` and a newline. It then contains a phase byte (0 for staging, 1 for an installed revision restore, 2 for an installed time restore), zero or more entries, and a little-endian CRC32 over the preceding bytes. Phase 2 inserts a 32-byte SHA-256 request identity after the phase byte. It hashes the serialized source backup marker, the selected catalog seal's coverage digest, the requested Unix milliseconds as a little-endian `u64`, and the bytes of the table selector, empty for the whole catalog. Each entry has a name length `u8`, the top-level name bytes, a native volume or device `u64`, and a 16-byte native file identity. POSIX stores the inode as a little-endian `u64` followed by eight zero bytes. The guard is removed when publication completes.
 SWAP TABLES syncs both tables' WALs, closes them, and marks their slots to resync.
 Linux and macOS exchange the directories atomically and sync `tables/`. Windows uses the [swap guard](#swap-guard).
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
@@ -680,7 +680,7 @@ Live-history readers capture completed byte boundaries and read only the prefix 
 
 ## WAL archive
 
-With `--archive-dir` or `--archive-command`, `data_dir/.chunkdb.archive/` holds the files waiting to be shipped, the chain file and the last published catalog snapshot; see the [design](design/WAL_ARCHIVE.md).
+With `--archive-dir` or `--archive-command`, `data_dir/.chunkdb.archive/` holds the files waiting to be shipped, the chain file, the time floor and the last published catalog snapshot. See the [design](design/WAL_ARCHIVE.md).
 Each pass hard-links every sealed segment of `.chunkdb.feed/`, its `.base` descriptor and its pinned `.chk` image when present into `table.<epoch hex32>/`. It syncs the links before slot retention may remove the `.chunkdb.feed/` names.
 A changed table manifest is staged there as `table.<schema version>.<SHA-256>.manifest`; a changed users file and migrations ledger are staged in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits.
 Archive files keep the same relative names and are written once: `--archive-dir` copies to `.<name>.copy`, syncs it, renames it without replacing and syncs the directory.
@@ -693,7 +693,7 @@ A start also removes staged entries it does not recognize and names starting wit
 
 A seal record:
 
-1. `CKAS`, format `4:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
+1. `CKAS`, format `5:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
 2. Users file name and ledger file name, each length `u8` and name, empty when absent; table count `u32`.
 3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`, the file entries, then the retained deletion floor `u64`. A newly sealed table records its current floor. Other entries write zero.
 4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`, then SHA-256 of the whole file (32 bytes).
@@ -703,13 +703,14 @@ A table name and a known epoch each appear at most once; after a failed rename, 
 Metadata names use their exact writer spelling and bind to the file bytes by SHA-256. A table inventory accepts canonical WAL segment names, base descriptor names, pinned image names (`C_<coordinates>.<first>.chk`) and content-named table manifests. An image base of a segment used for restore must match its descriptor's identity, length and SHA-256.
 The fence reason is present only for fenced tables and may not contain NUL, CR or LF; an unknown epoch is all zero and is allowed only for a fenced name with no manifest or files.
 A missing manifest has schema version zero and no position; a sealed table always has a position, while an unsealed, busy or fenced table may carry its last published position and the manifest for that position.
-A sealed table's revision S means every frame at or below it is in a segment listed by this record or an earlier one of its chain; retention can also re-list an older segment in a later record, and the time bound was issued before S was sampled.
-A follower's time bound is zero because its WAL frames carry commit times from the primary.
+A sealed table's revision S means every frame at or below it is in a segment listed by this record or an earlier one of its chain. Retention can also re-list an older segment in a later record.
+Format 5 uses the same layout as 4 and gives a positive time bound B in a sealed entry its certified meaning. Every later frame of that table has a commit time at or above B. Zero means the seal carries revision coverage only. Followers always use zero. Format-3 and format-4 time bounds are insufficient for timestamp restore.
 `chain` is exactly 36 bytes: `CKAC`, format `1:u16`, zero `u16`, data-directory id, the last published record's capture time `u64` (nonzero), CRC32 over the first 32 bytes.
 `session` binds the chain ID (16 bytes) to the ASCII `destination.<SHA-256>` name of the canonical destination path or exact shell command with its mode, followed by the number of destination parent directory syncs as `u32` and a CRC32 over the preceding bytes.
-`retention` is a local CKBP version 1 record whose paths name seals and segments or descriptors awaiting removal in the bound destination, with no tables and zero lengths and checksums.
-Directory incompatibility bit `0x800` (`wal_archive`) is enabled by starting with archiving and remains set when the current chain ends.
-`last` is a local format-3 seal record with the file lists and detached entries omitted. Format 3 omits file digests, deletion floors and the seal coverage digest. Readers accept existing format-3 records for archive inspection and continuation of the writer's chain. Archive restore requires format 4 from the backup anchor through the chosen seal. Revision selection also checks the subsequent seal records of that chain. Take a fresh directory backup after the writer publishes its first format-4 seal to use archive restore.
+`retention` is a local CKBP version 1 record. Its paths name seals, segments, descriptors and pinned images awaiting removal in the bound destination. It records no tables and stores zero lengths and checksums.
+`time-floor` is local to the chain. Its 16 bytes are `CKVR`, a nonzero Unix millisecond floor `u64`, and a CRC32 `u32` over the first 12 bytes. The writer syncs the floor before staging any seal that relies on it. A continuing time archive with a missing or damaged floor refuses startup.
+Directory incompatibility bits `0x800` (`wal_archive`) and `0x4000` (`wal_archive_time`) are enabled by starting with archiving and remain set when the current chain ends.
+`last` is a local format-3 seal record with the file lists and detached entries omitted. Format 3 omits file digests, deletion floors and the seal coverage digest. Readers accept formats 3 and 4 for inspection and continuation of the writer's chain. Archive restore by seal or revision requires format 4 or newer from the backup anchor through the chosen seal. Time restore requires format 5 from the backup anchor onward. Revision and time selection also check the subsequent seal records of that chain.
 
 Retention takes k, the newest record captured before now minus `--archive-retention-ms`, and considers older records oldest first.
 If an older segment still needs protection for an unavailable table or an epoch present only in the newest catalog, the new record re-lists its segment, descriptor and pinned image when listed before the older record can be pruned.
@@ -794,11 +795,11 @@ Malformed, foreign, or inconsistent journal state refuses opening without partia
 
 Completed copies use the same metadata/image/WAL formats and add `chunkdb.backup`:
 
-1. `CKBP`, version `u16` (1 for the base format, 2 with skipped chunks, 3 with an archive anchor), reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`.
+1. `CKBP`, version `u16` (1 for the base format, 2 with skipped chunks, 3 with an archive anchor, 4 with an archive anchor and capture-through time), reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`.
 2. Each table: name length `u32` and name, epoch (16 bytes), completed revision cut `u64`.
 3. File count `u32`; each file: relative-path length `u32` and path, length `u64`, CRC32 `u32`.
-4. Versions 2 and 3: skipped-chunk count `u32` (positive in version 2); each chunk: table-name length `u32` and name, dimensions `u8` (2 or 3), each active coordinate `i64`, and the `chunkdb_verify` code as length `u32` and text.
-5. Version 3 only: nonzero archive chain ID (16 bytes) and nonzero anchor seal capture time `u64`.
+4. Versions 2 through 4: skipped-chunk count `u32` (positive in version 2); each chunk: table-name length `u32` and name, dimensions `u8` (2 or 3), each active coordinate `i64`, and the `chunkdb_verify` code as length `u32` and text.
+5. Versions 3 and 4: nonzero archive chain ID (16 bytes) and nonzero anchor seal capture time `u64`. In version 4 the anchor is followed by the capture-through time `u64` in Unix milliseconds, nonzero and at least as high as the creation time and seal capture time.
 6. CRC32 over all preceding bytes.
 
 BACKUP TO ... SKIP DAMAGED leaves out a chunk whose pinned image or WAL fails the `chunkdb_verify` checks: the inventory lists neither file, and the record names the chunk once.

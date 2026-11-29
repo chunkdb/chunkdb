@@ -130,24 +130,10 @@ void LinkStaged(const std::filesystem::path& source, const std::filesystem::path
 }
 }  // namespace
 
-std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive() {
+std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive(std::optional<ArchiveSeal> sampled) {
     if (access_mode_ != AccessMode::kReadWrite || !feed_slots_) throw std::logic_error("only a writer archives its WAL");
     ThrowIfDurabilityPoisoned();
-    // The bound is issued from the counter writes take their commit times
-    // from, before the cut is sampled: a write that reserves its revision
-    // after the sample and then takes its time takes one at or above it.
-    // APPLY supplies the primary's commit time, so a follower has no local bound.
-    std::uint64_t time_bound = 0U;
-    if (!follower()) {
-        time_bound = UnixMillisNow();
-        std::uint64_t last = last_commit_time_ms_.load(std::memory_order_relaxed);
-        while (!last_commit_time_ms_.compare_exchange_weak(
-            last, std::max(time_bound, last), std::memory_order_seq_cst, std::memory_order_relaxed)) {
-        }
-        time_bound = std::max(time_bound, last);
-    }
-    // The cut as backup samples it: every revision at or below it is complete.
-    const auto cut = version_clock_.load(std::memory_order_seq_cst) - 1U;
+    const auto cut = sampled ? sampled->revision : version_clock_.load(std::memory_order_seq_cst) - 1U;
     while (!write_producers_->Completed(version_clock_, cut)) std::this_thread::yield();
     // Staged batches reach their WALs, and the WALs reach the disk.
     feed_slots_->Sync(cut);
@@ -166,7 +152,7 @@ std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive() {
         // A backup linking this table's files defers the checkpoint.
         if (!CheckpointChunk(prefix.coord, chunk)) return std::nullopt;
     }
-    return ArchiveSeal{cut, time_bound};
+    return ArchiveSeal{cut, sampled ? sampled->time_bound_ms : 0U};
 }
 
 std::size_t ChunkStore::StageForArchive(const std::filesystem::path& directory) {

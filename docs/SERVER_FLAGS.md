@@ -176,7 +176,7 @@ Substitutions are inserted as shell text, so quote them as your shell and paths 
 If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
 A table needs the `feed_slots` feature, which tables created by this version have; for an older table, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
 Starting a writer without the archive flags ends the archive's chain of seal records; the next start with them begins a new chain.
-Starting with either archive flag explicitly enables the persistent directory feature `wal_archive`; older binaries refuse that directory even after archiving is stopped.
+Starting with either archive flag enables the persistent directory features `wal_archive` and `wal_archive_time`. A binary that lacks either feature refuses that directory even after archiving stops.
 To change the archive destination or command, first start the writer without archiving to end the existing chain.
 An archive command gets up to 30 seconds per invocation, and a clean shutdown gives all commands in the final pass up to 30 seconds in total.
 

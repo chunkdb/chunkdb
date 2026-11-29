@@ -1366,14 +1366,15 @@ class ChunkStore {
     struct ArchiveSeal {
         // Every frame at or below it is in a sealed segment.
         std::uint64_t revision = 0;
-        // Issued from the commit-time counter before `revision` was sampled.
+        // Every subsequent commit of the table has a time at least this high.
+        // Zero when the archiver could not certify that property.
         std::uint64_t time_bound_ms = 0;
     };
-    // Issues a time bound, samples a cut as backup does, and seals every
-    // frame at or below it into archived WAL segments by checkpointing each
+    // Seals the sampled time cut, or a revision cut sampled as backup does,
+    // into archived WAL segments by checkpointing each
     // chunk whose live WAL holds one; std::nullopt when a running backup
     // deferred a checkpoint (docs/design/WAL_ARCHIVE.md).
-    [[nodiscard]] std::optional<ArchiveSeal> SealForArchive();
+    [[nodiscard]] std::optional<ArchiveSeal> SealForArchive(std::optional<ArchiveSeal> sampled);
     // Hard-links every archived segment and its base descriptor not staged
     // yet into `directory`, syncs it, then lets slot retention remove what is
     // staged. Returns how many segments it staged.

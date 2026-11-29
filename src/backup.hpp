@@ -60,6 +60,9 @@ struct BackupRecord {
     struct ArchiveAnchor {
         StoreId chain{};
         std::uint64_t seal = 0U;
+        // Clock sampled after all cuts and catalog metadata were pinned.
+        // Older backups have no time capture bound.
+        std::uint64_t captured_through_ms = 0U;
     };
     std::optional<ArchiveAnchor> archive_anchor{};
 };
@@ -175,7 +178,8 @@ inline constexpr std::size_t kBackupStreamBlockBytes = 65536U - 128U;
 // Internal check while the publisher still owns its incomplete guard.
 void ValidateBackupContents(const std::filesystem::path& root, const BackupRecord& record,
     const BackupCancel& cancelled = {});
-void ValidateBackupInventory(const std::filesystem::path& root, const BackupRecord& record);
+void ValidateBackupInventory(const std::filesystem::path& root, const BackupRecord& record,
+    std::uint64_t* max_wal_time_ms = nullptr);
 // Syncs the contents/marker and removes the guard last. A failed completion
 // sync durably restores the guard, or reports an unknown publication outcome.
 void CompleteBackup(const std::filesystem::path& root, const BackupRecord& record,
@@ -204,6 +208,10 @@ struct TableRestoreResult;
 [[nodiscard]] BackupTableCut RestoreArchiveRevision(const std::filesystem::path& backup,
     const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t revision,
     std::string_view table = {}, BackupTestHook* hook = nullptr);
+// Restores the archived catalog and each selected table's inclusive WAL-time prefix.
+[[nodiscard]] std::vector<BackupTableCut> RestoreArchiveTime(const std::filesystem::path& backup,
+    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t until_ms,
+    std::string_view table = {});
 
 // The completed backup a RESTORE TABLE statement names, resolved under the
 // configured --backup-dir with the BACKUP TO path rules.

@@ -22,7 +22,7 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
 | BACKUP STREAM | A complete stream contains the same cut and inventory as BACKUP TO. Durability of the received file depends on the receiver syncing it and its parent directory. |
 | RESTORE TABLE, `chunkdb_restore --table` | The restored table is durable and complete under its name, or nothing is published. |
-| `chunkdb_restore --archive ... --until-revision` | The destination opens only after the restored table, its new epoch and its successor clock are durable. Until publication, both writer and read-only opens refuse the guarded destination. |
+| `chunkdb_restore --archive` with `--until-revision` or `--until-time` | The destination opens only after all restored tables, their new epochs and their successor clocks are durable. Until publication, both writer and read-only opens refuse the guarded destination. A sync error after guard removal preserves the installed generation and reports an unknown outcome. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
 | ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably; after a crash it has one of the two names. |
 | `chunkdb_admin quarantine` | The chunk's files and their record are synced in the quarantine entry before the WAL, then the image, leave the table; a crash leaves the chunk whole, without its WAL, or gone, and a rerun finishes. |
@@ -73,15 +73,14 @@ Every `--archive-interval-ms`, at start and at clean shutdown, the server attemp
 The seal record names busy and fenced tables, carries their last published positions when available, and records new positions for tables that could be sealed.
 If the catalog requires journal recovery, an archive pass waits for the restart that completes it.
 It ships the sealed segments, then publishes a seal record; a record's revision S for a table means that every change at or below S is in a segment the record or an earlier one of its chain lists, durable in the archive before the record.
-The record also holds a time bound taken before S: a change above S has a commit time at or above it, unless it is a conditional or expression write that took its commit time before its revision and was in flight while S was sampled.
-Follower tables carry a zero time bound because APPLY records commit times from the primary.
+A format-5 seal can certify a positive time bound B. The archive samples S and raises the table's commit-time clock while it holds the only table lease, and persists the time floor before publishing the seal. Every WAL frame above S has a commit time at or above B, including after a writer restart. A pass that finds an active lease can still seal the revision and report a zero time bound. Followers use zero because APPLY retains commit times from the primary.
 Changes after the newest record are not in the archive yet.
 A failed copy or command is retried every interval; until then the files stay in the data directory.
 A record is written to the data directory before it ships and becomes the chain's last only after it shipped, so a crash at any step leaves a chain without a fork, and the next start ships what is left.
 A dropped table's changes after the last pass before DROP are not archived.
 A writer start without archiving ends the chain.
 
-Revision restore verifies the backup, each format-4 seal's published coverage, the archive files and the chunk states at the replay boundaries. All chunks of a table transaction share one revision, so the inclusive cut keeps or omits them together. The offline tool syncs the rebound files and destination names before removing the incomplete guard. A retry checks the recorded native identities before removing incomplete output. It finishes publication of an already installed generation matching the requested point. A sync failure after guard removal reports an unknown publication outcome and preserves that generation.
+Revision and time restore verify the backup, the seals' published coverage, the archive files and the chunk states at the replay boundaries. All chunks of a table transaction share one revision, so the inclusive cut keeps or omits them together. The offline tool syncs the rebound files and destination names before removing the incomplete guard. A retry checks the recorded native identities before removing incomplete output. It finishes publication of an already installed generation matching the requested point. A sync failure after guard removal reports an unknown publication outcome and preserves that generation.
 
 ## Failures
 

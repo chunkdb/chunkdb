@@ -1140,7 +1140,7 @@ void TestNamedFeatureRegistry() {
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
             feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
-            feature.incompat != chunkdb::kFeatureWalArchive));
+            feature.incompat != chunkdb::kFeatureWalArchive && feature.incompat != chunkdb::kFeatureWalArchiveTime));
     }
     assert(!chunkdb::FindFeature("unknown"));
     assert(bits == chunkdb::kKnownFeatures.incompat);

@@ -12,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <system_error>
+#include <utility>
 
 #include "archive_base_format.hpp"
 #include "checkpoint.hpp"
@@ -588,6 +589,7 @@ namespace {
 struct ArchiveRestorePoint {
     std::uint64_t seal_ms = 0U;
     std::optional<std::uint64_t> revision{};
+    std::optional<std::uint64_t> until_ms{};
     std::string_view table{};
     BackupTestHook* hook = nullptr;
 };
@@ -595,6 +597,7 @@ struct ArchiveRestorePoint {
 struct ArchiveRestorePlan {
     WalArchiveRecord seal{};
     std::map<StoreId, std::map<std::string, WalArchiveFile>> files{};
+    std::map<StoreId, WalArchiveTableEntry> scan_tables{};
     std::map<std::string, std::string> source_names{};
     std::vector<std::string> skipped{};
     std::vector<std::uint8_t> users{};
@@ -833,14 +836,218 @@ bool SameArchiveState(const ChunkStateImage& left, const ChunkStateImage& right)
         std::ranges::equal(column_bytes(left), column_bytes(right));
 }
 
-void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::path& archive,
-    const WalArchiveTableEntry& table, const std::map<std::string, WalArchiveFile>& inventory, std::uint64_t base_cut,
-    bool revision_restore) {
+std::pair<StoreManifest, std::vector<std::uint8_t>> ReadArchiveTableManifest(const std::filesystem::path& archive,
+    const WalArchiveTableEntry& table) {
     const auto prefix = "table." + std::to_string(table.schema_version);
-    const auto bytes = ReadWalArchiveMetadata(archive, table.manifest, prefix, ".manifest", kStoreManifestMaxSize);
-    const auto manifest = ParseStoreManifest(bytes);
+    auto bytes = ReadWalArchiveMetadata(archive, table.manifest, prefix, ".manifest", kStoreManifestMaxSize);
+    auto manifest = ParseStoreManifest(bytes);
     if (manifest.store_id != table.epoch || manifest.schema.version != table.schema_version)
         throw std::runtime_error("WAL archive manifest has the wrong identity for '" + table.name + "'");
+    return {std::move(manifest), std::move(bytes)};
+}
+
+struct TimeBackupTable {
+    BackupTableCut cut{};
+    std::uint64_t deletion_floor = 0U;
+    std::uint64_t schema_version = 0U;
+};
+
+struct TimedTableSeal {
+    std::size_t record_index = 0U;
+    const WalArchiveTableEntry* entry = nullptr;
+};
+
+std::vector<const WalArchiveTableEntry*> CatalogTablesAtTime(const WalArchiveRecord& record, std::string_view table) {
+    std::vector<const WalArchiveTableEntry*> tables;
+    for (const auto& entry : record.tables) {
+        if (entry.state != WalArchiveTableState::kDetached && (table.empty() || table == entry.name)) tables.push_back(&entry);
+    }
+    return tables;
+}
+
+ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, const StoreId& directory,
+    std::uint64_t until_ms, std::string_view table_name, const BackupRecord& backup,
+    const std::filesystem::path& backup_root, std::uint64_t snapshot_time_ms) {
+    if (!backup.archive_anchor || backup.archive_anchor->captured_through_ms == 0U)
+        throw std::runtime_error("backup has no certified archive capture time; take a new BACKUP TO after a time seal");
+    const auto& anchor = *backup.archive_anchor;
+    const auto earliest = std::max(snapshot_time_ms, anchor.captured_through_ms);
+    const auto root = archive / WalArchiveDirectoryDirName(directory);
+    const auto chain = ReadArchiveChain(root, directory, anchor, 0U);
+
+    // Keep catalog summaries for range selection. Load file lists again only
+    // through the seals that certify the selected tables.
+    std::vector<WalArchiveRecord> records;
+    records.reserve(chain.size());
+    std::optional<std::uint64_t> predecessor;
+    for (const auto stamp : chain) {
+        auto record = ReadAnchoredSeal(root, directory, anchor, stamp, predecessor);
+        predecessor = stamp;
+        if (!record.certified_time_bounds)
+            throw std::runtime_error("WAL archive seal has no certified time bounds; take a new backup: " + WalArchiveRecordName(stamp));
+        for (auto& entry : record.tables) std::vector<WalArchiveFile>{}.swap(entry.files);
+        records.push_back(std::move(record));
+    }
+    std::set<StoreId> anchor_epochs;
+    for (const auto* entry : CatalogTablesAtTime(records.front(), {})) anchor_epochs.insert(entry->epoch);
+    std::map<StoreId, TimeBackupTable> bases;
+    for (const auto& cut : backup.tables) {
+        const auto path = backup_root / "tables" / cut.name;
+        const auto manifest = ReadStoreManifest(path);
+        if (!manifest) throw std::runtime_error("backup table manifest disappeared: " + path.string());
+        const Geometry geometry(manifest->geometry, manifest->schema, *manifest->chunk_schema);
+        const ChunkCoordinateIndex retained(path, geometry, cut.epoch, true);
+        bases.emplace(cut.epoch, TimeBackupTable{cut, retained.retained_deletion_floor(), manifest->schema.version});
+    }
+    const auto base_for = [&](const StoreId& epoch) -> const TimeBackupTable& {
+        static const TimeBackupTable empty;
+        const auto found = bases.find(epoch);
+        return found == bases.end() ? empty : found->second;
+    };
+    std::map<StoreId, std::vector<TimedTableSeal>> certificates;
+    std::set<StoreId> compacted;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        for (const auto& entry : records[i].tables) {
+            if (entry.state != WalArchiveTableState::kSealed || compacted.contains(entry.epoch)) continue;
+            const auto& base = base_for(entry.epoch);
+            if (entry.deletion_floor > base.deletion_floor) {
+                compacted.insert(entry.epoch);
+                continue;
+            }
+            if (entry.deletion_floor != base.deletion_floor || *entry.revision < base.cut.revision || entry.time_bound_ms == 0U)
+                continue;
+            auto& positions = certificates[entry.epoch];
+            if (!positions.empty() && (*entry.revision < *positions.back().entry->revision ||
+                    entry.time_bound_ms < positions.back().entry->time_bound_ms))
+                throw std::runtime_error("WAL archive certified time frontier went backwards for '" + entry.name + "'");
+            positions.push_back({i, &entry});
+        }
+    }
+
+    // Coverage can have holes after catalog changes. Report the actual
+    // inclusive intervals instead of spanning a hole with min/max.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::optional<std::size_t> selected;
+    std::string unavailable;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto lo = std::max(earliest, records[i].captured_ms);
+        auto hi = i + 1U == records.size() ? records[i].captured_ms : records[i + 1U].captured_ms - 1U;
+        if (lo > hi) continue;
+        const auto tables = CatalogTablesAtTime(records[i], table_name);
+        std::string reason;
+        if (!table_name.empty() && tables.empty()) reason = "table '" + std::string(table_name) + "' is absent at the catalog seal";
+        for (const auto* entry : tables) {
+            const auto positions = certificates.find(entry->epoch);
+            const auto& base = base_for(entry->epoch);
+            if (entry->state != WalArchiveTableState::kSealed || entry->deletion_floor != base.deletion_floor ||
+                entry->schema_version < base.schema_version || (base.cut.name.empty() && anchor_epochs.contains(entry->epoch)) ||
+                positions == certificates.end() || positions->second.back().record_index < i) {
+                reason = "no compatible time seal for table '" + entry->name + "' at the catalog cut";
+                break;
+            }
+            hi = std::min(hi, positions->second.back().entry->time_bound_ms - 1U);
+        }
+        if (until_ms >= records[i].captured_ms &&
+                (i + 1U == records.size() || until_ms < records[i + 1U].captured_ms)) unavailable = reason;
+        if (!reason.empty()) {
+            continue;
+        }
+        if (lo > hi) continue;
+        if (!ranges.empty() && lo - 1U == ranges.back().second) ranges.back().second = hi;
+        else ranges.emplace_back(lo, hi);
+        if (lo <= until_ms && until_ms <= hi) selected = i;
+    }
+    if (!selected) {
+        std::string message = "time " + std::to_string(until_ms) + " is outside the WAL archive range";
+        if (!unavailable.empty()) message += ". " + unavailable;
+        message += ". Available time range";
+        if (ranges.empty()) message += " is empty (backup through " + std::to_string(earliest) + ")";
+        for (const auto& [lo, hi] : ranges) message += " [" + std::to_string(lo) + ", " + std::to_string(hi) + "]";
+        throw std::runtime_error(message);
+    }
+
+    ArchiveRestorePlan plan;
+    const auto& catalog_seal = records[*selected];
+    plan.seal = catalog_seal;
+    plan.seal.tables.clear();
+    std::map<StoreId, TimedTableSeal> needed;
+    for (const auto* entry : CatalogTablesAtTime(catalog_seal, table_name)) {
+        const auto& positions = certificates.at(entry->epoch);
+        const auto bound = std::find_if(positions.begin(), positions.end(), [&](const auto& candidate) {
+            return candidate.record_index >= *selected && candidate.entry->time_bound_ms > until_ms;
+        });
+        needed.emplace(entry->epoch, *bound);
+        plan.seal.tables.push_back(*entry);
+    }
+
+    predecessor.reset();
+    for (std::size_t i = 0; i < chain.size(); ++i) {
+        if (std::none_of(needed.begin(), needed.end(), [i](const auto& table) { return table.second.record_index >= i; })) break;
+        const auto record = ReadAnchoredSeal(root, directory, anchor, chain[i], predecessor);
+        if (record.coverage != records[i].coverage) throw std::runtime_error("WAL archive seal changed while selecting a time cut");
+        predecessor = chain[i];
+        for (const auto& entry : record.tables) {
+            const auto bound = needed.find(entry.epoch);
+            if (bound == needed.end() || bound->second.record_index < i) continue;
+            for (const auto& file : entry.files) {
+                const auto [it, added] = plan.files[entry.epoch].try_emplace(file.name, file);
+                if (!added && it->second != file) throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
+            }
+        }
+    }
+    for (auto& entry : plan.seal.tables) {
+        const auto& base = base_for(entry.epoch);
+        if (std::any_of(backup.skipped.begin(), backup.skipped.end(), [&](const auto& chunk) { return chunk.table == base.cut.name; }))
+            throw std::runtime_error("WAL archive restore requires a complete backup of table '" + base.cut.name + "'");
+        if (!base.cut.name.empty()) plan.source_names.emplace(base.cut.name, entry.name);
+        const auto bound = needed.at(entry.epoch);
+        const auto table_archive = archive / WalArchiveTableDirName(entry.epoch);
+        const auto [manifest, bytes] = ReadArchiveTableManifest(table_archive, *bound.entry);
+        (void)bytes;
+        const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+        auto cut = *bound.entry->revision;
+        std::map<std::uint64_t, std::uint64_t> first_revision_by_schema;
+        for (const auto& [name, file] : plan.files[entry.epoch]) {
+            if (!name.ends_with(".wal")) continue;
+            const auto segment = ParseWalArchiveSegmentName(name, geometry.dims());
+            if (!segment) throw std::runtime_error("invalid archived WAL name " + name);
+            if (segment->last <= base.cut.revision || segment->first > *bound.entry->revision) continue;
+            (void)VisitArchivedSegment(table_archive, {&file, segment->first, segment->last}, geometry, segment->coord, manifest,
+                [&](const FeedFrameInfo& frame, std::span<const std::uint8_t>) {
+                    if (frame.revision <= base.cut.revision || frame.revision > *bound.entry->revision) return;
+                    if (frame.commit_time_ms > until_ms) cut = std::min(cut, frame.revision - 1U);
+                    const auto [it, added] = first_revision_by_schema.try_emplace(frame.schema_version, frame.revision);
+                    if (!added) it->second = std::min(it->second, frame.revision);
+                });
+        }
+        auto schema = entry.schema_version;
+        for (const auto& [version, revision] : first_revision_by_schema) if (revision <= cut) schema = std::max(schema, version);
+        // Keep the catalog at R when no applied frame needs a newer schema.
+        for (std::size_t i = *selected; entry.schema_version < schema && i <= bound.record_index; ++i) {
+            const auto& tables = records[i].tables;
+            const auto found = std::find_if(tables.begin(), tables.end(), [&](const auto& candidate) {
+                return candidate.epoch == entry.epoch && candidate.schema_version >= schema && !candidate.manifest.empty();
+            });
+            if (found != tables.end()) {
+                entry.schema_version = found->schema_version;
+                entry.manifest = found->manifest;
+            }
+        }
+        if (entry.schema_version < schema) throw std::runtime_error("WAL archive has no manifest for the applied schema of '" + entry.name + "'");
+        entry.revision = cut;
+        plan.scan_tables.emplace(entry.epoch, *bound.entry);
+    }
+    if (!plan.seal.users.empty()) plan.users = ReadWalArchiveMetadata(root, plan.seal.users, "users", "", kMaxUsersFileBytes);
+    if (!plan.seal.ledger.empty()) plan.ledger = ReadWalArchiveMetadata(root, plan.seal.ledger, "migrations", "", kMaxMigrationRecordsBytes);
+    return plan;
+}
+
+enum class ArchiveReplayPhase { kVerifyAndAppend, kVerify, kAppend };
+
+void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::path& archive,
+    const WalArchiveTableEntry& table, const std::map<std::string, WalArchiveFile>& inventory, std::uint64_t base_cut,
+    bool revision_restore, const WalArchiveTableEntry* scan_table, ArchiveReplayPhase phase) {
+    const auto [manifest, bytes] = ReadArchiveTableManifest(archive, table);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
     if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
         throw std::runtime_error("archive restore requires table_lineage for '" + table.name + "'");
@@ -848,6 +1055,12 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
     if (cut == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("restore fork revision has no successor");
     Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+    const auto validation = scan_table && scan_table->manifest != table.manifest
+        ? std::optional{ReadArchiveTableManifest(archive, *scan_table).first} : std::nullopt;
+    const auto& scan_manifest = validation ? *validation : manifest;
+    const Geometry scan_geometry(scan_manifest.geometry, scan_manifest.schema, *scan_manifest.chunk_schema);
+    const bool verify = phase != ArchiveReplayPhase::kAppend;
+    const bool verify_inventory = verify && (revision_restore || scan_table != nullptr);
     const bool new_table = !std::filesystem::exists(copy);
     if (new_table) {
         if (revision_restore) throw std::runtime_error("restore copy is missing the backup of table '" + table.name + "'");
@@ -859,6 +1072,7 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
             throw std::runtime_error("restore table coordinate inventory already exists");
         AtomicWrite(copy / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(2U), true, true);
         AtomicWrite(copy / ".chunkdb.initialized", SerializeInitializedStoreMarker(), true, true);
+        AtomicWrite(copy / "chunkdb.version", SerializeVersionClockRecord(1U), true, true);
     }
     const ChunkCoordinateIndex retained(copy, geometry, table.epoch, true);
     if (table.deletion_floor != retained.retained_deletion_floor())
@@ -868,7 +1082,7 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
         // The seal parser has checked every inventory kind. Only WALs and
         // descriptors additionally need to match this table's dimensions.
         if (name.ends_with(".manifest")) {
-            if (revision_restore) (void)OpenWalArchiveInventoryFile(archive, file);
+            if (verify_inventory) (void)OpenWalArchiveInventoryFile(archive, file);
             continue;
         }
         if (name.ends_with(".base")) {
@@ -877,11 +1091,11 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
             if (!ParseArchiveBaseFileName(name, geometry.dims(), &coord, &first) ||
                 ArchiveBaseFileName(coord, geometry.dims(), first) != name)
                 throw std::runtime_error("invalid archived WAL descriptor name " + name);
-            if (revision_restore) (void)ReadArchivedBase(archive, file, geometry, table.epoch, coord, first);
+            if (verify_inventory) (void)ReadArchivedBase(archive, file, scan_geometry, table.epoch, coord, first);
             continue;
         }
         if (name.ends_with(".chk")) {
-            if (revision_restore) (void)OpenWalArchiveInventoryFile(archive, file);
+            if (verify_inventory) (void)OpenWalArchiveInventoryFile(archive, file);
             continue;
         }
         const auto segment = ParseWalArchiveSegmentName(name, geometry.dims());
@@ -889,8 +1103,8 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
         const ArchivedSegment archived{&file, segment->first, segment->last};
         if (segment->last > base_cut && segment->first <= cut)
             chunks[segment->coord].push_back(archived);
-        else if (revision_restore)
-            (void)VisitArchivedSegment(archive, archived, geometry, segment->coord, manifest, [](const auto&, auto) {});
+        else if (verify_inventory)
+            (void)VisitArchivedSegment(archive, archived, scan_geometry, segment->coord, scan_manifest, [](const auto&, auto) {});
     }
     for (auto& [_, segments] : chunks)
         std::sort(segments.begin(), segments.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
@@ -912,7 +1126,7 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
                     std::to_string(previous_last.value_or(latest)));
             auto archived_base = descriptor.base_revision;
             std::uint64_t overlap_end = ChunkWalHeaderBytes(geometry.dims());
-            const auto input = VisitArchivedSegment(archive, segment, geometry, coord, manifest,
+            const auto input = VisitArchivedSegment(archive, segment, scan_geometry, coord, scan_manifest,
                 [&](const FeedFrameInfo& frame, std::span<const std::uint8_t> raw) {
                     if (frame.revision <= base_cut) {
                         if (frame.revision > latest)
@@ -947,10 +1161,12 @@ void RollForwardTable(const std::filesystem::path& copy, const std::filesystem::
     for (const auto& [coord, segments] : chunks) {
         const auto wal = ChunkWalPath(copy, geometry, coord);
         ArchiveJoin join;
-        const auto base = RecoverWal(wal, geometry, coord, table.epoch, manifest.features, retained, {}, /*allow_missing=*/true, &join);
+        const auto base = RecoverWal(wal, geometry, coord, table.epoch, manifest.features, retained, {}, /*allow_missing=*/true,
+            verify ? &join : nullptr);
         bases.emplace(coord, base);
-        walk_segments(coord, segments, base, &join, nullptr);
+        if (verify) walk_segments(coord, segments, base, &join, nullptr);
     }
+    if (phase == ArchiveReplayPhase::kVerify) return;
 
     AtomicWrite(StoreManifestPath(copy), bytes, true, true);
     for (const auto& [coord, segments] : chunks) {
@@ -983,13 +1199,15 @@ constexpr std::string_view kRevisionRestoreClaim = "chunkdb archive revision res
 struct RevisionRestoreClaim {
     std::map<std::string, CommitOwnerNativeIdentity> entries{};
     bool installed = false;
+    std::optional<crypto::Sha256Digest> time_request{};
 };
 
 constexpr std::size_t kRestoreClaimMaxBytes = 4096U;
 
 std::vector<std::uint8_t> EncodeRevisionRestoreClaim(const RevisionRestoreClaim& claim) {
     std::vector<std::uint8_t> bytes(kRevisionRestoreClaim.begin(), kRevisionRestoreClaim.end());
-    bytes.push_back(claim.installed ? 1U : 0U);
+    bytes.push_back(claim.time_request ? 2U : (claim.installed ? 1U : 0U));
+    if (claim.time_request) bytes.insert(bytes.end(), claim.time_request->begin(), claim.time_request->end());
     for (const auto& [name, identity] : claim.entries) {
         if (name.empty() || name.size() > 255U) throw std::runtime_error("invalid revision restore entry name");
         bytes.push_back(static_cast<std::uint8_t>(name.size()));
@@ -1018,8 +1236,14 @@ std::optional<RevisionRestoreClaim> ReadRevisionRestoreClaim(const std::filesyst
     const auto end = bytes.size() - 4U;
     auto at = kRevisionRestoreClaim.size();
     const auto installed = bytes[at++];
-    if (installed > 1U) throw std::runtime_error("invalid revision restore claim state: " + path.string());
+    if (installed > 2U) throw std::runtime_error("invalid revision restore claim state: " + path.string());
     RevisionRestoreClaim claim{.installed = installed != 0U};
+    if (installed == 2U) {
+        auto& request = claim.time_request.emplace();
+        if (end - at < request.size()) throw std::runtime_error("truncated time restore request identity: " + path.string());
+        std::copy_n(bytes.data() + at, request.size(), request.begin());
+        at += request.size();
+    }
     while (at < end) {
         const auto name_size = bytes[at++];
         CommitOwnerNativeIdentity identity;
@@ -1151,13 +1375,14 @@ void StageRevisionRestore(const std::filesystem::path& target, const std::filesy
 
 struct BackupRestoreResult {
     std::vector<std::string> skipped{};
-    std::optional<BackupTableCut> table{};
+    std::vector<BackupTableCut> tables{};
 };
 
 BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const std::filesystem::path& destination,
     const std::filesystem::path& archive, const ArchiveRestorePoint& point) {
     const bool revision_restore = point.revision.has_value();
-    if (revision_restore) RequireDisjointBackupPaths(source, destination);
+    const bool guarded_restore = revision_restore || point.until_ms.has_value();
+    if (guarded_restore) RequireDisjointBackupPaths(source, destination);
     else RequireBackupTarget(source, destination);
     if (std::filesystem::is_regular_file(source)) {
         if (!archive.empty()) throw std::invalid_argument("archive restore requires a directory backup from BACKUP TO");
@@ -1171,32 +1396,51 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
 #endif
     const auto target = CanonicalBackupPath(destination);
     RevisionRestoreDestination revision_destination;
-    if (revision_restore) {
+    if (guarded_restore) {
         RequireDisjointBackupPaths(archive, target);
         revision_destination = GuardRevisionRestore(backup, target);
     }
     const auto source_record = ReadBackupRecord(backup);
-    ValidateBackupInventory(backup, source_record);
+    std::uint64_t snapshot_time_ms = 0U;
+    ValidateBackupInventory(backup, source_record, point.until_ms ? &snapshot_time_ms : nullptr);
     auto record = source_record;
     std::optional<ArchiveRestorePlan> archive_plan;
+    std::optional<crypto::Sha256Digest> time_request;
     if (!archive.empty()) {
-        if (!revision_restore) RequireBackupTarget(archive, target);
+        if (!guarded_restore) RequireBackupTarget(archive, target);
         if (point.hook) point.hook->Run(BackupTestHook::Point::kBeforeRestoreManifestRead, {}, 0U);
         const auto manifest = ReadDataDirManifest(backup);
         if (!manifest) throw std::runtime_error("backup data-directory manifest disappeared: " + DataDirManifestPath(backup).string());
-        archive_plan = ReadArchivePlan(archive, manifest->data_dir_id, point, source_record, backup);
+        archive_plan = point.until_ms ? ReadTimeArchivePlan(archive, manifest->data_dir_id, *point.until_ms,
+            point.table, source_record, backup, snapshot_time_ms) : ReadArchivePlan(archive, manifest->data_dir_id, point, source_record, backup);
+        if (point.until_ms) {
+            auto request = SerializeBackupRecord(source_record);
+            const auto& catalog = archive_plan->seal.coverage.value();
+            request.insert(request.end(), catalog.begin(), catalog.end());
+            WriteLe64(request, *point.until_ms);
+            request.insert(request.end(), point.table.begin(), point.table.end());
+            time_request = crypto::Sha256Of(request);
+        }
         // The plan rejected skipped chunks in every table it will restore.
         record.skipped.clear();
     }
     if (revision_destination.claim.installed) {
-        const auto& selected = archive_plan->seal.tables.front();
-        const auto table = ReadStoreManifest(target / "tables" / selected.name);
-        if (!table || !table->lineage || table->lineage->parent_epoch != selected.epoch ||
-            table->lineage->fork_revision != *selected.revision)
+        if (revision_destination.claim.time_request != time_request)
             throw BackupPublicationUnknownError("destination has an installed restore from a different request; installed files were preserved");
-        BackupTableCut restored{selected.name, table->store_id, *selected.revision};
+        const auto tables_dir = target / "tables";
+        const auto& selected = archive_plan->seal.tables;
+        if (ListBackupSourceDirectory(tables_dir).size() != selected.size())
+            throw BackupPublicationUnknownError("destination has an installed restore from a different request; installed files were preserved");
+        BackupRestoreResult result;
+        for (const auto& entry : selected) {
+            const auto table = ReadStoreManifest(tables_dir / entry.name);
+            if (!table || !table->lineage || table->lineage->parent_epoch != entry.epoch ||
+                table->lineage->fork_revision != *entry.revision)
+                throw BackupPublicationUnknownError("destination has an installed restore from a different request; installed files were preserved");
+            result.tables.push_back({entry.name, table->store_id, *entry.revision});
+        }
         CompleteBackupGuard(target, kRestoreIncompleteName, "RESTORE", BackupGuardSyncFailure::kPreserve, point.hook);
-        return {.table = std::move(restored)};
+        return result;
     }
     for (const auto& cut : source_record.tables) {
         if (archive_plan && !archive_plan->source_names.contains(cut.name)) continue;
@@ -1211,20 +1455,20 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     const auto verified = VerifyDataDirectory(backup, findings);
     if (verified.errors != 0U) throw std::runtime_error("backup storage verification failed: " + findings.str());
     Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE");
-    const auto staging_parent = revision_restore ? target : target.parent_path();
-    if (!revision_restore) {
+    const auto staging_parent = guarded_restore ? target : target.parent_path();
+    if (!guarded_restore) {
         EnsureDirectoryPathExists(staging_parent, true);
         for (const auto& entry : backup_detail::DirectoryEntries(staging_parent))
             if (entry.path().filename().string().rfind(".chunkdb.restore.", 0U) == 0U)
                 throw std::runtime_error("an interrupted restore temporary copy remains: " + entry.path().string());
     }
     const auto temporary = staging_parent / (".chunkdb.restore." + StoreIdHex(NewStoreId()));
-    if (revision_restore) StageRevisionRestore(target, temporary, revision_destination.claim);
+    if (guarded_restore) StageRevisionRestore(target, temporary, revision_destination.claim);
     else if (!CreateOwnerOnlyDirectory(temporary)) throw std::runtime_error("restore temporary directory already exists");
     bool moved = false;
     try {
         // The private store must also refuse opens while it is incomplete.
-        if (!revision_restore && !PublishNewFile(temporary / kRestoreIncompleteName, {'C', 'K', 'R', 'I'}))
+        if (!guarded_restore && !PublishNewFile(temporary / kRestoreIncompleteName, {'C', 'K', 'R', 'I'}))
             throw std::runtime_error("restore temporary directory is already owned");
         SyncDirectoryPath(staging_parent);
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE");
@@ -1253,14 +1497,24 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         if (archive_plan) {
             const auto& seal = archive_plan->seal;
             record.tables.clear();
-            for (const auto& entry : seal.tables) {
-                if (entry.state != WalArchiveTableState::kSealed) continue;
+            const auto replay = [&](const WalArchiveTableEntry& entry, ArchiveReplayPhase phase) {
                 const auto archived_table = archive / WalArchiveTableDirName(entry.epoch);
                 const auto base = std::find_if(source_record.tables.begin(), source_record.tables.end(), [&](const auto& table) {
                     return table.epoch == entry.epoch;
                 });
+                const auto scan = archive_plan->scan_tables.find(entry.epoch);
                 RollForwardTable(temporary / "tables" / entry.name, archived_table, entry,
-                    archive_plan->files[entry.epoch], base == source_record.tables.end() ? 0U : base->revision, revision_restore);
+                    archive_plan->files[entry.epoch], base == source_record.tables.end() ? 0U : base->revision,
+                    revision_restore, scan != archive_plan->scan_tables.end() ? &scan->second : nullptr, phase);
+            };
+            if (point.until_ms) {
+                // Validate every selected table's joins before appending any
+                // table's frames into the private catalog.
+                for (const auto& entry : seal.tables) replay(entry, ArchiveReplayPhase::kVerify);
+            }
+            for (const auto& entry : seal.tables) {
+                if (entry.state != WalArchiveTableState::kSealed) continue;
+                replay(entry, point.until_ms ? ArchiveReplayPhase::kAppend : ArchiveReplayPhase::kVerifyAndAppend);
                 record.tables.push_back({entry.name, entry.epoch, *entry.revision});
             }
             if (seal.users.empty()) std::filesystem::remove(temporary / kUsersFileName);
@@ -1299,7 +1553,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         ValidateBackupContents(temporary, record);
         SyncBackupTree(temporary);
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_SYNC_ONCE");
-        if (revision_restore) {
+        if (guarded_restore) {
             auto& claim = revision_destination.claim;
             RequireRevisionRestoreIdentity(claim, temporary);
             auto entries = ListBackupSourceDirectory(temporary);
@@ -1320,6 +1574,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
             SyncDirectoryPath(target);
             claim.entries.erase(temporary.filename().string());
             claim.installed = true;
+            claim.time_request = time_request;
             WriteRevisionRestoreClaim(target, claim);
         } else {
             // The final exclusive rename never overwrites a competing entry.
@@ -1332,7 +1587,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_RENAME_ONCE");
         SyncDirectoryPath(target.parent_path());
         Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE");
-        if (revision_restore)
+        if (guarded_restore)
             CompleteBackupGuard(target, kRestoreIncompleteName, "RESTORE", BackupGuardSyncFailure::kPreserve, point.hook);
         else CompleteBackupGuard(target, kRestoreIncompleteName, "RESTORE");
         // No cleanup or fallible callback follows the completion point.
@@ -1348,13 +1603,13 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         }
         throw;
     } catch (const std::exception& failure) {
-        if (!moved && !revision_restore) {
+        if (!moved && !guarded_restore) {
             const auto error = RemoveBackupTemporaryTree(temporary);
             if (error) throw std::runtime_error(std::string(failure.what()) + "; restore temporary cleanup failed: " + temporary.string() + ": " + error.message());
         }
         throw;
     }
-    if (revision_restore) return {.table = std::move(record.tables.front())};
+    if (guarded_restore) return {.tables = std::move(record.tables)};
     return {.skipped = archive_plan ? std::move(archive_plan->skipped) : std::vector<std::string>{}};
 }
 } // namespace
@@ -1373,6 +1628,12 @@ BackupTableCut RestoreArchiveRevision(const std::filesystem::path& backup, const
     const std::filesystem::path& archive, std::uint64_t revision, std::string_view table, BackupTestHook* hook) {
     if (archive.empty()) throw std::invalid_argument("revision restore requires a WAL archive");
     auto result = RestoreBackupImpl(backup, target, CanonicalBackupPath(archive), {.revision = revision, .table = table, .hook = hook});
-    return std::move(*result.table);
+    return std::move(result.tables.front());
+}
+
+std::vector<BackupTableCut> RestoreArchiveTime(const std::filesystem::path& backup, const std::filesystem::path& target,
+    const std::filesystem::path& archive, std::uint64_t until_ms, std::string_view table) {
+    if (archive.empty()) throw std::invalid_argument("time restore requires a WAL archive");
+    return RestoreBackupImpl(backup, target, CanonicalBackupPath(archive), {.until_ms = until_ms, .table = table}).tables;
 }
 } // namespace chunkdb

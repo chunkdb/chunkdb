@@ -1343,8 +1343,11 @@ TableCatalog::TableCatalog(CatalogConfig config)
     else RequireNoPendingTableSwap(config_.data_dir);
     if (config_.wal_archive.enabled()) {
         auto manifest = *ReadDataDirManifest(config_.data_dir);
-        if ((manifest.features.incompat & kFeatureWalArchive) == 0U) {
-            manifest.features.incompat |= kFeatureWalArchive;
+        archive_time_floor_ms_.store(PrepareWalArchiveTimeFloor(config_.data_dir,
+            (manifest.features.incompat & kFeatureWalArchiveTime) != 0U), std::memory_order_relaxed);
+        constexpr auto required = kFeatureWalArchive | kFeatureWalArchiveTime;
+        if ((manifest.features.incompat & required) != required) {
+            manifest.features.incompat |= required;
             AtomicWrite(DataDirManifestPath(config_.data_dir), SerializeDataDirManifest(manifest), true, true);
         }
     }
@@ -1691,7 +1694,10 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
         (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);
     try {
-        return std::make_shared<ChunkStore>(std::move(store_config));
+        auto store = std::make_shared<ChunkStore>(std::move(store_config));
+        if (config_.wal_archive.enabled())
+            store->last_commit_time_ms_.store(archive_time_floor_ms_.load(std::memory_order_acquire), std::memory_order_relaxed);
+        return store;
     } catch (const std::exception& e) {
         throw std::runtime_error("table '" + name + "': " + e.what());
     }
@@ -2865,6 +2871,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
+    if (feature->incompat == kFeatureWalArchiveTime && (directory->features.incompat & kFeatureWalArchiveTime) == 0U)
+        throw std::invalid_argument("wal_archive_time activates when the writer starts with WAL archiving enabled");
     if (feature->incompat != kFeatureActivation && (directory->features.incompat & kFeatureActivation) == 0U)
         throw FeatureAdmissionError("feature_required", "feature_activation", "enable feature_activation before activating another feature");
     std::vector<std::shared_ptr<Table>> tables;

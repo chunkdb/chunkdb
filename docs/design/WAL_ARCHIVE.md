@@ -1,7 +1,7 @@
 # WAL archive, streamed backup and point-in-time restore: design
 
 A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound (#149).
-`chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal. `--until-revision` restores one table through a chosen revision.
+`chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal. `--until-revision` restores one table through a chosen revision. `--until-time` restores a catalog or one table through a chosen WAL commit time.
 The [backup design](BACKUP_DESIGN.md) defines cuts, pins and publication; [Feed slots and archives](../STORAGE_FORMAT.md#feed-slots-and-archives) defines segments and base descriptors.
 
 ## Terms
@@ -10,10 +10,10 @@ A segment is one chunk's WAL between two checkpoints: `C_<coordinates>.<first>-<
 A checkpoint seals the segment: it publishes the new image and renames the WAL into `.chunkdb.feed/`; a sealed segment never changes.
 A pass is one run of the archiver over all tables; it ends with one seal record.
 A table's seal point S in a record means: every frame of the table at or below S is in a segment listed by this record or an earlier one of its chain.
-A table's time bound B in a record means: every frame above S that took its commit time after its revision has a commit time at or above B.
+A sealed table's positive time bound B in a format-5 record certifies that every frame above S has a commit time at or above B.
 A chain is the run of seal records of one data directory written while archiving stayed on; each record names its predecessor.
 A random chain ID is persisted with the local session before its first seal.
-Starting with archiving durably enables the directory incompatibility feature `wal_archive` before the catalog can serve writes.
+Starting with archiving durably enables the directory incompatibility features `wal_archive` and `wal_archive_time` before the catalog can serve writes.
 
 ## Sealing
 
@@ -23,15 +23,15 @@ A table needs the `feed_slots` feature, which new tables have; a writer refuses 
 
 One archiver thread serves the server and runs a pass at start, every `--archive-interval-ms` (60000) and at clean shutdown. Per table, under a shared catalog lease:
 
-1. Issue B from the table's commit-time counter, which never decreases. Set B to zero on a follower because APPLY takes the commit time from the primary.
-2. Sample S as backup does: next revision minus one, then wait until every in-flight producer bound at or below S clears. Every revision above S is reserved after the sample; a write that takes its commit time after its reservation takes one at or above B. A conditional or expression write takes its time first, for NOW() and its condition, so one in flight across the sample can carry a revision above S with a time below B.
+1. Try to close table admission under the existing table mutex. When the archiver holds the only lease, set B to the maximum of the wall clock, the directory's archive time floor and the table's commit-time counter. Advance both counters to B and sample S as next revision minus one before reopening admission. This excludes writes that already took their time for a condition or expression but have yet to reserve a revision. If another lease is active, leave B at zero and sample the revision as backup does. Followers always use zero because APPLY carries the primary's timestamps.
+2. Wait until producers bounded at or below S finish, then seal the sampled revision. There is no extra wait for a time sample or extra timestamp read on a write.
 3. Flush and sync the staged WAL batches up to S, as a slot synchronization does.
 4. Checkpoint every chunk whose live WAL holds a frame at or below S; each such frame is now in a sealed segment.
 5. Hard-link every sealed segment, its descriptor and any pinned base image not staged yet into `.chunkdb.archive/table.<epoch>/` and sync it. Feed retention may then remove the `.chunkdb.feed/` names.
 6. Stage the table manifest when its bytes differ from the last staged one.
 
 A checkpoint deferred by a running backup leaves the table without a seal point in this pass; its staged files still ship.
-The catalog part of a record (names, epochs, manifests, users file, migrations ledger) is captured under the backup metadata gate, so names, schemas and grants agree; the gate is held only for that capture.
+The catalog part of a record (names, epochs, manifests, users file, migrations ledger) is captured and timestamped under the backup metadata gate. The seal's capture timestamp advances past its predecessor and any assigned attempt even when the wall clock moves backwards.
 An unavailable table lease records `busy`; a catalog or store fence records `fenced` with its reason; either state lets the other tables seal normally.
 An unsealed, busy or fenced table carries its last published seal revision, time bound and matching manifest when available.
 A busy table that has never had a captured manifest appears with no manifest or position.
@@ -54,7 +54,8 @@ A failed pass is retried every interval; staged files stay in the data directory
 A seal record holds the data-directory id, its capture time, its predecessor's capture time (zero at a chain start), the users and ledger file names, and each table's name, epoch, state, manifest, position when known and file inventory.
 Every table of the catalog appears in every record, including idle, busy and fenced tables.
 A record is published only after every file it names is durable in the archive.
-The format-4 publisher freezes the coverage digest of each seal, including the shipped inventory and the SHA-256 of each file. Serialization writes the recorded coverage and computes the transport CRC separately. A removed or moved member therefore fails coverage even if the record's CRC is valid. Old formats remain readable for inspection, startup and retention. Roll-forward requires a backup anchored to a format-4 seal.
+From format 4 the publisher freezes the coverage digest of each seal, including the shipped inventory and the SHA-256 of each file. Serialization writes the recorded coverage and computes the transport CRC separately. A removed or moved member therefore fails coverage even if the record's CRC is valid. Old formats remain readable for inspection, startup and retention. Roll-forward requires a backup anchored to a format-4 or newer seal.
+Before staging an intent for a new seal, the publisher syncs any advance of the floor in `.chunkdb.archive/time-floor`. Startup reloads the floor before opening tables. Every table opened or reopened in the chain starts at that floor. Recovery refuses a staged time-certified seal whose bound exceeds the durable floor.
 `.chunkdb.archive/chain` holds the last published record's name; a writer start with archiving reads it as the predecessor after finishing a staged record, and a writer start without archiving, or an offline tool that changes table files, removes `.chunkdb.archive/` before any table opens, so the next record starts a new chain.
 Two records naming the same predecessor are a fork, which only two writers of one copied data directory can make; restore refuses it.
 
@@ -91,11 +92,15 @@ Frames above the chunk's backup revision and at or below n are appended to the c
 For revision restore, R seals under a lease using the captured manifest. Its schema history covers the data sealed with it. A schema change with no associated write can be reflected if it was captured in R.
 Rebinding then gives the table a new epoch with lineage (old epoch, n) and a clock above n, as a restore at cut n; the output lists each table's epoch and n.
 
-### Remaining work for `--until-time`
+### Commit-time cuts
 
-Select the catalog record R as the newest record captured at or before the requested Unix milliseconds. The data cut is a revision prefix based on the commit times recorded in WAL frames, inclusive at the requested millisecond. Use the largest certified prefix per table in which every frame committed at or before that time. When cross-table groups are admitted, lower cuts until every group's members are all in or all out.
+Time restore requires a backup recorded after a format-5 seal. `BACKUP TO` stores a capture-through time at least as high as its creation time, its anchor, the wall clock at the end of capture, and the observed table clocks and directory time floor. Restore raises that lower bound to cover any higher timestamps in the verified backup images, WAL or retained coordinate identities. This also covers an earlier write recovered from disk after a clock regression.
 
-Time selection needs a certified bound beyond the requested time. A record with a greater time bound and a later seal alone do not prove this: a writer can take a timestamp before reserving its revision and remain in flight across both samples. The current follower bound is zero. The lower end also needs a certified time for the backup cuts, since the backup's recorded creation time precedes those cuts. Time restore needs these guarantees before it can report an available time range and select an exact prefix.
+Select the catalog record R as the newest record captured at or before the requested Unix millisecond T. Use its names, users and ledger. The whole catalog is selected by default. `--table` selects one name as of R. Each selected table must be sealed at R and have a compatible certified cut at or after R with B greater than T. A zero bound adds no time coverage. A higher deletion floor ends coverage from the earlier backup for that epoch. Report the actual inclusive ranges when R or a time certificate is unavailable. An epoch first created after the backup can replay from empty as in exact-seal restore, and a restored epoch needs a backup of its own.
+
+For each selected table, choose the first such certifying seal, then stop immediately before the lowest post-backup revision with a WAL frame whose commit time exceeds T. In the absence of such a frame, use the certifying seal's revision. This is the largest valid revision prefix. A later revision can have a lower timestamp after a write stamps before reserving its revision. File times play no part. Use the manifest at R and advance it to the first captured schema that covers the applied frames if needed. Verify the archive file inventories and joins for all selected tables before appending any WAL. Then publish the catalog under the same destination guard used for revision restore.
+
+Transactions within a table have one revision and commit timestamp across their WAL frames and therefore stay whole. Followers lack a certified time bound because the archive does not receive a primary clock watermark. When cross-table groups are admitted to archive restore, their shared decision must lower the per-table cuts together if any participant lies beyond its cut.
 
 ## BACKUP STREAM
 

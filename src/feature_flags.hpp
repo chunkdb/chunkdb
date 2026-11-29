@@ -42,6 +42,8 @@ inline constexpr std::uint32_t kFeatureSlotPartitions = 256U;
 // Directory-only. Explicit archive opt-in prevents older writers from
 // checkpointing through a live archive chain.
 inline constexpr std::uint32_t kFeatureWalArchive = 0x800U;
+// Directory-only. A writer continuing an archive must inherit its time floor.
+inline constexpr std::uint32_t kFeatureWalArchiveTime = 0x4000U;
 
 struct FeatureDefinition {
     std::string_view name;
@@ -49,7 +51,7 @@ struct FeatureDefinition {
     bool table_scoped;
     std::string_view ownership;
 };
-inline constexpr std::array<FeatureDefinition, 11> kFeatureRegistry{{
+inline constexpr std::array<FeatureDefinition, 12> kFeatureRegistry{{
     {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
     {"migrations", kFeatureMigrations, false, "migration ledger and redo decisions"},
     {"table_lineage", kFeatureTableLineage, true, "table parent-epoch and fork-revision TLVs"},
@@ -61,11 +63,12 @@ inline constexpr std::array<FeatureDefinition, 11> kFeatureRegistry{{
     {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
     {"slot_partitions", kFeatureSlotPartitions, true, "partitioned slot records and per-partition positions"},
     {"wal_archive", kFeatureWalArchive, false, "continuous WAL archive chains"},
+    {"wal_archive_time", kFeatureWalArchiveTime, false, "persisted WAL archive time bounds"},
 }};
 inline constexpr FeatureFlags kDefaultFeatures{.incompat = kFeatureFeedSlots | kFeatureMigrations |
     kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel | kFeatureCommitGroups |
     kFeatureCatalogRevision | kFeatureMessages | kFeatureSlotPartitions};
-inline constexpr FeatureFlags kKnownFeatures{.incompat = kDefaultFeatures.incompat | kFeatureWalArchive};
+inline constexpr FeatureFlags kKnownFeatures{.incompat = kDefaultFeatures.incompat | kFeatureWalArchive | kFeatureWalArchiveTime};
 [[nodiscard]] constexpr FeatureFlags RegisteredTableFeatures() noexcept {
     FeatureFlags flags;
     for (const auto& feature : kFeatureRegistry) {

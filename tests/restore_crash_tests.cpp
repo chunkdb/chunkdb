@@ -1,4 +1,5 @@
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -9,10 +10,18 @@
 #include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
 #include "txn_test_utils.hpp"
+#include "wal_archive.hpp"
+
+namespace chunkdb {
+struct WalArchiveTestAccess {
+    static void Stop(TableCatalog& catalog) { catalog.archiver_->Stop(false); }
+};
+}  // namespace chunkdb
 
 namespace {
 using namespace chunkdb;
 using namespace chunkdb::backup_test;
+std::atomic<std::uint64_t> restore_time_test_ms{1000U};
 constexpr std::array<const char*, 12U> kRestorePoints{
     "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE",
     "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE",
@@ -323,6 +332,67 @@ void RestoreRevisionTool(const std::string& executable) {
     assert(LoadFile(ordinary / "sentinel") == Bytes{7U});
 }
 
+void RestoreTimeTool(const std::string& executable) {
+    auto tool = std::filesystem::absolute(executable).parent_path() / "chunkdb_restore";
+#ifdef _WIN32
+    tool += ".exe";
+#endif
+    test::ScopedTempDir temporary("chunkdb-restore-time-crash");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto backup = root / "backup", archive = root / "archive", target = root / "restored";
+    auto config = feed_test::Config(root / "source");
+    config.wal_archive.directory = archive;
+    config.wal_archive.interval = std::chrono::hours(24);
+    SetUnixMillisClockForTests(+[] { return restore_time_test_ms.load(); });
+    {
+        TableCatalog catalog(config);
+        WalArchiveTestAccess::Stop(catalog);
+        const auto table = feed_test::CreateDefault(catalog);
+        table->Acquire()->store().SetBlockBits(0, 0, feed_test::Bits(1U));
+        catalog.RunArchivePass();
+        restore_time_test_ms.store(1050U);
+        (void)catalog.BackupTo(backup, {});
+        restore_time_test_ms.store(1100U);
+        table->Acquire()->store().SetBlockBits(0, 0, feed_test::Bits(2U));
+        restore_time_test_ms.store(1200U);
+        table->Acquire()->store().SetBlockBits(0, 0, feed_test::Bits(3U));
+        restore_time_test_ms.store(1300U);
+        catalog.RunArchivePass();
+    }
+    SetUnixMillisClockForTests(nullptr);
+    const std::vector<std::string> args{backup.string(), target.string(), "--archive", archive.string(), "--until-time", "1100"};
+    auto conflicting = args;
+    conflicting.insert(conflicting.end(), {"--until-revision", "1"});
+    assert(Child(tool.string(), conflicting) == 2);
+    assert(Child(tool.string(), {backup.string(), target.string(), "--until-time", "1100"}) == 2);
+    assert(!std::filesystem::exists(target));
+    {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_INSTALL_ENTRY_ONCE", "1");
+        assert(Child(tool.string(), args) == 86);
+    }
+    assert(std::filesystem::exists(target / kRestoreIncompleteName));
+    RefusesOpen(target);
+    assert(Child(tool.string(), args) == 0);
+    assert(!std::filesystem::exists(target / kRestoreIncompleteName));
+    assert(Verify(target).errors == 0U);
+    TableCatalog restored(feed_test::Config(target));
+    assert(restored.Require("default")->Acquire()->store().GetBlockBits(0, 0) == feed_test::Bits(2U));
+
+    auto ready = args;
+    const auto installed = root / "installed";
+    ready[1] = installed.string();
+    {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE", "1");
+        assert(Child(tool.string(), ready) == 86);
+    }
+    RefusesOpen(installed);
+    auto different_time = ready;
+    different_time.back() = "1101"; // The same data revision still belongs to a different request.
+    assert(Child(tool.string(), different_time) == 3);
+    RefusesOpen(installed);
+    assert(Child(tool.string(), ready) == 0 && Verify(installed).errors == 0U);
+}
+
 void LostPostForkMutation(const std::string& executable) {
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) {
         Fixture fixture(mode); const auto target = fixture.root / "lost-post-fork";
@@ -357,6 +427,6 @@ int main(int argc, char** argv) {
         auto record = ReadBackupRecord(argv[2]); txn_test::ScopedEnv point(argv[3], "1"); CompleteBackup(argv[2], record); return 3;
     }
     RestoreCrashes(argv[0]); RestoreIndexCrashes(argv[0]); BackupCrashes(argv[0]); RestoreTool(argv[0]);
-    RestoreRevisionTool(argv[0]); LostPostForkMutation(argv[0]);
+    RestoreRevisionTool(argv[0]); RestoreTimeTool(argv[0]); LostPostForkMutation(argv[0]);
     std::cout << "backup/restore crash and tool cases passed\n";
 }

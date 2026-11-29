@@ -54,10 +54,12 @@ namespace {
 constexpr std::array<std::uint8_t, 4> kRecordMagic{'C', 'K', 'A', 'S'};
 constexpr std::uint16_t kRecordFormat = 3U;
 constexpr std::uint16_t kCoveredRecordFormat = 4U;
+constexpr std::uint16_t kTimedRecordFormat = 5U;
 constexpr std::uint8_t kEntryHasPosition = 0x1U;
 constexpr std::string_view kLastRecordName = "last";
 constexpr std::string_view kSessionName = "session";
 constexpr std::string_view kRetentionName = "retention";
+constexpr std::uint64_t kTimeFloorRecordBytes = 16U;
 constexpr std::uint64_t kMaxSealBytes = std::uint64_t{1} << 30U;
 // A record names at most this many tables and files per table.
 constexpr std::uint32_t kMaxRecordTables = 1U << 20U;
@@ -477,7 +479,9 @@ std::vector<std::uint8_t> EncodeWalArchiveBody(const WalArchiveRecord& record) {
     if (record.predecessor_ms >= record.captured_ms)
         throw std::invalid_argument("a WAL archive seal record follows its predecessor");
     std::vector<std::uint8_t> bytes(kRecordMagic.begin(), kRecordMagic.end());
-    WriteLe16(bytes, record.coverage ? kCoveredRecordFormat : kRecordFormat);
+    if (record.certified_time_bounds && !record.coverage)
+        throw std::invalid_argument("certified WAL archive time requires seal coverage");
+    WriteLe16(bytes, record.certified_time_bounds ? kTimedRecordFormat : (record.coverage ? kCoveredRecordFormat : kRecordFormat));
     WriteLe16(bytes, 0U);
     AppendId(bytes, record.directory);
     WriteLe64(bytes, record.captured_ms);
@@ -554,12 +558,13 @@ WalArchiveRecord ParseWalArchiveRecord(const std::vector<std::uint8_t>& bytes) {
     RecordReader reader(body);
     (void)reader.Text(kRecordMagic.size());
     const auto format = reader.Le(2U);
-    if ((format != kRecordFormat && format != kCoveredRecordFormat) || reader.Le(2U) != 0U)
+    if ((format < kRecordFormat || format > kTimedRecordFormat) || reader.Le(2U) != 0U)
         throw std::runtime_error("unknown WAL archive seal record format");
-    const bool covered = format == kCoveredRecordFormat;
+    const bool covered = format >= kCoveredRecordFormat;
     const auto min_table = kMinTableEntryBytes + (covered ? 8U : 0U);
     const auto min_file = kMinFileEntryBytes + (covered ? crypto::Sha256Digest{}.size() : 0U);
     WalArchiveRecord record;
+    record.certified_time_bounds = format == kTimedRecordFormat;
     record.directory = reader.Id();
     record.captured_ms = reader.Le(8U);
     record.predecessor_ms = reader.Le(8U);
@@ -795,10 +800,34 @@ void RemoveWalArchiveStaging(const std::filesystem::path& data_dir, bool sync_if
         {{"data_dir", data_dir.string()}});
 }
 
+std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, bool continuing_time_archive) {
+    const auto staging = CanonicalBackupPath(data_dir) / kWalArchiveStagingName;
+    const auto floor = staging / kWalArchiveTimeFloorName;
+    if (std::filesystem::symlink_status(floor).type() != std::filesystem::file_type::not_found) {
+        auto input = OpenBackupSourceFile(floor);
+        std::uint64_t value = 0U;
+        if (!TryParseVersionClockRecord(ReadArchiveBytes(*input, floor, kTimeFloorRecordBytes), &value))
+            throw std::runtime_error("invalid WAL archive time floor: " + floor.string());
+        input.reset();
+        // A previous pass may have replaced its name and failed its directory sync.
+        SyncFilePath(floor);
+        SyncDirectoryPath(staging);
+        SyncParentDirectory(staging);
+        return value;
+    }
+    if (continuing_time_archive && (std::filesystem::exists(staging / kSessionName) ||
+            std::filesystem::exists(staging / kWalArchiveChainName)))
+        throw std::runtime_error("WAL archive time floor is missing: " + floor.string());
+    if (!EnsureDirectoryPathExists(staging, true)) SyncParentDirectory(staging);
+    AtomicWrite(floor, SerializeVersionClockRecord(1U), true, true);
+    return 1U;
+}
+
 WalArchiver::WalArchiver(TableCatalog& catalog, WalArchiveConfig config)
     : catalog_(catalog), config_(std::move(config)),
       directory_id_(ReadDataDirManifest(catalog.config_.data_dir).value().data_dir_id),
-      staging_(CanonicalBackupPath(catalog.config_.data_dir) / kWalArchiveStagingName) {
+      staging_(CanonicalBackupPath(catalog.config_.data_dir) / kWalArchiveStagingName),
+      persisted_time_floor_ms_(catalog.archive_time_floor_ms_.load(std::memory_order_acquire)) {
     RequireWalArchiveOutside(config_, catalog.config_.data_dir);
     std::lock_guard lock(status_mutex_);
     status_.mode = config_.directory.empty() ? "command" : "dir";
@@ -845,7 +874,8 @@ void WalArchiver::Start() {
     for (const auto& entry : SortedEntries(staging_)) {
         const auto name = entry.filename().string();
         const bool directory = std::filesystem::is_directory(std::filesystem::symlink_status(entry));
-        if ((name == kWalArchiveChainName || name == kLastRecordName || name == kSessionName || name == kRetentionName) &&
+        if ((name == kWalArchiveChainName || name == kWalArchiveTimeFloorName || name == kLastRecordName ||
+                name == kSessionName || name == kRetentionName) &&
             std::filesystem::is_regular_file(std::filesystem::symlink_status(entry))) continue;
         if (!directory || (name != own && !ParseWalArchiveTableDirName(name))) {
             std::filesystem::remove_all(entry);
@@ -966,7 +996,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
     Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_STAGE_ONCE");
     if (pending_failure) std::rethrow_exception(pending_failure);
     catalog_.migration_health_->Check();
-    const auto captured = std::max({UnixMillisNow(), predecessor_ms_ + 1U, last_attempt_ms_ + 1U});
+    const auto captured = std::max({capture.captured_ms, predecessor_ms_ + 1U, last_attempt_ms_ + 1U});
     last_attempt_ms_ = captured;
     // Everything staged, of these tables and of tables gone since.
     std::map<StoreId, WalArchiveTableEntry> entries;
@@ -974,6 +1004,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
     Crash("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_SHIP_ONCE");
     WalArchiveRecord record{directory_id_, captured, predecessor_ms_, capture.users, capture.ledger, {}};
     record.chain = chain_id_;
+    record.certified_time_bounds = true;
     for (auto& item : capture.tables) {
         if (auto shipped = entries.extract(item.entry.epoch); !shipped.empty())
             item.entry.files = std::move(shipped.mapped().files);
@@ -993,6 +1024,11 @@ void WalArchiver::Pass(std::stop_token cancel) {
     }
     SetWalArchiveCoverage(record);
     catalog_.migration_health_->Check();
+    const auto floor = catalog_.archive_time_floor_ms_.load(std::memory_order_acquire);
+    if (floor > persisted_time_floor_ms_) {
+        AtomicWrite(staging_ / kWalArchiveTimeFloorName, SerializeVersionClockRecord(floor), true, true);
+        persisted_time_floor_ms_ = floor;
+    }
     PublishRecord(record);
     RememberRecord(record);
     RemoveShipped(record);
@@ -1002,7 +1038,8 @@ void WalArchiver::Pass(std::stop_token cancel) {
         status_.last_seal_ms = captured;
         status_.tables.clear();
         for (const auto& table : record.tables)
-            if (table.state == WalArchiveTableState::kSealed) status_.tables.push_back({table.name, *table.revision});
+            if (table.state == WalArchiveTableState::kSealed)
+                status_.tables.push_back({table.name, *table.revision, table.time_bound_ms});
         status_.error = failure;
         status_.staged_bytes = StagedBytes();
     }
@@ -1018,6 +1055,9 @@ void WalArchiver::FinishStagedRecords() {
         if (record.directory != directory_id_ || record.chain != chain_id_ || WalArchiveRecordName(record.captured_ms) != name ||
             (record.captured_ms != predecessor_ms_ && record.predecessor_ms != predecessor_ms_))
             throw std::runtime_error("staged WAL archive seal record has the wrong identity");
+        if (record.certified_time_bounds && std::any_of(record.tables.begin(), record.tables.end(), [&](const auto& table) {
+                return table.state == WalArchiveTableState::kSealed && table.time_bound_ms > persisted_time_floor_ms_;
+            })) throw std::runtime_error("staged WAL archive seal exceeds the durable time floor");
         // An earlier attempt may have published the intent's name before
         // its directory sync failed. Make it durable before shipping it.
         SyncDirectoryPath(path.parent_path());
@@ -1138,6 +1178,7 @@ WalArchiver::CatalogCapture WalArchiver::CaptureCatalog(std::stop_token cancel) 
         capture.ledger = WalArchiveContentName("migrations", bytes);
         if (capture.ledger != shipped_ledger_) StageBytes(root, capture.ledger, bytes);
     }
+    capture.captured_ms = UnixMillisNow();
     return capture;
 }
 
@@ -1163,6 +1204,36 @@ void WalArchiver::UseLastCapture(WalArchiveTableEntry& entry) const {
     entry.time_bound_ms = previous->second.time_bound_ms;
 }
 
+std::optional<ChunkStore::ArchiveSeal> WalArchiver::TrySampleTimeCut(Table& table, ChunkStore& store) {
+#ifdef CHUNKDB_BENCH_CONSTANT_COMMIT_TIME
+    (void)table;
+    (void)store;
+    return std::nullopt;
+#else
+    // APPLY retains the primary's clock. It cannot promise a local bound.
+    if (store.follower()) return std::nullopt;
+    const auto now = UnixMillisNow();
+    const std::unique_lock lock(table.mutex_, std::try_to_lock);
+    if (!lock || table.state_.load(std::memory_order_seq_cst) != Table::State::kOpen ||
+        table.active_leases_.load(std::memory_order_seq_cst) != 1U) return std::nullopt;
+    // Acquire counts the lease before checking state. Once busy, a count of
+    // one means only this pass has a lease, including against a write that
+    // took NOW() before reserving its revision. Never wait for leases here.
+    table.state_.store(Table::State::kBusy, std::memory_order_seq_cst);
+    std::optional<ChunkStore::ArchiveSeal> sample;
+    if (table.active_leases_.load(std::memory_order_seq_cst) == 1U) {
+        const auto floor = std::max({now, catalog_.archive_time_floor_ms_.load(std::memory_order_relaxed),
+            store.last_commit_time_ms_.load(std::memory_order_relaxed)});
+        store.last_commit_time_ms_.store(floor, std::memory_order_relaxed);
+        catalog_.archive_time_floor_ms_.store(floor, std::memory_order_release);
+        sample = ChunkStore::ArchiveSeal{store.version_clock_.load(std::memory_order_seq_cst) - 1U, floor};
+    }
+    table.state_.store(Table::State::kOpen, std::memory_order_seq_cst);
+    table.cv_.notify_all();
+    return sample;
+#endif
+}
+
 void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     auto& entry = capture.entry;
     if (entry.state != WalArchiveTableState::kUnsealed) return;
@@ -1180,7 +1251,7 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     if (WalArchiveContentName("table." + std::to_string(entry.schema_version), bytes) + ".manifest" != entry.manifest)
         return;
     try {
-        const auto seal = store.SealForArchive();
+        const auto seal = store.SealForArchive(TrySampleTimeCut(*capture.table, store));
         (void)store.StageForArchive(staging_ / WalArchiveTableDirName(entry.epoch));
         if (seal) {
             entry.state = WalArchiveTableState::kSealed;
@@ -1492,7 +1563,8 @@ void WalArchiver::ResumeRetention() const {
         const auto name = relative.filename().string();
         if (parent == WalArchiveDirectoryDirName(directory_id_) && ParseWalArchiveRecordName(name))
             records.push_back(destination_ / relative);
-        else if (ParseWalArchiveTableDirName(parent) && (name.ends_with(".wal") || name.ends_with(".base"))) {
+        else if (ParseWalArchiveTableDirName(parent) && !name.ends_with(".manifest")) {
+            // The planner expires every table inventory artifact except manifests.
             RequireInventoryName(name);
             files[destination_ / relative.parent_path()].push_back(relative.filename());
         } else throw std::runtime_error("invalid WAL archive retention intent");
