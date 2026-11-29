@@ -82,5 +82,7 @@ using CommitGroupLiveWalVisitor = std::function<void(const CommitGroupLiveWal&)>
 // Binds a discovered frame to its exact changed member in an already parsed
 // directory decision. A match alone is neither a replay nor a durability proof.
 void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const CommitGroupWalFrame& frame);
+// The caller has already selected the decision's ordinal by group ID and count.
+void ValidateCommitGroupWalMember(const CommitGroupMember& member, const CommitGroupWalFrame& frame);
 
 }  // namespace chunkdb

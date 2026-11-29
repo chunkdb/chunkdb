@@ -810,7 +810,10 @@ void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const Com
     if (frame.group.id != decision.id || frame.group.member_count != decision.members.size() ||
         frame.group.member_ordinal >= decision.members.size())
         throw std::runtime_error("commit group WAL reference differs from decision");
-    const auto& member = decision.members[static_cast<std::size_t>(frame.group.member_ordinal)];
+    ValidateCommitGroupWalMember(decision.members[static_cast<std::size_t>(frame.group.member_ordinal)], frame);
+}
+
+void ValidateCommitGroupWalMember(const CommitGroupMember& member, const CommitGroupWalFrame& frame) {
     if (member.kind != CommitGroupMemberKind::kChanged || frame.table_epoch != member.table_epoch ||
         frame.dims != member.dims || frame.coord != member.coord)
         throw std::runtime_error("commit group WAL member context differs from decision");

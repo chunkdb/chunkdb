@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -280,6 +281,12 @@ CommitOwnerRoot PrepareRecoveryFixture(const Path& root, CommitGroupCoordinator&
     return writer.StageActivation().value;
 }
 
+void AppendRecoveryFrame(Bytes& wal, const WalGroupRef& ref, std::uint8_t byte = 7U, std::uint64_t revision = 12U) {
+    WalFrameBuilder frame(&wal, 1U, {}, {}, false, ref);
+    frame.AppendSpan(0U, &byte, 1U);
+    (void)frame.Finish(revision, 34U);
+}
+
 struct RecoveryRecords {
     std::array<Path, 2U> paths{};
     std::array<Bytes, 2U> wals{};
@@ -300,10 +307,7 @@ struct RecoveryRecords {
             auto& wal = wals[i];
             wal = BuildWalHeader(coord, kRecoveryEpoch, table.features, geometry.dims());
             const auto offset = wal.size();
-            WalFrameBuilder frame(&wal, 1U, {}, {}, false, WalGroupRef{kRecoveryGroup, wals.size(), i});
-            const std::uint8_t byte = 7U;
-            frame.AppendSpan(0U, &byte, 1U);
-            (void)frame.Finish(12U, 34U);
+            AppendRecoveryFrame(wal, {kRecoveryGroup, wals.size(), i});
             CommitGroupMember member;
             member.table_epoch = kRecoveryEpoch;
             member.coord = coord;
@@ -388,6 +392,110 @@ void RecoveryInputBinding() {
     records.SaveWal(1U);
     RejectWith("native bindings or extents changed", [&] { writer.ValidateRecoveryInputs(after_replacement); });
     f.Sentinel();
+}
+
+struct MembershipFacts {
+    std::vector<CommitGroupRecoveryGroup> groups{};
+    std::vector<CommitGroupRecoveryMember> members{};
+    std::vector<CommitGroupWalFrame> undecided{};
+    std::vector<CommitGroupLiveWal> wals{};
+};
+
+MembershipFacts DiscoverMembership(const CommitGroupCoordinator& owner) {
+    MembershipFacts facts;
+    const auto inputs = owner.DiscoverRecoveryMembership({
+        .group = [&](const auto& group) { facts.groups.push_back(group); },
+        .member = [&](const auto& member) { facts.members.push_back(member); },
+        .undecided_frame = [&](const auto& frame) { facts.undecided.push_back(frame); },
+        .wal = [&](const auto& wal) { facts.wals.push_back(wal); },
+    });
+    owner.ValidateRecoveryInputs(inputs);
+    return facts;
+}
+
+void RecoveryMembership() {
+    Fixture f;
+    CommitGroupCoordinator writer(f.root, kScope, f.lock, false);
+    auto owner = PrepareRecoveryFixture(f.root, writer);
+    const RecoveryRecords records(f.root);
+    const auto leaf = Leaf(f.root, owner.reference_context);
+    const CommitGroupId undecided{5U}, observed{7U};
+    const auto read = [&] { return DiscoverMembership(writer); };
+
+    Append(leaf, records.decision);
+    const auto prefix = LoadFile(leaf);
+    const CommitJournalCut cut{prefix.size(), kRecoveryGroup, CommitRecordKind::kDecision, crypto::Sha256Of(prefix)};
+    const auto set_cut = [&](const CommitJournalCut& selected) {
+        CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+        ++owner.generation;
+        owner.journal_inventory = io.StageJournalInventory({owner.reference_context, owner.generation - 1U, selected}).reference;
+        Save(f.root / kRoot, SerializeCommitOwnerRoot(owner));
+    };
+    set_cut(cut);
+    Append(leaf, records.receipt);
+    const auto certified_receipt = LoadFile(leaf);
+    CommitGroupDecision observation;
+    observation.id = observed;
+    observation.directory_id = kScope.directory_id;
+    observation.durability = CommitGroupDurability::kSynced;
+    observation.versions.push_back({kRecoveryEpoch, 12U, "alpha"});
+    CommitGroupMember member;
+    member.table_epoch = kRecoveryEpoch;
+    member.coord = {2, 0};
+    member.kind = CommitGroupMemberKind::kObserved;
+    member.revision = 9U;
+    member.schema_version = 1U;
+    observation.members.push_back(member);
+    Append(leaf, SerializeCommitGroupDecision(observation));
+    records.SaveWal(0U);
+
+    const auto table = RecoveryTable();
+    const auto header = [&](std::size_t index) { return BuildWalHeader(kRecoveryCoords[index], kRecoveryEpoch, table.features); };
+    constexpr auto claimed = std::numeric_limits<std::uint64_t>::max();
+    auto orphan = header(1U);
+    AppendRecoveryFrame(orphan, {undecided, claimed, 41U});
+    Save(records.paths[1], orphan);
+
+    const auto facts = read();
+    assert(facts.groups.size() == 3U && facts.members.size() == 3U && facts.undecided.size() == 1U && facts.wals.size() == 2U);
+    const auto& group = facts.groups[0];
+    assert(group.id == kRecoveryGroup && group.decision_offset == kCommitJournalHeaderBytes);
+    assert(group.decision_sha256 == crypto::Sha256Of(records.decision) && group.decision_certified);
+    assert(group.receipt_offset == cut.bytes && !group.receipt_certified);
+    assert(group.member_count == 2U && group.changed_count == 2U && group.live_frames == 1U);
+    const auto expected = ParseCommitGroupDecision(records.decision, kScope.directory_id);
+    assert(facts.members[0].ordinal == 0U && facts.members[0].expected == expected.members[0] && facts.members[0].live_frame);
+    assert(facts.members[1].ordinal == 1U && facts.members[1].expected == expected.members[1] && !facts.members[1].live_frame);
+    assert(facts.groups[1].id == undecided && facts.groups[1].decision_offset == 0U);
+    assert(facts.groups[1].member_count == claimed && facts.groups[1].live_frames == 1U);
+    assert(facts.undecided[0].group.member_ordinal == 41U && facts.undecided[0].coord == kRecoveryCoords[1]);
+    assert(facts.groups[2].id == observed && facts.groups[2].durability == CommitGroupDurability::kSynced);
+    assert(facts.groups[2].changed_count == 0U && facts.groups[2].live_frames == 0U);
+    assert(facts.members[2].group == observed && facts.members[2].expected == member && !facts.members[2].live_frame);
+
+    set_cut({certified_receipt.size(), kRecoveryGroup, CommitRecordKind::kReceipt, crypto::Sha256Of(certified_receipt)});
+    assert(read().groups[0].receipt_certified);
+    const auto refuse_wal = [&](const Bytes& bytes, std::string_view reason) {
+        Save(records.paths[0], bytes);
+        RejectWith(reason, [&] { (void)read(); });
+        assert(LoadFile(records.paths[0]) == bytes && LoadFile(records.paths[1]) == orphan);
+    };
+    auto wrong = header(0U);
+    AppendRecoveryFrame(wrong, {kRecoveryGroup, 2U, 0U}, 8U);
+    refuse_wal(wrong, "identity or exact frame differs");
+    auto repeated = records.wals[0];
+    AppendRecoveryFrame(repeated, {kRecoveryGroup, 2U, 0U}, 7U, 13U);
+    refuse_wal(repeated, "duplicate live WAL member ordinal");
+    auto conflicting_count = header(0U);
+    AppendRecoveryFrame(conflicting_count, {undecided, claimed - 1U, 40U});
+    refuse_wal(conflicting_count, "member count or ordinal differs");
+    auto duplicate_ordinal = header(0U);
+    AppendRecoveryFrame(duplicate_ordinal, {undecided, claimed, 41U});
+    refuse_wal(duplicate_ordinal, "duplicate undecided WAL member ordinal");
+    auto duplicate_coord = header(0U);
+    AppendRecoveryFrame(duplicate_coord, {undecided, claimed, 39U});
+    AppendRecoveryFrame(duplicate_coord, {undecided, claimed, 40U}, 7U, 13U);
+    refuse_wal(duplicate_coord, "duplicate undecided WAL member coordinate");
 }
 
 // Crash points in one fresh InstallInactiveOwner then StageActivation run. Each
@@ -507,7 +615,13 @@ void CrashBoundaries(const Path& executable) {
     }
 }
 
-enum class RecoveryCrashPoint : unsigned { kFirstMember, kTornMember, kMembers, kTornDecision, kDecision, kTornReceipt, kReceipt };
+enum class RecoveryCrashPoint : unsigned {
+    kFirstMember, kTornMember, kMembers, kTornDecision, kDecision, kTornReceipt, kReceipt, kDecisionWithTornMember,
+};
+
+bool TornMember(RecoveryCrashPoint point) {
+    return point == RecoveryCrashPoint::kTornMember || point == RecoveryCrashPoint::kDecisionWithTornMember;
+}
 
 [[noreturn]] void CrashRecoveryInputs(const Path& root, RecoveryCrashPoint point) {
     ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
@@ -519,7 +633,7 @@ enum class RecoveryCrashPoint : unsigned { kFirstMember, kTornMember, kMembers, 
     const RecoveryRecords records(root);
     records.SaveWal(0U);
     if (point == RecoveryCrashPoint::kFirstMember) ExitAbruptly(86);
-    records.SaveWal(1U, point == RecoveryCrashPoint::kTornMember);
+    records.SaveWal(1U, TornMember(point));
     if (point <= RecoveryCrashPoint::kMembers) ExitAbruptly(86);
 
     // Deliberately materialize torn bytes for the partial append shapes. The
@@ -533,7 +647,7 @@ enum class RecoveryCrashPoint : unsigned { kFirstMember, kTornMember, kMembers, 
         auto journal = io.OpenJournal(selected.reference_context);
         (void)journal.Scan(io.ReadJournalInventory(selected.journal_inventory).value);
         (void)journal.Append(records.decision);
-        if (point == RecoveryCrashPoint::kDecision) ExitAbruptly(86);
+        if (point == RecoveryCrashPoint::kDecision || point == RecoveryCrashPoint::kDecisionWithTornMember) ExitAbruptly(86);
         if (point == RecoveryCrashPoint::kReceipt) {
             (void)journal.Append(records.receipt);
             ExitAbruptly(86);
@@ -546,7 +660,7 @@ enum class RecoveryCrashPoint : unsigned { kFirstMember, kTornMember, kMembers, 
 void RecoveryInputCrashBoundaries(const Path& executable) {
     constexpr std::array points{RecoveryCrashPoint::kFirstMember, RecoveryCrashPoint::kTornMember,
         RecoveryCrashPoint::kMembers, RecoveryCrashPoint::kTornDecision, RecoveryCrashPoint::kDecision,
-        RecoveryCrashPoint::kTornReceipt, RecoveryCrashPoint::kReceipt};
+        RecoveryCrashPoint::kTornReceipt, RecoveryCrashPoint::kReceipt, RecoveryCrashPoint::kDecisionWithTornMember};
     for (const auto point : points) {
         test::ScopedTempDir temporary("chunkdb-group-recovery-input-crash");
         const auto root = std::filesystem::canonical(temporary.path());
@@ -591,22 +705,34 @@ void RecoveryInputCrashBoundaries(const Path& executable) {
             if (decision) ValidateCommitGroupWalMember(*decision, frame);
             ++frame_count;
         }, [&](const auto& wal) {
-            const auto torn = point == RecoveryCrashPoint::kTornMember && wal.coord == kRecoveryCoords[1];
+            const auto torn = TornMember(point) && wal.coord == kRecoveryCoords[1];
             assert(wal.scan.end == (torn ? CommitGroupWalEnd::kCrashTail : CommitGroupWalEnd::kComplete));
             ++wal_count;
         });
         const auto complete = kCommitJournalHeaderBytes + (has_decision ? records.decision.size() : 0U) +
             (has_receipt ? records.receipt.size() : 0U);
         assert(decision.has_value() == has_decision && receipt.has_value() == has_receipt);
-        assert(wal_count == (has_second ? 2U : 1U) && frame_count == (point >= RecoveryCrashPoint::kMembers ? 2U : 1U));
+        assert(wal_count == (has_second ? 2U : 1U) && frame_count == (has_second && !TornMember(point) ? 2U : 1U));
         assert(inputs.journal_certified == owner.reference_replay && inputs.journal_complete_bytes == complete);
         assert(inputs.journal_measured_bytes == journal.size() && (inputs.journal_measured_bytes > complete) == torn_journal);
         writer.ValidateRecoveryInputs(inputs);
+        const auto membership = DiscoverMembership(writer);
+        assert(membership.groups.size() == 1U && membership.wals.size() == wal_count);
+        const auto& group = membership.groups.front();
+        assert(group.id == kRecoveryGroup && group.member_count == 2U && group.live_frames == frame_count);
+        assert((group.decision_offset != 0U) == has_decision && (group.receipt_offset != 0U) == has_receipt);
+        assert(!group.decision_certified && !group.receipt_certified);
+        assert(membership.members.size() == (has_decision ? 2U : 0U));
+        assert(membership.undecided.size() == (has_decision ? 0U : frame_count));
+        if (has_decision) {
+            assert(group.changed_count == 2U && membership.members.front().live_frame);
+            assert(membership.members.back().live_frame == !TornMember(point));
+        }
         assert(LoadFile(leaf) == journal && LoadFile(root / kRoot) == owner_bytes);
         assert(LoadFile(records.paths[0]) == records.wals[0]);
         if (has_second) {
             auto expected = records.wals[1];
-            if (point == RecoveryCrashPoint::kTornMember) expected.pop_back();
+            if (TornMember(point)) expected.pop_back();
             assert(LoadFile(records.paths[1]) == expected);
         } else {
             assert(!std::filesystem::exists(records.paths[1]));
@@ -622,7 +748,7 @@ int main(int argc, char** argv) {
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"absent", Absent}, Case{"bootstrap", Bootstrap}, Case{"inactive-generation", InactiveGeneration},
         Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection},
-        Case{"recovery-input-binding", RecoveryInputBinding}};
+        Case{"recovery-input-binding", RecoveryInputBinding}, Case{"recovery-membership", RecoveryMembership}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
         if (std::string_view(argv[2]) == "crash") { CrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }

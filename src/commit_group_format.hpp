@@ -184,6 +184,12 @@ struct CommitIdInventoryHeader {
 [[nodiscard]] std::vector<std::uint8_t> SerializeCommitGroupDecision(const CommitGroupDecision& decision);
 [[nodiscard]] CommitGroupDecision ParseCommitGroupDecision(
     std::span<const std::uint8_t> bytes, const CommitGroupId& expected_directory);
+// Reuse the decision member encoding in the private recovery catalogue. Its
+// enclosing scratch record supplies the checksum and the group context.
+[[nodiscard]] std::array<std::uint8_t, kCommitGroupMemberBytes> EncodeCommitGroupMember(
+    const CommitGroupMember& member, std::uint64_t ordinal);
+[[nodiscard]] CommitGroupMember DecodeCommitGroupMember(
+    std::span<const std::uint8_t, kCommitGroupMemberBytes> bytes, std::uint64_t ordinal);
 [[nodiscard]] std::array<std::uint8_t, kCommitReceiptBytes> SerializeCommitGroupReceipt(const CommitGroupReceipt& receipt);
 [[nodiscard]] CommitGroupReceipt ParseCommitGroupReceipt(
     std::span<const std::uint8_t> bytes, const CommitGroupId& expected_directory);

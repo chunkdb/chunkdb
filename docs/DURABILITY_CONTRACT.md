@@ -29,7 +29,7 @@ The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 Transaction COMMIT uses synced transaction intents. The commit-group owner remains INACTIVE, and startup replay refuses GROUP frames. [Commit group storage](STORAGE_FORMAT.md#commit-group-owner).
-Internal group recovery discovery checks the selected journal and managed live WALs without changing them. A private temporary index checks decisions and receipts, and a scratch I/O failure refuses discovery. The journal inventory certifies a byte cut only. Whole-group member durability and repair require further admission. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
+Internal group recovery discovery checks the selected journal and matches live WAL frames against the directory decisions without changing either. A scratch I/O failure refuses discovery. Journal certification describes bytes in the journal, while whole-group durability and repair also require native member evidence. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 
 ## Make earlier writes durable

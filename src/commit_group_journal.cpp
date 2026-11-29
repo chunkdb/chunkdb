@@ -2,13 +2,12 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 
 #include "chunkdb/crc32.hpp"
+#include "commit_group_scratch.hpp"
 
 namespace chunkdb {
 namespace {
@@ -25,19 +24,11 @@ template <typename F> auto Admitted(const std::string& where, F&& call) {
         Fail(where + ": " + error.what());
     }
 }
-template <typename UInt> UInt Stored(std::span<const std::uint8_t> bytes, std::size_t at) {
-    UInt value = 0U;
-    for (std::size_t i = 0U; i < sizeof(UInt); ++i) value |= static_cast<UInt>(bytes[at + i]) << (8U * i);
-    return value;
-}
-template <typename UInt> void Store(std::span<std::uint8_t> bytes, std::size_t at, UInt value) {
-    for (std::size_t i = 0U; i < sizeof(UInt); ++i) bytes[at + i] = static_cast<std::uint8_t>(value >> (8U * i));
-}
 bool HeaderChecksum(std::span<const std::uint8_t> header) {
-    return Stored<std::uint32_t>(header, 60U) == Crc32(header.data(), 60U);
+    return group_scratch::Load<std::uint32_t>(header, 60U) == Crc32(header.data(), 60U);
 }
 bool FinalChecksum(std::span<const std::uint8_t> record) {
-    return Stored<std::uint32_t>(record, record.size() - 4U) == Crc32(record.data(), record.size() - 4U);
+    return group_scratch::Load<std::uint32_t>(record, record.size() - 4U) == Crc32(record.data(), record.size() - 4U);
 }
 bool FramedHeader(std::span<const std::uint8_t> bytes) {
     return bytes[0] == 'C' && bytes[1] == 'K' && bytes[2] == 'G' && bytes[3] == 'R' && HeaderChecksum(bytes);
@@ -105,107 +96,28 @@ template <typename Admit> CommitJournalRecord AdmitRecord(std::span<const std::u
     return admitted;
 }
 
-// A compressed binary radix tree over the 128-bit group ID. Scratch grows by
-// one leaf and at most one branch per decision. The first differing key bit
-// determines the branch and every lookup walks at most 128 branches.
 class ScratchGroups {
   public:
-    explicit ScratchGroups(const CommitJournalScratch& scratch) : scratch_(scratch) {}
+    explicit ScratchGroups(const CommitGroupScratchIo& scratch) : records_(scratch), index_(records_) {}
 
     void Admit(const CommitJournalRecord& record, const crypto::Sha256Digest& digest) {
-        const auto& key = record.group;
-        if (root_ == 0U) {
-            root_ = Append(Leaf(key, AdmitGroup({}, record, digest)));
-            return;
+        std::optional<CommitJournalGroup> current;
+        if (const auto value = index_.Find(record.group)) {
+            current.emplace();
+            std::copy_n(value->begin(), current->decision.size(), current->decision.begin());
+            current->receipt = value->back() != 0U;
         }
-        const auto found = Find(key, kLeaf);
-        const auto node = Read(found.slot);
-        const auto other = std::span(node).subspan(4U, key.size());
-        const auto mismatch = std::mismatch(key.begin(), key.end(), other.begin());
-        if (mismatch.first == key.end()) {
-            CommitJournalGroup current;
-            std::copy_n(node.begin() + 20U, current.decision.size(), current.decision.begin());
-            current.receipt = node[1] != 0U;
-            Write(found.slot, Leaf(key, AdmitGroup(current, record, digest)));
-            return;
-        }
-
-        const auto next = AdmitGroup({}, record, digest);
-        const auto difference = static_cast<std::uint8_t>(*mismatch.first ^ *mismatch.second);
-        const auto byte = static_cast<std::size_t>(mismatch.first - key.begin());
-        const auto bit = static_cast<std::uint8_t>(8U * byte + static_cast<unsigned>(std::countl_zero(difference)));
-        const auto link = Find(key, bit);
-        const auto side = Side(key, bit);
-        const auto leaf = Append(Leaf(key, next));
-        Node branch{};
-        branch[0] = bit;
-        Store(branch, ChildSlot(side), leaf);
-        Store(branch, ChildSlot(1U - side), link.slot);
-        const auto split = Append(branch);
-        if (link.parent == 0U) {
-            root_ = split;
-        } else {
-            auto parent = Read(link.parent);
-            Store(parent, ChildSlot(Side(key, parent[0])), split);
-            Write(link.parent, parent);
-        }
+        const auto group = AdmitGroup(current, record, digest);
+        Index::Value value{};
+        std::copy(group.decision.begin(), group.decision.end(), value.begin());
+        value.back() = group.receipt ? 1U : 0U;
+        index_.Put(record.group, value);
     }
 
   private:
-    using Node = std::array<std::uint8_t, 56U>;
-    static constexpr std::uint8_t kLeaf = 128U;
-    struct Link {
-        std::uint64_t slot = 0U;
-        std::uint64_t parent = 0U;
-    };
-
-    static Node Leaf(const CommitGroupId& key, const CommitJournalGroup& group) {
-        Node node{};
-        node[0] = kLeaf;
-        node[1] = group.receipt ? 1U : 0U;
-        std::copy(key.begin(), key.end(), node.begin() + 4U);
-        std::copy(group.decision.begin(), group.decision.end(), node.begin() + 20U);
-        return node;
-    }
-    static std::size_t Side(const CommitGroupId& key, std::uint8_t bit) {
-        return (key[bit / 8U] >> (7U - bit % 8U)) & 1U;
-    }
-    static std::size_t ChildSlot(std::size_t side) { return 4U + side * sizeof(std::uint64_t); }
-    static std::uint64_t Offset(std::uint64_t slot) { return (slot - 1U) * Node{}.size(); }
-
-    Node Read(std::uint64_t slot) const {
-        if (slot == 0U || slot > slots_) Fail("invalid recovery scratch index reference");
-        Node node{};
-        scratch_.read(Offset(slot), node);
-        if (!FinalChecksum(node) || node[0] > kLeaf || node[1] > 1U) Fail("invalid recovery scratch index node");
-        return node;
-    }
-    void Write(std::uint64_t slot, Node node) const {
-        Store(node, node.size() - 4U, Crc32(node.data(), node.size() - 4U));
-        scratch_.write(Offset(slot), node);
-    }
-    std::uint64_t Append(const Node& node) {
-        if (slots_ >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / node.size())
-            Fail("recovery scratch index exceeds file position limit");
-        Write(++slots_, node);
-        return slots_;
-    }
-    Link Find(const CommitGroupId& key, std::uint8_t before) const {
-        Link at{root_, 0U};
-        unsigned minimum = 0U;
-        for (;;) {
-            const auto node = Read(at.slot);
-            const auto bit = node[0];
-            if (bit < minimum) Fail("invalid recovery scratch index order");
-            if (bit >= before) return at;
-            at = {Stored<std::uint64_t>(node, ChildSlot(Side(key, bit))), at.slot};
-            minimum = static_cast<unsigned>(bit) + 1U;
-        }
-    }
-
-    const CommitJournalScratch& scratch_;
-    std::uint64_t root_ = 0U;
-    std::uint64_t slots_ = 0U;
+    using Index = group_scratch::Index<CommitGroupId{}.size(), crypto::Sha256Digest{}.size() + 1U>;
+    group_scratch::Records records_;
+    Index index_;
 };
 }  // namespace
 
@@ -233,7 +145,7 @@ CommitJournalRecord CommitJournalGroups::Admit(std::span<const std::uint8_t> rec
 
 CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std::uint64_t measured,
     const CommitJournalReader& read, std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit,
-    const CommitJournalScratch* scratch) {
+    const CommitGroupScratchIo* scratch) {
     Admitted("certified inventory", [&] { (void)SerializeCommitJournalInventory(certified); });
     const auto& context = certified.context;
     const auto& directory = context.directory_id;

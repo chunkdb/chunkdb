@@ -13,6 +13,8 @@
 
 namespace chunkdb {
 
+struct CommitGroupScratchIo;
+
 // Journal generations live in this directory under the owner root.
 inline constexpr std::string_view kCommitJournalDirectoryName = "chunkdb.groups.journal";
 
@@ -59,12 +61,6 @@ struct CommitJournalScan {
     CommitJournalGroups groups;                     // append state, unless using scratch
 };
 
-// Private, initially empty random-access scratch owned by one recovery scan.
-struct CommitJournalScratch {
-    CommitJournalReader read{};
-    std::function<void(std::uint64_t, std::span<const std::uint8_t>)> write{};
-};
-
 // Admits a journal of `measured_bytes` against its certified inventory without
 // materializing it. Every byte at or below the cut must match the inventory.
 // Above the cut, a failed record is an interrupted append only when there is
@@ -79,6 +75,6 @@ struct CommitJournalScratch {
 // vector. This mode returns proof and boundary facts, with no append state.
 [[nodiscard]] CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified,
     std::uint64_t measured_bytes, const CommitJournalReader& read, std::span<const std::uint64_t> cursors = {},
-    const CommitJournalVisitor& visit = {}, const CommitJournalScratch* scratch = nullptr);
+    const CommitJournalVisitor& visit = {}, const CommitGroupScratchIo* scratch = nullptr);
 
 }  // namespace chunkdb

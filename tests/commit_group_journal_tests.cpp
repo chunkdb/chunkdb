@@ -11,6 +11,7 @@
 
 #include "chunkdb/crc32.hpp"
 #include "commit_group_journal.hpp"
+#include "commit_group_scratch.hpp"
 #include "owner_artifact_allocation_guard.hpp"
 
 namespace {
@@ -69,7 +70,7 @@ CommitJournalInventory Certify(const Bytes& bytes, std::uint64_t cut, const Comm
     return {context, 1U, {cut, group, kind, Prefix(bytes, cut)}};
 }
 CommitJournalScan Scan(const Bytes& bytes, const CommitJournalInventory& inventory,
-    std::vector<std::uint64_t> cursors = {}, const CommitJournalVisitor& visit = {}, const CommitJournalScratch* scratch = nullptr) {
+    std::vector<std::uint64_t> cursors = {}, const CommitJournalVisitor& visit = {}, const CommitGroupScratchIo* scratch = nullptr) {
     const CommitJournalReader read = [&](std::uint64_t at, std::span<std::uint8_t> out) {
         assert(at <= bytes.size() && out.size() <= bytes.size() - at);
         std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(at), out.size(), out.begin());
@@ -276,7 +277,7 @@ void RecoveryIndex() {
     Bytes storage(journal.bytes.size());
     std::size_t used = 0U;
     bool corrupt = false;
-    const CommitJournalScratch scratch{
+    const CommitGroupScratchIo scratch{
         [&](std::uint64_t at, std::span<std::uint8_t> out) {
             assert(at <= used && out.size() <= used - at);
             std::copy_n(storage.begin() + static_cast<std::ptrdiff_t>(at), out.size(), out.begin());

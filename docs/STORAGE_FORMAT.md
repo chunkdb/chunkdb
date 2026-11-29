@@ -624,7 +624,7 @@ A failure with evidence of later framing is damage.
 A checksum-valid record with an invalid structure, a seal record, conflicting decisions and a receipt without its matching decision are damage.
 No path truncates a journal tail in this build.
 The internal coordinator can stage a generation-two ACTIVE root object that names an empty journal generation, but it never replaces the canonical INACTIVE root.
-Internal recovery discovery streams decoded decisions and receipts from the selected journal, then complete GROUP frames from the managed live WAL namespace under the same ACTIVE owner and exclusive, quiescent writer. It validates journal group identities in a private temporary index and reports the certified journal cut and the last complete record boundary separately. It rechecks the native input bindings. A companion check can compare a frame with its exact changed member. Serving replay refuses GROUP frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
+Internal recovery discovery streams checked decisions, receipts and live GROUP frames under the same ACTIVE owner and exclusive writer. A private temporary index joins each live frame to its exact changed member and reports missing changed frames, observed members and surviving frames with no decision. It preserves the selected journal's certified cut and native binding checks. Serving replay refuses GROUP frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
 Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 ## Feed slots and archives

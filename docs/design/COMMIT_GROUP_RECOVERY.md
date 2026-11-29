@@ -109,13 +109,14 @@ A crash after different-table member appends but before decision append therefor
 
 ## Implementation handoff
 
-The input pass supplies checked journal records and managed live WAL facts from one owner. A whole-group planner needs both before it can distinguish an interrupted append from damage or let a constructor apply or discard any member. Two-chunk `COMMIT` still uses synced intents, and serving replay refuses unresolved GROUP frames.
+The internal membership pass joins checked journal records to exact managed live WAL members. It identifies missing changed frames, observed members and undecided survivors without using a claimed WAL count as an allocation size. Member absence describes the live WAL observation. History, coverage and durable-prefix admission still determine what that absence means. Two-chunk `COMMIT` uses synced intents, and serving replay refuses unresolved GROUP frames.
 
-1. Admit the whole-group plan by joining decisions, receipts and exact members, checking anchors, prefixes and coverage, and closing over all dependent rollback cuts.
-2. Make group repair restart-safe, hand admitted replay to startup before any per-table trim, and use the same evidence for read-only admission and verification.
-3. Enable canonical ACTIVE publication under the owner permit with crash-safe checkpoint coverage, dependency settlement and journal retirement in place.
-4. Publish single-table groups in global lock order, with relaxed acknowledgement after decision append and synced acknowledgement after member sync and certified decision publication.
-5. Deliver the group at one feed position, then connect area and batch writes (#145) and follower `APPLY GROUP` (#146).
+1. Admit native rollback anchors, certified WAL prefixes, observation capsules and checkpoint coverage for the joined membership evidence.
+2. Classify whole groups and close over all dependent rollback cuts before authorizing replay or repair.
+3. Make group repair restart-safe, hand admitted replay to startup before any per-table trim, and use the same evidence for read-only admission and verification.
+4. Enable canonical ACTIVE publication under the owner permit with crash-safe checkpoint coverage, dependency settlement and journal retirement in place.
+5. Publish single-table groups in global lock order, with relaxed acknowledgement after decision append and synced acknowledgement after member sync and certified decision publication.
+6. Deliver the group at one feed position, then connect area and batch writes (#145) and follower `APPLY GROUP` (#146).
 
 ## Relaxed publication and durable metadata cuts
 

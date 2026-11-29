@@ -81,6 +81,7 @@ add_library(chunkdb_core STATIC
     src/commit_request_fingerprint.cpp
     src/commit_group_journal.cpp
     src/commit_group_coordinator.cpp
+    src/commit_group_recovery.cpp
     src/commit_group_owner_format.cpp
     src/commit_owner_value_format.cpp
     src/commit_owner_artifact_io.cpp

@@ -17,6 +17,7 @@
 
 #include "durability_io.hpp"
 #include "commit_owner_artifact_identity.hpp"
+#include "commit_group_scratch.hpp"
 #include "file_permissions.hpp"
 #include "process_lock.hpp"
 #include "chunkdb/file_layout.hpp"
@@ -317,7 +318,7 @@ void WriteAt(const Native& file, std::uint64_t offset, std::span<const std::uint
         offset += amount; bytes = bytes.subspan(amount);
     }
 }
-Native OpenJournalScratch() {
+Native OpenRecoveryScratch() {
     const auto directory = std::filesystem::temp_directory_path();
     const auto name = ".chunkdb-group-scan-" + Hex(crypto::RandomBytes(16U));
     const auto path = directory / name;
@@ -325,16 +326,27 @@ Native OpenJournalScratch() {
     OwnerOnlySecurity security(path);
     Native file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0U, security.attributes(), CREATE_NEW,
         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
-    if (!file) NativeError("create journal recovery scratch");
+    if (!file) NativeError("create commit group recovery scratch");
     CheckType(file.get(), false);
 #else
     const auto parent = OpenRoot(directory, false);
     Native file(::openat(parent.get(), name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (!file) NativeError("create journal recovery scratch");
-    if (::unlinkat(parent.get(), name.c_str(), 0) != 0) NativeError("unlink journal recovery scratch");
+    if (!file) NativeError("create commit group recovery scratch");
+    if (::unlinkat(parent.get(), name.c_str(), 0) != 0) NativeError("unlink commit group recovery scratch");
     RequireOwnerOnlyDescriptor(file.get(), path);
 #endif
     return file;
+}
+CommitGroupScratchIo MakeRecoveryScratch() {
+    // The file is opened on the first write. The callbacks share its lifetime.
+    const auto file = std::make_shared<Native>();
+    return {
+        [file](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(*file, offset, bytes); },
+        [file](std::uint64_t offset, std::span<const std::uint8_t> bytes) {
+            if (!*file) *file = OpenRecoveryScratch();
+            WriteAt(*file, offset, bytes);
+        },
+    };
 }
 void SyncFile(const Native& file, const std::filesystem::path& label) {
 #ifdef _WIN32
@@ -800,14 +812,7 @@ CommitJournalScan CommitGroupJournalFile::ScanForRecovery(const CommitJournalInv
     if (certified.context != impl_->context) Damage("inventory names another journal generation");
     const auto& file = impl_->file;
     const auto measured = Extent(file);
-    Native temporary;
-    const CommitJournalScratch scratch{
-        [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(temporary, offset, bytes); },
-        [&](std::uint64_t offset, std::span<const std::uint8_t> bytes) {
-            if (!temporary) temporary = OpenJournalScratch();
-            WriteAt(temporary, offset, bytes);
-        },
-    };
+    const auto scratch = MakeRecoveryScratch();
     const auto read = [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(file, offset, bytes); };
     auto scan = ScanCommitJournal(certified, measured, read, cursors, visit, &scratch);
     if (Extent(file) != measured) Damage("journal changed during admission");
@@ -1283,6 +1288,8 @@ std::vector<std::string> CommitOwnerArtifactIo::CatalogTableNames() const {
     if (!tables) return {};
     return ManagedTableNames(tables);
 }
+
+CommitGroupScratchIo CommitOwnerArtifactIo::NewRecoveryScratch() { return MakeRecoveryScratch(); }
 
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
     const CommitGroupLiveWalVisitor& visit_wal) const {

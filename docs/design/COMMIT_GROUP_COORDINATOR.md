@@ -39,7 +39,7 @@ It proves admission, not durability; durability comes from the syncs of staging.
 It reads both tree roots and refuses any nonempty tree, because native tree traversal and replacement plans are not admitted.
 It reads the journal inventory, pins the journal generation it names, reads the ID inventory against that context and refuses any retained ID entry, because entries are not bound to decisions yet.
 It scans the pinned generation once against the inventory with the ID cursor and the reference cursor, then checks the selections and the zero counter owner.
-Journal records are admitted only as records: member frames, rollback bases and synced-member presence are not checked in this build.
+Selection admission checks journal records and prefixes. Member reconciliation runs against the paired WAL observation.
 
 ## Recovery inputs
 
@@ -48,6 +48,10 @@ Journal records are admitted only as records: member frames, rollback bases and 
 The journal is measured and scanned through the same pinned handle. The coordinator checks its native journal directory and file identities, file timestamps and extent before and after that scan, then reopens the selected generation to recheck the binding after WAL enumeration. It also rechecks the current root, selected cut and live WAL bindings. `ValidateRecoveryInputs` repeats those binding checks before plan admission under the same quiescence. Callers discard all visitor results on any refusal, including a refusal after delivery.
 
 The scan delivers one decoded record at a time. A private temporary radix index holds one leaf and at most one branch per decision, with lookups bounded by the 128-bit key width. The scan returns cut and boundary facts without storing the uncertified suffix or append state in memory.
+
+`DiscoverRecoveryMembership` uses the same selected observation and temporary index machinery. It stores each decoded decision's exact members in a fixed-width ordinal run and records the decision and receipt offsets and certification separately. It verifies each discovered frame against the indexed changed member. An undecided group keeps only the ordinals and coordinates actually found, regardless of the count claimed by its frames. Disagreeing counts, repeated ordinals and more than one frame for the same undecided coordinate refuse discovery.
+
+After the paired scan rechecks the native bindings, the membership pass streams the group facts and each decision member's live-frame status. It also exposes each undecided frame and its WAL boundary facts through the scan's private visitors. Membership facts carry no authority to apply or trim data. The planner must revalidate the inputs and admit rollback bases, certified prefixes, observations and coverage before selecting an outcome.
 
 ## Verification
 

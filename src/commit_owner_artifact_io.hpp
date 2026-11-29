@@ -125,6 +125,7 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] std::shared_ptr<CommitOwnerArtifactIo> PinDirectories(std::span<const std::string> names) const;
     [[nodiscard]] bool MatchesDirectory(const std::filesystem::path& directory) const;
     [[nodiscard]] std::vector<std::string> CatalogTableNames() const;
+    [[nodiscard]] static CommitGroupScratchIo NewRecoveryScratch();
     [[nodiscard]] CommitGroupJournalFile OpenJournalReadOnly(const CommitJournalContext& context) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
         const CommitGroupLiveWalVisitor& visit_wal) const;

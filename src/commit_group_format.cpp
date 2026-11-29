@@ -381,6 +381,18 @@ CommitGroupDecision ParseCommitGroupDecision(Bytes bytes, const CommitGroupId& e
     return decision;
 }
 
+std::array<std::uint8_t, kCommitGroupMemberBytes> EncodeCommitGroupMember(const CommitGroupMember& member, std::uint64_t ordinal) {
+    std::array<std::uint8_t, kCommitGroupMemberBytes> bytes{};
+    Writer writer(bytes);
+    WriteMember(writer, member, ordinal);
+    return bytes;
+}
+
+CommitGroupMember DecodeCommitGroupMember(std::span<const std::uint8_t, kCommitGroupMemberBytes> bytes, std::uint64_t ordinal) {
+    Reader reader(bytes);
+    return ReadMember(reader, ordinal);
+}
+
 std::array<std::uint8_t, kCommitReceiptBytes> SerializeCommitGroupReceipt(const CommitGroupReceipt& receipt) {
     std::array<std::uint8_t, kCommitReceiptBytes> bytes{};
     EnvelopeHeader(bytes, CommitRecordKind::kReceipt, receipt.directory_id, receipt.id);

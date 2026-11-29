@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "commit_group_journal.hpp"
+#include "commit_group_recovery.hpp"
 #include "commit_owner_artifact_io.hpp"
 
 namespace chunkdb {
@@ -79,6 +80,11 @@ class CommitGroupCoordinator {
     // Recheck the native inputs before using those facts in plan admission.
     // The original exclusive writer and quiescence must extend through use.
     void ValidateRecoveryInputs(const CommitGroupRecoveryInputs& inputs) const;
+
+    // Bind exact decision ordinals to the discovered live WAL frames, and
+    // stream the evidence still needed by whole-group planning. The caller
+    // retains exclusive quiescence and revalidates the inputs before admission.
+    [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryMembership(const CommitGroupRecoveryVisitors& visits) const;
 
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims
