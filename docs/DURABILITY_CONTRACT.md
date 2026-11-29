@@ -177,13 +177,16 @@ If writing or closing a temporary eviction WAL stream runs out of space and roll
 When repair of an earlier WAL batch fails while preparing a conditional write or COMMIT, the current command returns INTERNAL and is unapplied.
 A conditional write whose WAL append repair fails under a rollback intent also returns INTERNAL. Local repair or recovery removes its records.
 
+When preparing or copying backup files fails with a filesystem no-space error, BACKUP TO leaves an incomplete destination and RESTORE TABLE leaves its new name unpublished.
+Both report `DISK_FULL reason=disk_full`. A backup whose guard removal cannot be made durable or reversed reports an unknown publication outcome.
+
 ## Replication watch
 
 WATCH REPLICATION delivers commits through the live completed frontier with the producing operation's durability. Collection and compaction pushes follow durable publication of their coordinate-index decisions and have separate live resume positions. If a published maintenance decision cannot produce a replication entry, replication history requires resync while the durable decision and ordinary feed and slot frontier keep their guarantees. Replication history is in memory. A position outside retained capture requires rebuilding the mirror. Follower APPLY makes each accepted data push durable on the follower. See [Replication watch](reference/FEED.md#watch-replication).
 
 ## Platform requirements
 
-Linux uses fdatasync for files where supported and fsync as needed, including for directories. macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations. Windows requires FlushFileBuffers, native file IDs for scoped syncs and directory-sync support. Required publication and sync failures are reported even in relaxed mode where the operation requires them.
+Linux uses fdatasync for files where supported and fsync as needed, including for directories. Backup output files and pinned WAL generations use fsync. macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations. Windows requires FlushFileBuffers, native file IDs for scoped syncs and directory-sync support. Required publication and sync failures are reported even in relaxed mode where the operation requires them.
 
 On Windows a crash before guard publication leaves both names as they were. Startup finishes a surviving guard by table identity. An unresolved swap can fence both names. RECOVER TABLE on either name can finish a pending swap and reopen that name. Recover the second name separately or restart the writer.
 

@@ -149,11 +149,6 @@ class ScopeExit {
     bool active_ = true;
 };
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
 }  // namespace
 

@@ -38,7 +38,7 @@ bool ResizeWalPreservingLinks(const std::filesystem::path& path, std::uint64_t s
         // Persist its replacement before publishing a new inode; directory
         // synchronization still follows the caller's durability contract.
         AtomicWrite(path, bytes, true, false, nullptr, nullptr, false);
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_WAL_REPLACE_AFTER_RENAME_ONCE")) ExitAbruptly(86);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_WAL_REPLACE_AFTER_RENAME_ONCE");
         if (durable) SyncDirectoryPath(path.parent_path());
         return true;
     } else {
@@ -705,7 +705,7 @@ void ChunkStore::AppendWalRecords(
     if (!stream.good()) {
         throw std::system_error(stream.error(), std::generic_category(), "failed to append WAL records: " + path.string());
     }
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_BEFORE_SYNC_ONCE")) ExitAbruptly(86);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_BEFORE_SYNC_ONCE");
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE")) {
         // This hook interrupts the append before its durability step.
         // WAL_BATCH_FSYNC_EIO_ONCE exercises the native sync failure.

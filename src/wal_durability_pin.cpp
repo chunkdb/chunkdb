@@ -4,17 +4,15 @@
 #include <system_error>
 #include <utility>
 
+#include "durability_io.hpp"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #else
-#include <fcntl.h>
 #include <unistd.h>
-#if defined(__APPLE__)
-#include "chunk_store_internal.hpp"
-#endif
 #endif
 
 namespace chunkdb {
@@ -45,22 +43,11 @@ void WalDurabilityPin::Close() noexcept {
 void WalDurabilityPin::Sync() const {
     if (!is_open())
         throw std::system_error(EBADF, std::generic_category(), "cannot sync an empty WAL generation pin");
+    static const std::filesystem::path label("pinned WAL generation");
 #ifdef _WIN32
-    if (FlushFileBuffers(reinterpret_cast<HANDLE>(native_)) == 0)
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "failed to sync pinned WAL generation");
+    SyncOwnerFileHandle(reinterpret_cast<HANDLE>(native_), label);
 #else
-    const auto fd = static_cast<int>(native_);
-#if defined(__APPLE__)
-    // Preserve docs/DURABILITY_CONTRACT.md and SyncFdDurably's full-sync contract.
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE"))
-        throw std::system_error(EIO, std::generic_category(), "failed to F_FULLFSYNC pinned WAL generation");
-    if (::fcntl(fd, F_FULLFSYNC, 0) == 0) return;
-    const auto error = errno;
-    if (error != EINVAL && error != ENOTSUP && error != ENOTTY)
-        throw std::system_error(error, std::generic_category(), "failed to F_FULLFSYNC pinned WAL generation");
-#endif
-    if (::fsync(fd) != 0)
-        throw std::system_error(errno, std::generic_category(), "failed to fsync pinned WAL generation");
+    SyncOwnerFileDescriptor(static_cast<int>(native_), label, /*sync_metadata=*/true);
 #endif
 }
 

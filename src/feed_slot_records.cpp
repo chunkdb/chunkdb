@@ -10,6 +10,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "checkpoint.hpp"
+#include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "chunkdb/crc32.hpp"
 #include "feed_slot_partitions.hpp"
@@ -48,7 +49,6 @@ std::optional<WalArchiveSegmentName> ParseFeedArchiveWalName(std::string_view na
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'S', 'L'};
 constexpr std::size_t kFixedBytes = 4U + 2U + 2U + 16U + 8U + 4U + 4U;
-constexpr std::size_t kMaxRecordsBytes = 1024U * 1024U;
 constexpr std::size_t kMaxSlots = 1024U;
 constexpr std::size_t kMaxOwnerBytes = 63U;
 // Versions 1 to 3 are earlier development layouts. Version 4 carries the table
@@ -147,7 +147,7 @@ void ValidateRecords(const FeedSlotRecords& records) {
             if (resync != slot.resync) BadRecords("slot resync differs from its partitions");
         }
         encoded_size += SlotRecordBytes(slot, records.dims, counts_areas, partition_format, has_channels);
-        if (encoded_size > kMaxRecordsBytes) BadRecords("size");
+        if (encoded_size > kMaxFeedSlotRecordsBytes) BadRecords("size");
     }
 }
 }  // namespace
@@ -169,7 +169,7 @@ void RequireFeedSlotRoom(const FeedSlotRecords& records, const FeedSlotRecord& s
     std::size_t bytes = kFixedBytes + SlotRecordBytes(slot, records.dims, counts_areas, partition_format, has_channels, true);
     for (const auto& existing : records.slots)
         bytes += SlotRecordBytes(existing, records.dims, counts_areas, partition_format, has_channels, true);
-    if (bytes > kMaxRecordsBytes)
+    if (bytes > kMaxFeedSlotRecordsBytes)
         throw std::out_of_range("a table's slot records take at most 1048576 bytes, and this slot would bring them to " +
                                 std::to_string(bytes) + " bytes including owner reservations");
 }
@@ -178,7 +178,7 @@ void RequireFeedSlotOwnerRoom(const FeedSlotRecords& records) {
     const bool counted = CountsAreas(records), partitioned = PartitionFormat(records), has_channels = HasChannels(records);
     std::size_t bytes = kFixedBytes;
     for (const auto& slot : records.slots) bytes += SlotRecordBytes(slot, records.dims, counted, partitioned, has_channels);
-    if (bytes > kMaxRecordsBytes)
+    if (bytes > kMaxFeedSlotRecordsBytes)
         throw std::out_of_range("cannot record the slot owner: the table's slot records would exceed 1048576 bytes");
 }
 
@@ -247,7 +247,7 @@ std::vector<std::uint8_t> SerializeFeedSlotRecords(const FeedSlotRecords& record
 namespace {
 FeedSlotRecords ParseRecords(const std::vector<std::uint8_t>& bytes, const StoreId& epoch,
     std::optional<std::uint8_t> expected_dims) {
-    if (bytes.size() < kFixedBytes || bytes.size() > kMaxRecordsBytes) BadRecords("size");
+    if (bytes.size() < kFixedBytes || bytes.size() > kMaxFeedSlotRecordsBytes) BadRecords("size");
     const auto version = ReadLe16(bytes, 4U);
     if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin())) BadRecords("magic");
     if (version >= 1U && version < kVersion) throw EarlierDevelopmentFormatError();
@@ -378,16 +378,13 @@ FeedSlotRecords ParseFeedSlotRecords(const std::vector<std::uint8_t>& bytes, con
 }
 
 std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& dir, const StoreId& epoch) {
-    const auto path = dir / kFeedSlotsFileName;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        if (ec) throw std::runtime_error("cannot inspect " + path.string() + ": " + ec.message());
-        return std::nullopt;
+    try {
+        const auto bytes = ReadOptionalRegularFile(dir / kFeedSlotsFileName, kMaxFeedSlotRecordsBytes, "slot records");
+        if (!bytes) return std::nullopt;
+        return ParseFeedSlotRecords(*bytes, epoch);
+    } catch (const FileSizeLimitError&) {
+        BadRecords("size");
     }
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) throw std::runtime_error("cannot size " + path.string() + ": " + ec.message());
-    if (size > kMaxRecordsBytes) BadRecords("size");
-    return ParseFeedSlotRecords(LoadFile(path), epoch);
 }
 
 std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& dir, const StoreId& epoch,
@@ -400,7 +397,7 @@ std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& 
 void WriteFeedSlotRecords(const std::filesystem::path& dir, const FeedSlotRecords& records, bool* published) {
     const auto bytes = SerializeFeedSlotRecords(records);
     // Crash tests stop a slot record change before and after its replace.
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_BEFORE_REPLACE_ONCE")) ExitAbruptly(86);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_BEFORE_REPLACE_ONCE");
     AtomicWrite(dir / kFeedSlotsFileName, bytes, true, true, published, nullptr, true, EnterStatementDecision,
         "CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_AFTER_REPLACE_ONCE");
 }

@@ -44,11 +44,6 @@ constexpr std::size_t kTxnSpanMergeGap = 16;
 // so its deadline never overflows the clock.
 constexpr auto kTxnMaxDurationCap = std::chrono::hours(24 * 365);
 
-void CrashAtTxnFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
 // True, once, when the failpoint `key` holds `value`.
 [[nodiscard]] bool ConsumeFailpointAt(const char* key, std::size_t value) {
@@ -951,7 +946,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         }
         throw;
     }
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE");
 
     // Made before the commit point, so reporting an unknown outcome after it
     // cannot fail (copying an exception does not allocate).
@@ -982,7 +977,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
                 change.append_started);
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
-        CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
         flush_indexes = CommitWithSecondaryIndexes<Indexed>(version, [&](const auto& stage) {
             for (const auto& change : changes) {
                 const auto coord = change.target->coord;
@@ -1084,7 +1079,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         snapshot_write.Finish();
         throw;
     }
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE");
 
     // Committed. From here no failure may escape: an error would read as
     // "not applied", and a retry would apply the transaction twice. What
@@ -1193,7 +1188,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     feed.reset();
     txn_history_->PauseForTests(TxnPausePoint::kBeforePostCommitCheckpoints);
 
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE");
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_INTENT_UNLINK_FAIL_ONCE")) {
             throw std::runtime_error("injected transaction intent unlink failure");

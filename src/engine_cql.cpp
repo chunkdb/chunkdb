@@ -27,6 +27,7 @@
 #include "chunkdb/byte_budget.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "aggregate.hpp"
 #include "block_checks.hpp"
@@ -2950,9 +2951,11 @@ std::string CommandEngine::ExecuteStatement(
                     const auto& limits = store.query_limits();
                     const auto limit = get.limit.value_or(limits.max_area_chunks);
                     if (limit == 0U || limit > limits.max_area_chunks)
-                        throw std::invalid_argument("area page limit is outside the configured chunk bound");
+                        throw std::invalid_argument("area page LIMIT must be between 1 and " +
+                            std::to_string(limits.max_area_chunks) + " requested chunks");
                     if (!paged && detail::AreaRequestedExceeds(selector, limits.max_area_chunks))
-                        throw std::invalid_argument("area exceeds its requested-chunk limit; use LIMIT");
+                        throw std::invalid_argument("area exceeds its limit of " +
+                            std::to_string(limits.max_area_chunks) + " requested chunks; use LIMIT");
                     const auto budget = limits.max_area_response_bytes;
                     const auto too_large = [budget] {
                         return std::out_of_range("area response exceeds the " + std::to_string(budget) +
@@ -3613,7 +3616,11 @@ std::string CommandEngine::ExecuteStatement(
                         };
                         (void)catalog_->BackupTo(target, options);
                         return reply;
-                    } catch (const std::exception&) {
+                    } catch (const std::exception& error) {
+                        if (const auto* io = dynamic_cast<const std::system_error*>(&error);
+                            io != nullptr && io->code() == std::errc::no_space_on_device)
+                            LogMessage(LogLevel::kError, LogComponent::kStore, "backup ran out of space",
+                                {{"error", io->what()}});
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kAfterBackupAborted, {});
                         CheckStatementCancellation();

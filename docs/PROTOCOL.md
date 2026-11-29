@@ -527,6 +527,9 @@ PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the re
 RESTORE TABLE can report `right=MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)` with the destination name in `table`. In that expression, `on table` refers to the named destination. If the user has BACKUP and lacks ADMIN on the destination, the reply gives `right=ADMIN` and the destination name.
 NO_TABLE also hides tables on which a user has no rights.
 
+GET AREA and GET BLOCKS with TO require LIMIT to be an unsigned 64-bit integer. A malformed value, including a negative integer, returns SYNTAX.
+An unpaged selector that exceeds `limits.max_area_chunks` or a parsed LIMIT outside `1` through that maximum returns INVALID_ARGUMENT with the configured maximum in the message.
+
 TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
 Errors contain a code, structured keys, and optional diagnostic text.
 Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII bytes in values.
@@ -552,6 +555,7 @@ SLOT_BUSY identifies an attached requested partition or a takeover in progress. 
 `DISK_FULL reason=max_disk_bytes` also leaves the request unapplied and reports `table`, `used` and `limit` when the table's files reach its option.
 `DISK_FULL reason=disk_full` means the file system reported no space and leaves ordinary block and chunk writes and transaction commits unapplied ([durability](DURABILITY_CONTRACT.md#disk-full)).
 This also covers a WAL write or close during eviction when the WAL can be cut back successfully. The request that triggered eviction stops before applying a mutation.
+BACKUP TO and RESTORE TABLE also return `DISK_FULL reason=disk_full` when copied-file I/O reports that the filesystem is full. BACKUP TO also reports this error if the filesystem is full when it replaces a staging file.
 A catalog change can report `reason=disk_full` after publication, such as when a rename completes but its directory sync fails, so inspect the catalog state before retrying.
 `schema_filter` identifies a lost stable-ID projection, and `retention_limit` identifies retained-history overflow.
 SLOT_LOST reports these values in `reason` when opening a watch or in `slot_reason` when ending an open watch with a known loss cause.

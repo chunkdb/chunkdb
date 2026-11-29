@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 
 namespace chunkdb {
 
+inline constexpr std::size_t kMaxFeedSlotRecordsBytes = 1024U * 1024U;
 inline constexpr std::string_view kFeedSlotsFileName = "chunkdb.slots";
 inline constexpr std::string_view kFeedArchiveDirName = ".chunkdb.feed";
 

@@ -304,6 +304,7 @@ The server logs a warning for anything it cannot remove.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
 - `chunkdb_restore --area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
 - RESTORE TABLE `INVALID_ARGUMENT` for a missing backup names the backup. Check its name relative to `--backup-dir`.
+- `DISK_FULL reason=disk_full`: BACKUP TO uses space on both the server data filesystem for staging and the backup destination filesystem. RESTORE TABLE writes to the server data filesystem. The server logs the path for a failed copy or staging-file replacement at error level. Free space on that filesystem before retrying.
 
 Stopping the server aborts unfinished backups. BACKUP TO continues after a client disconnect.
 See [Server statements](reference/SERVER.md), [Storage format](STORAGE_FORMAT.md), and [Durability](DURABILITY_CONTRACT.md).

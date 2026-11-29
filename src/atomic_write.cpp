@@ -169,6 +169,41 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
     }
     return true;
 }
+
+std::error_code ReplaceAtomicFile(
+    const std::filesystem::path& prepared, const std::filesystem::path& target) {
+    std::error_code rename_ec;
+    for (int attempt = 0; attempt < kAtomicWriteRetryCount; ++attempt) {
+        if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_TRANSIENT_ONCE")) {
+#ifdef _WIN32
+            rename_ec = {ERROR_SHARING_VIOLATION, std::system_category()};
+#else
+            rename_ec = std::make_error_code(std::errc::device_or_resource_busy);
+#endif
+        } else if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE")) {
+#ifdef _WIN32
+            rename_ec = {ERROR_DISK_FULL, std::system_category()};
+#else
+            rename_ec = std::make_error_code(std::errc::no_space_on_device);
+#endif
+        } else {
+            rename_ec = ReplacePathAtomically(prepared, target);
+        }
+        if (!rename_ec) {
+            break;
+        }
+
+        if (attempt + 1 < kAtomicWriteRetryCount && IsAtomicWriteTransientError(rename_ec)) {
+            std::this_thread::sleep_for(kAtomicWriteRetryBaseDelay * (attempt + 1));
+            continue;
+        }
+
+        break;
+    }
+
+    return rename_ec;
+}
+
 namespace {
 template <typename Data>
 void AtomicWriteImpl(
@@ -179,7 +214,7 @@ void AtomicWriteImpl(
     bool* out_replaced,
     const char* after_rename_failpoint,
     bool enable_generic_failpoints,
-    void (*before_replace)(),
+    const std::function<void()>& before_replace,
     const char* after_replace_crash_failpoint) {
     if (out_replaced != nullptr) {
         *out_replaced = false;
@@ -202,7 +237,6 @@ void AtomicWriteImpl(
             "injected atomic write failure after temp flush and close before replace: " + tmp_path.string());
     }
 
-    std::error_code rename_ec;
     try {
         if (fsync_directory) ScopedDurabilitySync::Check();
         if (before_replace) before_replace();
@@ -211,28 +245,17 @@ void AtomicWriteImpl(
         std::filesystem::remove(tmp_path, cleanup_ec);
         throw;
     }
-    for (int attempt = 0; attempt < kAtomicWriteRetryCount; ++attempt) {
-        rename_ec = ReplacePathAtomically(tmp_path, path);
-        if (!rename_ec) {
-            break;
-        }
-
-        if (attempt + 1 < kAtomicWriteRetryCount && IsAtomicWriteTransientError(rename_ec)) {
-            std::this_thread::sleep_for(kAtomicWriteRetryBaseDelay * (attempt + 1));
-            continue;
-        }
-
-        break;
-    }
+    const auto rename_ec = ReplaceAtomicFile(tmp_path, path);
 
     if (rename_ec) {
         std::error_code cleanup_ec;
         std::filesystem::remove(tmp_path, cleanup_ec);
-        throw std::runtime_error(
-            "failed to move temporary file into place: " + path.string() +
-            " (tmp=" + tmp_path.string() +
-            ", ec=" + std::to_string(rename_ec.value()) +
-            ", msg='" + rename_ec.message() + "')");
+#ifdef _WIN32
+        if (rename_ec.category() == std::system_category())
+            throw BuildWin32Error("failed to move temporary file " + tmp_path.string() + " into place",
+                path, static_cast<unsigned long>(rename_ec.value()));
+#endif
+        throw std::filesystem::filesystem_error("failed to move temporary file into place", tmp_path, path, rename_ec);
     }
 
     // The target now holds the new bytes. Any later failure is a durability
@@ -240,10 +263,7 @@ void AtomicWriteImpl(
     if (out_replaced != nullptr) {
         *out_replaced = true;
     }
-    if (kFailpointsCompiled && after_replace_crash_failpoint != nullptr &&
-        ConsumeFailpointEnv(after_replace_crash_failpoint)) {
-        ExitAbruptly(86);
-    }
+    CrashAtFailpoint(after_replace_crash_failpoint);
 
     if (fsync_directory) {
 #ifdef CHUNKDB_FAILPOINTS
@@ -272,7 +292,7 @@ void AtomicWriteImpl(
 
 void AtomicWrite(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
-    bool enable_generic_failpoints, void (*before_replace)(), const char* after_replace_crash_failpoint) {
+    bool enable_generic_failpoints, const std::function<void()>& before_replace, const char* after_replace_crash_failpoint) {
     AtomicWriteImpl(path, bytes, fsync_file, fsync_directory, out_replaced,
         after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint);
 }
@@ -296,10 +316,7 @@ bool PublishNewFile(
     WriteAtomicTempFile(
         tmp_path, bytes, /*durable_sync=*/true, /*enable_generic_failpoints=*/false);
 
-    if (before_publish_crash_failpoint != nullptr &&
-        ConsumeFailpointEnv(before_publish_crash_failpoint)) {
-        ExitAbruptly(86);
-    }
+    CrashAtFailpoint(before_publish_crash_failpoint);
 
     std::error_code publish_ec;
     for (int attempt = 0; attempt < kAtomicWriteRetryCount; ++attempt) {
@@ -347,10 +364,7 @@ bool PublishNewFile(
             ", msg='" + publish_ec.message() + "')");
     }
 
-    if (after_publish_crash_failpoint != nullptr &&
-        ConsumeFailpointEnv(after_publish_crash_failpoint)) {
-        ExitAbruptly(86);
-    }
+    CrashAtFailpoint(after_publish_crash_failpoint);
     SyncDirectoryPath(parent);
     return true;
 }

@@ -5,13 +5,13 @@
 
 #include <algorithm>
 #include <array>
-#include <fstream>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #ifdef _WIN32
 #include <windows.h>
+#include "windows_relative_io.hpp"
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -25,6 +25,7 @@
 #include <system_error>
 
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "statement_control.hpp"
 #include "file_permissions.hpp"
 #include "chunkdb/crc32.hpp"
@@ -34,6 +35,7 @@
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "snapshot_generation.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "wal_replay.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -67,7 +69,6 @@ constexpr std::size_t kStreamPathBytes = 4096U;
 void Cancelled(const BackupCancel& cancelled) {
     if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled");
 }
-void Crash(const char* point) noexcept { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
 bool Present(const std::filesystem::path& path) {
     const auto status = std::filesystem::symlink_status(path);
     return status.type() != std::filesystem::file_type::not_found;
@@ -103,30 +104,6 @@ bool WindowsBackupDirectoryEmpty(const std::filesystem::path& path) {
     }
 }
 #endif
-void SafeDescendants(const std::filesystem::path& root, const std::filesystem::path& relative) {
-    auto at = CanonicalBackupPath(root);
-    for (const auto& part : relative) {
-        at /= part;
-#ifdef _WIN32
-        const auto attributes = GetFileAttributesW(at.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES) {
-            const auto error = GetLastError();
-            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
-                throw std::filesystem::filesystem_error("cannot inspect backup path", at,
-                    std::error_code(static_cast<int>(error), std::system_category()));
-        } else if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
-            throw std::invalid_argument("backup target must not contain reparse points below --backup-dir: " + at.string());
-        }
-#else
-        std::error_code error;
-        const auto status = std::filesystem::symlink_status(at, error);
-        if (error && error != std::errc::no_such_file_or_directory)
-            throw std::filesystem::filesystem_error("cannot inspect backup path", at, error);
-        if (status.type() == std::filesystem::file_type::symlink)
-            throw std::invalid_argument("backup target must not contain symlinks below --backup-dir: " + at.string());
-#endif
-    }
-}
 bool Within(const std::filesystem::path& path, const std::filesystem::path& root) {
 #ifdef _WIN32
     const auto compared_path = SplitBackupWindowsPath(path.native());
@@ -216,21 +193,6 @@ void RequireRegular(const std::filesystem::path& path) {
         throw std::runtime_error("backup inventory requires a regular file: " + path.string());
 }
 #ifndef _WIN32
-void SyncBackupFd(int fd, bool file) {
-#ifdef __APPLE__
-    const auto failpoint = file ? "CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE" :
-        "CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE";
-    if (ConsumeFailpointEnv(failpoint)) throw std::runtime_error(file ?
-        "backup F_FULLFSYNC file failed" : "backup F_FULLFSYNC directory failed");
-    if (::fcntl(fd, F_FULLFSYNC, 0) == 0) return;
-    const int error = errno;
-    if (error != EINVAL && error != ENOTSUP && error != ENOTTY)
-        throw std::runtime_error(file ? "backup F_FULLFSYNC file failed" : "backup F_FULLFSYNC directory failed");
-#else
-    (void)file;
-#endif
-    if (::fsync(fd) != 0) throw std::runtime_error("backup durability sync failed");
-}
 // A backup directory must belong to the server user or to root and must not
 // be writable by group or others, who could otherwise replace what it holds.
 void RequireUnsharedBackupDirectory(int fd, const std::filesystem::path& path) {
@@ -295,14 +257,16 @@ class SafeDirectory {
         if (!unshared.empty() && Within(at, unshared)) RequireUnsharedBackupDirectory(fd_, at);
         for (const auto& part : path_.relative_path()) {
             const auto name = part.string();
-            at /= part;
             bool created = false;
             if (create) {
                 const int result = ::mkdirat(fd_, name.c_str(), 0700);
-                if (result != 0 && errno != EEXIST) throw std::runtime_error("cannot create safe backup directory");
+                const int error = result == 0 ? 0 : errno;
+                if (error != 0 && error != EEXIST)
+                    throw BuildErrnoError("cannot create safe backup directory", at / part, error);
                 created = result == 0;
-                if (created) SyncBackupFd(fd_, false);
+                if (created) SyncOwnerDirectoryDescriptor(fd_, at, /*notify_observer=*/false);
             }
+            at /= part;
             const int next = ::openat(fd_, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (next < 0) {
                 if (created) (void)::unlinkat(fd_, name.c_str(), AT_REMOVEDIR);
@@ -329,6 +293,39 @@ class SafeDirectory {
         }
 #endif
         return true;
+    }
+    // Descend from the admitted parent without reopening its name.
+    void OpenDescendant(const SafeDirectory& parent, const std::filesystem::path& relative) {
+        path_ = parent.path_;
+#ifdef _WIN32
+        for (const auto& part : relative) {
+            path_ /= part;
+            const auto opened = OpenWindowsRelative(handles_.empty() ? parent.handles_.back() : handles_.back(),
+                part.native(), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, 1U,
+                kRelativeOpenReparsePoint | kRelativeSynchronousIo | kRelativeDirectoryFile);
+            if (opened.handle == INVALID_HANDLE_VALUE)
+                throw std::invalid_argument("backup path component is not a safe directory: " + path_.string());
+            KeepComponent(opened.handle, path_);
+        }
+#else
+        for (const auto& part : relative) {
+            path_ /= part;
+            const int next = ::openat(fd_ >= 0 ? fd_ : parent.fd_, part.c_str(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next < 0)
+                throw std::invalid_argument("backup path component is not a safe directory: " + path_.string());
+            if (fd_ >= 0) ::close(fd_);
+            fd_ = next;
+        }
+#endif
+    }
+    SharedFileHandle OpenFile(const std::filesystem::path& leaf) const {
+#ifdef _WIN32
+        return SharedFileHandle(path_ / leaf, handles_.back(), leaf);
+#else
+        return SharedFileHandle(path_ / leaf, fd_, leaf);
+#endif
     }
     // Windows directories keep their existing owner-only ACL handling.
     void RequireUnshared() const {
@@ -359,17 +356,17 @@ class SafeDirectory {
 #ifdef _WIN32
         SyncDirectoryPath(path_);
 #else
-        SyncBackupFd(fd_, false);
+        SyncOwnerDirectoryDescriptor(fd_, path_, /*notify_observer=*/false);
 #endif
     }
     void Replace(std::string_view from, std::string_view to) const {
 #ifdef _WIN32
         if (!MoveFileExW((path_ / from).wstring().c_str(), (path_ / to).wstring().c_str(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            throw std::runtime_error("cannot publish safe backup file");
+            throw BuildWin32Error("cannot publish safe backup file", path_, GetLastError());
 #else
         if (::renameat(fd_, std::string(from).c_str(), fd_, std::string(to).c_str()) != 0)
-            throw std::runtime_error("cannot publish safe backup file");
+            throw BuildErrnoError("cannot publish safe backup file", path_, errno);
 #endif
     }
     void Remove(std::string_view name, bool missing_ok = false) const {
@@ -399,15 +396,19 @@ class SafeDirectory {
             if (missing_ok && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)) return false;
             throw std::invalid_argument("cannot open safe backup directory: " + path.string());
         }
+        KeepComponent(handle, path);
+        return true;
+    }
+    void KeepComponent(HANDLE handle, const std::filesystem::path& path) {
+        std::unique_ptr<void, decltype(&CloseHandle)> pending(handle, &CloseHandle);
         BY_HANDLE_FILE_INFORMATION information{};
         if (!GetFileInformationByHandle(handle, &information) ||
             (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U ||
             (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
-            CloseHandle(handle);
             throw std::invalid_argument("backup path component is not a safe directory: " + path.string());
         }
         handles_.push_back(handle);
-        return true;
+        (void)pending.release();
     }
     std::vector<HANDLE> handles_;
 #else
@@ -491,17 +492,19 @@ std::error_code RemoveWindowsStaging(const std::filesystem::path& staging) {
 #endif
 class ExclusiveOutput {
   public:
-    ExclusiveOutput(const SafeDirectory& directory, const std::filesystem::path& name) {
+    ExclusiveOutput(const SafeDirectory& directory, const std::filesystem::path& name)
+        : path_(directory.path() / name) {
 #ifdef _WIN32
-        OwnerOnlySecurity security(directory.path() / name);
-        handle_ = CreateFileW((directory.path() / name).wstring().c_str(), GENERIC_WRITE, 0, security.attributes(), CREATE_NEW,
+        OwnerOnlySecurity security(path_);
+        handle_ = CreateFileW(path_.c_str(), GENERIC_WRITE, 0, security.attributes(), CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot exclusively create backup file");
+        if (handle_ == INVALID_HANDLE_VALUE)
+            throw BuildWin32Error("cannot exclusively create backup file", path_, GetLastError());
 #else
         fd_ = ::openat(directory.fd(), name.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd_ < 0) throw std::runtime_error("cannot exclusively create safe backup file");
+        if (fd_ < 0) throw BuildErrnoError("cannot exclusively create safe backup file", path_, errno);
         try {
-            RequireOwnerOnlyDescriptor(fd_, directory.path() / name);
+            RequireOwnerOnlyDescriptor(fd_, path_);
         } catch (...) {
             ::close(fd_); fd_ = -1;
             (void)::unlinkat(directory.fd(), name.string().c_str(), 0);
@@ -520,28 +523,45 @@ class ExclusiveOutput {
         while (count != 0U) {
 #ifdef _WIN32
             DWORD written = 0U;
-            if (!WriteFile(handle_, bytes, static_cast<DWORD>(count), &written, nullptr) || written == 0U)
-                throw std::runtime_error("backup copy write failed");
+            DWORD error = ERROR_SUCCESS;
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_BACKUP_WRITE_DISK_FULL_ONCE")) {
+                error = ERROR_DISK_FULL;
+            } else if (!WriteFile(handle_, bytes, static_cast<DWORD>(std::min<std::size_t>(count, MAXDWORD)),
+                           &written, nullptr)) {
+                error = GetLastError();
+            } else if (written == 0U) {
+                error = ERROR_WRITE_FAULT;
+            }
+            if (error != ERROR_SUCCESS) throw BuildWin32Error("backup copy write failed", path_, error);
 #else
-            const auto written = ::write(fd_, bytes, count);
+            ssize_t written;
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_BACKUP_WRITE_DISK_FULL_ONCE")) {
+                errno = ENOSPC;
+                written = -1;
+            } else {
+                written = ::write(fd_, bytes, count);
+            }
             if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) throw std::runtime_error("backup copy write failed");
+            if (written <= 0) throw BuildErrnoError("backup copy write failed", path_, written < 0 ? errno : EIO);
 #endif
             bytes += written; count -= static_cast<std::size_t>(written);
         }
     }
     void Finish() {
+        // A copied owner file has the same path as the later owner rewrite's
+        // sync. Keep the observer at the rewrite boundary.
 #ifdef _WIN32
-        if (!FlushFileBuffers(handle_)) throw std::runtime_error("backup copy sync failed");
+        SyncOwnerFileHandle(handle_, path_, /*notify_observer=*/false);
         const auto handle = handle_; handle_ = INVALID_HANDLE_VALUE;
-        if (!CloseHandle(handle)) throw std::runtime_error("backup copy close failed");
+        if (!CloseHandle(handle)) throw BuildWin32Error("backup copy close failed", path_, GetLastError());
 #else
-        SyncBackupFd(fd_, true);
+        SyncOwnerFileDescriptor(fd_, path_, /*sync_metadata=*/true, /*notify_observer=*/false);
         const auto fd = fd_; fd_ = -1;
-        if (::close(fd) != 0) throw std::runtime_error("backup copy close failed");
+        if (::close(fd) != 0) throw BuildErrnoError("backup copy close failed", path_, errno);
 #endif
     }
   private:
+    std::filesystem::path path_;
 #ifdef _WIN32
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 #else
@@ -560,45 +580,6 @@ void ReplaceSafeFile(SafeDirectory& directory, std::string_view name, const std:
     directory.Replace(temporary, name);
     directory.Sync();
 }
-// Staging links can outlive their live name. Windows must let checkpoints
-// replace or remove that name while a backup is copying the linked inode.
-class SharedInput {
-  public:
-    explicit SharedInput(const std::filesystem::path& path) {
-#ifdef _WIN32
-        handle_ = CreateFileW(path.wstring().c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open backup source");
-#else
-        input_.open(path, std::ios::binary);
-        if (!input_) throw std::runtime_error("cannot open backup source");
-#endif
-    }
-    ~SharedInput() {
-#ifdef _WIN32
-        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-#endif
-    }
-    std::size_t Read(std::uint8_t* bytes, std::size_t count) {
-#ifdef _WIN32
-        DWORD read = 0U;
-        if (!ReadFile(handle_, bytes, static_cast<DWORD>(count), &read, nullptr))
-            throw std::runtime_error("backup file read failed");
-        return read;
-#else
-        input_.read(reinterpret_cast<char*>(bytes), static_cast<std::streamsize>(count));
-        if (!input_ && !input_.eof()) throw std::runtime_error("backup file read failed");
-        return static_cast<std::size_t>(input_.gcount());
-#endif
-    }
-  private:
-#ifdef _WIN32
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-#else
-    std::ifstream input_;
-#endif
-};
 StoreManifest ReadBackupTableManifest(const std::filesystem::path& dir, const BackupTableCut& cut,
     const std::optional<CommitOwnerScope>& owner) {
     auto manifest = ReadStoreManifest(dir);
@@ -616,11 +597,11 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
     const auto manifest = ReadBackupTableManifest(dir, cut, owner);
     Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
     std::uint64_t ceiling = 0U, generation = 0U;
-    if (!TryParseVersionClockRecord(LoadFile(dir / "chunkdb.version"), &ceiling) || ceiling <= cut.revision)
+    if (!TryParseVersionClockRecord(LoadFile(dir / "chunkdb.version", kVersionClockRecordSize), &ceiling) || ceiling <= cut.revision)
         throw std::runtime_error("backup clock is not above its cut");
-    if (!TryParseSnapshotGenerationRecord(LoadFile(dir / "chunkdb.snapshot"), &generation) || (generation & 1U) != 0U)
+    if (!TryParseSnapshotGenerationRecord(LoadFile(dir / "chunkdb.snapshot", kSnapshotGenerationRecordSize), &generation) || (generation & 1U) != 0U)
         throw std::runtime_error("backup snapshot generation is not stable");
-    if (!IsValidInitializedStoreMarker(LoadFile(dir / ".chunkdb.initialized"))) throw std::runtime_error("invalid backup initialized marker");
+    if (!IsValidInitializedStoreMarker(LoadFile(dir / ".chunkdb.initialized", kInitializedMarkerRecordSize))) throw std::runtime_error("invalid backup initialized marker");
     if (auto slots = ReadFeedSlotRecords(dir, cut.epoch, geometry.dims())) {
         if ((manifest.features.incompat & kFeatureFeedSlots) == 0U || slots->durable_watermark > cut.revision)
             throw std::runtime_error("backup slot frontier exceeds cut or has no feature");
@@ -1031,10 +1012,10 @@ std::filesystem::path ResolveBackupPath(const std::filesystem::path& directory, 
     const auto relative = requested.lexically_normal();
     if (relative == ".") throw std::invalid_argument(statement + " requires a backup name");
     const auto root = CanonicalBackupPath(directory);
-    SafeDescendants(root, relative);
+    RequireNoPathLinks(CanonicalBackupPath(root), relative);
     if (hook) hook->Run(BackupTestHook::Point::kAfterTargetValidation, {}, 0U);
     // Keep descendant names for the later no-follow pin; resolving again
-    // could erase a junction inserted after SafeDescendants inspected it.
+    // could erase a junction inserted after the path check inspected it.
 #ifdef _WIN32
     const auto target = AbsoluteWindowsBackupPath(root / relative);
 #else
@@ -1164,22 +1145,26 @@ void RequireNotBackupDirectory(const std::filesystem::path& path, AccessMode acc
     if (absolute.parent_path().filename() == "tables") check(absolute.parent_path().parent_path());
 }
 BackupFileRecord InspectBackupFile(const std::filesystem::path& root, const std::filesystem::path& relative, const BackupCancel& cancelled) {
-    RequirePath(root); RequireRelative(relative); SafeDescendants(root, relative); RequireRegular(root / relative);
-    SharedInput input(root / relative);
+    RequirePath(root); RequireRelative(relative); RequireNoPathLinks(CanonicalBackupPath(root), relative); RequireRegular(root / relative);
+    SharedFileInput input(root / relative);
     std::array<std::uint8_t, 65536U> buffer{}; std::uint64_t size = 0; std::uint32_t crc = 0;
     for (;;) {
         Cancelled(cancelled);
-        const auto count = input.Read(buffer.data(), buffer.size());
+        const auto count = input.ReadSome({buffer.data(), buffer.size()});
         if (count == 0U) break;
         if (count > std::numeric_limits<std::uint64_t>::max() - size) throw std::length_error("backup file too large");
         size += count; crc = Crc32Extend(crc, buffer.data(), count);
     }
     return {relative, size, crc};
 }
-BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::filesystem::path& root,
-    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook) {
-    RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); SafeDescendants(root, relative);
-    if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
+namespace {
+BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesystem::path& root,
+    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled,
+    bool exact_size = false) {
+    const auto changed = [&] {
+        return std::runtime_error("backup inventory checksum or length mismatch: " + relative.generic_string());
+    };
+    if (exact_size && input.Size() != size) throw changed();
 #ifdef _WIN32
     const auto target = AbsoluteWindowsBackupPath(root) / relative;
 #else
@@ -1187,34 +1172,43 @@ BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::
 #endif
     SafeDirectory directory;
     directory.Open(target.parent_path(), true);
-    SharedInput input(source);
     ExclusiveOutput output(directory, target.filename());
     std::array<std::uint8_t, 65536U> buffer{}; auto remaining = size; std::uint32_t crc = 0;
     while (remaining != 0U) {
         Cancelled(cancelled); const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
         std::size_t read = 0U;
         while (read < count) {
-            const auto n = input.Read(buffer.data() + read, count - read);
+            const auto n = input.Read({buffer.data() + read, count - read});
             if (n == 0U) throw std::runtime_error("backup required prefix was shortened");
             read += n;
         }
         output.Write(buffer.data(), count);
         remaining -= count; crc = Crc32Extend(crc, buffer.data(), count);
     }
+    if (exact_size && input.Read({buffer.data(), 1U}) != 0U) throw changed();
     output.Finish();
     directory.Sync();
     return {relative, size, crc};
 }
+}  // namespace
+
+BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::filesystem::path& root,
+    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook) {
+    RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); RequireNoPathLinks(CanonicalBackupPath(root), relative);
+    if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
+    SharedFileHandle input(source, /*sequential=*/true);
+    return CopyOpenedBackupFile(input, root, relative, size, cancelled);
+}
 std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source, std::uint64_t size, const BackupCancel& cancelled) {
     RequirePath(source); RequireRegular(source);
     if (size > std::numeric_limits<std::size_t>::max()) throw std::length_error("backup file too large");
-    SharedInput input(source);
+    SharedFileInput input(source);
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     std::size_t at = 0U;
     while (at != bytes.size()) {
         Cancelled(cancelled);
         const auto count = std::min<std::size_t>(bytes.size() - at, 65536U);
-        const auto read = input.Read(bytes.data() + at, count);
+        const auto read = input.ReadSome({bytes.data() + at, count});
         if (read == 0U) throw std::runtime_error("backup required prefix was shortened");
         at += read;
     }
@@ -1300,11 +1294,9 @@ BackupRecord ParseBackupRecord(const std::vector<std::uint8_t>& bytes) {
     return record;
 }
 BackupRecord ReadBackupRecord(const std::filesystem::path& root) {
-    RequireRegular(root / kBackupMarkerName);
-    // Checked before the file is read whole.
-    if (std::filesystem::file_size(root / kBackupMarkerName) > kMaxBackupRecordBytes)
-        throw std::runtime_error("backup marker is larger than " + std::to_string(kMaxBackupRecordBytes) + " bytes");
-    return ParseBackupRecord(LoadFile(root / kBackupMarkerName));
+    const auto bytes = ReadOptionalRegularFile(root / kBackupMarkerName, kMaxBackupRecordBytes, "backup marker");
+    if (!bytes) throw std::runtime_error("backup marker is missing: " + root.string());
+    return ParseBackupRecord(*bytes);
 }
 BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string_view table,
     const std::filesystem::path& directory, const BackupCancel& cancelled, const BackupCopyProgress& progress) {
@@ -1321,11 +1313,15 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
     };
     const auto manifest_file = inventory_file(kDataDirManifestFileName);
     if (manifest_file == record.files.end()) throw std::runtime_error("backup inventory is missing the data-directory manifest");
-    SafeDescendants(backup, manifest_file->relative_path);
-    const auto manifest_path = backup / manifest_file->relative_path;
-    if (manifest_file->size > kDataDirManifestMaxSize || std::filesystem::file_size(manifest_path) != manifest_file->size)
+    SafeDirectory backup_source;
+    backup_source.Open(backup, false);
+    const auto manifest_path = backup_source.path() / kDataDirManifestFileName;
+    auto manifest_input = backup_source.OpenFile(std::filesystem::path(kDataDirManifestFileName));
+    if (manifest_file->size > kDataDirManifestMaxSize || manifest_input.Size() != manifest_file->size)
         throw std::runtime_error("backup inventory length mismatch: chunkdb.manifest");
-    const auto manifest_bytes = ReadBackupFile(manifest_path, manifest_file->size, cancelled);
+    Cancelled(cancelled);
+    const auto manifest_bytes = ReadMeasuredFile(manifest_input, manifest_file->size, manifest_path);
+    manifest_input.Close();
     if (Crc32(manifest_bytes) != manifest_file->crc32)
         throw std::runtime_error("backup inventory checksum mismatch: chunkdb.manifest");
     const auto source = ParseDataDirManifest(manifest_bytes);
@@ -1357,10 +1353,12 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
         if (file.size > std::numeric_limits<std::uint64_t>::max() - total) throw std::length_error("backup table too large");
         total += file.size;
     }
-    SafeDescendants(backup, prefix);
+    RequireNoPathLinks(backup_source.path(), prefix);
     const auto root = backup / prefix;
     if (std::filesystem::symlink_status(root).type() != std::filesystem::file_type::directory)
         throw std::runtime_error("backup table directory is missing: " + spelling);
+    SafeDirectory table_source;
+    table_source.OpenDescendant(backup_source, prefix);
     std::size_t seen = 0U;
     backup_detail::WalkDirectory(root, [&](const auto& entry) {
         Cancelled(cancelled);
@@ -1385,10 +1383,14 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
     if (progress) progress(0U, 0U, expected.size(), total);
     for (const auto& [name, file] : expected) {
         const auto local = file->relative_path.lexically_relative(prefix);
-        // A copy reads only the inventory length; a longer file is a changed one.
-        if (std::filesystem::file_size(backup / file->relative_path) != file->size)
-            throw std::runtime_error("backup inventory checksum or length mismatch: " + file->relative_path.generic_string());
-        const auto copied = CopyBackupFile(backup / file->relative_path, directory, local, file->size, cancelled);
+        const auto copied = [&] {
+            SafeDirectory descendant;
+            const auto parent = local.parent_path();
+            if (!parent.empty()) descendant.OpenDescendant(table_source, parent);
+            const auto& source_directory = parent.empty() ? table_source : descendant;
+            auto input = source_directory.OpenFile(local.filename());
+            return CopyOpenedBackupFile(input, directory, local, file->size, cancelled, /*exact_size=*/true);
+        }();
         if (copied.crc32 != file->crc32)
             throw std::runtime_error("backup inventory checksum mismatch: " + file->relative_path.generic_string());
         copy.files.push_back(local);
@@ -1421,7 +1423,7 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
     const auto crash_complete = "CHUNKDB_FAILPOINT_CRASH_" + std::string(phase) + "_AFTER_COMPLETE_ONCE";
     if (ConsumeFailpointEnv(remove_fail.c_str())) throw std::runtime_error("injected publication guard removal failure");
     directory.Remove(guard);
-    Crash(crash_remove.c_str());
+    CrashAtFailpoint(crash_remove.c_str());
     try {
         if (hook) hook->Run(BackupTestHook::Point::kAfterRestoreGuardRemoval, {}, 0U);
         if (ConsumeFailpointEnv(sync_fail.c_str())) throw std::runtime_error("injected publication completion sync failure");
@@ -1437,25 +1439,25 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
         }
         throw;
     }
-    Crash(crash_complete.c_str());
+    CrashAtFailpoint(crash_complete.c_str());
 }
 void CompleteBackup(const std::filesystem::path& root, const BackupRecord& record, const BackupCancel& cancelled) {
     if (!Present(root / kBackupIncompleteName)) throw std::runtime_error("backup incomplete guard is missing");
     ValidateInventory(root, record, true, cancelled); Cancelled(cancelled); SyncBackupTree(root, cancelled);
-    Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_MARKER_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_MARKER_ONCE");
     SafeDirectory directory;
     directory.Open(root, false);
     ReplaceSafeFile(directory, kBackupMarkerName, SerializeBackupRecord(record));
-    Crash("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_MARKER_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_MARKER_ONCE");
     Cancelled(cancelled);
     EnterStatementDecision();
     CompleteBackupGuard(root, kBackupIncompleteName, "BACKUP");
 }
 
 namespace {
-void ReadStreamBytes(SharedInput& input, std::span<std::uint8_t> bytes) {
+void ReadStreamBytes(SharedFileInput& input, std::span<std::uint8_t> bytes) {
     while (!bytes.empty()) {
-        const auto count = input.Read(bytes.data(), bytes.size());
+        const auto count = input.ReadSome(bytes);
         if (count == 0U) throw std::runtime_error("truncated backup stream");
         bytes = bytes.subspan(count);
     }
@@ -1466,7 +1468,7 @@ void CountStreamMetadata(std::uint64_t& total, std::size_t bytes) {
     total += bytes;
 }
 
-std::vector<std::uint8_t> ReadStreamDescriptor(SharedInput& input, std::size_t max_name,
+std::vector<std::uint8_t> ReadStreamDescriptor(SharedFileInput& input, std::size_t max_name,
     std::size_t suffix, std::uint64_t& metadata_bytes, std::uint32_t& digest) {
     std::vector<std::uint8_t> bytes(4U);
     ReadStreamBytes(input, bytes);
@@ -1509,7 +1511,7 @@ std::filesystem::path StreamInventoryPath(const std::string& spelling, const std
     throw std::runtime_error("invalid backup stream inventory path");
 }
 
-void UnpackBackupStream(SharedInput& input, const std::filesystem::path& root) {
+void UnpackBackupStream(SharedFileInput& input, const std::filesystem::path& root) {
     std::vector<std::uint8_t> header(24U);
     ReadStreamBytes(input, header);
     if (!std::equal(kStreamMagic.begin(), kStreamMagic.end(), header.begin()) ||
@@ -1563,7 +1565,7 @@ void UnpackBackupStream(SharedInput& input, const std::filesystem::path& root) {
     ReadStreamBytes(input, trailer);
     if (!std::equal(kStreamEnd.begin(), kStreamEnd.end(), trailer.begin()) || ReadLe32(trailer, 4U) != digest)
         throw std::runtime_error("backup stream inventory digest mismatch");
-    if (input.Read(buffer.data(), 1U) != 0U) throw std::runtime_error("trailing bytes after backup stream");
+    if (input.ReadSome({buffer.data(), 1U}) != 0U) throw std::runtime_error("trailing bytes after backup stream");
     CompleteBackup(root, record);
 }
 } // namespace
@@ -1616,7 +1618,7 @@ void WriteBackupStream(const std::filesystem::path& root, const BackupRecord& re
         WriteLe64(bytes, file.size);
         WriteLe32(bytes, file.crc32);
         descriptor(bytes);
-        SharedInput input(root / file.relative_path);
+        SharedFileInput input(root / file.relative_path);
         std::uint32_t crc = 0U;
         for (auto remaining = file.size; remaining != 0U;) {
             Cancelled(cancelled);
@@ -1629,7 +1631,7 @@ void WriteBackupStream(const std::filesystem::path& root, const BackupRecord& re
             bytes_done += count;
             report();
         }
-        if (crc != file.crc32 || input.Read(buffer.data(), 1U) != 0U)
+        if (crc != file.crc32 || input.ReadSome({buffer.data(), 1U}) != 0U)
             throw std::runtime_error("private backup copy changed during streaming");
         ++files_done;
         report();
@@ -1653,7 +1655,7 @@ void RestoreBackupStream(const std::filesystem::path& stream, const std::filesys
     } cleanup{unpacked};
     PrepareBackupTarget(source, unpacked);
     {
-        SharedInput input(source);
+        SharedFileInput input(source);
         UnpackBackupStream(input, unpacked);
     }
     RestoreBackup(unpacked, target);
