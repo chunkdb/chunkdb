@@ -19,6 +19,7 @@
 
 #include "change_feed.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "checkpoint.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "store_manifest.hpp"
@@ -484,8 +485,8 @@ void TestFailedTableOperationsDoNotHang() {
     assert(Contains(ErrorOf([&] { catalog.Drop("terrain"); }), "injected failure"));
     assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
 
-    // A table whose new store cannot open is taken out of service until
-    // restart; connections holding it get "gone" instead of waiting.
+    // A table whose new store cannot open is fenced until recovery.
+    // Connections holding the old handle stop waiting for it.
     const auto handle = catalog.Find("terrain");
 #ifdef _WIN32
     _putenv_s("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE", "1");
@@ -495,7 +496,16 @@ void TestFailedTableOperationsDoNotHang() {
     assert(Contains(ErrorOf([&] { catalog.SetOptions("terrain", update); }), "injected failure"));
     assert(!handle->Acquire().has_value());
     assert(catalog.Find("terrain") == nullptr);
-    catalog.WalBarrier();  // does not wait for the retired table
+    assert(catalog.Fence("terrain"));
+    try {
+        catalog.WalBarrier();
+        assert(false);
+    } catch (const chunkdb::TableFencedError& error) {
+        assert(Contains(error.what(), "RECOVER TABLE terrain"));
+    }
+    catalog.RecoverTable("terrain");
+    catalog.WalBarrier();
+    assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
 }
 
 // A failure to allocate the fallback of an option change comes before the
@@ -1114,17 +1124,21 @@ void TestParallelBarrierFailureStillFlushesOtherTables() {
     auto second = catalog.Create("beta", kDefaultGeometry, {});
     WriteBits(catalog, "alpha", 0, 0, "1111");
     WriteBits(catalog, "beta", 0, 0, "1001");
-    SetFailpoint("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE");
+    SetFailpoint("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE");
     const auto error = ErrorOf([&] { catalog.WalBarrier(); });
-    ClearFailpoint("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE");
-    assert(Contains(error, "injected barrier sync failure"));
+    ClearFailpoint("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE");
+    assert(Contains(error, "injected barrier fsync failure"));
     const auto barriers = [&] {
         return first->Acquire()->store().RuntimeStats().wal_barriers +
             second->Acquire()->store().RuntimeStats().wal_barriers;
     };
     assert(barriers() == 1U);
+    assert(Contains(ErrorOf([&] { catalog.WalBarrier(); }), "fail-closed"));
+    assert(barriers() == 2U);
+    assert(catalog.Fence("alpha") && !catalog.Fence("beta"));
+    assert(ReadBits(catalog, "alpha", 0, 0) == "1111");
+    catalog.RecoverTable("alpha");
     catalog.WalBarrier();
-    assert(barriers() == 3U);
 }
 
 // Holds the single maintenance worker after the next turn it ends.
@@ -1275,6 +1289,49 @@ void TestSetOptionsRefusesFailClosedTable() {
     assert(ReadBits(catalog, "p", 0, 0) == "0001");
     catalog.Drop("p");
     assert(catalog.Find("p") == nullptr);
+}
+
+void TestFailedDropCannotReopenAfterSyncError() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-fenced-drop");
+    TableCatalog catalog(Config(dir.path()));
+    TableOptions options;
+    options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+    (void)catalog.Create("p", kDefaultGeometry, options);
+    WriteBits(catalog, "p", 0, 0, "0001");
+    SetFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE");
+    assert(!ErrorOf([&] { WriteBits(catalog, "p", 0, 0, "0010"); }).empty());
+    ClearFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE");
+    SetFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+    assert(!ErrorOf([&] { catalog.Drop("p"); }).empty());
+    ClearFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+    assert(catalog.Fence("p") && !catalog.Find("p"));
+    catalog.RecoverTable("p");
+    assert(ReadBits(catalog, "p", 0, 0) == "0001");
+}
+
+void TestSnapshotCloseSyncFailureFencesManifestReopen() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-close-sync");
+    TableCatalog catalog(Config(dir.path()));
+    (void)catalog.Create("p", kDefaultGeometry, {});
+    const auto table_dir = std::filesystem::weakly_canonical(dir.path() / "tables" / "p");
+    bool armed = false;
+    chunkdb::SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == table_dir && !armed) {
+            // The new manifest is already durable. Fail the directory sync
+            // of the outgoing store's snapshot session record.
+            armed = true;
+            SetFailpoint("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE");
+        }
+    });
+    chunkdb::TableOptionsUpdate update;
+    update.checkpoint_update_interval = 50;
+    const auto failure = ErrorOf([&] { catalog.SetOptions("p", update); });
+    chunkdb::SetDirectorySyncObserverForTests({});
+    ClearFailpoint("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE");
+    assert(armed && Contains(failure, "fail-closed"));
+    assert(catalog.Fence("p") && !catalog.Find("p"));
+    catalog.RecoverTable("p");
+    assert(catalog.Find("p")->Info().options.checkpoint_update_interval == 50U);
 }
 
 std::uint64_t ChunkVersion(TableCatalog& catalog, const std::string& table) {
@@ -1437,6 +1494,8 @@ int main(int argc, char** argv) {
     TestWalBarrierLeavesNoDroppedTableOnWorker();
     TestReopenKeepsAcknowledgedWrites();
     TestSetOptionsRefusesFailClosedTable();
+    TestFailedDropCannotReopenAfterSyncError();
+    TestSnapshotCloseSyncFailureFencesManifestReopen();
     TestRecreatedTableNeverReusesVersionTokens();
     TestOpenRaisesClockToVersionFloor();
     TestCrashBoundaries(argv[0]);
