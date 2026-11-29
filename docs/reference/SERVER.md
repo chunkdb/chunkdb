@@ -72,7 +72,7 @@ KILL CONNECTION id
 | PERMISSION_DENIED | FLUSH lacks WRITE on a table, metrics lack MONITOR and wildcard ADMIN, RELOAD TLS lacks wildcard ADMIN, backup lacks BACKUP and MANAGES USERS, or RESTORE TABLE lacks MANAGES USERS and wildcard ADMIN, and BACKUP or ADMIN on the new name. | Request access. |
 | TABLE_EXISTS | RESTORE TABLE names a table that exists. | Restore under another name with AS. |
 | BUSY | Another backup is running. | Wait for it to finish. |
-| DISK_FULL | A backup or restore copy runs out of filesystem space. | Free space before retrying. Remove an incomplete backup destination before using its name again. |
+| DISK_FULL | A backup or restore copy or a backup staging-file replacement runs out of filesystem space. | Check the server error log for the path and free space before retrying. Remove an incomplete backup destination before using its name again. |
 | INVALID_ARGUMENT | Backup configuration, destination or source is invalid, the backup has no such table, or its features or stored options differ from what this server serves. | Follow [Backup and restore](../BACKUP.md). |
 | INVALID_ARGUMENT | You run FLUSH WAL, BACKUP or RESTORE TABLE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT | RELOAD TLS on a server without a `chunks://` listener, or the files hold no readable certificate and matching key. | Fix the files; the previous certificate stays in use. |

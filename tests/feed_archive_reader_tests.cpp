@@ -424,6 +424,21 @@ void ArchivesOpenOnlyWhenReached() {
     assert(reader.position().revision == 2U);
 }
 
+void ArchiveReplayKeepsAdmittedGeneration() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const auto archive = fixture.Archive({}, 2U, 3U);
+    Save(archive, fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 9U)}));
+    auto reader = fixture.Reader(0U, 3U);
+    assert(reader.Next()->position.revision == 2U);
+    std::filesystem::rename(archive, fixture.directory.path() / "previous.wal");
+    Save(archive, fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 99U)}));
+    const auto next = reader.Next();
+    assert(next && next->position.revision == 3U);
+    Equal(next->blocks[0].after, 9U);
+    assert(!reader.Next());
+}
+
 void CapturedLiveCursorIgnoresFutureSchemaImage() {
     for (const bool already_published : {false, true}) for (const bool archived : {false, true}) {
         Fixture fixture;
@@ -477,8 +492,6 @@ void WholeFileAdmission() {
     Reject([&] { (void)ReadMeasuredFile(input, size + 1U, path); });
     Reject([&] { (void)ReadMeasuredFile(input, size - 1U, path); });
     assert(ReadMeasuredFile(input, size, path) == expected);
-    const std::vector<std::uint8_t> prefix{1U, 2U, 3U};
-    assert(ReadMeasuredFile(input, size - 1U, path, /*allow_growth=*/true) == prefix);
 
 #ifndef _WIN32
     assert(input.ReadAt(2U, 2U) == (std::vector<std::uint8_t>{3U, 4U}));
@@ -492,16 +505,15 @@ void WholeFileAdmission() {
         assert(append.good());
     }
     Reject([&] { (void)ReadMeasuredFile(input, size, path); });
-    assert(ReadMeasuredFile(input, size, path, /*allow_growth=*/true) == expected);
 #ifndef _WIN32
     const auto link = directory.path() / "link";
     std::filesystem::create_symlink(path, link);
-    Reject([&] { (void)ReadFeedSnapshotFile(link); });
+    Reject([&] { SharedFileInput linked(link); });
     Reject([&] { (void)LoadFile(link); });
     std::filesystem::remove(path);
     Reject([&] { (void)ReadOptionalRegularFile(link, 4U, "dangling link"); });
     assert(::mkfifo(path.c_str(), 0600) == 0);
-    Reject([&] { (void)ReadFeedSnapshotFile(path); });
+    Reject([&] { SharedFileInput fifo(path); });
 #endif
 }
 }  // namespace
@@ -539,6 +551,7 @@ int main() {
     FailedTransactionCannotResumePartially();
     DuplicateSegments();
     ArchivesOpenOnlyWhenReached();
+    ArchiveReplayKeepsAdmittedGeneration();
     CapturedLiveCursorIgnoresFutureSchemaImage();
     LiveBaseClassificationValidatesHeader();
     GroupFrameRefusedAtArchiveAdmission();

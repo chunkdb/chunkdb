@@ -1,6 +1,7 @@
 #include "feed_archive.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cstring>
@@ -138,12 +139,6 @@ bool HasOriginalBase(const std::filesystem::path& path, ChunkCoord coord, const 
 
 }  // namespace
 
-std::vector<std::uint8_t> ReadFeedSnapshotFile(const std::filesystem::path& path) {
-    SharedFileHandle file(path);
-    // The measured prefix remains valid while writers append later frames.
-    return ReadMeasuredFile(file, file.Size(), path, /*allow_growth=*/true);
-}
-
 std::optional<ArchiveBaseDescriptor> ReadFeedArchiveBaseDescriptor(
     const std::filesystem::path& path, const Geometry& geometry, const StoreId& epoch,
     ChunkCoord coord, std::uint64_t first) {
@@ -179,6 +174,16 @@ ChunkStateImage ReadPinnedFeedArchiveBase(const std::filesystem::path& path,
 }
 
 struct FeedArchiveReader::Impl {
+    struct OpenWal {
+        std::unique_ptr<SharedFileHandle> live{};
+        SharedFileHandle* file = nullptr;
+        bool still_live = false;
+    };
+    struct CachedWal {
+        const Cursor* cursor = nullptr;
+        std::unique_ptr<SharedFileHandle> file{};
+    };
+
     std::filesystem::path root;
     Geometry geometry;
     StoreId epoch;
@@ -187,6 +192,9 @@ struct FeedArchiveReader::Impl {
     std::uint64_t through;
     std::shared_ptr<void> pin;
     std::vector<Cursor> cursors;
+    // Only immutable generations are retained, up to four per reader.
+    std::array<CachedWal, 4U> archived_wals{};
+    std::size_t next_archive_eviction = 0U;
     bool usable = true;
     bool started = false;
     bool chunk_forms = false;
@@ -375,7 +383,7 @@ struct FeedArchiveReader::Impl {
         return cursor.path;
     }
 
-    std::pair<std::filesystem::path, std::unique_ptr<SharedFileHandle>> Open(const Cursor& cursor) const {
+    std::pair<std::filesystem::path, std::unique_ptr<SharedFileHandle>> OpenByName(const Cursor& cursor) const {
         auto path = Resolve(cursor);
         std::unique_ptr<SharedFileHandle> file;
         try { file = std::make_unique<SharedFileHandle>(path); }
@@ -401,13 +409,38 @@ struct FeedArchiveReader::Impl {
         return {std::move(path), std::move(file)};
     }
 
+    OpenWal Open(const Cursor& cursor) {
+        for (const auto& cached : archived_wals)
+            if (cached.cursor == &cursor) return {.file = cached.file.get()};
+        auto [path, file] = OpenByName(cursor);
+        auto* handle = file.get();
+        if (path == cursor.path && (cursor.last == 0U || cursor.movable))
+            return {.live = std::move(file), .file = handle, .still_live = true};
+
+        // The only opens during capture are of live cursors with first == 0.
+        // Immutable cursors are opened after the cursor vector is complete.
+        auto empty = std::find_if(archived_wals.begin(), archived_wals.end(),
+            [](const auto& cached) { return cached.cursor == nullptr; });
+        if (empty == archived_wals.end()) {
+            empty = archived_wals.begin() + static_cast<std::ptrdiff_t>(next_archive_eviction);
+            next_archive_eviction = (next_archive_eviction + 1U) % archived_wals.size();
+        }
+        *empty = {&cursor, std::move(file)};
+        return {.file = handle};
+    }
+
+    void ReleaseArchive(const Cursor& cursor) noexcept {
+        for (auto& cached : archived_wals)
+            if (cached.cursor == &cursor) { cached = {}; return; }
+    }
+
     void Initialize(Cursor& cursor) {
         cursor.initialized = true;
-        auto [path, file] = Open(cursor);
-        (void)path;
+        auto opened = Open(cursor);
+        auto& file = *opened.file;
         const auto header_size = ChunkWalHeaderBytes(geometry.dims());
         cursor.offset = header_size;
-        const auto header = file->ReadAt(0U, static_cast<std::size_t>(std::min<std::uint64_t>(cursor.limit, header_size)));
+        const auto header = file.ReadAt(0U, static_cast<std::size_t>(std::min<std::uint64_t>(cursor.limit, header_size)));
         if (header.size() < header_size) {
             if (cursor.completed_prefix || cursor.last != 0U) throw std::runtime_error("completed feed WAL prefix has a partial header");
             const auto expected = BuildWalHeader(cursor.coord, epoch, features, geometry.dims());
@@ -415,14 +448,17 @@ struct FeedArchiveReader::Impl {
             if (!zero && !std::equal(header.begin(), header.end(), expected.begin()))
                 throw std::runtime_error("feed archive has a damaged partial WAL header");
             cursor.done = true;
+            ReleaseArchive(cursor);
             return;
         }
         ValidateWalHeader(header, cursor.coord, epoch, features, geometry.dims());
-        Peek(cursor, *file);
+        Peek(cursor, file);
         if (!cursor.done) {
             if (cursor.first != 0U && cursor.first != cursor.next)
                 throw std::runtime_error("feed archive first revision disagrees with its name");
             cursor.first = cursor.next;
+        } else {
+            ReleaseArchive(cursor);
         }
     }
 
@@ -538,12 +574,12 @@ struct FeedArchiveReader::Impl {
             Initialize(cursor);
             if (cursor.done) return false;
         }
-        auto [path, file] = Open(cursor);
-        const auto bytes = file->ReadAt(cursor.offset, cursor.frame_size);
+        auto opened = Open(cursor);
+        const auto bytes = opened.file->ReadAt(cursor.offset, cursor.frame_size);
         if (bytes.size() != cursor.frame_size) throw std::runtime_error("feed archive WAL shortened while reading");
         auto info = InspectFeedFrame(bytes, geometry, features);
         if (info.revision != cursor.next) throw std::runtime_error("feed archive WAL changed identity");
-        LoadBase(cursor, info.schema_version, path == cursor.path && (cursor.last == 0U || cursor.movable));
+        LoadBase(cursor, info.schema_version, opened.still_live);
         if (info.schema_version < cursor.schema_version) throw std::runtime_error("feed archive schema versions do not increase");
         while (cursor.schema_version < info.schema_version) {
             BringChunkColumnsToSchema(geometry, cursor.state.written ? cursor.schema_version : 0U,
@@ -646,8 +682,11 @@ struct FeedArchiveReader::Impl {
         }
         cursor.previous = info.revision;
         cursor.offset += cursor.frame_size;
-        Peek(cursor, *file);
-        if (cursor.done) cursor.state = {};
+        Peek(cursor, *opened.file);
+        if (cursor.done) {
+            cursor.state = {};
+            ReleaseArchive(cursor);
+        }
         return true;
     }
 

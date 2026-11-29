@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 #include "backup.hpp"
@@ -177,7 +178,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     } catch (const std::exception& error) {
         std::error_code cleanup_ec;
         std::filesystem::remove_all(staging, cleanup_ec);
-        LogMessage(LogLevel::kWarn, LogComponent::kStore, "table restore failed; nothing was published",
+        const auto* io = dynamic_cast<const std::system_error*>(&error);
+        const auto level = io && io->code() == std::errc::no_space_on_device ? LogLevel::kError : LogLevel::kWarn;
+        LogMessage(level, LogComponent::kStore, "table restore failed; nothing was published",
             {{"table", request.name}, {"error", error.what()}});
         if (request.cancelled.stop_requested()) throw std::runtime_error("RESTORE TABLE cancelled; nothing was restored");
         throw;

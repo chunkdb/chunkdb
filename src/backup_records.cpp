@@ -11,6 +11,7 @@
 #include <cwchar>
 #ifdef _WIN32
 #include <windows.h>
+#include "windows_relative_io.hpp"
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -278,6 +279,39 @@ class SafeDirectory {
 #endif
         return true;
     }
+    // Descend from the admitted parent without reopening its name.
+    void OpenDescendant(const SafeDirectory& parent, const std::filesystem::path& relative) {
+        path_ = parent.path_;
+#ifdef _WIN32
+        for (const auto& part : relative) {
+            path_ /= part;
+            const auto opened = OpenWindowsRelative(handles_.empty() ? parent.handles_.back() : handles_.back(),
+                part.native(), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, 1U,
+                kRelativeOpenReparsePoint | kRelativeSynchronousIo | kRelativeDirectoryFile);
+            if (opened.handle == INVALID_HANDLE_VALUE)
+                throw std::invalid_argument("backup path component is not a safe directory: " + path_.string());
+            KeepComponent(opened.handle, path_);
+        }
+#else
+        for (const auto& part : relative) {
+            path_ /= part;
+            const int next = ::openat(fd_ >= 0 ? fd_ : parent.fd_, part.c_str(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next < 0)
+                throw std::invalid_argument("backup path component is not a safe directory: " + path_.string());
+            if (fd_ >= 0) ::close(fd_);
+            fd_ = next;
+        }
+#endif
+    }
+    SharedFileHandle OpenFile(const std::filesystem::path& leaf) const {
+#ifdef _WIN32
+        return SharedFileHandle(path_ / leaf, handles_.back(), leaf);
+#else
+        return SharedFileHandle(path_ / leaf, fd_, leaf);
+#endif
+    }
     // Windows directories keep their existing owner-only ACL handling.
     void RequireUnshared() const {
 #ifndef _WIN32
@@ -344,15 +378,19 @@ class SafeDirectory {
             if (missing_ok && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)) return false;
             throw std::invalid_argument("cannot open safe backup directory: " + path.string());
         }
+        KeepComponent(handle, path);
+        return true;
+    }
+    void KeepComponent(HANDLE handle, const std::filesystem::path& path) {
+        std::unique_ptr<void, decltype(&CloseHandle)> pending(handle, &CloseHandle);
         BY_HANDLE_FILE_INFORMATION information{};
         if (!GetFileInformationByHandle(handle, &information) ||
             (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U ||
             (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
-            CloseHandle(handle);
             throw std::invalid_argument("backup path component is not a safe directory: " + path.string());
         }
         handles_.push_back(handle);
-        return true;
+        (void)pending.release();
     }
     std::vector<HANDLE> handles_;
 #else
@@ -997,10 +1035,14 @@ BackupFileRecord InspectBackupFile(const std::filesystem::path& root, const std:
     }
     return {relative, size, crc};
 }
-BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::filesystem::path& root,
-    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook) {
-    RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); RequireNoPathLinks(CanonicalBackupPath(root), relative);
-    if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
+namespace {
+BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesystem::path& root,
+    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled,
+    bool exact_size = false) {
+    const auto changed = [&] {
+        return std::runtime_error("backup inventory checksum or length mismatch: " + relative.generic_string());
+    };
+    if (exact_size && input.Size() != size) throw changed();
 #ifdef _WIN32
     const auto target = AbsoluteWindowsBackupPath(root) / relative;
 #else
@@ -1008,23 +1050,32 @@ BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::
 #endif
     SafeDirectory directory;
     directory.Open(target.parent_path(), true);
-    SharedFileInput input(source);
     ExclusiveOutput output(directory, target.filename());
     std::array<std::uint8_t, 65536U> buffer{}; auto remaining = size; std::uint32_t crc = 0;
     while (remaining != 0U) {
         Cancelled(cancelled); const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
         std::size_t read = 0U;
         while (read < count) {
-            const auto n = input.ReadSome({buffer.data() + read, count - read});
+            const auto n = input.Read({buffer.data() + read, count - read});
             if (n == 0U) throw std::runtime_error("backup required prefix was shortened");
             read += n;
         }
         output.Write(buffer.data(), count);
         remaining -= count; crc = Crc32Extend(crc, buffer.data(), count);
     }
+    if (exact_size && input.Read({buffer.data(), 1U}) != 0U) throw changed();
     output.Finish();
     directory.Sync();
     return {relative, size, crc};
+}
+}  // namespace
+
+BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::filesystem::path& root,
+    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook) {
+    RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); RequireNoPathLinks(CanonicalBackupPath(root), relative);
+    if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
+    SharedFileHandle input(source, /*sequential=*/true);
+    return CopyOpenedBackupFile(input, root, relative, size, cancelled);
 }
 std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source, std::uint64_t size, const BackupCancel& cancelled) {
     RequirePath(source); RequireRegular(source);
@@ -1091,11 +1142,15 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
     };
     const auto manifest_file = inventory_file(kDataDirManifestFileName);
     if (manifest_file == record.files.end()) throw std::runtime_error("backup inventory is missing the data-directory manifest");
-    RequireNoPathLinks(CanonicalBackupPath(backup), manifest_file->relative_path);
-    const auto manifest_path = backup / manifest_file->relative_path;
-    if (manifest_file->size > kDataDirManifestMaxSize || std::filesystem::file_size(manifest_path) != manifest_file->size)
+    SafeDirectory backup_source;
+    backup_source.Open(backup, false);
+    const auto manifest_path = backup_source.path() / kDataDirManifestFileName;
+    auto manifest_input = backup_source.OpenFile(std::filesystem::path(kDataDirManifestFileName));
+    if (manifest_file->size > kDataDirManifestMaxSize || manifest_input.Size() != manifest_file->size)
         throw std::runtime_error("backup inventory length mismatch: chunkdb.manifest");
-    const auto manifest_bytes = ReadBackupFile(manifest_path, manifest_file->size, cancelled);
+    Cancelled(cancelled);
+    const auto manifest_bytes = ReadMeasuredFile(manifest_input, manifest_file->size, manifest_path);
+    manifest_input.Close();
     if (Crc32(manifest_bytes) != manifest_file->crc32)
         throw std::runtime_error("backup inventory checksum mismatch: chunkdb.manifest");
     const auto source = ParseDataDirManifest(manifest_bytes);
@@ -1127,10 +1182,12 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
         if (file.size > std::numeric_limits<std::uint64_t>::max() - total) throw std::length_error("backup table too large");
         total += file.size;
     }
-    RequireNoPathLinks(CanonicalBackupPath(backup), prefix);
+    RequireNoPathLinks(backup_source.path(), prefix);
     const auto root = backup / prefix;
     if (std::filesystem::symlink_status(root).type() != std::filesystem::file_type::directory)
         throw std::runtime_error("backup table directory is missing: " + spelling);
+    SafeDirectory table_source;
+    table_source.OpenDescendant(backup_source, prefix);
     std::size_t seen = 0U;
     backup_detail::WalkDirectory(root, [&](const auto& entry) {
         Cancelled(cancelled);
@@ -1155,10 +1212,14 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
     if (progress) progress(0U, 0U, expected.size(), total);
     for (const auto& [name, file] : expected) {
         const auto local = file->relative_path.lexically_relative(prefix);
-        // A copy reads only the inventory length; a longer file is a changed one.
-        if (std::filesystem::file_size(backup / file->relative_path) != file->size)
-            throw std::runtime_error("backup inventory checksum or length mismatch: " + file->relative_path.generic_string());
-        const auto copied = CopyBackupFile(backup / file->relative_path, directory, local, file->size, cancelled);
+        const auto copied = [&] {
+            SafeDirectory descendant;
+            const auto parent = local.parent_path();
+            if (!parent.empty()) descendant.OpenDescendant(table_source, parent);
+            const auto& source_directory = parent.empty() ? table_source : descendant;
+            auto input = source_directory.OpenFile(local.filename());
+            return CopyOpenedBackupFile(input, directory, local, file->size, cancelled, /*exact_size=*/true);
+        }();
         if (copied.crc32 != file->crc32)
             throw std::runtime_error("backup inventory checksum mismatch: " + file->relative_path.generic_string());
         copy.files.push_back(local);

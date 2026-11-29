@@ -21,6 +21,12 @@ void RequirePlainPath(const std::filesystem::path& path, bool directory = false)
 class SharedFileHandle final {
   public:
     explicit SharedFileHandle(const std::filesystem::path& path, bool sequential = false);
+    // The caller supplies a single leaf beneath an already admitted directory.
+#ifdef _WIN32
+    SharedFileHandle(const std::filesystem::path& label, void* parent, const std::filesystem::path& leaf);
+#else
+    SharedFileHandle(const std::filesystem::path& label, int parent, const std::filesystem::path& leaf);
+#endif
     ~SharedFileHandle();
     SharedFileHandle(const SharedFileHandle&) = delete;
     SharedFileHandle& operator=(const SharedFileHandle&) = delete;
@@ -34,6 +40,7 @@ class SharedFileHandle final {
 
   private:
     [[noreturn]] void Error(int error, const char* operation) const;
+    void Admit();
     const std::filesystem::path path_;
 #ifdef _WIN32
     void* handle_ = nullptr;
@@ -55,6 +62,7 @@ class SharedFileInput final : public std::istream {
     SharedFileInput& operator=(SharedFileInput&&) = delete;
     [[nodiscard]] bool is_open() const noexcept;
     void close() noexcept;
+    [[nodiscard]] std::uint64_t Size() const;
     // Read up to the requested size, allowing EOF and preserving native errors.
     [[nodiscard]] std::size_t ReadSome(std::span<std::uint8_t> bytes);
 
@@ -63,9 +71,9 @@ class SharedFileInput final : public std::istream {
     std::unique_ptr<Buffer> buffer_;
 };
 
-// Read the measured bytes. Live append-only files may allow a trailing suffix.
+// Read exactly the measured bytes and check for a trailing suffix.
 [[nodiscard]] std::vector<std::uint8_t> ReadMeasuredFile(
-    SharedFileHandle& input, std::uint64_t size, const std::filesystem::path& path, bool allow_growth = false);
+    SharedFileHandle& input, std::uint64_t size, const std::filesystem::path& path);
 
 class FileSizeLimitError : public std::range_error {
   public:

@@ -5,6 +5,7 @@
 #include <stop_token>
 
 #include "chunk_store_internal.hpp"
+#include "directory_alias_test_utils.hpp"
 #include "feed_slots.hpp"
 #include "feature_flags.hpp"
 #include "restore_table_test_utils.hpp"
@@ -340,6 +341,23 @@ void DamagedBackups() {
         std::filesystem::create_symlink(moved, wal);
     }, "unsafe backup entry");
 #endif
+}
+
+void RefusesShardRedirectedAfterInventoryWalk() {
+    Source source;
+    TableCatalog catalog(source.Config());
+    auto request = source.Request();
+    const auto shard = FirstChunkFile(source.backup / "tables/t", ".wal").parent_path();
+    const auto moved = source.root / "relocated-shard";
+    std::optional<test::ScopedDirectoryAlias> redirect;
+    request.progress = [&](std::uint64_t files, std::uint64_t, std::uint64_t, std::uint64_t) {
+        if (files != 0U) return;
+        std::filesystem::rename(shard, moved);
+        redirect.emplace(moved, shard);
+    };
+    const auto error = Throws([&] { (void)catalog.RestoreTable(request); });
+    assert(redirect.has_value() && error.find("safe directory") != std::string::npos);
+    LeavesNothingAfterRefusal(source, catalog);
 }
 
 void RefusesDamagedBackupOwner() {
@@ -1113,6 +1131,7 @@ int main() {
     Refusals();
     DamagedBackups();
     RefusesDamagedBackupOwner();
+    RefusesShardRedirectedAfterInventoryWalk();
     InjectedFailures();
     RecoverLeavesRunningRestore();
     Cancellation();

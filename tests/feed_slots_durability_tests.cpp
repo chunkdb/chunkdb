@@ -13,6 +13,7 @@
 #include "feed_slots.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
+#include "directory_alias_test_utils.hpp"
 #include "feed_test_utils.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
@@ -715,6 +716,20 @@ void SlotRecordsStartupAndTemporaryCleanup() {
     assert(txn_test::Throws([&] { TableCatalog catalog(config); }));
     assert(LoadFile(record) == corrupt);
     save(record, valid);
+
+    const auto saved = directory.path() / "saved-slots";
+    std::filesystem::rename(record, saved);
+    { TableCatalog catalog(config); assert(catalog.Find("default")->ListFeedSlots().empty()); }
+    {
+        test::ScopedDirectoryAlias dangling(directory.path() / "missing-slots-target", record);
+        assert(txn_test::Throws([&] { TableCatalog catalog(config); }));
+        config.access_mode = AccessMode::kReadWrite;
+        assert(txn_test::Throws([&] { TableCatalog catalog(config); }));
+        assert(!std::filesystem::exists(directory.path() / "missing-slots-target"));
+    }
+    std::filesystem::rename(saved, record);
+    { TableCatalog catalog(config); assert(catalog.Find("default")->ListFeedSlots().at(0).position == start); }
+
     config.access_mode = AccessMode::kReadWrite;
     config.allow_multiple_processes = true;
     assert(txn_test::Throws([&] { TableCatalog catalog(config); }));

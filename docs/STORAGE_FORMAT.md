@@ -637,6 +637,7 @@ Header flag `0x1` is the filter format; it permits the filter flags `0x2` throug
 Header flag `0x2` gives each slot's count of areas and requires `0x1`; a writer sets it only when a slot has several areas, so without it the area flag means one area.
 The owner flag needs no header flag or feature bit.
 The dimensions byte is 2 or 3 and must match the owning table.
+An absent slot file starts with no slots. A symlink or reparse point at that name is rejected, including a dangling link.
 Each area stores the first active signed coordinates followed by the last active coordinates (x, y and, in a three-dimensional table, z); endpoints must be ordered, and a slot's areas are distinct and ordered by their first and then their last coordinates, x before y before z.
 Other format tags are refused; a writer writes only tag 4.
 
@@ -746,6 +747,7 @@ The record is at most 1 GiB: the writer refuses a larger one, and readers check 
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
 Backup file reads pin regular files and refuse symlink or reparse-point leaves. Hard-linked staging files remain valid inputs.
+RESTORE TABLE opens each copied source file relative to its pinned directory and checks the inventoried length and CRC on that handle.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
 It excludes archives and recovery intents.

@@ -16,6 +16,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "windows_relative_io.hpp"
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -74,6 +75,35 @@ SharedFileHandle::SharedFileHandle(const std::filesystem::path& path, bool seque
         nullptr);
     if (handle == INVALID_HANDLE_VALUE) Error(static_cast<int>(GetLastError()), "open");
     handle_ = handle;
+#else
+    (void)sequential;
+    handle_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (handle_ < 0) Error(errno, "open");
+#endif
+    Admit();
+}
+
+#ifdef _WIN32
+SharedFileHandle::SharedFileHandle(const std::filesystem::path& label, void* parent, const std::filesystem::path& leaf)
+    : path_(label) {
+    const auto opened = OpenWindowsRelative(parent, leaf.native(),
+        GENERIC_READ | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        1U, kRelativeOpenReparsePoint | kRelativeSynchronousIo | kRelativeNonDirectoryFile);
+    if (opened.handle == INVALID_HANDLE_VALUE) Error(static_cast<int>(opened.error), "open");
+    handle_ = opened.handle;
+    Admit();
+}
+#else
+SharedFileHandle::SharedFileHandle(const std::filesystem::path& label, int parent, const std::filesystem::path& leaf)
+    : path_(label) {
+    handle_ = ::openat(parent, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (handle_ < 0) Error(errno, "open");
+    Admit();
+}
+#endif
+
+void SharedFileHandle::Admit() {
+#ifdef _WIN32
     BY_HANDLE_FILE_INFORMATION information{};
     if (!GetFileInformationByHandle(handle_, &information)) {
         const auto error = static_cast<int>(GetLastError());
@@ -82,23 +112,22 @@ SharedFileHandle::SharedFileHandle(const std::filesystem::path& path, bool seque
     }
     const bool regular = GetFileType(handle_) == FILE_TYPE_DISK &&
         (information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0U;
+    if (!regular) {
+        Close();
+        throw std::runtime_error("shared file input is not a regular file: " + path_.string());
+    }
 #else
-    (void)sequential;
-    // Nonblocking admission also rejects FIFOs without waiting for a writer.
-    handle_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (handle_ < 0) Error(errno, "open");
     struct stat information {};
     if (fstat(handle_, &information) != 0) {
         const auto error = errno;
         Close();
         Error(error, "inspect");
     }
-    const bool regular = S_ISREG(information.st_mode);
-#endif
-    if (!regular) {
+    if (!S_ISREG(information.st_mode)) {
         Close();
         throw std::runtime_error("shared file input is not a regular file: " + path_.string());
     }
+#endif
 }
 
 SharedFileHandle::~SharedFileHandle() { Close(); }
@@ -216,6 +245,7 @@ class SharedFileInput::Buffer final : public std::streambuf {
   public:
     explicit Buffer(const std::filesystem::path& path) : file_(path, /*sequential=*/true) { Empty(); }
     [[nodiscard]] bool IsOpen() const noexcept { return file_.IsOpen(); }
+    [[nodiscard]] std::uint64_t Size() const { return file_.Size(); }
     void Close() noexcept { file_.Close(); Empty(); }
 
     std::size_t ReadSome(char* bytes, std::size_t size) {
@@ -291,18 +321,19 @@ SharedFileInput::SharedFileInput(const std::filesystem::path& path)
 SharedFileInput::~SharedFileInput() = default;
 bool SharedFileInput::is_open() const noexcept { return buffer_->IsOpen(); }
 void SharedFileInput::close() noexcept { buffer_->Close(); }
+std::uint64_t SharedFileInput::Size() const { return buffer_->Size(); }
 std::size_t SharedFileInput::ReadSome(std::span<std::uint8_t> bytes) {
     if (bytes.size() > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
         throw std::length_error("shared file input read exceeds the stream range");
     return buffer_->ReadSome(reinterpret_cast<char*>(bytes.data()), bytes.size());
 }
 std::vector<std::uint8_t> ReadMeasuredFile(
-    SharedFileHandle& input, std::uint64_t size, const std::filesystem::path& path, bool allow_growth) {
+    SharedFileHandle& input, std::uint64_t size, const std::filesystem::path& path) {
     if (size > std::vector<std::uint8_t>{}.max_size())
         throw std::length_error("file exceeds the addressable buffer size");
     auto bytes = input.ReadAt(0U, static_cast<std::size_t>(size));
     std::uint8_t extra{};
-    if (bytes.size() != size || (!allow_growth && input.ReadAt(size, {&extra, 1U}) != 0U))
+    if (bytes.size() != size || input.ReadAt(size, {&extra, 1U}) != 0U)
         throw std::runtime_error("file changed size while reading: " + path.string());
     return bytes;
 }

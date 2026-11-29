@@ -9,6 +9,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "checkpoint.hpp"
+#include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "chunkdb/crc32.hpp"
 #include "store_manifest.hpp"
@@ -228,16 +229,13 @@ FeedSlotRecords ParseFeedSlotRecords(const std::vector<std::uint8_t>& bytes, con
 }
 
 std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& dir, const StoreId& epoch) {
-    const auto path = dir / kFeedSlotsFileName;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        if (ec) throw std::runtime_error("cannot inspect " + path.string() + ": " + ec.message());
-        return std::nullopt;
+    try {
+        const auto bytes = ReadOptionalRegularFile(dir / kFeedSlotsFileName, kMaxFeedSlotRecordsBytes, "slot records");
+        if (!bytes) return std::nullopt;
+        return ParseFeedSlotRecords(*bytes, epoch);
+    } catch (const FileSizeLimitError&) {
+        BadRecords("size");
     }
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) throw std::runtime_error("cannot size " + path.string() + ": " + ec.message());
-    if (size > kMaxFeedSlotRecordsBytes) BadRecords("size");
-    return ParseFeedSlotRecords(LoadFile(path, kMaxFeedSlotRecordsBytes), epoch);
 }
 
 std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& dir, const StoreId& epoch,

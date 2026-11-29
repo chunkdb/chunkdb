@@ -233,6 +233,34 @@ void IndexRetireAndNewSegment() {
     captured = index.Capture(12U); assert(captured[0].first == 12U && captured[0].last == 12U);
     assert(captured[0].limit == kWalHeaderSize + later.size());
 }
+void ColdSeedStreamsMeasuredWal() {
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 7U)});
+    Save(fixture.Live(), wal);
+    struct AppendOnRead final : FeedWalPrefixTestHook {
+        std::filesystem::path path;
+        std::vector<std::uint8_t> appended_frame;
+        std::size_t reads = 0U;
+        void Run(Point point, ChunkCoord) override {
+            if (point != Point::kWalRead || reads++ != 0U) return;
+            std::ofstream out(path, std::ios::binary | std::ios::app);
+            out.write(reinterpret_cast<const char*>(appended_frame.data()),
+                static_cast<std::streamsize>(appended_frame.size()));
+            out.close();
+            assert(out.good());
+        }
+    } append;
+    append.path = fixture.Live();
+    append.appended_frame = fixture.Frame(3U, 8U);
+    FeedWalPrefixTestAccess::SetHook(&append);
+    FeedWalPrefixIndex index;
+    index.SeedFile(fixture.directory.path(), fixture.geometry, {}, fixture.epoch, {.incompat = kFeatureChunkModel});
+    FeedWalPrefixTestAccess::SetHook(nullptr);
+    assert(append.reads > 1U && std::filesystem::file_size(fixture.Live()) == wal.size() + append.appended_frame.size());
+    const auto captured = index.Capture(UINT64_MAX);
+    assert(captured.size() == 1U && captured[0].first == 2U && captured[0].last == 2U && captured[0].limit == wal.size());
+}
+
 void IndexSeedAndVariableHeaders() {
     Fixture fixture;
     const auto first = fixture.Frame(2U, 7U), second = fixture.Frame(4U, 8U);
@@ -697,12 +725,13 @@ int main(int argc, char** argv) {
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
     CurrentOriginalBase(); TransactionAcrossPrefixes(); CompletedPrefixDamageIsTerminal();
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
-    IndexSeedAndVariableHeaders(); IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
+    ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
+    IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) for (const bool header : {false, true})
         RestartWriteAndCatchUp(std::filesystem::absolute(argv[0]).string(), mode, header);
     const auto executable = std::filesystem::absolute(argv[0]).string();
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "6 completed-prefix reader + 7 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "6 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
 }

@@ -126,7 +126,7 @@ The server logs a warning for anything it cannot remove.
 ## If it fails
 
 - `BUSY`: wait for the existing backup to finish.
-- `DISK_FULL reason=disk_full`: BACKUP TO uses space on both the server data filesystem for staging and the backup destination filesystem. RESTORE TABLE writes to the server data filesystem. Check the failing path in the server log and free space on that filesystem before retrying.
+- `DISK_FULL reason=disk_full`: BACKUP TO uses space on both the server data filesystem for staging and the backup destination filesystem. RESTORE TABLE writes to the server data filesystem. The server logs the path for a failed copy or staging-file replacement at error level. Free space on that filesystem before retrying.
 - Missing directory backup configuration. Set `--backup-dir` before starting the server to use BACKUP TO or RESTORE TABLE.
 - Unsafe or nonempty destination: choose an empty path under the backup directory.
 - Backup directory not owned by the server user or root, or writable by group or others: the error names it; remove group and other write access, for example `chmod 755`, or choose another path.

@@ -153,6 +153,12 @@ std::error_code ReplaceAtomicFile(
 #else
             rename_ec = std::make_error_code(std::errc::device_or_resource_busy);
 #endif
+        } else if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE")) {
+#ifdef _WIN32
+            rename_ec = {ERROR_DISK_FULL, std::system_category()};
+#else
+            rename_ec = std::make_error_code(std::errc::no_space_on_device);
+#endif
         } else {
             rename_ec = ReplacePathAtomically(prepared, target);
         }
@@ -216,11 +222,12 @@ void AtomicWriteImpl(
     if (rename_ec) {
         std::error_code cleanup_ec;
         std::filesystem::remove(tmp_path, cleanup_ec);
-        throw std::runtime_error(
-            "failed to move temporary file into place: " + path.string() +
-            " (tmp=" + tmp_path.string() +
-            ", ec=" + std::to_string(rename_ec.value()) +
-            ", msg='" + rename_ec.message() + "')");
+#ifdef _WIN32
+        if (rename_ec.category() == std::system_category())
+            throw BuildWin32Error("failed to move temporary file " + tmp_path.string() + " into place",
+                path, static_cast<unsigned long>(rename_ec.value()));
+#endif
+        throw std::filesystem::filesystem_error("failed to move temporary file into place", tmp_path, path, rename_ec);
     }
 
     // The target now holds the new bytes. Any later failure is a durability
