@@ -580,7 +580,8 @@ struct PauseAtGrantJournal final : chunkdb::MigrationTestHook {
 // RENAME TO whose grant journal cannot be written keeps the table and its
 // grants; one renamed but not opened has its grants on the new name only; a
 // REVOKE waits for the whole rename. DROP TABLE removes the grants with the
-// table, and one whose journal cannot be written keeps both.
+// table, and one whose journal cannot be written keeps both. Failed grant
+// publication after a durable rename fences the catalog until restart.
 void TestRenameGrantFailures() {
     Server server;
     SessionState admin = server.LoggedIn("admin", "secret");
@@ -632,6 +633,32 @@ void TestRenameGrantFailures() {
     // A table created again under the name inherits no grant.
     ExpectReply(server.Run(admin, "CREATE TABLE store (bits bits(4)) CHUNK 4 x 4"), "+OK\r\n");
     assert(grants().empty());
+
+    // The move has committed when publishing the new grants fails.
+    ExpectReply(server.Run(admin, "GRANT WRITE ON store TO bot"), "+OK\r\n");
+    const auto epoch = server.catalog->Require("store")->store_id();
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_CATALOG_GRANTS_WRITE_FAIL_ONCE", "1");
+        ExpectError(server.Run(admin, "ALTER TABLE store RENAME TO final"), "INTERNAL");
+    }
+    assert(!std::filesystem::exists(server.dir.path() / "tables" / "store"));
+    assert(std::filesystem::is_directory(server.dir.path() / "tables" / "final"));
+    assert(std::filesystem::exists(pending));
+    assert(!grants().contains("store") && grants().at("final") == chunkdb::Right::kWrite);
+    ExpectError(server.Run(admin, "CREATE TABLE store (bits bits(4)) CHUNK 4 x 4"),
+                "INTERNAL " + std::string(chunkdb::kMigrationRecoveryRequiredMessage));
+    server.engine.reset();
+    server.users.reset();
+    server.catalog.reset();
+    chunkdb::CatalogConfig config;
+    config.data_dir = server.dir.path();
+    chunkdb::TableCatalog recovered(config);
+    assert(!std::filesystem::exists(pending) && recovered.Find("store") == nullptr);
+    assert(recovered.Require("final")->store_id() == epoch);
+    const auto users = chunkdb::ReadUsersFile(config.data_dir);
+    assert(users.has_value());
+    const auto& recovered_grants = users->users.at("bot").grants;
+    assert(!recovered_grants.contains("store") && recovered_grants.at("final") == chunkdb::Right::kWrite);
 }
 
 // A rename moves only the grants on the table's own name: prefix grants

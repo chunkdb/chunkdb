@@ -65,6 +65,8 @@ struct FeedOptions {
     bool replication = false;
     // Empty accepts every commit; otherwise at least one channel must match.
     std::vector<std::string> channels{};
+    // An explicitly named member of a partitioned slot's group.
+    std::optional<std::string> member{};
 };
 
 struct FeedBlockChange {

@@ -53,7 +53,7 @@ KILL CONNECTION id
 
 ## Returns
 
-- PING: `PONG`.
+- PING: `PONG`. A pipeline of PING commands receives one ordered `PONG` per command. Several replies can arrive together. See [protocol framing](../PROTOCOL.md).
 - FLUSH WAL: `OK` after every write acknowledged before its arrival is durable.
 - A failed FLUSH WAL sync reports `OUTCOME_UNKNOWN stage=barrier_sync` and the affected table. Later barriers report the fence until RECOVER TABLE or a writer restart runs recovery. FLUSH WAL still attempts the other tables.
 - SHOW METRICS: Prometheus text, obtained through an authenticated connection with MONITOR or ADMIN on all tables; [chunkdb_exporter](../EXPORTER.md) serves it to Prometheus over HTTP.
@@ -82,6 +82,7 @@ KILL CONNECTION id
 | INTERNAL | RELOAD TLS cannot load the certificate and key. | Fix the files. The previous certificate stays in use. |
 | INTERNAL | Required persistence or copying fails, a backed-up chunk is damaged, a restore source is incomplete, damaged or changed, or the server stops a restore before publication. | Check the error and [Durability](../DURABILITY_CONTRACT.md). For a damaged chunk, see [Repair damaged chunks](../BACKUP.md#repair-damaged-chunks). |
 | OUTCOME_UNKNOWN stage=publication_guard_reinstatement | BACKUP TO could not confirm the destination's publication state. | Inspect and verify the destination before retrying. |
+| INVALID_ARGUMENT | RESTORE TABLE names a missing backup. | Check the backup name relative to `--backup-dir`. |
 
 PERMISSION_DENIED includes the required `right` and its `table` scope. See [protocol errors](../PROTOCOL.md#errors-and-uris) and [connection-closing replies](../PROTOCOL.md#connection-closing-replies).
 

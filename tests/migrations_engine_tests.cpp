@@ -332,7 +332,8 @@ struct PauseNarrowingScan : MigrationTestHook {
     void Run(Point point, std::string_view) override {
         std::unique_lock lock(mutex);
         if (point == Point::kBeforeNarrowingScan && !rewrite) {
-            scanning = true; cv.notify_all(); cv.wait(lock, [&] { return release; });
+            scanning = true; cv.notify_all();
+            assert(cv.wait_for(lock, 10s, [&] { return release; }));
         }
         if (point == Point::kBeforeNarrowingScan) scanning = true;
         // Between the scan and the migration's exclusive admission of the
@@ -608,16 +609,24 @@ struct Pause : MigrationTestHook {
         if (point == Point::kBeforeTableExclusive) { ++table_entries; cv.notify_all(); }
         if (point == Point::kBeforeListingAdmission) { listing = true; cv.notify_all(); }
         if (point == pause_at && !prepared) {
-            prepared = true; cv.notify_all(); cv.wait(lock, [&] { return release; });
+            prepared = true; cv.notify_all();
+            assert(cv.wait_for(lock, 10s, [&] { return release; }));
         }
     }
-    void WaitPrepared() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return prepared; }); }
-    void WaitSecond() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return arrivals >= 2U; }); }
-    void WaitAdmission() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return arrivals >= 1U; }); }
-    void WaitUser() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return user_entries >= 1U; }); }
-    void WaitTableSecond() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return table_entries >= 2U; }); }
-    void WaitListing() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return listing; }); }
+    void WaitPrepared() { Wait([&] { return prepared; }); }
+    void WaitSecond() { Wait([&] { return arrivals >= 2U; }); }
+    void WaitAdmission() { Wait([&] { return arrivals >= 1U; }); }
+    void WaitUser() { Wait([&] { return user_entries >= 1U; }); }
+    void WaitTableSecond() { Wait([&] { return table_entries >= 2U; }); }
+    void WaitListing() { Wait([&] { return listing; }); }
     void Release() { std::lock_guard lock(mutex); release = true; cv.notify_all(); }
+
+  private:
+    template <typename Predicate>
+    void Wait(Predicate ready) {
+        std::unique_lock lock(mutex);
+        assert(cv.wait_for(lock, 10s, ready));
+    }
 };
 
 void ListingUsesRightsAtLedgerAdmission() {

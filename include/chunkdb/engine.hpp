@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -348,6 +349,10 @@ struct SessionState {
     // dropped, even when a user of that name is created again.
     std::shared_ptr<const User> user_rights;
     std::uint64_t user_generation = 0;
+    // One named read right, valid while user_rights is current.
+    std::array<char, kMaxTableNameLength> read_right_table{};
+    std::size_t read_right_table_size = 0U;
+    std::optional<Right> read_right{};
     // The registry generation at which the published rights view last
     // showed that user, at that incarnation.
     std::uint64_t user_present_generation = 0;
@@ -560,7 +565,8 @@ class CommandEngine {
     [[nodiscard]] SessionControlAccess ControlAccess(SessionState& session) const;
     [[nodiscard]] std::string ListConnections(SessionState& session) const;
     [[nodiscard]] std::string ControlConnection(SessionState& session, std::uint64_t id, bool kill) const;
-    [[nodiscard]] std::optional<Right> RightOnTable(SessionState& session, const std::string& table) const;
+    [[nodiscard]] std::optional<Right> RightOnTable(SessionState& session, const std::string& table,
+        bool cache_read = false) const;
     void RequireRight(SessionState& session, const std::string& table, Right needed) const;
     void RequireRightOnEveryTable(SessionState& session, Right needed) const;
     // Whether the session's user holds `right`; every right without auth.
@@ -623,8 +629,9 @@ class CommandEngine {
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
     // Adds chunks to the transaction's read set, or throws past its limit
-    // leaving it as it was.
-    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, std::span<const ChunkCoord> coords);
+    // leaving it as it was. Point batches arbitrate cancellation just before publication.
+    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
+        std::span<const ChunkCoord> coords, bool decide = false);
     [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store);
     [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         TxnOverlayCharge& charge);
@@ -638,6 +645,9 @@ class CommandEngine {
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,
         const ChunkCoord& coord, std::size_t after);
+    void ReserveTxnGrowth(const SessionTxnTable& table, std::size_t growth);
+    void StageTxnChunkBatch(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, const ChunkCoord& coord,
+        const std::function<void(ChunkState&)>& edit, std::optional<FeedMessage> message);
     // Applies `change` to the transaction's private copy of the chunk, made
     // from the snapshot when it has none. The copy is unchanged when
     // `change` or a limit throws.
@@ -662,5 +672,10 @@ class CommandEngine {
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
         const std::function<void(std::size_t)>* reserve_reply = nullptr);
 };
+
+#ifdef CHUNKDB_FAILPOINTS
+// Override auth's monotonic clock on this thread until reset with nullptr.
+void SetAuthClockForTests(const std::chrono::steady_clock::time_point* now) noexcept;
+#endif
 
 }  // namespace chunkdb

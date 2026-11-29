@@ -19,6 +19,7 @@
 #endif
 
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "change_feed.hpp"
 #include "checkpoint.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -26,6 +27,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/logging.hpp"
+#include "feed_completion_test_access.hpp"
 #include "feed_test_utils.hpp"
 #include "feed_slot_records.hpp"
 #include "snapshot_generation.hpp"
@@ -35,59 +37,6 @@
 #include "directory_alias_test_utils.hpp"
 #include "backup_windows_path.hpp"
 
-namespace chunkdb {
-struct BackupTestAccess {
-    static auto Operations(TableCatalog& catalog) { return std::unique_lock(catalog.operations_mutex_); }
-    static auto Maintenance(ChunkStore& store) { return std::unique_lock(store.backup_maintenance_mutex_); }
-    static auto SharedMaintenance(ChunkStore& store) { return std::shared_lock(store.backup_maintenance_mutex_); }
-    static bool TrySharedMaintenance(ChunkStore& store) {
-        std::shared_lock lock(store.backup_maintenance_mutex_, std::try_to_lock);
-        return lock.owns_lock();
-    }
-    static std::size_t LargeRegistrySize(ChunkStore& store) {
-        std::lock_guard lock(store.large_chunks_mutex_);
-        return store.large_chunks_.size();
-    }
-    static void Evict(ChunkStore& store, ChunkCoord coord) {
-        std::size_t removed = 0;
-        std::vector<LargeChunkCoord> empty;
-        assert(store.TryEvictCandidate({.large_coord = store.geometry_.ChunkToLarge(coord), .chunk_coord = coord, .recorded_tick = 0U},
-            /*respect_recency=*/false, /*background=*/false, &removed, &empty));
-        store.FinishEvictedChunks(removed, std::move(empty));
-    }
-    static auto Exclusive(Table& table) { return table.BeginExclusive(); }
-    static void EndExclusive(Table& table, std::shared_ptr<ChunkStore> store) { table.EndExclusive(std::move(store), table.options_); }
-    static auto Pin(Table& table) { return table.PinForBackup({}); }
-    static auto FeedOwner(Table& table) { return table.feed_; }
-    static void WaitForPinWaiter(Table& table) {
-        std::unique_lock lock(table.mutex_);
-        assert(table.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return table.backup_pin_waiters_ != 0U; }));
-    }
-    static void WaitForAdmissionPause(Table& table) {
-        std::unique_lock lock(table.mutex_);
-        assert(table.cv_.wait_for(lock, std::chrono::seconds(10), [&] {
-            return table.state_.load(std::memory_order_seq_cst) == Table::State::kBusy;
-        }));
-    }
-    static void WaitForGateWaiter(ChunkStore& store) {
-        auto& gate = store.backup_maintenance_mutex_;
-        std::unique_lock lock(gate.mutex_);
-        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.exclusive_waiters_ != 0U; }));
-    }
-    static void AssertCompletionWait(ChunkStore& store) {
-        auto& producers = *store.write_producers_;
-        // The backup hook signals under this mutex. With the writer still
-        // paused, acquiring it here means the counted waiter released it to wait.
-        std::lock_guard lock(producers.completion_mutex_);
-        assert(producers.completion_waiters_.load(std::memory_order_seq_cst) != 0U);
-    }
-    static void WaitForMetadataDdl(TableCatalog& catalog) {
-        auto& gate = catalog.backup_metadata_gate_;
-        std::unique_lock lock(gate.mutex_);
-        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.shared_waiters_ != 0U; }));
-    }
-};
-}
 namespace {
 using namespace chunkdb;
 using namespace std::chrono_literals;
@@ -509,7 +458,7 @@ class CompletionWaitNotice final : public BackupTestHook {
     std::uint64_t Wait(ChunkStore& store) {
         auto cut = entered_.get_future();
         assert(cut.wait_for(10s) == std::future_status::ready);
-        BackupTestAccess::AssertCompletionWait(store);
+        FeedTestAccess::SynchronizeCompletionWait(store);
         return cut.get();
     }
   private:
@@ -916,7 +865,7 @@ void CommitWhileDdlWaitsForBackup(bool waits_for_pin) {
         } else catalog->Drop("spare");
     });
     if (waits_for_pin) assert(ddl_arrival.arrived.get_future().wait_for(10s) == std::future_status::ready);
-    else BackupTestAccess::WaitForMetadataDdl(*catalog);
+    else BackupTestAccess::WaitMetadata(*catalog, true);
     auto commit = std::async(std::launch::async, [&] {
         const auto reply = run("COMMIT");
         assert(reply.starts_with(':'));
@@ -1521,7 +1470,7 @@ void CancelCatalogWaitAndRestrictions() {
             (void)catalog.BackupTo(root / "operations", {});
         }
         {
-            auto exclusive = BackupTestAccess::Exclusive(*table);
+            auto exclusive = BackupTestAccess::BeginExclusive(*table);
             run_wait("pin", [&] { BackupTestAccess::WaitForPinWaiter(*table); });
             BackupTestAccess::EndExclusive(*table, std::move(exclusive));
         }
@@ -1534,7 +1483,7 @@ void CancelCatalogWaitAndRestrictions() {
         {
             auto pin = BackupTestAccess::Pin(*table);
             exclusive = std::async(std::launch::async, [&] {
-                auto store = BackupTestAccess::Exclusive(*table);
+                auto store = BackupTestAccess::BeginExclusive(*table);
                 BackupTestAccess::EndExclusive(*table, std::move(store));
             });
             auto lease = table->Acquire(); // pins prevent the transition to Busy

@@ -119,12 +119,31 @@ std::vector<std::function<void()>> CatalogFeed::NotifiesLocked() const {
     std::vector<std::function<void()>> notifies;
     notifies.reserve(subscriptions_.size());
     for (const auto* subscription : subscriptions_)
-        if (subscription->notify_) notifies.push_back(subscription->notify_);
+        if (!subscription->failed_ && subscription->notify_) notifies.push_back(subscription->notify_);
     return notifies;
+}
+
+void CatalogFeed::NotifyFailed() noexcept {
+    for (;;) {
+        std::function<void()> notify;
+        {
+            std::lock_guard lock(mutex_);
+            for (auto* subscription : subscriptions_) {
+                if (!subscription->failed_ || !subscription->notify_) continue;
+                // A failed subscription only needs one final wake. Take it
+                // without allocating or invoking the callback under a lock.
+                notify.swap(subscription->notify_);
+                break;
+            }
+        }
+        if (!notify) return;
+        notify();
+    }
 }
 
 void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool decided) noexcept {
     std::vector<std::function<void()>> notifies;
+    bool failed = false;
     {
         std::lock_guard refresh(refresh_mutex_);
         try {
@@ -206,22 +225,22 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
             // The published records may no longer match the catalog: every
             // watch ends with INTERNAL, and a new one starts from the whole
             // catalog again. Nothing may leave this noexcept function.
+            {
+                std::lock_guard lock(mutex_);
+                for (auto* subscription : subscriptions_) subscription->failed_ = true;
+                ClearLocked();
+                retry_.clear();
+                failed = true;
+            }
             try {
-                {
-                    std::lock_guard lock(mutex_);
-                    for (auto* subscription : subscriptions_) subscription->failed_ = true;
-                    ClearLocked();
-                    retry_.clear();
-                    notifies = NotifiesLocked();
-                }
                 LogMessage(LogLevel::kError, LogComponent::kServer, "catalog feed failed", {{"error", error.what()}});
-            } catch (const std::exception&) {
-                // The failure is marked first: the watches end at FeedIo's next
-                // pass even without this log line or wake.
+            } catch (const std::bad_alloc&) {
+                // Terminal delivery must still be signaled if logging runs out of memory.
             }
         }
     }
-    for (const auto& notify : notifies) notify();
+    if (failed) NotifyFailed();
+    else for (const auto& notify : notifies) notify();
 }
 
 std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
