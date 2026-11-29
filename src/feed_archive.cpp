@@ -24,6 +24,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "feed_protocol.hpp"
 #include "feed_prefix.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "feature_flags.hpp"
 #include "snapshot_generation.hpp"
@@ -256,6 +257,7 @@ struct FeedArchiveReader::Impl {
     // A slot watch's filters: each change keeps only what the watch sends
     // (FilterFeedEntry, ChunkFeedEntry), and frames carry what it sends.
     std::optional<FeedSlotFilters> filter;
+    std::vector<std::uint64_t> partition_floors{};
     // A slot watch refuses a change whose frame would exceed its table
     // budget; other readers keep every change.
     std::size_t entry_budget = std::numeric_limits<std::size_t>::max();
@@ -594,6 +596,10 @@ struct FeedArchiveReader::Impl {
         use_empty(first_schema, 0U, 0U);
     }
 
+    bool MatchesChannel(const std::optional<FeedMessage>& message) const {
+        return !filter || filter->channels.empty() || (message && FeedChannelHolds(filter->channels, message->channel));
+    }
+
     bool Apply(Cursor& cursor, FeedEntry* entry, std::size_t* frame_bytes, std::optional<FeedMessage>& message) {
         if (!cursor.initialized) {
             Initialize(cursor);
@@ -618,7 +624,8 @@ struct FeedArchiveReader::Impl {
             throw std::runtime_error("feed archive collection frame would delete present blocks");
         (void)ReplayFeedFrame(bytes, geometry, &cursor.state, features);
         if (entry && !info.gc) {
-            if (entry->schema_version != 0U && (entry->schema_version != info.schema_version ||
+            const bool first = entry->schema_version == 0U;
+            if (!first && (entry->schema_version != info.schema_version ||
                 entry->commit_time_ms != info.commit_time_ms || entry->user != info.user))
                 throw std::runtime_error("frames of an archived feed change disagree");
             entry->schema_version = info.schema_version;
@@ -628,8 +635,15 @@ struct FeedArchiveReader::Impl {
             if (info.message) {
                 // One frame of a commit carries its message.
                 if (message) throw std::runtime_error("an archived feed change carries more than one message");
+                if (filter && !filter->channels.empty() && !first)
+                    throw std::runtime_error("an archived feed message is not on the first frame");
                 message = std::move(info.message);
+                entry->message_chunk = cursor.coord;
             }
+        }
+        // Slot cursors are in coordinate order and the first frame carries
+        // the message. Decide before collecting or budgeting any output.
+        if (entry && !info.gc && MatchesChannel(message)) {
             const auto& layout = geometry.LayoutAt(info.schema_version);
             std::optional<Geometry> historical_geometry;
             if (info.schema_version != geometry.layout().schema().version) {
@@ -640,9 +654,9 @@ struct FeedArchiveReader::Impl {
             const auto& frame_geometry = historical_geometry ? *historical_geometry : geometry;
             const auto& chunk_schema = frame_geometry.chunk_schema();
             const auto dims = geometry.dims();
-            // A filtered watch receives nothing of a chunk outside its area,
-            // and only the projected columns of its blocks.
-            const bool kept = !filter || FeedAreaHolds(filter->areas, dims, cursor.coord);
+            // Only items this watch can send count toward its frame budget.
+            const bool kept = (!filter || FeedAreaHolds(filter->areas, dims, cursor.coord)) &&
+                FeedSlotPartitionIncludes(partition_floors, cursor.coord, info.revision);
             const bool no_before = filter && filter->no_before;
             std::vector<std::size_t> selected;
             if (filter && filter->column_ids) selected = FeedProjectionIndexes(layout.schema().columns, *filter->column_ids);
@@ -732,7 +746,10 @@ struct FeedArchiveReader::Impl {
             }
             if (filter && chunk_forms) entry->kind = FeedEntry::Kind::kChunks;
             // A filtered watch sends nothing of a change that keeps nothing.
-            const bool sent = !filter || FeedEntryKept(*entry, !filter->areas.empty(), message.has_value());
+            const bool owns_message = entry->message_chunk &&
+                FeedSlotPartitionIncludes(partition_floors, *entry->message_chunk, revision);
+            const bool sent = MatchesChannel(message) &&
+                (!filter || FeedEntryKept(*entry, !filter->areas.empty(), owns_message));
             if (sent && message) {
                 // AREA applies to the whole revision: a different chunk can
                 // keep a change whose MESSAGE was on an excluded chunk.
@@ -771,9 +788,10 @@ void FeedArchiveReader::EnableChunkForms(std::size_t budget) {
     impl_->chunk_forms = true;
     impl_->entry_budget = budget;
 }
-void FeedArchiveReader::Filter(const FeedSlotFilters& filters) {
+void FeedArchiveReader::Filter(const FeedSlotFilters& filters, const std::vector<std::uint64_t>& partition_floors) {
     if (!impl_ || impl_->started) throw std::logic_error("feed filters must be set before archive reading");
     impl_->filter = filters;
+    impl_->partition_floors = partition_floors;
     if (filters.chunks) impl_->chunk_forms = true;
 }
 void FeedArchiveReader::SetEntryBudget(std::size_t budget) {

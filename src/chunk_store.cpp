@@ -12,6 +12,7 @@
 #include "store_manifest.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "backup.hpp"
+#include "durability_io.hpp"
 #include "txn_history.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
@@ -440,6 +441,8 @@ ChunkStore::ChunkStore(StoreConfig config)
       background_maintenance_(config.background_maintenance),
       background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit) {
     RequireValidQueryLimits(query_limits_);
+    if (access_mode_ == AccessMode::kReadWrite)
+        durability_sync_state_ = std::make_unique<DurabilitySyncState>(durability_poisoned_);
     write_producers_ = std::make_shared<FeedProducerRegistry>();
     if (data_dir_.empty()) {
         throw std::invalid_argument("data_dir must not be empty");
@@ -548,6 +551,8 @@ ChunkStore::ChunkStore(StoreConfig config)
             throw std::runtime_error("chunkdb.slots requires the feed slots storage feature");
         if (slots && slots->filter_format && (features_.incompat & kFeatureSlotFilters) == 0U)
             throw std::runtime_error("chunkdb.slots filters require the slot filters storage feature");
+        if (slots && slots->partition_format && (features_.incompat & kFeatureSlotPartitions) == 0U)
+            throw std::runtime_error("chunkdb.slots partitions require the slot partitions storage feature");
         if (config.allow_multiple_processes && slots &&
             std::any_of(slots->slots.begin(), slots->slots.end(), [](const auto& slot) { return !slot.lost; }))
             throw std::invalid_argument("feed slots require a single-process table");
@@ -577,7 +582,8 @@ ChunkStore::ChunkStore(StoreConfig config)
             RaiseVersionClockToFloor();
         }
         FinishSnapshotGenerationRecovery();
-        feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval);
+        feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
+            config.wal_archive && access_mode_ == AccessMode::kReadWrite);
     } catch (...) {
         // AcquireProcessLock starts the metadata heartbeat. A throwing
         // constructor does not run ChunkStore's destructor, so release the
@@ -736,6 +742,7 @@ ChunkStore::~ChunkStore() {
     // instead of when the chunks are destroyed.
     CloseAllWalStreams();
     resources_->ForgetWalStreams(this);
+    CloseSnapshotGeneration();
     {
         std::lock_guard lock(unsynced_mutex_);
         if (unsynced_handover_ != nullptr) {
@@ -743,9 +750,9 @@ ChunkStore::~ChunkStore() {
             unsynced_handover_->dirs = std::move(unsynced_dirs_);
             unsynced_handover_->swept_dirs = std::move(unsynced_swept_dirs_);
             unsynced_handover_->overflow = unsynced_overflow_;
+            unsynced_handover_->durability_failed_on_close = durability_poisoned_.load(std::memory_order_acquire);
         }
     }
-    CloseSnapshotGeneration();
     snapshot_generation_mapping_.reset();
     ReleaseProcessLock();
 }

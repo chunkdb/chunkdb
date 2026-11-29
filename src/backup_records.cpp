@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 #include <system_error>
 
 #include "checkpoint.hpp"
@@ -39,6 +40,25 @@
 #include "shared_file_input.hpp"
 
 namespace chunkdb {
+#ifdef _WIN32
+std::filesystem::path AbsoluteWindowsBackupPath(const std::filesystem::path& path) {
+    const auto required = GetFullPathNameW(path.c_str(), 0U, nullptr, nullptr);
+    if (required == 0U)
+        throw std::filesystem::filesystem_error("cannot make backup path absolute", path,
+            std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+    if (required == std::numeric_limits<DWORD>::max()) throw std::length_error("backup path is too long");
+    std::wstring native(static_cast<std::size_t>(required) + 1U, L'\0');
+    const auto length = GetFullPathNameW(path.c_str(), static_cast<DWORD>(native.size()), native.data(), nullptr);
+    if (length == 0U)
+        throw std::filesystem::filesystem_error("cannot make backup path absolute", path,
+            std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+    if (length >= native.size()) throw std::invalid_argument("backup path changed while making it absolute");
+    native.resize(length);
+    return std::filesystem::path(BackupWindowsApiName(SplitBackupWindowsPath(native).Name(),
+        path.native().starts_with(L"\\\\?\\")));
+}
+#endif
+
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'B', 'P'};
 constexpr std::array<std::uint8_t, 4> kStreamMagic{'C', 'K', 'S', 'T'};
@@ -57,23 +77,6 @@ void RequirePath(const std::filesystem::path& path) {
         throw std::invalid_argument("backup path contains a NUL byte");
 }
 #ifdef _WIN32
-std::filesystem::path AbsoluteWindowsBackupPath(const std::filesystem::path& path) {
-    const auto required = GetFullPathNameW(path.c_str(), 0U, nullptr, nullptr);
-    if (required == 0U)
-        throw std::filesystem::filesystem_error("cannot make backup path absolute", path,
-            std::error_code(static_cast<int>(GetLastError()), std::system_category()));
-    if (required == std::numeric_limits<DWORD>::max()) throw std::length_error("backup path is too long");
-    std::wstring native(static_cast<std::size_t>(required) + 1U, L'\0');
-    const auto length = GetFullPathNameW(path.c_str(), static_cast<DWORD>(native.size()), native.data(), nullptr);
-    if (length == 0U)
-        throw std::filesystem::filesystem_error("cannot make backup path absolute", path,
-            std::error_code(static_cast<int>(GetLastError()), std::system_category()));
-    if (length >= native.size()) throw std::invalid_argument("backup path changed while making it absolute");
-    native.resize(length);
-    return std::filesystem::path(BackupWindowsApiName(SplitBackupWindowsPath(native).Name(),
-        path.native().starts_with(L"\\\\?\\")));
-}
-
 bool WindowsBackupDirectoryEmpty(const std::filesystem::path& path) {
     auto pattern = path.native();
     if (pattern.empty() || (pattern.back() != L'\\' && pattern.back() != L'/')) pattern += L'\\';
@@ -164,6 +167,8 @@ std::filesystem::path ParseInventoryPath(const std::string& spelling) {
     return path;
 }
 void ValidateRecord(const BackupRecord& record) {
+    if (record.archive_anchor && (record.archive_anchor->chain == StoreId{} || record.archive_anchor->seal == 0U))
+        throw std::runtime_error("invalid backup archive anchor");
     std::set<std::string> names;
     for (const auto& table : record.tables) {
         if (!IsValidTableName(table.name) || !names.insert(table.name).second ||
@@ -177,6 +182,12 @@ void ValidateRecord(const BackupRecord& record) {
             file.relative_path == kBackupIncompleteName || file.relative_path == kRestoreIncompleteName)
             throw std::runtime_error("invalid or repeated backup inventory file");
     }
+    std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t>> chunks;
+    for (const auto& chunk : record.skipped) {
+        if (!names.contains(chunk.table) || (chunk.dims != 2U && chunk.dims != 3U) || (chunk.dims == 2U && chunk.coord.z != 0) ||
+            chunk.code.empty() || !chunks.emplace(chunk.table, chunk.coord.x, chunk.coord.y, chunk.coord.z).second)
+            throw std::runtime_error("invalid or repeated skipped backup chunk");
+    }
 }
 void PutString(std::vector<std::uint8_t>& out, const std::string& value) {
     if (value.size() > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("backup record string too long");
@@ -186,6 +197,7 @@ void PutString(std::vector<std::uint8_t>& out, const std::string& value) {
 class Reader {
   public:
     Reader(const std::vector<std::uint8_t>& bytes, std::size_t end) : bytes_(bytes), end_(end) {}
+    std::uint8_t U8() { Need(1U); auto v = bytes_[at_]; at_ += 1U; return v; }
     std::uint16_t U16() { Need(2U); auto v = ReadLe16(bytes_, at_); at_ += 2U; return v; }
     std::uint32_t U32() { Need(4U); auto v = ReadLe32(bytes_, at_); at_ += 4U; return v; }
     std::uint64_t U64() { Need(8U); auto v = ReadLe64(bytes_, at_); at_ += 8U; return v; }
@@ -357,12 +369,15 @@ class SafeDirectory {
             throw std::runtime_error("cannot publish safe backup file");
 #endif
     }
-    void Remove(std::string_view name) const {
+    void Remove(std::string_view name, bool missing_ok = false) const {
 #ifdef _WIN32
-        if (!DeleteFileW((path_ / name).wstring().c_str())) throw std::runtime_error("cannot remove publication guard");
+        if (DeleteFileW((path_ / name).wstring().c_str())) return;
+        if (missing_ok && GetLastError() == ERROR_FILE_NOT_FOUND) return;
 #else
-        if (::unlinkat(fd_, std::string(name).c_str(), 0) != 0) throw std::runtime_error("cannot remove publication guard");
+        if (::unlinkat(fd_, std::string(name).c_str(), 0) == 0) return;
+        if (missing_ok && errno == ENOENT) return;
 #endif
+        throw std::runtime_error(missing_ok ? "cannot remove archived file" : "cannot remove publication guard");
     }
     const std::filesystem::path& path() const { return path_; }
 #ifdef _WIN32
@@ -608,6 +623,9 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
             throw std::runtime_error("backup slot frontier exceeds cut or has no feature");
         if (slots->filter_format && (manifest.features.incompat & kFeatureSlotFilters) == 0U)
             throw std::runtime_error("backup slot filters have no storage feature");
+        if (slots->partition_format && (manifest.features.incompat & kFeatureSlotPartitions) == 0U)
+            throw std::runtime_error("backup slot partitions have no storage feature");
+        // A partition position is at or below its record's watermark, which is at or below the cut.
         for (const auto& slot : slots->slots) if (slot.written > cut.revision) throw std::runtime_error("backup slot exceeds cut");
     }
     const auto prefix = "tables/" + cut.name + "/";
@@ -677,9 +695,14 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
     if (!completing && (Present(root / kRestoreIncompleteName) || Present(root / kBackupIncompleteName)))
         throw std::runtime_error("backup publication is incomplete");
     std::set<std::string> expected_files, expected_dirs{"tables"};
+    std::set<std::string> allowed{"chunkdb.manifest", "chunkdb.users", std::string(kMigrationsFileName)};
     for (const auto& table : record.tables) expected_dirs.insert("tables/" + table.name);
     for (const auto& file : record.files) {
         const auto relative = file.relative_path.generic_string();
+        // Reject unrecognized root artifacts before opening any of them.
+        // The root owner, if present, is checked against the manifest below.
+        if (!file.relative_path.has_parent_path() && !allowed.contains(relative) && relative != "chunkdb.groups.owner")
+            throw std::runtime_error("unknown backup inventory artifact: " + relative);
         expected_files.insert(relative);
         auto parent = file.relative_path.parent_path();
         while (!parent.empty()) { expected_dirs.insert(parent.generic_string()); parent = parent.parent_path(); }
@@ -705,7 +728,6 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
     const auto directory_manifest = ReadDataDirManifest(root);
     if (!directory_manifest) throw std::runtime_error("backup data-directory manifest is missing");
     RequireOpenableFeatures(directory_manifest->features, AccessMode::kReadOnly);
-    std::set<std::string> allowed{"chunkdb.manifest", "chunkdb.users", std::string(kMigrationsFileName)};
     if (directory_manifest->commit_owner) {
         (void)CommitOwnerBootstrap::ReadInactiveRoot(root, *directory_manifest->commit_owner);
         allowed.insert("chunkdb.groups.owner");
@@ -722,7 +744,7 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
         if (actual.size != file.size || actual.crc32 != file.crc32)
             throw std::runtime_error("backup inventory checksum or length mismatch: " + file.relative_path.generic_string());
     }
-    if (Present(root / kUsersFileName)) (void)DecodeUsers(LoadFile(root / kUsersFileName));
+    if (const auto users = ReadUsersFileImage(root)) ValidateUsersImage(*users);
     (void)ReadMigrationRecords(root);
     for (const auto& cut : record.tables) {
         Cancelled(cancelled);
@@ -736,6 +758,19 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
             allowed.insert(relative);
         }
         ValidateTableCut(root / prefix, cut, files, cancelled, directory_manifest->commit_owner);
+        // A skipped chunk has the table's dimensions and no file in the inventory.
+        if (std::any_of(record.skipped.begin(), record.skipped.end(), [&](const auto& chunk) { return chunk.table == cut.name; })) {
+            const auto manifest = *ReadStoreManifest(root / prefix);
+            const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+            for (const auto& chunk : record.skipped) {
+                if (chunk.table != cut.name) continue;
+                if (chunk.dims != geometry.dims())
+                    throw std::runtime_error("skipped backup chunk has other dimensions than its table: " + cut.name);
+                for (const auto& path : {ChunkDataPath(prefix, geometry, chunk.coord), ChunkWalPath(prefix, geometry, chunk.coord)})
+                    if (allowed.contains(path.generic_string()))
+                        throw std::runtime_error("skipped backup chunk is in the inventory: " + path.generic_string());
+            }
+        }
     }
     for (const auto& file : record.files)
         if (!allowed.contains(file.relative_path.generic_string())) throw std::runtime_error("unknown backup inventory artifact");
@@ -1007,6 +1042,65 @@ void RequireBackupTarget(const std::filesystem::path& source, const std::filesys
 #endif
         throw std::invalid_argument("backup destination must be absent or empty");
 }
+
+std::unique_ptr<SharedFileInput> OpenBackupSourceFile(const std::filesystem::path& path) {
+    RequirePath(path);
+    SafeDirectory parent;
+    parent.Open(path.parent_path(), false);
+    try {
+#ifdef _WIN32
+        return std::make_unique<SharedFileInput>(parent.path() / path.filename());
+#else
+        return std::make_unique<SharedFileInput>(path, parent.fd());
+#endif
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error("invalid backup source file " + path.string() + ": " + error.what());
+    }
+}
+
+std::vector<std::filesystem::path> ListBackupSourceDirectory(const std::filesystem::path& path) {
+    RequirePath(path);
+    SafeDirectory directory;
+    directory.Open(path, false);
+    std::vector<std::filesystem::path> names;
+#ifdef _WIN32
+    for (const auto& entry : backup_detail::OpenDirectory(directory.path(), true))
+        names.push_back(entry.path().filename());
+#else
+    const int fd = ::dup(directory.fd());
+    if (fd < 0) throw std::runtime_error("cannot enumerate backup source directory: " + path.string());
+    DIR* entries = ::fdopendir(fd);
+    if (!entries) {
+        ::close(fd);
+        throw std::runtime_error("cannot enumerate backup source directory: " + path.string());
+    }
+    const auto close = [](DIR* stream) { (void)::closedir(stream); };
+    const std::unique_ptr<DIR, decltype(close)> owned(entries, close);
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(owned.get());
+        if (entry == nullptr) {
+            if (errno != 0) throw std::runtime_error("cannot enumerate backup source directory: " + path.string());
+            break;
+        }
+        const std::string_view name(entry->d_name);
+        if (name != "." && name != "..") names.emplace_back(name);
+    }
+#endif
+    return names;
+}
+
+void RemoveBackupSourceFiles(const std::filesystem::path& path, const std::vector<std::filesystem::path>& names) {
+    for (const auto& name : names) {
+        RequireRelative(name);
+        if (name.has_parent_path()) throw std::invalid_argument("archive removal requires a file name");
+    }
+    RequirePath(path);
+    SafeDirectory directory;
+    directory.Open(path, false);
+    for (const auto& name : names) directory.Remove(name.string(), true);
+    directory.Sync();
+}
 void PrepareBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target, BackupTestHook* hook,
     const std::filesystem::path& backup_directory) {
     RequireBackupTarget(source, target);
@@ -1103,11 +1197,31 @@ std::vector<std::uint8_t> SerializeBackupRecord(const BackupRecord& record) {
     ValidateRecord(record);
     if (record.tables.size() > std::numeric_limits<std::uint32_t>::max() || record.files.size() > std::numeric_limits<std::uint32_t>::max())
         throw std::length_error("too many backup inventory records");
-    std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end()); WriteLe16(bytes, 1U); WriteLe16(bytes, 0U);
+    // Preserve older readers when neither extension is needed.
+    const auto version = record.archive_anchor ? 3U : (record.skipped.empty() ? 1U : 2U);
+    std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
+    WriteLe16(bytes, static_cast<std::uint16_t>(version));
+    WriteLe16(bytes, 0U);
     WriteLe64(bytes, record.created_at_ms); WriteLe32(bytes, static_cast<std::uint32_t>(record.tables.size()));
     for (const auto& table : record.tables) { PutString(bytes, table.name); bytes.insert(bytes.end(), table.epoch.begin(), table.epoch.end()); WriteLe64(bytes, table.revision); }
     WriteLe32(bytes, static_cast<std::uint32_t>(record.files.size()));
     for (const auto& file : record.files) { PutString(bytes, file.relative_path.generic_string()); WriteLe64(bytes, file.size); WriteLe32(bytes, file.crc32); }
+    if (version >= 2U) {
+        if (record.skipped.size() > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("too many skipped backup chunks");
+        WriteLe32(bytes, static_cast<std::uint32_t>(record.skipped.size()));
+        for (const auto& chunk : record.skipped) {
+            PutString(bytes, chunk.table);
+            bytes.push_back(chunk.dims);
+            WriteLe64(bytes, static_cast<std::uint64_t>(chunk.coord.x));
+            WriteLe64(bytes, static_cast<std::uint64_t>(chunk.coord.y));
+            if (chunk.dims == 3U) WriteLe64(bytes, static_cast<std::uint64_t>(chunk.coord.z));
+            PutString(bytes, chunk.code);
+        }
+    }
+    if (record.archive_anchor) {
+        bytes.insert(bytes.end(), record.archive_anchor->chain.begin(), record.archive_anchor->chain.end());
+        WriteLe64(bytes, record.archive_anchor->seal);
+    }
     WriteLe32(bytes, Crc32(bytes));
     if (bytes.size() > kMaxBackupRecordBytes)
         throw std::length_error("the backup record would take " + std::to_string(bytes.size()) + " bytes, more than " +
@@ -1119,12 +1233,35 @@ BackupRecord ParseBackupRecord(const std::vector<std::uint8_t>& bytes) {
         throw std::runtime_error("backup marker is larger than " + std::to_string(kMaxBackupRecordBytes) + " bytes");
     if (bytes.size() < 28U || !std::equal(kMagic.begin(), kMagic.end(), bytes.begin()) ||
         ReadLe32(bytes, bytes.size() - 4U) != Crc32(bytes.data(), bytes.size() - 4U)) throw std::runtime_error("invalid backup marker or checksum");
-    Reader reader(bytes, bytes.size() - 4U); if (reader.U16() != 1U || reader.U16() != 0U) throw std::runtime_error("unsupported backup marker version");
+    Reader reader(bytes, bytes.size() - 4U);
+    const auto version = reader.U16();
+    if ((version < 1U || version > 3U) || reader.U16() != 0U) throw std::runtime_error("unsupported backup marker version");
     BackupRecord record; record.created_at_ms = reader.U64(); auto tables = reader.U32();
     if (tables > reader.left() / 28U) throw std::runtime_error("truncated backup tables");
     for (std::uint32_t i = 0; i < tables; ++i) { BackupTableCut cut; cut.name = reader.String(); cut.epoch = reader.Id(); cut.revision = reader.U64(); record.tables.push_back(std::move(cut)); }
     auto files = reader.U32(); if (files > reader.left() / 16U) throw std::runtime_error("truncated backup inventory");
     for (std::uint32_t i = 0; i < files; ++i) { BackupFileRecord file; file.relative_path = ParseInventoryPath(reader.String()); file.size = reader.U64(); file.crc32 = reader.U32(); record.files.push_back(std::move(file)); }
+    if (version >= 2U) {
+        const auto skipped = reader.U32();
+        const std::size_t anchor_bytes = version == 3U ? StoreId{}.size() + sizeof(std::uint64_t) : 0U;
+        if (reader.left() < anchor_bytes || (version == 2U && skipped == 0U) ||
+            skipped > (reader.left() - anchor_bytes) / 25U)
+            throw std::runtime_error("truncated skipped backup chunks or archive anchor");
+        for (std::uint32_t i = 0; i < skipped; ++i) {
+            BackupSkippedChunk chunk;
+            chunk.table = reader.String();
+            chunk.dims = reader.U8();
+            if (chunk.dims != 2U && chunk.dims != 3U) throw std::runtime_error("invalid skipped backup chunk dimensions");
+            chunk.coord.x = static_cast<std::int64_t>(reader.U64());
+            chunk.coord.y = static_cast<std::int64_t>(reader.U64());
+            if (chunk.dims == 3U) chunk.coord.z = static_cast<std::int64_t>(reader.U64());
+            chunk.code = reader.String();
+            record.skipped.push_back(std::move(chunk));
+        }
+    }
+    if (version == 3U) {
+        record.archive_anchor = BackupRecord::ArchiveAnchor{reader.Id(), reader.U64()};
+    }
     if (reader.left() != 0U) throw std::runtime_error("backup marker has trailing bytes");
     ValidateRecord(record);
     return record;

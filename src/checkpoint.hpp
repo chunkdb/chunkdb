@@ -19,6 +19,11 @@ void SyncDirectoryPath(const std::filesystem::path& path);
 // As above, but return false instead of failing when `path` does not exist.
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path);
 [[nodiscard]] bool SyncDirectoryPathIfPresent(const std::filesystem::path& path);
+#ifdef CHUNKDB_FAILPOINTS
+void SyncFilePath(const std::filesystem::path& path, bool inject_failure);
+void SyncDirectoryPath(const std::filesystem::path& path, bool inject_failure);
+[[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failure);
+#endif
 // Syncs the directory holding `path`'s entry.
 void SyncParentDirectory(const std::filesystem::path& path);
 // Called with each directory once it is synced; an empty function stops it.
@@ -53,7 +58,8 @@ void AtomicWrite(
 void AtomicWriteStream(
     const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced = nullptr,
-    const char* after_rename_failpoint = nullptr, bool enable_generic_failpoints = true);
+    const char* after_rename_failpoint = nullptr, bool enable_generic_failpoints = true,
+    void (*before_replace)() = nullptr);
 // Durably creates `path` with `bytes` unless it already exists: the bytes are
 // written and synced under a temporary name, published only if `path` is
 // still free, and the directory entry is synced. Returns false, leaving the

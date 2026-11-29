@@ -83,6 +83,7 @@ class Geometry {
         std::uint32_t local_x, std::uint32_t local_y, std::uint32_t local_z) const;
 
   private:
+    friend struct SessionTxnBlocks;
     struct EarlierLayouts {
         std::mutex mutex;
         std::map<std::uint64_t, std::shared_ptr<const ChunkLayout>> by_version;

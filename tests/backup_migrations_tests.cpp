@@ -39,7 +39,7 @@ struct BackupTestAccess {
         while_held();
     }
     static void WhilePaused(Table& table, const std::function<void()>& while_held) {
-        const auto pause = table.PauseAdmission(std::chrono::steady_clock::now() + std::chrono::seconds(10), {});
+        const auto pause = table.PauseAdmission({});
         while_held();
     }
     static std::shared_ptr<ChunkStore> BeginExclusive(Table& table) { return table.BeginExclusive(); }
