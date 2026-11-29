@@ -1151,7 +1151,9 @@ void TestMigrationSteps() {
         "MIGRATE 'quoted' ALTER TABLE t ADD COLUMN s text(8) DEFAULT 'a;b'; ALTER TABLE t ADD CHECK (s <> 'x;y')");
     assert(quoted.then.size() == 1U);
     const auto& added = std::get<cql::AddColumn>(std::get<cql::AlterTable>(quoted.statement).change);
-    assert(added.column.default_value == cql::Literal(cql::Text{.value = "a;b"}));
+    const auto& default_value = added.column.default_value;
+    const auto* default_text = default_value ? std::get_if<cql::Text>(&*default_value) : nullptr;
+    assert(default_text != nullptr && default_text->value == "a;b");
     assert(std::get<cql::AddCheck>(std::get<cql::AlterTable>(quoted.then[0]).change).check.expression == "s <> 'x;y'");
     // `;` separates steps of MIGRATE only.
     ExpectError("DROP TABLE t; DROP TABLE u", "column 13: unexpected ';'");
