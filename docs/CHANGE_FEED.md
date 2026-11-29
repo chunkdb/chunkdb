@@ -66,6 +66,7 @@ A slot is a named consumer that retains changes until its saved acknowledgement 
 A restore or SWAP TABLES moves a slot away from its consumer's position, so its next watch without AFTER starts with resync until an acknowledgement passes it; a watch with AFTER follows the epoch and lineage rules above.
 Create it with fixed AREA, COLUMNS, NO BEFORE, or CHUNKS filters when a consumer needs a restricted stream.
 WATCH inherits these filters; changing them requires a different slot.
+`PARTITIONS n` splits a slot by chunk so that several consumers share it, each with its own partitions and positions; see [partitions](reference/FEED.md#partitions).
 Projection IDs survive renames, but dropping a projected column makes its slot lost with `reason=schema_filter`.
 Acknowledgements alone cannot make writes to another system atomic.
 Store your applied position together with your output, and ignore repeated positions after a crash.
@@ -76,6 +77,7 @@ Store your applied position together with your output, and ignore repeated posit
 | --- | --- |
 | Watches per server | 64, `--max-watches` |
 | Live history per table | 67108864 bytes, `feed_buffer_bytes` |
+| Live history across tables | no limit, `--feed-total-bytes` |
 | Queued watch output per table, split into watch shares | 67108864 bytes, `feed_buffer_bytes` |
 | Queued slot changes larger than a share, per table | 67108864 bytes, `feed_buffer_bytes` |
 | Retained history per slot | 1073741824 bytes, `slot_max_bytes` |
@@ -83,6 +85,8 @@ Store your applied position together with your output, and ignore repeated posit
 | Slot durable-frontier sync interval | 100 ms, `--slot-sync-ms` |
 
 Slow ordinary watches resync when the live history budget is exceeded.
+Past `--feed-total-bytes`, a table drops its own oldest live history first, and its watches resync when a change still does not fit.
+One table holds at most its own `feed_buffer_bytes` of that total, so a slow watch on one table can leave the others that much less.
 Each watch queues output within its share of `feed_buffer_bytes`, and slot changes larger than a share use one more table pool of that size.
 So queued output per table stays within twice `feed_buffer_bytes`, apart from frames admitted before a new watch reduced the shares.
 A waiting slot watch keeps its encoded change or schema event only while it fits the share or is next for the pool, so at most one waiting change or schema event larger than a share per table is held outside these limits.
@@ -118,7 +122,7 @@ Omitting this option disables the mutation deadline.
 CHUNKS delivers exact post-commit whole-chunk forms, including unchanged blocks; a null form denotes deletion.
 COLUMNS projects each form in its declared column order, matching GET CHUNK with the same projection.
 Queued forms retain their commit's values even when later writes change the chunk.
-A CHUNKS watch that lags merges its next pushes, so each chunk arrives with its newest form; see [Feed statements](reference/FEED.md#notes).
+A lagging ordinary CHUNKS watch or CHUNKS watch of an unpartitioned slot merges its next pushes, so each chunk arrives with its newest form. A partitioned slot sends each change in order. See [Feed statements](reference/FEED.md#notes).
 An ordinary resume over earlier row-only history requires resync; a slot can use its retained archive prefix.
 
 `WATCH table SLOT 'consumer' TAKEOVER` replaces the slot's watching connection.

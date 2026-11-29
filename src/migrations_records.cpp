@@ -561,8 +561,24 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
             SafePath(root, manifest_path);
             const auto table = ReadStoreManifest(root / table_path);
             if (!table || table->store_id != journal.table_id) Bad("slot participant table identity");
-            if (file.before) (void)ParseFeedSlotRecords(*file.before, journal.table_id, table->geometry.dims);
-            (void)ParseFeedSlotRecords(file.after, journal.table_id, table->geometry.dims);
+            const auto manifest_file = std::find_if(journal.files.begin(), journal.files.end(),
+                [&](const auto& participant) { return participant.path == manifest_path; });
+            const auto check_slots = [&](const Bytes& image, const StoreManifest& owner) {
+                const auto records = ParseFeedSlotRecords(image, journal.table_id, owner.geometry.dims);
+                if (records.partition_format && (owner.features.incompat & kFeatureSlotPartitions) == 0U)
+                    Bad("slot participant requires the slot_partitions feature");
+            };
+            if (manifest_file == journal.files.end()) {
+                // DROP SLOT can leave the table manifest unchanged.
+                if (file.before) check_slots(*file.before, *table);
+                check_slots(file.after, *table);
+            } else {
+                if (file.before) {
+                    if (!manifest_file->before) Bad("slot before-image has no table manifest before-image");
+                    check_slots(*file.before, ParseStoreManifest(*manifest_file->before));
+                }
+                check_slots(file.after, ParseStoreManifest(manifest_file->after));
+            }
         }
         const auto current = ReadBytes(root / file.path, kMaxMigrationRecordsBytes);
         if (current != file.before && (!current || *current != file.after)) Bad("participant differs from before and after: " + file.path);

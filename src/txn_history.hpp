@@ -48,6 +48,8 @@ struct TxnKeptState {
 // Release may run after a final policy owner outlives the history index.
 struct TxnHistoryAccounting final : detail::ChunkStorageAccount {
     std::atomic<std::size_t> bytes{0U};
+    // The server-wide limit these bytes also count toward; null when off.
+    std::shared_ptr<ServerByteBudget> total;
     void Reserve(std::size_t) override;
     void Release(std::size_t amount) noexcept override;
 };
@@ -77,7 +79,8 @@ class TxnHistory {
     // afterwards allocates nothing.
     using Reservation = KeptByChunk::node_type;
 
-    explicit TxnHistory(std::size_t limit_bytes);
+    // `total`, when given, is shared with the histories of the other tables.
+    explicit TxnHistory(std::size_t limit_bytes, std::shared_ptr<ServerByteBudget> total = nullptr);
 
     TxnHistory(const TxnHistory&) = delete;
     TxnHistory& operator=(const TxnHistory&) = delete;
@@ -248,9 +251,9 @@ inline constexpr std::string_view kTxnIntentSuffix = ".rollback";
 [[nodiscard]] bool IsTxnIntentFileName(std::string_view name) noexcept;
 // A transaction intent's name or one of its temporary files.
 [[nodiscard]] bool IsTxnIntentArtifactName(std::string_view name) noexcept;
-// For a read-only load: the WAL boundary that pending rollback intents set for
-// `coord` (the smallest when several list it), from the intents' bytes.
-// Throws std::runtime_error for a malformed intent.
+// For a read-only load, returns the WAL boundary set by pending rollback
+// intents for `coord`, or nullopt when none names it. Throws std::runtime_error
+// for malformed intents or conflicting boundaries.
 [[nodiscard]] std::optional<std::uint64_t> TxnRollbackBoundaryForChunk(
     const std::vector<std::vector<std::uint8_t>>& intents,
     const ChunkCoord& coord, const Geometry& geometry, const StoreId& table_id);

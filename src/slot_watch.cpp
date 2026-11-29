@@ -5,6 +5,7 @@
 
 #include "feed_protocol.hpp"
 #include "feed_slot_logging.hpp"
+#include "feed_slot_partitions.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/logging.hpp"
 
@@ -49,8 +50,9 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
         ? options.after->epoch != start.epoch || options.after->revision > claim->completed
         : slot.resync;
     if (options.after && !resync) start.revision = std::max(start.revision, options.after->revision);
-    auto result = std::shared_ptr<SlotWatch>(new SlotWatch(std::move(table), std::move(claim), start, std::move(options), resync));
-    result->slot_owner_ = slot.owner;
+    auto floors = FeedSlotPartitionFloors(slot, claim->partitions);
+    auto result = std::shared_ptr<SlotWatch>(new SlotWatch(std::move(table), std::move(claim), start,
+        std::move(options), resync, std::move(floors)));
     result->acknowledged_ = slot.position.revision;
     result->written_ = slot.position.revision;
     FeedOptions live_options = result->options_;
@@ -64,9 +66,8 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     { std::lock_guard lock(result->claim_->owner_mutex); result->claim_->owner = result; }
     return result;
 }
-void SlotWatch::BindOwner(const std::string& user) {
-    if (slot_owner_) return;
-    try { table_->BindClaimedFeedSlotOwner(claim_, user); }
+std::string SlotWatch::BindOwner(const std::function<void(std::string_view)>& authorize_owner) {
+    try { return table_->BindClaimedFeedSlotOwner(claim_, authorize_owner); }
     catch (const std::exception&) {
         // The attach was never granted: free the slot now, not when the
         // catch-up worker drops this watch.
@@ -74,11 +75,11 @@ void SlotWatch::BindOwner(const std::string& user) {
         Cancel();
         throw;
     }
-    slot_owner_ = user;
 }
 SlotWatch::SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
-    FeedPosition start, FeedOptions options, bool resync)
+    FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors)
     : table_(std::move(table)), claim_(std::move(claim)), generation_(claim_), table_bytes_(claim_->output_bytes), pool_(claim_->excess), start_(start), options_(std::move(options)),
+      partition_floors_(std::move(partition_floors)),
       quota_(budget()), sent_(start.revision), acknowledged_(start.revision), written_(start.revision), resync_(resync), cursor_(start), next_progress_(std::chrono::steady_clock::now() + options_.progress_interval) {}
 SlotWatch::~SlotWatch() {
     (void)LeaveExcessQueue();
@@ -262,14 +263,15 @@ void SlotWatch::Build(Prepared& prepared) const {
     else if (mutation && (options_.column_ids || prepared.schema != original->schema_version))
         columns = table_->geometry().LayoutAt(original->schema_version).schema().columns;
     if (prepared.filtered && mutation) {
-        // The archive reader kept only what this watch sends; a change that
-        // keeps nothing is not sent.
+        // The archive reader or CHUNKS projection already selected the items.
         const bool kept = FeedEntryKept(*original, !options_.areas.empty(), !original->messages.empty());
         prepared.entry = kept ? original : nullptr;
     } else {
-        prepared.entry = options_.chunks && mutation
-            ? ChunkFeedEntry(original, table_->geometry(), options_.areas, options_.column_ids)
-            : FilterFeedEntry(original, options_.areas, options_.column_ids, options_.no_before, columns);
+        const auto selected = mutation ? PartitionFeedEntry(original, partition_floors_, options_.chunks) : original;
+        if (!selected) prepared.entry.reset();
+        else if (options_.chunks && mutation)
+            prepared.entry = ChunkFeedEntry(selected, table_->geometry(), options_.areas, options_.column_ids);
+        else prepared.entry = FilterFeedEntry(selected, options_.areas, options_.column_ids, options_.no_before, columns);
     }
     prepared.built = true;
     const auto& entry = prepared.entry;
@@ -364,7 +366,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
 }
 bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool filtered) {
     { std::lock_guard lock(mutex_); if (!output_.empty()) return false; }
-    if (!prepared_ || prepared_->original != original || prepared_->schema != schema_) {
+    if (!prepared_ || prepared_->original != original || prepared_->schema != schema_ || prepared_->filtered != filtered) {
         // A different entry gives up this watch's place in the pool queue.
         if (LeaveExcessQueue() && options_.notify) options_.notify();
         prepared_.emplace();
@@ -489,7 +491,8 @@ bool SlotWatch::Work() {
             }
             // The reader keeps only what this watch sends, so its budget
             // counts the frames this watch sends.
-            if (Filtered()) archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks});
+            if (Filtered())
+                archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks}, partition_floors_);
             changed = true;
         }
         if (!pending_) {
@@ -523,8 +526,10 @@ bool SlotWatch::Work() {
     return Deliver(false) || changed;
 }
 bool SlotWatch::Deliver(bool filtered) {
+    // Partitioned slots deliver each change under its own revision.
+    const bool coalesce = options_.chunks && partition_floors_.empty();
     const bool mutation = pending_->kind == FeedEntry::Kind::kChange || pending_->kind == FeedEntry::Kind::kChunks;
-    if (options_.chunks && mutation && !filtered && !projected_) {
+    if (coalesce && mutation && !filtered && !projected_) {
         // Projected once, so a waiting push keeps its built frame and its place in the pool queue.
         auto projected = ChunkFeedEntry(pending_, table_->geometry(), options_.areas, options_.column_ids);
         if (!projected) { cursor_ = pending_->position; pending_.reset(); return true; }
@@ -532,7 +537,7 @@ bool SlotWatch::Deliver(bool filtered) {
         projected_ = true;
     }
     // While earlier output is unsent, chunks pushes merge.
-    if (options_.chunks && pending_->kind == FeedEntry::Kind::kChunks && (Merging() || Lagging())) {
+    if (coalesce && pending_->kind == FeedEntry::Kind::kChunks && (Merging() || Lagging())) {
         std::size_t quota;
         { std::lock_guard lock(mutex_); quota = quota_; }
         if (!merged_ && merge_.Add(pending_, quota)) {

@@ -1,6 +1,6 @@
-# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE
+# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE
 
-You define a table's columns, inspect its schema, and change or remove it.
+You define a table's columns, inspect its schema, check its files, and change or remove it.
 A schema defines the names, types, defaults, and nullability of its columns.
 
 ## Examples
@@ -20,6 +20,7 @@ ALTER TABLE schema_demo DROP CHECK kind_check
 ALTER TABLE schema_demo SET var_max_chunk_bytes = 2097152
 ALTER TABLE schema_demo DROP COLUMN light
 ALTER TABLE schema_demo RENAME TO schema_renamed
+CHECK TABLE schema_renamed
 DROP TABLE schema_renamed
 ```
 
@@ -54,6 +55,8 @@ OK
 OK
 OK
 OK
+chunks = 0
+damaged = []
 OK
 ```
 
@@ -72,32 +75,34 @@ ALTER TABLE table ADD CHUNK COLUMN [IF NOT EXISTS] column type [NULL] [REQUIRED]
 ALTER TABLE table DROP CHUNK COLUMN [IF EXISTS] column
 ALTER TABLE table RENAME CHUNK COLUMN column TO name
 ALTER TABLE table ALTER COLUMN column TYPE type [USING CLAMP | DEFAULT | TRUNCATE]
-ALTER TABLE table ALTER COLUMN column SET DEFAULT value | SET DEFAULT COMMIT_TIME | DROP DEFAULT
-ALTER TABLE table ALTER COLUMN column SET NULL | DROP NULL | SET REQUIRED | DROP REQUIRED
+ALTER TABLE table ALTER COLUMN column (SET DEFAULT value | SET DEFAULT COMMIT_TIME | DROP DEFAULT)
+ALTER TABLE table ALTER COLUMN column (SET NULL | DROP NULL | SET REQUIRED | DROP REQUIRED)
 ALTER TABLE table ADD CHECK [name] (condition)
 ALTER TABLE table DROP CHECK [IF EXISTS] name
 ALTER TABLE table SET option = value
 ALTER TABLE table RENAME TO name
 DROP TABLE [IF EXISTS] table
 RECOVER TABLE table
+CHECK TABLE table [CHUNK cx cy | AREA cx0 cy0 TO cx1 cy1 | AREA AROUND cx cy RADIUS r]
 SWAP TABLES table, table
 SHOW TABLES
 DESCRIBE table
 SHOW STATUS
-ENABLE FEATURE 'name'
+ENABLE FEATURE (name | 'name')
 ```
 
 ## Arguments
 
-- `table`: `[a-z][a-z0-9_]*`, at most 64 bytes; reserved device names are excluded below.
+- CQL table names match `[a-z][a-z0-9_]*` and are at most 64 bytes. See the reserved names below.
 - `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 - `NULL`: the column accepts a missing value, distinct from an absent block.
-- `REQUIRED`: new blocks must provide this column unless it has a default.
+- `REQUIRED` means a newly created block or chunk must supply that domain's column unless it has a default. NULL and REQUIRED are mutually exclusive.
 - `DEFAULT`: the value used for an omitted column in a new block.
 - `DEFAULT COMMIT_TIME`: a `u64` column that is not NULL takes, in Unix milliseconds, the time of each commit that creates the block or changes another of its values; see [Commit time](#commit-time).
 - `CHUNK`: blocks per chunk, default `16 x 16`; a third side selects a three-dimensional table, and geometry is fixed after creation.
 - `LARGE`: chunks per disk file group, default 8 on each active axis; its dimensions must match CHUNK.
 - `CHUNK COLUMNS`: one metadata row per chunk, with an independent column namespace and stable IDs.
+- CREATE TABLE accepts CHUNK, LARGE, CHUNK COLUMNS and WITH in any order, once each, and can also take multiple table-level CHECK clauses. Column attributes NULL, REQUIRED and DEFAULT can appear in any order.
 - `IF NOT EXISTS` and `IF EXISTS`: skip an existing or absent object without comparing its definition; usual rights still apply.
 - `USING CLAMP`: narrow numeric values to the nearest supported value.
 - `USING DEFAULT`: replace values that do not fit with the column's default.
@@ -107,6 +112,7 @@ ENABLE FEATURE 'name'
 - `SET REQUIRED` and `DROP REQUIRED`: whether new blocks must give the column.
 - `RENAME TO`: the table's new name, under the same rules as `table`.
 - `CHECK`: a [condition](../CQL.md#conditions) every present block must not make false; `name` follows the `column` rules.
+- `CHUNK`, `AREA`: the chunks CHECK TABLE checks, every chunk when omitted; a three-dimensional table takes a third coordinate.
 
 | Type | Values |
 | --- | --- |
@@ -129,14 +135,16 @@ CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `
 | `checkpoint_updates`, `checkpoint_wal_bytes` | Updates or WAL bytes that trigger checkpoints. |
 | `wal_group_commit_updates` | Writes per WAL batch. |
 | `checkpoint_compression` | `'none'` or `'zrle'` for new images. |
-| `var_max_chunk_bytes` | Encoded text and bytes per chunk; default 1048576 bytes. |
+| `var_max_chunk_bytes` | Encoded text and bytes across both column domains of a chunk. The default is 1048576 bytes. |
 | `feed_buffer_bytes` | Live feed history and output; default 67108864 bytes. |
 | `slot_max_bytes` | Retained history per durable slot; default 1073741824 bytes. |
-| `follower` | CREATE TABLE only. Takes the primary table's epoch as 32 hex digits and requires REPLICATION and the `feed_slots` table feature. The table takes writes through [APPLY](FEED.md#apply). |
+| `follower` | Standalone CREATE TABLE only. Takes the primary table's nonzero epoch as a quoted string of 32 hex digits and requires REPLICATION and the `feed_slots` table feature. The table takes writes through [APPLY](FEED.md#apply). |
 | `expire_column` | A `u64` block column, as a name or quoted name, holding expiry times in Unix milliseconds for sweeps on primary tables. Use `NULL` or `''` to disable expiry, the default. See [Expiry](#expiry). |
+| `max_disk_bytes` | Bytes the table's files may take before its writes answer `DISK_FULL reason=max_disk_bytes`; unset by default, and `0` removes it. |
 
 On a directory where the feature is disabled, an administrator can run `ENABLE FEATURE 'feed_slots'` before creating a follower.
-Feed and slot limits must be positive.
+The checkpoint thresholds, WAL batch threshold, feed budget and slot budget must be positive integers. WITH rejects duplicate option names.
+DESCRIBE lists `max_disk_bytes` only when the table sets it; see [Server flags](../SERVER_FLAGS.md#disk-space) for when it is checked.
 Unset limits inherit server defaults each time the table opens; explicit table values persist across restarts.
 DESCRIBE reports effective limits; changing another option preserves whether a limit inherits.
 See [Server flags](../SERVER_FLAGS.md#persisted-table-options) for option defaults and ranges.
@@ -145,12 +153,14 @@ See [Server flags](../SERVER_FLAGS.md#persisted-table-options) for option defaul
 
 - CREATE, ALTER, and DROP: `OK`, including authorized conditional no-ops.
 - RECOVER TABLE: `OK` once the table serves again, or is gone because its directory is.
+- CHECK TABLE: `chunks`, the chunks with files it checked, and `damaged`, one entry per damaged chunk with its `chunk` coordinates, the damaged `file` relative to the table directory, and the `code` and `detail` that `chunkdb_verify` reports.
 - SWAP TABLES: `OK` once each name serves the other table.
 - RENAME TO: `OK` once the new name serves the table.
-- SHOW TABLES: accessible table names, fenced tables included.
-- DESCRIBE: schema version, column definitions, geometry, options, table epoch, completed revision, dimensions, and chunk columns; a table with checks adds `checks`, a list of maps with `name` and `expression`; a fenced table adds `fenced` with its reason; a follower table adds `follower: true` to `options`.
-  A column's `default` is `COMMIT_TIME` for DEFAULT COMMIT_TIME, and `options` has `expire_column` only while the table has one.
-- SHOW STATUS: `version`, the `server_version` HELLO reports, `uptime_ms` since the server started, `read_only`, `directory` features, `tables`, `fenced`, and `activation_pending`; each `tables` entry has `name`, `state`, `reason`, `enabled`, `compat`, `ro_compat`, and `incompat`, and each `fenced` entry has `name` and `reason`.
+- SHOW TABLES returns accessible names in ascending order, including fenced tables.
+- DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, in that order. If present, `checks` follows `chunk_columns` and `fenced` follows the other fields. Each check has `name` and `expression`. Each column map has `id`, `name`, `type`, `null`, `required`, and `default`. `default` is null for an omitted default and the string `COMMIT_TIME` for DEFAULT COMMIT_TIME.
+  The options map has `durability_mode`, `checkpoint_updates`, `checkpoint_wal_bytes`, `wal_group_commit_updates`, `checkpoint_compression`, `var_max_chunk_bytes`, `feed_buffer_bytes`, and `slot_max_bytes`, followed by any of `follower` (true), `expire_column` and `max_disk_bytes`.
+- SHOW STATUS returns `version` (HELLO's `server_version`), `uptime_ms`, `read_only`, `directory`, `tables`, `fenced`, and `activation_pending`. The `directory` map contains `enabled`, `compat`, `ro_compat`, and `incompat`. Each `tables` entry has `name`, `state`, `reason`, and those same four feature fields. Each `fenced` entry has `name` and `reason`.
+  With `--archive-dir` or `--archive-command`, SHOW STATUS appends `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name` and seal `revision`).
 
 The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.
 The frontier can include terminal gaps from abandoned reservations and recovery.
@@ -165,12 +175,12 @@ The `chunk_columns` list uses the same column-description maps as `columns`.
 | --- | --- | --- |
 | TABLE_EXISTS | A table already exists. | Use another name, IF NOT EXISTS, [MIGRATE](MIGRATIONS.md), or DROP TABLE. |
 | NO_TABLE | A table is absent or inaccessible. | Check its name and rights. |
-| PERMISSION_DENIED | You lack ADMIN on the table, on both tables for SWAP, or for CREATE and RENAME TO on the new name, a matching prefix, or all tables. | Request access. |
+| PERMISSION_DENIED | You lack ADMIN on the table, on both tables for SWAP, or for CREATE and RENAME TO on the new name, a matching prefix, or all tables; CHECK TABLE also accepts MONITOR. | Request access. |
 | INVALID_ARGUMENT | A name, type, default, conversion, or option is invalid, or RECOVER TABLE names a table that is not fenced. | Correct the reported argument. |
 | INTERNAL | The table is fenced: `table 'name' is fenced: reason; run RECOVER TABLE name`. | Run RECOVER TABLE. |
 | INVALID_ARGUMENT | RECOVER TABLE finds stored options that differ from the server's option flags. | Restart the server without those flags, or with the stored values. |
 | INTERNAL | A migration with an unknown outcome fences every table. | Restart the server; see [Migrations](MIGRATIONS.md#errors). |
-| INVALID_ARGUMENT | You run CREATE, ALTER, DROP, RECOVER TABLE, SWAP TABLES or ENABLE FEATURE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
+| INVALID_ARGUMENT | You run CREATE, ALTER, DROP, RECOVER TABLE, CHECK TABLE, SWAP TABLES or ENABLE FEATURE on a server started with `--read-only`. | Run it on a server started without `--read-only`, or use `chunkdb_verify`. |
 | INVALID_ARGUMENT | SWAP TABLES names one table twice. | Name two tables. |
 | INVALID_ARGUMENT | DROP NULL finds a NULL: `column c cannot drop NULL: block (x, y) holds NULL`. | Set a value in that block, then run DROP NULL again. |
 | INVALID_ARGUMENT | An ALTER COLUMN change leaves the column as it is, or makes it both NULL and REQUIRED. | Drop the other attribute first. |
@@ -182,7 +192,7 @@ The `chunk_columns` list uses the same column-description maps as `columns`.
 | INVALID_ARGUMENT | SWAP TABLES on Windows without the exclusive writer lock. | Open the catalog as a single writer. |
 | INTERNAL | The file system on Linux or macOS refuses an atomic directory exchange. | Run the swap on a file system that supports directory exchange. |
 | INTERNAL | A Windows swap could not finish and both names are fenced. | Run RECOVER TABLE for both names, or restart the writer. |
-| CONFLICT | An active transaction sees a schema change. | Retry from BEGIN. |
+| CONFLICT reason=table_changed | An active transaction sees that its table changed. | Refresh the schema and retry from BEGIN. |
 | INVALID_ARGUMENT `reason=follower` | A write, a column or check change, COMPACT TOMBSTONES, CREATE SLOT, or a migration that alters the follower or creates a slot on it. | Change the primary and apply its data changes through [APPLY](FEED.md#apply). |
 | INVALID_ARGUMENT `reason=epoch_in_use` | CREATE TABLE ... WITH follower names the epoch of a table of this server. | Create the follower on another server. |
 | INVALID_ARGUMENT `reason=feature_disabled feature=feed_slots` | CREATE TABLE ... WITH follower requires the `feed_slots` table feature. | Run `ENABLE FEATURE 'feed_slots'`. |
@@ -217,9 +227,16 @@ A consumer that watches the name again sees another epoch, so it resumes by [lin
 Each slot of either table is then reached by another name, so its next watch without AFTER starts with resync.
 On Windows, a writer restart finishes an interrupted swap recorded on disk before serving either name.
 If a swap fails and fences both names, RECOVER TABLE on either name finishes any pending swap and opens that name. Recover the other name separately or restart the writer.
+If only one name stays fenced after the exchange, run RECOVER TABLE for that name.
+Each ordinary table records the name floor, a version above every chunk version either name gave before; its chunks written before the swap report it as their version, and its later writes get higher versions.
+An IF VERSION write with a version read before the swap is therefore refused with VERSION_MISMATCH, even where a chunk of the other table had the same number; read the chunk again to get the floor, which IF VERSION accepts.
+Follower tables continue to report their primary's revisions.
 
 RENAME TO gives a table a new name in one atomic step; data, epoch, lineage and durable slots stay with the table, and the grants on its name move to the new name; prefix and `*` grants stay as they are.
 A user with grants on both names keeps the higher right; the old name keeps no grants and is free for a new table.
+An ordinary renamed table records the name floor as SWAP TABLES does, above every version a table dropped under the new name gave, and a new ordinary table of the old name starts above the renamed table's versions.
+An IF VERSION write with a version read from an earlier table of the name is refused; read the chunk again first.
+Revisions used as positions keep their stored values after SWAP TABLES, RENAME TO and RESTORE TABLE: SCAN CHUNKS SINCE, feed and slot positions, lineage fork revisions and the catalog revision.
 It waits for running statements and backups on the table and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout stops it only before the rename.
 Open transactions on the table answer CONFLICT, and watches end with INTERNAL `watched table was renamed; watch it again`.
@@ -229,6 +246,8 @@ A crash during RENAME TO leaves the table under one of the two names; the grants
 A failure to make the rename durable fences both names until RECOVER TABLE of each, and the grants may then name both too.
 A failure to open the renamed table fences the new name until RECOVER TABLE; the old name is free and keeps no grants.
 RENAME TO is not taken inside [MIGRATE](MIGRATIONS.md).
+
+SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 
 A failure that leaves a table out of service fences it, while other tables keep serving.
 Statements on that table return INTERNAL with the fenced message and its reason.
@@ -245,7 +264,7 @@ A migration with an unknown outcome fences every table; RECOVER TABLE refuses it
 ## Commit time
 
 A DEFAULT COMMIT_TIME column holds the time of the last commit that created the block or changed another of its values, in Unix milliseconds.
-That time is the commit's `time_ms` in the change feed, and the same for every block of one commit or transaction.
+That time is the commit's `commit_time_ms` in the feed protocol and is shared by every block stamped in that commit.
 A write that gives the column a value different from the stored one keeps that value and stamps other DEFAULT COMMIT_TIME columns it leaves unchanged.
 A write that changes another value and gives this column its stored value, or omits it, stamps it with the commit time.
 A write that leaves a block unchanged leaves its stored time as it is, even when the write commits to [publish a message](BLOCKS.md#publish).
@@ -285,6 +304,17 @@ In `relaxed` mode a crash can lose a deletion whose WAL entry was still batched 
 After a restart the next sweep starts from the first chunk.
 SHOW METRICS reports `chunkdb_expiry_lag_seconds`, `chunkdb_expired_blocks_total` and `chunkdb_expiry_failed_passes_total` per primary table with an `expire_column`; see [Server statements](SERVER.md#notes).
 
+## CHECK TABLE
+
+CHECK TABLE runs the `chunkdb_verify` checks on the image and WAL of each chunk with files, one chunk at a time, while the table serves.
+Statements on other chunks do not wait; a statement on a cached chunk waits while that chunk is checked.
+It checks the files, not memory: changes not yet written to the WAL are checked once they are.
+A WAL tail left by a crash is repaired when the chunk loads and is not damage.
+CANCEL, KILL CONNECTION, a statement timeout or server shutdown stops the check without a result, including during file listing or WAL replay.
+SHOW CONNECTIONS shows the chunks checked as `files_done` of `files_total`.
+A table replaced during the check, by SWAP TABLES or by DROP and CREATE, stops it with INTERNAL.
+To repair damaged chunks, see [Backup and restore](../BACKUP.md#repair-damaged-chunks).
+
 ## Checks
 
 ```text
@@ -312,10 +342,10 @@ ADD COLUMN takes no CHECK: add the column, then ADD CHECK.
 
 ## Limits
 
-A table has at most 1024 columns and 65535 fixed-width value bits per block.
+Each column domain permits at most 1024 columns and 65535 fixed-width value bits per row. A table needs at least one fixed-width block column.
 A table has at most 64 checks; a check's condition has at most 16384 bytes and the limits of a WHERE condition.
 Text and bytes maxima range from 1 through 16777216 bytes.
-The variable-value budget includes 12 bytes of metadata per value.
+The variable-value budget counts 12 bytes plus payload for each stored text or bytes value in either domain. NULL and a nonnullable empty value add nothing to that budget.
 The var_max_chunk_bytes option ranges from 13 through 67108864 bytes.
 After reducing this limit, existing oversized chunks can still shrink.
 There is no configured table-count limit; storage and memory still bound the count.
@@ -334,9 +364,10 @@ A `frozen` table is fenced and has a slot that is not lost: its store failed clo
 Its protected snapshot refuses unhealthy serving state instead of guessing whether activation completed.
 `ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
 
-New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, and `messages`.
+New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, and `slot_partitions`.
 `catalog_revision` keeps the [catalog revision](FEED.md#watch-catalog) across restarts from the next start after it is enabled.
-A directory keeps its recorded bits; only ENABLE FEATURE adds one, and it refuses any other feature while the directory lacks `feature_activation`.
+A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
+Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.

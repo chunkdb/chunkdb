@@ -62,7 +62,7 @@ enum class ServerRight : std::uint8_t;
 struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
-        kBeforeCatalogRefresh, kAfterCatalogMark, kAfterCatalogTablesCaptured };
+        kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -260,6 +260,12 @@ struct ChannelBindings {
     std::vector<std::uint8_t> tls_server_end_point;
 };
 
+class SlotWatchReservation {
+  public:
+    virtual ~SlotWatchReservation() = default;
+    virtual void Publish(std::shared_ptr<SlotWatch> watch) noexcept = 0;
+};
+
 struct SessionState {
     // Transport schedules delayed authentication replies without sleeping.
     std::chrono::steady_clock::time_point reply_not_before{};
@@ -279,7 +285,8 @@ struct SessionState {
     std::shared_ptr<CatalogSubscription> catalog_watch;
     // A WATCH of any kind is open.
     [[nodiscard]] bool Watching() const noexcept { return watch || slot_watch || catalog_watch; }
-    std::function<bool(std::shared_ptr<SlotWatch>)> register_slot_watch;
+    std::function<bool()> reserve_watch{};
+    std::function<std::unique_ptr<SlotWatchReservation>()> reserve_slot_watch{};
     FeedOptions watch_options;
     // Server shutdown interrupts backup work, independent of client lifetime.
     std::stop_token backup_cancelled;
@@ -548,6 +555,10 @@ class CommandEngine {
     // a later one on another table is refused, and a table altered or
     // dropped since ends the transaction (TransactionConflictError).
     [[nodiscard]] Table::Lease TxnLease(SessionState& session, const std::string& table);
+    // TxnLease inside a transaction, which COMMIT checks; otherwise
+    // AcquireNamedTable for a data write, refused with DISK_FULL while
+    // TableCatalog::RequireDiskRoom refuses the table.
+    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
     // Adds chunks to the transaction's read set, or throws past its limit
     // leaving it as it was.
     void TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const;

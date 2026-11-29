@@ -41,6 +41,7 @@ data_dir/
   chunkdb.groups.journal/             commit group journal generations, not created by this build
   chunkdb.swap.pending                interrupted guarded swap decision, when present
   tables/.chunkdb.swap.<16 hex>/      parked table during a guarded swap
+  .chunkdb.archive/                    WAL archive files waiting to be shipped, and the chain file
   tables/<name>/
     table.manifest                    identity, geometry, options, schema history
     chunkdb.version                   reserved revision ceiling
@@ -59,6 +60,7 @@ data_dir/
     L_<lx>_<ly>/chunkdb.index          checked coordinate decisions, when listed
     indexes/<id>/manifest             secondary index manifest (internal format)
     indexes/<id>/run-<generation>     secondary index run
+    .chunkdb.quarantine/               chunk files chunkdb_admin quarantine set aside
 ```
 
 Unless prefixed with `data_dir/`, paths below are relative to a table directory.
@@ -71,6 +73,7 @@ Entries in `tables/` with invalid names are ignored; a table directory with a va
 
 Creation prepares a complete table under `.chunkdb.staging/`, publishes it by a rename that cannot replace an existing table, then syncs both parents.
 RESTORE TABLE builds its table the same way: it copies the backed-up table under `.chunkdb.staging/`, rebinds it to a new epoch and syncs it before that rename.
+`chunkdb_restore --table` does the same offline; with `--area` it first removes from the copy the images, WALs and coordinate-index records of chunks outside the area, rewriting each changed log and the inventory with synced atomic replacement.
 SWAP TABLES syncs both tables' WALs, closes them, and marks their slots to resync.
 Linux and macOS exchange the directories atomically and sync `tables/`. Windows uses the [swap guard](#swap-guard).
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
@@ -79,6 +82,7 @@ The rename commits the drop; deletion can finish at startup.
 Writer startup recovers decided migrations and then a pending swap before interrupted-table cleanup and table opening.
 RECOVER TABLE finishes a pending swap that names the table, removes that table's interrupted entries in `.chunkdb.staging/` and `.chunkdb.dropped/`, then opens `tables/<name>/` when it exists.
 It never completes a decided migration; a pending decision fences the catalog until writer startup.
+A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
 
 Chunks load lazily; opening the catalog does not load every chunk.
@@ -101,7 +105,7 @@ All identities are nonzero, and the two table identities differ.
 Publication syncs the temporary file, moves it to the pending name without replacement, and syncs the data directory.
 Windows moves the first table to `tables/.chunkdb.swap.<suffix>/`, the second to the first name, and the parked table to the second name. Each move refuses an existing destination.
 After syncing `tables/`, it removes the guard and syncs the data directory again.
-Writer recovery validates the directory identity and both table manifests, determines the next move from the identities found at the three paths, and finishes the remaining steps.
+Writer recovery validates the directory identity and both table manifests, determines the next move from the identities found at the three paths, writes a fresh copy of the guard, and finishes the remaining steps.
 The parked table is part of the catalog's owner scope and epoch checks before recovery.
 If the guard is absent on exclusive writer startup, recovery syncs the data directory before a later operation can reuse either name.
 An invalid record or layout refuses writer startup and leaves the record in place.
@@ -118,11 +122,12 @@ Directory and table incompat bit 6 (`0x40`), named `commit_groups`, owns checked
 It also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`; a missing claimed owner is damage.
 Directory incompat bit 7 (`0x80`), named `catalog_revision`, owns `chunkdb.catalog`; a build without it would change the catalog without recording a revision, so it must refuse the directory.
 Directory and table incompat bit 9 (`0x200`), named `messages`, owns MESSAGE WAL TLVs.
+Directory and table incompat bit 8 (`0x100`), named `slot_partitions`, owns the partition format of `chunkdb.slots`.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
 
 Data-directory incompat bit 1 (`0x2`) enables named migrations.
 New directories enable every registered baseline feature before serving requests.
-A directory keeps its masks until an explicit `ENABLE FEATURE`; slot creation and migrations never enable missing bits.
+A directory adds bits through explicit `ENABLE FEATURE` or by starting a writer with WAL archiving enabled; slot creation and migrations never enable missing bits.
 An image's or WAL header's features must be a subset of its table manifest's features.
 Unknown option, image-section, WAL-TLV, or WAL-record types may be skipped only when an enclosing feature set has an unknown bit.
 WAL parsing also considers the manifest’s features.
@@ -143,8 +148,11 @@ A `compat` extension can be discarded by a writer that does not understand it.
 | 5 | CRC32 of all preceding bytes (`u32`) |
 
 Options are consecutive `type:u16, length:u16, value:length` entries filling the declared area.
-Type 1 is `version_floor:u64`, the lower bound for a newly initialized table clock.
-DROP raises it to at least the dropped table’s reserved ceiling, preventing token reuse after recreation.
+Type 1 is `version_floor:u64`, the lower bound for ordinary table clocks: a new clock starts at or above it, and an existing clock below it is raised to it and synced before its first token.
+DROP TABLE raises it to at least the dropped table’s reserved ceiling sampled after draining writers, ALTER TABLE ... RENAME TO to at least the renamed table’s ceiling and SWAP TABLES to at least both tables’ ceilings.
+The floor is synced before the name changes so an ordinary table that takes a name never reissues a token of a table that held it.
+RENAME and SWAP wait for an in-flight clock extension and include the ceiling that reopening would read from its record.
+An exhausted directory floor can still be persisted as an ordinary table's clock ceiling, so the table remains readable and writes that require new local revisions fail with clock exhaustion.
 Missing floor is zero; new clocks start at least at 1, and duplicate floor entries or a wrong length are invalid.
 Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_groups` is set.
 It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
@@ -217,24 +225,34 @@ Options use the same TLV layout as the root manifest:
 | 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
 | 14 | follower base revision `u64`, including zero | absent |
 | 13 | `expire_column`: block column ID `u32`, nonzero, of an unsigned 64-bit column | absent: no expiry |
+| 15 | name floor `u64`, positive | absent |
+| 12 | table file byte limit `u64`, positive | absent (no limit) |
 
 Catalog tables repeat their directory's exact scope and require its admitted directory context when opened.
 A standalone table uses role 1 with its own `store_id` as the scope's directory identity; opening an isolated catalog table does not infer standalone ownership.
-Scope is separate from mutable options and survives schema, option and lineage replacements.
+Scope is separate from mutable options and survives schema, option, lineage and name-floor replacements.
 
-Each known option appears at most once; absent options take defaults, and incorrect lengths or values are invalid. Types 8 and 9 are written only for explicit table overrides; leaving them absent preserves inheritance across restart and unrelated option changes. Type 7 is not a known option.
+Each known option appears at most once; absent options take defaults, and incorrect lengths or values are invalid.
+Types 8 and 9 are written only for explicit table overrides; leaving them absent preserves inheritance across restart and unrelated option changes.
+Type 7 is not a known option.
 Type 13 is written only while the table has an `expire_column`; a manifest whose type 13 names no unsigned 64-bit block column, or one a pending narrowing changes, is refused, and so is any change that would write one.
+Type 12 is written only while the table sets a limit; a build without it refuses to open such a table until `ALTER TABLE ... SET max_disk_bytes = 0` removes it.
 
+Type 15 is the name floor: SWAP TABLES, ALTER TABLE ... RENAME TO and RESTORE TABLE write the directory version floor there for an ordinary table, synced before the name changes, when it is higher than the table's name floor.
+A written chunk whose stored revision is below it reports the name floor as its version to clients and to IF VERSION; its stored revision keeps its value, and the table's clock opens strictly above the name floor.
+A build that does not know type 15 refuses the manifest.
+SWAP TABLES, ALTER TABLE ... RENAME TO and online RESTORE TABLE refuse an effective name floor that leaves too little space for a reservation above it before publishing an ordinary table under the new name.
 Types 10 and 11 belong to incompatibility feature `table_lineage` (`0x4`) and must appear together.
 The parent epoch differs from the table's current epoch; the fork revision preserves its exact unsigned value.
 New tables omit both fields.
-Schema and option replacements preserve lineage, the follower marker and unknown compatible option entries.
-Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields.
+Schema and option replacements preserve lineage, the follower marker, the name floor and unknown compatible option entries.
+Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields, and the restored table opens at least at the directory version floor and above its name floor.
 Committed image and WAL revisions retain their numeric values; reserved tokens belonging to the parent epoch do not set the restored frontier.
 
 Type 14 marks a follower table, which changes only through APPLY; its store id is the primary's epoch.
 A build that does not know type 14 refuses to open the table.
 At a start the follower's completed revision is the higher of the base revision and the highest revision its coordinate index recovers; its version clock starts above it, below the persisted ceiling when that is higher.
+A follower reports the primary's versions and opens its clock independently of the directory version floor and the table name floor.
 
 ### Feature activation decision
 
@@ -469,7 +487,8 @@ Persisted revisions survive eviction and restart; a missing chunk artifact gets 
 The store clock reserves ranges of 65536 tokens durably before issuing tokens and advances past any recovered revision at or above its ceiling.
 When half a range is left below the ceiling, a separate thread writes the next ceiling with the same syncs; writers below the ceiling do not wait for it, and no token of the new range is issued before its write completes.
 A writer that reaches the ceiling waits until a durable range has a token it can use.
-If an extension fails, a writer at the ceiling tries the synced write itself and rejects its mutation before changing data if that write fails.
+If an extension stops before publishing a durable ceiling, a writer at the ceiling can write a fresh record while the store is still writable.
+A failed sync of the live directory leaves the old in-memory ceiling in force and fences the table until recovery.
 A crash during an extension leaves the previous or the new ceiling, both above every issued token, so a restart skips at most one and a half ranges.
 When no further range fits below 2^64, every later write is refused with `chunk version clock exhausted` and the clock never wraps.
 
@@ -620,19 +639,32 @@ The replication stream adds no on-disk records or flags, and slot archives conta
 
 1. `CKSL`, format tag `4:u16`, dimensions `u8`, header flags `u8`, table epoch (16 bytes).
 2. Durable watermark `u64`, slot count `u32` (at most 1024).
-3. Per slot: name length `u8`, slot flags `u8`, projection count `u16`, written revision `u64`, name bytes, then the parts its flags select: areas, each as its coordinates (`i64` each), preceded by their count `u8` (1 to 64) when header flag `0x2` is set, projection IDs (`u32` each), and owner length `u8` with owner bytes.
+3. Per slot, in order:
+   - Name length `u8` (1 to 63), slot flags `u8`, projection count `u16` (0 to 1024), written revision `u64`, and name bytes.
+   - If the slot's area flag is set, area count `u8` (1 to 64) when header flag `0x2` is set, followed by the areas (one area when the count is omitted), with each coordinate an `i64`.
+   - Projection IDs (`u32` each), using the count in the slot prefix.
+   - If the slot's owner flag is set, owner length `u8` (1 to 63) and owner bytes.
+   - If header flag `0x4` is set, partition count `u16` (1 to 256), followed for counts of 2 or more by each partition's position `u64` and flags `u8`, in partition number order.
 4. CRC32 over all preceding bytes.
 
-Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10` CHUNKS, `0x20` lost by a dropped projected column, `0x40` owner, and `0x80` resync, set by a restore or SWAP TABLES and never with `0x1`; the projection count is nonzero exactly with `0x4`.
+Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10` CHUNKS, `0x20` lost by a dropped projected column, `0x40` owner, and `0x80` resync, set by a restore, SWAP TABLES, or quarantine and never with `0x1`; the projection count is nonzero exactly with `0x4`.
 Header flag `0x1` is the filter format; it permits the filter flags `0x2` through `0x20`, requires `slot_filters`, and stays set once written.
-Header flag `0x2` gives each slot's count of areas and requires `0x1`; a writer sets it only when a slot has several areas, so without it the area flag means one area.
+Header flag `0x2` requires `0x1`; a writer sets it only when a slot has several areas.
+Header flag `0x4` is the partition format; it requires `slot_partitions` and stays set once written.
+With both flags set, the area count stays with the area section and the partition section still follows the owner at the end of every slot.
+A partition count of 1 stores no positions in the partition section; partition flag `0x1` is resync and the other bits are zero.
+CREATE SLOT refuses, with OUT_OF_RANGE, a slot that would take the file past 1024 slots or 1 MiB.
+Slot creation counts 64 bytes of owner space for every ownerless record, including the new one. The reservation covers the owner length byte and a 63-byte user name and occupies no bytes in the file until binding.
+A first authenticated attach to an older file returns OUT_OF_RANGE if its owner would exceed 1 MiB. The slot remains unowned.
+A partitioned slot's written revision is the lowest partition position and its resync flag is set exactly when a partition's is; every position is at or below the watermark.
+Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.
 The owner flag needs no header flag or feature bit.
 The dimensions byte is 2 or 3 and must match the owning table.
 Each area stores the first active signed coordinates followed by the last active coordinates (x, y and, in a three-dimensional table, z); endpoints must be ordered, and a slot's areas are distinct and ordered by their first and then their last coordinates, x before y before z.
-Other format tags are refused; a writer writes only tag 4.
+Readers refuse other format tags and any header flags they do not recognize. Writers use tag 4.
 
 Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`; every written revision is at or below the watermark, and epoch matches the table StoreId.
-Owners are user names with the same rule; a slot without an owner records the user of its first granted attach without ADMIN on `*`.
+Owners are user names with the same rule. A slot without an owner records the user of its first authenticated attachment before the watch starts.
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
 Checkpoint archives use `.chunkdb.feed/C_<cx>_<cy>.<first>.chk` for the hard-linked old base image, when one existed, and `C_<cx>_<cy>.<first>-<last>.wal` for a closed WAL range.
@@ -648,6 +680,44 @@ Retention preserves segments needed by persisted active-slot positions and pinne
 Active readers keep live rollover archival even if the last slot is dropped.
 
 Live-history readers capture completed byte boundaries and read only the prefix at or below the persisted frontier; a shortened accepted prefix is damage.
+
+## WAL archive
+
+With `--archive-dir` or `--archive-command`, `data_dir/.chunkdb.archive/` holds the files waiting to be shipped, the chain file and the last published catalog snapshot; see the [design](design/WAL_ARCHIVE.md).
+Each pass hard-links every sealed segment of `.chunkdb.feed/` and its `.base` descriptor into `table.<epoch hex32>/` and syncs it before slot retention may remove the `.chunkdb.feed/` names.
+A changed table manifest is staged there as `table.<schema version>.<SHA-256>.manifest`; a changed users file and migrations ledger are staged in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits.
+Archive files keep the same relative names and are written once: `--archive-dir` copies to `.<name>.copy`, syncs it, renames it without replacing and syncs the directory.
+An existing file counts as shipped after a byte-for-byte comparison and a sync of the file and its directory.
+
+After shipping a pass's files, the pass writes its seal record `directory.<id>/seal.<capture Unix ms, 20 digits>` to staging with file and directory sync, ships it, atomically replaces `chain`, and then removes the staged record and the staged files it lists.
+A writer start with archiving first ships a staged record again, points `chain` at it and removes it; a writer start without archiving removes `.chunkdb.archive/` before tables open.
+Offline quarantine durably removes `.chunkdb.archive/` before removing live chunk files.
+A start also removes staged entries it does not recognize and names starting with `.` or containing `.tmp.`.
+
+A seal record:
+
+1. `CKAS`, format `3:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
+2. Users file name and ledger file name, each length `u8` and name, empty when absent; table count `u32`.
+3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`.
+4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`.
+5. CRC32 over all preceding bytes.
+
+A table name and a known epoch each appear at most once; after a failed rename, a second fenced name for the same epoch carries no epoch, position or file list.
+Metadata names use their exact writer spelling and bind to the file bytes by SHA-256; a table inventory accepts only canonical WAL segment names, base descriptor names and content-named table manifests.
+The fence reason is present only for fenced tables and may not contain NUL, CR or LF; an unknown epoch is all zero and is allowed only for a fenced name with no manifest or files.
+A missing manifest has schema version zero and no position; a sealed table always has a position, while an unsealed, busy or fenced table may carry its last published position and the manifest for that position.
+A sealed table's revision S means every frame at or below it is in a segment listed by this record or an earlier one of its chain; retention can also re-list an older segment in a later record, and the time bound was issued before S was sampled.
+A follower's time bound is zero because its WAL frames carry commit times from the primary.
+`chain` is exactly 36 bytes: `CKAC`, format `1:u16`, zero `u16`, data-directory id, the last published record's capture time `u64` (nonzero), CRC32 over the first 32 bytes.
+`session` binds the chain ID (16 bytes) to the ASCII `destination.<SHA-256>` name of the canonical destination path or exact shell command with its mode, followed by the number of destination parent directory syncs as `u32` and a CRC32 over the preceding bytes.
+`retention` is a local CKBP version 1 record whose paths name seals and segments or descriptors awaiting removal in the bound destination, with no tables and zero lengths and checksums.
+Directory incompatibility bit `0x800` (`wal_archive`) is enabled by starting with archiving and remains set when the current chain ends.
+`last` is a local seal record with the file lists and detached entries omitted; startup uses it to carry forward published manifests and positions even with a command destination.
+
+Retention takes k, the newest record captured before now minus `--archive-retention-ms`, and considers older records oldest first.
+If an older segment still needs protection for an unavailable table or an epoch present only in the newest catalog, the new record re-lists its segment and descriptor before the older record can be pruned.
+For a table sealed both at k and now, an older record containing a segment above k's seal point still holds the pruning boundary.
+Retention durably removes pruned records before removing segments and descriptors listed by no kept record; manifests, users and ledger files stay.
 
 ## Users
 
@@ -688,6 +758,7 @@ Names are unique identifiers matching `[a-z_][a-z0-9_]*`, 1–63 bytes; users ar
 Times are positive and fit a signed protocol integer; record order is append order regardless of clock changes.
 Statements are nonempty UTF-8, at most 65536 bytes, without CR/LF/NUL; completed-ledger decoding validates bytes without reparsing them as current CQL.
 MIGRATE preserves keyword case and interior whitespace after trimming its separator and trailing spaces/tabs, and requires one supported schema statement without parameter frames, or 2 to 64 of them separated by `;`, which are one migration and one record.
+SHOW MIGRATIONS derives the ordered step text from the recorded statement and reports `outcome` as `applied` for each completed record. A skipped retry does not write a record or update the original one.
 
 `data_dir/chunkdb.migration.pending` is the durable redo decision, at most 64 MiB:
 
@@ -727,10 +798,17 @@ Malformed, foreign, or inconsistent journal state refuses opening without partia
 
 Completed copies use the same metadata/image/WAL formats and add `chunkdb.backup`:
 
-1. `CKBP`, version `1:u16`, reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`.
+1. `CKBP`, version `u16` (1 for the base format, 2 with skipped chunks, 3 with an archive anchor), reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`.
 2. Each table: name length `u32` and name, epoch (16 bytes), completed revision cut `u64`.
 3. File count `u32`; each file: relative-path length `u32` and path, length `u64`, CRC32 `u32`.
-4. CRC32 over all preceding bytes.
+4. Versions 2 and 3: skipped-chunk count `u32` (positive in version 2); each chunk: table-name length `u32` and name, dimensions `u8` (2 or 3), each active coordinate `i64`, and the `chunkdb_verify` code as length `u32` and text.
+5. Version 3 only: nonzero archive chain ID (16 bytes) and nonzero anchor seal capture time `u64`.
+6. CRC32 over all preceding bytes.
+
+BACKUP TO ... SKIP DAMAGED leaves out a chunk whose pinned image or WAL fails the `chunkdb_verify` checks: the inventory lists neither file, and the record names the chunk once.
+A table, coordinates and dimension count must be valid and unique; the coordinate index keeps its records for the chunk.
+A backup without skipped chunks or an archive anchor keeps version 1.
+Readers refuse versions they do not support.
 
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
 
@@ -774,6 +852,23 @@ The file is the concatenation of the nonempty [BACKUP STREAM bulk payloads](PROT
 4. Trailer `CKBE` and a CRC32 `u32` over the header and all table and file descriptors in stream order. File contents have their own CRC32 and are omitted from the trailer digest. EOF follows the trailer.
 
 The table cuts and inventory use the same rules and 1 GiB equivalent marker limit as a directory backup. This includes the canonical INACTIVE `chunkdb.groups.owner` when the source manifest claims it. Restore validates the checksums, trailer, EOF, exact inventory and storage against the cuts before publishing the new catalog.
+
+## Quarantined chunks
+
+`chunkdb_admin quarantine` sets a damaged chunk's files aside offline, under the writer lock.
+Each run makes an entry `.chunkdb.quarantine/<chunk stem>.<Unix ms>.<nonce hex8>/` in the table directory, such as `C_3_-1.1795529706868.1a2b3c4d`.
+It hard-links the chunk's WAL and image there under their own names, syncs them and the entry, then publishes `quarantine.record` by synced atomic replacement:
+
+1. `CKQR`, format `1:u16`, dimensions `u8`, zero `u8`, table identity (16 bytes).
+2. Each active chunk coordinate `i64`, quarantine Unix milliseconds `u64`, file count `u32` (1 or 2).
+3. Each file: name length `u32` and the chunk's `.chk` or `.wal` name, length `u64`, CRC32 `u32`.
+4. CRC32 over all preceding bytes.
+
+It then marks every healthy slot and all of its partitions to resync and removes the live WAL before the live image, syncing the large-chunk directory after each.
+A rerun removes this chunk's entries without a record and matches each remaining live file to a recorded name, length and CRC32.
+It verifies every saved file against the record before removing any remaining live files or reporting the chunk as already quarantined.
+It refuses a chunk whose deletion boundary sits in a log the inventory does not list, since recovery needs the chunk's files to admit it.
+Writers, backups and restores ignore `.chunkdb.quarantine/`; `chunkdb_verify` reports each entry as information, and as a warning a malformed record, an entry without a record, or a live file its record holds.
 
 ## Checkpoint and verification boundaries
 

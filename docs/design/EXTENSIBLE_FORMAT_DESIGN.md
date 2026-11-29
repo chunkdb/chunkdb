@@ -21,7 +21,7 @@ Existing fields retain their meaning throughout the compatible release line.
 
 ## Current identities
 
-The directory manifest is CKDM version 1 and the table manifest is CKMF version 4.
+The directory manifest is CKDM version 2 and the table manifest is CKMF version 5.
 Table incompat bit 0 enables slots, writer metadata and collection frames.
 Directory incompat bit 1 enables named migrations and their redo journal.
 Internal record versions do not identify earlier product releases.

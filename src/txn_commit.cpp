@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "statement_control.hpp"
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
@@ -275,7 +277,7 @@ BlockReadMetadata ChunkStore::GetBlockWithVersionAt(
     const auto index = geometry_.LocalBlockIndex(local_x, local_y);
     BlockReadMetadata result;
     const auto capture = [&](const auto& chunk) {
-        result.version = chunk.written ? std::optional<std::uint64_t>(chunk.version) : std::nullopt;
+        result.version = chunk.written ? std::optional<std::uint64_t>(ReportedVersion(chunk.version)) : std::nullopt;
         result.values = BlockPresent(chunk.presence_bitmap, index) ?
             std::optional(DecodeBlockColumns(geometry_.layout(), chunk.payload, chunk.vars, index)) : std::nullopt;
     };
@@ -352,16 +354,32 @@ void ChunkStore::AppendTxnFrameLocked(
         out.open(wal_path, std::ios::binary | std::ios::app);
     }
     if (!out.is_open()) {
-        throw BuildWalOpenError(wal_path, errno);
+        throw BuildWalOpenError(wal_path, out.error());
+    }
+    // A full file system: half of the frame reaches the file, then the write
+    // fails with ENOSPC.
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_APPEND_ENOSPC_ONCE")) {
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size() / 2U));
+        out.flush();
+        throw std::system_error(ENOSPC, std::generic_category(),
+            "injected ENOSPC while appending a transaction frame to WAL " + wal_path.string());
     }
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     out.flush();
     if (!out.good()) {
-        throw std::runtime_error("failed to append a transaction frame to WAL " + wal_path.string());
+        throw std::system_error(out.error(), std::generic_category(),
+            "failed to append a transaction frame to WAL " + wal_path.string());
     }
     out.close();
-    if (out.fail()) {
-        throw std::runtime_error("failed to close WAL " + wal_path.string() + " after a transaction frame");
+    int close_error = out.error();
+    if constexpr (kFailpointsCompiled) {
+        if (close_error == 0 && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_APPEND_CLOSE_ENOSPC_ONCE")) {
+            close_error = ENOSPC;
+        }
+    }
+    if (close_error != 0) {
+        throw std::system_error(close_error, std::generic_category(),
+            "failed to close WAL " + wal_path.string() + " after a transaction frame");
     }
     SyncFilePath(wal_path);
     if (new_wal) {
@@ -402,6 +420,7 @@ bool ChunkStore::ApplyReplicatedProgress(std::uint64_t revision) {
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     RequireFeature(features_, *FindFeature("feed_slots"));
     if (revision < version_clock_.load(std::memory_order_acquire)) return false;
+    ThrowIfDurabilityPoisoned();
     ReserveReplicatedRevision(revision);
     version_clock_.store(revision + 1U, std::memory_order_seq_cst);
     return true;
@@ -667,6 +686,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         if (changes.empty()) throw std::logic_error("a transaction's message has no written chunk");
     }
 
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     if (replicated != nullptr) ReserveReplicatedRevision(replicated->revision);
 
     // Each WAL's size becomes a durable boundary the transaction can go back
@@ -762,7 +782,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         AtomicWrite(intent_path, rollback_record, /*fsync_file=*/true, /*fsync_directory=*/true, &intent_visible);
     } catch (...) {
         bool cleaned = true;
-        if (intent_visible) {
+        if (intent_visible && !durability_poisoned_.load(std::memory_order_acquire)) {
             // Published but not synced: no WAL changed yet, so the intent
             // just has to go, durably, before any of them takes a write.
             try {
@@ -831,22 +851,14 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             if (!replaced) {
                 throw;
             }
-            // The commit form is visible: never go back from here. Complete
-            // the directory sync it is missing.
+            // The visible commit form may survive a crash. Keep it for
+            // recovery without confirming it with a second directory sync.
+            ScopedDurabilitySync::Fail();
+            commit_durable = false;
             try {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE")) {
-                    throw std::runtime_error("injected transaction commit-intent completion sync failure");
-                }
-                SyncDirectoryPath(intent_dir);
-            } catch (...) {
-                // Nothing here may throw into the rollback below: the commit
-                // form is visible.
-                commit_durable = false;
-                try {
-                    commit_sync_error = CurrentExceptionMessage();
-                } catch (...) {
-                    commit_sync_error.clear();
-                }
+                commit_sync_error = CurrentExceptionMessage();
+            } catch (const std::bad_alloc&) {
+                commit_sync_error.clear();
             }
         }
     } catch (...) {
@@ -854,6 +866,14 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         // Nothing is committed: the WALs go back to their boundaries, then
         // the intent goes. While the intent stays, the next start truncates
         // every WAL it lists, so none of them may take another write.
+        if (durability_poisoned_.load(std::memory_order_acquire)) {
+            // The durable rollback intent still owns these boundaries.
+            // Keep the generation open and let recovery neutralize the WALs.
+            for (const auto& change : changes) change.target->chunk->wal_repair_failed = true;
+            throw std::runtime_error(
+                "the transaction was not applied: " + error +
+                "; the store is fail-closed until RECOVER TABLE or a restart");
+        }
         std::string repair_error;
         for (auto& change : changes) {
             if (!change.append_started) {

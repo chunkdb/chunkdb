@@ -44,6 +44,7 @@
 #include "backup.hpp"
 #include "catalog_feed.hpp"
 #include "crypto.hpp"
+#include "chunk_check.hpp"
 #include "slot_watch.hpp"
 #include "feed_protocol.hpp"
 #include "feed_slot_records.hpp"
@@ -668,7 +669,8 @@ struct FileUsage {
     const auto expire_column = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
         [&](const Column& column) { return column.id == info.options.expire_column; });
     const bool expires = info.options.expire_column != 0U && expire_column != info.schema.columns.end();
-    Protocol::AppendMapHeader(reply, 8U + (follower ? 1U : 0U) + (expires ? 1U : 0U));
+    Protocol::AppendMapHeader(reply, 8U + (follower ? 1U : 0U) + (expires ? 1U : 0U) +
+        (info.options.max_disk_bytes ? 1U : 0U));
     key("durability_mode");
     Protocol::AppendBulk(reply, DurabilityModeName(info.options.durability_mode));
     key("checkpoint_updates");
@@ -692,6 +694,10 @@ struct FileUsage {
     if (expires) {
         key("expire_column");
         Protocol::AppendBulk(reply, expire_column->name);
+    }
+    if (info.options.max_disk_bytes) {
+        key("max_disk_bytes");
+        Protocol::AppendInteger(reply, static_cast<std::uint64_t>(*info.options.max_disk_bytes));
     }
     key("epoch");
     Protocol::AppendBulk(reply, StoreIdHex(store != nullptr ? store->store_id() : info.store_id));
@@ -1077,7 +1083,8 @@ void RequireLocalWrites(const ChunkStore& store, std::string_view table, std::st
 
 // APPLY $1 into the follower whose epoch the push names.
 [[nodiscard]] std::string ApplyPush(
-    const std::function<std::shared_ptr<Table>(const StoreId&)>& find, const std::optional<std::string>& frame) {
+    const TableCatalog& catalog, const std::function<std::shared_ptr<Table>(const StoreId&)>& find,
+    const std::optional<std::string>& frame) {
     if (!frame.has_value()) throw std::invalid_argument("the push cannot be NULL");
     const auto value = DecodeReplicationValue(*frame);
     const auto header = ReadReplicationPushHeader(value);
@@ -1091,8 +1098,9 @@ void RequireLocalWrites(const ChunkStore& store, std::string_view table, std::st
     const Geometry& geometry = store.geometry();
     const auto push = ReadReplicationPush(value, geometry.dims(), name);
     const auto apply = store.LockReplicationApply();
-    if (push.kind == ReplicationPushKind::kProgress) return ApplyReply(store.ApplyReplicatedProgress(push.revision));
     if (const auto completed = store.CompletedRevision(); completed && push.revision <= *completed) return ApplyReply(false);
+    catalog.RequireDiskRoom(table.get());
+    if (push.kind == ReplicationPushKind::kProgress) return ApplyReply(store.ApplyReplicatedProgress(push.revision));
     const auto& schema = geometry.layout().schema();
     if (push.schema_version != schema.version) return ApplySchemaMismatch(schema.version, push.schema_version, name);
     const auto coordinates = [](const ChunkCoord& coord) {
@@ -1238,6 +1246,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::RecoverTable& recover) { table_change(recover, "RECOVER TABLE", "recover_table"); },
             [&](const cql::CompactTombstones& compact) { table_change(compact, "COMPACT TOMBSTONES", "compact_tombstones"); },
             [&](const cql::ShowTableStats& stats) { info.verb = "SHOW TABLE STATS"; info.table = stats.table; },
+            [&](const cql::CheckTable& check) { info.verb = "CHECK TABLE"; info.table = check.table; },
             [&](const cql::ShowTables&) { info.verb = "SHOW TABLES"; },
             [&](const cql::Describe& describe) { info.verb = "DESCRIBE"; info.table = describe.table; },
             [&](const cql::FlushWal&) { info.verb = "FLUSH WAL"; },
@@ -1369,16 +1378,19 @@ bool HasColumn(const TableSchema& schema, std::string_view name) {
 // table it names, or MANAGES USERS for GRANT and REVOKE. Only a caller with
 // that right sees the record or learns whether its name skips or conflicts.
 // A recorded statement that no longer parses needs ADMIN on `*`.
-bool MayReplayMigration(bool require_auth, const User* user, const MigrationRecord& record) {
-    if (!require_auth) return true;
-    if (user == nullptr) return false;
+bool MayReplayMigration(bool require_auth, const User* user, const MigrationRecord& record,
+                        std::vector<std::string>* step_texts = nullptr) {
+    if (!require_auth && step_texts == nullptr) return true;
+    if (require_auth && user == nullptr) return false;
     std::vector<cql::Statement> steps;
     try {
-        steps = cql::ParseMigrationSteps(record.statement);
+        steps = cql::ParseMigrationSteps(record.statement, step_texts);
     } catch (const cql::ParseError&) {
+        if (!require_auth) return true;
         const auto right = RightOn(*user, std::string(kEveryTable));
         return right.has_value() && *right >= Right::kAdmin;
     }
+    if (!require_auth) return true;
     // A migration of several steps is within the rights of every step.
     return std::all_of(steps.begin(), steps.end(), [&](const cql::Statement& statement) {
         if (std::holds_alternative<cql::GrantRight>(statement)) return user->manages_users;
@@ -1955,6 +1967,8 @@ std::string CommandEngine::ExecuteStatement(
                             },
                             [&](const cql::CreateSlot& slot) {
                                 RequireRight(session, slot.table, Right::kAdmin);
+                                // Migration slot requests have no partition count.
+                                if (slot.partitions) throw std::invalid_argument("MIGRATE does not take PARTITIONS; create a partitioned slot outside a migration");
                                 step.kind = MigrationRequest::Kind::kCreateSlot; step.table = slot.table; step.slot = slot.name; step.if_not_exists = slot.if_not_exists;
                                 step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks};
                                 step.slot_columns = slot.columns;
@@ -1976,33 +1990,48 @@ std::string CommandEngine::ExecuteStatement(
                         if (!MayReplayMigration(require_auth, user.get(), record))
                             throw PermissionDeniedError("migration name '" + record.name + "' is recorded for a change outside your rights");
                     };
+                    catalog_->RequireDiskRoom();
                     return Protocol::SimpleString(catalog_->Migrate(request, config_.users.get()) ? "applied" : "skipped");
                 },
                 [&](const cql::ShowMigrations&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    const User* user = CurrentUser(session);
-                    // Without MANAGES USERS or an ADMIN grant no record is within the
-                    // caller's rights: the ledger is not read.
-                    if (config_.require_auth && (user == nullptr || (!user->manages_users && !HasAnyGrant(*user, Right::kAdmin)))) {
-                        std::string empty;
-                        Protocol::AppendArrayHeader(empty, 0U);
-                        return empty;
+                    auto ledger = catalog_->Migrations([&] {
+                        const User* user = CurrentUser(session);
+                        // Without MANAGES USERS or ADMIN there is no visible record.
+                        return !config_.require_auth ||
+                            (user != nullptr && (user->manages_users || HasAnyGrant(*user, Right::kAdmin)));
+                    });
+                    const User* user = session.user_rights.get();
+                    struct VisibleMigration {
+                        MigrationRecord record;
+                        std::vector<std::string> steps{};
+                    };
+                    std::vector<VisibleMigration> records;
+                    for (auto& record : ledger) {
+                        std::vector<std::string> steps;
+                        if (MayReplayMigration(config_.require_auth, user, record, &steps))
+                            records.push_back({std::move(record), std::move(steps)});
                     }
-                    std::vector<MigrationRecord> records;
-                    for (auto& record : catalog_->Migrations())
-                        if (MayReplayMigration(config_.require_auth, user, record)) records.push_back(std::move(record));
                     // Who applied a record is user information: MANAGES USERS shows it.
-                    const bool show_user = !config_.require_auth || user->manages_users;
+                    const bool show_user = !config_.require_auth || (user != nullptr && user->manages_users);
                     std::string reply;
                     Protocol::AppendArrayHeader(reply, records.size());
-                    for (const auto& record : records) {
-                        Protocol::AppendMapHeader(reply, 4);
+                    for (const auto& [record, steps] : records) {
+                        Protocol::AppendMapHeader(reply, 6U);
                         Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, record.name);
                         Protocol::AppendBulk(reply, "applied_ms"); Protocol::AppendInteger(reply, record.applied_ms);
                         Protocol::AppendBulk(reply, "user");
                         if (show_user) Protocol::AppendBulk(reply, record.user);
                         else Protocol::AppendNull(reply);
                         Protocol::AppendBulk(reply, "statement"); Protocol::AppendBulk(reply, record.statement);
+                        Protocol::AppendBulk(reply, "outcome"); Protocol::AppendBulk(reply, "applied");
+                        Protocol::AppendBulk(reply, "steps");
+                        if (steps.empty()) {
+                            Protocol::AppendNull(reply);
+                        } else {
+                            Protocol::AppendArrayHeader(reply, steps.size());
+                            for (const auto& step : steps) Protocol::AppendBulk(reply, step);
+                        }
                     }
                     return reply;
                 },
@@ -2015,6 +2044,8 @@ std::string CommandEngine::ExecuteStatement(
                         // Another process could change the catalog without a push.
                         if (catalog_->allow_multiple_processes())
                             throw std::invalid_argument("WATCH CATALOG requires a server that is the only process of its data directory");
+                        if (session.reserve_watch && !session.reserve_watch())
+                            return Protocol::Error("BUSY", "maximum watches reached");
                         const User* user = CurrentUser(session);
                         const bool users = !config_.require_auth || (user != nullptr && user->manages_users);
                         // The feed ends the watch once these rights or the user are gone.
@@ -2047,6 +2078,8 @@ std::string CommandEngine::ExecuteStatement(
                     if (session.watch_right && watch.replication) session.watch_right->RequireReplication();
                     auto table = catalog_->Require(watch.table);
                     const auto filters = SlotFilters(table, watch);
+                    if (session.reserve_watch && !session.reserve_watch())
+                        return Protocol::Error("BUSY", "maximum watches reached");
                     FeedOptions options{
                         .after = watch.after,
                         .areas = watch.areas,
@@ -2057,6 +2090,7 @@ std::string CommandEngine::ExecuteStatement(
                         .progress_interval = session.watch_options.progress_interval,
                         .ack_timeout_ms = watch.ack_timeout_ms,
                         .notify = session.watch_options.notify,
+                        .partitions = watch.partitions,
                         .replication = watch.replication,
                     };
                     if (watch.slot) {
@@ -2065,18 +2099,21 @@ std::string CommandEngine::ExecuteStatement(
                         if (config_.require_auth && !user) throw UserDroppedError();
                         const bool admin_all = !config_.require_auth || (user && user->grants.contains(kEveryTable) &&
                             user->grants.at(kEveryTable) >= Right::kAdmin);
-                        auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
-                            config_.require_auth ? session.user : std::string{}, [&](std::string_view old_user) {
-                                if (config_.require_auth && old_user != session.user && !admin_all)
-                                    throw PermissionDeniedError("ADMIN on *");
-                            }, session.remote_endpoint);
-                        if (session.register_slot_watch && !session.register_slot_watch(state))
+                        const auto authorize_owner = [&](std::string_view owner) {
+                            if (config_.require_auth && owner != session.user && !admin_all)
+                                throw PermissionDeniedError("ADMIN on *");
+                        };
+                        auto reservation = session.reserve_slot_watch ? session.reserve_slot_watch() : nullptr;
+                        if (session.reserve_slot_watch && !reservation)
                             return Protocol::Error("BUSY", "maximum slot catch-up workers reached", {{"reason", "slot_worker_limit"}, {"table", watch.table}});
-                        // A slot without an owner takes the user of its first
-                        // granted attach; one by ADMIN on * records nobody.
-                        if (config_.require_auth && !admin_all && !state->owner()) state->BindOwner(session.user);
-                        // A watch that ADMIN on * allows ends once that right is gone.
-                        if (session.watch_right && state->owner() != session.user) session.watch_right->RequireEveryTableAdmin();
+                        auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
+                            config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint);
+                        // The catch-up worker can only release the claim after publication.
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforeSlotOwnerBind, watch.table);
+                        if (session.watch_right && state->BindOwner(authorize_owner) != session.user)
+                            session.watch_right->RequireEveryTableAdmin();
+                        if (reservation) reservation->Publish(state);
                         session.slot_watch = std::move(state);
                     } else session.watch = table->SubscribeFeed(options);
                     session.table = std::move(table);
@@ -2096,7 +2133,7 @@ std::string CommandEngine::ExecuteStatement(
                     RequireRight(session, create.table, Right::kAdmin);
                     const auto table = catalog_->Require(create.table);
                     (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
-                        SlotOwner(create, config_.require_auth, session.user), create.owner.has_value());
+                        SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropSlot& drop) {
@@ -2109,12 +2146,21 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::ShowSlots& show) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     std::vector<std::pair<std::string, FeedSlot>> slots;
+                    std::size_t admitted = 64U; // RESP array header.
+                    const std::function<void(std::size_t)> reserve_slots = reserve_reply ?
+                        std::function<void(std::size_t)>{[&](std::size_t bytes) {
+                            if (bytes > std::numeric_limits<std::size_t>::max() - admitted)
+                                throw ReplyAdmissionError("slot listing bound overflows");
+                            admitted += bytes;
+                            (*reserve_reply)(admitted);
+                        }} : std::function<void(std::size_t)>{};
                     const auto append = [&](const std::string& name) {
                         const auto table = catalog_->Require(name);
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotTableList, name);
-                        for (auto& slot : table->ListFeedSlots(true))
-                            if (!show.prefix || slot.name.starts_with(*show.prefix)) slots.emplace_back(name, std::move(slot));
+                        CheckStatementCancellation();
+                        for (auto& slot : table->ListFeedSlots(true, show.prefix.value_or(""), reserve_slots))
+                            slots.emplace_back(name, std::move(slot));
                     };
                     // MONITOR lists the slots of every table; owners stay hidden.
                     const bool monitor = HasServerRight(session, ServerRight::kMonitor);
@@ -2144,8 +2190,19 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendArrayHeader(reply, slots.size());
                     const bool show_peers = ControlAccess(session).list_all;
                     const auto now = std::chrono::steady_clock::now();
+                    const auto append_holder = [&](std::string_view user, std::string_view peer,
+                        std::optional<std::chrono::steady_clock::time_point> last_ack) {
+                        Protocol::AppendBulk(reply, "peer");
+                        if (!peer.empty() && (show_peers || user == session.user)) Protocol::AppendBulk(reply, peer);
+                        else Protocol::AppendNull(reply);
+                        Protocol::AppendBulk(reply, "last_ack_ms");
+                        if (last_ack) {
+                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+                                std::chrono::duration_cast<std::chrono::milliseconds>(now - *last_ack).count())));
+                        } else Protocol::AppendNull(reply);
+                    };
                     for (const auto& [name, slot] : slots) {
-                        Protocol::AppendMapHeader(reply, 14);
+                        Protocol::AppendMapHeader(reply, 15);
                         Protocol::AppendBulk(reply, "table");
                         Protocol::AppendBulk(reply, name);
                         Protocol::AppendBulk(reply, "name");
@@ -2163,16 +2220,8 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendInteger(reply, slot.retained_bytes);
                         Protocol::AppendBulk(reply, "attached");
                         Protocol::AppendBoolean(reply, slot.attached);
-                        // The watch holding the slot: its client, listed as SHOW CONNECTIONS
-                        // lists it, and the time since its last accepted ACK.
-                        Protocol::AppendBulk(reply, "peer");
-                        if (!slot.peer.empty() && (show_peers || slot.watch_user == session.user)) Protocol::AppendBulk(reply, slot.peer);
-                        else Protocol::AppendNull(reply);
-                        Protocol::AppendBulk(reply, "last_ack_ms");
-                        if (slot.last_ack) {
-                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(std::max<std::int64_t>(0,
-                                std::chrono::duration_cast<std::chrono::milliseconds>(now - *slot.last_ack).count())));
-                        } else Protocol::AppendNull(reply);
+                        // A sole watch's client and the time since the latest ACK of any attached watch.
+                        append_holder(slot.watch_user, slot.peer, slot.last_ack);
                         Protocol::AppendBulk(reply, "lost");
                         reply += slot.lost ? "#t\r\n" : "#f\r\n";
                         Protocol::AppendBulk(reply, "lost_reason");
@@ -2182,6 +2231,21 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, "owner");
                         if (slot.owner && (show_owners || (viewer != nullptr && *slot.owner == session.user))) Protocol::AppendBulk(reply, *slot.owner);
                         else Protocol::AppendNull(reply);
+                        // One entry per partition; a slot without partitions has one.
+                        Protocol::AppendBulk(reply, "partitions");
+                        Protocol::AppendArrayHeader(reply, slot.partition_holders.size());
+                        for (std::size_t i = 0U; i < slot.partition_holders.size(); ++i) {
+                            const auto& holder = slot.partition_holders[i];
+                            Protocol::AppendMapHeader(reply, 5U);
+                            Protocol::AppendBulk(reply, "partition");
+                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(i));
+                            Protocol::AppendBulk(reply, "acked");
+                            Protocol::AppendInteger(reply, slot.partitions.empty() ? slot.position.revision : slot.partitions[i].written);
+                            Protocol::AppendBulk(reply, "attached");
+                            Protocol::AppendBoolean(reply, static_cast<bool>(holder));
+                            if (holder) append_holder(holder->user, holder->peer, holder->last_ack);
+                            else append_holder({}, {}, std::nullopt);
+                        }
                     }
                     return reply;
                 },
@@ -2258,8 +2322,7 @@ std::string CommandEngine::ExecuteStatement(
                                                                : MetricsRegistry::CommandClass::kPointWrite;
                     RequireRight(session, set.table, Right::kWrite);
                     RequireNoVersionInTxn(session, set.if_version);
-                    const auto lease = session.transaction != nullptr ? TxnLease(session, set.table)
-                                                                      : AcquireNamedTable(session, set.table);
+                    const auto lease = WriteLease(session, set.table);
                     ChunkStore& store = lease.store();
                     RequireLocalWrites(store, set.table, "SET BLOCK");
                     RequireDimensions(store.geometry(), set.dims);
@@ -2316,7 +2379,7 @@ std::string CommandEngine::ExecuteStatement(
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
-                    const auto lease = AcquireNamedTable(session, del.table);
+                    const auto lease = WriteLease(session, del.table);
                     RequireLocalWrites(lease.store(), del.table, "DELETE BLOCK");
                     RequireDimensions(lease.store().geometry(), del.dims);
                     const auto message = PublishedMessage(del.publish.get(), lease.store(), parameters);
@@ -2347,6 +2410,7 @@ std::string CommandEngine::ExecuteStatement(
                         private_state = own != txn.writes.end();
                         state = own != txn.writes.end() ? own->second
                                                         : store.ReadChunkStateAt(*txn.snapshot, coord);
+                        state.version = store.ReportedVersion(state.version);
                     } else {
                         state = store.ReadChunkState(coord);
                     }
@@ -2362,8 +2426,7 @@ std::string CommandEngine::ExecuteStatement(
                     RequireNoVersionInTxn(session, set.if_version);
                     if (session.transaction != nullptr && set.if_absent)
                         throw std::invalid_argument("IF ABSENT is not used inside a transaction: COMMIT checks every chunk the transaction touched");
-                    const auto lease = session.transaction != nullptr ? TxnLease(session, set.table)
-                                                                      : AcquireNamedTable(session, set.table);
+                    const auto lease = WriteLease(session, set.table);
                     ChunkStore& store = lease.store();
                     RequireLocalWrites(store, set.table, "SET CHUNK");
                     const auto& geometry = store.geometry();
@@ -2558,7 +2621,7 @@ std::string CommandEngine::ExecuteStatement(
                                 Protocol::AppendInteger(row.text, coord.y);
                                 if (get.dims == 3U) Protocol::AppendInteger(row.text, coord.z);
                                 const bool private_state = session.transaction != nullptr && session.transaction->writes.contains(coord);
-                                ChunkState state{.version = entry->version, .payload = std::move(entry->payload),
+                                ChunkState state{.version = store.ReportedVersion(entry->version), .payload = std::move(entry->payload),
                                     .presence_bitmap = std::move(entry->presence_bitmap), .vars = std::move(entry->vars), .written = true,
                                     .commit_time_ms = entry->commit_time_ms, .chunk_columns = std::move(entry->chunk_columns)};
                                 if (scaled) state = ScaleChunkState(store.geometry(), *scaled, *scale, columns, state);
@@ -2698,6 +2761,7 @@ std::string CommandEngine::ExecuteStatement(
                     cql::CreateTable plain = create;
                     const auto follower = TakeFollowerOption(plain);
                     if (follower) RequireReplication(session);
+                    catalog_->RequireDiskRoom();
                     (void)catalog_->Create(create.table, [&] {
                         auto definition = DefinitionFrom(plain, catalog_->default_options());
                         definition.follower_epoch = follower;
@@ -2892,6 +2956,77 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendInteger(reply, static_cast<std::uint64_t>(feeds.feed_bytes));
                     return reply;
                 },
+                [&](const cql::CheckTable& check) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!HasServerRight(session, ServerRight::kMonitor)) RequireRight(session, check.table, Right::kAdmin);
+                    // Before any listing: a read-only server leaves file checks to chunkdb_verify.
+                    if (catalog_->access_mode() == AccessMode::kReadOnly)
+                        throw std::invalid_argument("CHECK TABLE needs a server started without --read-only; use chunkdb_verify");
+                    const auto stop = [&] {
+                        if (session.backup_cancelled.stop_requested()) throw CheckTableShutdownError();
+                        CheckStatementCancellation();
+                    };
+                    const std::function<void()> checkpoint = std::cref(stop);
+                    StoreId epoch{};
+                    std::filesystem::path dir;
+                    std::optional<Geometry> geometry;
+                    std::optional<detail::AreaCursor> area;
+                    {
+                        const auto lease = AcquireNamedTable(session, check.table);
+                        auto& store = lease.store();
+                        if (check.area) {
+                            RequireDimensions(store.geometry(), check.area->dims);
+                            area.emplace(*check.area);
+                        }
+                        epoch = store.store_id();
+                        dir = store.data_dir();
+                        geometry.emplace(store.geometry());
+                    }
+                    // Listed and checked one chunk per lease: a lease held for the
+                    // whole table would make DDL, and every statement queued
+                    // behind it, wait for the check.
+                    auto coordinates = ChunkFileCoordinates(dir, *geometry, checkpoint);
+                    if (area) std::erase_if(coordinates, [&](const ChunkCoord& coord) {
+                        stop();
+                        return !area->Contains(coord);
+                    });
+                    std::vector<std::pair<ChunkCoord, ChunkStore::ChunkFileDamage>> damaged;
+                    std::uint64_t checked = 0U;
+                    for (const auto& coord : coordinates) {
+                        stop();
+                        ReportStatementProgress({.files_done = checked, .files_total = coordinates.size()});
+                        const auto lease = AcquireNamedTable(session, check.table);
+                        if (lease.store().store_id() != epoch)
+                            throw std::runtime_error("table '" + check.table + "' was replaced during CHECK TABLE; run it again");
+                        if (auto damage = lease.store().CheckChunkFiles(coord, checkpoint))
+                            damaged.emplace_back(coord, std::move(*damage));
+                        ++checked;
+                    }
+                    const auto dims = geometry->dims();
+                    std::string reply;
+                    Protocol::AppendMapHeader(reply, 2U);
+                    Protocol::AppendBulk(reply, "chunks");
+                    Protocol::AppendInteger(reply, checked);
+                    Protocol::AppendBulk(reply, "damaged");
+                    Protocol::AppendArrayHeader(reply, damaged.size());
+                    for (const auto& [coord, damage] : damaged) {
+                        stop();
+                        Protocol::AppendMapHeader(reply, 4U);
+                        Protocol::AppendBulk(reply, "chunk");
+                        Protocol::AppendArrayHeader(reply, dims);
+                        Protocol::AppendInteger(reply, coord.x);
+                        Protocol::AppendInteger(reply, coord.y);
+                        if (dims == 3U) Protocol::AppendInteger(reply, coord.z);
+                        Protocol::AppendBulk(reply, "file");
+                        Protocol::AppendBulk(reply, damage.path.generic_string());
+                        Protocol::AppendBulk(reply, "code");
+                        Protocol::AppendBulk(reply, damage.code);
+                        Protocol::AppendBulk(reply, "detail");
+                        Protocol::AppendBulk(reply, damage.detail);
+                    }
+                    stop();
+                    return reply;
+                },
                 [&](const cql::ShowTables&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     // Only the tables the user has a right on, fenced ones too.
@@ -2944,7 +3079,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::Apply& apply) {
                     command_class = MetricsRegistry::CommandClass::kChunkWrite;
                     RequireReplication(session);
-                    return ApplyPush([this](const StoreId& epoch) { return TableOfEpoch(epoch); },
+                    return ApplyPush(*catalog_, [this](const StoreId& epoch) { return TableOfEpoch(epoch); },
                         parameters[apply.push.index - 1U]);
                 },
                 [&](const cql::Backup& backup) {
@@ -2981,14 +3116,28 @@ std::string CommandEngine::ExecuteStatement(
                             throw std::invalid_argument("BACKUP is disabled: set --backup-dir <path>");
                         const auto target = ResolveBackupTarget(config_.backup_dir, *backup.path);
                         options.backup_directory = config_.backup_dir;
+                        options.skip_damaged = backup.skip_damaged;
                         std::string reply;
                         options.before_publish = [&](const BackupResult& result) {
                             if (reserve_reply) {
                                 if (result.tables.size() > (std::numeric_limits<std::size_t>::max() - 1024U) / 512U)
                                     throw ReplyAdmissionError("backup reply bound overflows");
-                                (*reserve_reply)(1024U + 512U * result.tables.size());
+                                std::size_t reply_bound = 1024U + 512U * result.tables.size();
+                                for (const auto& chunk : result.skipped) {
+                                    const auto add = [&](std::size_t size) {
+                                        if (size > std::numeric_limits<std::size_t>::max() - reply_bound)
+                                            throw ReplyAdmissionError("backup reply bound overflows");
+                                        reply_bound += size;
+                                    };
+                                    add(256U);
+                                    add(chunk.table.size());
+                                    add(chunk.file.generic_string().size());
+                                    add(chunk.code.size());
+                                    add(chunk.detail.size());
+                                }
+                                (*reserve_reply)(reply_bound);
                             }
-                            Protocol::AppendMapHeader(reply, 4);
+                            Protocol::AppendMapHeader(reply, backup.skip_damaged ? 5U : 4U);
                             Protocol::AppendBulk(reply, "tables");
                             Protocol::AppendInteger(reply, static_cast<std::uint64_t>(result.tables.size()));
                             Protocol::AppendBulk(reply, "files");
@@ -3005,6 +3154,25 @@ std::string CommandEngine::ExecuteStatement(
                                 Protocol::AppendBulk(reply, StoreIdHex(cut.epoch));
                                 Protocol::AppendBulk(reply, "revision");
                                 Protocol::AppendInteger(reply, cut.revision);
+                            }
+                            if (!backup.skip_damaged) return;
+                            Protocol::AppendBulk(reply, "skipped");
+                            Protocol::AppendArrayHeader(reply, result.skipped.size());
+                            for (const auto& chunk : result.skipped) {
+                                Protocol::AppendMapHeader(reply, 5U);
+                                Protocol::AppendBulk(reply, "table");
+                                Protocol::AppendBulk(reply, chunk.table);
+                                Protocol::AppendBulk(reply, "chunk");
+                                Protocol::AppendArrayHeader(reply, chunk.dims);
+                                Protocol::AppendInteger(reply, chunk.coord.x);
+                                Protocol::AppendInteger(reply, chunk.coord.y);
+                                if (chunk.dims == 3U) Protocol::AppendInteger(reply, chunk.coord.z);
+                                Protocol::AppendBulk(reply, "file");
+                                Protocol::AppendBulk(reply, chunk.file.generic_string());
+                                Protocol::AppendBulk(reply, "code");
+                                Protocol::AppendBulk(reply, chunk.code);
+                                Protocol::AppendBulk(reply, "detail");
+                                Protocol::AppendBulk(reply, chunk.detail);
                             }
                         };
                         (void)catalog_->BackupTo(target, options);
@@ -3034,6 +3202,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (config_.backup_dir.empty())
                         throw std::invalid_argument("RESTORE TABLE is disabled: set --backup-dir <path>");
+                    catalog_->RequireDiskRoom();
                     TableRestoreRequest request;
                     request.backup = ResolveBackupSource(config_.backup_dir, restore.path);
                     request.table = restore.table;
@@ -3187,16 +3356,19 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendMapHeader(reply.text(), filtered ? 6U : 5U);
                     Protocol::AppendBulk(reply.text(), "chunks");
                     Protocol::AppendArrayHeader(reply.text(), page.entries.size());
-                    for (const auto& entry : page.entries) {
+                    for (auto& entry : page.entries) {
                         CheckStatementCancellation();
                         Protocol::AppendArrayHeader(reply.text(), static_cast<std::size_t>(geometry.dims()) + 1U + (scan.with_data ? 1U : 0U));
                         Protocol::AppendInteger(reply.text(), entry.coord.x);
                         Protocol::AppendInteger(reply.text(), entry.coord.y);
                         if (geometry.dims() == 3U) Protocol::AppendInteger(reply.text(), entry.coord.z);
-                        Protocol::AppendInteger(reply.text(), entry.version);
+                        const auto version = lease.store().ReportedVersion(entry.version);
+                        Protocol::AppendInteger(reply.text(), version);
                         if (scan.with_data) {
-                            if (entry.data) AppendChunkState(reply, geometry, *entry.data, columns, false);
-                            else Protocol::AppendNull(reply.text());
+                            if (entry.data) {
+                                entry.data->version = version;
+                                AppendChunkState(reply, geometry, *entry.data, columns, false);
+                            } else Protocol::AppendNull(reply.text());
                         }
                         if (reply.size() > kMaxChunkRangeResponseBytes)
                             throw std::invalid_argument("scan response exceeds its byte limit");
@@ -3323,7 +3495,9 @@ std::string CommandEngine::ExecuteStatement(
                     };
                     const auto readable = static_cast<std::size_t>(std::count_if(status.tables.begin(), status.tables.end(),
                         [](const auto& table) { return table.features.has_value(); }));
-                    Protocol::AppendMapHeader(reply, 7U);
+                    // The archive key is there only while WAL archiving is on.
+                    const auto archive = catalog_->ArchiveStatus();
+                    Protocol::AppendMapHeader(reply, archive ? 8U : 7U);
                     Protocol::AppendBulk(reply, "version"); Protocol::AppendBulk(reply, config_.server_version);
                     Protocol::AppendBulk(reply, "uptime_ms"); Protocol::AppendInteger(reply, static_cast<std::uint64_t>(uptime.count()));
                     Protocol::AppendBulk(reply, "read_only"); Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
@@ -3353,6 +3527,21 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, "reason"); Protocol::AppendBulk(reply, *table.fence);
                     }
                     Protocol::AppendBulk(reply, "activation_pending"); Protocol::AppendBoolean(reply, status.activation_pending);
+                    if (archive) {
+                        Protocol::AppendBulk(reply, "archive");
+                        Protocol::AppendMapHeader(reply, 5U);
+                        Protocol::AppendBulk(reply, "mode"); Protocol::AppendBulk(reply, archive->mode);
+                        Protocol::AppendBulk(reply, "last_seal_ms"); Protocol::AppendInteger(reply, archive->last_seal_ms);
+                        Protocol::AppendBulk(reply, "error");
+                        if (archive->error) Protocol::AppendBulk(reply, *archive->error); else Protocol::AppendNull(reply);
+                        Protocol::AppendBulk(reply, "staged_bytes"); Protocol::AppendInteger(reply, archive->staged_bytes);
+                        Protocol::AppendBulk(reply, "tables"); Protocol::AppendArrayHeader(reply, archive->tables.size());
+                        for (const auto& table : archive->tables) {
+                            Protocol::AppendMapHeader(reply, 2U);
+                            Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
+                            Protocol::AppendBulk(reply, "revision"); Protocol::AppendInteger(reply, table.revision);
+                        }
+                    }
                     return reply;
                 },
                 [&](const cql::ShowMetrics&) {
@@ -3525,6 +3714,13 @@ Table::Lease CommandEngine::TxnLease(SessionState& session, const std::string& t
     return std::move(*lease);
 }
 
+Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table) {
+    if (session.transaction != nullptr) return TxnLease(session, table);
+    auto lease = AcquireNamedTable(session, table);
+    catalog_->RequireDiskRoom(session.table.get());
+    return lease;
+}
+
 void CommandEngine::TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const {
     // COMMIT of a READ ONLY transaction checks no chunk: no read set, no
     // read limit.
@@ -3688,7 +3884,7 @@ std::string CommandEngine::BlockWriteWithExpressions(
     // E3); WRITE includes READ.
     RequireRight(session, table, Right::kWrite);
     RequireNoVersionInTxn(session, if_version);
-    const auto lease = session.transaction != nullptr ? TxnLease(session, table) : AcquireNamedTable(session, table);
+    const auto lease = WriteLease(session, table);
     ChunkStore& store = lease.store();
     RequireLocalWrites(store, table, set != nullptr ? "SET BLOCK" : "DELETE BLOCK");
     const Geometry& geometry = store.geometry();
@@ -3840,7 +4036,7 @@ std::string CommandEngine::BlockWriteWithExpressions(
         const ChunkState& state = own->second;
         block = geometry.dims() == 3U ? store.BlockInState3D(state, x, y, z) : store.BlockInState(state, x, y);
         if (plan.reads_chunk_columns) chunk_columns = store.ChunkColumnValues(state.chunk_columns.get());
-        version = state.version;
+        version = store.ReportedVersion(state.version);
     } else {
         auto read = geometry.dims() == 3U ? store.GetBlockWithVersion3DAt(*txn.snapshot, x, y, z)
                                           : store.GetBlockWithVersionAt(*txn.snapshot, x, y);
@@ -3910,6 +4106,8 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     if (!store.OwnsTxnSnapshot(*txn->snapshot)) {
         throw changed();
     }
+    // Refused like a plain write; the transaction ends unapplied.
+    if (!txn->writes.empty()) catalog_->RequireDiskRoom(session.table.get());
     std::vector<ChunkCoord> read_set;
     read_set.reserve(txn->read_set.size());
     for (const auto& coord : txn->read_set) {

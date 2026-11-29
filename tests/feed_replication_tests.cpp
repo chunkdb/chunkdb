@@ -128,10 +128,12 @@ Resp ReadCommit(const FeedEntry& entry, std::size_t dims, std::string_view table
 }
 
 struct Fixture {
-    explicit Fixture(std::string name, std::chrono::milliseconds linger = {}) : dir(std::move(name)),
+    explicit Fixture(std::string name, std::chrono::milliseconds linger = {}, std::size_t feed_total_bytes = 0U)
+        : dir(std::move(name)),
         catalog([&] {
             auto config = feed_test::Config(dir.path());
             config.feed_linger = linger;
+            config.byte_limits.feed_total_bytes = feed_total_bytes;
             config.expiry_interval = std::chrono::milliseconds{0};
             return std::make_shared<TableCatalog>(config);
         }()),
@@ -489,7 +491,7 @@ void RefusesFiltersAndSlots() {
     Fixture f("chunkdb-replication-options");
     f.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
     for (const auto* options : {"SLOT 'consumer'", "CHUNKS", "NO BEFORE", "COLUMNS n", "AREA 0 0 TO 1 1",
-            "TAKEOVER", "ACK TIMEOUT 1", "REPLICATION"}) {
+            "TAKEOVER", "ACK TIMEOUT 1", "PARTITION 0", "REPLICATION"}) {
         assert(f.Run("WATCH t REPLICATION " + std::string(options)).starts_with("-ERR SYNTAX"));
     }
     const auto epoch = f.catalog->Require("t")->store_id();
@@ -516,23 +518,32 @@ void ResyncsAcrossOrdinaryOnlyHistory() {
     assert(next->position.revision > seen->position.revision && next->kind == FeedEntry::Kind::kReplication);
 }
 
-void BoundedHistory() {
-    Fixture f("chunkdb-replication-budget");
+void BoundedHistory(bool shared_budget) {
+    constexpr std::size_t budget = 16U * 1024U;
+    Fixture f("chunkdb-replication-budget", {}, shared_budget ? budget : 0U);
     f.Ok("CREATE TABLE t (n u8 DEFAULT 0, data bytes(2048)) CHUNK 4 x 4");
     auto table = f.catalog->Require("t");
-    constexpr std::size_t budget = 16U * 1024U;
+    const auto& total = f.catalog->resources()->feed_budget();
     auto options = Replication();
-    options.buffer_bytes = budget;
+    if (!shared_budget) options.buffer_bytes = budget;
     auto lagging = table->SubscribeFeed(options);
     auto current = table->SubscribeFeed(options);
-    for (char digit = 'a'; digit < 'i'; ++digit) {
-        const std::array<std::optional<std::string>, 1> args{std::string(1024U, digit)};
+    if (shared_budget) assert(total && current->buffer_bytes() > total->limit());
+    for (unsigned i = 0U; i < 32U; ++i) {
+        const auto byte = static_cast<char>('a' + i % 26U);
+        const std::array<std::optional<std::string>, 1> args{std::string(1024U, byte)};
         const auto revision = Unsigned(Parse(f.Run("SET BLOCK 0 0 IN t data = $1", args)));
         const auto next = feed_test::Next(*current);
         assert(next->kind == FeedEntry::Kind::kReplication && next->position.revision == revision);
-        assert(FeedTestAccess::BufferedBytes(*table) <= budget);
+        const auto retained = FeedTestAccess::BufferedBytes(*table);
+        assert(retained <= budget);
+        if (shared_budget) assert(total->used() == retained);
     }
     assert(feed_test::Next(*lagging)->kind == FeedEntry::Kind::kResync);
+    lagging.reset();
+    current.reset();
+    table->StopFeed();
+    if (shared_budget) assert(total->used() == 0U);
 }
 }  // namespace
 
@@ -550,5 +561,6 @@ int main() {
     MaintenanceReservationLeavesReadsUnblocked();
     RefusesFiltersAndSlots();
     ResyncsAcrossOrdinaryOnlyHistory();
-    BoundedHistory();
+    BoundedHistory(false);
+    BoundedHistory(true);
 }

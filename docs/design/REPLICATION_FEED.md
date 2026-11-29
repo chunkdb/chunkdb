@@ -1,12 +1,12 @@
 # Replication feed
 
 `WATCH t REPLICATION` streams everything a mirror needs to keep a copy of table `t` identical to the primary: same epoch, revisions, chunk versions, values, tombstones and schema (DESIGN-2.0 F3, #146 box 3).
-[Single-table APPLY](REPLICATION_APPLY.md) (box 4) accepts its commit and progress pushes; the follower program comes after 2.0.
+[Single-table APPLY](REPLICATION_APPLY.md) (box 4) accepts commit and progress pushes from this stream or supplied externally. Existing watches keep their documented push shapes. The follower program comes after 2.0.
 
 ## Statement
 
 `WATCH t REPLICATION [AFTER epoch revision]` needs the REPLICATION server right (granted ON *); READ on `t` is not required.
-It takes no AREA, COLUMNS, NO BEFORE, CHUNKS or SLOT: a mirror needs the whole table.
+AFTER is its only option. A mirror needs the whole table.
 HELLO adds feature `replication_watch`.
 The reply is `{epoch, revision}` as for WATCH. AFTER resumes within a continuous interval of replication capture, and a position the live history no longer holds receives `resync` (the mirror then copies the table again).
 A new capture on a primary with existing history uses a fresh clock revision as its lower bound, since an unobserved collection can occur at an otherwise unchanged data revision. Followers start capture at their current revision because their checkpoints keep empty chunks and only APPLY advances their revisions.

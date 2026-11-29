@@ -105,17 +105,10 @@ bool ChunkServer::HandleClient(
                 io->Reply(*connection, Protocol::Error("BUSY", "reply capture budget is full", {{"reason", "reply_budget"}}));
                 return park();
             }
-            // A watch is counted once, when the statement that opened it is answered.
-            if (session.Watching() && !connection->watch_slot) {
-                auto count = watch_count_.load();
-                while (count < config_.max_watches && !watch_count_.compare_exchange_weak(count, count + 1U)) {}
-                if (count >= config_.max_watches) {
-                    session.watch.reset();
-                    session.catalog_watch.reset();
-                    if (session.slot_watch) session.slot_watch->Cancel();
-                    session.slot_watch.reset();
-                    connection->response = Protocol::Error("BUSY", "maximum watches reached");
-                } else connection->watch_slot = true;
+            // Failed watch admission returns capacity before the refusal is sent.
+            if (connection->watch_slot && !session.Watching()) {
+                connection->watch_slot = false;
+                watch_count_.fetch_sub(1U);
             }
             connection->response_offset = 0U;
             { std::lock_guard lock(connection->record->mutex); connection->record->state = "writing"; }

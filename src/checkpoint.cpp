@@ -197,6 +197,19 @@ bool ChunkStore::CheckpointChunk(
     if (chunk->checkpoint_io) {
         throw std::logic_error("chunk files are owned by a running background checkpoint");
     }
+    // Writes change a chunk's memory without measuring it; each checkpoint
+    // measures it again for the cache byte limit.
+    const auto previous_charge = chunk->cache_charge;
+    RechargeCacheLocked(*chunk);
+    struct RequestEvictionOnExit {
+        ChunkStore& store;
+        bool needed = false;
+        ~RequestEvictionOnExit() {
+            // Submit after releasing the checkpoint's publication locks. A
+            // worker runs the same bounded pass as on a miss.
+            if (needed) (void)store.EnqueueBackgroundEviction(/*defer_while_stopped=*/true);
+        }
+    } eviction{*this, chunk->cache_charge > previous_charge && CacheBytesOverLimit()};
     std::shared_lock maintenance_lock(backup_maintenance_mutex_, std::try_to_lock);
     if (!maintenance_lock.owns_lock()) {
         chunk->checkpoint_due_armed = true;
@@ -206,6 +219,7 @@ bool ChunkStore::CheckpointChunk(
     // rollback intent still needs at the next start; replacing that WAL with
     // an image would make the store unopenable.
     ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     // The image and the WAL change, in relaxed mode without a sync.
     chunk->wal_boundary_durable = false;
     if (!ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) {
@@ -362,6 +376,10 @@ bool ChunkStore::CheckpointChunk(
             if (strict) {
                 EnsureImageDirectoryPrepared(data_path.parent_path());
             }
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE")) {
+                throw std::system_error(ENOSPC, std::generic_category(),
+                    "injected ENOSPC while writing checkpoint image " + data_path.string());
+            }
             AtomicWrite(data_path, image, strict, strict, &image_committed);
             if (checkpoint_compression_ == CheckpointCompression::kZrle) {
                 stats_compressed_checkpoint_images_.fetch_add(1, std::memory_order_relaxed);
@@ -377,6 +395,7 @@ bool ChunkStore::CheckpointChunk(
                 "injected checkpoint failure after image replacement");
         }
         PauseCheckpointBeforeWalRemovalForTests();
+        ThrowIfDurabilityPoisoned();
         if (archive_enabled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_IMAGE_PUBLISH_ONCE")) ExitAbruptly(86);
         if (!files.active) CloseWalAppendStream(chunk);
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_WAL_REMOVE_FAIL_ONCE")) {
@@ -506,9 +525,9 @@ bool ChunkStore::CheckpointChunk(
         // Every checkpoint failure boundary leaves a reader-safe old/new
         // combination: the prior WAL remains until image publication is
         // complete, and a published image may coexist with that WAL. Close
-        // this generation so the existing same-process retry path remains
-        // available; a failure publishing the even generation still leaves
-        // the store odd and fail-closed.
+        // this generation so readers can still use the old/new pair. An
+        // unpublished temporary file can be rewritten in a later checkpoint,
+        // while a failed sync of a live artifact has already fenced the store.
         snapshot_write.Finish();
         LogMessage(
             LogLevel::kError,

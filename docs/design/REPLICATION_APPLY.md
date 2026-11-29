@@ -8,6 +8,7 @@ The mirror test is planned for box 5 and the follower program comes after 2.0.
 ## Follower tables
 
 A follower's store id is the primary's epoch, so DESCRIBE, GET CHUNK, SCAN CHUNKS and WATCH on the follower answer with the primary's epoch, revisions and versions.
+Follower reads use stored producing revisions even when the primary reports a local name floor as its conditional-write token.
 One data directory holds at most one table of an epoch, including tables that are fenced.
 `CREATE TABLE f (...) WITH follower = 'epoch'` creates an empty follower at revision 0 for a primary with no commits or schema changes.
 CREATE refuses an epoch already in use with INVALID_ARGUMENT `reason=epoch_in_use`.
