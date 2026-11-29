@@ -1,0 +1,1 @@
+- Document asynchronous follower setup, lag monitoring, promotion, rebuild limits and write durability, and cover failover failures with process tests (#155)

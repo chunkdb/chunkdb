@@ -723,6 +723,7 @@ Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 WATCH REPLICATION uses a separate in-memory history under the ordinary feed's memory budget, with the existing WAL captures, schema history and coordinate-index decisions.
 Starting capture on a table with existing history, collection and compaction use the existing version clock for live resume positions. The coordinate index still stores the collecting chunk's producing revision and time and the existing deletion floor.
 The replication stream adds no on-disk records or flags, and slot archives contain the existing ordinary feed history.
+An offline backup or WAL archive restore removes the follower marker and assigns a new table epoch, with lineage identifying the source epoch and restore cut.
 
 The CREATE SLOT and DROP SLOT epoch guard uses the existing 16-byte table epoch. Slot records have no per-creation receipt.
 

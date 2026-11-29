@@ -259,7 +259,7 @@ Each healthy slot and all of its partitions are marked to resync on the next wat
 It refuses a chunk that passes the checks unless you add `--force`.
 It also refuses a chunk whose WAL a pending recovery needs, or whose deletion the coordinate inventory does not list yet, because opening the table needs its files; restore the table from a backup then.
 Finish a pending SWAP TABLES before quarantining any chunk in that data directory.
-Rebuild a damaged follower from its primary to preserve the correspondence between its data and its replication position.
+For a damaged follower, see [Resume or rebuild](REPLICATION.md#resume-or-rebuild) to preserve the correspondence between its data and its replication position.
 If it stops partway, run it again before starting the server; until then `chunkdb_verify` warns `quarantine_interrupted`.
 If a saved file is missing or differs from its quarantine record, the rerun refuses to remove any remaining live files.
 A run after a finished one reports the chunk as already quarantined.

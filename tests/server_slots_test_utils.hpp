@@ -295,6 +295,12 @@ class Client {
     }
     void Line(std::string_view line) { test::FeedPhaseWatchdog::Command("client: send", line); last_request_ = std::string(line.substr(0U, 80U)); Send(std::string(line) + "\r\n"); }
     Reply Read(std::chrono::milliseconds timeout = 10s) { test::FeedPhaseWatchdog::Command("client: read reply after", last_request_); return ReadAt(Clock::now() + timeout); }
+    std::pair<Reply, std::string> ReadFrame() {
+        test::FeedPhaseWatchdog::Command("client: read frame after", last_request_);
+        std::string frame;
+        auto reply = ReadAt(Clock::now() + 10s, &frame);
+        return {std::move(reply), std::move(frame)};
+    }
     Reply Command(std::string_view line) { Line(line); return Read(); }
     void Ok(std::string_view line) {
         const auto reply = Command(line);
@@ -413,30 +419,33 @@ class Client {
         } while (Clock::now() < deadline);
         return false;
     }
-    std::string Take(std::size_t size, Clock::time_point deadline) {
+    std::string Take(std::size_t size, Clock::time_point deadline, std::string* frame) {
         while (pending_.size() < size)
             if (!Fetch(deadline)) Fail("reply timed out");
-        auto result = pending_.substr(0, size); pending_.erase(0, size); return result;
+        auto result = pending_.substr(0, size);
+        if (frame) frame->append(result);
+        pending_.erase(0, size);
+        return result;
     }
-    std::string ReadLine(Clock::time_point deadline) {
+    std::string ReadLine(Clock::time_point deadline, std::string* frame) {
         for (;;) {
             const auto end = pending_.find("\r\n");
-            if (end != std::string::npos) return Take(end + 2U, deadline).substr(0, end);
+            if (end != std::string::npos) return Take(end + 2U, deadline, frame).substr(0, end);
             if (!Fetch(deadline)) Fail("reply line timed out");
         }
     }
-    Reply ReadAt(Clock::time_point deadline) {
-        const auto line = ReadLine(deadline);
+    Reply ReadAt(Clock::time_point deadline, std::string* frame = nullptr) {
+        const auto line = ReadLine(deadline, frame);
         if (line.empty()) throw std::runtime_error("empty reply line");
         Reply reply{line[0], line.substr(1), {}};
         if (reply.type == '$') {
             const auto size = static_cast<std::size_t>(std::stoull(reply.value));
-            reply.value = Take(size, deadline);
-            assert(Take(2, deadline) == "\r\n");
+            reply.value = Take(size, deadline, frame);
+            assert(Take(2, deadline, frame) == "\r\n");
         } else if (reply.type == '*' || reply.type == '%' || reply.type == '>') {
             auto size = static_cast<std::size_t>(std::stoull(reply.value));
             if (reply.type == '%') size *= 2U;
-            for (std::size_t i = 0; i < size; ++i) reply.items.push_back(ReadAt(deadline));
+            for (std::size_t i = 0; i < size; ++i) reply.items.push_back(ReadAt(deadline, frame));
         }
         return reply;
     }
