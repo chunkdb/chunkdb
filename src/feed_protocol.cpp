@@ -204,6 +204,7 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
     result->dims = entry->dims;
     result->chunk_columns = entry->chunk_columns;
     result->messages = entry->messages;
+    result->message_chunk = entry->message_chunk;
     const auto& layout = geometry.LayoutAt(entry->schema_version);
     std::vector<std::size_t> selected;
     if (ids) selected = FeedProjectionIndexes(layout.schema().columns, *ids);

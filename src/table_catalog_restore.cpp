@@ -14,6 +14,7 @@
 #include "chunkdb/logging.hpp"
 #include "durability_io.hpp"
 #include "feature_flags.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "file_permissions.hpp"
 #include "statement_control.hpp"
@@ -139,11 +140,19 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         RequireRecoverableOptions(request.name, manifest);
         result.parent_epoch = copy.cut.epoch;
         result.fork_revision = copy.cut.revision;
-        result.files = copy.files.size();
+        auto files = copy.files;
+        if (request.area) {
+            auto selected = SelectRestoredArea(staging, copy.cut, copy.files, *request.area, request.allow_split, request.cancelled);
+            files = std::move(selected.files);
+            result.chunks = selected.chunks;
+            result.split_revisions = std::move(selected.split_revisions);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_AFTER_AREA_ONCE");
+        }
+        result.files = files.size();
         result.bytes = copy.bytes;
         const auto owner = commit_owner_context_ ? std::optional(commit_owner_context_->scope()) : std::nullopt;
         if (owner != directory_manifest->commit_owner) throw std::runtime_error("destination commit owner scope changed");
-        result.epoch = RebindRestoredTable(staging, copy.cut, copy.files, owner, request.cancelled);
+        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled);
         manifest.store_id = result.epoch;
         manifest.commit_owner = owner;
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;
@@ -258,11 +267,7 @@ std::optional<FeedSlotRecords> RequireSlotResync(const std::filesystem::path& di
     if (!records) return std::nullopt;
     auto marked = *records;
     bool changed = false;
-    for (auto& slot : marked.slots) {
-        if (slot.lost || slot.resync) continue;
-        slot.resync = true;
-        changed = true;
-    }
+    for (auto& slot : marked.slots) changed = MarkFeedSlotRecordResync(slot) || changed;
     if (!changed) return std::nullopt;
     WriteFeedSlotRecords(dir, marked);
     return records;

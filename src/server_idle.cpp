@@ -249,9 +249,15 @@ bool IdleIo::Initialize(ServerConnection& connection) {
     session.watch_options.notify = [weak = std::weak_ptr<FeedIo>(server_.FeedIoHandle())] {
         if (auto io = weak.lock()) io->Wake();
     };
-    session.register_slot_watch = [weak = std::weak_ptr<FeedIo>(server_.FeedIoHandle())](std::shared_ptr<SlotWatch> state) {
-        if (auto io = weak.lock()) return io->RegisterSlot(std::move(state));
-        return false;
+    session.reserve_watch = [this, &connection] {
+        if (connection.watch_slot) return true;
+        auto count = server_.watch_count_.load();
+        while (count < server_.config_.max_watches && !server_.watch_count_.compare_exchange_weak(count, count + 1U)) {}
+        return connection.watch_slot = count < server_.config_.max_watches;
+    };
+    session.reserve_slot_watch = [weak = std::weak_ptr<FeedIo>(server_.FeedIoHandle())]() -> std::unique_ptr<SlotWatchReservation> {
+        if (auto io = weak.lock()) return io->ReserveSlot();
+        return {};
     };
     { std::lock_guard lock(server_.lifecycle_mutex_); session.backup_cancelled = server_.backup_stop_.get_token(); }
     connection.phase = server_.config_.proxy_protocol_v2 ? ServerConnection::Phase::kProxy : ServerConnection::Phase::kTls;
