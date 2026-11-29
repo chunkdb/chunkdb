@@ -293,12 +293,14 @@ bool ChunkStore::TryEvictCandidate(
         if (regular_chunk->deferred_wal_compaction && IsCheckpointDue(regular_chunk) &&
             !durability_poisoned_.load(std::memory_order_acquire)) {
             if (!secondary_indexes_) {
-                CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr, &ChunkStore::SkipSecondaryIndexFlush);
+                CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr,
+                    CheckpointFailureLog::kCheckpoint, &ChunkStore::SkipSecondaryIndexFlush);
             } else if (!SecondaryIndexRecoveryRequired()) {
                 // A cache miss can evict a chunk from any table. Keep the
                 // replayable WAL when eviction runs on a request thread.
                 if (background) {
-                    CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr, &ChunkStore::FlushKnownSecondaryIndexes);
+                    CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr,
+                        CheckpointFailureLog::kCheckpoint, &ChunkStore::FlushKnownSecondaryIndexes);
                 } else {
                     defer_index_checkpoint = true;
                 }

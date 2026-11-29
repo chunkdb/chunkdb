@@ -1479,8 +1479,10 @@ void InlineEvictionKeepsIndexedWalForMaintenance() {
 
 void BackupKeepsDefinitionsAndRestoreRebuildsRuns() {
     test::ScopedTempDir directory("chunkdb-secondary-index-backup");
-    const auto data_dir = directory.path() / "data";
-    const auto backup = directory.path() / "backup";
+    // Backup opens each path component without following symlinks.
+    const auto parent_dir = std::filesystem::canonical(directory.path());
+    const auto data_dir = parent_dir / "data";
+    const auto backup = parent_dir / "backup";
     TableFixture fixture(data_dir);
     assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
     assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
@@ -1491,7 +1493,7 @@ void BackupKeepsDefinitionsAndRestoreRebuildsRuns() {
     assert(ReadStoreManifest(backed_up)->indexes.size() == 1U);
     assert(!std::filesystem::exists(backed_up / "indexes"));
     {
-        TableCatalog disabled(TableFixture::Config(directory.path() / "disabled", 1024U));
+        TableCatalog disabled(TableFixture::Config(parent_dir / "disabled", 1024U));
         bool refused = false;
         try {
             (void)disabled.RestoreTable({.backup = backup, .table = "t", .name = "fork"});
@@ -1516,7 +1518,7 @@ void BackupKeepsDefinitionsAndRestoreRebuildsRuns() {
     assert(layers.identity.epoch == restored.epoch && !layers.runs.empty());
     assert(store.ReadChunkState(0, 0).written);
 
-    const auto shared_root = directory.path() / "shared";
+    const auto shared_root = parent_dir / "shared";
     { TableFixture enabled(shared_root); }
     auto config = TableFixture::Config(shared_root, 1024U);
     config.allow_multiple_processes = true;
@@ -1786,7 +1788,8 @@ void TableIndexDirectoryCrashBoundaries(const char* executable) {
         const bool creating = point == "index-directory-create";
         const bool unsynced = point == "index-directory-retire-unsynced";
         test::ScopedTempDir directory("chunkdb-index-directory-crash");
-        const auto data = directory.path() / "data";
+        // The child writes a backup beside the catalog before arming the restore failpoint.
+        const auto data = std::filesystem::canonical(directory.path()) / "data";
         assert(CrashChild(executable, data, point.data()) == 86);
         const auto root = data / "tables" / (creating ? "fork" : "t");
         assert(!std::filesystem::exists(root / "indexes" / "1"));

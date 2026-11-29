@@ -1,13 +1,13 @@
 # Related data
 
 chunkdb has no query planner and does not join tables.
-Each statement reads or writes one table at the coordinates you name, and a transaction covers one table.
+Each statement addresses one table at the coordinates you name. A transaction can read several tables at one snapshot and write one table.
 This page shows what to do instead, in the [CLI shell](QUICK_START.md#2-connect-the-shell).
 For indexed lookups by value, use a derived table keyed by that value. See [Known limitations](KNOWN_LIMITATIONS.md).
 
 ## Keep data read together in one table
 
-A transaction covers one table, so put the columns you read or change together in one table:
+Keep values that must change together in one table. You can put them in block columns or in chunk columns shared by the whole chunk.
 
 ```cql docs-check session=main
 CREATE TABLE terrain (kind u8, height i16) CHUNK 2 x 2
@@ -47,61 +47,23 @@ block 0 0
 
 ## Read related chunks of two tables
 
-What works today:
-
-- Within one table, `BEGIN` reads and writes any of its chunks at one snapshot and commits them together.
-- Within one table, `BEGIN READ ONLY` reads, scans and aggregates at one snapshot with no read-chunk limit; see [Transactions](TRANSACTIONS.md#read-only-transactions).
-- Across two tables, each read has its own snapshot; chunk versions show whether a write came between them.
-
-One transaction that reads two tables at one snapshot, or commits to both, needs cross-table transactions, which chunkdb does not have yet ([#136](https://github.com/chunkdb/chunkdb/issues/136)).
-
-Use a separate table when the data has its own writers, rights or feed consumers.
-Give both tables the same chunk size, read the same block or area from each, and match the results by coordinates in your client:
+Use separate tables when the data has its own writers, rights or feed consumers.
+Give them the same chunk size when you want to match chunks by coordinate.
+Open a read-only transaction on one connection, read the same chunk from each table, and match the results by coordinate in your client.
 
 ```cql docs-check session=main
 CREATE TABLE light (level u4) CHUNK 2 x 2
 SET BLOCK 0 0 IN light level = 9
-GET BLOCK 0 0 FROM terrain COLUMNS height
-GET BLOCK 0 0 FROM light
+BEGIN READ ONLY
+--blocks GET CHUNK 0 0 FROM terrain
+--blocks GET CHUNK 0 0 FROM light
+COMMIT
 ```
 
 ```output
 OK
 1
-height = 12
-level = 9
-```
-
-The two reads do not share a snapshot, so a write between them can make the results disagree.
-A transaction reads its first table at one snapshot and refuses a statement on another table.
-Here a read-only transaction reads two chunks of `terrain`, which writes from other connections cannot change while it is open, and refuses the read of `light`:
-
-```cql docs-check session=main
-SET BLOCK 2 0 IN terrain kind = 1, height = 7
-BEGIN READ ONLY
-GET BLOCK 0 0 FROM terrain COLUMNS height
-GET BLOCK 2 0 FROM terrain COLUMNS height
-GET BLOCK 0 0 FROM light
-ROLLBACK
-```
-
-```output
-2
 OK
-height = 12
-height = 7
-error: INVALID_ARGUMENT reason=invalid_argument a transaction covers one table: this one covers terrain
-OK
-```
-
-To detect a write between reads of two tables, read the chunk of each table with GET CHUNK and note its `version`:
-
-```cql docs-check session=main
---blocks GET CHUNK 0 0 FROM terrain
---blocks GET CHUNK 0 0 FROM light
-```
-
-```output
 version = 1
 schema_version = 1
 commit_time_ms = <time-ms>
@@ -115,14 +77,13 @@ commit_time_ms = <time-ms>
 present = 1 of 4 blocks
 block 0 0
   level = 9
+(nothing written)
 ```
 
-Then read both chunks again.
-If neither `version` changed, nothing wrote to either chunk between the passes and the first reads match one state of both tables.
-Otherwise repeat the reads.
-This holds only while each table keeps its epoch: SWAP TABLES, RESTORE TABLE, or DROP and CREATE start a new epoch, so also compare the `epoch` from DESCRIBE before the first pass and after the second.
-A chunk that GET CHUNK returns as (null) has no version, so the check holds only for chunks present in both passes.
-Rows read together from a transaction on one table are always consistent, so use one table when that matters.
+The reads use the revisions captured by the first GET, including if another connection writes to `light` before the second GET.
+Use GET AREA in the same transaction to match larger regions.
+To write a result based on both reads, use ordinary BEGIN and stage the result in one table. COMMIT checks both tables' read chunks before applying the write.
+See [Transactions](TRANSACTIONS.md) for limits and retries.
 
 ## Keep a derived table up to date
 

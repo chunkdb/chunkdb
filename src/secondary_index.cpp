@@ -692,6 +692,7 @@ void SecondaryIndex::LoadOrThrow(bool load_runs) {
 }
 
 void SecondaryIndex::RemoveUnlisted() {
+    const ScopedDurabilitySync derived(nullptr);
     std::set<std::uint64_t> listed;
     for (const auto& run : manifest_.runs) listed.insert(run.generation);
     auto generation_floor = manifest_.generation;
@@ -826,7 +827,10 @@ void SecondaryIndex::Rebuild(const IndexChunkSource& source) {
 
 void SecondaryIndex::RebuildFromSource(const IndexChunkSource& source) {
     std::uint64_t generation = manifest_.generation;
-    EnsureDirectoryPathExists(directory_, true);
+    {
+        const ScopedDurabilitySync derived(nullptr);
+        EnsureDirectoryPathExists(directory_, true);
+    }
     for (const auto& item : std::filesystem::directory_iterator(directory_)) {
         const auto name = item.path().filename().string();
         if (RemovePublicationTemporary(item.path(), name)) continue;
@@ -936,6 +940,9 @@ IndexRunRef SecondaryIndex::WriteRun(std::uint64_t generation, const std::vector
 
 IndexRunRef SecondaryIndex::WriteRunFile(const std::filesystem::path& path, std::uint64_t generation,
     bool durable, std::size_t chunk_count, const RunChunks& chunks, const RunEntries& entries) const {
+    // Index sync errors are handled by the index publication boundary.
+    // The caller can also be inside a live WAL or table manifest scope.
+    const ScopedDurabilitySync derived(nullptr);
     const auto dims = identity_.dims;
     IndexRunRef ref{.generation = generation};
     crypto::Sha256 digest;
@@ -1195,6 +1202,7 @@ void SecondaryIndex::PreparedRun::Publish() noexcept {
 }
 
 void SecondaryIndex::PublishManifest(IndexManifest next) {
+    const ScopedDurabilitySync derived(nullptr);
     CheckCancelled();
     RequireWriter();
     next.identity = identity_;

@@ -154,6 +154,7 @@ void FinishPrivateIndexRemoval(const std::filesystem::path& path, const StoreId&
 
 void PrepareTableIndexDirectory(const std::filesystem::path& path, const std::filesystem::path& slot,
     const StoreId& epoch, std::uint32_t id) {
+    const ScopedDurabilitySync derived(nullptr);
     EnsureDirectoryPathExists(path.parent_path(), true);
     (void)DirectoryPresent(path.parent_path());
     if (HasIndexOwner(path, epoch, id)) return;
@@ -373,6 +374,7 @@ void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
     index.Rebuild(source);
     CheckStatementCancellation();
     // A previous attempt could have created this entry and failed its sync.
+    const ScopedDurabilitySync derived(nullptr);
     SyncDirectoryPath(path.parent_path());
 }
 

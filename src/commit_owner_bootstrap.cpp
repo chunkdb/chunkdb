@@ -166,7 +166,7 @@ DataDirManifest CommitOwnerBootstrap::InitializeDirectory(const std::filesystem:
         if (pending->kind != CommitOwnerBootstrapKind::kDirectory) Bad("creation kind differs");
         decision = *pending;
     } else {
-        DataDirManifest target{.features = kDirectoryBaselineFeatures, .data_dir_id = NewStoreId(), .options = {}};
+        DataDirManifest target{.features = kDefaultFeatures, .data_dir_id = NewStoreId(), .options = {}};
         target.commit_owner = CommitOwnerScope{target.data_dir_id, NewStoreId(), CommitOwnerRole::kCatalog};
         decision = {CommitOwnerBootstrapKind::kDirectory, SerializeDataDirManifest(target)};
     }

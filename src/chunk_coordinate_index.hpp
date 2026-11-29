@@ -46,6 +46,15 @@ struct alignas(64) CoordinateRun {
 struct ChunkCoordinateNode {
     std::atomic<std::uint64_t> revision{0U};
     std::atomic<bool> populated{false};
+    std::atomic<std::uint32_t> present_blocks{0U};
+    // Serialized by this coordinate's checkpoint file ownership.
+    std::uint64_t checkpoint_count_revision = 0U;
+    std::uint32_t checkpoint_blocks = 0U;
+    bool has_count_file = false;
+    bool rewrite_count_file = false;
+    [[nodiscard]] bool NeedsCheckpointCount(std::uint64_t at, std::size_t count) const noexcept {
+        return rewrite_count_file || (at > checkpoint_count_revision && count != checkpoint_blocks);
+    }
     // The owning index mutex protects this independently checked boundary.
     std::optional<ChunkIndexRecord> retained_empty;
     // Set and moved under the owning index mutex; a writer reads it after
@@ -54,6 +63,11 @@ struct ChunkCoordinateNode {
 };
 
 class ChunkCoordinateIndex;
+
+struct CoordinateStatsDelta {
+    std::int64_t chunks = 0;
+    std::int64_t present_blocks = 0;
+};
 
 // The caller retains its pinned chunk and exclusive chunk lock until this
 // reservation is published or destroyed; cache_slot is borrowed for that span.
@@ -65,7 +79,9 @@ class CoordinateReservation {
     CoordinateReservation(CoordinateReservation&& other) noexcept;
     CoordinateReservation& operator=(CoordinateReservation&& other) noexcept;
     ~CoordinateReservation();
-    void Publish(bool populated, std::uint64_t revision) noexcept;
+    // A transaction accumulates deltas while it publishes member identities.
+    void Publish(bool populated, std::uint64_t revision, std::size_t before, std::size_t after,
+        CoordinateStatsDelta* transaction_delta = nullptr) noexcept;
 
   private:
     friend class ChunkCoordinateIndex;
@@ -87,6 +103,7 @@ struct RecoveredCoordinateIdentity {
     ChunkCoord coord;
     std::uint64_t revision = 0U;
     bool populated = false;
+    std::uint32_t present_blocks = 0U;
 };
 
 class ChunkCoordinateIndex {
@@ -102,9 +119,11 @@ class ChunkCoordinateIndex {
     // Admission is read-only; repairs start only after all other structures pass.
     void CompleteRecovery();
     void AdmitUnlistedLog(const LargeChunkCoord& coord);
+    void AdmitCount(const std::filesystem::path& path, const ChunkCoord& coord);
+    void AdmitCountTemporary(std::filesystem::path path);
     // Candidate construction only; no request may use this owner yet.
     void ObserveRecovered(const ChunkCoord& coord, const ChunkState& state);
-    void ObserveRecoveredIdentity(const ChunkCoord& coord, std::uint64_t revision, bool populated);
+    void ObserveRecoveredIdentity(const RecoveredCoordinateIdentity& state);
     // Prepare every allocation and validate the complete publication before
     // atomically replacing only the changed nodes of a read-only index.
     void RefreshReadOnly(std::span<const RecoveredCoordinateIdentity> updates,
@@ -136,7 +155,16 @@ class ChunkCoordinateIndex {
     [[nodiscard]] std::uint64_t inventory_generation() const noexcept { return inventory_generation_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t tombstone_count() const;
     [[nodiscard]] std::uint64_t populated_count() const;
-    void PublishTombstone(const ChunkIndexRecord& record);
+    // True if this call installed a new deletion boundary.
+    bool PublishTombstone(const ChunkIndexRecord& record);
+    [[nodiscard]] StoreCoordinateStats stats() const;
+    // A transaction calls this once after publishing all its members.
+    void PublishStatsDelta(const CoordinateStatsDelta& delta) noexcept;
+    // The caller owns the coordinate's checkpoint files and has published
+    // the image identified by the record.
+    void PublishCheckpointCount(ChunkCoordinateNode& node, const ChunkIndexRecord& record);
+    // After the tombstone and its replication event have been published.
+    void RemoveCheckpointCount(const ChunkCoord& coord, ChunkCoordinateNode* node);
     void Compact(std::uint64_t before, std::uint64_t completed_frontier);
 
   private:
@@ -167,7 +195,11 @@ class ChunkCoordinateIndex {
     bool WalkChanged(bool has_from, const ChunkCoord& from, bool inclusive, std::uint64_t since,
         std::size_t budget, ChunkCoord& resume, const ChunkCoord* until, Visit&& visit) const;
     void ReleaseReservation(CoordinateReservation& reservation) noexcept;
-    void PublishReservation(CoordinateReservation& reservation, bool populated, std::uint64_t revision) noexcept;
+    void PublishPresentBlockDelta(std::int64_t delta) noexcept;
+    void PublishReservation(CoordinateReservation& reservation, bool populated, std::uint64_t revision,
+        std::size_t before, std::size_t after, CoordinateStatsDelta* transaction_delta) noexcept;
+    // Requires publication_mutex_.
+    void AppendRecord(const ChunkIndexRecord& record);
     void PublishInventory(const IndexInventoryHeader& header, std::span<const IndexInventoryEntry> entries);
     void AdmitLog(const Shard& shard, const std::filesystem::path& path, std::uint64_t cut);
     [[nodiscard]] std::filesystem::path LogPath(const LargeChunkCoord& coord) const;
@@ -180,6 +212,8 @@ class ChunkCoordinateIndex {
     mutable std::mutex mutex_;
     Coordinates coordinates_;
     std::set<ChunkCoord> populated_;
+    // Stats publish complete transaction deltas under mutex_ independently of scan membership.
+    std::uint64_t populated_stats_count_ = 0U;
     // Lower boundary -> run; the first run starts at the lowest coordinate
     // and is never removed. Runs are reused, not freed: a writer may still
     // raise the maximum of a run its node just left, which only widens it.
@@ -191,7 +225,12 @@ class ChunkCoordinateIndex {
     IndexInventoryHeader inventory_;
     std::map<LargeChunkCoord, Shard> shards_;
     std::map<LargeChunkCoord, Shard> unlisted_;
+    // Latest legacy live records, retained until a tombstone supersedes them.
+    std::map<ChunkCoord, ChunkIndexRecord> retained_live_hints_;
+    std::map<ChunkCoord, ChunkIndexRecord> recovered_count_records_;
+    std::vector<std::filesystem::path> count_temporaries_;
     std::uint64_t maximum_recovered_revision_ = 0U;
+    std::atomic<std::uint64_t> present_blocks_{0U};
     std::atomic<std::uint64_t> deletion_floor_{0U};
     std::atomic<bool> failed_{false};
     std::atomic<std::uint64_t> inventory_generation_{0U};

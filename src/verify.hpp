@@ -32,6 +32,9 @@ struct VerifyCounters {
     const std::filesystem::path& table_dir,
     std::ostream& out);
 
+// Checks sealed archive records and the files they reference without writing.
+[[nodiscard]] VerifyCounters VerifyWalArchive(const std::filesystem::path& archive, std::ostream& out);
+
 // Checks the commit group owner of a directory for an admitted scope without
 // changing it. VerifyDataDirectory only admits the initial INACTIVE root.
 // Journal records are checked as records only; member frames are not checked.

@@ -36,8 +36,8 @@ CatalogFeed::CatalogFeed(Reader reader, std::size_t buffer_bytes, std::unique_pt
 
 void CatalogFeed::Begin() { clock_->Begin(); }
 
-std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events) const {
-    std::string out = ">7\r\n";
+std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events, bool whole) const {
+    std::string out = ">8\r\n";
     Protocol::AppendBulk(out, "catalog");
     Protocol::AppendBulk(out, StoreIdHex(clock_->epoch()));
     Protocol::AppendInteger(out, revision);
@@ -62,6 +62,7 @@ std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, con
     }
     // Catalog changes belong to no transaction.
     Protocol::AppendNull(out);
+    Protocol::AppendBoolean(out, whole);
     return out;
 }
 
@@ -72,8 +73,8 @@ std::shared_ptr<const std::string> CatalogFeed::Whole(bool users) {
             full.push_back(Event{.key = &key, .action = "create", .data = &value.full});
             if (value.limited) limited.push_back(Event{.key = &key, .action = "create", .data = &*value.limited});
         }
-        whole_full_ = std::make_shared<const std::string>(Push(revision_, {}, full));
-        whole_limited_ = std::make_shared<const std::string>(Push(revision_, {}, limited));
+        whole_full_ = std::make_shared<const std::string>(Push(revision_, {}, full, table_inventory_complete_));
+        whole_limited_ = std::make_shared<const std::string>(Push(revision_, {}, limited, table_inventory_complete_));
         whole_revision_ = revision_;
     }
     return users ? whole_full_ : whole_limited_;
@@ -81,6 +82,7 @@ std::shared_ptr<const std::string> CatalogFeed::Whole(bool users) {
 
 void CatalogFeed::ClearLocked() noexcept {
     built_ = false;
+    table_inventory_complete_ = false;
     known_ = revision_;
     records_.clear();
     history_.clear();
@@ -102,6 +104,12 @@ void CatalogFeed::TrimLocked() noexcept {
 }
 
 void CatalogFeed::RetryLocked(const CatalogState& state) {
+    const bool complete = state.unknown_tables.empty();
+    if (complete != table_inventory_complete_) {
+        table_inventory_complete_ = complete;
+        whole_full_.reset();
+        whole_limited_.reset();
+    }
     retry_.clear();
     retry_.insert(state.unknown_tables.begin(), state.unknown_tables.end());
     retry_.insert(state.unknown_slots.begin(), state.unknown_slots.end());
@@ -148,8 +156,8 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
             const bool unread = !state.unknown_tables.empty() || !state.unknown_slots.empty();
             clock_->Hold(unread);
             if (!unread) clock_->Settle(revision);
-            RetryLocked(state);
             std::lock_guard lock(mutex_);
+            RetryLocked(state);
             // The last subscription left while the state was read.
             if (!built_) return;
             const std::set<std::string, std::less<>> tables(read.tables.begin(), read.tables.end());
