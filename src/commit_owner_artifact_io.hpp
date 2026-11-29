@@ -60,7 +60,7 @@ class CommitGroupJournalFile {
     [[nodiscard]] std::uint64_t MeasuredBytes() const;
     // Refuses an extent change during the scan; a tail-free result admits its end.
     [[nodiscard]] CommitJournalScan Scan(const CommitJournalInventory& certified,
-        std::span<const std::uint64_t> cursors = {}, const CommitJournalVisitor& visit = {});
+        std::span<const std::uint64_t> cursors = {});
     // Appends one completely admitted record at the admitted end without
     // syncing it, and returns the new end.
     std::uint64_t Append(std::span<const std::uint8_t> record);

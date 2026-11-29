@@ -62,13 +62,15 @@ class StreamSource final : public wal_detail::GroupReplaySource {
     }
 
     bool HasLaterFrameHeader(std::size_t cursor) override { return HasLaterFrame(cursor, false); }
-    bool HasLaterCompleteFrame(std::size_t cursor) override {
+    bool HasLaterCompleteFrame(std::size_t cursor,
+        std::optional<std::pair<std::size_t, std::size_t>> payload) override {
         constexpr auto minimum = kWalFrameFixedHeaderSize + kWalFrameHeaderCrcSize + kWalFrameTrailerSize;
-        return size_ - cursor > minimum && HasLaterFrame(cursor, true);
+        return size_ - cursor > minimum && HasLaterFrame(cursor, true, payload);
     }
 
   private:
-    bool HasLaterFrame(std::size_t cursor, bool require_body) {
+    bool HasLaterFrame(std::size_t cursor, bool require_body,
+        std::optional<std::pair<std::size_t, std::size_t>> payload = {}) {
         std::vector<std::uint8_t> block(kScanBytes + kWalFrameMagicSize - 1U);
         std::vector<std::uint8_t> candidate;
         for (auto position = cursor + 1U; position < size_;) {
@@ -88,7 +90,12 @@ class StreamSource final : public wal_detail::GroupReplaySource {
                     header_size - kWalFrameFixedHeaderSize);
                 if (Crc32(candidate.data() + kWalFrameMagicSize, header_size - kWalFrameMagicSize - kWalFrameHeaderCrcSize) !=
                     ReadLe32(candidate, header_size - kWalFrameHeaderCrcSize)) continue;
-                if (!require_body || HasCheckedBody(at, header_size, ReadLe32(candidate, 28U))) return true;
+                if (!require_body) return true;
+                const auto body_size = ReadLe32(candidate, 28U);
+                const auto total = static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
+                if (payload && at >= payload->first && at < payload->second && total <= payload->second - at)
+                    continue;
+                if (HasCheckedBody(at, header_size, body_size)) return true;
             }
             position += step;
         }

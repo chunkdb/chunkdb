@@ -23,6 +23,7 @@
 #include "process_lock.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 #include "wal_writer.hpp"
 
 #ifdef _WIN32
@@ -466,6 +467,54 @@ void RecoveryInputContentBinding() {
             RewritePreservingWriteTime(records.paths[0], records.wals[0]);
         }, discard);
     });
+
+    auto bad_tail = records.wals[0];
+    bad_tail.back() ^= 1U;
+    RewritePreservingWriteTime(records.paths[0], bad_tail);
+    bool saw_tail = false;
+    std::optional<CommitGroupRecoveryInputs> admitted;
+    RejectWith("owner artifact bytes changed during scan", [&] {
+        admitted = owner.DiscoverRecoveryInputs([](const auto&, bool, const auto&) {},
+            [](const auto&) { assert(false); }, [&](const auto& wal) {
+                assert(wal.scan.end == CommitGroupWalEnd::kCrashTail && wal.measured_bytes == bad_tail.size());
+                saw_tail = true;
+                // Repair after the scanner classifies the tail and before it
+                // can bind those facts to a digest of the now-complete file.
+                RewritePreservingWriteTime(records.paths[0], records.wals[0]);
+            });
+    });
+    assert(saw_tail && !admitted && LoadFile(records.paths[0]) == records.wals[0]);
+}
+
+void RecoveryScratchWriteFailure() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    const auto selected = PrepareRecoveryFixture(f.root, owner);
+    const auto root_bytes = SerializeCommitOwnerRoot(selected);
+    Save(f.root / kRoot, root_bytes);
+    const RecoveryRecords records(f.root);
+    const auto journal_path = Leaf(f.root, selected.reference_context);
+    Append(journal_path, records.decision);
+    Append(journal_path, Decision(CommitGroupId{7U}));
+    const auto journal = LoadFile(journal_path);
+    for (std::size_t i = 0U; i < records.paths.size(); ++i) records.SaveWal(i);
+
+    std::optional<txn_test::ScopedEnv> full;
+    std::optional<CommitGroupRecoveryInputs> admitted;
+    unsigned visited = 0U;
+    const auto journal_visitor = [&](const auto& record, bool, const auto&) {
+        ++visited;
+        assert(visited == 1U && record.kind == CommitRecordKind::kDecision && record.group == kRecoveryGroup);
+        full.emplace("CHUNKDB_FAILPOINT_GROUP_RECOVERY_SCRATCH_ENOSPC_ONCE", "1");
+    };
+    const auto unexpected_wal = [](const auto&) { assert(false); };
+    RejectWith("write commit group recovery scratch", [&] {
+        admitted = owner.DiscoverRecoveryInputs(journal_visitor, unexpected_wal, unexpected_wal);
+    });
+    assert(visited == 1U && !admitted);
+    assert(LoadFile(journal_path) == journal);
+    for (std::size_t i = 0U; i < records.paths.size(); ++i) assert(LoadFile(records.paths[i]) == records.wals[i]);
+    assert(LoadFile(f.root / kRoot) == Bytes(root_bytes.begin(), root_bytes.end()));
 }
 
 struct MembershipFacts {
@@ -1025,6 +1074,7 @@ int main(int argc, char** argv) {
     const std::array cases{Case{"absent", Absent}, Case{"bootstrap", Bootstrap}, Case{"inactive-generation", InactiveGeneration},
         Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection},
         Case{"recovery-input-binding", RecoveryInputBinding}, Case{"recovery-content-binding", RecoveryInputContentBinding},
+        Case{"recovery-scratch-write-failure", RecoveryScratchWriteFailure},
         Case{"recovery-membership", RecoveryMembership}, Case{"recovery-native-proofs", RecoveryNativeProofs},
         Case{"standalone-recovery-native-proofs", StandaloneRecoveryNativeProofs}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {

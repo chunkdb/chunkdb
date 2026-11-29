@@ -105,6 +105,13 @@ struct VarRecordOrder {
     std::optional<std::uint32_t> replacement_bytes{};
 };
 
+[[nodiscard]] bool ValidMessageValue(const std::vector<std::uint8_t>& wal, std::size_t at, std::size_t size) {
+    if (size == 0U) return false;
+    const std::size_t channel = wal[at];
+    return channel != 0U && channel <= size - 1U && size - 1U - channel <= kMaxFeedMessageBytes &&
+        IsValidFeedChannel(std::string_view(reinterpret_cast<const char*>(wal.data() + at + 1U), channel));
+}
+
 // Checks a value record and its order. Replay also retains the operation.
 template <bool KeepReplay>
 [[nodiscard]] std::string ParseVarRecord(
@@ -218,9 +225,8 @@ template <bool KeepReplay = true>
         static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
     if (total64 > kMaxWalFrameBytes)
         throw std::runtime_error("WAL frame exceeds its byte limit");
-    // The header is CRC-valid, so its declared extent can be trusted from
-    // here on: any later failure is in a frame that ends at or past EOF
-    // exactly when this holds.
+    // Ordinary replay uses the checked header's declared extent for its tail
+    // rule. Group discovery checks that extent separately if the body fails.
     *reaches_end = total64 >= file_remaining.value_or(remaining);
     if (total64 > remaining) {
         // A crash inside one mutation's append: the frame is torn and is
@@ -229,7 +235,6 @@ template <bool KeepReplay = true>
         return false;
     }
     const auto total = static_cast<std::size_t>(total64);
-    if constexpr (!KeepReplay) frame->size = total;  // Checked header extent, even if the body CRC fails.
     const std::size_t records_begin = cursor + header_size;
     const std::size_t records_end = records_begin + body_size;
     if (Crc32(wal.data() + records_begin, body_size) != ReadLe32(wal, records_end)) {
@@ -302,10 +307,7 @@ template <bool KeepReplay = true>
         } else if (type == kWalTlvMessage) {
             // Channel length u8, the channel, then the payload.
             const std::size_t body = at + kWalTlvHeaderSize;
-            const std::size_t channel = length == 0U ? 0U : wal[body];
-            if (!messages_enabled || frame->message || frame->gc || length == 0U || channel == 0U ||
-                length - 1U < channel || length - 1U - channel > kMaxFeedMessageBytes ||
-                !IsValidFeedChannel(std::string_view(reinterpret_cast<const char*>(wal.data() + body + 1U), channel))) {
+            if (!messages_enabled || frame->message || frame->gc || !ValidMessageValue(wal, body, length)) {
                 *stop_reason = !messages_enabled ? "tlv_message_without_feature" :
                     (frame->message ? "tlv_duplicate_message" : "tlv_message_invalid");
                 return false;
@@ -492,6 +494,58 @@ template <bool KeepReplay = true>
         end += kWalTlvHeaderSize + ReadLe16(wal, end + 2U);
     }
     return false;
+}
+
+// A complete, structurally delimited MESSAGE can precede a torn header CRC.
+// Only a candidate fully contained in its binary payload is excluded.
+[[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> DelimitedMessagePayload(
+    const wal_detail::FrameWindow& window, std::size_t file_offset) {
+    const auto& wal = window.bytes;
+    const auto start = window.offset;
+    if (wal.size() - start < kWalFrameFixedHeaderSize || ReadLe16(wal, start + 20U) != 0U) return {};
+    const auto tlv_end = start + kWalFrameFixedHeaderSize + ReadLe16(wal, start + 22U);
+    if (tlv_end > wal.size()) return {};
+    std::optional<std::pair<std::size_t, std::size_t>> payload;
+    for (auto at = start + kWalFrameFixedHeaderSize; at < tlv_end;) {
+        if (tlv_end - at < kWalTlvHeaderSize) return {};
+        const auto body = at + kWalTlvHeaderSize;
+        const auto length = ReadLe16(wal, at + 2U);
+        if (length > tlv_end - body) return {};
+        if (ReadLe16(wal, at) == kWalTlvMessage) {
+            if (payload || !ValidMessageValue(wal, body, length)) return {};
+            payload.emplace(file_offset + (body - start) + 1U + wal[body], file_offset + (body - start) + length);
+        }
+        at = body + length;
+    }
+    return payload;
+}
+
+[[nodiscard]] bool HasFramingAfterDamagedBody(wal_detail::GroupReplaySource& source,
+    const wal_detail::FrameWindow& window, std::size_t offset) {
+    const auto& wal = window.bytes;
+    const auto start = window.offset;
+    const auto body = start + kWalFrameFixedHeaderSize + ReadLe16(wal, start + 22U) + kWalFrameHeaderCrcSize;
+    const auto declared_bytes = body - start + ReadLe32(wal, start + 28U) + kWalFrameTrailerSize;
+    const auto count = ReadLe32(wal, start + 24U);
+    auto end = body;
+    std::uint32_t records = 0U;
+    for (; records < count && wal.size() - end >= kWalRecordHeaderSize; ++records) {
+        const auto value = end + kWalRecordHeaderSize;
+        const auto size = ReadLe32(wal, end + 1U);
+        if (size > wal.size() - value) break;
+        end = value + size;
+    }
+    const auto payload_end = offset + (end - start);
+    if (count != 0U && records == count && wal.size() - end >= kWalFrameTrailerSize &&
+        Crc32(wal.data() + body, end - body) == ReadLe32(wal, end)) {
+        // The original body CRC establishes this boundary independently of
+        // the declared body length, which can point inside the later frame.
+        return source.HasLaterFrameHeader(payload_end + kWalFrameTrailerSize - 1U);
+    }
+    // The record extents bound the payloads already traversed. In the
+    // remaining ambiguous region require a complete, independently checked frame.
+    return (declared_bytes < source.Size() - offset && source.HasLaterFrameHeader(offset + declared_bytes - 1U)) ||
+        source.HasLaterCompleteFrame(payload_end - 1U);
 }
 
 // Applies a frame's value records the way spans apply: blindly, so a WAL
@@ -781,15 +835,21 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
                 (features.incompat & kFeatureMessages) != 0U, &frame, &reason, &reaches_end, &intact,
                 source.Size() - offset, &schema)) {
             if (!intact) {
-                // With a checked header, scan after the declared frame, beginning
-                // with the byte immediately after the damaged body checksum.
-                const auto search_after = reason == "frame_crc_mismatch" ? offset + frame.size - 1U : offset;
-                if (reason == "partial_frame_header") {
+                if (reason == "frame_crc_mismatch" || reason == "partial_frame_body") {
+                    if (!HasFramingAfterDamagedBody(source, window, offset))
+                        return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
+                } else if (reason == "partial_frame_header" || reason == "frame_header_crc_mismatch") {
+                    const auto payload = (features.incompat & kFeatureMessages) != 0U
+                        ? DelimitedMessagePayload(window, offset) : std::nullopt;
                     // A tentative extent may be wrong in more than one field.
                     // A complete later frame makes the unchecked suffix ambiguous.
-                    if (!HasFrameAfterDamagedTlvLength(window.bytes, window.offset) && !source.HasLaterCompleteFrame(offset))
+                    const bool later = reason == "frame_header_crc_mismatch" && !payload
+                        ? source.HasLaterFrameHeader(offset)
+                        : HasFrameAfterDamagedTlvLength(window.bytes, window.offset) ||
+                            source.HasLaterCompleteFrame(offset, payload);
+                    if (!later)
                         return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
-                } else if (reaches_end || !source.HasLaterFrameHeader(search_after)) {
+                } else if (reaches_end || !source.HasLaterFrameHeader(offset)) {
                     return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
                 }
             }

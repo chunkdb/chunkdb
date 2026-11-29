@@ -69,6 +69,13 @@ struct Observers {
     ~Observers() { SetFileSyncObserverForTests({}); SetDirectorySyncObserverForTests({}); }
 };
 
+template <typename Journal>
+concept JournalScanAcceptsVisitor = requires(Journal& journal, const CommitJournalInventory& inventory,
+    std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) {
+    journal.Scan(inventory, cursors, visit);
+};
+static_assert(!JournalScanAcceptsVisitor<CommitGroupJournalFile>);
+
 void CompleteNativeIdentity() {
     CommitOwnerNativeIdentity first; first.volume = 7U; first.file[0U] = 3U;
     auto next = first; next.file[8U] = 1U;

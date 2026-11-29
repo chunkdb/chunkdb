@@ -208,6 +208,26 @@ void CutsAndDamage() {
     wal[prefix.size() + oversized_tlv.size() - 1U] ^= 1U;
     RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
 
+    // The checked body length points into the following GROUP header or past
+    // EOF. Neither declaration can hide the complete following frame.
+    const auto reject_overlap = [&](std::uint32_t extension, std::string_view reason) {
+        auto overlap = Frame(3U);
+        const auto body_size = ReadLe32(overlap, 28U) + extension;
+        for (unsigned i = 0U; i < 4U; ++i) overlap[28U + i] = static_cast<std::uint8_t>(body_size >> (i * 8U));
+        const auto crc_at = FrameBodyOffset(overlap) - kWalFrameHeaderCrcSize;
+        const auto crc = Crc32(overlap.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize);
+        for (unsigned i = 0U; i < kWalFrameHeaderCrcSize; ++i)
+            overlap[crc_at + i] = static_cast<std::uint8_t>(crc >> (i * 8U));
+        wal = prefix;
+        Append(wal, overlap);
+        Append(wal, following_group);
+        RejectWith(reason, [&] { (void)Scan(wal, geometry); });
+        wal[prefix.size() + overlap.size() - 1U] ^= 1U;
+        RejectWith(reason, [&] { (void)Scan(wal, geometry); });
+    };
+    reject_overlap(12U, "frame_crc_mismatch");
+    reject_overlap(static_cast<std::uint32_t>(following_group.size()) + 1U, "partial_frame_body");
+
     // Neither length can establish the earlier extent. The complete later
     // GROUP frame still makes the suffix ambiguous and prevents a crash cut.
     wal = prefix;
@@ -266,7 +286,7 @@ void DamagedBodyContainingFrame() {
 
     Bytes outer;
     WalFrameBuilder writer(&outer, 2U);
-    writer.AppendVarPut({2U, 0U}, std::span(following).first(FrameBodyOffset(following)));
+    writer.AppendVarPut({2U, 0U}, following);
     (void)writer.Finish(2U, 20U);
     auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
     const auto cut = wal.size();
@@ -339,8 +359,11 @@ void TornPublishContainingFrame() {
     auto damaged = embedded;
     damaged.back() ^= 1U;
     accepts_tail(damaged);
+    accepts_tail(embedded);
     const auto wal = interrupted(embedded);
-    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry, features); });
+    auto separate = wal;
+    Append(separate, embedded);
+    RejectWith("frame_header_crc_mismatch", [&] { (void)Scan(separate, geometry, features); });
     for (const bool stream : {false, true}) {
         ChunkState state;
         state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);

@@ -64,8 +64,9 @@ class CommitGroupCoordinator {
     // store. The caller must own exclusive writer admission, with metadata
     // recovery complete and table opens and mutations excluded. Visitors
     // collect private facts only and discard all of them on refusal. Each
-    // WAL's frame visits precede its WAL visit. Journal, history-only epochs
-    // and rollback evidence need separate admission before repair.
+    // WAL's frame visits and its pathname and extent checks precede its WAL
+    // visit. Byte binding and inventory revalidation follow. Journal,
+    // history-only epochs and rollback evidence need separate admission before repair.
     CommitGroupLiveWalInventory DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
         const CommitGroupLiveWalVisitor& visit_wal) const;
     // Recheck the complete live namespace immediately before admitting a plan.

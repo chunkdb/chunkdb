@@ -346,6 +346,10 @@ CommitGroupScratchIo MakeRecoveryScratch() {
         [file](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(*file, offset, bytes); },
         [file](std::uint64_t offset, std::span<const std::uint8_t> bytes) {
             if (!*file) *file = OpenRecoveryScratch();
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_GROUP_RECOVERY_SCRATCH_ENOSPC_ONCE")) {
+                WriteAt(*file, offset, bytes.first(bytes.size() / 2U));
+                throw std::system_error(ENOSPC, std::generic_category(), "write commit group recovery scratch");
+            }
             WriteAt(*file, offset, bytes);
         },
     };
@@ -652,6 +656,14 @@ void HashNativeThrough(const Native& file, std::uint64_t& at, std::uint64_t end,
     }
 }
 
+[[nodiscard]] crypto::Sha256Digest HashNativeBytes(const Native& file, std::uint64_t extent) {
+    crypto::Sha256 hash;
+    std::uint64_t at = 0U;
+    HashNativeThrough(file, at, extent, hash);
+    if (Extent(file) != extent) Damage("owner artifact extent changed during binding");
+    return hash.Finish();
+}
+
 void RequireProofBytes(const Native& file, std::uint64_t measured, std::uint64_t bytes, const crypto::Sha256Digest& expected) {
     crypto::Sha256 hash;
     std::uint64_t at = 0U;
@@ -726,7 +738,7 @@ class NativeArtifactBindings {
     }
 
     void FileBytes(const Native& file, std::uint64_t extent, std::uint64_t complete = 0U,
-        const crypto::Sha256Digest* scanned = nullptr) {
+        const crypto::Sha256Digest* scanned = nullptr, const crypto::Sha256Digest* before_scan = nullptr) {
         crypto::Sha256 content;
         std::uint64_t at = 0U;
         if (scanned) {
@@ -737,7 +749,9 @@ class NativeArtifactBindings {
         }
         HashNativeThrough(file, at, extent, content);
         if (Extent(file) != extent) Damage("owner artifact extent changed during binding");
-        hash_.Update(content.Finish());
+        const auto digest = content.Finish();
+        if (before_scan && digest != *before_scan) Damage("owner artifact bytes changed during scan");
+        hash_.Update(digest);
     }
 
     [[nodiscard]] crypto::Sha256Digest Finish() { return hash_.Finish(); }
@@ -786,7 +800,10 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
             const auto file = OpenChild(chunk_dir, wal, false, false, false, false, wal_label);
             const auto extent = bindings.File("wal", wal, file);
             CommitGroupWalScan scan;
+            std::optional<crypto::Sha256Digest> before_scan;
             if (schema) {
+                // The scanner's complete-prefix digest omits the bytes used to classify a tail.
+                before_scan = HashNativeBytes(file, extent);
                 NativeFileInput buffer(file, extent);
                 std::istream input(&buffer);
                 input.exceptions(std::ios_base::badbit);
@@ -794,8 +811,9 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
             }
             RequireChildBinding(chunk_dir, file, wal, false, wal_label);
             if (Extent(file) != extent) Damage("live WAL extent changed during discovery");
-            bindings.FileBytes(file, extent, scan.complete_bytes, schema ? &scan.complete_sha256 : nullptr);
             if (schema) visit_wal({manifest.store_id, coord, geometry.dims(), extent, scan});
+            bindings.FileBytes(file, extent, scan.complete_bytes, schema ? &scan.complete_sha256 : nullptr,
+                before_scan ? &*before_scan : nullptr);
         });
         RequireChildBinding(table, chunk_dir, name, true, label);
     });
@@ -903,7 +921,7 @@ crypto::Sha256Digest CommitGroupJournalFile::ReadBinding(const CommitJournalScan
     return bindings.Finish();
 }
 CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& certified,
-    std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) {
+    std::span<const std::uint64_t> cursors) {
     // A refused scan withdraws any end admitted before it; only a complete scan admits a new one.
     impl_->end.reset();
     impl_->tail = false;
@@ -912,7 +930,7 @@ CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& cer
     const auto& file = impl_->file;
     const auto measured = Extent(file);
     auto scan = ScanCommitJournal(certified, measured,
-        [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(file, offset, bytes); }, cursors, visit);
+        [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(file, offset, bytes); }, cursors);
     if (Extent(file) != measured) Damage("journal changed during admission");
     if (impl_->writable) impl_->groups = scan.groups;
     impl_->tail = scan.complete_bytes != measured;

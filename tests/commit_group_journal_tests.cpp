@@ -203,8 +203,13 @@ void TailShapes() {
         Put(swallowed.bytes, cut + 8U, declared, 8U);
         Put(swallowed.bytes, cut + 48U, declared - 68U, 8U);
         Put(swallowed.bytes, cut + 60U, Crc32(swallowed.bytes.data() + cut, 60U), 4U);
-        RejectWith("framing continues at offset " + std::to_string(swallowed.ends[2]),
-            [&] { (void)Scan(swallowed.bytes, inventory); });
+        const auto reject_swallowed = [&] {
+            RejectWith("framing continues at offset " + std::to_string(swallowed.ends[2]),
+                [&] { (void)Scan(swallowed.bytes, inventory); });
+        };
+        reject_swallowed();
+        swallowed.bytes[swallowed.ends[2] - 1U] ^= 0x01U;
+        reject_swallowed();
     }
     // A zeroed seal header leaves its nested decision header valid, so the scan
     // reports later framing; no build writes seals into a live journal.
@@ -215,9 +220,8 @@ void TailShapes() {
     auto embedded = base; embedded.Add(Decision(kB, 1U, Bytes(header.begin(), header.begin() + 64)));
     std::fill_n(embedded.bytes.begin() + static_cast<std::ptrdiff_t>(cut), 64U, 0U);
     RejectWith("framing continues", [&] { (void)Scan(embedded.bytes, inventory); });
-    // With a valid header the search starts after the declared body, so the
-    // embedded header of a torn final record is not mistaken for later framing.
-    auto embedded_crc = base; embedded_crc.Add(Decision(kB, 1U, Bytes(header.begin(), header.begin() + 64)));
+    // A structurally delimited tag can contain a complete checked record.
+    auto embedded_crc = base; embedded_crc.Add(Decision(kB, 1U, Bytes(header.begin(), header.end())));
     auto embedded_torn = embedded_crc;
     embedded_torn.bytes.pop_back();
     tail(embedded_torn.bytes, cut);

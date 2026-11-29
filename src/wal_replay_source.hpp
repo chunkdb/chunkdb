@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include <utility>
+
 #include "commit_group_wal.hpp"
 #include "wal_replay.hpp"
 
@@ -25,7 +28,9 @@ class ReplaySource {
 class GroupReplaySource : public ReplaySource {
   public:
     // A complete extent with independently checked header and body CRCs.
-    virtual bool HasLaterCompleteFrame(std::size_t position) = 0;
+    // A candidate wholly enclosed by a known payload is part of that payload.
+    virtual bool HasLaterCompleteFrame(std::size_t position,
+        std::optional<std::pair<std::size_t, std::size_t>> payload = {}) = 0;
 };
 
 WalReplayResult ReplayFromSource(ReplaySource& source, const Geometry& geometry,
