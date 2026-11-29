@@ -59,7 +59,7 @@ To rename a table without replacing another one, run `ALTER TABLE world RENAME T
 
 ## Apply schema and grant migrations
 
-Use MIGRATE outside a transaction for a named change. Save the exact statement text with its name. The first success returns `applied`, and the same name and text return `skipped` on repeat. Reusing the name with other text returns MIGRATION_MISMATCH. Each step needs its underlying rights. See [Migration statements](reference/MIGRATIONS.md) for the supported operations and compound limits.
+Use MIGRATE outside a transaction for a named change. Save the exact statement text with its name. The first success returns `applied`, and the same name and text return `skipped` on repeat. Reusing the name with other text returns MIGRATION_MISMATCH. Each step needs its underlying rights. If the outcome is unknown, restart the writer to finish recovery and retry the same name and text. See [Migration statements](reference/MIGRATIONS.md).
 
 ```cql docs-check
 MIGRATE 'world_add_label' ALTER TABLE world ADD COLUMN label text(16) NULL
@@ -70,10 +70,14 @@ SHOW MIGRATIONS
 ```output
 applied
 skipped
-1) name = world_add_label, applied_ms = <time-ms>, user = admin, statement = ALTER TABLE world ADD COLUMN label text(16) NULL
+1)
+  name = world_add_label
+  applied_ms = <time-ms>
+  user = admin
+  statement = ALTER TABLE world ADD COLUMN label text(16) NULL
+  outcome = applied
+  steps = [ALTER TABLE world ADD COLUMN label text(16) NULL]
 ```
-
-If the migration's outcome is unknown, restart the writer to finish recovery, then retry the same name and text.
 
 ## Check status and size budgets
 

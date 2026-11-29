@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -28,6 +29,7 @@
 #include <unistd.h>
 #endif
 
+#include "chunk_form.hpp"
 #include "listener_port_test_utils.hpp"
 #include "test_utils.hpp"
 
@@ -685,6 +687,29 @@ std::string Bits(unsigned char low, unsigned char high) {
     return std::string("*1\r\n$2\r\n") + static_cast<char>(low) + static_cast<char>(high) + "\r\n";
 }
 
+// Read the single scan row's chunk form and return the page's epoch.
+std::string CheckBaselineScan(std::string_view reply, const std::string& revision, std::uint8_t expected_byte) {
+    const std::string prefix = "%5\r\n$6\r\nchunks\r\n*1\r\n*4\r\n:0\r\n:0\r\n" + revision + "$";
+    assert(reply.starts_with(prefix));
+    reply.remove_prefix(prefix.size());
+    const auto header_end = reply.find("\r\n");
+    assert(header_end != std::string_view::npos);
+    const auto form_size = std::stoul(std::string(reply.substr(0U, header_end)));
+    reply.remove_prefix(header_end + 2U);
+    assert(form_size <= reply.size());
+    const chunkdb::Geometry geometry({.chunk_width_blocks = 2U, .chunk_height_blocks = 2U, .block_bits = 16U});
+    const auto chunk = chunkdb::DecodeChunkForm(geometry, reply.substr(0U, form_size));
+    assert(!chunk.presence_bitmap.empty() && (chunk.presence_bitmap.front() & 1U) != 0U);
+    assert(chunk.payload.size() >= 2U && chunk.payload[0] == expected_byte && chunk.payload[1] == expected_byte);
+
+    reply.remove_prefix(form_size);
+    constexpr std::string_view epoch_header = "\r\n$4\r\nmore\r\n#f\r\n$5\r\nepoch\r\n$32\r\n";
+    assert(reply.starts_with(epoch_header));
+    reply.remove_prefix(epoch_header.size());
+    assert(reply.size() >= 34U && reply.substr(32U, 2U) == "\r\n");
+    return std::string(reply.substr(0U, 32U));
+}
+
 // A baseline scan includes relaxed writes still in memory. With no slot
 // maintenance, only the explicit barrier can preserve this batch on restart.
 void TestRelaxedScanBaselineAfterCrash(const std::string& binary) {
@@ -694,14 +719,16 @@ void TestRelaxedScanBaselineAfterCrash(const std::string& binary) {
         {
             ServerProcess writer(binary, data);
             assert(Command(writer.port(), "CREATE TABLE t (bits bits(16)) CHUNK 2 x 2") == "+OK\r\n");
-            assert(Command(writer.port(), "SET BLOCK 0 0 IN t bits = b'1111000011110000'").starts_with(":"));
+            const auto first = Command(writer.port(), "SET BLOCK 0 0 IN t bits = b'1111000011110000'");
+            assert(first.starts_with(":"));
             assert(Command(writer.port(), "FLUSH WAL") == "+OK\r\n");
 
+            ServerProcess reader(binary, data, {"--auth", "none", "--read-only"});
             const auto revision = Command(writer.port(), "SET BLOCK 0 0 IN t bits = b'0000111100001111'");
             assert(revision.starts_with(":"));
-            const auto scan = Command(writer.port(), "SCAN CHUNKS FROM t WITH DATA");
-            assert(scan.starts_with("%5\r\n$6\r\nchunks\r\n*1\r\n*4\r\n:0\r\n:0\r\n" + revision));
-            assert(Command(writer.port(), "GET BLOCK 0 0 FROM t") == Bits(0xf0, 0xf0));
+            const auto epoch = CheckBaselineScan(Command(writer.port(), "SCAN CHUNKS FROM t WITH DATA"), revision, 0xf0);
+            // The read-only server sees the old file contents under the same epoch.
+            assert(CheckBaselineScan(Command(reader.port(), "SCAN CHUNKS FROM t WITH DATA"), first, 0x0f) == epoch);
             if (flush) assert(Command(writer.port(), "FLUSH WAL") == "+OK\r\n");
         } // The process fixture kills and reaps the writer without shutdown.
         ServerProcess reopened(binary, data);

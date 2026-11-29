@@ -28,9 +28,9 @@ Reconnect AFTER the saved epoch and revision and skip changes you already applie
 
 ## Rebuild after resync
 
-1. Keep consuming and buffering the watch after resync. On a second connection, page through `SCAN CHUNKS FROM world WITH DATA`, with matching AREA bounds for an area watch. Every page's `epoch` must match the watch's epoch.
+1. Keep consuming and buffering the watch after resync. Open a second connection to the same writer and page through `SCAN CHUNKS FROM world WITH DATA`, with matching AREA bounds for an area watch. Every page's `epoch` must match the watch's epoch. A read-only server can share that epoch while missing writes still batched in the writer's memory.
 2. Discard the in-progress scan and its buffer if the watch sends another resync, ends, or reports a different epoch, or if a scan page has a different epoch. Start over from a valid watch position.
-3. For a slot consumer, after the last baseline read, run `FLUSH WAL` on the writer from a session with WRITE or higher on at least one grant. Wait for OK and confirm with DESCRIBE that the table still has the watch's epoch before publishing. Relaxed writes can appear in reads while their WAL batches are still in memory. The slot's durable frontier only covers feed delivery. If the barrier fails, leave the rebuilt state unpublished.
+3. For a slot consumer, after the last baseline read, run `FLUSH WAL` on the same writer from a session with WRITE or higher on at least one grant. Wait for OK and confirm with DESCRIBE on that writer that the table still has the watch's epoch before publishing. The slot's durable frontier covers feed delivery. If the barrier fails, leave the rebuilt state unpublished.
 4. Replace the state covered by the watch's filters and held partitions, removing blocks or chunks absent from the replacement. Replay buffered events in order, applying changes to a chunk only above the version read for it. For CHUNKS, use each entry's chunk version. Save the applied feed position with the replacement state before acknowledging it.
 
 ```cql docs-check
@@ -41,7 +41,7 @@ FLUSH WAL
 OK
 ```
 
-To establish the starting position from a writer's scan, keep the first page's `epoch` and `position`. Start WATCH AFTER that position on another connection, buffer its changes and finish the scan using AFTER coordinates. Apply the same epoch, resync and publication checks. Keep the first position across all pages. Pages outside a transaction can see different states, so use each chunk's returned version to skip older replayed changes. Use the page position for WATCH AFTER. A returned chunk version is a conditional-write token and can include a name floor.
+To establish the starting position from a writer's scan, keep the first page's `epoch` and `position`. Start WATCH AFTER that position on another connection to the same writer, buffer its changes and finish the scan using AFTER coordinates. Apply the same epoch, resync and publication checks. Keep the first position across all pages. Pages outside a transaction can see different states, so use each chunk's returned version to skip older replayed changes. Use the page position for WATCH AFTER. A returned chunk version is a conditional-write token and can include a name floor.
 
 For `AREA ... TO ...`, use the same bounds in `WATCH ... AREA ... TO ... AFTER ...`. For `AREA AROUND`, keep changes within the scan's radius of its center. See [Filter a scan](reference/CHUNKS.md#filter-a-scan) for how to combine WHERE with a watch.
 

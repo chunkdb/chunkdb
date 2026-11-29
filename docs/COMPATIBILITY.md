@@ -28,6 +28,8 @@ Use SHOW STATUS to inspect recorded directory and table masks, enabled names and
 
 Upgrade binaries that access the directory before enabling a bit they lack. To return to a binary that lacks the bit, restore a whole consistent backup from before activation with a tool that supports that backup's features. Removing records or manually clearing bits is unsafe. Restore requires `table_lineage` on backed-up tables.
 
+Starting a writer with `--archive-dir` or `--archive-command` durably enables the opt-in `wal_archive` bit at startup without a separate CQL command. The bit remains set when archiving stops. Take the rollback backup before the first startup with either flag if you need to return to a binary without archive support. See [WAL archive](SERVER_FLAGS.md#wal-archive).
+
 | Feature | Data it governs |
 | --- | --- |
 | `feed_slots` (`0x1`) | Table slots, archive and feed WAL metadata. |
@@ -40,10 +42,11 @@ Upgrade binaries that access the directory before enabling a bit they lack. To r
 | `catalog_revision` (`0x80`) | Directory catalog epoch and revision for WATCH CATALOG. |
 | `slot_partitions` (`0x100`) | Directory and tables. Partitioned slot records and their per-partition ACKs. |
 | `messages` (`0x200`) | Directory and tables. Message WAL metadata. |
+| `wal_archive` (`0x800`) | Directory. Continuous WAL archive chains. |
 
 The [slot file header](STORAGE_FORMAT.md#feed-slots-and-archives) requires support for flag `0x2` for multi-area slots and flag `0x4` for partition records. The partition flag stays set after it is first written. Clients check for the `slot_partitions` HELLO capability before using PARTITIONS or PARTITION. Use a backup predating any feature or flag the target binary lacks. With `commit_groups`, a named table entry that is a symlink or junction refuses opening. Without that feature, the server skips such an entry with a warning.
 
-The directory records the enabled baseline and the table manifest records its table features. Writer startup completes a surviving activation decision. Read-only startup refuses a pending decision. If publication is uncertain, the server returns OUTCOME_UNKNOWN and fences serving until recovery. A directory without a manifest that has undecided creation temporary files is refused and those files are kept. Use an empty directory for a fresh store.
+The directory records the enabled features and each table manifest records its table features. Writer startup completes a surviving activation decision. Read-only startup refuses a pending decision. If publication is uncertain, the server returns OUTCOME_UNKNOWN and fences serving until recovery. A directory without a manifest that has undecided creation temporary files is refused and those files are kept. Use an empty directory for a fresh store.
 
 ## Restore and resume
 

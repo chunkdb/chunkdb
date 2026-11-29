@@ -57,7 +57,7 @@ chunk-cli --uri "$CHUNKDB_URI" watch world --slot consumer
 
 A slot delivers only through its durable frontier, including in relaxed mode. An unpartitioned slot starts at its saved ACK or at a later valid AFTER position. AFTER leaves the ACK unchanged. Restore and SWAP mark slots for resync on attach without AFTER until an ACK advances them. TAKEOVER saves the old watch's accepted ACK and closes it before the new watch attaches.
 
-Persist your applied epoch and revision with your output before sending `ACK revision` on the slot connection. The revision must be monotonic and at most the last fully sent change, chunks or progress position. Schema and resync are ineligible. A successful ACK sends no reply. Persistence is asynchronous, so a crash can replay events. UNWATCH waits for persistence of that watch's accepted ACK before returning OK. The CLI acknowledges after printing.
+Persist your applied epoch and revision with your output before sending `ACK revision` on the slot connection. The accepted WATCH start position is eligible immediately, including when AFTER moves it forward. A fully sent change, chunks or progress push can raise that upper bound. ACKs must be monotonic. Schema and resync do not raise the bound. A successful ACK sends no reply. Persistence is asynchronous, so a crash can replay events. UNWATCH waits for persistence of that watch's accepted ACK before returning OK. The CLI acknowledges after printing.
 
 `ACK TIMEOUT 30000` closes a slot watch if its oldest fully sent mutation remains unacknowledged for 30 seconds. Progress can be acknowledged after all earlier mutations are applied. It does not start or extend the deadline. Use [Resume a consumer](FEED_RESUME.md) to rebuild after resync or reconstruct a lost slot.
 
@@ -84,9 +84,9 @@ Progress advances through filtered-out revisions. Acknowledge it once up to date
 
 ## Watch the catalog
 
-Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push is the whole visible catalog, followed by changes to tables, schemas, users, grants and slots. Slot ACKs and lag stay out of this feed.
+Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push is a snapshot of the visible records available to the feed. If a table is busy or fenced, its slots can be unreadable during capture. Previously published records stay visible, and a later refresh sends newly readable records as changes. Slot ACKs and lag stay out of this feed.
 
-Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, replace your catalog with the next full push. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy.
+Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, replace your catalog with the snapshot that follows and apply later deltas. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy.
 
 ## Publish a message with a write
 

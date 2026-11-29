@@ -132,6 +132,7 @@ CatalogKey SlotKey(const std::string& table, const std::string& name) {
 struct FakeCatalog {
     std::map<CatalogKey, CatalogValue> records;
     std::set<std::string, std::less<>> unknown;
+    std::set<std::string, std::less<>> unreadable_slots;
     std::size_t reads = 0U;
     bool fail = false;
     // Runs inside a whole-catalog read, as a statement running meanwhile would.
@@ -144,10 +145,12 @@ struct FakeCatalog {
         CatalogState state;
         state.unknown_tables = unknown;
         state.unknown_slots = unknown;
+        state.unknown_slots.insert(unreadable_slots.begin(), unreadable_slots.end());
         for (const auto& [key, value] : records) {
             if (key.kind != CatalogKind::kUser && !scope.all_tables &&
                 std::find(scope.tables.begin(), scope.tables.end(), key.table) == scope.tables.end()) continue;
             if (key.kind != CatalogKind::kUser && unknown.contains(key.table)) continue;
+            if (key.kind == CatalogKind::kSlot && unreadable_slots.contains(key.table)) continue;
             state.records.emplace(key, value);
         }
         return state;
@@ -320,6 +323,21 @@ void TestUnknownTableKeepsRecords() {
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     const auto dropped = CatalogPush(NextBytes(*watch));
     assert(Render(dropped.events) == "table drop t . .");
+}
+
+void TestInitialCatalogDefersUnreadableSlots() {
+    FakeCatalog catalog;
+    catalog.SetTable("t", "one");
+    catalog.SetSlot("t", "s", "u");
+    catalog.unreadable_slots.insert("t");
+    auto feed = MakeFeed(catalog);
+    auto watch = feed->Subscribe(true, {});
+    assert(Render(CatalogPush(NextBytes(*watch)).events) == "table create t . one");
+
+    catalog.unreadable_slots.clear();
+    // Even a refresh for a different table reads previously deferred records.
+    Change(*feed, CatalogScope{.tables = {"other"}, .all_tables = false}, "admin");
+    assert(Render(CatalogPush(NextBytes(*watch)).events) == "slot create s t owner u");
 }
 
 void TestOverflowSendsResyncAndWholeCatalog() {
@@ -972,6 +990,7 @@ int main() {
     TestWholeCatalogThenChanges();
     TestUsersHiddenWithoutManagesUsers();
     TestUnknownTableKeepsRecords();
+    TestInitialCatalogDefersUnreadableSlots();
     TestOverflowSendsResyncAndWholeCatalog();
     TestFailureEndsWatches();
     TestRefusedStatementTakesNoRevision();

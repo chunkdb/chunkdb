@@ -159,6 +159,27 @@ An incomplete table scan keeps that table's last result.
 [Expiry sweeps](reference/TABLES.md#expiry) can still delete expired blocks while the configured disk limits refuse client writes.
 See [Durability](DURABILITY_CONTRACT.md#disk-full) for writes that meet a full disk.
 
+## WAL archive
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--archive-dir` | unset | Copies every table's sealed WAL segments, manifests, users file and migrations ledger to this directory, which must not contain or lie in `--data-dir`. |
+| `--archive-command` | unset | Instead of `--archive-dir`, runs this command through the system shell for each file: `%p` is its local path, `%f` its name in the archive, `%%` a `%`; exit status 0 means archived. |
+| `--archive-interval-ms` | `60000` | 100 to 86400000; how often the server attempts a seal and ships its files. |
+| `--archive-retention-ms` | `0` | With `--archive-dir`, how long seal records and the segments they reference are kept; a segment stays while any kept record lists it, and `0` keeps everything. |
+
+The two archive flags exclude each other, and `--read-only` refuses them.
+A pass also runs when the server starts and at clean shutdown; see [WAL archive](DURABILITY_CONTRACT.md#wal-archive) for what a seal record guarantees.
+Busy and fenced tables appear in the seal record with their last published positions when available; other tables continue to receive new seal points.
+`--archive-command` must succeed again for a file it already archived with the same bytes.
+Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
+If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
+A table needs the `feed_slots` feature, which tables created by this version have; for an older table, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
+Starting a writer without the archive flags ends the archive's chain of seal records; the next start with them begins a new chain.
+Starting with either archive flag explicitly enables the persistent directory feature `wal_archive`; older binaries refuse that directory even after archiving is stopped.
+To change the archive destination or command, first start the writer without archiving to end the existing chain.
+An archive command gets up to 30 seconds per invocation, and a clean shutdown gives all commands in the final pass up to 30 seconds in total.
+
 ## Read-only
 
 `--read-only` serves a data directory, or a completed [backup](BACKUP.md#3-inspect-a-backup), without writing to its files.

@@ -764,6 +764,8 @@ if(CHUNKDB_BUILD_TESTS)
     set_tests_properties(chunk_vars PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_server_process_test tests/server_process_tests.cpp)
+    target_link_libraries(chunkdb_server_process_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_server_process_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_dependencies(chunkdb_server_process_test chunkdb_server)
     if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
         # The server under test then supports chunks:// listeners.

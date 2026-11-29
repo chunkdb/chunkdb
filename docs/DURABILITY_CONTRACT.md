@@ -35,6 +35,16 @@ A successful barrier protects its state through later checkpoints. Changing a ta
 
 Barrier time grows with the files and directories written without sync since the preceding barrier. The server uses up to 16 sync threads per table and schedules table barriers on the shared maintenance pool. Above 65,536 tracked entries a table syncs the affected large-chunk directories and their files. Above 65,536 such directories it syncs the entire table. On Windows, checkpoint publication and WAL rollback that need the publication lock wait for the barrier's syncs.
 
+## WAL archive
+
+With `--archive-dir` or `--archive-command`, checkpoints sync their images in every mode and keep WALs as sealed segments. The writer attempts an archive pass at startup, every `--archive-interval-ms`, and at clean shutdown. A pass samples a completed revision per table, syncs WALs, and checkpoints each chunk whose live WAL holds a change through that cut.
+
+A published seal certifies that the sealed table's WAL through its recorded revision is durable in segments listed by that record or earlier records in its chain. The time bound applies to later revisions whose commit time was taken after their revision. An in-flight conditional or expression write can have taken its time before its revision, and follower tables report a zero time bound because APPLY supplies primary commit times.
+
+A busy, fenced or otherwise unsealed table carries its last published position if available. A pending catalog recovery decision prevents a new seal until writer restart. Writes beyond the newest certified position and changes a dropped table made after its last seal have no archive durability guarantee.
+
+A failed shipment leaves staged files on the writer for a later pass. The writer durably stages the seal before shipping and advances the chain only after successful shipment. With `--archive-command`, a successful command acknowledges durable storage at the destination. Startup with archiving resumes interrupted shipment on the same chain. Startup without archiving ends the chain. See [WAL archive flags](SERVER_FLAGS.md#wal-archive).
+
 ## Backup and name changes
 
 | Operation | Publication and recovery |
