@@ -1,4 +1,6 @@
-# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE, CREATE INDEX, DROP INDEX, PROMOTE TABLE
+# Table statements
+
+<a name="create-table-alter-table-drop-table-recover-table-check-table-swap-tables-show-tables-describe-show-status-enable-feature-create-index-drop-index-promote-table"></a>
 
 You define a table's columns, inspect its schema, check its files, and change or remove it.
 A schema defines the names, types, defaults, and nullability of its columns.
@@ -19,3 +21,19 @@ A schema defines the names, types, defaults, and nullability of its columns.
 - <a name="check-table"></a>[CHECK TABLE](tables/check-table.md)
 - <a name="checks"></a>[Checks](tables/checks.md)
 - <a name="feature-activation"></a>[Feature activation](tables/feature-activation.md)
+
+## Statements
+
+- [ALTER TABLE](tables/table-statements.md#syntax)
+- [CHECK TABLE](tables/check-table.md)
+- [CREATE INDEX](tables/secondary-indexes.md)
+- [CREATE TABLE](tables/table-statements.md#syntax)
+- [DESCRIBE](tables/table-statements.md#returns)
+- [DROP INDEX](tables/secondary-indexes.md)
+- [DROP TABLE](tables/table-names.md)
+- [ENABLE FEATURE](tables/feature-activation.md)
+- [PROMOTE TABLE](tables/manual-promotion.md)
+- [RECOVER TABLE](tables/recovery.md)
+- [SHOW STATUS](tables/feature-activation.md)
+- [SHOW TABLES](tables/table-statements.md#returns)
+- [SWAP TABLES](tables/table-names.md)

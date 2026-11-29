@@ -22,6 +22,9 @@ option(
     ON
 )
 option(CHUNKDB_ENABLE_PACKAGING "Enable CPack archive packaging configuration" ON)
+if(CHUNKDB_ENABLE_PACKAGING)
+    include(GNUInstallDirs)
+endif()
 # Benchmark builds only: every commit takes a fixed time per chunk instead of
 # the wall clock, so a paired budget run measures the commit-time bookkeeping.
 option(CHUNKDB_BENCH_CONSTANT_COMMIT_TIME "Benchmark only: fixed commit times, not for serving data" OFF)
@@ -1377,6 +1380,11 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_docs_check_test tests/docs_check_tests.cpp)
     target_link_libraries(chunkdb_docs_check_test PRIVATE chunkdb_docs_check_lib)
     add_test(NAME docs_check COMMAND chunkdb_docs_check_test ${CMAKE_CURRENT_SOURCE_DIR})
+    if(CHUNKDB_ENABLE_PACKAGING AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_DOCDIR}")
+        add_test(NAME docs_check_release_docs
+            COMMAND "${CMAKE_COMMAND}" "-DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DDOC_DIR=${CMAKE_INSTALL_DOCDIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_release_docs.cmake")
+    endif()
 
     set(CHUNKDB_TEST_TARGETS
         chunkdb_admin_quarantine_test
@@ -1727,6 +1735,9 @@ if(CHUNKDB_BUILD_TESTS)
         large_world_bench_workers
         local_bench_cli
     )
+    if(TEST docs_check_release_docs)
+        list(APPEND CHUNKDB_SMOKE_TESTS docs_check_release_docs)
+    endif()
     if(WIN32)
         add_test(
             NAME server_bench_cleanup_smoke
@@ -1772,8 +1783,6 @@ if(CHUNKDB_BUILD_TESTS)
 endif()
 
 if(CHUNKDB_ENABLE_PACKAGING)
-    include(GNUInstallDirs)
-
     install(
         TARGETS
             chunkdb_server
@@ -1793,12 +1802,15 @@ if(CHUNKDB_ENABLE_PACKAGING)
             docs/DURABILITY_CONTRACT.md
             docs/KNOWN_LIMITATIONS.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}
+        COMPONENT release_docs
     )
     install(
-        DIRECTORY docs/durability/
-        DESTINATION ${CMAKE_INSTALL_DOCDIR}/durability
-        FILES_MATCHING PATTERN "*.md"
+        DIRECTORY docs
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}
+        COMPONENT release_docs
     )
+    configure_file(cmake/package_doc_links.cmake.in package_doc_links.cmake @ONLY)
+    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/package_doc_links.cmake" COMPONENT release_docs)
 
     set(CPACK_PACKAGE_NAME "chunkdb")
     set(CPACK_PACKAGE_VENDOR "chunkdb")

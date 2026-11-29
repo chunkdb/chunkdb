@@ -675,6 +675,56 @@ std::u32string RemoveFences(const std::u32string& text) {
     return out;
 }
 
+std::size_t BacktickRunEnd(std::u32string_view text, std::size_t start) {
+    return std::min(text.find_first_not_of(U'`', start), text.size());
+}
+
+std::size_t SkipCodeSpan(std::u32string_view text, std::size_t start) {
+    const std::size_t opening_end = BacktickRunEnd(text, start);
+    for (std::size_t at = text.find_first_of(U"`\n", opening_end); at != text.npos;) {
+        if (text[at] == U'\n') {
+            // Inline code can span a line break within a paragraph.
+            const std::size_t next = text.find_first_not_of(U" \t", at + 1);
+            if (next == text.npos || text[next] == U'\n') break;
+            ++at;
+        } else {
+            const std::size_t end = BacktickRunEnd(text, at);
+            if (end - at == opening_end - start) return end;
+            at = end;
+        }
+        at = text.find_first_of(U"`\n", at);
+    }
+    return opening_end;
+}
+
+void AddNamedAnchors(const std::u32string& text, std::set<std::string>& anchors) {
+    constexpr std::u32string_view kNamedAnchor = U"<a name=\"";
+    constexpr std::u32string_view kAnchorEnd = U"\"></a>";
+    for (std::size_t at = 0; at < text.size();) {
+        if (text[at] == U'\\' && at + 1 < text.size() &&
+            std::u32string_view(U"\\`<").find(text[at + 1]) != std::u32string_view::npos) {
+            at += 2;
+        } else if (text[at] == U'`') {
+            at = SkipCodeSpan(text, at);
+        } else if (StartsWithAt(text, at, U"<!--")) {
+            const std::size_t end = text.find(U"-->", at + 4);
+            if (end == text.npos) break;
+            at = end + 3;
+        } else if (StartsWithAt(text, at, kNamedAnchor)) {
+            const std::size_t name = at + kNamedAnchor.size();
+            const std::size_t end = text.find_first_of(U"\"\n", name);
+            if (end != text.npos && end != name && StartsWithAt(text, end, kAnchorEnd)) {
+                anchors.insert(EncodeUtf8(std::u32string_view(text).substr(name, end - name)));
+                at = end + kAnchorEnd.size();
+            } else {
+                at = name;
+            }
+        } else {
+            ++at;
+        }
+    }
+}
+
 // \s*#*$ at `pos`: the end of the match, as the regex engine would choose it.
 std::optional<std::size_t> HeadingTail(const std::u32string& text, std::size_t pos) {
     const std::size_t n = text.size();
@@ -1807,24 +1857,12 @@ std::string Unquote(std::string_view text) {
 
 std::set<std::string> Anchors(const std::string& source) {
     const std::u32string text = RemoveFences(DecodeUtf8(source));
-    constexpr std::u32string_view kNamedAnchor = U"<a name=\"";
-    constexpr std::u32string_view kAnchorEnd = U"\"></a>";
     std::set<std::string> result;
+    AddNamedAnchors(text, result);
     std::map<std::u32string, int> counts;
     const std::size_t n = text.size();
     std::size_t line = 0;
     while (line <= n) {
-        const std::size_t newline = text.find(U'\n', line);
-        const std::u32string_view content = std::u32string_view(text).substr(line, std::min(newline, n) - line);
-        for (std::size_t start = content.find(kNamedAnchor); start != content.npos;
-             start = content.find(kNamedAnchor, start + kNamedAnchor.size())) {
-            const std::size_t name = start + kNamedAnchor.size();
-            const std::size_t end = content.find(U'"', name);
-            if (end != content.npos && end != name && content.substr(end, kAnchorEnd.size()) == kAnchorEnd) {
-                result.insert(EncodeUtf8(content.substr(name, end - name)));
-            }
-        }
-
         std::size_t from = line;
         if (const auto heading = MatchHeading(text, line)) {
             std::u32string title;
@@ -1846,9 +1884,9 @@ std::set<std::string> Anchors(const std::string& source) {
                 continue;
             }
         }
-        const std::size_t next = from == line ? newline : text.find(U'\n', from);
-        if (next == std::u32string::npos) break;
-        line = next + 1;
+        const std::size_t newline = text.find(U'\n', from);
+        if (newline == std::u32string::npos) break;
+        line = newline + 1;
     }
     return result;
 }

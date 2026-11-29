@@ -46,7 +46,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 
 - CREATE and DROP SLOT: `OK`, including authorized conditional no-ops.
 - SHOW SLOTS returns visible slot maps with `table`, `name`, `epoch`, `acked`, `revision`, `lag_revisions`, `retained_bytes`, `attached`, `peer`, `last_ack_ms`, `lost`, `lost_reason`, `filters`, `owner`, and `partitions`, in that order. MONITOR can list slots on every table.
-  `filters.areas` lists the areas in coordinate order, or is null for the whole table. `filters.area` gives the only area, or is null with none or several. See [Protocol](../../protocol/errors.md#errors-and-uris) for the complete filters map.
+  `filters.areas` lists the areas in coordinate order, or is null for the whole table. `filters.area` gives the only area, or is null with none or several. See [Protocol](../../protocol/watch-and-durable-slots.md#slot-filter-map) for the complete filters map.
   The owner and users with MANAGES USERS can see `owner`. Other users receive null. An authorized conditional CREATE SLOT with OWNER still checks for a matching owner, and visible migration records include their statement text.
   `partitions` lists one `{partition, acked, attached, peer, last_ack_ms}` map per partition, including partition 0 for a slot created without PARTITIONS.
 - WATCH: start position, followed by change or chunks, schema, progress, or resync events.

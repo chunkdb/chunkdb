@@ -118,7 +118,7 @@ A slot pass drains its tracked set and sets the FLUSH WAL durability floor under
 Online backup pins each table's completed revision at the common cut and copies the checked inventory before publishing the synced completion record.
 It captures schema, users and the completed migrations ledger under one metadata gate, waits for active migrations and refuses unfinished recovery, a fenced catalog or table.
 Restore publishes a guarded new directory with fresh identities; an incomplete guard takes precedence over any completion record.
-See [backup](../BACKUP.md) and [storage format](../storage-format/feed-archives.md).
+See [backup](../BACKUP.md) and [storage format](../storage-format/online-backup.md).
 
 ## Platform operations
 

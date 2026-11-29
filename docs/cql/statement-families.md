@@ -8,12 +8,12 @@ Run the examples in order as the first administrator in the [chunk-cli shell](..
 | [Expressions](../reference/expressions/expressions.md) | Compute a value, guard a write with IF, or filter reads with WHERE. |
 | [Chunks and areas](../reference/chunks/chunk-statements.md) | List populated chunks with SCAN CHUNKS. Use GET CHUNK or SET CHUNK for one chunk and GET AREA or GET BLOCKS with TO for a region. SET CHUNK BLOCKS edits a list of blocks in one chunk. See also COMPACT TOMBSTONES and SHOW TABLE STATS. |
 | [Aggregates](../reference/aggregate/aggregate.md) | Count and sum present blocks with AGGREGATE. |
-| [Tables](../reference/tables/table-statements.md) | Define a grid with CREATE TABLE. Other table statements include ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE, CREATE INDEX, DROP INDEX, and PROMOTE TABLE. |
+| [Tables](../reference/TABLES.md#statements) | Define a grid with CREATE TABLE. |
 | [Migrations](../reference/migrations/migrate.md) | Record a schema change with MIGRATE. Repeating the same name and statement skips it. SHOW MIGRATIONS lists recorded changes. |
 | [Transactions](../reference/transactions/transaction-statements.md) | Read a consistent view with BEGIN READ ONLY and COMMIT. BEGIN also opens a read-write transaction, and ROLLBACK discards pending changes. |
 | [Change feed](../reference/FEED.md) | Create a durable slot with CREATE SLOT. The family also includes WATCH, WATCH AREA, WATCH CATALOG, WATCH REPLICATION, ACK, UNWATCH, DROP SLOT, SHOW SLOTS, and APPLY. |
 | [Users and rights](../reference/users/user-statements.md) | Check login identities and grants with SHOW USERS. Use CREATE USER, ALTER USER, DROP USER, GRANT, and REVOKE to manage them. |
-| [Server](../reference/server/tls.md) | Check connectivity with PING. This family also includes FLUSH WAL, SHOW METRICS, BACKUP TO, BACKUP STREAM, RESTORE TABLE, RELOAD TLS, SHOW CONNECTIONS, CANCEL, and KILL CONNECTION. |
+| [Server](../reference/SERVER.md) | Check connectivity with PING. This family also includes FLUSH WAL, SHOW METRICS, BACKUP TO, BACKUP STREAM, RESTORE TABLE, RELOAD TLS, SHOW CONNECTIONS, CANCEL, and KILL CONNECTION. |
 
 ## Create, write, and read a grid
 ```cql docs-check

@@ -7,7 +7,7 @@ Each column is encoded in this order:
 | Field | Encoding |
 |---|---|
 | column ID | `u32`, unique, positive, below `next_column_id` |
-| kind | `u8`: 1 unsigned, 2 signed, 3 bool, 4 f32, 5 f64, 6 bits, 7 text, 8 bytes |
+| kind | `u8` (see [Column kinds](#column-kinds)) |
 | size | `u32`: unsigned width 1–64; signed width 2–64; bool 1; floats 32/64; bits width 1–65535; text/bytes maximum 1–16777216 bytes |
 | flags | `u8`: bit 0 nullable, bit 1 REQUIRED, bit 2 default present, bit 3 DEFAULT COMMIT_TIME; nullable and REQUIRED cannot both be set |
 | name | length `u8`, then 1–63 bytes matching `[a-z_][a-z0-9_]*`, unique in the schema |
@@ -16,17 +16,43 @@ Each column is encoded in this order:
 Bit 3 is valid only on a block column of kind unsigned, size 64, not nullable, with bit 2 and an 8-byte zero default; writes replace that zero with the commit time.
 At least one column is fixed-width; the sum of fixed widths per block is at most 65535 bits.
 Columns keep their IDs through renames and type changes; dropped IDs are not reused.
+
+## Column kinds
+
+| Value | Column kind |
+|---|---|
+| 1 | unsigned |
+| 2 | signed |
+| 3 | bool |
+| 4 | f32 |
+| 5 | f64 |
+| 6 | bits |
+| 7 | text |
+| 8 | bytes |
+
+## Schema history
+
 After the columns are exactly `schema_version - 1` history steps, oldest first; step `k` produced schema version `k + 1`.
-A step is `change_count:u32` (1–2048), then each change's `kind:u8` (1 add, 2 drop, 3 rename, 4 type change, 6 attribute change), `position:u32`, and an encoded column.
-Kind 5 is an other-domain marker containing only its kind byte.
-Kinds 7 (add check) and 8 (drop check), block columns only, have `position:u32`, the index in the check list, and an encoded check instead of a column.
+A step is `change_count:u32` (1–2048), then that many changes. Each change starts with `kind:u8`, followed by the fields below in the listed order.
+
+### History change kinds
+
+| Value | Change kind | Payload after kind byte |
+|---|---|---|
+| 1 | add | `position:u32`, encoded added column |
+| 2 | drop | `position:u32`, encoded dropped column |
+| 3 | rename | `position:u32`, encoded post-rename column, `old_name_length:u8, old_name` |
+| 4 | type change | `position:u32`, encoded post-conversion column, previous encoded column, `conversion:u8` (0 exact, 1 clamp, 2 default, 3 truncate) |
+| 5 | other-domain marker | none |
+| 6 | attribute change (block columns only) | `position:u32`, encoded column, previous encoded column, which differs only in its flags and default |
+| 7 | add check (block columns only) | `position:u32` (index in the check list), encoded check |
+| 8 | drop check (block columns only) | `position:u32` (index in the check list), encoded check |
+
 A check is `name_length:u8`, a name under the column-name rule, `expression_length:u32` (at most 16384) and the condition's UTF-8 text.
 Both domains have the same revision; at every step exactly one domain changes columns and the other records that marker.
 
-The column is the added/dropped column or the post-rename/post-conversion column; position identifies its slot in the applicable column list.
-Rename appends `old_name_length:u8, old_name`; type change appends the previous encoded column and `conversion:u8` (0 exact, 1 clamp, 2 default, 3 truncate).
-An attribute change, block columns only, appends the previous encoded column, which differs only in its flags and default.
-Translating across it, a column that becomes nullable sets validity for every present block and stores empty text and bytes values as entries; one that stops being nullable drops validity and the entries of empty values.
+For column changes, position identifies the slot in the applicable column list.
+Translating across an attribute change, a column that becomes nullable sets validity for every present block and stores empty text and bytes values as entries; one that stops being nullable drops validity and the entries of empty values.
 Undoing steps reconstructs and validates every earlier schema used by stored chunks.
 Undoing a rename also renames the column in the checks, so each version keeps the checks it had.
 After the history, a schema whose current version has checks has `4:u8, check_count:u32` (1–64) and its checks, in order; without checks there is nothing.

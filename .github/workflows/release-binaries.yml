@@ -80,6 +80,7 @@ jobs:
           nice -n 10 cmake --build build --parallel 3 --target chunkdb_server chunkdb_verify chunkdb_restore chunkdb_admin chunkdb_exporter
           mkdir -p package artifacts
           cp build/chunkdb_server build/chunkdb_verify build/chunkdb_restore build/chunkdb_admin build/chunkdb_exporter LICENSE package/
+          cmake --install build --prefix "$PWD/package" --component release_docs
           build/chunkdb_server --help > package/SERVER_HELP.txt
           if [ "$RUNNER_OS" = macOS ]; then
             ! otool -L build/chunkdb_server | grep -E 'lib(ssl|crypto).*dylib'
@@ -102,11 +103,12 @@ jobs:
           nice -n 10 cmake --build build --parallel 3 --target chunkdb_server chunkdb_verify chunkdb_restore chunkdb_admin chunkdb_exporter
           mkdir -p package artifacts
           cp build/chunkdb_server.exe build/chunkdb_verify.exe build/chunkdb_restore.exe build/chunkdb_admin.exe build/chunkdb_exporter.exe LICENSE package/
+          cmake --install build --prefix "$PWD/package" --component release_docs
           build/chunkdb_server.exe --help > package/SERVER_HELP.txt
           for binary in package/*.exe; do
             ! objdump -p "$binary" | grep -Ei 'DLL Name:.*(libssl|libcrypto|libstdc|libgcc|libwinpthread)'
           done
-          (cd package && zip -q "../artifacts/chunkdb-${GITHUB_REF_NAME}-${PLATFORM}.zip" *)
+          (cd package && zip -qr "../artifacts/chunkdb-${GITHUB_REF_NAME}-${PLATFORM}.zip" *)
           scripts/release/generate_checksums.sh artifacts
       - uses: actions/upload-artifact@v6
         with:

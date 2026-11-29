@@ -277,8 +277,16 @@ void AnchorsIncludeLegacyNames() {
         "<a name=\"syntax\"></a>[Syntax](feed/watch-and-slot-statements.md#syntax) "
         "<a name=\"returns\"></a>[Returns](feed/watch-and-slot-statements.md#returns)\n"
         "<a name=\"\"></a><a name=\"incomplete\">\n"
+        "<!-- <a name=\"commented\"></a> -->\n"
+        "<!--\n- <a name=\"commented-multiline\"></a>\n-->\n"
+        "An example `<a name=\"inline-code\"></a>`.\n"
+        "More code ``` literal backticks ` and\n<a name=\"multiline-code\"></a> ```. "
+        "<a name=\"after-code\"></a>\n"
+        "<!-- Ignore <a name=\"inline-comment\"></a> --><a name=\"after-comment\"></a>\n"
+        "\\<a name=\"escaped\"></a>\n"
         "```text\n<a name=\"inside-example\"></a>\n```\n";
-    assert((Anchors(sample) == std::set<std::string>{"feed", "returns", "syntax", "watch-catalog"}));
+    assert((Anchors(sample) ==
+            std::set<std::string>{"after-code", "after-comment", "feed", "returns", "syntax", "watch-catalog"}));
 }
 
 void LinksMatchReference() {
@@ -297,6 +305,70 @@ void LinksMatchReference() {
     assert(UrlSplit("#top").path.empty() && UrlSplit("#top").fragment == "top");
     assert(UrlSplit("mailto:x@y").scheme == "mailto");
     assert(Unquote("%zz%41%") == "%zzA%");
+}
+
+void StatementFamilyInventoryLivesInItsReference(const fs::path& source) {
+    const std::string families = ReadText(source / "docs/cql/statement-families.md");
+    assert(families.find("| [Tables](../reference/TABLES.md#statements) | Define a grid with CREATE TABLE. |\n") !=
+           std::string::npos);
+
+    const std::string tables = ReadText(source / "docs/reference/TABLES.md");
+    constexpr std::string_view heading = "## Statements\n\n";
+    const std::size_t start = tables.find(heading);
+    assert(start != std::string::npos);
+    std::set<std::string> commands;
+    std::string previous;
+    for (const std::string& line : SplitLines(tables.substr(start + heading.size()))) {
+        if (!line.starts_with("- [")) break;
+        const std::size_t end = line.find("](");
+        assert(end != std::string::npos && line.find("](", end + 2) == std::string::npos);
+        const std::string command = line.substr(3, end - 3);
+        assert(previous < command);
+        commands.insert(command);
+        previous = command;
+    }
+    assert(commands.contains("CREATE TABLE"));
+    assert(commands.contains("CREATE INDEX"));
+    assert(commands.contains("DROP INDEX"));
+    assert(commands.contains("PROMOTE TABLE"));
+    assert(Anchors(tables).contains(
+        "create-table-alter-table-drop-table-recover-table-check-table-swap-tables-show-tables-describe-show-status-"
+        "enable-feature-create-index-drop-index-promote-table"));
+}
+
+void LinksReachTheRelevantTopic(const fs::path& source) {
+    const std::string slots = ReadText(source / "docs/reference/feed/watch-and-slot-statements.md");
+    assert(slots.find("[Protocol](../../protocol/watch-and-durable-slots.md#slot-filter-map) for the complete filters map") !=
+           std::string::npos);
+    const std::string watch_protocol = ReadText(source / "docs/protocol/watch-and-durable-slots.md");
+    assert(Anchors(watch_protocol).contains("slot-filter-map"));
+
+    const std::string families = ReadText(source / "docs/cql/statement-families.md");
+    assert(families.find("[Server](../reference/SERVER.md)") != std::string::npos);
+    const std::string feed_errors = ReadText(source / "docs/reference/feed/errors.md");
+    assert(feed_errors.find("[SWAP TABLES or RENAME TO](../tables/table-names.md)") != std::string::npos);
+    const std::string persistence = ReadText(source / "docs/design/PERSISTENCE.md");
+    assert(persistence.find("[storage format](../storage-format/online-backup.md)") != std::string::npos);
+}
+
+void SchemaRegistriesListOneKindPerRow(const fs::path& source) {
+    const std::string schema = ReadText(source / "docs/storage-format/schema-history.md");
+    for (const std::string_view header : {"| Value | Column kind |", "| Value | Change kind | Payload after kind byte |"}) {
+        const std::size_t start = schema.find(header);
+        assert(start != std::string::npos);
+        const std::vector<std::string> lines = SplitLines(schema.substr(start));
+        unsigned long previous = 0;
+        std::size_t rows = 0;
+        for (std::size_t i = 2; i < lines.size() && lines[i].starts_with("| "); ++i) {
+            std::size_t end = 0;
+            const unsigned long kind = std::stoul(lines[i].substr(2), &end);
+            assert(lines[i].compare(end + 2, 2, " |") == 0 && kind > previous);
+            previous = kind;
+            ++rows;
+        }
+        assert(rows >= 8);
+    }
+    assert(schema.find("| 5 | other-domain marker | none |\n") != std::string::npos);
 }
 
 std::string Pages(const fs::path& source) {
@@ -463,6 +535,9 @@ int main(int argc, char** argv) {
     AnchorsMatchReference();
     AnchorsIncludeLegacyNames();
     LinksMatchReference();
+    StatementFamilyInventoryLivesInItsReference(source);
+    LinksReachTheRelevantTopic(source);
+    SchemaRegistriesListOneKindPerRow(source);
     ExactPageCommands(source);
     DuplicateRejected(source);
     MissingOrWrongShellRejected(source);

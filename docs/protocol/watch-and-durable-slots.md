@@ -47,7 +47,7 @@ SHOW SLOTS reports the saved `acked` revision, the durable `revision`, lag, reta
 The `partitions` array follows `owner` and contains one `{partition, acked, attached, peer, last_ack_ms}` map per partition, in partition number order.
 Each partition's `peer` and `last_ack_ms` describe its current watch and are null while unattached. Peer visibility follows the top-level rule. ACK age is null before the watch's first accepted ACK.
 The slot's `acked` is the lowest partition position.
-See [SHOW SLOTS](../reference/feed/watch-and-slot-statements.md#returns) and its [notes](../reference/feed/slot-reporting.md) for when `peer`, `last_ack_ms` and `filters.areas` are null.
+See [SHOW SLOTS](../reference/feed/watch-and-slot-statements.md#returns) and its [notes](../reference/feed/slot-reporting.md) for when `peer` and `last_ack_ms` are null. See the [slot filter map](#slot-filter-map) for `filters.areas`.
 CREATE SLOT persists its channel filter. WATCH SLOT inherits an omitted CHANNEL clause and requires an explicitly supplied set to equal the stored set, ignoring order and repeats.
 Standalone CREATE SLOT and DROP SLOT accept `IF EPOCH 'epoch'` after the table name. The quoted epoch has 32 hexadecimal digits.
 A different epoch returns INVALID_ARGUMENT before any slot change, including with IF EXISTS or IF NOT EXISTS. The check and slot operation address the same table object.
@@ -77,6 +77,9 @@ SLOT_BUSY identifies an attached requested partition or a takeover in progress. 
 `schema_filter` identifies a lost stable-ID projection, and `retention_limit` identifies retained-history overflow.
 SLOT_LOST reports these values in `reason` when opening a watch or in `slot_reason` when ending an open watch with a known loss cause.
 SHOW SLOTS adds `lost_reason` (null while healthy), a `filters` map, and `owner` (shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner).
+
+## Slot filter map
+
 The seven keys in the `filters` map are `area`, `areas`, `column_ids`, `columns`, `no_before`, `chunks`, and `channels`. The keys are in that order. Catalog slot records use the same map.
 
 `area` holds the bounds when there is exactly one area and is null otherwise.
