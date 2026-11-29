@@ -548,6 +548,7 @@ class TableCatalog {
     // Opens (a writer creates when new) the data directory and every table
     // in it; a writer that finds no table creates `default`.
     explicit TableCatalog(CatalogConfig config);
+    TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook);
     ~TableCatalog();
 
     TableCatalog(const TableCatalog&) = delete;
@@ -714,6 +715,9 @@ class TableCatalog {
     TableRestoreResult RestoreTable(const TableRestoreRequest& request);
     // Publishes a writable successor of a follower at its completed cut.
     TablePromotionResult PromoteTable(std::string_view name, std::stop_token cancelled = {});
+    // Allows the caller to prepare its reply before the durable decision.
+    TablePromotionResult PromoteTable(std::string_view name, std::stop_token cancelled,
+        const std::function<void(const TablePromotionResult&)>& before_publish);
     // Exchanges the names of two served tables with one atomic directory
     // exchange (docs/design/RESTORE_TABLE.md). Waits for running commands and
     // backup pins on both, makes their acknowledged writes durable, closes
@@ -784,7 +788,8 @@ class TableCatalog {
         const GeometryConfig& geometry,
         std::uint32_t geometry_fields,
         const TableOptions& options,
-        std::shared_ptr<const CommitOwnerContext> owner_admission = {});
+        std::shared_ptr<const CommitOwnerContext> owner_admission = {},
+        std::optional<std::uint64_t> admitted_version_floor = {});
     // " --flag value (table 'name' stores value)" for every option named in
     // default_option_fields that differs from `stored`; empty when none.
     [[nodiscard]] std::string OptionFlagMismatches(
@@ -873,6 +878,8 @@ class TableCatalog {
     // Staging directory names of running restores and migration creates, which
     // RECOVER TABLE leaves alone; changed under operations_mutex_.
     std::set<std::string, std::less<>> active_staging_;
+    // Successor epochs reserved through promotion replay under operations_mutex_.
+    std::set<StoreId> opening_promotion_epochs_;
     mutable std::shared_mutex tables_mutex_;
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables_;
     // Out of service until RecoverTable; disjoint from tables_, which

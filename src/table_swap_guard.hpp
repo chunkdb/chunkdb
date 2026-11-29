@@ -1,11 +1,14 @@
 #pragma once
 
-#include <array>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
 #include "chunkdb/chunk_store.hpp"
+#include "crypto.hpp"
 
 namespace chunkdb {
 
@@ -14,12 +17,32 @@ inline constexpr char kFenceSwapPending[] = "a swap could not finish; RECOVER TA
 
 [[nodiscard]] bool TableSwapPending(const std::filesystem::path& root);
 void RequireNoPendingTableSwap(const std::filesystem::path& root);
+// Read before checking for a guard and again after admitting all tables.
+[[nodiscard]] std::optional<StoreId> ReadTablePublicationGeneration(const std::filesystem::path& root);
+
+struct PromotionInventorySeal {
+    std::uint64_t size = 0;
+    crypto::Sha256Digest digest{};
+    std::uint64_t manifest_size = 0;
+    crypto::Sha256Digest manifest_digest{};
+};
+
+struct PendingPromotion {
+    std::filesystem::path successor{};
+    std::filesystem::path inventory{};
+    PromotionInventorySeal seal{};
+
+    void VerifyInventory() const;
+};
 
 // Promotion uses a private successor under .chunkdb.staging and the same
 // directory guard as SWAP. The staging leaf is derived from staging_id.
 [[nodiscard]] std::string PromotionStageName(std::string_view name, const StoreId& staging_id);
+[[nodiscard]] PromotionInventorySeal WritePromotionInventory(const std::filesystem::path& successor,
+    const std::filesystem::path& inventory, std::stop_token cancelled);
 void PublishTablePromotion(const std::filesystem::path& root, const std::string& name,
-    const StoreId& old_epoch, const StoreId& new_epoch, const StoreId& staging_id, bool& recovery_required);
+    const StoreId& old_epoch, const StoreId& new_epoch, const StoreId& staging_id,
+    const PromotionInventorySeal& seal, bool& recovery_required);
 
 #ifdef _WIN32
 // The caller holds the exclusive writer lock and catalog table operations.
@@ -34,8 +57,8 @@ void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
 void RecoverPendingTableSwap(const std::filesystem::path& root);
 void RecoverFencedTableSwap(const std::filesystem::path& root, std::string_view name);
 // Fills parked_table with the checked parked swap entry's leaf name, when
-// present. For promotion, exposes the checked successor path at its current location.
+// present. For promotion, exposes the successor and its guard-bound inventory.
 [[nodiscard]] bool ValidatePendingTableSwap(const std::filesystem::path& root, std::string* parked_table = nullptr,
-    std::filesystem::path* promotion_successor = nullptr);
+    PendingPromotion* promotion = nullptr);
 
 }  // namespace chunkdb

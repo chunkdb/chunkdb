@@ -36,7 +36,7 @@ A message a write or transaction publishes is stored in its WAL frame, so it has
 
 An asynchronous primary acknowledges writes using its local durability mode. If the primary or its storage is lost, a promoted follower retains the commits it received through its promotion cut. A successfully acknowledged primary write beyond that cut can be absent from the new primary, including in either fsync mode and after FLUSH WAL or COMMIT.
 
-Manual promotion assumes the operator has fenced the former primary from writes. The directory guard selects the follower's applied cut under a new epoch. A crash before guard publication leaves the follower. Recovery verifies the successor before resuming a guarded promotion. A refused first move can leave the follower in place if the writer confirms both original paths and durably withdraws the guard. An unconfirmed publication or a failure opening the durable successor fences the table and returns `OUTCOME_UNKNOWN stage=table_promotion`. RECOVER TABLE or a writer restart settles the decision before the table serves again.
+Manual promotion assumes the operator has fenced the former primary from writes. The directory guard selects the follower's applied cut under a new epoch. A crash before guard publication leaves the follower. Recovery checks the complete successor against the guard's sealed inventory and verifies its storage records before moving either directory. If an artifact is missing or has changed, recovery refuses to proceed and preserves the follower. A refused first move can leave the follower in place if the writer confirms both original paths and durably withdraws the guard. An unconfirmed publication or a failure opening the durable successor fences the table and returns `OUTCOME_UNKNOWN stage=table_promotion`. RECOVER TABLE or a writer restart settles a recoverable decision before the table serves again.
 
 Synchronous quorum replication is planned. Its write acknowledgement will require the data and commit decision to be durable on a write quorum. An elected successor must preserve that committed entry, so an acknowledged write survives loss of the leader within the group's replica failure tolerance. Loss of a write quorum prevents a success reply. See [the failover design](design/FAILOVER.md).
 
@@ -157,11 +157,11 @@ Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the tabl
 - Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
 - On Linux and macOS, SWAP TABLES requires an atomic directory exchange and syncs `tables/` before acknowledging success.
 - On Windows, SWAP TABLES requires the exclusive writer lock. It syncs a guard record before moving either table, syncs the completed moves, then removes the record and syncs its removal before acknowledging success.
-- Replication and durability across machines are unavailable.
+- Asynchronous replication supports durable APPLY on a follower and manual promotion. Synchronous quorum durability and automatic election are planned.
 
 On Windows, a crash before guard publication leaves both names as they were. A guard that survives a crash tells the next writer to finish the swap by table identity before it opens any tables.
 An error before publication or a failed first move whose guard was durably removed leaves the tables under their old names. A failure that leaves the outcome unresolved fences both names. RECOVER TABLE on either name finishes a retained guard and opens that name. Restarting opens both.
-Read-only and multi-process starts refuse a pending guard, and `chunkdb_verify` reports it as recovery pending or damaged.
+Read-only and multi-process starts refuse a pending guard, and `chunkdb_verify` reports it as recovery pending or damaged. Read-only startup also refuses admission if a guarded table move changed the publication generation while it opened the catalog.
 
 `chunkdb_verify` inspects files without modifying them. A writer start performs recovery.
 See [Storage format](STORAGE_FORMAT.md), [Backup and restore](BACKUP.md), and [Limitations](KNOWN_LIMITATIONS.md).

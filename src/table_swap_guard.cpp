@@ -1,19 +1,24 @@
 #include "table_swap_guard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <vector>
 
+#include "backup.hpp"
+#include "backup_directory.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "durability_io.hpp"
+#include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "verify.hpp"
@@ -23,14 +28,18 @@ namespace {
 
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::array<std::uint8_t, 4U> kMagic{'C', 'K', 'S', 'W'};
+constexpr std::array<std::uint8_t, 4U> kGenerationMagic{'C', 'K', 'D', 'G'};
+constexpr std::string_view kGenerationName = ".chunkdb.table_generation";
 constexpr std::size_t kNoNamesSize = 8U + 16U + 2U * (1U + 16U) + 8U + 4U;
-constexpr std::size_t kMaxSize = kNoNamesSize + 2U * kMaxTableNameLength;
+constexpr std::size_t kPromotionSealSize = 2U * (8U + crypto::Sha256Digest{}.size());
+constexpr std::size_t kMaxSize = kNoNamesSize + 2U * kMaxTableNameLength + kPromotionSealSize;
 
 struct SwapGuard {
     StoreId directory{};
     std::array<std::string, 2U> names{};
     std::array<StoreId, 2U> ids{};
     std::array<std::uint8_t, 8U> suffix{};
+    PromotionInventorySeal seal{};
 
     [[nodiscard]] bool promotion() const noexcept { return names[0] == names[1]; }
 };
@@ -41,6 +50,16 @@ std::filesystem::file_type EntryType(const std::filesystem::path& path) {
     if (error == std::errc::no_such_file_or_directory) return std::filesystem::file_type::not_found;
     if (error) throw std::filesystem::filesystem_error("cannot inspect swap entry", path, error);
     return status.type();
+}
+
+Bytes ReadPublicationRecord(const std::filesystem::path& path, std::uint64_t size) {
+    SharedFileInput input(path);
+    if (!input) throw std::runtime_error("cannot open table publication record: " + path.string());
+    Bytes bytes(static_cast<std::size_t>(size));
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!input || input.peek() != std::char_traits<char>::eof() || input.bad())
+        throw std::runtime_error("table publication record changed while reading: " + path.string());
+    return bytes;
 }
 
 [[noreturn]] void Bad(const std::filesystem::path& path, const std::string& why) {
@@ -67,7 +86,9 @@ std::optional<SwapGuard> ReadGuard(const std::filesystem::path& path) {
     input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!input || input.peek() != std::char_traits<char>::eof() || input.bad())
         Bad(path, "record changed while reading");
-    if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin()) || ReadLe16(bytes, 4U) != 1U || ReadLe16(bytes, 6U) != 0U)
+    const auto version = ReadLe16(bytes, 4U);
+    if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin()) || (version != 1U && version != 2U) ||
+        ReadLe16(bytes, 6U) != 0U)
         Bad(path, "magic, version or reserved field");
     const auto end = bytes.size() - 4U;
     if (ReadLe32(bytes, end) != Crc32(bytes.data(), end)) Bad(path, "checksum");
@@ -89,6 +110,14 @@ std::optional<SwapGuard> ReadGuard(const std::filesystem::path& path) {
         read_bytes(guard.ids[i]);
     }
     read_bytes(guard.suffix);
+    if (guard.promotion() != (version == 2U)) Bad(path, "promotion requires a checked inventory");
+    if (guard.promotion()) {
+        if (end - at != kPromotionSealSize) Bad(path, "promotion inventory seal length");
+        guard.seal.size = ReadLe64(bytes, at); at += 8U;
+        read_bytes(guard.seal.digest);
+        guard.seal.manifest_size = ReadLe64(bytes, at); at += 8U;
+        read_bytes(guard.seal.manifest_digest);
+    }
     if (at != end) Bad(path, "trailing bytes");
     Validate(path, guard);
     return guard;
@@ -105,7 +134,7 @@ std::string SuffixHex(const std::array<std::uint8_t, 8U>& suffix) {
 }
 
 struct SwapPaths {
-    std::filesystem::path pending{}, tables{}, first{}, second{}, parked{}, staging{};
+    std::filesystem::path pending{}, tables{}, first{}, second{}, parked{}, staging{}, inventory{};
 };
 
 SwapPaths Paths(const std::filesystem::path& root, const SwapGuard& guard) {
@@ -114,10 +143,10 @@ SwapPaths Paths(const std::filesystem::path& root, const SwapGuard& guard) {
         const auto staging = root / ".chunkdb.staging";
         const auto leaf = guard.names[0] + "." + SuffixHex(guard.suffix);
         return {root / kTableSwapPendingFileName, tables, tables / guard.names[0],
-            staging / leaf, staging / (leaf + ".old"), staging};
+            staging / leaf, staging / (leaf + ".old"), staging, staging / (leaf + ".inventory")};
     }
     return {root / kTableSwapPendingFileName, tables, tables / guard.names[0],
-        tables / guard.names[1], tables / (".chunkdb.swap." + SuffixHex(guard.suffix)), {}};
+        tables / guard.names[1], tables / (".chunkdb.swap." + SuffixHex(guard.suffix)), {}, {}};
 }
 
 std::optional<StoreManifest> TableAt(const std::filesystem::path& path) {
@@ -228,8 +257,19 @@ void Complete(const std::filesystem::path& root, const SwapPaths& paths, SwapSte
     }
 }
 
-const std::filesystem::path& PromotionSuccessor(const SwapPaths& paths, SwapStep step) {
-    return step == SwapStep::kSync ? paths.first : paths.second;
+PendingPromotion PromotionSuccessor(const SwapPaths& paths, const SwapGuard& guard, SwapStep step) {
+    return {step == SwapStep::kSync ? paths.first : paths.second, paths.inventory, guard.seal};
+}
+
+// Only publish this while the guard is present, and sync it before the
+// first move. A reader can then detect a whole guarded change missed
+// between its two guard checks.
+void AdvancePublicationGeneration(const std::filesystem::path& root) {
+    const auto id = NewStoreId();
+    Bytes bytes(kGenerationMagic.begin(), kGenerationMagic.end());
+    bytes.insert(bytes.end(), id.begin(), id.end());
+    WriteLe32(bytes, Crc32(bytes));
+    AtomicWrite(root / kGenerationName, bytes, true, true, nullptr, nullptr, /*enable_generic_failpoints=*/false);
 }
 
 // A returned error means the first move was refused and we durably withdrew
@@ -269,7 +309,7 @@ std::error_code CompletePromotion(const std::filesystem::path& root, const SwapP
 
 Bytes Encode(const SwapGuard& guard) {
     Bytes bytes(kMagic.begin(), kMagic.end());
-    WriteLe16(bytes, 1U);
+    WriteLe16(bytes, guard.promotion() ? 2U : 1U);
     WriteLe16(bytes, 0U);
     bytes.insert(bytes.end(), guard.directory.begin(), guard.directory.end());
     for (std::size_t i = 0U; i < guard.names.size(); ++i) {
@@ -279,6 +319,12 @@ Bytes Encode(const SwapGuard& guard) {
         bytes.insert(bytes.end(), guard.ids[i].begin(), guard.ids[i].end());
     }
     bytes.insert(bytes.end(), guard.suffix.begin(), guard.suffix.end());
+    if (guard.promotion()) {
+        WriteLe64(bytes, guard.seal.size);
+        bytes.insert(bytes.end(), guard.seal.digest.begin(), guard.seal.digest.end());
+        WriteLe64(bytes, guard.seal.manifest_size);
+        bytes.insert(bytes.end(), guard.seal.manifest_digest.begin(), guard.seal.manifest_digest.end());
+    }
     WriteLe32(bytes, Crc32(bytes));
     return bytes;
 }
@@ -287,14 +333,17 @@ void Recover(const std::filesystem::path& root, const SwapGuard& guard) {
     const auto paths = Paths(root, guard);
     const auto step = NextStep(root, paths, guard);
     if (guard.promotion()) {
+        const auto successor = PromotionSuccessor(paths, guard, step);
+        successor.VerifyInventory();
         std::ostringstream findings;
-        if (VerifyTableDirectory(PromotionSuccessor(paths, step), findings).errors != 0U)
+        if (VerifyTableDirectory(successor.successor, findings).errors != 0U)
             Bad(paths.pending, "promotion successor failed verification: " + findings.str());
     }
     // The visible guard may have failed its publication sync. Write the
     // validated decision to a fresh file before depending on it for a move.
     AtomicWrite(paths.pending, Encode(guard), /*fsync_file=*/true, /*fsync_directory=*/true,
         nullptr, nullptr, /*enable_generic_failpoints=*/false);
+    AdvancePublicationGeneration(root);
     if (guard.promotion()) {
         if (const auto error = CompletePromotion(root, paths, guard, step))
             LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "promotion could not park follower; follower kept",
@@ -315,16 +364,92 @@ void RequireNoPendingTableSwap(const std::filesystem::path& root) {
         throw std::runtime_error("pending swap needs recovery: " + (root / kTableSwapPendingFileName).string());
 }
 
+std::optional<StoreId> ReadTablePublicationGeneration(const std::filesystem::path& root) {
+    const auto path = root / kGenerationName;
+    const auto type = EntryType(path);
+    if (type == std::filesystem::file_type::not_found) return std::nullopt;
+    constexpr auto size = kGenerationMagic.size() + StoreId{}.size() + 4U;
+    if (type != std::filesystem::file_type::regular || std::filesystem::file_size(path) != size)
+        throw std::runtime_error("invalid table publication generation: " + path.string());
+    const auto bytes = ReadPublicationRecord(path, size);
+    if (!std::equal(kGenerationMagic.begin(), kGenerationMagic.end(), bytes.begin()) ||
+        ReadLe32(bytes, size - 4U) != Crc32(bytes.data(), size - 4U))
+        throw std::runtime_error("invalid table publication generation: " + path.string());
+    StoreId id{};
+    std::copy_n(bytes.begin() + kGenerationMagic.size(), id.size(), id.begin());
+    if (id == StoreId{}) throw std::runtime_error("zero table publication generation: " + path.string());
+    return id;
+}
+
+PromotionInventorySeal WritePromotionInventory(const std::filesystem::path& successor,
+    const std::filesystem::path& inventory, std::stop_token cancelled) {
+    BackupRecord record;
+    backup_detail::WalkDirectory(successor, [&](const auto& entry) {
+        if (cancelled.stop_requested()) throw std::runtime_error("PROMOTE TABLE cancelled");
+        const auto status = entry.symlink_status();
+        if (std::filesystem::is_directory(status)) return;
+        if (!std::filesystem::is_regular_file(status))
+            throw std::runtime_error("non-plain promotion artifact: " + entry.path().string());
+        const auto relative = entry.path().lexically_relative(successor);
+        if (relative != kStoreManifestFileName) record.files.push_back(InspectBackupFile(successor, relative, cancelled));
+    });
+    const auto bytes = SerializeBackupRecord(record);
+    AtomicWrite(inventory, bytes, true, true, nullptr, nullptr, /*enable_generic_failpoints=*/false);
+    return {.size = bytes.size(), .digest = crypto::Sha256Of(bytes), .manifest_size = 0U, .manifest_digest = {}};
+}
+
+void PendingPromotion::VerifyInventory() const {
+    const auto checked_file = [](const auto& path, std::uint64_t size, std::uint64_t limit,
+                                 const crypto::Sha256Digest& digest) {
+        if (size == 0U || size > limit || EntryType(path) != std::filesystem::file_type::regular ||
+            std::filesystem::file_size(path) != size)
+            throw std::runtime_error("promotion inventory length or file type mismatch: " + path.string());
+        auto bytes = ReadPublicationRecord(path, size);
+        if (crypto::Sha256Of(bytes) != digest)
+            throw std::runtime_error("promotion inventory checksum mismatch: " + path.string());
+        return bytes;
+    };
+    const auto record = ParseBackupRecord(checked_file(inventory, seal.size, kMaxBackupRecordBytes, seal.digest));
+    if (record.created_at_ms != 0U || !record.tables.empty())
+        throw std::runtime_error("invalid promotion inventory: " + inventory.string());
+    (void)checked_file(StoreManifestPath(successor), seal.manifest_size, kStoreManifestMaxSize, seal.manifest_digest);
+    std::map<std::filesystem::path, const BackupFileRecord*> expected;
+    for (const auto& file : record.files) {
+        if (file.relative_path == kStoreManifestFileName)
+            throw std::runtime_error("promotion inventory repeats the manifest: " + inventory.string());
+        expected.emplace(file.relative_path, &file);
+    }
+    backup_detail::WalkDirectory(successor, [&](const auto& entry) {
+        const auto status = entry.symlink_status();
+        if (std::filesystem::is_directory(status)) return;
+        const auto relative = entry.path().lexically_relative(successor);
+        if (relative == kStoreManifestFileName) return;  // Checked separately.
+        const auto match = expected.find(relative);
+        if (match == expected.end())
+            throw std::runtime_error("unexpected promotion artifact: " + entry.path().string());
+        const auto& file = *match->second;
+        if (!std::filesystem::is_regular_file(status) || std::filesystem::file_size(entry.path()) != file.size)
+            throw std::runtime_error("promotion inventory length or file type mismatch: " + entry.path().string());
+        const auto actual = InspectBackupFile(successor, relative);
+        if (actual.size != file.size || actual.crc32 != file.crc32)
+            throw std::runtime_error("promotion inventory checksum mismatch: " + entry.path().string());
+        expected.erase(match);
+    });
+    if (!expected.empty())
+        throw std::runtime_error("missing promotion artifact: " + (successor / expected.begin()->first).string());
+}
+
 std::string PromotionStageName(std::string_view name, const StoreId& staging_id) {
     return std::string(name) + "." + StoreIdHex(staging_id).substr(0U, 16U);
 }
 
 void PublishTablePromotion(const std::filesystem::path& root, const std::string& name,
-    const StoreId& old_epoch, const StoreId& new_epoch, const StoreId& staging_id, bool& recovery_required) {
+    const StoreId& old_epoch, const StoreId& new_epoch, const StoreId& staging_id,
+    const PromotionInventorySeal& seal, bool& recovery_required) {
     const auto directory = ReadDataDirManifest(root);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
     const auto pending = root / kTableSwapPendingFileName;
-    SwapGuard guard{directory->data_dir_id, {name, name}, {old_epoch, new_epoch}, {}};
+    SwapGuard guard{directory->data_dir_id, {name, name}, {old_epoch, new_epoch}, {}, seal};
     std::copy_n(staging_id.begin(), guard.suffix.size(), guard.suffix.begin());
     Validate(pending, guard);
     const auto paths = Paths(root, guard);
@@ -345,6 +470,7 @@ void PublishTablePromotion(const std::filesystem::path& root, const std::string&
         throw;
     }
     Crash("CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_GUARD_SYNC_ONCE");
+    AdvancePublicationGeneration(root);
     const auto refused = CompletePromotion(root, paths, guard, SwapStep::kParkFirst);
     recovery_required = false;
     if (refused)
@@ -361,6 +487,7 @@ void RecoverPendingTableSwap(const std::filesystem::path& root) {
         SyncDirectoryPath(root);
     }
     CleanupAtomicTmpArtifacts(pending);
+    CleanupAtomicTmpArtifacts(root / kGenerationName);
 }
 
 void RecoverFencedTableSwap(const std::filesystem::path& root, std::string_view name) {
@@ -376,15 +503,15 @@ void RecoverFencedTableSwap(const std::filesystem::path& root, std::string_view 
 }
 
 bool ValidatePendingTableSwap(const std::filesystem::path& root, std::string* parked_table,
-    std::filesystem::path* promotion_successor) {
+    PendingPromotion* promotion) {
     if (parked_table) parked_table->clear();
-    if (promotion_successor) promotion_successor->clear();
+    if (promotion) *promotion = {};
     const auto guard = ReadGuard(root / kTableSwapPendingFileName);
     if (!guard) return false;
     const auto paths = Paths(root, *guard);
     const auto step = NextStep(root, paths, *guard);
     if (guard->promotion()) {
-        if (promotion_successor) *promotion_successor = PromotionSuccessor(paths, step);
+        if (promotion) *promotion = PromotionSuccessor(paths, *guard, step);
     } else if (parked_table && (step == SwapStep::kMoveSecond || step == SwapStep::kMoveParked)) {
         *parked_table = paths.parked.filename().string();
     }
@@ -396,7 +523,7 @@ void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
     const std::array<std::string, 2U>& names, const std::array<StoreId, 2U>& ids, bool& recovery_required) {
     const auto directory = ReadDataDirManifest(root);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
-    SwapGuard guard{directory->data_dir_id, names, ids, {}};
+    SwapGuard guard{directory->data_dir_id, names, ids, {}, {}};
     const auto random = NewStoreId();
     std::copy_n(random.begin(), guard.suffix.size(), guard.suffix.begin());
     const auto paths = Paths(root, guard);
@@ -415,6 +542,7 @@ void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
         throw;
     }
     Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_SYNC_ONCE");
+    AdvancePublicationGeneration(root);
     if (const auto moved = ParkFirst(paths)) {
         // The first rename failed without moving either table. Refuse only
         // after durably taking back the decision.

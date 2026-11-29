@@ -1,2 +1,3 @@
 - Add crash-safe manual follower promotion and report replication roles in HELLO and SHOW STATUS (#155)
 - Report unavailable catalogs during discovery and return the follower refusal before disk admission for local writes (#155)
+- Refuse promotion recovery when the successor is missing or has changed a file, and detect guarded directory moves during read-only startup (#155)

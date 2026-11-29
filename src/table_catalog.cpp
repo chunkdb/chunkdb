@@ -1184,7 +1184,9 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
     cv_.notify_all();
 }
 
-TableCatalog::TableCatalog(CatalogConfig config)
+TableCatalog::TableCatalog(CatalogConfig config) : TableCatalog(std::move(config), nullptr) {}
+
+TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook)
     : config_(std::move(config)) {
     RequireValidQueryLimits(config_.query_limits);
     if (config_.data_dir.empty()) {
@@ -1235,6 +1237,8 @@ TableCatalog::TableCatalog(CatalogConfig config)
     process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
 
+    const auto publication_generation = writable ? std::optional<StoreId>{}
+        : ReadTablePublicationGeneration(config_.data_dir);
     if (!process_lock_ && TableSwapPending(config_.data_dir))
         throw std::runtime_error("pending swap recovery requires the exclusive writer lock: " +
             (config_.data_dir / kTableSwapPendingFileName).string());
@@ -1258,7 +1262,14 @@ TableCatalog::TableCatalog(CatalogConfig config)
         EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
         RemoveInterruptedOperations();
     }
+    if (!writable && startup_hook)
+        startup_hook->Run(MigrationTestHook::Point::kBeforeReadOnlyTableInventory, {});
     OpenExistingTables();
+    if (!writable) {
+        RequireNoPendingTableSwap(config_.data_dir);
+        if (ReadTablePublicationGeneration(config_.data_dir) != publication_generation)
+            throw std::runtime_error("table directory publication changed during read-only startup");
+    }
 
     LogMessage(
         LogLevel::kInfo,
@@ -1552,7 +1563,8 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     const GeometryConfig& geometry,
     std::uint32_t geometry_fields,
     const TableOptions& options,
-    std::shared_ptr<const CommitOwnerContext> owner_admission) {
+    std::shared_ptr<const CommitOwnerContext> owner_admission,
+    std::optional<std::uint64_t> admitted_version_floor) {
     StoreConfig store_config;
     store_config.query_limits = config_.query_limits;
     store_config.geometry = geometry;
@@ -1573,7 +1585,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.slot_sync_interval = config_.slot_sync_interval;
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
-    store_config.initial_version_floor = version_floor_;
+    store_config.initial_version_floor = admitted_version_floor ? *admitted_version_floor : version_floor_;
     store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
         (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);
     try {
@@ -1643,7 +1655,7 @@ void TableCatalog::RequireUnusedEpoch(const StoreId& epoch, std::string_view exc
     const bool served = std::any_of(tables_.begin(), tables_.end(), [&](const auto& entry) {
         return matches(entry, entry.second->store_id());
     });
-    if (served || std::any_of(fenced_.begin(), fenced_.end(), [&](const auto& entry) {
+    if (served || opening_promotion_epochs_.contains(epoch) || std::any_of(fenced_.begin(), fenced_.end(), [&](const auto& entry) {
             return matches(entry, entry.second.epoch) || matches(entry, entry.second.pending_epoch);
         }))
         throw TableArgumentError("epoch_in_use", "epoch " + StoreIdHex(epoch) +

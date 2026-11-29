@@ -62,12 +62,7 @@ std::vector<ChunkCoord> ChunkStore::AdmitCoordinateArtifacts(ChunkCoordinateInde
     for (const auto& directory : std::filesystem::directory_iterator(data_dir_)) {
         const auto name = directory.path().filename().string();
         if (!name.starts_with("L_")) continue;
-        if (std::filesystem::is_regular_file(directory.symlink_status()) && name.size() > 2U) {
-            const auto first = name[2U];
-            // Foreign notes are not coordinate storage. Numeric-looking
-            // names and every directory/link still require strict admission.
-            if ((first < '0' || first > '9') && first != '-' && first != '+' && first != '_') continue;
-        }
+        if (!IsLargeChunkStorageEntry(name, std::filesystem::is_regular_file(directory.symlink_status()))) continue;
         LargeChunkCoord large;
         if (!ParseLargeChunkName(name, geometry_.dims(), &large))
             throw std::runtime_error("coordinate directory has noncanonical dimensions or spelling: " + name);

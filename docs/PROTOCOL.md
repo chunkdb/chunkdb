@@ -135,7 +135,7 @@ Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.
 
 ## Manual promotion
 
-`PROMOTE TABLE t` returns a map with bulk strings `table`, `epoch` and `parent_epoch`, and an unsigned `fork_revision`. Epochs are 32 lowercase hexadecimal digits. The new epoch serves the table name after the durable decision.
+`PROMOTE TABLE t` returns a map with bulk strings `table`, `epoch` and `parent_epoch`, and an unsigned `fork_revision`. Epochs are 32 lowercase hexadecimal digits. The server encodes the success reply before publishing the decision and returns it once the new epoch is durable and serving the table name.
 `SET BLOCK`, `DELETE BLOCK` and `SET CHUNK` on a follower return `INVALID_ARGUMENT reason=follower` before disk admission. Promotion of an already writable table returns `INVALID_ARGUMENT reason=not_follower`. An unconfirmed publication or failure opening the durable successor returns `OUTCOME_UNKNOWN stage=table_promotion table=...`. Recover the table and inspect its role and epoch before retrying.
 Clients should refresh version tokens when the epoch changes. Resume table watches using an epoch and revision together. Rediscovery after transport loss leaves the outcome of an unanswered mutation unresolved.
 

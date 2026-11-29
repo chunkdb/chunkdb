@@ -34,7 +34,8 @@ data_dir/
   chunkdb.groups.owner                commit owner root, initially INACTIVE
   chunkdb.bootstrap.pending           creation decision, until creation completes
   .chunkdb.lock/                      writer-process lock
-  .chunkdb.staging/                    table creation and restore staging
+  .chunkdb.staging/                    table creation, restore and promotion staging
+  .chunkdb.table_generation           checked generation of guarded table moves, when present
   .chunkdb.dropped/                    tables renamed out of the catalog
   .chunkdb.backups/                    temporary pinned backup files
   chunkdb.groups.objects/             commit group owner objects, not created by this build
@@ -76,13 +77,13 @@ Linux and macOS exchange the directories atomically and sync `tables/`. Windows 
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
 DROP raises and syncs the root version floor before moving the closed table into `.chunkdb.dropped/`.
 The rename commits the drop; deletion can finish at startup.
-Writer startup recovers decided migrations and then a pending swap before interrupted-table cleanup and table opening.
+Writer startup recovers decided migrations and then a pending directory guard before interrupted-table cleanup and table opening.
 RECOVER TABLE finishes a pending swap or promotion that names the table, removes that table's interrupted entries in `.chunkdb.staging/` and `.chunkdb.dropped/`, then opens `tables/<name>/` when it exists.
 It never completes a decided migration; a pending decision fences the catalog until writer startup.
 A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
 
-Chunks load lazily; opening the catalog does not load every chunk.
+Writers discover and replay table artifacts during admission. Resident chunks load lazily.
 
 ### Table directory guard
 
@@ -90,11 +91,12 @@ Chunks load lazily; opening the catalog does not load every chunk.
 
 | Field | Encoding |
 | --- | --- |
-| Header | `CKSW`, version `u16` = 1, reserved `u16` = 0 |
+| Header | `CKSW`, version `u16` = 1 for swap or 2 for promotion, reserved `u16` = 0 |
 | Data directory | 16-byte directory identity |
 | First table | Name length `u8`, name bytes, 16-byte table identity |
 | Second table | Name length `u8`, name bytes, 16-byte table identity |
 | Parked suffix | 8 bytes, rendered in byte order as 16 lowercase hex digits |
+| Promotion seal (version 2) | Inventory length `u64`, 32-byte SHA-256 of the inventory, manifest length `u64`, 32-byte SHA-256 of the final successor manifest |
 | Checksum | CRC32 `u32` over all preceding bytes |
 
 Table names follow the directory name rules above. A swap has two names in strictly increasing order. A promotion repeats the same name with the old follower identity first and the staged primary identity second.
@@ -105,15 +107,17 @@ After syncing `tables/`, it removes the guard and syncs the data directory again
 Writer recovery validates the directory identity and both table manifests, determines the next move from the identities found at the three paths, writes a fresh copy of the guard, and finishes the remaining steps.
 The parked table is part of the catalog's owner scope and epoch checks before recovery.
 
-For promotion, the successor starts at `.chunkdb.staging/<name>.<suffix>/`. Publication checks that each rename source and its destination parent share a device or volume. The guard checks that the successor is a primary of the recorded new epoch and that its lineage names the recorded follower epoch. Both manifests must belong to the directory's commit owner scope when one is present.
+For promotion, the successor starts at `.chunkdb.staging/<name>.<suffix>/`. Publication checks that each rename source and its destination parent share a device or volume. The guard checks that the successor is a primary of the recorded new epoch and that its lineage names the recorded follower epoch. Both manifests must belong to the directory's commit owner scope when one is present. Recovery requires the version 2 seal for promotion.
 Recovery accepts three layouts in order. The follower is under `tables/<name>/` and the successor is staged. The follower is parked at `.chunkdb.staging/<name>.<suffix>.old/` and the successor is staged. The follower is parked and the successor is under `tables/<name>/`.
-The verifier and writer recovery check the successor's artifacts at the path selected by the guard. A damaged successor keeps the guard pending and refuses writer recovery. If the first move is refused and both original paths are still confirmed, the writer removes the guard and syncs the data directory before keeping the follower.
+The sibling `.chunkdb.staging/<name>.<suffix>.inventory` uses the `CKBP` version 1 backup inventory encoding with a zero creation time and no table cuts. It records the relative path, length and CRC32 of every regular file in the prepared successor except `table.manifest`, which the guard seals separately. The writer syncs the inventory and final manifest before publishing the guard. The verifier and writer recovery check the seal, the exact set of files, their lengths and checksums, and the successor's storage records. Writer recovery checks these before moving either directory. Damage keeps the guard pending and preserves the follower. If the first move is refused and both original paths are still confirmed, the writer removes the guard and syncs the data directory before keeping the follower.
 The move that parks the follower is synced in both parent directories before the path is reused. Both parents are synced again after the successor moves in. The guard is then removed and the data directory synced before the parked follower is eligible for staging cleanup.
 The successor uses the existing lineage and name-floor options, and omits follower option 14. Its staged clock record holds the fork revision plus one. Opening the primary raises the live clock above its name floor when needed.
 
 If the guard is absent on exclusive writer startup, recovery syncs the data directory before a later operation can reuse a name or discard staging.
 An invalid record or layout refuses writer startup and leaves the record in place.
-Read-only and multi-process startup refuse a pending guard. Windows, Linux and macOS builds recognize the record, which uses no feature bit. Builds that require strictly increasing names refuse a pending promotion.
+Windows, Linux and macOS builds recognize the guard. It uses no feature bit. Builds that support only `CKSW` version 1 refuse a pending version 2 promotion.
+
+`.chunkdb.table_generation` is a 24-byte record containing `CKDG`, a 16-byte generation identity and a little-endian CRC32 `u32` over the first 20 bytes. Before moving a guarded directory, the writer replaces and syncs this record after the guard is durable. Read-only startup samples the generation, which may be absent, before checking for a guard and again after opening the table inventory. It refuses to start if either guard check finds a pending decision or the generation changed. Multi-process startup also refuses a pending guard.
 
 ## Feature flags and manifests
 

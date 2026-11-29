@@ -3079,17 +3079,20 @@ std::string CommandEngine::ExecuteStatement(
                     const auto request_stop = [&] { cancelled.request_stop(); };
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
                     std::stop_callback statement(StatementStopToken(), request_stop);
-                    const auto result = catalog_->PromoteTable(promote.table, cancelled.get_token());
                     std::string reply;
-                    Protocol::AppendMapHeader(reply, 4U);
-                    Protocol::AppendBulk(reply, "table");
-                    Protocol::AppendBulk(reply, promote.table);
-                    Protocol::AppendBulk(reply, "epoch");
-                    Protocol::AppendBulk(reply, StoreIdHex(result.epoch));
-                    Protocol::AppendBulk(reply, "parent_epoch");
-                    Protocol::AppendBulk(reply, StoreIdHex(result.parent_epoch));
-                    Protocol::AppendBulk(reply, "fork_revision");
-                    Protocol::AppendInteger(reply, result.fork_revision);
+                    (void)catalog_->PromoteTable(promote.table, cancelled.get_token(), [&](const TablePromotionResult& result) {
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforePromotionReply, promote.table);
+                        Protocol::AppendMapHeader(reply, 4U);
+                        Protocol::AppendBulk(reply, "table");
+                        Protocol::AppendBulk(reply, promote.table);
+                        Protocol::AppendBulk(reply, "epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(result.epoch));
+                        Protocol::AppendBulk(reply, "parent_epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(result.parent_epoch));
+                        Protocol::AppendBulk(reply, "fork_revision");
+                        Protocol::AppendInteger(reply, result.fork_revision);
+                    });
                     return reply;
                 },
                 [&](const cql::SwapTables& swap) {
