@@ -276,6 +276,7 @@ enum class Scenario { kSparseWrites, kChunkScan, kScanPages, kEvictLoad, kFlush 
 // to signed block coordinates.
 constexpr auto kMaxChunkCount = static_cast<std::size_t>(std::min<std::uint64_t>(
     std::numeric_limits<std::size_t>::max() / 2, std::numeric_limits<std::int64_t>::max() / 32));
+constexpr unsigned kMaxSystemStatsWriters = 1024U;
 
 struct Args {
     Scenario scenario = Scenario::kSparseWrites;
@@ -423,8 +424,14 @@ Args ParseArgs(int argc, char** argv) {
         }
     }
 
-    if (args.system_stats && args.scenario != Scenario::kSparseWrites) {
-        throw std::invalid_argument("--system-stats requires the sparse-writes scenario");
+    if (args.system_stats) {
+        if (args.scenario != Scenario::kSparseWrites) {
+            throw std::invalid_argument("--system-stats requires the sparse-writes scenario");
+        }
+        if (args.threads > kMaxSystemStatsWriters) {
+            throw std::invalid_argument("--system-stats supports at most " +
+                std::to_string(kMaxSystemStatsWriters) + " writers");
+        }
     }
     return args;
 }
@@ -489,33 +496,17 @@ struct RepeatResult {
     std::uint64_t cache_charge_after_bytes = 0U;
 };
 
-struct WriterTiming {
-    bool sampled = false;
-    double cpu_s = 0.0;
-    double runqueue_s = 0.0;
-    double off_cpu_s = 0.0;
-    double blkio_s = 0.0;
-};
+using WriterTiming = std::optional<chunkdb::server_bench::WriterThreadTiming>;
 
 template <typename Work>
 WriterTiming MeasureWriter(Work work) {
     using chunkdb::server_bench::ReadCurrentThreadTiming;
     const auto before = ReadCurrentThreadTiming();
-    const auto started = Clock::now();
     work();
-    const double elapsed_s = Secs(started, Clock::now());
-    if (!before) return {};
+    if (!before) return std::nullopt;
     const auto after = ReadCurrentThreadTiming();
-    if (!after) return {};
-    const double cpu_s = after->cpu_s - before->cpu_s;
-    const double runqueue_s = after->runqueue_s - before->runqueue_s;
-    return WriterTiming{
-        .sampled = true,
-        .cpu_s = cpu_s,
-        .runqueue_s = runqueue_s,
-        .off_cpu_s = std::max(0.0, elapsed_s - cpu_s - runqueue_s),
-        .blkio_s = after->blkio_s - before->blkio_s,
-    };
+    if (!after) return std::nullopt;
+    return chunkdb::server_bench::WriterTimingBetween(*before, *after);
 }
 
 void ReportSparseStats(std::size_t run, std::string_view phase, chunkdb::server_bench::SystemWindow& window,
@@ -531,19 +522,27 @@ void ReportSparseStats(std::size_t run, std::string_view phase, chunkdb::server_
         << " eviction_no_progress_cycles=" << after.eviction_no_progress_cycles - before.eviction_no_progress_cycles;
 
     std::size_t sampled = 0;
-    WriterTiming sum;
+    chunkdb::server_bench::WriterThreadTiming sum{.runqueue_s = 0.0, .off_cpu_s = 0.0, .blkio_s = 0.0};
+    const auto add = [](std::optional<double>& total, const std::optional<double>& value) {
+        if (!value) total.reset();
+        else if (total) *total += *value;
+    };
     for (const auto& writer : writers) {
-        if (writer.sampled) ++sampled;
-        sum.cpu_s += writer.cpu_s;
-        sum.runqueue_s += writer.runqueue_s;
-        sum.off_cpu_s += writer.off_cpu_s;
-        sum.blkio_s += writer.blkio_s;
+        if (!writer) continue;
+        ++sampled;
+        sum.cpu_s += writer->cpu_s;
+        sum.sampling_skew_ms = std::max(sum.sampling_skew_ms, writer->sampling_skew_ms);
+        add(sum.runqueue_s, writer->runqueue_s);
+        add(sum.off_cpu_s, writer->off_cpu_s);
+        add(sum.blkio_s, writer->blkio_s);
     }
     out << " writers_measured=" << sampled;
     if (sampled != 0U) {
         out << std::fixed << std::setprecision(6)
-            << " writer_cpu_s=" << sum.cpu_s << " writer_runqueue_s=" << sum.runqueue_s
-            << " writer_off_cpu_s=" << sum.off_cpu_s << " writer_blkio_s=" << sum.blkio_s;
+            << " writer_cpu_s=" << sum.cpu_s << " writer_sampling_skew_ms=" << sum.sampling_skew_ms;
+        if (sum.runqueue_s) out << " writer_runqueue_s=" << *sum.runqueue_s;
+        if (sum.off_cpu_s) out << " writer_off_cpu_s=" << *sum.off_cpu_s;
+        if (sum.blkio_s) out << " writer_blkio_s=" << *sum.blkio_s;
     }
     std::cerr << out.str() << '\n';
 }

@@ -382,16 +382,36 @@ for writers in 4 8; do
 done
 ```
 
-Use Release binaries for `0645b43` and the current revision in `build-baseline` and `build-current`. This separate trace is for attribution because tracing changes scheduling and syscall timing. In each run directory, identify the baseline clock replacement after WAL creation starts and before the first measured writer can publish its revision. Check the durations of the clock temporary file's sync and its containing directory's sync. Compare long `mkdir`, file open, append and directory enumeration calls with the writer and device wait data. If futex waits dominate, repeat the same commands with `-k -e trace=futex` in place of the syscall filter and inspect the blocked user stacks.
+Use Release binaries for `0645b43` and the current revision in `build-baseline` and `build-current`. The baseline deletes its entire `--data-dir` tree on success. Give each invocation a fresh disposable child and write the trace and CSV to the working directory. This trace is for syscall attribution because tracing changes scheduling and syscall timing. In each run directory, identify the baseline clock replacement after WAL creation starts and before the first measured writer can publish its revision. Check the durations of the clock temporary file's sync and its containing directory's sync. Compare long `mkdir`, file open, append and directory enumeration calls with the writer and device wait data. If futex waits dominate, repeat the same commands with `-k -e trace=futex` in place of the syscall filter and inspect the blocked user stacks.
 
 ```bash
+: "${ext4_dir:?set ext4_dir to the ext4 benchmark parent}"
 for revision in baseline current; do
   for writers in 4 8; do
+    data=$(mktemp -d -- "$ext4_dir/large-world-$revision-$writers.XXXXXXXX") || exit 1
     strace -f -ttt -T -yy -e trace=%file,getdents64,write,close,fsync,fdatasync,futex \
       -o "$revision-$writers.strace" \
       "./build-$revision/chunkdb_large_world_bench" --scenario sparse-writes \
       --cache 16384 --chunks 15000 --threads "$writers" --repeats 5 \
-      --durability relaxed --output csv --data-dir "$ext4_dir" >"$revision-$writers-trace.csv"
+      --durability relaxed --output csv --data-dir "$data" >"$revision-$writers-trace.csv" || exit 1
+    if [ -d "$data" ]; then
+      rmdir -- "$data" || exit 1
+    fi
+  done
+done
+```
+
+To isolate the version-clock change, build the Release target at `aed68d17` (the parent of `1c722bee`) in `build-clock-before` and at `1c722bee` in `build-clock-after`. These revisions contain the same large-world driver. Use `--close-store` on both sides so they both flush and close after each measured repeat. Run on the same machine and mount with identical build settings. Compare `total_s`, the scaling and tail in `ops_s`, the eviction and WAL counters, and `close_s` at each writer count. Keep this pair separate from the archived trace, which used the historical default close mode.
+
+```bash
+: "${ext4_dir:?set ext4_dir to the ext4 benchmark parent}"
+for writers in 4 8; do
+  for revision in clock-before clock-after; do
+    data=$(mktemp -d -- "$ext4_dir/large-world-$revision-$writers.XXXXXXXX") || exit 1
+    "./build-$revision/chunkdb_large_world_bench" --scenario sparse-writes \
+      --cache 16384 --chunks 15000 --threads "$writers" --repeats 5 \
+      --durability relaxed --close-store --output csv --data-dir "$data" \
+      >"$revision-$writers.csv" || exit 1
   done
 done
 ```

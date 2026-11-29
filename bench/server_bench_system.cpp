@@ -1,4 +1,5 @@
 #include "server_bench_system.hpp"
+#include "server_bench_cpu.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -107,7 +108,7 @@ void ReadProcessIo(SystemSample* sample) {
 
 struct ThreadStat {
     std::uint64_t start_ticks = 0U;
-    double blkio_s = 0.0;
+    std::optional<double> blkio_s{};
 };
 
 std::optional<ThreadStat> ReadThreadStat(const std::filesystem::path& path, double ticks) {
@@ -127,6 +128,25 @@ std::optional<ThreadStat> ReadThreadStat(const std::filesystem::path& path, doub
     return result;
 }
 
+bool KernelAccountingEnabled(const char* path) {
+    const auto text = ReadText(path);
+    if (!text) return false;
+    const auto words = Words(*text);
+    return words.size() == 1U && words.front() == "1";
+}
+
+std::optional<double> ReadWriterRunqueueSeconds() {
+    const auto text = ReadText("/proc/thread-self/schedstat");
+    if (!text) return std::nullopt;
+    const auto words = Words(*text);
+    if (words.size() < 2U) return std::nullopt;
+    const auto& field = words[1];
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(field.data(), field.data() + field.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != field.data() + field.size()) return std::nullopt;
+    return static_cast<double>(value) / 1e9;
+}
+
 std::optional<SystemSample::Thread> ReadThreadTiming(const std::filesystem::path& dir, double ticks) {
     const auto stat_path = dir / "stat";
     const auto before = ReadThreadStat(stat_path, ticks);
@@ -142,7 +162,7 @@ std::optional<SystemSample::Thread> ReadThreadTiming(const std::filesystem::path
     return SystemSample::Thread{
         .cpu_s = Number(times[0]) / 1e9,
         .runqueue_s = Number(times[1]) / 1e9,
-        .blkio_s = after->blkio_s,
+        .blkio_s = after->blkio_s.value_or(0.0),
         .start_ticks = after->start_ticks,
     };
 }
@@ -279,12 +299,47 @@ SystemSample Read(const SystemWindow::EngineStats& engine) {
 
 }  // namespace
 
-std::optional<SystemSample::Thread> ReadCurrentThreadTiming() {
+std::optional<WriterThreadSample> ReadCurrentThreadTiming() {
 #ifdef __linux__
-    return ReadThreadTiming("/proc/thread-self", TicksPerSecond());
+    WriterThreadSample sample;
+    sample.started = Clock::now();
+    if (KernelAccountingEnabled("/proc/sys/kernel/task_delayacct")) {
+        if (const auto stat = ReadThreadStat("/proc/thread-self/stat", TicksPerSecond())) {
+            sample.blkio_s = stat->blkio_s;
+        }
+    }
+    sample.scheduler_accounting = KernelAccountingEnabled("/proc/sys/kernel/sched_schedstats");
+    if (sample.scheduler_accounting) sample.runqueue_s = ReadWriterRunqueueSeconds();
+    const auto cpu_s = detail::PosixThreadCpuSeconds();
+    // End the sample after the counter reads so any runnable delay during
+    // the final read is included in the elapsed interval as well.
+    sample.at = Clock::now();
+    if (!cpu_s) return std::nullopt;
+    sample.cpu_s = *cpu_s;
+    return sample;
 #else
     return std::nullopt;
 #endif
+}
+
+WriterThreadTiming WriterTimingBetween(const WriterThreadSample& start, const WriterThreadSample& end) {
+    const auto delta = [](std::optional<double> before, std::optional<double> after) -> std::optional<double> {
+        if (!before || !after || *after < *before) return std::nullopt;
+        return *after - *before;
+    };
+    WriterThreadTiming result;
+    result.cpu_s = end.cpu_s - start.cpu_s;
+    result.blkio_s = delta(start.blkio_s, end.blkio_s);
+    result.sampling_skew_ms = std::chrono::duration<double, std::milli>(
+        std::max(start.at - start.started, end.at - end.started)).count();
+    if (start.scheduler_accounting && end.scheduler_accounting) {
+        result.runqueue_s = delta(start.runqueue_s, end.runqueue_s);
+        if (result.runqueue_s) {
+            const auto elapsed_s = std::chrono::duration<double>(end.at - start.at).count();
+            result.off_cpu_s = std::max(0.0, elapsed_s - result.cpu_s - *result.runqueue_s);
+        }
+    }
+    return result;
 }
 
 void SystemSamplerGaps::Observe(Clock::time_point at) {

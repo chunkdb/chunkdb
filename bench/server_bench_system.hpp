@@ -39,8 +39,26 @@ struct SystemSample {
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
     const SystemSample& start, const SystemSample& end);
 
+struct WriterThreadSample {
+    std::chrono::steady_clock::time_point started{};
+    std::chrono::steady_clock::time_point at{};
+    double cpu_s = 0.0;
+    bool scheduler_accounting = false;
+    std::optional<double> runqueue_s{};
+    std::optional<double> blkio_s{};
+};
+
+struct WriterThreadTiming {
+    double cpu_s = 0.0;
+    std::optional<double> runqueue_s{};
+    std::optional<double> off_cpu_s{};
+    std::optional<double> blkio_s{};
+    double sampling_skew_ms = 0.0;
+};
+
 // A worker that exits before the final process snapshot can sample itself.
-[[nodiscard]] std::optional<SystemSample::Thread> ReadCurrentThreadTiming();
+[[nodiscard]] std::optional<WriterThreadSample> ReadCurrentThreadTiming();
+[[nodiscard]] WriterThreadTiming WriterTimingBetween(const WriterThreadSample& start, const WriterThreadSample& end);
 
 class SystemSamplerGaps {
   public:

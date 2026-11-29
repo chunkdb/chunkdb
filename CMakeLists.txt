@@ -1178,7 +1178,10 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_chunk_map_bench_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     add_test(NAME chunk_map_bench_args COMMAND chunkdb_chunk_map_bench_test)
 
-    add_executable(chunkdb_large_world_bench_test tests/large_world_bench_tests.cpp)
+    add_executable(chunkdb_large_world_bench_test
+        tests/large_world_bench_tests.cpp
+        bench/server_bench_system.cpp
+    )
     target_link_libraries(chunkdb_large_world_bench_test PRIVATE chunkdb_core chunkdb_bench_data_dir)
     target_include_directories(chunkdb_large_world_bench_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     add_test(NAME large_world_bench_workers COMMAND chunkdb_large_world_bench_test)
