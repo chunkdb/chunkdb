@@ -1,16 +1,22 @@
 #include "statement_control.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/engine.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "chunk_store_internal.hpp"
 #include "user_registry.hpp"
 #include "test_utils.hpp"
 #include "catalog_test_utils.hpp"
 #include "backup.hpp"
 #include "chunk_vars_storage.hpp"
+#include "txn_test_utils.hpp"
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <exception>
+#include <fstream>
 #include <future>
+#include <string_view>
 #include <thread>
 
 namespace chunkdb {
@@ -136,6 +142,182 @@ void TransactionCancellationRollsBack() {
     ChunkStore reopened(config);
     assert(reopened.GetBlockBits(0, 0) == "1000");
 }
+void TransactionSyncFailureRejectsWaitingWriter() {
+    test::ScopedTempDir dir("chunkdb-fenced-transaction-writer");
+    auto config = Config(dir.path(), DurabilityMode::kRelaxed);
+    // The waiting write would normally be acknowledged from the in-memory batch.
+    config.wal_group_commit_updates = 8U;
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, "1000");
+        auto snapshot = store.BeginTxnSnapshot(30s);
+        auto next = store.ReadChunkStateAt(*snapshot, 0, 0);
+        next.payload[0] = 2U;
+        const auto resident = FeatureActivationTestAccess::Resident(store);
+        constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
+        store.ArmTxnPauseForTests(point);
+        txn_test::ScopedEnv publish_fault("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+        std::promise<void> before_replace;
+        std::promise<void> allow_replace;
+        auto may_replace = allow_replace.get_future();
+        auto commit = std::async(std::launch::async, [&] {
+            bool entered = false;
+            ScopedDecisionHook hold([&] {
+                before_replace.set_value();
+                may_replace.get();
+            }, entered);
+            try {
+                (void)store.CommitTransaction(*snapshot, {}, {{{0, 0}, std::move(next)}});
+            } catch (const WriteOutcomeUnknownError& error) {
+                return error.stage() == "transaction_commit_sync";
+            }
+            return false;
+        });
+        assert(before_replace.get_future().wait_for(5s) == std::future_status::ready);
+        auto writer = std::async(std::launch::async, [&] {
+            try {
+                store.SetBlockBits(1, 0, "0010");
+            } catch (const WriteOutcomeUnknownError&) {
+                return false;
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
+            }
+            return false;
+        });
+        StatementChunkLockTestAccess::WaitWriter(resident->mutex);
+        allow_replace.set_value();
+        assert(store.WaitForTxnPauseForTests(point));
+        const bool writer_finished = writer.wait_for(5s) == std::future_status::ready;
+        store.ResumeTxnForTests(point);
+        assert(commit.get());
+        assert(writer_finished && writer.get());
+        assert(txn_test::HasTxnIntent(dir.path()));
+        assert(store.GetBlockBits(0, 0) == "0100");
+        assert(!store.BlockExists(1, 0));
+    }
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == "0100");
+    assert(!recovered.BlockExists(1, 0));
+    assert(!txn_test::HasTxnIntent(dir.path()));
+}
+
+void RollbackIntentCleanupFailureRejectsWaitingWriter() {
+    test::ScopedTempDir dir("chunkdb-fenced-conditional-writer");
+    const auto config = Config(dir.path(), DurabilityMode::kFsyncWal);
+    const Geometry geometry(config.geometry);
+    const auto wal = ChunkWalPath(dir.path(), geometry, {0, 0});
+    const auto intent = ConditionalIntentPath(dir.path(), geometry, {0, 0});
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, "1000");
+        const auto boundary = std::filesystem::file_size(wal);
+        assert(boundary > ChunkWalHeaderBytes(geometry.dims()));
+        auto next = store.ReadChunkState(0, 0);
+        const auto version = next.version;
+        next.payload[0] = 2U;
+        const auto resident = FeatureActivationTestAccess::Resident(store);
+        store.ArmConditionalMutationPauseForTests(ConditionalMutationPausePoint::kBeforeRollbackIntentPublish);
+        txn_test::ScopedEnv publish_fault("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+        txn_test::ScopedEnv cleanup_fault("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_CLEANUP_UNLINK_FAIL_ONCE", "1");
+        auto conditional = std::async(std::launch::async, [&] {
+            try {
+                (void)store.WriteChunkState(0, 0, std::move(next), version);
+            } catch (const WriteOutcomeUnknownError&) {
+                return false;
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).find("after replace before directory sync") != std::string_view::npos;
+            }
+            return false;
+        });
+        assert(store.WaitForConditionalMutationPauseForTests());
+        auto writer = std::async(std::launch::async, [&] {
+            try {
+                store.SetBlockBits(1, 0, "0010");
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).find("its WAL could not be repaired") != std::string_view::npos;
+            }
+            return false;
+        });
+        StatementChunkLockTestAccess::WaitWriter(resident->mutex);
+        store.ResumeConditionalMutationForTests();
+        assert(conditional.get());
+        assert(writer.get());
+        assert(std::filesystem::exists(intent));
+        assert(std::filesystem::file_size(wal) == boundary);
+        assert(store.GetBlockBits(0, 0) == "1000");
+        assert(!store.BlockExists(1, 0));
+    }
+    ChunkStore recovered(config);
+    assert(!std::filesystem::exists(intent));
+    assert(recovered.GetBlockBits(0, 0) == "1000");
+    assert(!recovered.BlockExists(1, 0));
+}
+
+void BarrierFailureRejectsWaitingRelaxedWriter() {
+    test::ScopedTempDir dir("chunkdb-fenced-barrier-writer");
+    auto config = Config(dir.path(), DurabilityMode::kRelaxed);
+    config.wal_group_commit_updates = 8U;
+    ChunkStore store(config);
+    store.SetBlockBits(0, 0, "1000");
+    auto snapshot = store.BeginTxnSnapshot(30s);
+    auto next = store.ReadChunkStateAt(*snapshot, 0, 0);
+    next.payload[0] = 2U;
+    assert(store.CommitTransaction(*snapshot, {}, {{{0, 0}, std::move(next)}}) != 0U);
+    store.SetBlockBits(1, 0, "0010");
+    assert(store.OpenWalStreamCountForTests() == 0U);
+    const auto resident = FeatureActivationTestAccess::Resident(store);
+    store.ArmWalOpenPauseForTests({0, 0});
+    txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
+    auto barrier = std::async(std::launch::async, [&] {
+        try { store.WalBarrier(); }
+        catch (const WriteOutcomeUnknownError& error) { return error.stage() == "barrier_sync"; }
+        return false;
+    });
+    assert(store.WaitForWalOpenPauseForTests());
+    auto writer = std::async(std::launch::async, [&] {
+        try { store.SetBlockBits(2, 0, "0001"); }
+        catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).starts_with("store is fail-closed");
+        }
+        return false;
+    });
+    StatementChunkLockTestAccess::WaitWriter(resident->mutex);
+    store.ResumeWalOpenForTests();
+    assert(barrier.get());
+    assert(writer.get());
+    assert(store.GetBlockBits(1, 0) == "0010");
+    assert(!store.BlockExists(2, 0));
+}
+
+void InvalidLiveIntentFencesItsChunk() {
+    for (const bool oversized : {false, true}) {
+        test::ScopedTempDir dir("chunkdb-invalid-live-intent");
+        ChunkStore store(Config(dir.path(), DurabilityMode::kFsyncWal));
+        store.SetBlockBits(0, 0, "1000");
+        auto next = store.ReadChunkState(0, 0);
+        const auto version = next.version;
+        next.payload[0] = 2U;
+        const auto intent = ConditionalIntentPath(store.data_dir(), store.geometry(), {0, 0});
+        std::filesystem::create_directories(intent.parent_path());
+        if (oversized) {
+            std::ofstream(intent, std::ios::binary).close();
+            std::filesystem::resize_file(intent, 1U << 20U);
+        } else {
+            assert(std::filesystem::create_directory(intent));
+        }
+        bool rejected = false;
+        try { (void)store.WriteChunkState(0, 0, std::move(next), version); }
+        catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).starts_with(oversized
+                ? "invalid conditional rollback intent length:" : "conditional rollback intent is not a regular file:");
+        }
+        assert(rejected);
+        assert(FeatureActivationTestAccess::Resident(store)->wal_repair_failed);
+        assert(txn_test::Throws([&] { store.WalBarrier(); }));
+        assert(store.GetBlockBits(0, 0) == "1000");
+    }
+}
+
 void UserReplacementCancellationIsNotPublished() {
     test::ScopedTempDir dir("chunkdb-cancel-user-replacement");
     const auto verifier = scram::MakeVerifier("secret", std::vector<std::uint8_t>(16U, 7U), scram::kMinIterations);
@@ -491,6 +673,117 @@ void CheckpointFilesWaitStops() {
         }
     }
 }
+
+void CheckpointFilesWaitHonorsTxnDuration() {
+    test::ScopedTempDir dir("chunkdb-txn-duration-checkpoint-files");
+    ChunkStore store(MarkedCheckpointConfig(dir.path()));
+    HoldCheckpointMark(store);
+    auto snapshot = store.BeginTxnSnapshot(1s);
+    auto next = store.ReadChunkStateAt(*snapshot, 0, 0);
+    next.payload[0] = 2U;
+    auto commit = std::async(std::launch::async, [&] {
+        try { (void)store.CommitTransaction(*snapshot, {}, {{{0, 0}, std::move(next)}}); }
+        catch (const TransactionConflictError& error) {
+            return error.reason() == TxnConflictReason::kDuration &&
+                std::string_view(error.what()).find("checkpoint I/O") != std::string_view::npos;
+        }
+        return false;
+    });
+    const bool ended = commit.wait_for(5s) == std::future_status::ready;
+    store.ResumeCheckpointBeforeWalRemovalForTests();
+    assert(ended && commit.get());
+    assert(store.GetBlockBits(0, 0) == "1000");
+}
+
+struct CrossTableCommits {
+    test::ScopedTempDir dir{"chunkdb-cross-table-locks"};
+    std::shared_ptr<TableCatalog> catalog = std::make_shared<TableCatalog>(
+        CatalogConfigFromStoreConfig(Config(dir.path(), DurabilityMode::kFsyncWal)));
+    CommandEngine engine;
+    SessionState first, second;
+    std::shared_ptr<Table> earlier{}, later{};
+
+    explicit CrossTableCommits(std::chrono::milliseconds duration)
+        : engine(EngineConfig{.require_auth = false, .txn_max_duration = duration}, catalog) {
+        assert(Run(first, "HELLO 3").starts_with("%") && Run(second, "HELLO 3").starts_with("%"));
+        assert(Run(first, "CREATE TABLE a (n u8) CHUNK 2 x 2 LARGE 2 x 2") == "+OK\r\n");
+        assert(Run(first, "CREATE TABLE b (n u8) CHUNK 2 x 2 LARGE 2 x 2") == "+OK\r\n");
+        earlier = catalog->Require("a");
+        later = catalog->Require("b");
+        if (later->store_id() < earlier->store_id()) std::swap(earlier, later);
+    }
+    std::string Run(SessionState& session, std::string line) { return engine.Execute(session, line + "\r\n"); }
+    void Stage(SessionState& session, const Table& read, const Table& write) {
+        assert(Run(session, "BEGIN") == "+OK\r\n");
+        assert(Run(session, "GET BLOCK 0 0 FROM " + read.name()) == "_\r\n");
+        assert(Run(session, "SET BLOCK 0 0 IN " + write.name() + " n = 1") == "_\r\n");
+    }
+};
+
+void CrossTableCommitHoldsReadLockThroughDecision() {
+    CrossTableCommits f(60s);
+    f.Stage(f.first, *f.earlier, *f.later);
+    f.Stage(f.second, *f.later, *f.earlier);
+    const auto dependency = FeatureActivationTestAccess::Resident(f.earlier->Acquire()->store());
+    std::promise<void> reached, resume;
+    auto resumed = resume.get_future();
+    auto first = std::async(std::launch::async, [&] {
+        bool decided = false;
+        ScopedDecisionHook pause([&] { reached.set_value(); resumed.wait(); }, decided);
+        return f.Run(f.first, "COMMIT");
+    });
+    assert(reached.get_future().wait_for(10s) == std::future_status::ready);
+    auto second = std::async(std::launch::async, [&] { return f.Run(f.second, "COMMIT"); });
+    // The second commit's first chunk is the first commit's read dependency.
+    StatementChunkLockTestAccess::WaitWriter(dependency->mutex);
+    resume.set_value();
+    assert(first.get().starts_with(":"));
+    assert(second.get().starts_with("-ERR CONFLICT reason=chunk_changed"));
+    assert(f.Run(f.first, "GET BLOCK 0 0 FROM " + f.earlier->name()) == "_\r\n");
+}
+
+void CrossTableCommitDeadlineReleasesEarlierLock() {
+    CrossTableCommits f(5s);
+    f.Stage(f.first, *f.later, *f.earlier);
+    const auto writer = FeatureActivationTestAccess::Resident(f.earlier->Acquire()->store());
+    const auto dependency = FeatureActivationTestAccess::Resident(f.later->Acquire()->store());
+    std::unique_lock blocked(dependency->mutex);
+    auto commit = std::async(std::launch::async, [&] { return f.Run(f.first, "COMMIT"); });
+    StatementChunkLockTestAccess::WaitBlocked(dependency->mutex, 1U);
+    assert(!std::unique_lock(writer->mutex, std::try_to_lock).owns_lock());
+    const bool expired = commit.wait_for(10s) == std::future_status::ready;
+    assert(expired && commit.get().starts_with("-ERR CONFLICT reason=duration"));
+    assert(std::unique_lock(writer->mutex, std::try_to_lock).owns_lock());
+    blocked.unlock();
+    assert(f.first.transaction == nullptr && f.Run(f.first, "GET BLOCK 0 0 FROM " + f.earlier->name()) == "_\r\n");
+}
+
+void CrossTableCommitDeadlineReleasesLeasesDuringColdLoad() {
+    CrossTableCommits f(5s);
+    f.Stage(f.first, *f.later, *f.earlier);
+    auto held = f.later->Acquire();
+    auto& dependency = held->store();
+    const ChunkCoord cold{1, 0};
+    assert(dependency.geometry().ChunkToLarge(cold) == dependency.geometry().ChunkToLarge({0, 0}));
+    assert(!dependency.IsChunkLoadedForTests(cold.x, cold.y));
+    constexpr auto point = CachePausePoint::kColdChunkBeforeLoad;
+    dependency.ArmCachePauseForTests(point, cold);
+    auto load = std::async(std::launch::async, [&] { return dependency.ReadChunkState(cold); });
+    assert(dependency.WaitForCachePauseForTests(point));
+    auto commit = std::async(std::launch::async, [&] { return f.Run(f.first, "COMMIT"); });
+    const bool expired = commit.wait_for(10s) == std::future_status::ready;
+    if (expired) {
+        const auto reply = commit.get();
+        assert(reply.starts_with("-ERR CONFLICT reason=duration") && reply.find("cache admission") != std::string::npos);
+        assert(f.first.transaction == nullptr);
+        assert(f.Run(f.second, "GET BLOCK 0 0 FROM " + f.earlier->name()) == "_\r\n");
+    }
+    auto ddl = std::async(std::launch::async, [&] { return f.Run(f.second, "DROP TABLE " + f.earlier->name()); });
+    const bool dropped = ddl.wait_for(5s) == std::future_status::ready;
+    dependency.ResumeCachePauseForTests(point);
+    (void)load.get();
+    assert(expired && dropped && ddl.get() == "+OK\r\n");
+}
 // Ordinary writes past the deferred-checkpoint hard bound wait for the mark:
 // a statement's stop ends its wait without the write, and the checkpoint's
 // end wakes every other waiter, with or without a statement.
@@ -696,6 +989,10 @@ int main(int argc, char** argv) {
     OrdinaryCancellationRollsBack();
     ConditionalDecisionArbitrates();
     TransactionCancellationRollsBack();
+    TransactionSyncFailureRejectsWaitingWriter();
+    RollbackIntentCleanupFailureRejectsWaitingWriter();
+    BarrierFailureRejectsWaitingRelaxedWriter();
+    InvalidLiveIntentFencesItsChunk();
     UserReplacementCancellationIsNotPublished();
     CancellationInterruptsDdlAdmission();
     CancellationInterruptsCatalogAdmission();
@@ -704,6 +1001,10 @@ int main(int argc, char** argv) {
     CancellationRacesChunkAdmissionRelease();
     CancellationInterruptsBackupAdmission();
     CheckpointFilesWaitStops();
+    CheckpointFilesWaitHonorsTxnDuration();
+    CrossTableCommitHoldsReadLockThroughDecision();
+    CrossTableCommitDeadlineReleasesEarlierLock();
+    CrossTableCommitDeadlineReleasesLeasesDuringColdLoad();
     CheckpointBacklogWaitStopsOrResumes();
     LoadedChunkBytesCountsRetainedBuffers();
     ChunkModelStatementsStop();

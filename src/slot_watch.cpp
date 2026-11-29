@@ -9,6 +9,8 @@
 #include "feed_slots.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/logging.hpp"
+#include "statement_control.hpp"
+#include "store_manifest.hpp"
 
 namespace chunkdb {
 namespace {
@@ -22,6 +24,173 @@ bool Charge(std::atomic<std::size_t>& counter, std::size_t bytes, std::size_t li
     }
 }
 }  // namespace
+
+void FeedSlotGroup::RefreshLocked(Clock::time_point now) {
+    if (invalid_ || error_) return;
+    if (!dirty_ && (!next_expiry_ || now < *next_expiry_)) return;
+    next_expiry_.reset();
+    const auto expired = std::erase_if(members_, [&](const auto& item) {
+        const auto& member = item.second;
+        if (member.claim || !member.closed_at) return false;
+        const auto expires = *member.closed_at + std::chrono::milliseconds(static_cast<std::int64_t>(member.timeout_ms));
+        if (now >= expires) return true;
+        if (!next_expiry_ || expires < *next_expiry_) next_expiry_ = expires;
+        return false;
+    });
+    dirty_ = dirty_ || expired != 0U;
+    if (dirty_) Publish(Plan());
+}
+
+FeedSlotAssignments FeedSlotGroup::Plan(std::string_view joining) const {
+    FeedSlotAssignments assignments;
+    std::vector<std::uint16_t> reserved;
+    for (const auto& [name, member] : members_) {
+        if (member.claim && member.claim->departing) continue;
+        if (member.disconnected) reserved.insert(reserved.end(), member.target.begin(), member.target.end());
+        else assignments.emplace(name, member.target);
+    }
+    if (!joining.empty()) assignments.try_emplace(std::string(joining));
+    BalanceFeedSlotMembers(assignments, count_, reserved);
+    return assignments;
+}
+
+void FeedSlotGroup::Publish(FeedSlotAssignments assignments) noexcept {
+    for (auto& [name, target] : assignments) {
+        auto& member = members_.find(name)->second;
+        member.target = std::move(target);
+        if (member.claim && member.claim->member_ready &&
+            member.target != member.claim->partitions)
+            member.claim->rebalance.store(true, std::memory_order_release);
+    }
+    dirty_ = false;
+    changed_.notify_all();
+}
+
+bool FeedSlotGroup::Refresh(Clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    RefreshLocked(now);
+    return !members_.empty() || error_ != nullptr;
+}
+
+void FeedSlotGroup::Reserve(const std::shared_ptr<FeedSlotClaim>& claim, std::uint64_t timeout_ms,
+    const std::function<void(std::string_view)>& authorize, bool unowned) {
+    std::lock_guard lock(mutex_);
+    const auto now = Clock::now();
+    RefreshLocked(now);
+    if (invalid_) throw FeedSlotLostError("feed slot was removed");
+    if (error_) std::rethrow_exception(error_);
+    // While the first authenticated WATCH is binding the owner, another
+    // user needs takeover-level authority to fence that pending watch.
+    if (unowned && authorize)
+        for (const auto& item : members_)
+            if (!item.second.user.empty()) authorize(item.second.user);
+    if (const auto found = members_.find(claim->member); found != members_.end()) {
+        auto& member = found->second;
+        if (authorize) authorize(member.user);
+        if (member.claim || member.disconnected) throw FeedSlotBusyError("slot member is already registered", "member_busy");
+        if (member.timeout_ms != timeout_ms) throw std::invalid_argument("a rejoining member must keep its ACK TIMEOUT");
+        EnterStatementDecision();
+        member.claim = claim;
+        return;
+    }
+    std::size_t used = 0U;
+    for (const auto& item : members_) {
+        if (item.second.claim && item.second.claim->departing) continue;
+        used += item.second.disconnected ? item.second.target.size() : 1U;
+    }
+    if (used >= count_) throw FeedSlotBusyError("slot group has no partition for another member", "group_full");
+    auto plan = Plan(claim->member);
+    decltype(members_) prepared;
+    auto member = prepared.extract(prepared.emplace(claim->member,
+        Member{.user = claim->user, .timeout_ms = timeout_ms, .claim = claim}).first);
+    // All allocations precede the decision. Publish the plan and fences
+    // together while donors cannot leave or pin their previous shares.
+    EnterStatementDecision();
+    members_.insert(std::move(member));
+    Publish(std::move(plan));
+}
+
+void FeedSlotGroup::Await(const std::shared_ptr<FeedSlotClaim>& claim) {
+    std::unique_lock lock(mutex_);
+    const auto ready = [&] {
+        RefreshLocked(Clock::now());
+        if (invalid_) throw FeedSlotLostError("feed slot was removed");
+        if (error_) std::rethrow_exception(error_);
+        const auto& target = members_.find(claim->member)->second.target;
+        if (target.empty()) throw std::logic_error("slot group member has no assigned partition");
+        return std::none_of(members_.begin(), members_.end(), [&](const auto& item) {
+            const auto& other = item.second.claim;
+            return other && other != claim && other->member_ready &&
+                FeedSlotPartitionsOverlap(target, other->partitions);
+        });
+    };
+    changed_.wait(lock, ready);
+    claim->partitions = members_.find(claim->member)->second.target;
+    claim->member_ready = true;
+}
+
+bool FeedSlotGroup::BeginLeave(const std::shared_ptr<FeedSlotClaim>& claim) noexcept {
+    std::lock_guard lock(mutex_);
+    if (claim->rebalance.load(std::memory_order_acquire)) return false;
+    claim->departing = true;
+    return true;
+}
+
+std::vector<std::shared_ptr<FeedSlotClaim>> FeedSlotGroup::ReadyClaims() {
+    std::lock_guard lock(mutex_);
+    std::vector<std::shared_ptr<FeedSlotClaim>> result;
+    for (const auto& item : members_) {
+        const auto& claim = item.second.claim;
+        if (claim && claim->member_ready && claim->valid.load(std::memory_order_acquire)) result.push_back(claim);
+    }
+    return result;
+}
+
+void FeedSlotGroup::Disconnect(const std::shared_ptr<FeedSlotClaim>& claim) noexcept {
+    std::lock_guard lock(mutex_);
+    const auto found = members_.find(claim->member);
+    if (found == members_.end() || found->second.claim != claim || claim->departing ||
+        claim->rebalance.load(std::memory_order_acquire)) return;
+    // Pin the member's current target before a concurrent join can make a
+    // plan. If a rebalance already fenced it, that plan takes precedence.
+    found->second.disconnected = true;
+    dirty_ = true;
+}
+
+void FeedSlotGroup::Finish(const std::shared_ptr<FeedSlotClaim>& claim, End end, Clock::time_point now) noexcept {
+    std::lock_guard lock(mutex_);
+    const auto found = members_.find(claim->member);
+    if (found == members_.end() || found->second.claim != claim) return;
+    auto& member = found->second;
+    claim->valid.store(false, std::memory_order_release);
+    if (end == End::kLeave || (end == End::kAbandon && !member.closed_at)) {
+        members_.erase(found);
+    } else {
+        member.claim.reset();
+        if (end != End::kAbandon) {
+            member.closed_at = now;
+            member.disconnected = end == End::kDisconnect;
+        }
+    }
+    dirty_ = true;
+    changed_.notify_all();
+}
+
+void FeedSlotGroup::Fail(std::exception_ptr error) noexcept {
+    std::lock_guard lock(mutex_);
+    if (!error_) error_ = std::move(error);
+    changed_.notify_all();
+}
+
+void FeedSlotGroup::Invalidate() noexcept {
+    std::lock_guard lock(mutex_);
+    invalid_ = true;
+    for (const auto& item : members_)
+        if (const auto& claim = item.second.claim) claim->valid.store(false, std::memory_order_release);
+    members_.clear();
+    changed_.notify_all();
+}
+
 std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     std::string name, FeedOptions options, bool takeover, std::string user,
     const std::function<void(std::string_view)>& authorize_owner, std::string peer) {
@@ -39,6 +208,13 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
         throw std::invalid_argument("ACK TIMEOUT must be positive");
     if (options.buffer_bytes && *options.buffer_bytes == 0U) throw std::invalid_argument("feed buffer must be positive");
     auto [slot, claim] = table->ClaimFeedSlot(name, options, takeover, std::move(user), authorize_owner, std::move(peer));
+    // Keep a guard until the watch takes responsibility for releasing the
+    // member, including on failures before the subscription has been made.
+    const auto release = [&](FeedSlotClaim* member) noexcept {
+        if (const auto group = member->group.lock())
+            group->Finish(claim, FeedSlotGroup::End::kAbandon, FeedSlotGroup::Clock::now());
+    };
+    std::unique_ptr<FeedSlotClaim, decltype(release)> guard(claim.get(), release);
     options.areas = slot.filters.areas;
     options.column_ids = slot.filters.column_ids;
     options.no_before = slot.filters.no_before; options.chunks = slot.filters.chunks;
@@ -53,13 +229,16 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
         : slot.resync;
     if (options.after && !resync) start.revision = std::max(start.revision, options.after->revision);
     auto floors = FeedSlotPartitionFloors(slot, claim->partitions);
-    auto result = std::shared_ptr<SlotWatch>(new SlotWatch(std::move(table), std::move(claim), start,
+    if (options.member) options.partitions = claim->partitions;
+    auto result = std::shared_ptr<SlotWatch>(new SlotWatch(std::move(table), claim, start,
         std::move(options), resync, std::move(floors)));
+    (void)guard.release();
     result->acknowledged_ = slot.position.revision;
     result->written_ = slot.position.revision;
     FeedOptions live_options = result->options_;
     live_options.after.reset();
     live_options.ack_timeout_ms.reset();
+    live_options.member.reset();
     live_options.areas.clear();
     live_options.channels.clear();
     live_options.column_ids.reset(); live_options.no_before = false;
@@ -81,10 +260,12 @@ std::string SlotWatch::BindOwner(const std::function<void(std::string_view)>& au
 }
 SlotWatch::SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
     FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors)
-    : table_(std::move(table)), claim_(std::move(claim)), generation_(claim_), table_bytes_(claim_->output_bytes), pool_(claim_->excess), start_(start), options_(std::move(options)),
-      partition_floors_(std::move(partition_floors)),
+    : table_(std::move(table)), claim_(std::move(claim)), generation_(claim_),
+      member_claim_(claim_->generation.empty() ? nullptr : claim_), table_bytes_(claim_->output_bytes), pool_(claim_->excess), start_(start), options_(std::move(options)),
+      member_generation_(claim_->generation), partition_floors_(std::move(partition_floors)),
       quota_(budget()), sent_(start.revision), acknowledged_(start.revision), written_(start.revision), resync_(resync), cursor_(start), next_progress_(std::chrono::steady_clock::now() + options_.progress_interval) {}
 SlotWatch::~SlotWatch() {
+    ReleaseMember();
     (void)LeaveExcessQueue();
     Release(unsent_ - excess_ + receipts_.size() * kReceiptBytes, excess_);
 }
@@ -100,9 +281,13 @@ void SlotWatch::Release(std::size_t shared, std::size_t excess) noexcept {
     if (excess != 0U) pool_->bytes.fetch_sub(excess, std::memory_order_acq_rel);
 }
 void SlotWatch::SetQuota(std::size_t bytes) { std::lock_guard lock(mutex_); quota_ = bytes; }
-std::optional<SlotWatch::Output> SlotWatch::Take(std::size_t room) {
+std::optional<SlotWatch::Output> SlotWatch::Take(std::size_t room, bool terminal) {
     std::lock_guard lock(mutex_);
+    // The I/O loop may have entered its ordinary pull before the fence.
+    // Only its handoff path can take the rebalance control after the fence.
+    if (member_transport_ && !terminal && Rebalancing()) return std::nullopt;
     if (output_.empty()) return std::nullopt;
+    if (terminal && !output_.front().terminal) return std::nullopt;
     if (output_.front().bytes->size() > room) return std::nullopt;
     auto result = std::move(output_.front());
     output_.pop_front();
@@ -125,6 +310,20 @@ bool SlotWatch::ExpireAckDeadline(std::chrono::steady_clock::time_point now) {
     if (cancelled_ || unwatch_) return false;
     return AckDeadlineExpiredLocked(now);
 }
+std::optional<std::chrono::steady_clock::time_point> SlotWatch::AckDeadline() const {
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::milliseconds;
+    if (!options_.ack_timeout_ms) return std::nullopt;
+    std::lock_guard lock(mutex_);
+    if (cancelled_ || unwatch_ || takeover_ || finished_ || ack_expired_ ||
+        receipts_.empty() || !receipts_.front().sent) return std::nullopt;
+    constexpr auto max_ms = std::chrono::duration_cast<Milliseconds>(Clock::duration::max()).count();
+    if (*options_.ack_timeout_ms > static_cast<std::uint64_t>(max_ms)) return std::nullopt;
+    const auto timeout = std::chrono::ceil<Clock::duration>(Milliseconds(static_cast<Milliseconds::rep>(*options_.ack_timeout_ms)));
+    const auto sent = *receipts_.front().sent;
+    if (sent >= Clock::time_point::max() - timeout) return std::nullopt;
+    return sent + timeout;
+}
 bool SlotWatch::AckDeadlineExpiredLocked(std::chrono::steady_clock::time_point now) {
     if (ack_expired_) return true;
     if (!options_.ack_timeout_ms || receipts_.empty() || !receipts_.front().sent) return false;
@@ -146,10 +345,12 @@ void SlotWatch::Consumed(std::size_t bytes) {
     excess_ -= excess;
     Release(bytes - excess, excess);
 }
-SlotWatch::AckResult SlotWatch::Ack(std::uint64_t revision) {
+SlotWatch::AckResult SlotWatch::Ack(std::uint64_t revision, std::string_view generation) {
     std::lock_guard lock(mutex_);
-    if (takeover_ || ack_expired_ || (finished_ && !cancelled_ && !unwatch_)) return AckResult::kTerminal;
+    if (takeover_ || ack_expired_ || member_finishing_ || Rebalancing() || (finished_ && !cancelled_ && !unwatch_))
+        return AckResult::kTerminal;
     if (finished_ || cancelled_ || unwatch_) throw std::invalid_argument("slot watch has ended");
+    if (generation != member_generation_) return AckResult::kStaleGeneration;
     const auto now = std::chrono::steady_clock::now();
     if (AckDeadlineExpiredLocked(now)) return AckResult::kTerminal;
     if (revision > sent_ || revision < acknowledged_) throw std::invalid_argument("ACK decreases or exceeds the last revision sent");
@@ -168,13 +369,58 @@ SlotWatch::AckResult SlotWatch::Ack(std::uint64_t revision) {
 }
 void SlotWatch::Unwatch() {
     std::lock_guard lock(mutex_);
-    if (!takeover_ && !AckDeadlineExpiredLocked(std::chrono::steady_clock::now())) unwatch_ = true;
+    if (takeover_ || AckDeadlineExpiredLocked(std::chrono::steady_clock::now())) return;
+    if (!member_generation_.empty()) {
+        if (const auto claim = generation_.lock())
+            if (const auto group = claim->group.lock(); group && !group->BeginLeave(claim)) return;
+    }
+    unwatch_ = true;
+}
+void SlotWatch::NotifySocket() noexcept {
+    if (io_ready_.load(std::memory_order_acquire)) {
+        if (auto notifier = notifier_.lock()) {
+            notifier->WakeSlotSocket(*this);
+            return;
+        }
+    }
+    if (options_.notify) options_.notify();
+}
+void SlotWatch::NotifyWork(WorkSignal signal) noexcept {
+    if (io_ready_.load(std::memory_order_acquire)) {
+        if (auto notifier = notifier_.lock()) {
+            notifier->WakeSlotWork(*this, signal);
+            return;
+        }
+    }
+    if (options_.notify) options_.notify();
 }
 void SlotWatch::Cancel() noexcept {
-    { std::lock_guard lock(mutex_); cancelled_ = true; }
+    CancelAt(!member_generation_.empty() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{});
+}
+void SlotWatch::CancelAt(std::chrono::steady_clock::time_point now) noexcept {
+    {
+        std::lock_guard lock(mutex_);
+        if (cancelled_ || (finished_ && member_generation_.empty())) return;
+        if (!member_generation_.empty()) {
+            disconnected_at_ = now;
+            if ((active_ || member_reply_sent_) && !unwatch_ && !finished_ && !AckDeadlineExpiredLocked(now)) {
+                if (const auto claim = generation_.lock())
+                    if (const auto group = claim->group.lock()) group->Disconnect(claim);
+            }
+        }
+        cancelled_ = true;
+    }
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterSlotCancel, 0U);
-    if (options_.notify) options_.notify();
+    NotifyWork();
+    NotifySocket();
+}
+void SlotWatch::MarkTakeoverReady() noexcept {
+    takeover_ready_.store(true, std::memory_order_release);
+}
+void SlotWatch::MemberReplySent() {
+    std::lock_guard lock(mutex_);
+    member_reply_sent_ = true;
 }
 bool SlotWatch::Activate() {
     std::lock_guard lock(mutex_);
@@ -187,7 +433,8 @@ void SlotWatch::RequestTakeoverAndWait() {
     lock.unlock();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterTakeoverFence, 0U);
-    if (options_.notify) options_.notify();
+    NotifyWork();
+    NotifySocket();
     lock.lock();
     closed_cv_.wait(lock, [&] { return finished_ && socket_closed_; });
     if (takeover_error_) std::rethrow_exception(takeover_error_);
@@ -198,18 +445,43 @@ bool SlotWatch::ReleaseConnectionForReturn() {
         // takeover. A pending handoff must close this socket, never return it.
         std::lock_guard lock(generation->owner_mutex);
         if (generation->takeover_pending.load(std::memory_order_acquire)) return false;
-        io_ready_.store(false, std::memory_order_release);
-    } else io_ready_.store(false, std::memory_order_release);
+        takeover_ready_.store(false, std::memory_order_release);
+    } else takeover_ready_.store(false, std::memory_order_release);
+    io_ready_.store(false, std::memory_order_release);
+    ReleaseMember();
     return true;
 }
 bool SlotWatch::TakingOver() const { std::lock_guard lock(mutex_); return takeover_; }
+bool SlotWatch::Rebalancing() const {
+    return member_claim_ && member_claim_->rebalance.load(std::memory_order_acquire);
+}
+void SlotWatch::ReleaseMember() noexcept {
+    if (member_generation_.empty()) return;
+    const auto claim = generation_.lock();
+    const auto group = claim ? claim->group.lock() : nullptr;
+    if (!group) return;
+    FeedSlotGroup::End end;
+    std::optional<std::chrono::steady_clock::time_point> disconnected;
+    {
+        std::lock_guard lock(mutex_);
+        end = member_end_;
+        disconnected = disconnected_at_;
+    }
+    const auto now = end == FeedSlotGroup::End::kDisconnect && disconnected ? *disconnected : FeedSlotGroup::Clock::now();
+    group->Finish(claim, end, now);
+    if (options_.notify) options_.notify();
+}
 void SlotWatch::SocketClosed() noexcept {
-    { std::lock_guard lock(mutex_); socket_closed_ = true; }
+    bool finished;
+    { std::lock_guard lock(mutex_); socket_closed_ = true; finished = finished_; }
+    if (finished) ReleaseMember();
     closed_cv_.notify_all();
 }
 bool SlotWatch::Finished() const { std::lock_guard lock(mutex_); return finished_; }
 bool SlotWatch::AckTimedOut() const { std::lock_guard lock(mutex_); return finished_ && ack_expired_; }
-void SlotWatch::Finish(std::optional<Output> control) {
+void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
+    if (end == FeedSlotGroup::End::kLeave && claim_)
+        if (const auto group = claim_->group.lock()) (void)group->BeginLeave(claim_);
     // Archive/subscription destruction can enter table control; never do it
     // on the socket thread or while holding its queue lock.
     pending_.reset();
@@ -217,13 +489,14 @@ void SlotWatch::Finish(std::optional<Output> control) {
     merge_.Clear();
     merged_.reset();
     prepared_.reset();
-    (void)LeaveExcessQueue();  // Finish wakes the worker for the next waiter.
+    (void)LeaveExcessQueue();  // The credit wake also serves the next waiter.
     archive_.reset();
     live_.reset();
     claim_.reset();
+    bool release_member;
     {
         std::lock_guard lock(mutex_);
-        if (cancelled_ || ack_expired_ || takeover_) {
+        if (cancelled_ || ack_expired_ || takeover_ || Rebalancing()) {
             // Untaken output is the back of the unsent output.
             const auto taken = unsent_ - bytes_;
             const auto excess = excess_ > taken ? excess_ - taken : 0U;
@@ -233,27 +506,36 @@ void SlotWatch::Finish(std::optional<Output> control) {
             output_.clear(); bytes_ = 0U;
         }
         if (!cancelled_ && !takeover_ && control) {
+            control->terminal = true;
             bytes_ += control->bytes->size();
             unsent_ += control->bytes->size();
             table_bytes_->fetch_add(control->bytes->size(), std::memory_order_acq_rel);
             output_.push_back(std::move(*control));
         }
         ClearReceipts();
+        if (!member_generation_.empty() && ack_expired_) end = FeedSlotGroup::End::kLeave;
+        member_end_ = end;
         finished_ = true;
+        release_member = !member_transport_ || socket_closed_;
     }
+    if (release_member) ReleaseMember();
     closed_cv_.notify_all();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterSlotFinish, 0U);
-    if (options_.notify) options_.notify();
+    NotifyWork(WorkSignal::kCredit);
+    NotifySocket();
 }
 bool SlotWatch::FlushAck(bool force) {
     std::uint64_t acknowledged;
     { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
     if (!force && acknowledged <= written_) return true;
-    table_->StageClaimedFeedSlotAck(claim_, {start_.epoch, acknowledged});
+    const bool member_handoff = force && !member_generation_.empty();
+    const FeedPosition position{start_.epoch, acknowledged};
+    if (!member_handoff) table_->StageClaimedFeedSlotAck(claim_, position);
     if (force && table_->ReadClaimedFeedSlotStatus(claim_).durable_watermark < acknowledged)
         table_->SyncClaimedFeedSlot(claim_);
-    table_->FlushClaimedFeedSlotAcks(claim_, force);
+    if (member_handoff) table_->PersistClaimedMemberAck(claim_, position, written_);
+    else table_->FlushClaimedFeedSlotAcks(claim_, force);
     written_ = table_->ReadClaimedFeedSlotStatus(claim_).position.revision;
     return acknowledged <= written_;
 }
@@ -322,18 +604,23 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
         if (excess && queues) prepared.Drop(); // Only the head keeps a frame above the share built.
         return Admission::kWait;
     };
+    const auto wait_for_table_credit = [&] {
+        waiting_table_credit_ = true;
+        return wait_elsewhere();
+    };
     // Unacknowledged receipts stay within the share; the first one always fits.
     const auto held = receipts_.size() * kReceiptBytes;
     if (held != 0U && (held > quota_ || receipt_bytes > quota_ - held)) return wait_elsewhere();
     if (!excess) {
         if (held > quota_ - charge || unsent_ > quota_ - charge - held) return wait_elsewhere();
         if (!prepared.built) return Admission::kBuild;
-        if (!Charge(*table_bytes_, charge, table_budget)) return wait_elsewhere();
+        if (!Charge(*table_bytes_, charge, table_budget)) return wait_for_table_credit();
     } else if (!queues) {
         // Progress and resync frames are a few bytes and are rebuilt for each
         // attempt, so they never queue: they use the pool whenever this watch
         // has no unsent output and the pool has room.
-        if (unsent_ != 0U || !Charge(pool_->bytes, size, table_budget)) return Admission::kWait;
+        if (unsent_ != 0U) return Admission::kWait;
+        if (!Charge(pool_->bytes, size, table_budget)) return wait_for_table_credit();
         excess_ = size;
         for (auto& output : prepared.next) output.excess = true;
     } else {
@@ -345,8 +632,15 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
         std::lock_guard pool_lock(pool_->mutex);
         auto& waiters = pool_->waiters;
         if (!queued_) { waiters.push_back(this); queued_ = true; }
-        if (waiters.front() != this) { prepared.Drop(); return Admission::kWait; }
-        if (size > table_budget - std::min(table_budget, pool_->bytes.load(std::memory_order_acquire))) return Admission::kWait;
+        if (waiters.front() != this) {
+            waiting_pool_turn_ = true;
+            prepared.Drop();
+            return Admission::kWait;
+        }
+        if (size > table_budget - std::min(table_budget, pool_->bytes.load(std::memory_order_acquire))) {
+            waiting_table_credit_ = true;
+            return Admission::kWait;
+        }
         if (!prepared.built) return Admission::kBuild;
         // Only the catch-up worker charges, so no admission saw a refund.
         if (!Charge(pool_->bytes, size, table_budget)) return Admission::kWait;
@@ -355,9 +649,11 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
             Release(0U, size);
             waiters.pop_front(); queued_ = false; left_head = true;
             prepared.Drop();
+            waiting_table_credit_ = true;
             return Admission::kWait;
         }
         waiters.pop_front(); queued_ = false;
+        left_head = true;
         excess_ = size;
         for (auto& output : prepared.next) output.excess = true;
     }
@@ -371,7 +667,7 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     { std::lock_guard lock(mutex_); if (!output_.empty()) return false; }
     if (!prepared_ || prepared_->original != original || prepared_->schema != schema_ || prepared_->filtered != filtered) {
         // A different entry gives up this watch's place in the pool queue.
-        if (LeaveExcessQueue() && options_.notify) options_.notify();
+        if (LeaveExcessQueue()) NotifyWork(WorkSignal::kPoolTurn);
         prepared_.emplace();
         prepared_->original = original;
         prepared_->schema = schema_;
@@ -382,13 +678,13 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     for (;;) {
         bool left_head = false;
         const auto admission = Admit(*prepared_, left_head);
-        if (left_head && options_.notify) options_.notify(); // The next waiter may proceed.
+        if (left_head) NotifyWork(WorkSignal::kPoolTurn); // The next waiter may proceed.
         if (admission == Admission::kAdmitted) break;
         if (admission == Admission::kWait) return false;
         Build(*prepared_);
     }
     // A frame that fits the share after all leaves the queue; success wakes the next waiter.
-    if (queued_) (void)LeaveExcessQueue();
+    if (queued_ && LeaveExcessQueue()) NotifyWork(WorkSignal::kPoolTurn);
     const auto kind = prepared_->kind;
     const auto schema_version = prepared_->schema_version;
     const auto size = prepared_->size;
@@ -401,19 +697,19 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kSchema) schema_ = schema_version;
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kProgress)
         next_progress_ = std::chrono::steady_clock::now() + options_.progress_interval;
-    if (options_.notify) options_.notify();
+    NotifySocket();
     return true;
 }
 bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     // The cursor has passed the merged pushes; no progress before their frame.
     if (Merging()) return FlushMerge();
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_progress_) return false;
+    if (now < next_progress_) { progress_wait_ = next_progress_; return false; }
     next_progress_ = now + options_.progress_interval;
     auto position = cursor_;
     if (joined_ && live_ && !pending_) {
         const auto live_position = live_->Progress();
-        if (!live_position) return false;
+        if (!live_position) { progress_wait_ = next_progress_; return false; }
         position.revision = std::max(position.revision, live_position->revision);
     }
     position.revision = std::min(position.revision, durable_watermark);
@@ -423,14 +719,26 @@ bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     return Publish(entry);
 }
 bool SlotWatch::Work() {
-    bool cancelled, unwatch, takeover;
-    { std::lock_guard lock(mutex_); cancelled = cancelled_; unwatch = unwatch_; takeover = takeover_; }
+    bool cancelled, unwatch, takeover, admitted, expired;
+    {
+        std::lock_guard lock(mutex_);
+        cancelled = cancelled_; unwatch = unwatch_; takeover = takeover_; expired = ack_expired_;
+        admitted = active_ || member_reply_sent_;
+    }
     if (takeover) {
         if (!FlushAck(true)) return false;
         Finish(std::nullopt);
         return true;
     }
     if (cancelled) {
+        if (!member_generation_.empty()) {
+            if (admitted && !FlushAck(true)) return false;
+            const auto end = !admitted ? FeedSlotGroup::End::kAbandon
+                : (unwatch || expired) ? FeedSlotGroup::End::kLeave
+                : Rebalancing() ? FeedSlotGroup::End::kRejoin : FeedSlotGroup::End::kDisconnect;
+            Finish(std::nullopt, end);
+            return true;
+        }
         std::uint64_t acknowledged;
         { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
         if (acknowledged > written_)
@@ -443,11 +751,25 @@ bool SlotWatch::Work() {
         Finish(Output{std::make_shared<const std::string>(Protocol::SimpleString("OK")), {}, false, true});
         return true;
     }
-    if (ExpireAckDeadline(std::chrono::steady_clock::now())) {
+    const auto now = std::chrono::steady_clock::now();
+    if (ExpireAckDeadline(now)) {
         if (!FlushAck(true)) return false;
         Finish(Output{std::make_shared<const std::string>(Protocol::Error("TIMEOUT", "oldest mutation was not acknowledged",
             {{"reason", "ack_timeout"}})), {}, true, false});
         return true;
+    }
+    if (const auto group = claim_->group.lock()) {
+        (void)group->Refresh(now);
+        if (Rebalancing()) {
+            if (!FlushAck(true)) return false;
+            std::string push = ">3\r\n";
+            Protocol::AppendBulk(push, "rebalance");
+            Protocol::AppendBulk(push, StoreIdHex(start_.epoch));
+            Protocol::AppendInteger(push, written_);
+            Finish(Output{std::make_shared<const std::string>(std::move(push)), {}, false, true},
+                FeedSlotGroup::End::kRejoin);
+            return true;
+        }
     }
     const auto slot = table_->ReadClaimedFeedSlotStatus(claim_);
     FlushAck(false);
@@ -465,6 +787,7 @@ bool SlotWatch::Work() {
         FeedOptions options = options_;
         options.after.reset();
         options.ack_timeout_ms.reset();
+        options.member.reset();
         options.areas.clear();
         options.channels.clear();
         options.column_ids.reset(); options.no_before = false;
@@ -576,12 +899,20 @@ bool SlotWatch::FlushMerge() {
     return true;
 }
 bool SlotWatch::WorkStep() {
+    progress_wait_.reset();
+    waiting_table_credit_ = false;
+    waiting_pool_turn_ = false;
     { std::lock_guard lock(mutex_); if (finished_ || (!active_ && !cancelled_)) return false; }
     const auto finish_failure = [&](std::string_view code, std::string_view message, const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer, "slot watch terminated", {{"error", error.what()}});
         bool no_control;
+        bool unpersisted;
         { std::lock_guard lock(mutex_); no_control = cancelled_ || takeover_;
+          member_finishing_ = !member_generation_.empty();
+          unpersisted = acknowledged_ > written_;
           if (takeover_) takeover_error_ = std::current_exception(); }
+        if (unpersisted && claim_)
+            if (const auto group = claim_->group.lock()) group->Fail(std::current_exception());
         if (no_control) { Finish(std::nullopt); return; }
         // One bounded terminal control must fit even a tiny data quota.
         // A loss reason belongs to SLOT_LOST, not to a table that ended.

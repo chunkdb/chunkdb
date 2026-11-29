@@ -92,10 +92,11 @@ void ChunkStore::AwaitChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock
 }
 
 template <typename Ready>
-void ChunkStore::AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready) {
+void ChunkStore::AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
     if (ready()) return;
     const auto stop = StatementStopToken();
-    if (!stop.stop_possible()) {
+    if (!stop.stop_possible() && !deadline) {
         checkpoint_io_cv_.wait(lock, ready);
         return;
     }
@@ -104,19 +105,25 @@ void ChunkStore::AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkM
     struct StoppableRelock {
         RegularChunkMutex& mutex;
         std::stop_token stop;
+        std::optional<std::chrono::steady_clock::time_point> deadline{};
         bool owned = true;
         void unlock() { owned = false; mutex.unlock(); }
-        void lock() { owned = mutex.lock(stop); }
-    } relock{*lock.release(), stop};
-    const bool ready_now = checkpoint_io_cv_.wait(relock, stop, [&] { return !relock.owned || ready(); });
+        void lock() { owned = deadline ? mutex.lock_until(*deadline, stop) : mutex.lock(stop); }
+    } relock{*lock.release(), stop, deadline};
+    const auto done = [&] { return !relock.owned || ready(); };
+    const bool ready_now = deadline ? checkpoint_io_cv_.wait_until(relock, stop, *deadline, done)
+                                    : checkpoint_io_cv_.wait(relock, stop, done);
     if (relock.owned) lock = std::unique_lock<RegularChunkMutex>(relock.mutex, std::adopt_lock);
     if (relock.owned && ready_now) return;
     CheckStatementCancellation();
+    if (deadline) throw TransactionConflictError(TxnConflictReason::kDuration,
+        "the transaction's duration limit passed while waiting for checkpoint I/O");
     throw std::logic_error("a statement left a checkpoint wait without a stop");
 }
 
-void ChunkStore::AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
-    AwaitStatementCheckpointIoLocked(lock, [&] { return !chunk.checkpoint_io; });
+void ChunkStore::AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    AwaitStatementCheckpointIoLocked(lock, [&] { return !chunk.checkpoint_io; }, deadline);
 }
 
 void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
@@ -190,7 +197,8 @@ bool ChunkStore::CheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     bool* out_image_committed,
-    std::unique_lock<RegularChunkMutex>* release) {
+    std::unique_lock<RegularChunkMutex>* release,
+    CheckpointFailureLog failure_log) {
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
     }
@@ -545,16 +553,18 @@ bool ChunkStore::CheckpointChunk(
         // unpublished temporary file can be rewritten in a later checkpoint,
         // while a failed sync of a live artifact has already fenced the store.
         snapshot_write.Finish();
-        LogMessage(
-            LogLevel::kError,
-            LogComponent::kRecovery,
-            "checkpoint failed",
-            {
-                {"chunk_x", std::to_string(chunk_coord.x)},
-                {"chunk_y", std::to_string(chunk_coord.y)},
-                {"image_committed", image_committed ? "true" : "false"},
-                {"error", e.what()},
-            });
+        if (failure_log == CheckpointFailureLog::kCheckpoint) {
+            LogMessage(
+                LogLevel::kError,
+                LogComponent::kRecovery,
+                "checkpoint failed",
+                {
+                    {"chunk_x", std::to_string(chunk_coord.x)},
+                    {"chunk_y", std::to_string(chunk_coord.y)},
+                    {"image_committed", image_committed ? "true" : "false"},
+                    {"error", e.what()},
+                });
+        }
         throw;
     }
 }

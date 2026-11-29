@@ -16,6 +16,7 @@
 #include "change_feed.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 #include "feed_slots.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "test_utils.hpp"
@@ -46,6 +47,9 @@ void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(
 
 namespace chunkdb {
 struct FeatureActivationTestAccess {
+    static bool CanLockMetadataExclusively(TableCatalog& catalog) {
+        return std::unique_lock(catalog.feature_metadata_gate_, std::try_to_lock).owns_lock();
+    }
     static void ReleaseGeometryCopyStorage(Table& table) {
         // No lease can observe this exclusive-owner storage. A later schema
         // copy must allocate just as it would with exhausted vector capacity.
@@ -111,6 +115,46 @@ void CompactionReopensAndReportsHistoryFloor() {
     assert(lease->store().RetainedDeletionFloor() == deleted && lease->store().RetainedTombstoneCount() == 0U);
     assert(lease->store().GetBlockBits(2, 0) == "01000000");
 }
+
+void CompactionKeepsSlotDeletionHistory() {
+    test::ScopedTempDir directory("chunkdb-compaction-slot-history");
+    auto config = Config(directory.path());
+    config.slot_sync_interval = std::chrono::hours(1);
+    TableCatalog catalog(config);
+    GeometryConfig geometry;
+    geometry.block_bits = 8U;
+    const auto table = catalog.Create("t", geometry, catalog.default_options());
+    {
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, "10000000");
+    }
+    const auto slot = table->CreateFeedSlot("consumer");
+    std::uint64_t deleted = 0U;
+    {
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.UnsetBlock(0, 0);
+        deleted = store.GetChunkVersion(0, 0);
+        store.CheckpointForTests(0, 0);
+        assert(store.RetainedTombstoneCount() == 1U);
+    }
+    assert(slot.position.revision < deleted);
+    FeedSlotTestAccess::Sync(*table);
+    assert(catalog.CompactTombstones("t", deleted + 1U) == deleted);
+    {
+        auto lease = table->Acquire();
+        bool refused = false;
+        try { (void)lease->store().ScanChunkIdentities(false, {}, 10U, slot.position.revision); }
+        catch (const TombstoneHistoryLostError& error) { refused = error.retained_deletion_floor() == deleted; }
+        assert(refused);
+    }
+    auto archive = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", slot.position);
+    const auto entry = archive.Next();
+    assert(entry && entry->position.revision == deleted && entry->blocks.size() == 1U);
+    assert(entry->blocks.front().before && !entry->blocks.front().after);
+    assert(!archive.Next());
+}
+
 void CompactionFailureFencesUntilRecovery() {
     for (const auto fail_at : {1U, 2U}) {
         test::ScopedTempDir directory("chunkdb-table-tombstone-failure");
@@ -127,19 +171,61 @@ void CompactionFailureFencesUntilRecovery() {
             if (header.compaction_pending == (fail_at == 2U))
                 throw std::runtime_error("injected compaction directory sync failure");
         });
+        std::string failure_log;
+        SetLogSinkForTests([&](const std::string& line) {
+            if (line.find("tombstone compaction failed") == std::string::npos) return;
+            const auto fence = catalog.Fence("t");
+            assert(fence && fence->reason == "tombstone compaction failed during publication");
+            assert(FeatureActivationTestAccess::CanLockMetadataExclusively(catalog));
+            failure_log = line;
+        });
         bool failed = false;
         try { (void)catalog.CompactTombstones("t", deleted + 1U); }
         catch (const std::runtime_error& error) {
             failed = std::string_view(error.what()).find("injected compaction") != std::string_view::npos;
         }
         SetDirectorySyncObserverForTests({});
-        assert(failed && !catalog.Find("t") && catalog.Fence("t"));
+        ResetLogSinkForTests();
+        const auto fence = catalog.Fence("t");
+        assert(failed && !catalog.Find("t") && fence);
+        assert(fence->reason == "tombstone compaction failed during publication");
+        assert(failure_log.find("table=t") != std::string::npos);
+        assert(failure_log.find("injected compaction directory sync failure") != std::string::npos);
         catalog.RecoverTable("t");
         auto lease = catalog.Require("t")->Acquire();
         assert(lease->store().GetBlockBits(2, 0) == "01000000");
         assert(lease->store().ReadChunkState(0, 0).written == (fail_at == 1U));
         assert(lease->store().RetainedDeletionFloor() == (fail_at == 1U ? 0U : deleted));
     }
+}
+void CompactionCheckpointLogsOnlyAfterFencing() {
+    test::ScopedTempDir directory("chunkdb-table-tombstone-checkpoint-error");
+    TableCatalog catalog(Config(directory.path()));
+    const auto deleted = Populate(catalog);
+    constexpr std::string_view cause = "injected checkpoint failure before image replacement";
+    unsigned logs = 0U;
+    SetLogSinkForTests([&](const std::string& line) {
+        if (line.find(cause) == std::string::npos) return;
+        const auto fence = catalog.Fence("t");
+        assert(fence && fence->reason == "tombstone compaction failed during publication");
+        assert(FeatureActivationTestAccess::CanLockMetadataExclusively(catalog));
+        assert(line.find("tombstone compaction failed") != std::string::npos);
+        ++logs;
+    });
+#ifdef _WIN32
+    _putenv_s("CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", "1");
+#else
+    setenv("CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", "1", 1);
+#endif
+    bool refused = false;
+    try { (void)catalog.CompactTombstones("t", deleted + 1U); }
+    catch (const std::runtime_error& error) { refused = std::string_view(error.what()) == cause; }
+    ResetLogSinkForTests();
+    assert(refused && logs == 1U && !catalog.Find("t"));
+    catalog.RecoverTable("t");
+    auto lease = catalog.Require("t")->Acquire();
+    assert(lease && lease->store().GetBlockBits(2, 0) == "01000000");
+    assert(lease->store().RetainedDeletionFloor() == 0U);
 }
 void RepeatedCompactionRetainsCurrentState() {
     test::ScopedTempDir directory("chunkdb-repeated-tombstone-compaction");
@@ -736,7 +822,12 @@ int main(int argc, char** argv) {
         CountPublicationFailuresKeepWriterUsable(); return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--required-replay") { RequiredResurrectionSurvivesCompaction(); return 0; }
-    if (argc == 1) { CompactionReopensAndReportsHistoryFloor(); CompactionFailureFencesUntilRecovery(); }
+    if (argc == 1) {
+        CompactionReopensAndReportsHistoryFloor();
+        CompactionFailureFencesUntilRecovery();
+        CompactionCheckpointLogsOnlyAfterFencing();
+        CompactionKeepsSlotDeletionHistory();
+    }
     ResumeAllocationFailureDoesNotEscapeCleanup();
     if (argc == 1) RequiredResurrectionSurvivesCompaction();
     if (argc == 1) RepeatedCompactionRetainsCurrentState();

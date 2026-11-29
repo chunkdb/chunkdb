@@ -28,7 +28,7 @@ A failure leaving the table unavailable fences it until RECOVER TABLE or a write
 Named migrations record one repeatable metadata change and completion together.
 
 WATCH streams committed changes in revision order; slot watches deliver only durable changes.
-A backup records a separate completed cut for each copied table.
+A multi-table backup takes one common cut and records each copied table's completed revision.
 SHOW METRICS returns authenticated Prometheus text.
 
 See [CQL reference](CQL.md), [Transactions](TRANSACTIONS.md), [Change feed](CHANGE_FEED.md), and [Durability](DURABILITY_CONTRACT.md).

@@ -1,6 +1,7 @@
 # Protocol in chunkdb
 
 A connection sends one CQL statement per line. Ordinary replies arrive in request order even when requests are pipelined.
+One TCP read or TLS read can contain several replies or part of a reply. Parse each reply using its protocol framing.
 WATCH changes the connection into a push stream, where a successful ACK has no reply.
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 [CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
@@ -55,7 +56,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `max_line_bytes` | Configured request-line limit. |
 | `max_parameters` | 65535. |
 | `max_area_chunks` | Configured requested cells per area or page; default 4096. |
-| `max_response_bytes` | Configured complete area-response bytes; default 67108864. |
+| `max_response_bytes` | Configured complete area or point-list response bytes; default 67108864. |
 | `max_scan_limit` | 1024. |
 | `server_signature` | Bulk SCRAM `v=<signature>`, or null without authentication. |
 | `connection_id` | Nonzero unsigned process-local connection identifier. |
@@ -104,26 +105,40 @@ The HELLO reply advertises the following capabilities.
 - `watch_area_replace`
 - `watch_catalog`
 - `watch_channel`
+- `slot_members`
+- `block_batches`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
 The `area_scale` feature permits GET AREA SCALE and its downsampled forms.
 The `read_only_transactions` feature permits BEGIN READ ONLY and SCAN CHUNKS inside it.
-The on-disk `commit_groups` bit records a storage owner in the INACTIVE state. Clients use the existing [single-table transaction commands](reference/TRANSACTION_STATEMENTS.md).
+The on-disk `commit_groups` bit records a storage owner in the INACTIVE state. The existing [transaction commands](reference/TRANSACTION_STATEMENTS.md) can read several tables and write one table per transaction.
 The `watch_catalog` feature permits WATCH CATALOG and its `catalog` events.
 The `slot_areas` feature permits several areas in CREATE SLOT and adds `areas` to the SHOW SLOTS filters.
 The `scan_area` feature permits SCAN CHUNKS with AREA or AREA AROUND.
 The `watch_area_replace` feature permits WATCH AREA on a streaming ordinary table watch without SLOT.
-The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS.
+The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS with TO.
 The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply).
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 The `slot_partitions` feature advertises CREATE SLOT PARTITIONS, WATCH SLOT PARTITION, and the SHOW SLOTS `partitions` array.
 The `replication_watch` feature permits WATCH table REPLICATION and its single-table replication stream.
 The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
+The `slot_members` feature advertises WATCH SLOT MEMBER, generation-qualified ACK, and the rebalance push.
+The `block_batches` feature permits [GET BLOCKS with a point list](#block-batches) and [SET CHUNK BLOCKS](reference/CHUNKS.md#edit-several-blocks-in-one-chunk).
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
 The `limits` map encodes `max_area_chunks`, `max_area_response_bytes`, `txn_max_written_chunks`, `txn_max_read_chunks`, `max_watches`, `max_returning_rows` (65536), `max_expression_nodes` (256), and `max_message_bytes` (16384), in that order.
+The read bound counts distinct table and chunk-coordinate pairs and applies to ordinary BEGIN. READ ONLY keeps no chunk read set.
+
+BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut for tables the session can read and records errors for authorized tables unavailable at that cut. The server charges snapshot bookkeeping to the transaction and server byte limits before registering snapshots.
+An authorized statement that uses a table that was busy or advanced during capture receives `CONFLICT reason=snapshot_busy`.
+Transactional GET AREA, GET BLOCKS and AGGREGATE check the table's snapshot even when the selection is empty or reads only staged writes. SCAN CHUNKS in a READ ONLY transaction checks its snapshot even for an empty page. If the snapshot was evicted for history space, the statement returns `CONFLICT reason=history_limit`.
+COMMIT with writes returns the written table's revision, or null when it publishes nothing. A write to a second table returns `INVALID_ARGUMENT reason=invalid_argument` and leaves the earlier writes staged.
+COMMIT with writes checks block and whole-chunk dependencies across the participating tables. A changed block value or presence, or a newer revision for a whole-chunk dependency, returns `CONFLICT reason=chunk_changed`.
+Predecision cache-admission, chunk-lock and checkpoint waits can return `CONFLICT reason=duration` if the transaction deadline expires.
+Earlier relaxed writes used as inputs have their own durability boundary. See the [durability contract](DURABILITY_CONTRACT.md).
+An absent or changed snapshot table can return `CONFLICT reason=table_changed` on a table statement or COMMIT. See [Transaction statements](reference/TRANSACTION_STATEMENTS.md).
 
 The statement timeout starts after the complete request is framed and includes queue wait.
 `CANCELLED` and statement `TIMEOUT` carry `applied=false` and mean that the statement did not apply.
@@ -152,9 +167,11 @@ An accepted cancellation normally ends that statement with `CANCELLED applied=fa
 Missing or unauthorized targets return false.
 Self-KILL sends its reply before closing.
 KILL closes a pending read-only reply immediately and releases its retained state.
-WATCH has completed its initiating statement, so CANCEL returns false and KILL releases its subscription and slot ownership.
+Once WATCH replies, its initiating statement has completed and CANCEL returns false. KILL closes the watch, releases its subscription and frees any manual slot claim. A killed member follows the group's disconnect timeout.
 
 ## Backup stream
+
+BACKUP TO and BACKUP STREAM capture a common cut of the table data in a multi-table catalog. The directory reply and stream file still enumerate one epoch and revision per table.
 
 Send `BACKUP STREAM\r\n` on an authenticated session (or after HELLO 3 with auth none) and wait for the complete reply before sending another request.
 Admission and preparation failures use an ordinary error reply.
@@ -183,13 +200,13 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | f32, f64 | IEEE 754 little-endian, 4 or 8 bytes. |
 | bits(N) | ceil(N/8) bytes, lowest bit first. |
 | text, bytes | UTF-8 text or uninterpreted bytes, within the column bound. |
-| SET CHUNK | Chunk form defined by [Chunk form](#chunk-form). |
+| SET CHUNK form | Chunk form defined by [Chunk form](#chunk-form). |
 | Expression | The type of the column operand it meets ([Conditions](CQL.md#conditions)). |
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK and DELETE BLOCK, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. SET CHUNK retains its separate chunk-form bound.
+For SET BLOCK, DELETE BLOCK and SET CHUNK BLOCKS, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. The binary form of SET CHUNK has a separate chunk-form bound.
 An oversized typed frame ordinarily closes the connection with PROTOCOL. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=invalid_argument`.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
@@ -204,8 +221,10 @@ A bounded fixed-width value of the wrong length returns INVALID_ARGUMENT and pre
 
 DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by `checks` and `fenced` when present. Column maps contain `id`, `name`, `type`, `null`, `required`, and `default`, in that order.
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
+Inside a transaction, DESCRIBE's snapshot `revision` is informational. COMMIT validates chunk observations from data statements.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
 DESCRIBE of a fenced table adds `fenced` with its reason and encodes its frontier as null.
+If tombstone compaction fences a table during publication, the reason is `tombstone compaction failed during publication`. The server makes the fence visible before logging the failure, including a checkpoint failure during compaction.
 The frontier includes terminal reservation gaps but never crosses an unfinished producer.
 
 SHOW TABLE STATS returns a map that includes `present_blocks` as an unsigned integer. It counts present block positions across the table, including present blocks with zero or NULL values. Each transaction publishes its changes to `chunks` and `present_blocks` together. See [Table stats](reference/CHUNKS.md#table-stats) for the other fields.
@@ -224,10 +243,11 @@ Transaction-private modified chunks have null versions until committed.
 A block's absent row can have a version when its containing chunk retains a committed version.
 Collection retains empty chunks' producing versions and times in checked tombstones.
 Never-written chunks and identities forgotten by tombstone compaction have null versions.
-For a written chunk in an ordinary table, GET BLOCK WITH VERSION, GET CHUNK, GET AREA, GET BLOCKS and SCAN CHUNKS return its producing revision or the table's name floor, whichever is higher.
+For a written chunk in an ordinary table, GET BLOCK WITH VERSION, point-list GET BLOCKS WITH VERSION, GET CHUNK, GET AREA, rectangular GET BLOCKS and SCAN CHUNKS return its producing revision or the table's name floor, whichever is higher.
 These statements return the primary's producing revision on a follower.
 Schema versions remain known for absent rows and empty areas; area consistency otherwise remains unchanged.
 Coordinate tuples contain exactly `dims` signed values: x and y, then z only in a three-dimensional table.
+
 SCAN CHUNKS returns a map with `chunks`, `more`, `epoch`, nullable completed `position`, and `retained_deletion_floor`.
 With WHERE or BLOCKS, the map adds `after` after `more` with the last chunk coordinate counted toward the page limit, or null when `more` is false.
 With BLOCKS this cursor can lie outside the selected region because the limit also counts excluded candidates within its chunk x range.
@@ -239,6 +259,20 @@ AGGREGATE returns a map from each function's lowercase name, such as `count(*)` 
 With BY CHUNK it returns an array of rows `[coordinates..., results...]`, one per chunk with a present block that matches WHERE, in coordinate order.
 COUNT(*) is an integer and returns zero without matching blocks. SUM, MIN and MAX of integer columns are integers or big numbers. AVG and float SUM are doubles. Float MIN and MAX use the double wire type, with f32 values printed at f32 precision. SUM, MIN, MAX and AVG return null over no value.
 See [AGGREGATE](reference/AGGREGATE.md#returns) for the rules.
+
+## Block batches
+
+The point-list form `GET BLOCKS (x y [z]), ... FROM table` returns an array of GET BLOCK rows or nulls, in request order, with coordinates implicit by position.
+WITH VERSION wraps each entry as `[chunk_version, row_or_null]`.
+WITH SCHEMA wraps the entire reply as `[schema_version, entries]` once, regardless of clause order.
+The reply contains at most 1024 entries and must fit `max_response_bytes` including all RESP3 framing. If it exceeds the byte bound, the server replies with `OUT_OF_RANGE reason=response_limit`.
+The server reserves output credit as the encoded reply grows.
+For rectangular GET BLOCKS with TO, the reply contains chunk forms as in GET AREA.
+
+`SET CHUNK ... BLOCKS` accepts up to 1024 edits and uses regular typed parameters for SET assignments.
+It returns the destination chunk's version as SET CHUNK does, or null for a successful write staged in a transaction.
+An IF clause that refuses the write returns `VERSION_MISMATCH current=<version>`, with current zero for a never-written chunk.
+Inside a transaction, cancellation or a statement timeout before the decision leaves the read set, staged writes, and staged message as they were.
 
 ## RETURNING
 
@@ -398,8 +432,32 @@ Block projections preserve all metadata columns; empty metadata domains emit no 
 
 A slot permits one watch per partition; a slot created without PARTITIONS has one, and `WATCH ... SLOT 's' PARTITION p, ...` holds some partitions of a partitioned slot, see [partitions](reference/FEED.md#partitions).
 A watch asking for a partition another watch holds receives SLOT_BUSY, and a lost slot receives SLOT_LOST.
-The slot claim is released before the terminal reply or connection closure for lost access, an ACK timeout, or an output deadline, so a new WATCH can claim it immediately.
+Manual slot watches release their claim before the terminal reply or connection closure for lost access, an ACK timeout, or an output deadline, so a new WATCH can claim it immediately.
 A slot belongs to its owner; another user needs ADMIN on `*` to watch it, see [feed statements](reference/FEED.md#arguments).
+
+### Slot members
+
+`WATCH t SLOT 's' MEMBER 'name' ACK TIMEOUT ms` joins a slot with at least two partitions. MEMBER takes a quoted slot-style name and disallows PARTITION, AFTER and TAKEOVER.
+The timeout is 1 to 2147483647 milliseconds. A member rejoining after rebalance uses the same name and timeout.
+The reply is `{epoch, revision, generation, partitions}`. The generation is an opaque bulk string that identifies this WATCH and includes the table writer's incarnation. The `partitions` array contains the sorted, nonempty list of partition numbers the watch owns.
+The watch starts at the lowest saved position among its assignments and skips entries at or below each partition's saved position. Each partition's changes stream in revision order.
+
+For members, send `ACK revision GENERATION 'generation'`. Valid ACKs have no success reply and apply only to the partitions of that generation. A missing or mismatched generation on a live member watch, or any generation on a manual watch, receives `INVALID_ARGUMENT reason=slot_generation`. This also rejects a token from an earlier writer after a restart.
+When a member's assignment changes, the server fences that generation against further ACKs, saves its accepted ACKs, discards unsent feed output, and sends the terminal push `[rebalance, epoch, revision]`. The revision is the lowest saved position of the finishing watch's partitions.
+The connection returns to ordinary statements after the push. The server closes the connection if a partial frame or a pinned TLS write prevents a push at a frame boundary, or if the push cannot be sent immediately.
+A queued rebalance still ends the old watch if the slot is dropped before the push is sent.
+A joining watch enters its irreversible statement decision just before publishing the assignment and fencing any donor watches. Cancellation before that decision leaves the membership unchanged. After the decision, CANCEL returns false while the watch waits for the old transports to finish and their accepted ACKs to be saved.
+The membership decision is in memory. An authenticated WATCH marks the catalog only when it binds the slot's first owner.
+Already sent, unacknowledged mutations can replay from the new owner's saved partition position. The old generation cannot acknowledge them after the fence.
+
+UNWATCH leaves the group. If UNWATCH takes effect before a concurrent rebalance fences the generation, the connection receives the remaining queued frames and OK. A successor waits for that transport to retire.
+An ACK deadline expires from the time the oldest unacknowledged mutation was fully sent, using the server's monotonic clock. A live watch receives best-effort `TIMEOUT reason=ack_timeout` and leaves when its socket closes.
+A member's transport closes when queued output makes no write progress for `--client-io-timeout-ms`, including within-share output. The deadline is suspended while the server pauses writes for rebalance.
+Once the successful WATCH reply has been sent, a disconnect reserves the assignment for the ACK timeout from detection unless rebalance already fenced the generation or its ACK deadline already expired. This includes closure before the feed loop starts. A member returning from rebalance has the same timeout after the old stream ends to rejoin.
+`SLOT_BUSY reason=member_busy` means the member name already has a watch or is reserved after a disconnect. `SLOT_BUSY reason=group_full` means there is no unreserved partition for a new member. Manual watches and member groups are mutually exclusive on the same slot. A manual watch of a slot with a group receives `SLOT_BUSY reason=group_active`.
+Assignments and generations live in memory. A restart keeps the saved per-partition positions. See [Member groups](reference/FEED.md#member-groups).
+
+### Ending a watch
 
 DROP TABLE ends watches with NO_TABLE; a fenced or recovered table ends them with INTERNAL, and a new WATCH resumes; watches have no idle timeout.
 SWAP TABLES and RENAME TO end watches with INTERNAL `watched table was swapped; watch it again` or `watched table was renamed; watch it again`; watch the table by its name from the saved position.
@@ -415,6 +473,7 @@ UNKNOWN_COMMAND identifies an unavailable statement.
 SYNTAX, INVALID_ARGUMENT and OUT_OF_RANGE describe parsing, validation and response/ledger limits.
 Malformed or unbounded parameter framing receives PROTOCOL and closes the connection.
 INVALID_ARGUMENT also refuses a statement the server configuration rules out, such as a write on a server started with `--read-only`.
+RESTORE TABLE returns INVALID_ARGUMENT naming the requested backup if its path under `--backup-dir` is missing.
 PERMISSION_DENIED identifies the missing right; NO_TABLE also hides tables on which a user has no rights.
 
 TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
@@ -422,6 +481,8 @@ Errors contain a code, structured keys, and optional diagnostic text.
 Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII bytes in values.
 Every error includes `reason`; additional keys identify versions, options, publication stages, or retry delays.
 Clients classify errors by code, never diagnostic text, and preserve unknown keys.
+
+Disjoint block changes in one chunk can commit with separate revisions. [Transaction statements](reference/TRANSACTION_STATEMENTS.md)
 
 | Retry class | Codes | Action |
 | --- | --- | --- |
@@ -438,6 +499,7 @@ SLOT_BUSY identifies an attached requested partition or a takeover in progress. 
 `DISK_FULL reason=min_free_disk` refuses a request before it changes anything and reports `available` and `limit` when free space is below `--min-free-disk-bytes`.
 `DISK_FULL reason=max_disk_bytes` also leaves the request unapplied and reports `table`, `used` and `limit` when the table's files reach its option.
 `DISK_FULL reason=disk_full` means the file system reported no space and leaves ordinary block and chunk writes and transaction commits unapplied ([durability](DURABILITY_CONTRACT.md#disk-full)).
+This also covers a WAL write or close during eviction when the WAL can be cut back successfully. The request that triggered eviction stops before applying a mutation.
 A catalog change can report `reason=disk_full` after publication, such as when a rename completes but its directory sync fails, so inspect the catalog state before retrying.
 `reason=schema_filter` identifies a lost stable-ID projection; `reason=retention_limit` identifies retained-history overflow.
 SHOW SLOTS adds `lost_reason` (null while healthy), a `filters` map, and `owner` (shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner).
@@ -458,9 +520,13 @@ OUTCOME_UNKNOWN includes `stage` and requires writer recovery before retrying ([
 An unknown barrier outcome during FLUSH WAL, SWAP TABLES or ALTER TABLE ... RENAME TO includes the affected `table`.
 A failed barrier sync reports `stage=barrier_sync`. A failed WAL append repair reports `stage=wal_append_repair`.
 FLUSH WAL waits for all serving tables' barriers and reports an unknown outcome if any occurred, otherwise it reports the first definite error.
+A table fenced by an overlapping rollback-boundary sync failure cannot complete a FLUSH WAL barrier or advance its slot frontier.
 SWAP TABLES stops at its first failed barrier.
 SHOW STATUS and DESCRIBE expose the fence, and RECOVER TABLE or a writer restart runs recovery before another barrier can succeed.
 INTERNAL reports other operational failures without exposing internal diagnostics.
+If WAL repair or a required sync for earlier acknowledgements fails while establishing a rollback boundary, the pending conditional write or COMMIT reports INTERNAL and applies nothing. The table requires recovery.
+A conditional write whose WAL append repair fails under a rollback intent also reports INTERNAL and is rolled back locally or during recovery.
+APPLY answers INTERNAL while the follower is fenced, including after a snapshot generation publication fails and the push's revision is already visible.
 
 ```text
 -ERR SCHEMA_MISMATCH current=2 actual=1 table=world reason=schema_mismatch the chunk was encoded for schema version 1; use DESCRIBE world and encode the chunk again with the current columns
@@ -472,7 +538,9 @@ A URI path selects a client's default table; wire statements still name the tabl
 
 Slot takeover fences old ACK validation, persists the accepted ACK, and closes the old socket before publishing its replacement claim.
 The replaced watch receives best-effort `KILLED reason=slot_takeover`; partial or pinned TLS output closes without an injected error.
-Concurrent handoffs receive `SLOT_BUSY reason=takeover_pending`.
+Once a WATCH SLOT success reply arrives, an authorized TAKEOVER can target that watch immediately, including before its first push.
+A request overlapping a pending takeover reservation receives `SLOT_BUSY reason=takeover_pending`.
+TAKEOVER can also receive that reason while the holder is still preparing its WATCH success reply or returning its connection after UNWATCH.
 
 An ambiguous durable-slot metadata publication reports `OUTCOME_UNKNOWN stage=slot_records` and fences table writes until recovery.
 Takeover propagates this outcome to the replacement instead of installing a new watch after failed ACK publication.

@@ -1,69 +1,77 @@
 # Transactions
 
-A transaction reads one consistent table snapshot and commits its changes together, or applies none of them.
+Use a transaction to read several tables at one snapshot or commit changes to several chunks of one table together. Run BEGIN, the table statements, then COMMIT or ROLLBACK on the same connection. Closing the connection discards pending changes.
 
-Suppose two players exchange gold stored in different chunks.
-You need both balances to change together, even after a crash.
-In the [CLI shell](QUICK_START.md#2-connect-the-shell), write both before committing:
+## Commit two changes together
 
-```cql docs-check session=main
-CREATE TABLE world (gold u16) CHUNK 2 x 2
+Move 10 gold between two players whose blocks are in different chunks. The output shows versions from a fresh data directory. A directory that has been used before can return higher versions. Run this on a server where `transfer_guide` does not exist, using the [chunk-cli shell](QUICK_START.md#2-connect-the-shell).
+
+```cql docs-check
+CREATE TABLE transfer_guide (gold u16) CHUNK 2 x 2
+SET BLOCK 0 0 IN transfer_guide gold = 100
+SET BLOCK 2 0 IN transfer_guide gold = 100
 BEGIN
-SET BLOCK 0 0 IN world gold = 90
-SET BLOCK 2 0 IN world gold = 110
+GET BLOCK 0 0 FROM transfer_guide
+GET BLOCK 2 0 FROM transfer_guide
+SET BLOCK 0 0 IN transfer_guide gold = 90
+SET BLOCK 2 0 IN transfer_guide gold = 110
+GET BLOCK 2 0 FROM transfer_guide
 COMMIT
 ```
 
 ```output
 OK
-OK
-(applies at COMMIT)
-(applies at COMMIT)
 1
+2
+OK
+gold = 100
+gold = 100
+(applies at COMMIT)
+(applies at COMMIT)
+gold = 110
+3
 ```
 
-## Guarantees
+## Snapshot and commit
 
-- Your first table statement chooses the snapshot and the transaction's single table.
-- Reads see that snapshot and your own pending writes.
-- Other connections see none of your changes before COMMIT.
-- COMMIT checks every chunk you read or wrote for intervening changes, except in a read-only transaction.
-- A successful COMMIT survives a crash in every durability mode.
-- A conflict applies none of your transaction's writes; retry the complete operation.
+BEGIN opens a transaction. Its first executable statement, including PING or DESCRIBE, captures a shared snapshot of the tables the connection can read at that moment. Start a new transaction to include tables that become accessible later. If a table was busy during capture, using it returns `CONFLICT reason=snapshot_busy`. SHOW CONNECTIONS, CANCEL, and KILL CONNECTION can run without taking a snapshot.
 
-Plain GET AREA reads chunks separately and can see a partially observed multi-chunk commit.
-Use a transaction when those chunks must share one consistent view.
-A transaction that only reads can commit while its snapshot remains valid.
+Reads see each table's captured revision and your own pending writes. The first staged write chooses the only table you can write in that transaction. A write to a second table returns INVALID_ARGUMENT and leaves the earlier writes staged. Other connections see the changes only after COMMIT. The two chunks in the example share the returned version. ROLLBACK discards pending changes.
+
+COMMIT checks the identity and snapshot registration of every table you used, including tables inspected with DESCRIBE. DESCRIBE's revision is metadata. DROP TABLE, SWAP TABLES, and RENAME wait while COMMIT holds leases on the affected tables. If the catalog change wins, COMMIT reports `CONFLICT reason=table_changed`.
+
+A successful write COMMIT is durable in every mode. A relaxed write that supplied an input can still be lost in a crash. When those inputs also need to survive, coordinate with their writers and run FLUSH WAL after the input writes and before BEGIN, or use synced durability on the input tables. See [Durability](DURABILITY_CONTRACT.md).
 
 ## Read-only transactions
 
-`BEGIN READ ONLY` reads one snapshot of a table with GET, AGGREGATE and SCAN CHUNKS, and refuses writes.
-It keeps no read set, so `--txn-max-read-chunks` does not bound it and COMMIT, like ROLLBACK, only ends it.
-`--txn-max-duration-ms` and `--txn-history-bytes` bound it as any transaction.
+Plain area reads and successive scan pages can observe concurrent changes. Use BEGIN READ ONLY for one snapshot across GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS without SINCE, including reads from several tables. It keeps no chunk read set, so the chunk read limit does not apply. COMMIT still checks the identities and snapshot registrations of tables used by the transaction. The duration, bookkeeping, and history limits apply. See [Read related chunks of two tables](RELATED_DATA.md#read-related-chunks-of-two-tables).
 
-While a snapshot is open, a write copies the state of the chunk it changes and keeps the copy while an older open snapshot needs it.
-Without an open snapshot writes copy nothing.
-`chunkdb_txn_history_copies_total` and `chunkdb_txn_history_copied_bytes_total` in SHOW METRICS count these copies and their bytes, bookkeeping included, and `chunkdb_txn_history_bytes` is what is kept now, each per table with a `table` label.
-A long scan beside heavy writes therefore costs memory up to `--txn-history-bytes` per table, after which the oldest transaction ends with CONFLICT reason=history_limit.
+While an older snapshot is open, point writes can copy prior chunk states to serve it. SHOW METRICS reports `chunkdb_txn_history_copies_total` and `chunkdb_txn_history_copied_bytes_total` per table. The `chunkdb_txn_history_bytes` gauge shows how many bytes are still retained. The byte metrics include bookkeeping.
+
+## Handle conflicts
+
+When a transaction commits writes, it checks dependencies on all tables it used. Point statements depend on a block's presence and exact stored values, including NaN payloads and signed zero. Writes to different blocks in one chunk can both commit, and restoring a block's exact original state passes that check. Whole-chunk and area statements, and block expressions that read chunk columns, depend on the original producing revision of each affected chunk. A newer revision can cause `CONFLICT reason=chunk_changed` even if its data was restored. A transaction without writes checks table identities and snapshot registrations.
+
+A conflict leaves your writes unapplied. A conflicting COMMIT closes the transaction. Following a statement conflict, a direct client can send ROLLBACK to clear the aborted transaction before starting again. The CLI shell clears statement conflicts automatically. See [Retry a transaction](TRANSACTION_RETRY.md).
+
+Retry from BEGIN, reread the inputs, and recompute the writes. Bound automatic retries. Refresh the schema after `table_changed`, shorten the operation after `duration`, and close snapshots promptly to reduce `history_limit` conflicts. If COMMIT reports an unknown outcome, resolve it through recovery before repeating the operation. See [Durability](DURABILITY_CONTRACT.md).
+
+IF VERSION, IF ABSENT, and NOW() in writes are unavailable in transactions. A block's IF condition can use the pending view. A failed condition leaves the transaction open and can retain a read dependency. Check each reply before committing. See [Transaction statements](reference/TRANSACTION_STATEMENTS.md).
 
 ## Limits
 
-| Limit | Default or maximum |
+| Limit | Default |
 | --- | --- |
-| Duration from BEGIN | 5000 ms, `--txn-max-duration-ms` |
-| Written chunks | 1024, `--txn-max-written-chunks` |
-| Read chunks, except READ ONLY | 8192, `--txn-max-read-chunks` |
-| Private written chunks per transaction | 16777216 bytes, `--txn-max-bytes` |
-| Private written chunks across transactions | 268435456 bytes, `--txn-total-bytes` |
-| Earlier chunk states per table | 67108864 bytes, `--txn-history-bytes` |
-| Earlier chunk states across tables | no limit, `--txn-history-total-bytes` |
+| Lifetime from BEGIN, `--txn-max-duration-ms` | 5,000 ms |
+| Written chunks in one table, `--txn-max-written-chunks` | 1,024 |
+| Distinct table and chunk-coordinate pairs read, `--txn-max-read-chunks` | 8,192 for read-write transactions |
+| Snapshot bookkeeping, private state, and block commit staging per transaction, `--txn-max-bytes` | 16 MiB |
+| Snapshot bookkeeping, private state, and block commit staging across transactions, `--txn-total-bytes` | 256 MiB |
+| Snapshot history per table, `--txn-history-bytes` | 64 MiB |
+| Snapshot history across tables, `--txn-history-total-bytes` | No aggregate cap by default |
 
-Exceeding a chunk-count, area-response or write-memory limit rejects the statement and leaves the transaction open without adding its reads or writes.
-SET CHUNK is checked against the written-chunk and write-memory limits before the form is decoded, by the smallest size the chunk state it writes can take.
-A form over a limit receives INVALID_ARGUMENT for that limit, even when it is also malformed.
-History pressure ends the oldest transactions with CONFLICT; past `--txn-history-total-bytes`, those of the table whose write needs room.
-A table change or expired duration also ends the transaction's work.
-Past its duration, a transaction that has run a table statement ends with the next statement the connection runs, PING and DESCRIBE included, or earlier when another transaction needs its share of `--txn-total-bytes`.
-An idle connection closes after `--idle-connection-timeout-ms` even with a transaction open, which rolls it back.
+The memory limits cover snapshot bookkeeping, block observations and edits, private whole-chunk copies, and prepared block edits and history copies during COMMIT. The first statement can fail with INVALID_ARGUMENT if capture cannot reserve bookkeeping room. Retry when capacity is available. Exceeding a memory limit at COMMIT ends the transaction without applying its writes.
 
-See [Transaction statements](reference/TRANSACTION_STATEMENTS.md), [Retry a transaction](TRANSACTION_RETRY.md), and [Durability](DURABILITY_CONTRACT.md).
+A chunk-count, area or point-list response, or private-memory limit can refuse a statement and leave the transaction open with its earlier writes staged. A write that reads chunk columns can record a whole-chunk dependency before the write is refused. A later change to that chunk can then make COMMIT conflict. SET CHUNK with a binary form checks the written-chunk and write-memory limits before decoding the form, using the minimum size of its decoded state. A form over a limit returns INVALID_ARGUMENT for that limit even if it is malformed. SET CHUNK BLOCKS checks the fixed payload and presence size before loading the chunk and checks the final staged state before publication. Point-list reads and block edit batches enter the statement decision before publishing their read dependencies, staged edits, or message.
+
+History pressure can end the oldest snapshots with CONFLICT. At the server-wide history limit, the write ends snapshots of its own table to make room. After capture, a transaction past its lifetime can end at the next executable statement or sooner if another transaction needs its share of the memory budget. An idle connection timeout closes the connection and rolls back the transaction. See [Server flags](SERVER_FLAGS.md#transactions-and-change-feed).
