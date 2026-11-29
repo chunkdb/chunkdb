@@ -855,6 +855,12 @@ void TestTableStatements() {
 // TABLE, ADD COLUMN (also within MIGRATE) and ALTER COLUMN TYPE.
 void TestSecondaryIndexDDL() {
     Fixture f;
+    ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "feature_disabled");
+    const auto manifest_path = f.dir.path() / "tables" / "world";
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    ExpectReply(f.Run("ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
+    assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
     ExpectError(f.Run("CREATE INDEX by_name ON world (name)"), "require a fixed-width block column");
     ExpectError(f.Run("CREATE INDEX bad ON world (missing)"), "unknown block column");
     ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
@@ -870,6 +876,8 @@ void TestSecondaryIndexDDL() {
     assert(Contains(f.Run("DESCRIBE world"), "$5\r\nby_id\r\n"));
     ExpectReply(f.Run("DROP INDEX by_id ON world"), "+OK\r\n");
     assert(!Contains(f.Run("DESCRIBE world"), "$7\r\nindexes\r\n"));
+    assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
     assert(!std::filesystem::exists(f.dir.path() / "tables" / "world" / "indexes" / "1"));
     ExpectReply(f.Run("DROP INDEX IF EXISTS by_id ON world"), "+OK\r\n");
     ExpectError(f.Run("DROP INDEX by_id ON world"), "index_not_found");
@@ -878,6 +886,7 @@ void TestSecondaryIndexDDL() {
 
 void TestCancelSecondaryIndexBuild() {
     Fixture f;
+    ExpectReply(f.Run("ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
     assert(VersionOf(f.Run("SET BLOCK 0 0 IN world id = 7")) != 0U);
     chunkdb::StatementControl control(chunkdb::StatementControl::Clock::time_point{}, 0U);
     assert(control.Start());

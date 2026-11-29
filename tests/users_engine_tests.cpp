@@ -311,9 +311,15 @@ void TestRights() {
     ExpectReply(server.Run(bot, "FLUSH WAL"), "+OK\r\n");
     ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "DROP INDEX IF EXISTS by_bits ON world"), "PERMISSION_DENIED ADMIN on world");
-    ExpectReply(server.Run(admin, "CREATE INDEX by_bits ON world (bits)"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON world TO bot"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "feature_disabled");
+    ExpectError(server.Run(bot, "ENABLE FEATURE 'secondary_indexes'"), "PERMISSION_DENIED ADMIN on *");
+    ExpectReply(server.Run(admin, "ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    ExpectReply(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "+OK\r\n");
     assert(Contains(server.Run(bot, "DESCRIBE world"), "$7\r\nby_bits\r\n"));
     ExpectReply(server.Run(admin, "DROP INDEX by_bits ON world"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE ADMIN ON world FROM bot"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT WRITE ON world TO bot"), "+OK\r\n");
     ExpectError(server.Run(bot, "ALTER TABLE world ADD COLUMN extra u8 NULL"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "DROP TABLE world"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "CREATE TABLE mine (bits bits(4)) CHUNK 4 x 4"), "PERMISSION_DENIED ADMIN on mine");

@@ -868,6 +868,10 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     if (dynamic_cast<const TableFencedError*>(&error) != nullptr) {
         return Protocol::Error("INTERNAL", error.what());
     }
+    if (dynamic_cast<const SecondaryIndexRecoveryRequiredError*>(&error) != nullptr)
+        return Protocol::Error("INTERNAL", error.what(), {{"reason", "index_recovery_required"}});
+    if (dynamic_cast<const IndexDdlCommittedError*>(&error) != nullptr)
+        return Protocol::Error("INTERNAL", error.what(), {{"reason", "index_ddl_committed"}});
     if (dynamic_cast<const MigrationConflictError*>(&error) != nullptr)
         return Protocol::Error("MIGRATION_MISMATCH", error.what());
     if (dynamic_cast<const FeedSlotFiltersError*>(&error) != nullptr)

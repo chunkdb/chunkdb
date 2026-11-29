@@ -1,8 +1,0 @@
-Compile gate (GCC 15, -Werror, Release, all targets, Linux) failed on your last turn before it was pushed. Compiler output:
-
-BUILD FAILED (GCC 15, -Werror)
-src/table_indexes.cpp:156:5: error: ‘SyncDirectoryPath’ was not declared in this scope
-src/table_indexes.cpp:45:5: error: ‘SyncDirectoryPath’ was not declared in this scope
-src/table_indexes.cpp:65:9: error: ‘SyncDirectoryPath’ was not declared in this scope
-Call sites named by the diagnostics:
-build 968s

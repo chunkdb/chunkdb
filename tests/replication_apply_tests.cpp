@@ -358,6 +358,7 @@ void TestDuplicateEpochRefusesStartup() {
 
 void TestApplyForms() {
     Pair pair;
+    assert(pair.follower.Run("ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
     assert(pair.follower.Run("CREATE INDEX by_n ON f (n)") == "+OK\r\n");
     assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1, s = 'a'").front() == ':');
     assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");

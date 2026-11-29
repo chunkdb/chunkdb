@@ -87,6 +87,8 @@ The `watch_area_replace` feature permits WATCH AREA on a streaming table watch w
 The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS.
 The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply).
 The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](reference/TABLES.md#secondary-indexes) for fixed-width block columns.
+An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
+Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
@@ -170,6 +172,7 @@ DESCRIBE returns `epoch`, `revision`, `dims`, and `chunk_columns` with the schem
 An indexed table also returns `indexes`, an array of maps with bulk strings `name` and `column`, null `prefix`, and bulk string `state` equal to `ready`.
 In WATCH CATALOG both index statements produce a table event with `action=alter` and the updated DESCRIBE map without `revision`.
 When the server cannot confirm the table manifest replacement is durable, index DDL returns `OUTCOME_UNKNOWN stage=index_manifest`. The catalog revision remains unsettled and the table needs recovery.
+A durable definition followed by a reopen failure returns INTERNAL with `reason=index_ddl_committed`. Indexed mutations return INTERNAL with `reason=index_recovery_required` after an index layer fails closed. In both cases RECOVER TABLE reopens the table.
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
 DESCRIBE of a fenced table adds `fenced` with its reason and encodes its frontier as null.

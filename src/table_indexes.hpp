@@ -1,10 +1,19 @@
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <exception>
+#include <functional>
 #include <mutex>
 
+#include "chunk_store_internal.hpp"
+#include "chunkdb/statement_mutex.hpp"
 #include "secondary_index.hpp"
+#include "statement_control.hpp"
 
 namespace chunkdb {
+
+inline constexpr std::size_t kTableIndexStageBytes = 64U * 1024U * 1024U;
 
 struct StoreManifest;
 [[nodiscard]] IndexIdentity TableIndexIdentity(const StoreManifest& manifest, const TableIndexDefinition& definition);
@@ -23,29 +32,88 @@ class TableSecondaryIndexes {
         std::unique_ptr<SecondaryIndex> layers{};
     };
     std::vector<Index> indexes{};
-    // The list remains immutable until the store closes. The lock protects
-    // flushes, admission checks and publication. Key encoding and WAL I/O
-    // happen outside it.
+    std::size_t staging_budget = kTableIndexStageBytes;
+    // Take this before the mutation's chunk locks. WAL stream admission may
+    // need a chunk lock another indexed writer would otherwise be holding.
+    StatementMutex staging;
+    // Protects the layers during flush, admission, disk preparation and
+    // publication. Resident key encoding and WAL I/O happen outside it.
     std::mutex mutex;
+    std::atomic<bool> recovery_required{false};
+#ifdef CHUNKDB_FAILPOINTS
+    std::atomic<const std::function<void()>*> before_admission_for_tests{nullptr};
+#endif
+    void NoteFailedLayersLocked() noexcept;
     void FlushLocked();
 };
 
-// The no-index specialization of the commit callback has no preparation or
-// publication work. The caller keeps its chunk locks across both callbacks.
-template <typename Visit, typename Commit>
+// Select the write path before any chunk locks. The unindexed specialization
+// reuses this decision through commit and inline checkpointing.
+template <typename Mutation>
+decltype(auto) ChunkStore::WithSecondaryIndexMutation(Mutation&& mutation, bool writes) {
+    if (auto* indexes = secondary_indexes_.get(); indexes != nullptr && writes) {
+        const auto admission = LockSecondaryIndexMutation(*indexes);
+        return mutation.template operator()<true>();
+    }
+    return mutation.template operator()<false>();
+}
+
+template <bool Indexed, typename Visit, typename Commit>
 ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit) {
-    auto* const owner = secondary_indexes_.get();
-    if (owner == nullptr) {
+    if constexpr (!Indexed) {
         commit([]() noexcept {});
         return &ChunkStore::SkipSecondaryIndexFlush;
     }
 
-    RequireSecondaryIndexWrite(*owner);
+    auto* const owner = secondary_indexes_.get();
+    std::size_t bytes = 0U;
+    std::size_t chunks = 0U;
+    const auto& layout = geometry_.layout();
+    const auto budget = owner->staging_budget;
+    visit([&](const ChunkCoord&, const std::vector<std::uint8_t>& presence,
+              const std::vector<std::uint8_t>&, const ChunkVars&) {
+        ++chunks;
+        if (bytes >= budget) return;
+        const auto present = PresentBlockCount(presence);
+        for (const auto& index : owner->indexes) {
+            const auto width = (layout.FixedColumnAt(index.column)->width + 7U) / 8U;
+            bytes += std::min(budget - bytes, SecondaryIndex::FixedStageBytes(present, width));
+        }
+    });
+    RequireSecondaryIndexWrite(*owner, bytes);
+    if (bytes == budget) {
+        std::vector<SecondaryIndex::PreparedRun> runs;
+        runs.reserve(owner->indexes.size());
+        {
+            std::lock_guard lock(owner->mutex);
+            try {
+                for (const auto& index : owner->indexes) {
+                    runs.push_back(index.layers->PrepareRun(revision, chunks, [&](const auto& emit) {
+                        visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
+                                  const std::vector<std::uint8_t>& payload, const ChunkVars&) {
+                            emit(coord, presence, payload);
+                        });
+                    }));
+                }
+            } catch (const std::exception&) {
+                owner->NoteFailedLayersLocked();
+                throw;
+            }
+        }
+        commit([&]() noexcept {
+            std::lock_guard lock(owner->mutex);
+            for (auto& run : runs) run.Publish();
+        });
+        return &ChunkStore::FlushKnownSecondaryIndexes;
+    }
     std::vector<SecondaryIndex::PreparedChunk> prepared;
+    prepared.reserve(chunks * owner->indexes.size());
     visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
               const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
+        CheckStatementCancellation();
+        const auto present = PresentBlockCount(presence);
         for (const auto& index : owner->indexes) {
-            auto entries = ChunkIndexEntries(geometry_.layout(), index.column, 0U, coord, presence, payload, vars);
+            auto entries = ChunkIndexEntries(layout, index.column, 0U, coord, presence, payload, vars, present);
             prepared.push_back(index.layers->PrepareChunk(coord, revision, std::move(entries)));
         }
     });

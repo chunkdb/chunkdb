@@ -8,6 +8,7 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "file_permissions.hpp"
+#include "durability_io.hpp"
 #include "chunkdb/logging.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
@@ -21,8 +22,6 @@
 
 namespace chunkdb {
 namespace {
-
-constexpr std::size_t kDeltaFlushBytes = 64U * 1024U * 1024U;
 
 bool DirectoryPresent(const std::filesystem::path& path) {
     const auto status = std::filesystem::symlink_status(path);
@@ -62,22 +61,60 @@ bool HasIndexOwner(const std::filesystem::path& path, const StoreId& epoch, std:
     }
 }
 
+std::filesystem::path PrivateIndexPath(const std::filesystem::path& path, const StoreId& epoch, std::string_view operation) {
+    return path.parent_path() / (".chunkdb-index-" + StoreIdHex(epoch) + "-" + path.filename().string() + "-" +
+        std::string(operation));
+}
+
+void RemoveIndexContents(const std::filesystem::path& path) {
+    for (const auto& entry : std::filesystem::directory_iterator(path)) {
+        if (entry.path().filename() != kIndexOwnerFile) std::filesystem::remove(entry.path());
+    }
+    SyncDirectoryPath(path);
+    std::filesystem::remove(path / kIndexOwnerFile);
+}
+
+void FinishPrivateIndexRemoval(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) {
+    if (!DirectoryPresent(path)) return;
+    if (HasIndexOwner(path, epoch, id)) RemoveIndexContents(path);
+    // The owner may have been unlinked just before an interruption. An
+    // unowned directory can only be removed if empty.
+    if (std::filesystem::is_empty(path)) std::filesystem::remove(path);
+}
+
 void PrepareTableIndexDirectory(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) {
     EnsureDirectoryPathExists(path.parent_path(), true);
     (void)DirectoryPresent(path.parent_path());
-    if (CreateOwnerOnlyDirectory(path)) {
-        AtomicWrite(path / kIndexOwnerFile, IndexOwner(epoch, id), true, true);
-        SyncDirectoryPath(path.parent_path());
-    } else if (!HasIndexOwner(path, epoch, id)) {
+    if (HasIndexOwner(path, epoch, id)) return;
+    if (DirectoryPresent(path))
         throw std::runtime_error("secondary index directory has no matching table owner: " + path.string());
+    const auto stage = PrivateIndexPath(path, epoch, "creating");
+    if (!CreateOwnerOnlyDirectory(stage) && !DirectoryPresent(stage))
+        throw std::runtime_error("secondary index staging path is unavailable: " + stage.string());
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_INDEX_DIRECTORY_BEFORE_OWNER_ONCE")) ExitAbruptly(86);
+    if (!HasIndexOwner(stage, epoch, id)) {
+        CleanupAtomicTmpArtifacts(stage / kIndexOwnerFile);
+        if (!std::filesystem::is_empty(stage))
+            throw std::runtime_error("secondary index staging path has unexpected contents: " + stage.string());
+        AtomicWrite(stage / kIndexOwnerFile, IndexOwner(epoch, id), true, true);
     }
+    SyncDirectoryPath(stage);
+    if (const auto error = MoveDirectoryNoReplace(stage, path); error)
+        throw std::system_error(error, "failed to publish secondary index directory " + path.string());
+    SyncDirectoryPath(path.parent_path());
 }
 
 void RemoveUnlistedIndexes(const std::filesystem::path& root, const StoreManifest& manifest) {
     if (!std::filesystem::is_directory(std::filesystem::symlink_status(root / kIndexesDirectoryName))) return;
     for (std::uint32_t id = 1U; id <= kMaxTableIndexes; ++id) {
+        const auto path = TableIndexDirectory(root, id);
+        FinishPrivateIndexRemoval(PrivateIndexPath(path, manifest.store_id, "removing"), manifest.store_id, id);
         if (std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
                 [id](const TableIndexDefinition& index) { return index.id == id; })) continue;
+        const auto stage = PrivateIndexPath(path, manifest.store_id, "creating");
+        if (DirectoryPresent(stage) && !HasIndexOwner(stage, manifest.store_id, id))
+            CleanupAtomicTmpArtifacts(stage / kIndexOwnerFile);
+        FinishPrivateIndexRemoval(stage, manifest.store_id, id);
         if (!OwnsTableIndexDirectory(root, manifest.store_id, id)) continue;
         // A previous process can exit after replacing the table manifest but
         // before syncing its directory. Confirm the visible removal first.
@@ -110,14 +147,15 @@ bool TableIndexSlotAvailable(const std::filesystem::path& root, const StoreId& e
 void RemoveOwnedTableIndex(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id) {
     const auto path = TableIndexDirectory(root, id);
     if (!HasIndexOwner(path, epoch, id)) return;
-    // Keep the ownership proof until the contents have been removed, so a
-    // crash during removal still leaves an identifiable orphan.
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        if (entry.path().filename() != kIndexOwnerFile) std::filesystem::remove(entry.path());
-    }
-    SyncDirectoryPath(path);
-    std::filesystem::remove(path / kIndexOwnerFile);
-    std::filesystem::remove(path);
+    const auto retired = PrivateIndexPath(path, epoch, "removing");
+    FinishPrivateIndexRemoval(retired, epoch, id);
+    if (const auto error = MoveDirectoryNoReplace(path, retired); error)
+        throw std::system_error(error, "failed to retire secondary index directory " + path.string());
+    // Make the slot durably vacant before erasing the proof of ownership.
+    SyncDirectoryPath(path.parent_path());
+    RemoveIndexContents(retired);
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_INDEX_DIRECTORY_AFTER_OWNER_REMOVED_ONCE")) ExitAbruptly(86);
+    std::filesystem::remove(retired);
     SyncDirectoryPath(path.parent_path());
 }
 
@@ -166,8 +204,11 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) {
         const auto column = RequireFixedIndexColumn(manifest.schema, definition.column_id);
         const auto path = TableIndexDirectory(data_dir_, definition.id);
         PrepareTableIndexDirectory(path, manifest.store_id, definition.id);
+        // A live checkpoint may have failed between manifest replacement
+        // and directory sync. Confirm that visible manifest before reopening.
+        SyncDirectoryPath(path);
         auto index = std::make_unique<SecondaryIndex>(path, geometry_.layout(), column,
-            TableIndexIdentity(manifest, definition), false, kDeltaFlushBytes);
+            TableIndexIdentity(manifest, definition), false, kTableIndexStageBytes);
         const auto report = index->Open(source);
         if (report.recomputed != 0U) index->Flush();
         if (!report.rebuilt.empty())
@@ -184,7 +225,7 @@ void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
     PrepareTableIndexDirectory(path, store_id_, definition.id);
     SecondaryIndex index(path, geometry_.layout(), column,
         {.epoch = store_id_, .dims = geometry_.dims(), .index_id = definition.id,
-         .column_id = definition.column_id, .schema_version = geometry_.layout().schema().version}, false, kDeltaFlushBytes, CheckStatementCancellation);
+         .column_id = definition.column_id, .schema_version = geometry_.layout().schema().version}, false, kTableIndexStageBytes, CheckStatementCancellation);
     const auto total = coordinate_index_->populated_count();
     std::uint64_t done = 0U;
     const auto progress = [&] { ReportStatementProgress({.chunks_done = done, .chunks_total = total}); };
@@ -224,21 +265,46 @@ void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
     SyncDirectoryPath(path.parent_path());
 }
 
-void TableSecondaryIndexes::FlushLocked() {
-    for (const auto& index : indexes) index.layers->Flush();
+void TableSecondaryIndexes::NoteFailedLayersLocked() noexcept {
+    if (std::any_of(indexes.begin(), indexes.end(), [](const auto& index) { return index.layers->failed(); }))
+        recovery_required.store(true, std::memory_order_release);
 }
 
-void ChunkStore::RequireSecondaryIndexWrite(TableSecondaryIndexes& owner) {
+void TableSecondaryIndexes::FlushLocked() {
+    try {
+        for (const auto& index : indexes) index.layers->Flush();
+    } catch (const std::exception&) {
+        NoteFailedLayersLocked();
+        throw;
+    }
+}
+
+std::unique_lock<StatementMutex> ChunkStore::LockSecondaryIndexMutation(TableSecondaryIndexes& indexes) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (const auto* hook = indexes.before_admission_for_tests.load(std::memory_order_acquire)) (*hook)();
+#endif
+    std::unique_lock admission(indexes.staging);
+    if (indexes.recovery_required.load(std::memory_order_acquire))
+        throw SecondaryIndexRecoveryRequiredError();
+    return admission;
+}
+
+bool ChunkStore::SecondaryIndexRecoveryRequired() const noexcept {
+    return secondary_indexes_ && secondary_indexes_->recovery_required.load(std::memory_order_acquire);
+}
+
+void ChunkStore::RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes) {
     std::lock_guard lock(owner.mutex);
-    std::size_t bytes = 0U;
+    const auto budget = owner.staging_budget;
+    std::size_t bytes = reserved_bytes;
+    bool flush = bytes >= budget;
     for (const auto& index : owner.indexes) {
         if (index.layers->failed())
-            throw std::runtime_error("secondary index needs recovery; use RECOVER TABLE or reopen the store");
-        bytes += index.layers->delta_bytes();
+            throw SecondaryIndexRecoveryRequiredError();
+        bytes += std::min(budget - bytes, index.layers->delta_bytes());
+        flush = flush || bytes >= budget || index.layers->has_pending_run();
     }
-    // A single write or several already-admitted writes can overshoot this
-    // threshold. Flush before admitting more, with no WAL decision pending.
-    if (bytes >= kDeltaFlushBytes) owner.FlushLocked();
+    if (flush) owner.FlushLocked();
 }
 
 void ChunkStore::FlushSecondaryIndexes(ChunkStore& store) {

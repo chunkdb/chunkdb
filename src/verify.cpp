@@ -999,6 +999,14 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         }
     }
     if (verify_secondary) {
+        // A durable tombstone can be the entire replay base: checkpoint
+        // removes both chunk files once the empty boundary is published.
+        for (const auto& [coord, boundary] : index->retained) {
+            if (boundary.kind != chunkdb::ChunkIndexKind::kDeleted) continue;
+            secondary_chunks.try_emplace(coord, std::pair{boundary.revision, false});
+            auto& checkpoint = secondary_checkpoints[coord];
+            checkpoint = std::max(checkpoint, boundary.revision);
+        }
         const chunkdb::IndexChunkSource source{
             .for_each = [&](const auto& visit) {
                 for (const auto& [coord, state] : secondary_chunks) visit(coord, state.first, state.second);

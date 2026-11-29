@@ -51,6 +51,7 @@ constexpr std::array<std::string_view, 4> kWindowsDeviceNames = {"con", "prn", "
 // the server log.
 constexpr const char* kFenceReopen = "a change could not reopen it";
 constexpr const char* kFenceIndexManifest = "index definition publication could not be made durable";
+constexpr const char* kFenceIndexLayers = "secondary index layers need recovery";
 constexpr const char* kFenceDropReopen = "a failed drop could not reopen it";
 constexpr const char* kFenceDropUnknown = "a failed drop could not tell whether it moved";
 constexpr const char* kFenceCreate = "a failed create could not remove it";
@@ -987,6 +988,7 @@ const char* Table::FenceReason() const {
 const char* Table::StoreFenceReason(const ChunkStore& store) {
     if (store.durability_poisoned_.load(std::memory_order_acquire)) return kFenceDurability;
     if (store.snapshot_generation_mapping_ && store.snapshot_generation_mapping_->IsFailed()) return kFenceSnapshot;
+    if (store.SecondaryIndexRecoveryRequired()) return kFenceIndexLayers;
     return nullptr;
 }
 
@@ -2330,6 +2332,9 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         if (if_not_exists) return;
         throw TableArgumentError("index_exists", "index '" + name + "' already exists on table '" + info.name + "'");
     }
+    const auto directory = ReadDataDirManifest(config_.data_dir);
+    if (!directory) throw std::runtime_error("data directory manifest disappeared");
+    RequireFeature(directory->features, *FindFeature("secondary_indexes"));
     if (info.indexes.size() == kMaxTableIndexes) throw std::invalid_argument("table has too many indexes");
     const auto col = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
         [column](const Column& candidate) { return candidate.name == column; });
@@ -2610,6 +2615,7 @@ void TableCatalog::RewriteManifest(
     // those files. It stays as it is until RecoverTable or a restart runs
     // crash recovery.
     store->ThrowIfDurabilityPoisoned();
+    if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
     // Acknowledged writes still in group-commit batches reach the WAL now,
     // while a failure can still leave everything as it was.
     store->FlushWalBatchesForReopen();
@@ -2618,8 +2624,12 @@ void TableCatalog::RewriteManifest(
     auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceReopen);
     const bool index_ddl = index_uncertain != nullptr;
     std::optional<WriteOutcomeUnknownError> unknown;
+    std::optional<IndexDdlCommittedError> committed_error;
     if (index_ddl) unknown.emplace("cannot confirm the index definition is durable",
         WriteOutcomeUnknownError::Stage::kIndexManifest);
+    if (index_ddl) committed_error.emplace();
+    const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
+    std::shared_ptr<const std::vector<TableIndexDefinition>> committed_indexes;
     std::optional<std::uint32_t> staged_index;
     bool replaced = false;
     std::exception_ptr write_failure;
@@ -2655,6 +2665,8 @@ void TableCatalog::RewriteManifest(
             operations.lock();
             migration_health_->Check();
         }
+        if (index_ddl)
+            committed_indexes = std::make_shared<const std::vector<TableIndexDefinition>>(manifest->indexes);
         AtomicWrite(
             StoreManifestPath(table.dir_),
             SerializeStoreManifest(*manifest),
@@ -2700,26 +2712,31 @@ void TableCatalog::RewriteManifest(
     // What it wrote without a sync goes to the new store, so a later
     // WALFLUSH still syncs it.
     ScopeExit retire([&] { FenceTable(table, previous, std::move(fence)); });
-    const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
-    store->HandOverUnsyncedOnClose(unsynced);
-    store.reset();
     std::shared_ptr<ChunkStore> reopened;
     try {
+        store->HandOverUnsyncedOnClose(unsynced);
+        store.reset();
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE")) {
             throw std::runtime_error("injected failure reopening a table");
         }
         reopened = OpenStore(table.name_, table.dir_, table.geometry().config(), 0U, options);
         reopened->AdoptUnsynced(*unsynced);
+        table.EndExclusive(std::move(reopened), options);
     } catch (const std::exception& e) {
+        store.reset();
+        if (index_ddl) {
+            std::lock_guard lock(table.mutex_);
+            table.indexes_ = std::move(committed_indexes);
+        }
         LogMessage(
             LogLevel::kError,
             LogComponent::kStore,
             "table could not be reopened after its manifest changed; it is fenced until RECOVER TABLE or a restart",
             {{"table", table.name_}, {"error", e.what()}});
+        if (committed_error) throw *committed_error;
         throw;
     }
     retire.Dismiss();
-    table.EndExclusive(std::move(reopened), options);
     if (write_failure != nullptr) {
         std::rethrow_exception(write_failure);
     }
@@ -2838,8 +2855,6 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         throw std::invalid_argument("ENABLE FEATURE requires a single-process catalog");
     const auto* feature = FindFeature(name);
     if (!feature) throw FeatureAdmissionError("unknown_feature", std::string(name), "unknown feature name");
-    if (feature->incompat == kFeatureSecondaryIndexes)
-        throw FeatureAdmissionError("table_local_feature", std::string(name), "use CREATE INDEX on the table");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);
@@ -2862,6 +2877,7 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         const auto lease = table->Acquire();
         if (!lease) throw TableNotFoundError("table disappeared during feature activation");
         lease->store().ThrowIfDurabilityPoisoned();
+        if (lease->store().SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
         if (feature->table_scoped)
             already_enabled = already_enabled && (lease->store().features().incompat & feature->incompat) != 0U;
     }
@@ -2892,6 +2908,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         if (!store) throw TableNotFoundError("table disappeared during feature activation");
         participants.push_back({table, options, std::move(store)});
         participants.back().store->ThrowIfDurabilityPoisoned();
+        if (participants.back().store->SecondaryIndexRecoveryRequired())
+            throw SecondaryIndexRecoveryRequiredError();
         participants.back().store->StopMaintenanceThread();
     }
     std::lock_guard operations(operations_mutex_);

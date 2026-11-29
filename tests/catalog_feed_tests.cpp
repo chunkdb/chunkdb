@@ -435,6 +435,7 @@ void TestRefusedStatementTakesNoRevision() {
 void TestIndexChangesAreTableEvents() {
     EngineFixture fixture;
     auto ddl = fixture.Session();
+    assert(fixture.Run(*ddl, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
     assert(fixture.Run(*ddl, "CREATE TABLE indexed (n u8) CHUNK 4 x 4") == "+OK\r\n");
     auto watcher = fixture.Watcher();
     (void)NextBytes(*watcher->catalog_watch);
@@ -456,6 +457,7 @@ void TestIndexEventsStayInDecisionOrder() {
     EngineFixture fixture;
     auto creator = fixture.Session();
     auto dropper = fixture.Session();
+    assert(fixture.Run(*creator, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
     assert(fixture.Run(*creator, "CREATE TABLE indexed (n u8) CHUNK 4 x 4") == "+OK\r\n");
     auto watcher = fixture.Watcher();
     (void)NextBytes(*watcher->catalog_watch);
@@ -497,6 +499,7 @@ void TestIndexEventsStayInDecisionOrder() {
 void TestUncertainIndexDropKeepsCatalogMarked() {
     EngineFixture fixture;
     auto ddl = fixture.Session();
+    assert(fixture.Run(*ddl, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
     assert(fixture.Run(*ddl, "CREATE TABLE indexed (n u8) CHUNK 4 x 4") == "+OK\r\n");
     assert(fixture.Run(*ddl, "CREATE INDEX by_n ON indexed (n)") == "+OK\r\n");
     auto watcher = fixture.Watcher();

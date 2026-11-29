@@ -32,16 +32,19 @@ A message a write or transaction publishes is stored in its WAL frame, so it has
 
 ## Secondary indexes
 
-CREATE INDEX syncs the built index and then publishes the definition with a synced table manifest replacement. DROP INDEX syncs removal of the definition before its files are removed.
-A crash before definition publication can leave private build files with a checked owner. Writer startup syncs a visible index definition before serving it, and syncs visible removal before deleting an owned orphan directory.
+CREATE INDEX syncs a private directory's ownership record before publishing the directory under its slot name. It syncs the built index and then publishes the definition with a synced table manifest replacement. DROP INDEX syncs removal of the definition, then renames the owned slot away and syncs its parent before removing its contents and owner.
+A crash before definition publication can leave private build files. Writer startup completes private directory creation for a defined index and cleans up unpublished builds and retired slots.
 If the directory sync after manifest replacement fails, the server attempts to complete it before reopening. If that also fails, the table is fenced and the server returns OUTCOME_UNKNOWN without settling the catalog mark. RECOVER TABLE first syncs the table directory before reopening it.
+If the synced definition is committed and the table cannot reopen, the server fences the table and returns INTERNAL with `reason=index_ddl_committed`. The committed definition is available for catalog publication.
 Both statements require a single writer.
 
 Chunk mutations stage index entries before their durability decision and publish them while the producing chunk locks are still held. Transaction COMMIT and APPLY publish all their changed chunks' index entries in that same commit.
-Index runs are derived state. A checkpoint flushes index deltas before replacing its chunk's replay base. FLUSH WAL makes chunk WAL durable and does not flush index deltas.
+Large mutations may sync an unlisted index run before deciding the chunk write. The run becomes visible to the index only after the chunk decision. Writer recovery discards unlisted runs and obtains the committed state from the chunks and their WAL.
+Index runs are derived state. A checkpoint publishes index runs and flushes resident deltas before replacing its chunk's replay base. FLUSH WAL syncs chunk WAL.
+A failure after a checkpoint may have replaced the index manifest can occur after the chunk write was acknowledged. The index refuses later mutations with `reason=index_recovery_required`. RECOVER TABLE syncs the index directory and reopens the layers against recovered chunk state.
 A flushed index can cover a revision that relaxed durability later loses. A writer recovers the chunk state first, compares raw stored revisions, and recomputes stale entries or rebuilds a missing or damaged index.
 Backups carry the definitions and omit runs. Opening a restored table rebuilds its indexes for the restored epoch. An offline clock replacement removes index manifests before issuing a new revision ceiling.
-The verifier checks persisted coverage of checkpoint images before reconciling WAL-only changes, and checks the resulting entries against recovered chunk state. Missing index manifests are rebuildable warnings.
+The verifier checks persisted coverage of checkpoints, including retained deletion boundaries. It compares ordered entry digests for revisions that match recovered chunk state. WAL-only revisions whose runs are stale are validated by WAL replay. Missing index manifests are rebuildable warnings.
 
 ## Make earlier writes durable
 

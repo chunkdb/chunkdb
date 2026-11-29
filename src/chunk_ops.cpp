@@ -26,6 +26,7 @@
 
 namespace chunkdb {
 
+template <bool Indexed>
 bool ChunkStore::ApplyFullChunkStateLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
@@ -173,7 +174,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
 
         // Publishing and syncing CKRC is the commit point. Recovery preserves
         // the WAL whether the committed marker or its later unlink survives.
-        flush_indexes = CommitWithSecondaryIndexes(reserved_version,
+        flush_indexes = CommitWithSecondaryIndexes<Indexed>(reserved_version,
             [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
             [&](const auto& publish) {
                 commit_record_durable = PublishConditionalCommitIntent(rollback_intent_path, committed_wal_size);
@@ -380,23 +381,25 @@ ChunkMutationResult ChunkStore::CasChunkStateBytes(
     CanonicalizeAbsentBlocks(geometry_, new_presence, &new_payload);
 
     const ChunkCoord chunk_coord{chunk_x, chunk_y};
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
+        const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+        auto lock = LockStatementChunk(regular_chunk->mutex);
+        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
 
-    if (ReportedVersion(regular_chunk->version) != expected_version) {
-        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
-    }
-    RequirePendingNotNullKept(regular_chunk->vars, new_presence);
-    auto var_update = VarUpdateForState(regular_chunk->vars, new_presence);
+        if (ReportedVersion(regular_chunk->version) != expected_version) {
+            return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
+        }
+        RequirePendingNotNullKept(regular_chunk->vars, new_presence);
+        auto var_update = VarUpdateForState(regular_chunk->vars, new_presence);
 
-    (void)ApplyFullChunkStateLocked(
-        chunk_coord,
-        regular_chunk,
-        std::move(new_payload),
-        std::move(new_presence),
-        std::move(var_update));
-    return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+        (void)ApplyFullChunkStateLocked<Indexed>(
+            chunk_coord,
+            regular_chunk,
+            std::move(new_payload),
+            std::move(new_presence),
+            std::move(var_update));
+        return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+    });
 }
 
 ChunkMutationResult ChunkStore::ApplyChunkBatch(
@@ -435,28 +438,30 @@ ChunkMutationResult ChunkStore::ApplyChunkBatch(
         }
     }
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
+        const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+        auto lock = LockStatementChunk(regular_chunk->mutex);
+        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
 
-    if (has_expected_version && ReportedVersion(regular_chunk->version) != expected_version) {
-        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
-    }
+        if (has_expected_version && ReportedVersion(regular_chunk->version) != expected_version) {
+            return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
+        }
 
-    auto new_payload = regular_chunk->payload;
-    auto new_presence = regular_chunk->presence_bitmap;
-    const std::string zero_bits(block_bits, '0');
-    for (const auto& op : ops) {
-        const auto [local_x, local_y] = geometry_.BlockToLocal(op.x, op.y);
-        const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
-        BitCodec::WriteBits(new_payload, block_index * block_bits, op.set ? op.bits : zero_bits);
-        SetBlockPresent(&new_presence, block_index, op.set);
-    }
+        auto new_payload = regular_chunk->payload;
+        auto new_presence = regular_chunk->presence_bitmap;
+        const std::string zero_bits(block_bits, '0');
+        for (const auto& op : ops) {
+            const auto [local_x, local_y] = geometry_.BlockToLocal(op.x, op.y);
+            const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
+            BitCodec::WriteBits(new_payload, block_index * block_bits, op.set ? op.bits : zero_bits);
+            SetBlockPresent(&new_presence, block_index, op.set);
+        }
 
-    // A table of bit strings has no text or bytes columns.
-    (void)ApplyFullChunkStateLocked(
-        chunk_coord, regular_chunk, std::move(new_payload), std::move(new_presence), VarUpdate{});
-    return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+        // A table of bit strings has no text or bytes columns.
+        (void)ApplyFullChunkStateLocked<Indexed>(
+            chunk_coord, regular_chunk, std::move(new_payload), std::move(new_presence), VarUpdate{});
+        return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+    });
 }
 
 ChunkState ChunkStore::ReadChunkState(std::int64_t chunk_x, std::int64_t chunk_y) {
@@ -513,42 +518,44 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
                 .bytes = state.chunk_columns->bytes, .variable_bytes = variable_bytes});
     }
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunk(regular_chunk->mutex);
-    AwaitStatementChunkFilesLocked(lock, *regular_chunk);
-    if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
-        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
-    }
-    if (if_absent && ChunkPopulated(geometry_, regular_chunk->presence_bitmap, regular_chunk->chunk_columns.get()))
-        return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
-    if (!state.chunk_columns && !regular_chunk->written && geometry_.chunk_columns_require_initialization())
-        throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
-    if (!state.chunk_columns) state.chunk_columns = geometry_.default_chunk_columns();
-    VarUpdate var_update;
-    if (state.vars.Encode() != regular_chunk->vars.Encode()) {
-        var_update.replace = std::move(state.vars);
-    }
-    RequireVarWrite(regular_chunk->vars, var_update,
-        state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
-        regular_chunk->written && regular_chunk->chunk_columns ? regular_chunk->chunk_columns->variable_bytes : 0U);
-    if (expected_version.has_value() || if_absent) {
-        // As CHUNKPUT IF: the conditional write path (docs/design/PERSISTENCE.md).
-        // Every other write, a first write included, is an ordinary one.
-        (void)ApplyFullChunkStateLocked(
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
+        const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
+        auto lock = LockStatementChunk(regular_chunk->mutex);
+        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
+            return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
+        }
+        if (if_absent && ChunkPopulated(geometry_, regular_chunk->presence_bitmap, regular_chunk->chunk_columns.get()))
+            return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
+        if (!state.chunk_columns && !regular_chunk->written && geometry_.chunk_columns_require_initialization())
+            throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
+        if (!state.chunk_columns) state.chunk_columns = geometry_.default_chunk_columns();
+        VarUpdate var_update;
+        if (state.vars.Encode() != regular_chunk->vars.Encode()) {
+            var_update.replace = std::move(state.vars);
+        }
+        RequireVarWrite(regular_chunk->vars, var_update,
+            state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
+            regular_chunk->written && regular_chunk->chunk_columns ? regular_chunk->chunk_columns->variable_bytes : 0U);
+        if (expected_version.has_value() || if_absent) {
+            // As CHUNKPUT IF: the conditional write path (docs/design/PERSISTENCE.md).
+            // Every other write, a first write included, is an ordinary one.
+            (void)ApplyFullChunkStateLocked<Indexed>(
+                chunk_coord,
+                regular_chunk,
+                std::move(state.payload),
+                std::move(state.presence_bitmap),
+                std::move(var_update), std::move(state.chunk_columns), true);
+            return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
+        }
+        const std::uint64_t version = ApplyChunkStateLocked<Indexed>(
             chunk_coord,
             regular_chunk,
             std::move(state.payload),
             std::move(state.presence_bitmap),
-            std::move(var_update), std::move(state.chunk_columns), true);
-        return ChunkMutationResult{.ok = true, .version = ReportedVersion(regular_chunk->version)};
-    }
-    const std::uint64_t version = ApplyChunkStateLocked(
-        chunk_coord,
-        regular_chunk,
-        std::move(state.payload),
-        std::move(state.presence_bitmap),
-        std::move(var_update), std::move(state.chunk_columns), /*force_write=*/true);
-    return ChunkMutationResult{.ok = true, .version = ReportedVersion(version)};
+            std::move(var_update), std::move(state.chunk_columns), /*force_write=*/true);
+        return ChunkMutationResult{.ok = true, .version = ReportedVersion(version)};
+    });
 }
 
 ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
@@ -557,26 +564,28 @@ ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     if (!transform) throw std::invalid_argument("chunk transformation must be present");
     ThrowIfDurabilityPoisoned();
-    const auto chunk = GetOrLoadRegularChunk(coord);
-    auto lock = LockStatementChunk(chunk->mutex);
-    // The conditional path syncs the WAL and publishes an intent naming it.
-    AwaitStatementChunkFilesLocked(lock, *chunk);
-    if (expected_version && ReportedVersion(chunk->version) != *expected_version)
-        return {.ok = false, .version = ReportedVersion(chunk->version)};
-    if (if_absent && ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
-        return {.ok = false, .version = ReportedVersion(chunk->version)};
-    ChunkState next{.version = chunk->version, .payload = chunk->payload,
-        .presence_bitmap = chunk->presence_bitmap, .vars = chunk->vars, .written = chunk->written,
-        .commit_time_ms = chunk->commit_time_ms, .chunk_columns = chunk->chunk_columns};
-    if (!chunk->written && geometry_.chunk_columns_require_initialization()) next.chunk_columns.reset();
-    transform(next);
-    PrepareTxnChunkState(next, chunk->vars, chunk->written ? chunk->chunk_columns.get() : nullptr);
-    if (geometry_.chunk_schema().columns.empty()) next.chunk_columns.reset();
-    VarUpdate variables;
-    if (next.vars.Encode() != chunk->vars.Encode()) variables.replace = std::move(next.vars);
-    (void)ApplyFullChunkStateLocked(coord, chunk, std::move(next.payload), std::move(next.presence_bitmap),
-        std::move(variables), std::move(next.chunk_columns), true);
-    return {.ok = true, .version = ReportedVersion(chunk->version)};
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
+        const auto chunk = GetOrLoadRegularChunk(coord);
+        auto lock = LockStatementChunk(chunk->mutex);
+        // The conditional path syncs the WAL and publishes an intent naming it.
+        AwaitStatementChunkFilesLocked(lock, *chunk);
+        if (expected_version && ReportedVersion(chunk->version) != *expected_version)
+            return {.ok = false, .version = ReportedVersion(chunk->version)};
+        if (if_absent && ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
+            return {.ok = false, .version = ReportedVersion(chunk->version)};
+        ChunkState next{.version = chunk->version, .payload = chunk->payload,
+            .presence_bitmap = chunk->presence_bitmap, .vars = chunk->vars, .written = chunk->written,
+            .commit_time_ms = chunk->commit_time_ms, .chunk_columns = chunk->chunk_columns};
+        if (!chunk->written && geometry_.chunk_columns_require_initialization()) next.chunk_columns.reset();
+        transform(next);
+        PrepareTxnChunkState(next, chunk->vars, chunk->written ? chunk->chunk_columns.get() : nullptr);
+        if (geometry_.chunk_schema().columns.empty()) next.chunk_columns.reset();
+        VarUpdate variables;
+        if (next.vars.Encode() != chunk->vars.Encode()) variables.replace = std::move(next.vars);
+        (void)ApplyFullChunkStateLocked<Indexed>(coord, chunk, std::move(next.payload), std::move(next.presence_bitmap),
+            std::move(variables), std::move(next.chunk_columns), true);
+        return {.ok = true, .version = ReportedVersion(chunk->version)};
+    });
 }
 
 }  // namespace chunkdb

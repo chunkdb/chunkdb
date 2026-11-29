@@ -49,6 +49,7 @@
 #include "feed_protocol.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "table_options_text.hpp"
 #include "user_registry.hpp"
 #include "migrations.hpp"
@@ -579,7 +580,7 @@ struct FileUsage {
 // and a table directory removed before it is a dropped table; any other
 // error fails the statement. It stops when the statement is stopped.
 [[nodiscard]] FileUsage DirectoryUsage(
-    const std::filesystem::path& root, const std::string& table, const Geometry& geometry) {
+    const std::filesystem::path& root, const std::string& table, const Geometry& geometry, const StoreId& epoch) {
     namespace fs = std::filesystem;
     const auto gone = [](const std::error_code& error) { return error == std::errc::no_such_file_or_directory; };
     // Coordinate names are ASCII. Check the native spelling before narrowing
@@ -587,11 +588,19 @@ struct FileUsage {
     const auto ascii = [](const fs::path& name) {
         return std::ranges::all_of(name.native(), [](auto ch) { return static_cast<unsigned int>(ch) <= 0x7fU; });
     };
-    enum class Place { kRoot, kLarge, kArchive, kOther };
+    enum class Place { kRoot, kLarge, kArchive, kIndexRoot, kOwnedIndex, kOther };
     const auto child = [&](Place parent, const fs::path& path) {
-        if (parent != Place::kRoot) return parent == Place::kLarge ? Place::kOther : parent;
         const auto name = path.filename();
+        if (parent == Place::kIndexRoot) {
+            std::uint64_t id = 0U;
+            if (ascii(name) && TryParseUint64(name.string(), &id) && id > 0U && id <= kMaxTableIndexes &&
+                name == std::to_string(id) && OwnsTableIndexDirectory(root, epoch, static_cast<std::uint32_t>(id)))
+                return Place::kOwnedIndex;
+            return Place::kOther;
+        }
+        if (parent != Place::kRoot) return parent == Place::kLarge ? Place::kOther : parent;
         if (name == kFeedArchiveDirName) return Place::kArchive;
+        if (name == kIndexesDirectoryName) return Place::kIndexRoot;
         LargeChunkCoord coord;
         return ascii(name) && ParseLargeChunkName(name.string(), geometry.dims(), &coord) ? Place::kLarge : Place::kOther;
     };
@@ -599,7 +608,8 @@ struct FileUsage {
         ++usage.files;
         usage.bytes += size;
         if (place == Place::kArchive) usage.archive_bytes += size;
-        else if ((place == Place::kRoot || place == Place::kLarge) && file.filename() == kChunkIndexFileName)
+        else if (place == Place::kOwnedIndex ||
+            ((place == Place::kRoot || place == Place::kLarge) && file.filename() == kChunkIndexFileName))
             usage.index_bytes += size;
         else if (place == Place::kLarge) {
             const auto extension = file.extension();
@@ -2882,6 +2892,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (!HasServerRight(session, ServerRight::kMonitor)) RequireRight(session, stats.table, Right::kRead);
                     std::string reply;
                     std::filesystem::path dir;
+                    StoreId epoch{};
                     std::optional<Geometry> geometry;
                     Table::FeedCounts feeds;
                     // The directory is listed after the lease ends: an exclusive section
@@ -2891,6 +2902,7 @@ std::string CommandEngine::ExecuteStatement(
                         auto& store = lease.store();
                         feeds = session.table->CountFeeds(lease);
                         dir = store.data_dir();
+                        epoch = store.store_id();
                         geometry.emplace(store.geometry());
                         Protocol::AppendMapHeader(reply, 19U);
                         Protocol::AppendBulk(reply, "epoch");
@@ -2917,7 +2929,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (auto* hook = hook_.load(std::memory_order_acquire))
                         hook->Run(CommandEngineTestHook::Point::kBeforeTableStatsListing, stats.table);
-                    const auto files = DirectoryUsage(dir, stats.table, *geometry);
+                    const auto files = DirectoryUsage(dir, stats.table, *geometry, epoch);
                     Protocol::AppendBulk(reply, "files");
                     Protocol::AppendInteger(reply, files.files);
                     Protocol::AppendBulk(reply, "disk_bytes");

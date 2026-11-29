@@ -183,7 +183,7 @@ The server's cache byte limit uses this estimate at each load and checkpoint, wh
 `files` and `disk_bytes` count the regular files under the table's directory and their sizes, WAL, images, feed archive and index files included.
 Of `disk_bytes`, `image_bytes` and `wal_bytes` count live chunk images and WALs at their canonical coordinate paths.
 `archive_bytes` counts regular files under `.chunkdb.feed/`, including retained WALs, pinned base images, and base descriptors.
-`index_bytes` counts the coordinate inventory and shard logs.
+`index_bytes` counts the coordinate inventory, shard logs, and files in secondary index slots owned by the table.
 `slots` counts durable slots, lost ones included; `watches` counts open watches, slot watches included; `feed_bytes` counts the memory of the changes the live feed buffers for them.
 The counts come from memory, except `cache_bytes`, which visits the table's loaded chunks one at a time while the statement uses the table, and the file counts, which list the table's directory once: their cost grows with the number of loaded chunks and of files.
 Cancellation and statement timeouts interrupt a wait for a loaded chunk.

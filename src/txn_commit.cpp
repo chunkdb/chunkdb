@@ -430,6 +430,17 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     const std::vector<ChunkCoord>& read_set,
     std::vector<TxnChunkWrite> writes,
     const ReplicatedIdentity* replicated) {
+    return WithSecondaryIndexMutation([&]<bool Indexed>() {
+        return CommitTransactionAdmitted<Indexed>(snapshot, read_set, std::move(writes), replicated);
+    }, !writes.empty());
+}
+
+template <bool Indexed>
+std::uint64_t ChunkStore::CommitTransactionAdmitted(
+    TxnSnapshot& snapshot,
+    const std::vector<ChunkCoord>& read_set,
+    std::vector<TxnChunkWrite> writes,
+    const ReplicatedIdentity* replicated) {
     RequireOwnTxnSnapshot(snapshot);
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("store is read-only");
@@ -836,7 +847,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
         CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
-        flush_indexes = CommitWithSecondaryIndexes(version, [&](const auto& stage) {
+        flush_indexes = CommitWithSecondaryIndexes<Indexed>(version, [&](const auto& stage) {
             for (const auto& change : changes) {
                 const auto& state = change.write->state;
                 stage(change.target->coord, state.presence_bitmap, state.payload, state.vars);

@@ -566,9 +566,10 @@ Option 17 of `table.manifest` starts with an unsigned byte count from 1 to 16, t
 A definition contains `id:u32`, `column_id:u32`, a `name_length:u8` and that many ASCII name bytes.
 The id is in 1 through 16. Names match `[a-z_][a-z0-9_]*` and have at most 63 bytes. Both ids and names are unique within the table.
 The column id names a fixed-width block column with an index key at most 256 bytes.
-The option and table-local incompatibility bit `0x1000` appear together and are removed together when the last index is dropped. This bit is absent from root manifests and chunk-image and WAL headers.
-CREATE INDEX syncs `indexes/<id>/owner` before writing any index artifacts. The 28-byte record contains `CKXO`, the 16-byte epoch, the index id as a little-endian `u32`, and CRC32 over the first 24 bytes.
-DROP INDEX syncs removal of the definition before deleting the directory. Writer startup removes unlisted index directories with a valid owner for this table epoch and directory id.
+ENABLE FEATURE 'secondary_indexes' records incompatibility bit `0x1000` in the root manifest. The option and the same bit appear together in a table manifest and are removed there when its last index is dropped. Chunk-image and WAL headers omit the bit.
+The 28-byte ownership record contains `CKXO`, the 16-byte epoch, the index id as a little-endian `u32`, and CRC32 over the first 24 bytes. The writer syncs it in a private directory before atomically publishing the numeric index slot.
+DROP INDEX syncs removal of the definition before renaming the owned slot to a private directory. It syncs the parent before erasing the owner. Private directories use `.chunkdb-index-<epoch hex>-<id>-creating` and `.chunkdb-index-<epoch hex>-<id>-removing`. Writer startup resumes creation for defined indexes and retires unlisted slots with matching ownership.
+An oversized mutation can create `spill-<generation>-<sequence>` files and an unlisted `run-<generation>` in the owned directory. The spill files are private sort input. Only the runs listed in the index manifest are loaded on restart. Writer recovery removes the spill files and unlisted runs, retaining the run generation floor.
 
 The [secondary index component](design/INDEXES.md) uses the recovered chunk coordinates and stored revisions to refresh stale chunk entries, and rebuilds from recovered images and WAL when its files cannot be trusted.
 Integers are little-endian; coordinates are the table's active axes as two's-complement u64 values.
@@ -584,7 +585,7 @@ Integers are little-endian; coordinates are the table's active axes as two's-com
 | footer | chunk table, entry blocks and block index offsets `u64`, entry count `u64`, block count `u32`, `CKXE`, CRC32 of the 40 bytes before it |
 
 A manifest larger than 448 bytes or whose epoch, dims, index id, column id or prefix differ from the table's, an index still building, or a listed run whose size, SHA-256, header, footer or chunk table does not check is rebuilt; the recorded schema version does not decide this.
-The verifier checks each run’s block checksums, block index and order. It requires persisted coverage at or above each checkpoint image’s revision before reconciling WAL revisions and comparing current entries against chunk state.
+The verifier checks each run’s block checksums, block index and order. It requires persisted coverage at or above the revision of each checkpoint image and each retained deletion boundary. It compares ordered entry digests at matching recovered revisions and validates WAL-only state by replay.
 A run is written under a temporary name, synced, renamed and its directory synced before the manifest that lists it replaces the previous one the same way.
 On writer open, the manifest records any higher generation found in an unlisted run before that run is removed.
 A read-only table open loads the definitions without changing index files. The verifier opens validated runs read-only and reconciles stale revisions in memory.

@@ -57,7 +57,7 @@ inline constexpr std::array<FeatureDefinition, 10> kFeatureRegistry{{
     {"commit_groups", kFeatureCommitGroups, true, "directory commit decisions and grouped table artifacts"},
     {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
     {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
-    {"secondary_indexes", kFeatureSecondaryIndexes, true, "table index definitions and derived runs"},
+    {"secondary_indexes", kFeatureSecondaryIndexes, false, "admission of table index definitions and derived runs"},
 }};
 inline constexpr FeatureFlags kKnownFeatures{.incompat = kFeatureFeedSlots | kFeatureMigrations |
     kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel | kFeatureCommitGroups |
@@ -67,7 +67,7 @@ inline constexpr FeatureFlags kDirectoryBaselineFeatures{
 [[nodiscard]] constexpr FeatureFlags RegisteredTableFeatures() noexcept {
     FeatureFlags flags;
     for (const auto& feature : kFeatureRegistry) {
-        if (feature.table_scoped && feature.incompat != kFeatureSecondaryIndexes) flags.incompat |= feature.incompat;
+        if (feature.table_scoped) flags.incompat |= feature.incompat;
     }
     return flags;
 }
