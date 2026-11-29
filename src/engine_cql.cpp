@@ -2301,7 +2301,8 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     Protocol::AppendArrayHeader(reply, get.points.size());
                     if (reply.size() > budget) return too_large();
-                    if (reserve_reply) (*reserve_reply)(BlockBatchReplyCaptureBound(layout, columns, get.points.size(), budget));
+                    const auto decoded_bytes = reserve_reply ? BlockReplyCaptureBound(layout, {}) : 0U;
+                    if (reserve_reply) (*reserve_reply)(BlockBatchReplyCaptureBound(decoded_bytes, reply.capacity()));
                     std::vector<ChunkCoord> covered;
                     if (txn != nullptr && !txn->read_only) covered.reserve(get.points.size());
                     std::string prefix;
@@ -2346,12 +2347,19 @@ std::string CommandEngine::ExecuteStatement(
                                 remaining -= bytes;
                             }
                         }
+                        const auto wanted = budget - remaining;
+                        if (wanted > reply.capacity()) {
+                            const auto doubled = reply.capacity() > budget / 2U ? budget : reply.capacity() * 2U;
+                            const auto capacity = std::max(wanted, doubled);
+                            if (reserve_reply) (*reserve_reply)(BlockBatchReplyCaptureBound(decoded_bytes, capacity));
+                            reply.reserve(capacity);
+                        }
                         reply += prefix;
                         if (read.values)
                             for (const auto index : columns) AppendValue(reply, layout.schema().columns[index], (*read.values)[index]);
                     }
                     CheckStatementCancellation();
-                    if (txn != nullptr) TxnRead(*txn, covered);
+                    if (txn != nullptr) TxnRead(*txn, covered, /*decide=*/true);
                     return reply;
                 },
                 [&](const cql::SetBlock& set) {
@@ -2526,7 +2534,7 @@ std::string CommandEngine::ExecuteStatement(
                                         : LiteralValue(column, assignment.value)});
                             }
                         }
-                        return change([&](ChunkState& state) {
+                        const auto edit_blocks = [&](ChunkState& state) {
                             for (std::size_t i = 0U; i < set.blocks.size(); ++i) {
                                 CheckStatementCancellation();
                                 const auto& [x, y, z] = set.blocks[i].point;
@@ -2538,7 +2546,11 @@ std::string CommandEngine::ExecuteStatement(
                                     else store.SetBlockInState(state, x, y, values[i]);
                                 }
                             }
-                        });
+                        };
+                        if (session.transaction == nullptr)
+                            return VersionReply(store.EditChunkBlocks(coord, set.if_version, set.if_absent, edit_blocks));
+                        StageTxnChunkBatch(*session.transaction, store, coord, edit_blocks, std::move(message));
+                        return NullReply();
                     }
                     // Metadata statements have no state parameter. Handle them
                     // before inspecting the form's one-based parameter index.
@@ -3676,7 +3688,7 @@ Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string&
     return lease;
 }
 
-void CommandEngine::TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const {
+void CommandEngine::TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords, bool decide) const {
     // COMMIT of a READ ONLY transaction checks no chunk: no read set, no
     // read limit.
     if (txn.read_only) return;
@@ -3692,6 +3704,7 @@ void CommandEngine::TxnRead(SessionTransaction& txn, std::span<const ChunkCoord>
         if (additions.size() >= limit - txn.read_set.size()) too_many();
         additions.insert(coord);
     }
+    if (decide && !additions.empty()) EnterStatementDecision();
     txn.read_set.merge(additions);
 }
 
@@ -3741,6 +3754,67 @@ void CommandEngine::RequireTxnRoom(
     }
 }
 
+void CommandEngine::ReserveTxnGrowth(const SessionTransaction& txn, std::size_t growth) {
+    const auto charge = [&] {
+        if (txn_budget_.bytes.fetch_add(growth) + growth <= config_.txn_total_bytes) return true;
+        txn_budget_.bytes.fetch_sub(growth);
+        return false;
+    };
+    if (charge()) return;
+    // An expired transaction can release its bytes before its next statement.
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(CommandEngineTestHook::Point::kBeforeTxnBudgetReclaim, txn.table);
+    EndExpiredTransactions();
+    if (!charge()) throw TxnTotalBytesError(config_.txn_total_bytes);
+}
+
+void CommandEngine::StageTxnChunkBatch(SessionTransaction& txn, ChunkStore& store, const ChunkCoord& coord,
+    const std::function<void(ChunkState&)>& edit, std::optional<FeedMessage> message) {
+    const auto& geometry = store.geometry();
+    RequireTxnRoom(txn, coord, geometry.ChunkPayloadBytes() + ChunkPresenceBitmapBytes(geometry));
+    const auto own = txn.writes.find(coord);
+    const bool created = own == txn.writes.end();
+    const auto before = created ? 0U : StateBytes(own->second);
+    auto next = created ? store.ReadChunkStateAt(*txn.snapshot, coord) : own->second;
+    const auto current_vars = next.vars;
+    if (!next.written && geometry.chunk_columns_require_initialization()) next.chunk_columns.reset();
+    const auto current_metadata = next.chunk_columns;
+    // Each SET validates its block checks; COMMIT checks again with the final time.
+    edit(next);
+    store.PrepareTxnChunkState(next, current_vars, current_metadata.get());
+    next.written = true;
+    const auto after = StateBytes(next);
+    const auto total = txn.bytes - before + after;
+    if (total > config_.txn_max_bytes) throw TxnMaxBytesError(total, config_.txn_max_bytes);
+
+    // Allocate the map node and reserve any extra bytes while cancellation
+    // can still win. Publishing the staged write and message only moves ownership.
+    static_assert(std::is_nothrow_move_assignable_v<ChunkState>);
+    static_assert(std::is_nothrow_move_assignable_v<std::optional<FeedMessage>>);
+    decltype(txn.writes)::node_type pending;
+    if (created) {
+        decltype(txn.writes) staging;
+        staging.emplace(coord, std::move(next));
+        pending = staging.extract(staging.begin());
+    }
+    struct PendingCharge {
+        std::atomic<std::size_t>& budget;
+        std::size_t bytes = 0U;
+        ~PendingCharge() { if (bytes != 0U) budget.fetch_sub(bytes); }
+    } charge{txn_budget_.bytes};
+    if (after > before) {
+        ReserveTxnGrowth(txn, after - before);
+        charge.bytes = after - before;
+    }
+    EnterStatementDecision();
+    if (created) txn.writes.insert(std::move(pending));
+    else own->second = std::move(next);
+    if (message) txn.message = std::move(message);
+    charge.bytes = 0U;
+    if (after < before) txn_budget_.bytes.fetch_sub(before - after);
+    txn.bytes = total;
+}
+
 void CommandEngine::TxnWrite(
     SessionTransaction& txn,
     ChunkStore& store,
@@ -3780,24 +3854,7 @@ void CommandEngine::TxnWrite(
             throw TxnMaxBytesError(txn.bytes - before + after, config_.txn_max_bytes);
         }
         if (after > before) {
-            const std::size_t grown = after - before;
-            const auto charge = [&] {
-                if (txn_budget_.bytes.fetch_add(grown) + grown <= config_.txn_total_bytes) {
-                    return true;
-                }
-                txn_budget_.bytes.fetch_sub(grown);
-                return false;
-            };
-            // Transactions past their duration hold their bytes until their
-            // session's next statement; ending them may make room.
-            if (!charge()) {
-                if (auto* hook = hook_.load(std::memory_order_acquire))
-                    hook->Run(CommandEngineTestHook::Point::kBeforeTxnBudgetReclaim, txn.table);
-                EndExpiredTransactions();
-                if (!charge()) {
-                    throw TxnTotalBytesError(config_.txn_total_bytes);
-                }
-            }
+            ReserveTxnGrowth(txn, after - before);
         } else {
             txn_budget_.bytes.fetch_sub(before - after);
         }

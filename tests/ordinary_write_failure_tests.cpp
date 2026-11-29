@@ -9,6 +9,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "checkpoint.hpp"
 #include "txn_test_utils.hpp"
 #include "typed_chunk_form.hpp"
 #include "wal_replay.hpp"
@@ -24,11 +25,11 @@ struct Fixture {
     std::shared_ptr<TableCatalog> catalog;
     std::unique_ptr<CommandEngine> engine;
     SessionState session;
-    explicit Fixture(DurabilityMode mode) {
+    explicit Fixture(DurabilityMode mode, std::size_t checkpoint_updates = 1000000U) {
         config.data_dir = directory.path();
         config.background_maintenance = false;
         config.default_options.durability_mode = mode;
-        config.default_options.checkpoint_update_interval = 1000000U;
+        config.default_options.checkpoint_update_interval = checkpoint_updates;
         config.default_options.checkpoint_wal_bytes = 1000000U;
         config.default_options.wal_group_commit_updates = 1U;
         Open();
@@ -62,7 +63,8 @@ struct Fixture {
     std::string Apply(Write kind) {
         if (kind == Write::kSetBlock) return Run("SET BLOCK 0 0 IN t n=3");
         if (kind == Write::kDeleteBlock) return Run("DELETE BLOCK 0 0 FROM t");
-        if (kind == Write::kBlockBatch) return Run("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=3), (DELETE 1 1)");
+        if (kind == Write::kBlockBatch) return Run("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=3), (DELETE 1 1) IF VERSION " +
+            std::to_string(State().version));
         auto next = State();
         {
             auto lease = catalog->Require("t")->Acquire();
@@ -131,9 +133,30 @@ void BatchUsesOneFrame(DurabilityMode mode) {
     assert(fixture.Run("GET BLOCKS (0 1), (1 0) FROM t WITH VERSION") ==
         "*2\r\n*2\r\n" + reply + "*1\r\n:3\r\n*2\r\n" + reply + "*1\r\n:4\r\n");
 }
+
+void UnconditionalBatchKeepsRelaxedCheckpoints() {
+    Fixture fixture(DurabilityMode::kRelaxed, 2U);
+    const auto table = fixture.catalog->Require("t");
+    const auto image = ChunkDataPath(fixture.directory.path() / "tables" / "t", table->geometry(), {2, 0});
+    // An update threshold of two triggers the checkpoint on the third write.
+    assert(fixture.Run("SET BLOCK 4 0 IN t n=1").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 4 0 IN t n=2").starts_with(":"));
+    assert(!std::filesystem::exists(image));
+    assert(fixture.Run("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=3), (SET 1 0 n=4)").starts_with(":"));
+    bool synced = false;
+    {
+        struct Reset { ~Reset() { SetDirectorySyncObserverForTests({}); } } reset;
+        SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (path == image.parent_path()) synced = true;
+        });
+        assert(fixture.Run("SET BLOCK 4 0 IN t n=3").starts_with(":"));
+    }
+    assert(std::filesystem::exists(image) && !synced);
+}
 }
 
 int main() {
+    UnconditionalBatchKeepsRelaxedCheckpoints();
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) {
         for (const auto kind : {Write::kSetBlock, Write::kDeleteBlock, Write::kSetChunk})
             RefusedWrite(kind, mode, true, "CHUNKDB_FAILPOINT_VERSION_RESERVE_FAIL_ONCE");

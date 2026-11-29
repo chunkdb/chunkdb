@@ -1021,6 +1021,10 @@ class ChunkStore {
     [[nodiscard]] ChunkMutationResult TransformChunkState(
         const ChunkCoord& chunk_coord, std::optional<std::uint64_t> expected_version,
         bool if_absent, const std::function<void(ChunkState&)>& transform);
+    // Edit an isolated chunk as above, using the ordinary WAL path without IF.
+    [[nodiscard]] ChunkMutationResult EditChunkBlocks(
+        const ChunkCoord& chunk_coord, std::optional<std::uint64_t> expected_version,
+        bool if_absent, const std::function<void(ChunkState&)>& edit);
 
     // Returns the conditional-write version, or zero for a chunk without a
     // producing commit. ScanChunkIdentities exposes stored revisions.
@@ -2017,6 +2021,9 @@ class ChunkStore {
     void PoisonDurability(std::string reason) noexcept;
     void ThrowIfDurabilityPoisoned() const;
 
+    [[nodiscard]] ChunkMutationResult TransformChunkStateImpl(
+        const ChunkCoord& coord, std::optional<std::uint64_t> expected_version, bool if_absent,
+        const std::function<void(ChunkState&)>& transform, bool conditional);
     // The conditional write path (IF VERSION, IF ABSENT, CAS and chunk
     // transformations): a durable rollback boundary before the change and a
     // durable commit decision; in relaxed mode the frame may stay batched, so

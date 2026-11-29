@@ -7,12 +7,14 @@ The connection model itself (ownership, admission, cancellation, deadlines) is i
 
 Rectangular reads already use GET AREA or GET BLOCKS with TO, and AGGREGATE reduces the selection on the server.
 GET BLOCKS with a point list reads arbitrary points using one table lease and resolves the projection once.
-It decodes one point at a time with the existing point-read paths and retains a bounded encoded reply.
+It decodes one point at a time with the existing point-read paths and reserves more output credit as the measured reply grows.
 The store still takes its ordinary read lock for each point. A shared snapshot requires a transaction.
 
-SET CHUNK BLOCKS edits a private copy of one chunk under that chunk's exclusive lock.
-It reuses the checked state transformation and rollback decision of SET CHUNK META.
-The WAL frame contains full fixed payload and presence spans, so a sparse edit list avoids a chunk-form round trip at the cost of copying and logging the chunk's fixed state and establishing the conditional rollback boundary.
+Outside a transaction, SET CHUNK BLOCKS edits a private copy under the chunk's exclusive lock.
+An unconditional batch uses the ordinary single-frame write path. A conditional batch also establishes a rollback boundary and logs the full fixed payload and presence spans.
+The edit list avoids a chunk-form round trip while retaining the cost of copying the chunk's state.
+Inside a transaction, the fixed-state size is checked before loading the chunk and the resulting staged state is checked before publication.
+Point-list read-set additions, staged edits, and a staged message become visible to the transaction at the statement decision.
 The plain point paths gain no storage locks, allocations, system calls or clock reads.
 
 The server integration test counts four sequential point statements and their actual RESP3 reply bytes against each batch form.

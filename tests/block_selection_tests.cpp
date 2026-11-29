@@ -192,14 +192,19 @@ void TestBlockPoints() {
     Error(f.Run("GET BLOCKS (-1 0) FROM p"), "INVALID_ARGUMENT", "coordinate dimensions differ");
     Error(f.Run(points + " COLUMNS missing"), "INVALID_ARGUMENT", "no column missing");
 
+    const auto rows = [](int value) {
+        const auto named = "*2\r\n:" + std::to_string(value) + "\r\n$5\r\neight\r\n";
+        return "*5\r\n" + named + "*2\r\n:5\r\n_\r\n_\r\n" + named + "_\r\n";
+    };
+    assert(f.Run(points) == rows(8));
     f.Ok("BEGIN READ ONLY");
-    const auto before = f.Run(points);
+    assert(f.Run(points) == rows(8));
     SessionState writer;
     assert(f.engine->Execute(writer, "HELLO 3\r\n").starts_with("%"));
     assert(f.engine->Execute(writer, "SET BLOCK -1 0 0 IN p n = 9\r\n").starts_with(":"));
-    assert(f.Run(points) == before);
+    assert(f.Run(points) == rows(8));
     f.Ok("COMMIT");
-    assert(f.Run(points) != before);
+    assert(f.Run(points) == rows(9));
 }
 
 void TestBlockPointLimits() {
@@ -215,6 +220,32 @@ void TestBlockPointLimits() {
     assert(f.Run("GET BLOCKS (4 0), (4 0) FROM p") == "*2\r\n_\r\n_\r\n");
     Error(f.Run("GET BLOCKS (0 0) FROM p"), "INVALID_ARGUMENT", "transaction reads at most 1");
     f.Ok("ROLLBACK");
+}
+
+StatementControl::Clock::time_point batch_now;
+
+void TestStoppedBlockPointsDoNotCountAsReads() {
+    Fixture f(QueryLimits{.txn_max_read_chunks = 1U});
+    f.Ok("CREATE TABLE p (n u8) CHUNK 2 x 2");
+    for (const bool timeout : {false, true}) {
+        f.Ok("BEGIN");
+        batch_now = {};
+        StatementControl control(batch_now, timeout ? 1U : 0U, []() noexcept { return batch_now; });
+        assert(control.Start());
+        {
+            const ScopedStatementControl active(&control);
+            bool decided = false;
+            const ScopedDecisionHook stop([&] {
+                if (timeout) batch_now += std::chrono::milliseconds(1);
+                else assert(control.RequestStop(StatementStopReason::kCancelled));
+            }, decided);
+            Error(f.Run("GET BLOCKS (0 0) FROM p"), timeout ? "TIMEOUT" : "CANCELLED", "applied=false");
+            assert(!decided);
+        }
+        assert(control.Complete() == (timeout ? StatementStopReason::kTimeout : StatementStopReason::kCancelled));
+        assert(f.Run("GET BLOCKS (2 0) FROM p") == "*1\r\n_\r\n");
+        f.Ok("ROLLBACK");
+    }
 }
 
 void TestAggregateBlocks() {
@@ -381,6 +412,7 @@ int main() {
     TestGetBlocks();
     TestBlockPoints();
     TestBlockPointLimits();
+    TestStoppedBlockPointsDoNotCountAsReads();
     TestAggregateBlocks();
     TestScanSelections();
     TestScanBlockData();

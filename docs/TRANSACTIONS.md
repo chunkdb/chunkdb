@@ -61,6 +61,8 @@ A long scan beside heavy writes therefore costs memory up to `--txn-history-byte
 Exceeding a chunk-count, area or point-list response, or write-memory limit rejects the statement and leaves the transaction open without adding its reads or writes.
 SET CHUNK with a binary form is checked against the written-chunk and write-memory limits before the form is decoded, by the smallest size the chunk state it writes can take.
 A form over a limit receives INVALID_ARGUMENT for that limit, even when it is also malformed.
+For SET CHUNK BLOCKS, the server checks the fixed payload and presence size before loading the chunk, then checks the size of the complete staged state.
+A point-list read adds its read set and a block edit batch stages its write and message only after cancellation and the statement deadline have been checked at publication.
 History pressure ends the oldest transactions with CONFLICT; past `--txn-history-total-bytes`, those of the table whose write needs room.
 A table change or expired duration also ends the transaction's work.
 Past its duration, a transaction that has run a table statement ends with the next statement the connection runs, PING and DESCRIBE included, or earlier when another transaction needs its share of `--txn-total-bytes`.

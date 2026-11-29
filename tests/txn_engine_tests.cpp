@@ -18,6 +18,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "txn_test_utils.hpp"
 #include "../src/sectioned_chunk_form.hpp"
+#include "../src/statement_control.hpp"
 
 namespace {
 
@@ -535,6 +536,54 @@ void TestByteAndChunkLimits() {
     std::puts("txn engine TSan limit cases passed");
 }
 
+void TestBlockBatchPreflightsChunkBytes() {
+    Fixture f(chunkdb::EngineConfig{.txn_max_bytes = 1048576U});
+    ExpectReply(f.Run(f.a, "CREATE TABLE wide (n u64) CHUNK 1024 x 1024"), "+OK\r\n");
+    const auto loaded = [&] {
+        const auto lease = f.catalog->Require("wide")->Acquire();
+        return lease->store().ApproxLoadedChunkCount();
+    };
+    assert(loaded() == 0U);
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectError(f.Run(f.a, "SET CHUNK 0 0 IN wide BLOCKS (SET 0 0 n=1)"), "INVALID_ARGUMENT --txn-max-bytes");
+    assert(loaded() == 0U && f.a.transaction->writes.empty() && f.a.transaction->bytes == 0U);
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+}
+
+void TestBlockBatchDecidesAfterValidation() {
+    using namespace chunkdb;
+    Fixture f(EngineConfig{.txn_total_bytes = 50U});
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    {
+        StatementControl control(StatementControl::Clock::now(), 0U);
+        assert(control.Start());
+        const ScopedStatementControl active(&control);
+        ExpectError(f.Run(f.a, "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=1), (SET 1 0 n=2,n=3)"), "INVALID_ARGUMENT given twice");
+        // The valid first edit was applied to a working copy. The error in
+        // the second edit occurred while the statement was still cancellable.
+        assert(control.phase() == StatementControl::Phase::kRunning && f.a.transaction->writes.empty());
+        assert(!control.Complete());
+    }
+    {
+        StatementControl control(StatementControl::Clock::now(), 0U);
+        assert(control.Start());
+        const ScopedStatementControl active(&control);
+        bool decided = false;
+        const ScopedDecisionHook stop([&] {
+            assert(f.a.transaction->writes.empty() && !f.a.transaction->message);
+            assert(control.RequestStop(StatementStopReason::kCancelled));
+        }, decided);
+        ExpectError(f.Run(f.a, "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=1), (SET 1 0 n=2) PUBLISH 'audit' 'staged'"),
+            "CANCELLED applied=false");
+        assert(!decided && control.Complete() == StatementStopReason::kCancelled);
+    }
+    assert(f.a.transaction->writes.empty() && f.a.transaction->bytes == 0U && !f.a.transaction->message);
+    ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=3)"), "_\r\n");
+    ExpectReply(f.Run(f.b, "ROLLBACK"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+}
+
 // ALTER TABLE or DROP TABLE during a transaction ends it with CONFLICT.
 void TestTableChanged() {
     Fixture f;
@@ -568,6 +617,8 @@ int main() {
     TestExpiredDimensionalTransactionReleasesBudget();
     TestExpiredTransactionEndsDuringSessionClose();
     TestByteAndChunkLimits();
+    TestBlockBatchPreflightsChunkBytes();
+    TestBlockBatchDecidesAfterValidation();
     TestTableChanged();
     std::puts("txn engine tests passed");
     return 0;

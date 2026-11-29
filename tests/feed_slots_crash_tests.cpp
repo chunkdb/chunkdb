@@ -28,6 +28,7 @@
 #include <unistd.h>
 #endif
 
+#include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_slots.hpp"
@@ -263,6 +264,31 @@ int CrashPublishingTransaction(const std::filesystem::path& path, DurabilityMode
     return 3;
 }
 
+CatalogConfig BlockBatchCrashConfig(const std::filesystem::path& path, DurabilityMode mode) {
+    auto config = CrashConfig(path, mode);
+    // Put the whole frame on disk even in relaxed mode before the decision hook.
+    config.default_options.wal_group_commit_updates = 1U;
+    return config;
+}
+
+int CrashPublishingBlockBatch(const std::filesystem::path& path, DurabilityMode mode, const char* point) {
+    auto catalog = std::make_shared<TableCatalog>(BlockBatchCrashConfig(path, mode));
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    std::uint64_t version = 0U;
+    {
+        const auto lease = catalog->Require("edits")->Acquire();
+        version = lease->store().GetChunkVersion(0, 0);
+    }
+    txn_test::ScopedEnv armed(point, "1");
+    const auto reply = engine.Execute(session, "SET CHUNK 0 0 IN edits BLOCKS "
+        "(SET 0 0 n=11, note='new'), (DELETE 1 0) IF VERSION " + std::to_string(version) +
+        " PUBLISH 'orders.paid' x'00ff'\r\n");
+    std::fprintf(stderr, "batch returned before %s: %s", point, reply.c_str());
+    return 3;
+}
+
 using Row = std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>;
 
 void Value(const std::optional<std::vector<ColumnValue>>& actual, std::optional<std::uint32_t> value) {
@@ -416,6 +442,74 @@ void TransactionMessageFollowsCommitPoint(const std::string& executable) {
         assert(!reader.Next());
     }
 }
+
+void BlockBatchMessageFollowsCommitPoint(const std::string& executable) {
+    const auto expect_row = [](const std::optional<std::vector<ColumnValue>>& row,
+                              std::uint64_t n, std::string_view note) {
+        assert(row && row->size() == 2U);
+        assert(std::get<std::uint64_t>((*row)[0]) == n);
+        assert(std::get<std::string>((*row)[1]) == note);
+    };
+    for (const auto mode : kModes) for (const bool committed : {false, true}) {
+        const auto* point = committed ? "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_COMMIT_PUBLISH_ONCE" :
+            "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE";
+        test::ScopedTempDir directory("chunkdb-feed-block-batch-crash");
+        const auto config = BlockBatchCrashConfig(directory.path(), mode);
+        FeedPosition start;
+        {
+            auto catalog = std::make_shared<TableCatalog>(config);
+            CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+            SessionState session;
+            assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+            assert(engine.Execute(session,
+                "CREATE TABLE edits (n u8, note text(8) NULL) CHUNK 2 x 2\r\n") == "+OK\r\n");
+            assert(engine.Execute(session, "SET BLOCK 0 0 IN edits n=1, note='old'\r\n").starts_with(":"));
+            assert(engine.Execute(session, "SET BLOCK 1 0 IN edits n=2, note='delete'\r\n").starts_with(":"));
+            start = catalog->Require("edits")->CreateFeedSlot("consumer").position;
+        }
+        const auto exit_code = RunChild(executable,
+            {"--crash-block-batch", directory.path().string(), DurabilityModeName(mode), point});
+        if (exit_code != kCrashExit)
+            throw std::runtime_error("block batch crash child did not reach " + std::string(point) +
+                " mode=" + DurabilityModeName(mode) + " exit=" + std::to_string(exit_code));
+
+        TableCatalog catalog(config);
+        const auto table = catalog.Require("edits");
+        std::uint64_t revision = 0U, following_revision = 0U;
+        {
+            const auto lease = table->Acquire();
+            auto& store = lease->store();
+            expect_row(store.GetBlock(0, 0), committed ? 11U : 1U, committed ? "new" : "old");
+            const auto second = store.GetBlock(1, 0);
+            if (committed) assert(!second);
+            else expect_row(second, 2U, "delete");
+            revision = store.GetChunkVersion(0, 0);
+            // Flush a later commit so an escaped batch frame would be visible.
+            std::vector<ColumnAssignment> values(1U);
+            values.front().column = "n";
+            values.front().value.emplace<std::uint64_t>(33U);
+            store.SetBlock(2, 0, values);
+            following_revision = store.GetChunkVersion(1, 0);
+        }
+        FeedSlotTestAccess::Sync(*table);
+        auto reader = table->ReadFeedArchive(start);
+        if (committed) {
+            const auto entry = reader.Next();
+            assert(entry && entry->position.revision == revision && revision > start.revision);
+            assert(entry->blocks.size() == 2U && entry->messages.size() == 1U);
+            assert(entry->messages.front() == kTransactionMessage);
+            const auto& updated = entry->blocks[0];
+            const auto& deleted = entry->blocks[1];
+            assert(updated.x == 0 && deleted.x == 1 && !deleted.after);
+            expect_row(updated.before, 1U, "old");
+            expect_row(updated.after, 11U, "new");
+            expect_row(deleted.before, 2U, "delete");
+        }
+        const auto following = reader.Next();
+        assert(following && following->position.revision == following_revision && following->messages.empty());
+        assert(!reader.Next());
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -434,6 +528,8 @@ int main(int argc, char** argv) {
             return Crash(argv[2], ParseDurabilityMode(argv[3]), argv[4], std::string_view(argv[5]) == "empty");
         if (argc == 5 && std::string_view(argv[1]) == "--crash-publish")
             return CrashPublishingTransaction(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
+        if (argc == 5 && std::string_view(argv[1]) == "--crash-block-batch")
+            return CrashPublishingBlockBatch(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         assert(argc == 1);
         ChildDeadline(std::filesystem::absolute(argv[0]).string());
         ExitWhileBusyEnds(std::filesystem::absolute(argv[0]).string());
@@ -445,6 +541,7 @@ int main(int argc, char** argv) {
             }
         std::cout << count << " archive crash scenarios passed\n";
         TransactionMessageFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
+        BlockBatchMessageFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
     } catch (const std::exception& error) {
         std::cerr << "FAIL feed_slots_crash: " << error.what() << '\n';
         return 1;

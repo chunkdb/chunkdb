@@ -4334,6 +4334,25 @@ void TestBlockBatchRoundTrips() {
     assert(oversized.WaitForClose(std::chrono::seconds(2)));
 }
 
+void TestSmallBlockBatchUnderLargeReplyLimit() {
+    auto store_cfg = BaseStoreConfig();
+    store_cfg.query_limits.max_area_response_bytes = 536870912U;
+    ServerHarness harness("block-batch-reply-credit", store_cfg,
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient client("127.0.0.1", harness.port);
+    client.Hello();
+    client.SendLine("CREATE TABLE p (n u8, payload bytes(1048576) NULL) CHUNK 2 x 2");
+    assert(client.ReadLine() == "+OK\r\n");
+    std::string statement = "GET BLOCKS (0 0)";
+    std::string expected = "*1024\r\n";
+    for (std::size_t i = 0U; i < 1024U; ++i) {
+        expected += "_\r\n";
+        if (i != 0U) statement += ", (0 0)";
+    }
+    client.SendLine(statement + " FROM p");
+    assert(client.ReadReply() == expected && expected.size() == 3079U);
+}
+
 void TestExtremeChunkRangeKeepsConnectionUsable() {
     auto store_cfg = BaseStoreConfig();
     auto engine_cfg = chunkdb::EngineConfig{
@@ -9066,6 +9085,7 @@ int main(int argc, char** argv) {
         run("TestChunkPutIfLargestGeometry", TestChunkPutIfLargestGeometry);
         run("TestPipelinedCommandsSinglePacket", TestPipelinedCommandsSinglePacket);
         run("TestBlockBatchRoundTrips", TestBlockBatchRoundTrips);
+        run("TestSmallBlockBatchUnderLargeReplyLimit", TestSmallBlockBatchUnderLargeReplyLimit);
         run("TestExtremeChunkRangeKeepsConnectionUsable", TestExtremeChunkRangeKeepsConnectionUsable);
         run("TestQuitClosesConnection", TestQuitClosesConnection);
         run("TestMaxLineOverflowDisconnects", TestMaxLineOverflowDisconnects);

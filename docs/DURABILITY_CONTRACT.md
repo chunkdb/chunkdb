@@ -31,7 +31,7 @@ Ordinary writes to several chunks are not atomic together; use [Transactions](TR
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 
 Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk revision and one WAL frame for the complete edit list.
-It uses the same rollback boundary and decision as `SET CHUNK ... META`, including without an IF clause.
+Without IF it has the ordinary write guarantees in the table above. With IF it uses the same rollback boundary and decision as `SET CHUNK ... META`.
 The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
 In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
 

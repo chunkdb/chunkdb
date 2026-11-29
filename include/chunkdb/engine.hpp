@@ -553,11 +553,16 @@ class CommandEngine {
     // TableCatalog::RequireDiskRoom refuses the table.
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
     // Adds chunks to the transaction's read set, or throws past its limit
-    // leaving it as it was.
-    void TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const;
+    // leaving it as it was. Batched point reads arbitrate cancellation
+    // immediately before publishing new reads.
+    void TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords, bool decide = false) const;
     // Throws as TxnWrite would for a change that leaves the chunk's private
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const ChunkCoord& coord, std::size_t after);
+    void ReserveTxnGrowth(const SessionTransaction& txn, std::size_t growth);
+    // Validate a batch on a working copy before admitting its staged state and message.
+    void StageTxnChunkBatch(SessionTransaction& txn, ChunkStore& store, const ChunkCoord& coord,
+        const std::function<void(ChunkState&)>& edit, std::optional<FeedMessage> message);
     // Applies `change` to the transaction's private copy of the chunk, made
     // from the snapshot when it has none. The copy is unchanged when
     // `change` or a limit throws.

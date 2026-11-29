@@ -598,8 +598,9 @@ Before mutation, writers establish a durable baseline and publish the rollback i
 Atomic synced replacement with a committed intent commits the operation.
 Transactions and conditional chunk writes in synced modes sync the new WAL frames before that replacement.
 A relaxed conditional chunk write may still hold the new frame in the WAL batch.
-`SET CHUNK ... BLOCKS` uses this conditional intent path for a standalone write, even without IF.
-A changing block batch writes one existing-format WAL frame with the resulting payload and presence spans, plus a variable-value replacement record when those values change.
+`SET CHUNK ... BLOCKS` uses this conditional intent path with IF and the ordinary WAL path without IF.
+A changing block batch writes one existing-format WAL frame. The conditional frame contains the full payload and presence spans. An ordinary frame includes the spans that changed, or both on the first write.
+Either path includes a variable-value replacement record when those values change and the message TLV when the batch publishes one.
 Every changed transaction chunk uses the same revision and commit time.
 Recovery validates all transaction intents and each rollback member's complete retained prefix before changing any WAL.
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.

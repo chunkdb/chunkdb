@@ -130,6 +130,7 @@ A larger reply fails with `OUT_OF_RANGE reason=response_limit`. Send fewer point
 Outside a transaction, the server reads each point independently, even within the same chunk.
 Inside a transaction, the reads use its snapshot and see its private writes.
 In a read-write transaction, every distinct containing chunk counts once toward the transaction's read limit.
+A cancelled or timed-out read leaves the read set unchanged.
 For a rectangle, use [GET BLOCKS with TO](CHUNKS.md#syntax).
 To edit a list of blocks within one chunk, use [SET CHUNK BLOCKS](CHUNKS.md#edit-several-blocks-in-one-chunk).
 

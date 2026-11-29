@@ -91,24 +91,12 @@ std::size_t BlockReplyCaptureBound(const ChunkLayout& layout, std::span<const st
     AddCapture(bytes, encoded);
     return CaptureWithBuffers(bytes);
 }
-std::size_t BlockBatchReplyCaptureBound(const ChunkLayout& layout,
-    std::span<const std::size_t> columns, std::size_t count, std::size_t limit) {
-    // Keep a single decoded row and a growing encoded reply. Allow for the
-    // version, array headers and scalar or bulk framing before reading rows.
-    std::size_t row_bytes = std::min<std::size_t>(64U, limit);
-    for (const auto index : columns) {
-        const auto& type = layout.schema().columns.at(index).type;
-        const auto bulk = !IsFixedWidth(type.kind) ? static_cast<std::size_t>(type.size)
-            : type.kind == ColumnKind::kBits ? (static_cast<std::size_t>(type.size) + 7U) / 8U : 0U;
-        row_bytes += std::min<std::size_t>(64U, limit - row_bytes);
-        row_bytes += std::min(bulk, limit - row_bytes);
-    }
-    const auto header = std::min<std::size_t>(64U, limit);
-    const auto space = limit - header;
-    const auto encoded = header + (count != 0U && row_bytes > space / count ? space : row_bytes * count);
-    auto bytes = BlockReplyCaptureBound(layout, {});
-    AddCapture(bytes, CaptureWithBuffers(encoded));
-    return bytes;
+std::size_t BlockBatchReplyCaptureBound(std::size_t decoded_bytes, std::size_t wanted_capacity) {
+    // A grow holds the previous string and its new buffer, whose capacity can
+    // round up on reserve. The decoded-row allowance includes framing scratch.
+    if (wanted_capacity > (std::numeric_limits<std::size_t>::max() - decoded_bytes) / 3U)
+        throw ReplyAdmissionError("reply capture bound overflows");
+    return decoded_bytes + 3U * wanted_capacity;
 }
 void ReplyParts::AppendBulk(std::vector<std::uint8_t> body) {
     text_ += "$" + std::to_string(body.size()) + "\r\n";
