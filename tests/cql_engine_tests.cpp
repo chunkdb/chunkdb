@@ -17,7 +17,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -331,65 +330,38 @@ void TestHello() {
     assert(session.greeted);
     assert(Contains(hello, "$14\r\nmax_scan_limit\r\n:1024\r\n"));
     assert(Contains(hello, "$16\r\nserver_signature\r\n$"));
-    std::set<std::string_view> remaining_features{
+    // Frozen wire prefix followed by the unnumbered capabilities in name order.
+    constexpr std::string_view kWireFeatures[]{
+        "protocol_foundation",
+        "ordered_versions",
+        "read_metadata",
+        "feed_progress",
+        "slot_filters",
+        "slot_takeover",
+        "lineage",
+        "connection_controls",
+        "statement_timeout",
+        "channel_binding",
         "area_paging",
         "area_scale",
-        "block_selection",
-        "channel_binding",
-        "connection_controls",
-        "feed_progress",
-        "lineage",
-        "messages",
-        "ordered_versions",
-        "protocol_foundation",
-        "read_metadata",
         "read_only_transactions",
-        "replication_apply",
-        "replication_watch",
         "returning",
-        "scan_area",
-        "slot_areas",
-        "slot_filters",
-        "slot_partitions",
-        "slot_takeover",
-        "statement_timeout",
-        "watch_area_replace",
         "watch_catalog",
+        "slot_areas",
+        "scan_area",
+        "watch_area_replace",
+        "block_selection",
+        "replication_apply",
+        "messages",
+        "slot_partitions",
+        "replication_watch",
         "watch_channel",
         "slot_members",
         "block_batches",
         "secondary_indexes",
+        "block_value_lookup",
         "failover",
         "write_tags",
-    };
-    constexpr std::string_view kWirePrefix[]{
-        "protocol_foundation",
-        "ordered_versions",
-        "read_metadata",
-        "feed_progress",
-        "slot_filters",
-        "slot_takeover",
-        "lineage",
-        "connection_controls",
-        "statement_timeout",
-        "channel_binding",
-        "area_paging",
-        "area_scale",
-        "read_only_transactions",
-        "returning",
-        "watch_catalog",
-        "slot_areas",
-        "scan_area",
-        "watch_area_replace",
-        "block_selection",
-        "replication_apply",
-        "messages",
-        "slot_partitions",
-        "replication_watch",
-        "watch_channel",
-        "slot_members",
-        "block_batches",
-        "secondary_indexes",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
     const auto features_at = hello.find(kFeaturesKey);
@@ -403,20 +375,13 @@ void TestHello() {
         return line;
     };
     const auto feature_header = take_line();
-    assert(feature_header == "*" + std::to_string(remaining_features.size()));
-    std::size_t wire_position = 0;
-    while (!remaining_features.empty()) {
+    assert(feature_header == "*" + std::to_string(std::size(kWireFeatures)));
+    for (const auto expected : kWireFeatures) {
         const auto bulk_header = take_line();
         const auto name = take_line();
         assert(bulk_header == "$" + std::to_string(name.size()));
-        const auto erased = remaining_features.erase(name);
-        assert(erased == 1U);
-        if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
-        else if (wire_position == std::size(kWirePrefix)) assert(name == "failover");
-        else if (wire_position == std::size(kWirePrefix) + 1U) assert(name == "write_tags");
-        ++wire_position;
+        assert(name == expected);
     }
-    assert(wire_position == std::size(kWirePrefix) + 2U);
     assert(feature_bytes.starts_with("$7\r\noptions\r\n"));
     assert(hello.ends_with("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nprimary\r\n$9\r\nread_only\r\n#f\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));

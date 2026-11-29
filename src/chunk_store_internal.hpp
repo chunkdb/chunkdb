@@ -359,6 +359,25 @@ bool ApplyRetainedEmptyBase(const Geometry& geometry, const ChunkIndexRecord& bo
     const FeatureFlags& store_features);
 // Validates the measured file and complete directory from the same open file
 // before allocating any section body.
+// Value lookups reserve their working state at admission and use this scope
+// for transient storage buffers whose size is known only after reading a
+// header. Ordinary reads have no active capture.
+class ScopedChunkReadCapture {
+  public:
+    explicit ScopedChunkReadCapture(const std::function<void(std::size_t)>* reserve) noexcept
+        : previous_(current_) { current_ = reserve; }
+    ~ScopedChunkReadCapture() { current_ = previous_; }
+    ScopedChunkReadCapture(const ScopedChunkReadCapture&) = delete;
+    ScopedChunkReadCapture& operator=(const ScopedChunkReadCapture&) = delete;
+    static void Grow(std::size_t bytes) {
+        if (current_ != nullptr) (*current_)(bytes);
+    }
+    [[nodiscard]] static bool Active() noexcept { return current_ != nullptr; }
+  private:
+    inline static thread_local const std::function<void(std::size_t)>* current_ = nullptr;
+    const std::function<void(std::size_t)>* previous_;
+};
+
 [[nodiscard]] std::vector<std::uint8_t> LoadChunkImageFile(
     const std::filesystem::path& path, const Geometry& geometry, ChunkCoord coord,
     const StoreId& store_id, FeatureFlags store_features);
@@ -371,6 +390,11 @@ bool ApplyRetainedEmptyBase(const Geometry& geometry, const ChunkIndexRecord& bo
     const ChunkVars& vars,
     std::size_t block_index,
     std::vector<std::uint8_t>* scratch = nullptr);
+
+// Like DecodeBlockColumns, but decode the specified columns and leave NULL
+// in all other schema slots.
+[[nodiscard]] std::vector<ColumnValue> DecodeBlockSlots(const ChunkLayout& layout, std::span<const std::uint8_t> payload,
+    const ChunkVars& vars, std::size_t block_index, std::span<const std::size_t> slots);
 
 // Read-only stores cannot persist the deterministic clock and use an opaque
 // process-local random token instead. Read-write stores use NextChunkVersion.

@@ -31,3 +31,4 @@ The HELLO reply advertises the following capabilities.
 - `watch_catalog`
 - `watch_channel`
 - `write_tags`
+- `block_value_lookup`

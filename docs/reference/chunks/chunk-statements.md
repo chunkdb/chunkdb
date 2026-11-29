@@ -8,7 +8,7 @@ SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF 
 SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
 SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
-    [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition]
+    [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition] [ALLOW SCAN]
 SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
     [COLUMNS column, ...]
 COMPACT TOMBSTONES table BEFORE revision
@@ -45,6 +45,8 @@ edit:
 - SCAN CHUNKS accepts BLOCKS among its trailing options, with no AREA selector. Its COLUMNS can be parenthesized.
 - `SINCE`: include current identities with producing revisions greater than this value, including retained deletions.
 - `WHERE`: keep only blocks for which a [condition](../../cql/conditions.md#conditions) is true; see [Filter a scan](examples.md#filter-a-scan).
+- `ALLOW SCAN`: only for GET BLOCKS with TO and WHERE. The server scans rectangular selectors covering at most 16 chunks. Sessions using `HELLO 3 WITH block_value_lookup=true` need a [qualifying index](../blocks/block-value-lookups.md) or ALLOW SCAN for larger selectors. Existing sessions use coordinate scans for their previous syntax. LIMIT bounds the requested cells on a page.
+- A rectangular index plan seeks equality and IN within the requested page’s coordinate bounds. It can examine up to 16,384 positions, admit up to 4,096 candidates and read up to 64 candidate chunks. ALLOW SCAN permits coordinate fallback when a bound is reached or an index is unavailable. Indexed and scanned pages both return chunk forms in coordinate order.
 - With WHERE or BLOCKS, each form holds only the matching blocks, and GET and scans without SINCE omit chunks with no matching blocks.
 - `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
 - `PUBLISH` publishes a message in the write's commit as for [blocks](../blocks/publish.md#publish). For example, use `$2` for the message when `$1` is the chunk form. Frames bind by parameter number.

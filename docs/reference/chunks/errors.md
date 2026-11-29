@@ -18,5 +18,7 @@
 | SCHEMA_MISMATCH | Your chunk uses another schema version. | Read DESCRIBE and encode again. |
 | SYNTAX | SCAN CHUNKS uses SINCE with WHERE or BLOCKS and omits WITH DATA, or has a condition that does not parse. | Add WITH DATA and check the [condition rules](../../cql/conditions.md#conditions). |
 | VERSION_MISMATCH | The destination version differs, or IF ABSENT found it populated. The reply includes `current`. | Read it again and recompute. |
+| INVALID_ARGUMENT `reason=no_index`, `reason=index_unavailable` or `reason=index_candidate_limit` | An opted-in GET BLOCKS filter covers more than 16 chunks and cannot use an index within its page bounds. | Add ALLOW SCAN, use a smaller selector or narrow an indexed comparison. |
+| BUSY `reason=index_changed` or `reason=index_resource` | An indexed page overlapped a write or file resources were temporarily exhausted. | Retry the same page. |
 
 [Chunk and area reference index](../CHUNKS.md)

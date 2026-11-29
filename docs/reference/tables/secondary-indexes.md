@@ -22,6 +22,6 @@ IF NOT EXISTS succeeds when the index name exists, and IF EXISTS succeeds when t
 DESCRIBE adds an `indexes` array when the table has indexes.
 Each entry has `name`, `column`, `prefix` (null), and `state` (`ready`).
 CREATE INDEX and DROP INDEX change that same array in [WATCH CATALOG](../feed/watch-catalog.md#watch-catalog), which emits a table `alter`.
-GET BLOCKS and other read statements continue to use their existing read paths.
+[GET BLOCKS by value](../blocks/block-value-lookups.md) and [larger rectangular GET BLOCKS filters](../chunks/chunk-statements.md#arguments) can use these indexes.
 
 [Table reference index](../TABLES.md)

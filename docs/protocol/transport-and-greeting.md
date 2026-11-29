@@ -72,6 +72,8 @@ Keys are case-insensitive. Duplicates and invalid known values receive INVALID_A
 Unknown keys are accepted and reported with `reason=unknown_option`.
 Before authentication HELLO takes at most 12 parameters; a HELLO with more receives PROTOCOL and closes without its frames being read.
 
+Use `block_value_lookup=true` to opt into index-or-ALLOW-SCAN admission for larger rectangular GET BLOCKS filters on this connection. It takes a Boolean literal or a one-byte Boolean frame. When supplied, its applied Boolean value appears in `options`. Omitting it or sending false keeps the existing rectangular scan behavior.
+
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 Options become visible only after authentication succeeds.
 

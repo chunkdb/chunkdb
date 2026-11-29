@@ -539,7 +539,8 @@ void ChunkStore::AppendPopulatedChunkRangeEntry(
 
 ChunkAreaPage ChunkStore::VisitChunkArea(
     const ChunkAreaSelector& selector, std::optional<ChunkCoord> after, std::size_t limit,
-    const ChunkAreaVisitor& visitor, bool with_vars, const TxnSnapshot* snapshot, const TxnAreaRead& txn_read) {
+    const ChunkAreaVisitor& visitor, bool with_vars, const TxnSnapshot* snapshot, const TxnAreaRead& txn_read,
+    const std::function<bool(const ChunkCoord&)>& may_match) {
     if (selector.dims != geometry_.dims()) throw std::invalid_argument("area dimensions must match the table");
     if (limit == 0U || limit > query_limits_.max_area_chunks)
         throw std::invalid_argument("area page limit is outside the configured chunk bound");
@@ -564,7 +565,7 @@ ChunkAreaPage ChunkStore::VisitChunkArea(
                     .vars = with_vars ? own->vars : ChunkVars{}, .commit_time_ms = own->commit_time_ms,
                     .chunk_columns = own->chunk_columns});
             }
-        } else if (AreaChunkMayBePopulated(index.get(), *current, snapshot)) {
+        } else if ((!may_match || may_match(*current)) && AreaChunkMayBePopulated(index.get(), *current, snapshot)) {
             ChunkRangeEntry candidate; candidate.coord = *current;
             if (ReadPopulatedChunkStateNoCache(*current, &candidate, with_vars, snapshot))
                 entry.emplace(std::move(candidate));

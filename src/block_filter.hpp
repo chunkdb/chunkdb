@@ -10,11 +10,22 @@
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/types.hpp"
 #include "expr.hpp"
+#include "secondary_index.hpp"
 
 // The WHERE of a read (AGGREGATE, SCAN CHUNKS): the present blocks of a
 // chunk for which a condition (docs/design/EXPRESSIONS_DESIGN.md) is TRUE.
 // A block for which it is false or NULL is dropped.
 namespace chunkdb {
+
+struct BlockIndexPlan {
+    std::uint32_t index_id = 0U;
+    std::size_t column = 0U;
+    std::vector<IndexKeyRange> ranges{};
+};
+
+// Rows in table-wide value lookups use block coordinates within int64.
+[[nodiscard]] std::optional<ChunkCoord> LookupBlockPoint(const Geometry& geometry, const ChunkCoord& coord,
+    std::size_t block);
 
 class BlockFilter {
   public:
@@ -30,6 +41,13 @@ class BlockFilter {
     // $n at index n - 1, of the types parameters() gives, and NOW() in
     // milliseconds.
     void Bind(std::vector<ColumnValue> parameters, std::uint64_t now_ms);
+
+    [[nodiscard]] std::optional<BlockIndexPlan> IndexPlan(std::span<const TableIndexDefinition> definitions) const;
+    void PrepareChunk(const ChunkColumnState* chunk_columns);
+    [[nodiscard]] bool Matches(const ChunkCoord& coord, std::size_t block, std::span<const std::uint8_t> payload,
+        const ChunkVars& vars);
+    // Matches must have read this column for the candidate being checked.
+    [[nodiscard]] bool MatchesIndexKey(std::size_t column, const IndexKey& key) const;
 
     // Clears in `presence` the bit of every present block for which the
     // condition is not TRUE, and returns the blocks that stay. `chunk_columns`
@@ -52,6 +70,7 @@ class BlockFilter {
     std::uint64_t now_ms_ = 0U;
     // Reused for every block.
     std::vector<ColumnValue> block_;
+    std::vector<ColumnValue> chunk_;
     std::vector<std::uint8_t> scratch_;
 };
 

@@ -1056,10 +1056,13 @@ class ChunkStore {
     // that cell is populated, and std::out_of_range when it is empty.
     // txn_read.covered records observed candidates; publish it only after a
     // complete successful reply, including when the last candidate was refused.
+    // With may_match, still visit every requested cell but read state only
+    // for coordinates the caller's index plan kept.
     [[nodiscard]] ChunkAreaPage VisitChunkArea(
         const ChunkAreaSelector& selector, std::optional<ChunkCoord> after, std::size_t limit,
         const ChunkAreaVisitor& visitor, bool with_vars = true,
-        const TxnSnapshot* snapshot = nullptr, const TxnAreaRead& txn_read = {});
+        const TxnSnapshot* snapshot = nullptr, const TxnAreaRead& txn_read = {},
+        const std::function<bool(const ChunkCoord&)>& may_match = {});
 
     // Explicit three-axis area reads require a three-dimensional table,
     // including when every z coordinate is zero.

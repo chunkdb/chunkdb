@@ -280,8 +280,8 @@ void InvalidateTableIndexes(const std::filesystem::path& root, const StoreManife
 void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
     if (!manifest.indexes.empty())
         index_definitions_ = std::make_shared<const std::vector<TableIndexDefinition>>(manifest.indexes);
-    // Read-only commands use the definition. Candidate reads will need to
-    // establish and refresh a stable view of the layers when those reads exist.
+    // Read-only and shared-access opens use coordinate reads. The layers
+    // below belong to the exclusive writer.
     if (access_mode_ == AccessMode::kReadOnly || allow_multiple_processes_) return;
     if (!manifest.indexes.empty()) SyncDirectoryPath(data_dir_);
     RemoveUnlistedIndexes(data_dir_, manifest);
@@ -323,7 +323,7 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
         if (!report.rebuilt.empty())
             LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "rebuilt secondary index",
                 {{"table_dir", data_dir_.string()}, {"index", definition.name}, {"reason", report.rebuilt}});
-        indexes->indexes.push_back({column, std::move(index)});
+        indexes->indexes.push_back({.column = column, .id = definition.id, .layers = std::move(index)});
     }
     secondary_indexes_ = std::move(indexes);
 } catch (const std::runtime_error& error) {

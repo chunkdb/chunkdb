@@ -1,6 +1,6 @@
 # Conditions
 
-WHERE keeps only present blocks for which the condition is true in GET AREA, GET BLOCKS with TO, AGGREGATE, and SCAN CHUNKS. IF in SET BLOCK and DELETE BLOCK also requires true. A table CHECK rejects false and accepts unknown. See [Table checks](../reference/tables/checks.md#checks).
+WHERE keeps only present blocks for which the condition is true in GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS. [GET BLOCKS by value](../reference/blocks/block-value-lookups.md) needs a usable index or explicit ALLOW SCAN. With `HELLO 3 WITH block_value_lookup=true`, larger rectangular GET BLOCKS filters also need a usable index or ALLOW SCAN. Rectangles covering at most 16 chunks scan. Existing sessions keep their rectangular scan behavior. IF in SET BLOCK and DELETE BLOCK also requires true. A table CHECK rejects false and accepts unknown. See [Table checks](../reference/tables/checks.md#checks).
 
 Use boolean values, EXISTS, comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), IS [NOT] NULL, [NOT] BETWEEN, or [NOT] IN with a list of literals or parameters. Combine conditions with NOT, AND, and OR in that precedence order, or use parentheses. Values can use `+`, `-`, `*`, `/`, `%`, and unary minus.
 
