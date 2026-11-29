@@ -1,0 +1,3 @@
+- BACKUP TO and RESTORE TABLE report DISK_FULL when copied-file I/O runs out of space (#353)
+- Migration recovery rejects junctions and accepts users images up to the regular 64 MiB users file limit (#353)
+- Index publication retries transient file replacement errors, and storage readers reject short or overlong reads of immutable records (#353)

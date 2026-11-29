@@ -105,9 +105,6 @@ struct ReaderPin {
     ~ReaderPin() { counter->fetch_sub(1U, std::memory_order_acq_rel); }
     std::shared_ptr<std::atomic<std::size_t>> counter;
 };
-void CrashPoint(const char* name) {
-    if (ConsumeFailpointEnv(name)) ExitAbruptly(86);
-}
 }  // namespace
 
 std::optional<std::string_view> ChunkStore::SlotWriteUser() const noexcept {
@@ -836,7 +833,7 @@ std::filesystem::path FeedSlots::PrepareArchive(ChunkCoord coord) {
     }
     SyncFilePath(wal_path);
     SyncDirectoryPath(wal_path.parent_path());
-    CrashPoint("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_BASE_LINK_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_BASE_LINK_ONCE");
     return directory / (stem + "-" + std::to_string(last) + ".wal");
 }
 

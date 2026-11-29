@@ -32,10 +32,9 @@ constexpr std::size_t kRunFooterBytes = 44U;
 constexpr std::size_t kBlockEntries = 512U;
 constexpr std::size_t kBlockBytes = 64U * 1024U;
 constexpr std::string_view kManifestName = "manifest";
-constexpr std::string_view kManifestTemporaryName = "manifest.tmp";
+constexpr std::string_view kLegacyManifestTemporaryName = "manifest.tmp";
 constexpr std::string_view kRunPrefix = "run-";
 
-void Crash(const char* point) { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
 
 struct FenceOnFailure {
     bool& failed;
@@ -322,23 +321,14 @@ class RunReader {
 // The largest manifest: its fixed fields, kMaxIndexRuns runs and the CRC.
 constexpr std::uint64_t kMaxManifestBytes = 60U + kMaxIndexRuns * 48U + 4U;
 
-std::vector<std::uint8_t> LoadWhole(const std::filesystem::path& path) {
-    SharedFileInput input(path);
-    if (!input) throw std::runtime_error("index manifest cannot be opened");
-    const auto size = FileBytes(input);
-    if (size > kMaxManifestBytes) throw std::runtime_error("index manifest is larger than any manifest");
-    return ReadRange(input, 0U, size, "index manifest");
-}
-
 bool RunGeneration(const std::string& name, std::uint64_t* generation) {
     if (!name.starts_with(kRunPrefix)) return false;
     return TryParseUint64(name.substr(kRunPrefix.size()), generation) && *generation != 0U;
 }
 
 bool RemovePublicationTemporary(const std::filesystem::path& path, const std::string& name) {
-    // Like CleanupAtomicTmpArtifacts, remove only known temporary names here.
-    // The sole index writer owns both the fixed manifest name and the run temps.
-    if (name != kManifestTemporaryName) {
+    // The sole index writer owns current and legacy manifest temps and run temps.
+    if (name != kLegacyManifestTemporaryName && !name.starts_with("manifest.tmp.")) {
         const auto suffix = name.find(".tmp.", kRunPrefix.size());
         std::uint64_t generation = 0U;
         if (suffix == std::string::npos || !RunGeneration(name.substr(0U, suffix), &generation)) return false;
@@ -584,9 +574,9 @@ void SecondaryIndex::Clear() noexcept {
 void SecondaryIndex::LoadOrThrow(bool load_runs) {
     Clear();
     const auto path = ManifestPath(directory_);
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) throw std::runtime_error("the index has no manifest");
-    auto manifest = ParseIndexManifest(LoadWhole(path));
+    const auto image = ReadOptionalRegularFile(path, kMaxManifestBytes, "index manifest");
+    if (!image) throw std::runtime_error("the index has no manifest");
+    auto manifest = ParseIndexManifest(*image);
     issued_ = std::max(issued_, manifest.generation);
     if (!load_runs) return;
     const auto& identity = manifest.identity;
@@ -735,7 +725,7 @@ void SecondaryIndex::RebuildFromSource(const IndexChunkSource& source) {
         if (!state.presence_bitmap.empty()) Replace(coord, state.version, EntriesOf(state, coord));
     });
     Merge();
-    Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE");
     SetState(IndexState::kReady);
     RemoveUnlisted();
 }
@@ -858,29 +848,20 @@ IndexRunRef SecondaryIndex::WriteRun(std::uint64_t generation, const std::vector
         ref.bytes = offset;
     }, true, true);
     ref.sha256 = digest.Finish();
-    Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE");
     return ref;
 }
 
 void SecondaryIndex::PublishManifest(IndexManifest next) {
     RequireWriter();
     next.identity = identity_;
-    EnsureDirectoryPathExists(directory_, true);
-    // A synced temporary manifest replaces the old one atomically. Discard
-    // the sole writer's fixed temporary before creating it exclusively.
-    const auto path = ManifestPath(directory_);
-    const auto temporary = directory_ / kManifestTemporaryName;
-    std::filesystem::remove(temporary);
-    WriteAtomicTempFile(temporary, SerializeIndexManifest(next), true, true);
-    Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_MANIFEST_BEFORE_RENAME_ONCE");
-    // From here the manifest on disk may already be the new one while memory
-    // still holds the old layers: the index fails closed until reopened.
-    failed_ = true;
-    if (const auto error = ReplacePathAtomically(temporary, path); error)
-        throw std::system_error(error, "failed to publish index manifest " + path.string());
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE"))
-        throw std::runtime_error("injected failure after replacing the index manifest");
-    SyncDirectoryPath(directory_);
+    AtomicWrite(ManifestPath(directory_), SerializeIndexManifest(next), true, true, nullptr,
+        "CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", true, [this] {
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_MANIFEST_BEFORE_RENAME_ONCE");
+            // Once replacement starts, disk and memory may disagree. Fence
+            // every failed publication at this stage until the index reopens.
+            failed_ = true;
+        });
     manifest_ = std::move(next);
 }
 
@@ -972,7 +953,7 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     next.runs = {ref};
     run_entries_.reserve(1U);
     PublishManifest(std::move(next));
-    Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE");
     delta_.clear();
     for (auto at = covers_.begin(); at != covers_.end();) {
         if (at->second.revision == 0U) at = covers_.erase(at);

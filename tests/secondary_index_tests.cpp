@@ -597,6 +597,28 @@ void ReadOnlyRunsSurviveWriterMerge() {
 // A failure after the manifest was replaced, before memory follows it, fails
 // the index closed: a retry with a changed delta cannot rewrite the run the
 // new manifest lists. Reopening trusts that manifest and recomputes the rest.
+void TransientManifestReplacement() {
+    test::ScopedTempDir directory("chunkdb-secondary-index-transient-replace");
+    const ChunkLayout layout(Schema(), kBlocks, 1U << 20U);
+    const auto column = ColumnIndex(layout, "u");
+    Model model;
+    SecondaryIndex index(directory.path(), layout, column, Identity(1U));
+    (void)index.Open(model.Source());
+    const auto generation = index.manifest_generation();
+    constexpr auto failpoint = "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_TRANSIENT_ONCE";
+#ifdef _WIN32
+    assert(_putenv_s(failpoint, "1") == 0);
+#else
+    assert(setenv(failpoint, "1", 1) == 0);
+#endif
+    index.SetState(IndexState::kReady);
+    const auto* remaining = std::getenv(failpoint);
+    assert(remaining == nullptr || remaining[0] == '\0');
+    assert(!index.failed() && index.manifest_generation() > generation);
+    assert(ParseIndexManifest(LoadFile(SecondaryIndex::ManifestPath(directory.path()))).generation ==
+        index.manifest_generation());
+}
+
 void FailedPublicationFailsClosed() {
     if (!kFailpointsCompiled) return;
     test::ScopedTempDir directory("chunkdb-secondary-index-failed");
@@ -742,15 +764,17 @@ void CrashBoundaries(const char* executable) {
         const auto root = directory.path() / "index";
         assert(CrashChild(executable, root, point) == 86);
         const auto manifest = SecondaryIndex::ManifestPath(root);
-        const auto manifest_temp = root / "manifest.tmp";
         const auto before = Files(root);
+        const auto manifest_temp = std::find_if(before.begin(), before.end(), [](const auto& file) {
+            return file.string().starts_with("manifest.tmp.");
+        });
         const auto run_temp = std::find_if(before.begin(), before.end(), [](const auto& file) {
             const auto name = file.string();
             return name.starts_with("run-") && name.find(".tmp.") != std::string::npos;
         });
         const bool before_manifest_rename =
             std::string_view(point) == "CHUNKDB_FAILPOINT_CRASH_INDEX_MANIFEST_BEFORE_RENAME_ONCE";
-        assert(std::filesystem::exists(manifest_temp) == before_manifest_rename);
+        assert((manifest_temp != before.end()) == before_manifest_rename);
         assert((run_temp != before.end()) == (std::string_view(point) == kCrashBeforeRunRename));
         const bool orphaned_run = std::string_view(point) == "CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE" ||
             before_manifest_rename;
@@ -773,7 +797,7 @@ void CrashBoundaries(const char* executable) {
         CrashModel(layout, model, 1);
         const auto expected = Expected(layout, column, 0U, model);
         if (before_manifest_rename || run_temp != before.end()) {
-            const auto temporary = before_manifest_rename ? manifest_temp : root / *run_temp;
+            const auto temporary = root / (before_manifest_rename ? *manifest_temp : *run_temp);
             const auto temporary_bytes = LoadFile(temporary);
             SecondaryIndex reader(root, layout, column, Identity(1U), true);
             assert(reader.Open(model.Source()).rebuilt.empty());
@@ -791,7 +815,8 @@ void CrashBoundaries(const char* executable) {
                 if (synced != root) return;
                 const auto published = ParseIndexManifest(LoadFile(manifest));
                 assert(published.generation == orphan_generation && published.runs == previous.runs);
-                assert(!std::filesystem::exists(manifest_temp) && std::filesystem::exists(orphan_path));
+                if (before_manifest_rename) assert(!std::filesystem::exists(root / *manifest_temp));
+                assert(std::filesystem::exists(orphan_path));
                 floor_synced = true;
             });
         }
@@ -823,10 +848,12 @@ void CrashBoundaries(const char* executable) {
                 reopened.Flush();
             } else {
                 // Explicit rebuild can also be the first writer to see a stale temporary.
-                std::ofstream(manifest_temp) << "abandoned";
-                assert(std::filesystem::exists(manifest_temp));
+                const auto legacy_temp = root / "manifest.tmp";
+                const auto current_temp = root / *manifest_temp;
+                std::ofstream(legacy_temp) << "abandoned";
+                std::ofstream(current_temp) << "abandoned";
                 reopened.Rebuild(model.Source());
-                assert(!std::filesystem::exists(manifest_temp));
+                assert(!std::filesystem::exists(legacy_temp) && !std::filesystem::exists(current_temp));
             }
             assert(reopened.manifest_generation() > orphan_generation);
             assert(!std::filesystem::exists(orphan_path));
@@ -850,5 +877,6 @@ int main(int argc, char** argv) {
     RemovedEntriesFollowSnapshots();
     ReinsertedEntriesVerifyAcrossSnapshots();
     ReadOnlyRunsSurviveWriterMerge();
+    TransientManifestReplacement();
     FailedPublicationFailsClosed();
 }

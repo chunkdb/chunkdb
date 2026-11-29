@@ -129,24 +129,24 @@ void LogWindowsDirectorySyncUnavailableOnce(
 }
 #endif
 [[nodiscard]] std::system_error BuildErrnoError(
-    const std::string& action,
+    std::string_view action,
     const std::filesystem::path& path,
     int err) {
     return std::system_error(err, std::generic_category(),
-        action + ": " + path.string() +
+        std::string(action) + ": " + path.string() +
         " (errno=" + std::to_string(err) +
         ", msg='" + std::strerror(err) + "')");
 }
 #ifdef _WIN32
 [[nodiscard]] std::system_error BuildWin32Error(
-    const std::string& action,
+    std::string_view action,
     const std::filesystem::path& path,
     DWORD code) {
     const auto cause = code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL
         ? std::error_code(ENOSPC, std::generic_category())
         : std::error_code(static_cast<int>(code), std::system_category());
     return std::system_error(cause,
-        action + ": " + path.string() +
+        std::string(action) + ": " + path.string() +
         " (win32=" + std::to_string(static_cast<unsigned long>(code)) +
         ", msg='" + std::system_category().message(static_cast<int>(code)) + "')");
 }
@@ -161,10 +161,13 @@ void CloseHandleChecked(HANDLE& handle, const std::filesystem::path& path, const
     }
 }
 
+DWORD FlushHandleError(HANDLE handle) {
+    return FlushFileBuffers(handle) != 0 ? ERROR_SUCCESS : GetLastError();
+}
+
 void FlushHandleChecked(HANDLE handle, const std::filesystem::path& path, const std::string& action) {
-    if (FlushFileBuffers(handle) == 0) {
-        throw BuildWin32Error(action, path, GetLastError());
-    }
+    if (const auto error = FlushHandleError(handle); error != ERROR_SUCCESS)
+        throw BuildWin32Error(action, path, error);
 }
 
 void WriteAtomicTempFile(
@@ -353,6 +356,22 @@ std::error_code ExchangeDirectories(const std::filesystem::path&, const std::fil
 }
 
 namespace {
+void SyncDirectoryHandle(HANDLE handle, const std::filesystem::path& path, bool owner) {
+    DWORD error = ERROR_SUCCESS;
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WINDOWS_DIRECTORY_SYNC_CAPABILITY_ERROR_ONCE")) {
+        error = ERROR_INVALID_FUNCTION;
+    } else {
+        error = FlushHandleError(handle);
+    }
+    if (error == ERROR_SUCCESS) return;
+    if (error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_HANDLE || error == ERROR_INVALID_FUNCTION) {
+        LogWindowsDirectorySyncUnavailableOnce(path, error, std::system_category().message(static_cast<int>(error)));
+        throw BuildWin32Error("strict durability requires Windows directory sync capability", path, error);
+    }
+    if (owner) throw BuildWin32Error("failed to sync owner directory", path, error);
+    throw SyncFailedError(BuildWin32Error("failed to sync directory", path, error));
+}
+
 // Returns false, without syncing, when `missing_ok` and `path` does not exist.
 bool SyncFileAt(const std::filesystem::path& path, bool missing_ok) {
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -365,16 +384,13 @@ bool SyncFileAt(const std::filesystem::path& path, bool missing_ok) {
         }
         throw BuildWin32Error("failed to open file for durability sync", path, open_error);
     }
-    const BOOL synced = FlushFileBuffers(handle);
-    const DWORD sync_error = synced != 0 ? ERROR_SUCCESS : GetLastError();
+    const auto sync_error = FlushHandleError(handle);
     const BOOL closed = CloseHandle(handle);
     const DWORD close_error = closed != 0 ? ERROR_SUCCESS : GetLastError();
-    if (synced == 0) {
+    if (sync_error != ERROR_SUCCESS)
         throw SyncFailedError(BuildWin32Error("failed to sync file", path, sync_error));
-    }
-    if (closed == 0) {
+    if (closed == 0)
         throw BuildWin32Error("failed to close synced file", path, close_error);
-    }
     NoteFileSynced(path);
     return true;
 }
@@ -397,32 +413,7 @@ bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok) {
         throw BuildWin32Error("failed to open directory for durability sync", path, open_error);
     }
     try {
-        DWORD flush_error = ERROR_SUCCESS;
-        bool flush_failed = false;
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WINDOWS_DIRECTORY_SYNC_CAPABILITY_ERROR_ONCE")) {
-            flush_failed = true;
-            flush_error = ERROR_INVALID_FUNCTION;
-        } else if (FlushFileBuffers(handle) == 0) {
-            flush_failed = true;
-            flush_error = GetLastError();
-        }
-        if (flush_failed) {
-            // Some Windows filesystems/runtimes do not allow directory handle flush.
-            // In strict durability paths, this means the configured contract cannot be honored.
-            if (flush_error != ERROR_ACCESS_DENIED &&
-                flush_error != ERROR_INVALID_HANDLE &&
-                flush_error != ERROR_INVALID_FUNCTION) {
-                throw SyncFailedError(BuildWin32Error("failed to sync directory", path, flush_error));
-            }
-            LogWindowsDirectorySyncUnavailableOnce(
-                path,
-                flush_error,
-                std::system_category().message(static_cast<int>(flush_error)));
-            throw BuildWin32Error(
-                "strict durability requires Windows directory sync capability",
-                path,
-                flush_error);
-        }
+        SyncDirectoryHandle(handle, path, false);
         CloseHandleChecked(handle, path, "failed to close synced directory");
     } catch (...) {
         if (handle != INVALID_HANDLE_VALUE) {
@@ -457,38 +448,27 @@ void CloseFdChecked(int& fd, const std::filesystem::path& path, const std::strin
     }
 }
 
-void SyncFdDurably(int fd, const std::filesystem::path& path, bool full_sync) {
+void SyncFdDurably(int fd, const std::filesystem::path& path, bool directory, bool sync_metadata = false) {
 #if defined(__APPLE__)
-    if (full_sync) {
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE")) {
-            throw SyncFailedError(BuildErrnoError("failed to F_FULLFSYNC file", path, EIO));
-        }
-        if (::fcntl(fd, F_FULLFSYNC, 0) == 0) {
-            return;
-        }
-        const int fullsync_error = errno;
-        // F_FULLFSYNC can be unsupported on some macOS filesystems/devices.
-        // Fall back to fsync while surfacing non-capability errors.
-        if (fullsync_error != EINVAL && fullsync_error != ENOTSUP && fullsync_error != ENOTTY) {
-            throw SyncFailedError(BuildErrnoError("failed to F_FULLFSYNC file", path, fullsync_error));
-        }
-    }
-    if (::fsync(fd) != 0) {
-        throw SyncFailedError(BuildErrnoError("failed to fsync file", path, errno));
-    }
+    (void)sync_metadata;
+    const auto failpoint = directory ? "CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE"
+                                     : "CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE";
+    const auto action = directory ? "failed to F_FULLFSYNC directory" : "failed to F_FULLFSYNC file";
+    if (ConsumeFailpointEnv(failpoint)) throw SyncFailedError(BuildErrnoError(action, path, EIO));
+    if (::fcntl(fd, F_FULLFSYNC, 0) == 0) return;
+    const int error = errno;
+    // Fall back only when the filesystem or device lacks full sync.
+    if (error != EINVAL && error != ENOTSUP && error != ENOTTY)
+        throw SyncFailedError(BuildErrnoError(action, path, error));
 #else
-    (void)full_sync;
-    if (::fdatasync(fd) != 0) {
-        const int data_sync_error = errno;
-        if (data_sync_error == EINVAL) {
-            if (::fsync(fd) != 0) {
-                throw SyncFailedError(BuildErrnoError("failed to fsync file", path, errno));
-            }
-            return;
-        }
-        throw SyncFailedError(BuildErrnoError("failed to fdatasync file", path, data_sync_error));
+    if (!directory && !sync_metadata) {
+        if (::fdatasync(fd) == 0) return;
+        const int error = errno;
+        if (error != EINVAL) throw SyncFailedError(BuildErrnoError("failed to fdatasync file", path, error));
     }
 #endif
+    if (::fsync(fd) != 0)
+        throw SyncFailedError(BuildErrnoError(directory ? "failed to sync directory" : "failed to fsync file", path, errno));
 }
 
 void WriteAtomicTempFile(
@@ -539,7 +519,7 @@ void WriteAtomicTempFile(
                 throw std::runtime_error(
                     "injected temporary file sync failure: " + tmp_path.string());
             }
-            SyncFdDurably(fd, tmp_path, true);
+            SyncFdDurably(fd, tmp_path, false);
         }
 
         if (enable_generic_failpoints &&
@@ -692,7 +672,7 @@ bool SyncFileAt(const std::filesystem::path& path, bool missing_ok) {
         throw BuildErrnoError("failed to open file for durability sync", path, open_error);
     }
     try {
-        SyncFdDurably(fd, path, true);
+        SyncFdDurably(fd, path, false);
         CloseFdChecked(fd, path, "failed to close synced file");
     } catch (...) {
         if (fd >= 0) {
@@ -714,26 +694,7 @@ bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok) {
         throw BuildErrnoError("failed to open directory for durability sync", path, open_error);
     }
     try {
-#if defined(__APPLE__)
-        // As for files: a directory entry is durable only once the drive's
-        // cache is flushed too.
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE")) {
-            throw SyncFailedError(BuildErrnoError("failed to F_FULLFSYNC directory", path, EIO));
-        }
-        if (::fcntl(fd, F_FULLFSYNC, 0) != 0) {
-            const int fullsync_error = errno;
-            if (fullsync_error != EINVAL && fullsync_error != ENOTSUP && fullsync_error != ENOTTY) {
-                throw SyncFailedError(BuildErrnoError("failed to F_FULLFSYNC directory", path, fullsync_error));
-            }
-            if (::fsync(fd) != 0) {
-                throw SyncFailedError(BuildErrnoError("failed to sync directory", path, errno));
-            }
-        }
-#else
-        if (::fsync(fd) != 0) {
-            throw SyncFailedError(BuildErrnoError("failed to sync directory", path, errno));
-        }
-#endif
+        SyncFdDurably(fd, path, true);
         CloseFdChecked(fd, path, "failed to close synced directory");
     } catch (...) {
         if (fd >= 0) {
@@ -749,46 +710,24 @@ bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok) {
 
 #ifdef _WIN32
 void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label) {
+    if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_OWNER_FILE_SYNC_DISK_FULL_ONCE"))
+        throw BuildWin32Error("failed to sync owner object", label, ERROR_DISK_FULL);
     FlushHandleChecked(static_cast<HANDLE>(handle), label, "failed to sync owner object");
     NoteFileSynced(label);
 }
 void SyncOwnerDirectoryHandle(void* handle, const std::filesystem::path& label) {
-    DWORD error = ERROR_SUCCESS;
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WINDOWS_DIRECTORY_SYNC_CAPABILITY_ERROR_ONCE")) {
-        error = ERROR_INVALID_FUNCTION;
-    } else if (FlushFileBuffers(static_cast<HANDLE>(handle)) == 0) {
-        error = GetLastError();
-    }
-    if (error != ERROR_SUCCESS) {
-        // The same capability rule, log line and refusal as every other
-        // directory sync of a store.
-        if (error != ERROR_ACCESS_DENIED && error != ERROR_INVALID_HANDLE && error != ERROR_INVALID_FUNCTION)
-            throw BuildWin32Error("failed to sync owner directory", label, error);
-        LogWindowsDirectorySyncUnavailableOnce(label, error, std::system_category().message(static_cast<int>(error)));
-        throw BuildWin32Error("strict durability requires Windows directory sync capability", label, error);
-    }
+    SyncDirectoryHandle(static_cast<HANDLE>(handle), label, true);
     NoteDirectorySynced(label);
 }
 #else
-void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label) {
-    SyncFdDurably(fd, label, true);
+void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label, bool sync_metadata) {
+    if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_OWNER_FILE_SYNC_DISK_FULL_ONCE"))
+        throw SyncFailedError(BuildErrnoError("failed to sync owner object", label, ENOSPC));
+    SyncFdDurably(fd, label, false, sync_metadata);
     NoteFileSynced(label);
 }
 void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label) {
-#if defined(__APPLE__)
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE")) {
-        throw SyncFailedError(BuildErrnoError("failed to F_FULLFSYNC owner directory", label, EIO));
-    }
-    if (::fcntl(fd, F_FULLFSYNC, 0) != 0) {
-        const int error = errno;
-        if (error != EINVAL && error != ENOTSUP && error != ENOTTY) {
-            throw SyncFailedError(BuildErrnoError("failed to F_FULLFSYNC owner directory", label, error));
-        }
-        if (::fsync(fd) != 0) throw SyncFailedError(BuildErrnoError("failed to sync owner directory", label, errno));
-    }
-#else
-    if (::fsync(fd) != 0) throw SyncFailedError(BuildErrnoError("failed to sync owner directory", label, errno));
-#endif
+    SyncFdDurably(fd, label, true);
     NoteDirectorySynced(label);
 }
 #endif

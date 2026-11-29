@@ -43,9 +43,6 @@ class ScopeExit {
     bool active_ = true;
 };
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
-}
 
 std::string OperationName(const std::string& table) {
     return table + "." + StoreIdHex(NewStoreId()).substr(0, 16);

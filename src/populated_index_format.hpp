@@ -80,6 +80,8 @@ struct IndexInventoryEntry {
 // separate. The stream starts at zero and must end at the measured extent.
 [[nodiscard]] crypto::Sha256Digest IndexFileDigest(std::istream& input, std::uint64_t file_bytes);
 
+inline constexpr std::size_t kEmptyIndexInventoryBytes = 64U;
+
 // Count is a u64, with no fixed shard-count ceiling. Reject length overflow
 // before reading/allocating coordinate entries.
 [[nodiscard]] std::uint64_t IndexInventoryFileBytes(const IndexInventoryHeader& header);

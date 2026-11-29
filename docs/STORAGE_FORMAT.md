@@ -698,14 +698,15 @@ Times are positive and fit a signed protocol integer; record order is append ord
 Statements are nonempty UTF-8, at most 65536 bytes, without CR/LF/NUL; completed-ledger decoding validates bytes without reparsing them as current CQL.
 MIGRATE preserves keyword case and interior whitespace after trimming its separator and trailing spaces/tabs, and requires one supported schema statement without parameter frames, or 2 to 64 of them separated by `;`, which are one migration and one record.
 
-`data_dir/chunkdb.migration.pending` is the durable redo decision, at most 64 MiB:
+`data_dir/chunkdb.migration.pending` is the durable redo decision, at most 165 MiB:
 
 1. `CKMJ`, version `1:u16`, reserved zero `u16`, data-directory ID (16 bytes), one record encoded as above.
 2. Directory action `u8` (0 none, 1 create, 2 drop), table length `u32` and name, table StoreId (16 bytes), operation-name length `u32` and name.
-3. Participant count `u32` (1–5); per participant: relative-path length `u32` and path, before-image-present `u8` (0/1), optional before-image length `u32` and bytes, after-image length `u32` and bytes.
+3. Participant count `u32` (1–4); per participant: relative-path length `u32` and path, before-image-present `u8` (0/1), optional before-image length `u32` and bytes, after-image length `u32` and bytes.
 4. CRC32 over all preceding bytes.
 
-Each participant image is at most 16 MiB and must validate as its native format with the expected identities; descendant symlinks are refused.
+Each image has its native format limit: 64 MiB for users, 16 MiB for the ledger, 1 MiB each for table manifests and slot records, 64 KiB for the data-directory manifest, and 64 bytes for the initial empty coordinate inventory.
+Each image must validate as its native format with the expected identities. Symlinks and Windows reparse points below the data directory are refused.
 The ledger participant is last and must equal the previous ledger plus exactly the journal's record.
 Required participants depend on the operation:
 
@@ -744,6 +745,7 @@ Completed copies use the same metadata/image/WAL formats and add `chunkdb.backup
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
+Backup file reads pin regular files and refuse symlink or reparse-point leaves. Hard-linked staging files remain valid inputs.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
 It excludes archives and recovery intents.

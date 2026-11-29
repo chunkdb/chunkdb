@@ -14,6 +14,11 @@
 #include "feed_protocol.hpp"
 #include "feature_flags.hpp"
 #include "test_utils.hpp"
+#include "shared_file_input.hpp"
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include "txn_history.hpp"
 #include "wal_writer.hpp"
 
@@ -459,6 +464,46 @@ void LiveBaseClassificationValidatesHeader() {
     fixture.ImageBase(coord, 2U, 1U); // Valid outer SHA leaves the bad header CRC as the admission guard.
     Reject([&] { (void)fixture.Reader(0U, 2U); });
 }
+void WholeFileAdmission() {
+    test::ScopedTempDir directory("chunkdb-whole-file");
+    const auto path = directory.path() / "file";
+    assert(!ReadOptionalRegularFile(path, 4U, "test file"));
+    const std::vector<std::uint8_t> expected{1U, 2U, 3U, 4U};
+    Save(path, expected);
+    assert(ReadOptionalRegularFile(path, 4U, "test file") == expected);
+    Reject([&] { (void)ReadOptionalRegularFile(path, 3U, "test file"); });
+    SharedFileHandle input(path);
+    const auto size = input.Size();
+    Reject([&] { (void)ReadMeasuredFile(input, size + 1U, path); });
+    Reject([&] { (void)ReadMeasuredFile(input, size - 1U, path); });
+    assert(ReadMeasuredFile(input, size, path) == expected);
+    const std::vector<std::uint8_t> prefix{1U, 2U, 3U};
+    assert(ReadMeasuredFile(input, size - 1U, path, /*allow_growth=*/true) == prefix);
+
+#ifndef _WIN32
+    assert(input.ReadAt(2U, 2U) == (std::vector<std::uint8_t>{3U, 4U}));
+    std::uint8_t first{};
+    assert(input.Read({&first, 1U}) == 1U && first == 1U); // pread leaves the offset alone.
+#endif
+    {
+        std::ofstream append(path, std::ios::binary | std::ios::app);
+        append.put('\0');
+        append.close();
+        assert(append.good());
+    }
+    Reject([&] { (void)ReadMeasuredFile(input, size, path); });
+    assert(ReadMeasuredFile(input, size, path, /*allow_growth=*/true) == expected);
+#ifndef _WIN32
+    const auto link = directory.path() / "link";
+    std::filesystem::create_symlink(path, link);
+    Reject([&] { (void)ReadFeedSnapshotFile(link); });
+    Reject([&] { (void)LoadFile(link); });
+    std::filesystem::remove(path);
+    Reject([&] { (void)ReadOptionalRegularFile(link, 4U, "dangling link"); });
+    assert(::mkfifo(path.c_str(), 0600) == 0);
+    Reject([&] { (void)ReadFeedSnapshotFile(path); });
+#endif
+}
 }  // namespace
 
 // A checksum-valid GROUP frame, admitted by explicit test flags, is refused
@@ -497,4 +542,5 @@ int main() {
     CapturedLiveCursorIgnoresFutureSchemaImage();
     LiveBaseClassificationValidatesHeader();
     GroupFrameRefusedAtArchiveAdmission();
+    WholeFileAdmission();
 }

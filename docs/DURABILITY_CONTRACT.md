@@ -114,11 +114,14 @@ The table's error is `OUTCOME_UNKNOWN stage=barrier_sync`, or `OUTCOME_UNKNOWN s
 FLUSH WAL waits for barriers on all serving tables, even after a failure, and reports an unknown outcome with its `table` name before any definite error.
 SWAP TABLES stops at its first failed barrier before exchanging the names and reports `table` if that barrier's outcome is unknown.
 
+When copying files fails with a filesystem no-space error, BACKUP TO leaves an incomplete destination and RESTORE TABLE leaves its new name unpublished.
+Both report `DISK_FULL reason=disk_full`. A backup whose guard removal cannot be made durable or reversed reports an unknown publication outcome.
+
 Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the table option `max_disk_bytes` to bound one table; see [Server flags](SERVER_FLAGS.md#disk-space).
 
 ## Platforms and scope
 
-- Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
+- Linux uses fdatasync where applicable, with fsync fallback and directory fsync. Backup output files and pinned WAL generations use fsync.
 - macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations.
 - Windows requires FlushFileBuffers and the directory-sync capability used by publication and snapshot bookkeeping.
 - Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.

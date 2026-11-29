@@ -1,10 +1,46 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <istream>
 #include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
 
 namespace chunkdb {
+
+// Inspect a known relative path below a trusted root, which may itself be an
+// alias. Missing descendants are permitted. This check does not pin directories.
+void RequireNoPathLinks(const std::filesystem::path& root, const std::filesystem::path& relative);
+void RequirePlainPath(const std::filesystem::path& path, bool directory = false);
+
+// An unbuffered regular-file handle. POSIX ReadAt uses pread.
+class SharedFileHandle final {
+  public:
+    explicit SharedFileHandle(const std::filesystem::path& path, bool sequential = false);
+    ~SharedFileHandle();
+    SharedFileHandle(const SharedFileHandle&) = delete;
+    SharedFileHandle& operator=(const SharedFileHandle&) = delete;
+    [[nodiscard]] bool IsOpen() const noexcept;
+    void Close() noexcept;
+    [[nodiscard]] std::uint64_t Size() const;
+    [[nodiscard]] std::size_t Read(std::span<std::uint8_t> bytes);
+    [[nodiscard]] bool Seek(std::uint64_t offset);
+    [[nodiscard]] std::size_t ReadAt(std::uint64_t offset, std::span<std::uint8_t> bytes);
+    [[nodiscard]] std::vector<std::uint8_t> ReadAt(std::uint64_t offset, std::size_t count);
+
+  private:
+    [[noreturn]] void Error(int error, const char* operation) const;
+    const std::filesystem::path path_;
+#ifdef _WIN32
+    void* handle_ = nullptr;
+#else
+    int handle_ = -1;
+#endif
+};
 
 // Pins one regular file while its name may be replaced or removed.
 // Construction rejects symbolic links and reparse points at the leaf.
@@ -19,10 +55,24 @@ class SharedFileInput final : public std::istream {
     SharedFileInput& operator=(SharedFileInput&&) = delete;
     [[nodiscard]] bool is_open() const noexcept;
     void close() noexcept;
+    // Read up to the requested size, allowing EOF and preserving native errors.
+    [[nodiscard]] std::size_t ReadSome(std::span<std::uint8_t> bytes);
 
   private:
     class Buffer;
     std::unique_ptr<Buffer> buffer_;
 };
+
+// Read the measured bytes. Live append-only files may allow a trailing suffix.
+[[nodiscard]] std::vector<std::uint8_t> ReadMeasuredFile(
+    SharedFileHandle& input, std::uint64_t size, const std::filesystem::path& path, bool allow_growth = false);
+
+class FileSizeLimitError : public std::range_error {
+  public:
+    using std::range_error::range_error;
+};
+
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadOptionalRegularFile(
+    const std::filesystem::path& path, std::uint64_t limit, std::string_view what);
 
 }  // namespace chunkdb

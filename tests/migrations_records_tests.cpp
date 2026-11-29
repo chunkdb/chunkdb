@@ -12,9 +12,11 @@
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
+#include "directory_alias_test_utils.hpp"
 #include "catalog_test_utils.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "verify.hpp"
+#include "users.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -330,6 +332,41 @@ void JournalDamage() {
     assert(LoadFile(fixture.root / kMigrationPendingFileName) == corrupted);
 }
 
+void ParticipantPathsBeforeImages() {
+    Fixture fixture;
+    const auto journal = fixture.Journal();
+    const auto valid = EncodeMigrationJournal(journal);
+    const auto first_participant = 73U + journal.record.name.size() + journal.record.user.size() +
+        journal.record.statement.size() + journal.table.size() + journal.operation_name.size();
+    assert(ReadLe32(valid, first_participant - 4U) == journal.files.size());
+    const auto ledger_begin = first_participant + 13U + journal.files[0].path.size() +
+        journal.files[0].before->size() + journal.files[0].after.size();
+    assert(ReadLe32(valid, ledger_begin) == kMigrationsFileName.size());
+    const auto check = [&](std::initializer_list<std::string_view> paths, std::string_view diagnostic) {
+        Bytes bytes(valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(first_participant - 4U));
+        WriteLe32(bytes, static_cast<std::uint32_t>(paths.size() + 1U));
+        for (const auto path : paths) {
+            WriteLe32(bytes, static_cast<std::uint32_t>(path.size()));
+            bytes.insert(bytes.end(), path.begin(), path.end());
+            bytes.push_back(1U);
+            // Bad native images deliberately precede the path-set diagnosis.
+            WriteLe32(bytes, 1U); bytes.push_back(0U);
+            WriteLe32(bytes, 1U); bytes.push_back(0U);
+        }
+        bytes.insert(bytes.end(), valid.begin() + static_cast<std::ptrdiff_t>(ledger_begin), valid.end() - 4);
+        WriteLe32(bytes, Crc32(bytes));
+        try {
+            (void)DecodeMigrationJournal(bytes);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).find(diagnostic) != std::string_view::npos);
+            return;
+        }
+        assert(false && "invalid migration participant paths were admitted");
+    };
+    check({journal.files[0].path, journal.files[0].path}, "duplicate participant");
+    check({kUsersFileName, journal.files[0].path}, "missing or unrelated operation participant");
+}
+
 void DiskIdentity() {
     Fixture fixture;
     const auto journal = fixture.Journal();
@@ -423,21 +460,64 @@ void DirectoryPublication() {
 }
 
 void PathAliases() {
-#ifndef _WIN32
     Fixture fixture;
     const auto alias = fixture.directory.path() / "alias";
-    std::filesystem::create_directory_symlink(fixture.root, alias);
+    test::ScopedDirectoryAlias root_link(fixture.root, alias);
     ValidateMigrationJournal(alias, fixture.Journal()); // Trusted root itself may be an alias.
+#ifndef _WIN32
     const auto real = fixture.root / "tables/default/table.manifest";
     const auto saved = fixture.root / "saved.manifest";
     std::filesystem::rename(real, saved); std::filesystem::create_symlink(saved, real);
     Reject([&] { ValidateMigrationJournal(fixture.root, fixture.Journal()); });
     std::filesystem::remove(real); std::filesystem::rename(saved, real);
-    const auto tables = fixture.root / "tables";
-    std::filesystem::rename(tables, fixture.root / "saved-tables");
-    std::filesystem::create_directory_symlink(fixture.root / "saved-tables", tables);
-    Reject([&] { ValidateMigrationJournal(fixture.root, fixture.Journal()); });
 #endif
+    const auto journal = fixture.Journal();
+    WriteMigrationJournal(fixture.root, journal);
+    const auto tables = fixture.root / "tables";
+    const auto moved = fixture.root / "saved-tables";
+    std::filesystem::rename(tables, moved);
+    test::ScopedDirectoryAlias tables_link(moved, tables);
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadWrite); });
+    assert(LoadFile(moved / "default/table.manifest") == fixture.before);
+    assert(std::filesystem::exists(fixture.root / kMigrationPendingFileName));
+    assert(!std::filesystem::exists(fixture.root / kMigrationsFileName));
+}
+
+void LargeUsersParticipant() {
+    Fixture fixture;
+    auto record = fixture.record;
+    record.statement = "GRANT READ ON default TO alice";
+    MigrationJournal journal;
+    journal.data_dir_id = fixture.data_id;
+    journal.record = record;
+    Bytes before, after;
+    {
+        Users users;
+        auto& alice = users.users["alice"];
+        alice.verifier.iterations = scram::kMinIterations;
+        alice.verifier.salt.resize(scram::kMinSaltBytes);
+        // Valid names with long grants keep the test just above the old
+        // participant limit without creating thousands of verifiers.
+        const std::string prefix(kMaxTableNameLength - 6U, 't');
+        for (std::size_t i = 100000U; i < 601000U; ++i)
+            alice.grants.emplace(prefix + std::to_string(i), Right::kRead);
+        before = EncodeUsers(users);
+        alice.grants.emplace("default", Right::kRead);
+        after = EncodeUsers(users);
+    }
+    assert(before.size() > kMaxMigrationRecordsBytes && after.size() <= kMaxUsersFileBytes);
+    Save(fixture.root / kUsersFileName, before);
+    journal.files.push_back({kUsersFileName, std::move(before), std::move(after)});
+    journal.files.push_back(
+        {std::string(kMigrationsFileName), std::nullopt, EncodeMigrationRecords(fixture.data_id, {record})});
+    WriteMigrationJournal(fixture.root, journal);
+    assert(std::filesystem::file_size(fixture.root / kMigrationPendingFileName) > (64U << 20U));
+    const auto expected = std::move(journal.files.front().after);
+    journal.files.clear();
+    RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+    assert(!ReadMigrationJournal(fixture.root));
+    assert(ReadMigrationRecords(fixture.root) == std::vector<MigrationRecord>{record});
+    assert(LoadFile(fixture.root / kUsersFileName) == expected);
 }
 }  // namespace
 
@@ -450,5 +530,6 @@ int main(int argc, char** argv) {
     RecordTextWithoutGrammar(); RecordTextUtf8();
     Records(); RecordDamage(); JournalAndVerification(); JournalDamage(); DiskIdentity(); CompletionPreflight(); DirectoryPublication(); PathAliases();
     JournalStatementRestrictions(); ConditionalLedgerOnlyCodec(); SlotImageDimensions();
-    std::cout << "13 migration codec and verification groups passed\n";
+    ParticipantPathsBeforeImages(); LargeUsersParticipant();
+    std::cout << "15 migration codec and verification groups passed\n";
 }

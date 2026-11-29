@@ -18,7 +18,6 @@ namespace chunkdb {
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'S', 'L'};
 constexpr std::size_t kFixedBytes = 4U + 2U + 2U + 16U + 8U + 4U + 4U;
-constexpr std::size_t kMaxRecordsBytes = 1024U * 1024U;
 constexpr std::size_t kMaxSlots = 1024U;
 // Versions 1 to 3 are earlier development layouts. Version 4 carries the table
 // dimensionality, the filter format and an optional owner for each slot.
@@ -73,7 +72,7 @@ void ValidateRecords(const FeedSlotRecords& records) {
         if (slot.owner && !IsValidUserName(*slot.owner)) BadRecords("owner is not a user name");
         encoded_size += 12U + slot.name.size() + (slot.filters.areas.empty() ? 0U : count_bytes + 16U * records.dims * slot.filters.areas.size()) +
             (slot.filters.column_ids ? slot.filters.column_ids->size() * 4U : 0U) + (slot.owner ? 1U + slot.owner->size() : 0U);
-        if (encoded_size > kMaxRecordsBytes) BadRecords("size");
+        if (encoded_size > kMaxFeedSlotRecordsBytes) BadRecords("size");
     }
 }
 }  // namespace
@@ -135,7 +134,7 @@ std::vector<std::uint8_t> SerializeFeedSlotRecords(const FeedSlotRecords& record
 namespace {
 FeedSlotRecords ParseRecords(const std::vector<std::uint8_t>& bytes, const StoreId& epoch,
     std::optional<std::uint8_t> expected_dims) {
-    if (bytes.size() < kFixedBytes || bytes.size() > kMaxRecordsBytes) BadRecords("size");
+    if (bytes.size() < kFixedBytes || bytes.size() > kMaxFeedSlotRecordsBytes) BadRecords("size");
     const auto version = ReadLe16(bytes, 4U);
     if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin())) BadRecords("magic");
     if (version >= 1U && version < kVersion) throw EarlierDevelopmentFormatError();
@@ -237,8 +236,8 @@ std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& 
     }
     const auto size = std::filesystem::file_size(path, ec);
     if (ec) throw std::runtime_error("cannot size " + path.string() + ": " + ec.message());
-    if (size > kMaxRecordsBytes) BadRecords("size");
-    return ParseFeedSlotRecords(LoadFile(path), epoch);
+    if (size > kMaxFeedSlotRecordsBytes) BadRecords("size");
+    return ParseFeedSlotRecords(LoadFile(path, kMaxFeedSlotRecordsBytes), epoch);
 }
 
 std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& dir, const StoreId& epoch,

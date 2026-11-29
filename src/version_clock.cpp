@@ -17,6 +17,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "checkpoint.hpp"
+#include "shared_file_input.hpp"
 #include "change_feed.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/bit_codec.hpp"
@@ -57,9 +58,7 @@ constexpr auto kLastVersionReservationStart =
 // treated as damage, never as a fresh clock, so a lost or corrupted record can
 // never silently reset the clock and reissue an already-exposed token.
 constexpr std::array<std::uint8_t, 4> kVersionClockMagic = {'C', 'K', 'V', 'R'};
-constexpr std::size_t kVersionClockRecordSize = 16;
 constexpr std::array<std::uint8_t, 4> kInitializedMarkerMagic = {'C', 'K', 'I', 'D'};
-constexpr std::size_t kInitializedMarkerRecordSize = 16;
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeInitializedMarker() {
     std::vector<std::uint8_t> bytes;
@@ -158,12 +157,12 @@ void ChunkStore::InitializeVersionClock(bool store_preexisting, const std::error
             initialized_exists_ec.message());
     }
     if (initialized_marker_present) {
-        const auto marker_bytes = LoadFile(initialized_marker_path);
-        if (!IsValidInitializedMarker(marker_bytes)) {
-            throw std::runtime_error(
-                "initialized-store marker is invalid: " +
-                initialized_marker_path.string() +
-                "; run chunkdb_admin rebuild-version-clock to replace it");
+        const auto advice = "; run chunkdb_admin rebuild-version-clock to replace it";
+        try {
+            if (!IsValidInitializedMarker(LoadFile(initialized_marker_path, kInitializedMarkerRecordSize)))
+                throw std::runtime_error("initialized-store marker is invalid: " + initialized_marker_path.string() + advice);
+        } catch (const FileSizeLimitError& error) {
+            throw std::runtime_error("initialized-store marker is invalid: " + std::string(error.what()) + advice);
         }
     }
 
@@ -260,7 +259,7 @@ void ChunkStore::InitializeVersionClock(bool store_preexisting, const std::error
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_VERSION_READ_FAIL_ONCE")) {
                 throw std::runtime_error("injected version bookkeeping read failure");
             }
-            bytes = LoadFile(version_clock_path_);
+            bytes = LoadFile(version_clock_path_, kVersionClockRecordSize);
         }
     } catch (const std::exception& e) {
         // Present but unreadable: treat as damage, never as a reset
@@ -353,7 +352,7 @@ std::uint64_t ChunkStore::VersionClockCeilingForNameMove() {
     // ceiling published to writers. Reopening after the move would use it.
     std::uint64_t recorded = 0U;
     if (std::filesystem::file_size(version_clock_path_) != kVersionClockRecordSize ||
-        !TryParseVersionClockRecord(LoadFile(version_clock_path_), &recorded)) {
+        !TryParseVersionClockRecord(LoadFile(version_clock_path_, kVersionClockRecordSize), &recorded)) {
         throw std::runtime_error("invalid version clock record before name move: " + version_clock_path_.string());
     }
     return std::max(recorded, version_clock_ceiling_.load(std::memory_order_relaxed));
@@ -382,7 +381,7 @@ void ChunkStore::WriteVersionClockCeiling(std::uint64_t ceiling) {
             "CHUNKDB_FAILPOINT_VERSION_EXTENSION_AFTER_REPLACE_BEFORE_DIR_SYNC_ONCE" : nullptr,
         /*enable_generic_failpoints=*/false,
         /*before_replace=*/[] {
-            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_VERSION_EXTENSION_BEFORE_REPLACE_ONCE")) ExitAbruptly(86);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_VERSION_EXTENSION_BEFORE_REPLACE_ONCE");
         },
         /*after_replace_crash_failpoint=*/"CHUNKDB_FAILPOINT_CRASH_VERSION_EXTENSION_AFTER_REPLACE_ONCE");
 }

@@ -4,6 +4,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "shared_file_input.hpp"
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
 #include "chunk_store_internal.hpp"
@@ -412,15 +413,13 @@ Users DecodeUsers(const std::vector<std::uint8_t>& bytes) {
 }
 
 std::optional<Users> ReadUsersFile(const std::filesystem::path& data_dir) {
-    const auto path = data_dir / kUsersFileName;
-    if (!std::filesystem::exists(path)) {
-        return std::nullopt;
-    }
-    // Checked before the file is read whole.
-    if (std::filesystem::file_size(path) > kMaxUsersFileBytes) {
+    try {
+        const auto bytes = ReadOptionalRegularFile(data_dir / kUsersFileName, kMaxUsersFileBytes, "users file");
+        if (!bytes) return std::nullopt;
+        return DecodeUsers(*bytes);
+    } catch (const FileSizeLimitError&) {
         throw std::invalid_argument("chunkdb.users is larger than " + std::to_string(kMaxUsersFileBytes) + " bytes");
     }
-    return DecodeUsers(LoadFile(path));
 }
 
 void WriteUsersFile(const std::filesystem::path& data_dir, const Users& users, bool* out_replaced) {

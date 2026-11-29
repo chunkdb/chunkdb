@@ -53,6 +53,7 @@ Later 2.x servers still open valid 2.0 data.
 
 A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
 A binary with `slot_filters` also needs multi-area slot support to open tables whose [`chunkdb.slots`](STORAGE_FORMAT.md#feed-slots-and-archives) header carries flag `0x2`.
+An older binary can refuse a pending migration that exceeds its previous journal or users image limit. Finish migration recovery with the newer binary before downgrading.
 To use a binary lacking a feature, restore the whole consistent backup identified above.
 Use a restore tool that supports that backup's recorded features; restore refuses backed-up tables without `table_lineage`, which every table a 2.0 build creates has.
 Dropping records or manually clearing masks does not establish a supported rollback.

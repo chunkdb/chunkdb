@@ -282,9 +282,9 @@ crypto::Sha256Digest IndexFileDigest(std::istream& input, std::uint64_t file_byt
 std::uint64_t IndexInventoryFileBytes(const IndexInventoryHeader& header) {
     RequireInventory(header);
     const auto entry_bytes = static_cast<std::uint64_t>(8U * header.dims + 48U);
-    if (header.count > (std::numeric_limits<std::uint64_t>::max() - 64U) / entry_bytes)
+    if (header.count > (std::numeric_limits<std::uint64_t>::max() - kEmptyIndexInventoryBytes) / entry_bytes)
         throw std::invalid_argument("index inventory length overflows");
-    return 64U + header.count * entry_bytes;
+    return kEmptyIndexInventoryBytes + header.count * entry_bytes;
 }
 
 namespace {

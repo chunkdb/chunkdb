@@ -48,8 +48,11 @@ void AtomicWrite(
     bool* out_replaced = nullptr,
     const char* after_rename_failpoint = nullptr,
     bool enable_generic_failpoints = true,
-    void (*before_replace)() = nullptr,
+    const std::function<void()>& before_replace = {},
     const char* after_replace_crash_failpoint = nullptr);
+// Installs an already prepared file with AtomicWrite's replacement policy.
+[[nodiscard]] std::error_code ReplaceAtomicFile(
+    const std::filesystem::path& prepared, const std::filesystem::path& target);
 void AtomicWriteStream(
     const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced = nullptr,

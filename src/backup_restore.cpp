@@ -37,7 +37,6 @@
 
 namespace chunkdb {
 namespace {
-void Crash(const char* point) noexcept { if (ConsumeFailpointEnv(point)) ExitAbruptly(86); }
 void ExclusiveMove(const std::filesystem::path& from, const std::filesystem::path& to) {
 #ifdef _WIN32
     if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(), MOVEFILE_WRITE_THROUGH) == 0)
@@ -142,7 +141,7 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
                 remaining -= count;
             }
         }, true, true);
-        Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_INDEX_LOG_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_INDEX_LOG_ONCE");
     }
     header.table_id = new_epoch;
     AtomicWriteStream(inventory_path, [&](const AtomicFileSink& sink) {
@@ -151,7 +150,7 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
         WriteIndexInventory(output, header, entries);
         if (!output) throw std::runtime_error("failed to rewrite restored coordinate inventory");
     }, true, true);
-    Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_INDEX_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_INDEX_ONCE");
 }
 } // namespace
 StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
@@ -214,7 +213,7 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
                 geometry, coord, old_epoch, new_epoch, manifest.features);
             AtomicWrite(path, bytes, true, true);
         }
-        Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_FILE_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_FILE_ONCE");
     }
     RewriteRetainedIndex(directory, geometry, old_epoch, new_epoch);
     if (auto slots = ReadFeedSlotRecords(directory, old_epoch, geometry.dims())) {
@@ -229,7 +228,7 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     // or below this cut. Reservations above it belonged to the old
     // epoch, so publish its checked successor before the new identity.
     AtomicWrite(directory / "chunkdb.version", SerializeVersionClockRecord(cut.revision + 1U), true, true);
-    Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_FORK_CLOCK_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_FORK_CLOCK_ONCE");
     // A narrowing or DROP NULL check running when the backup was taken
     // belongs to the backed-up table, not to this one.
     manifest.schema = WithoutPendingNarrowing(manifest.schema);
@@ -243,7 +242,7 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     // A new epoch is no copy of a primary: the restored table takes writes.
     manifest.follower.reset();
     AtomicWrite(StoreManifestPath(directory), SerializeStoreManifest(manifest), true, true);
-    Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_REWRITE_TABLE_ONCE");
     return new_epoch;
 }
 void RestoreBackup(const std::filesystem::path& source, const std::filesystem::path& destination) {
@@ -271,7 +270,7 @@ void RestoreBackup(const std::filesystem::path& source, const std::filesystem::p
     std::ostringstream findings;
     const auto verified = VerifyDataDirectory(backup, findings);
     if (verified.errors != 0U) throw std::runtime_error("backup storage verification failed: " + findings.str());
-    Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE");
     EnsureDirectoryPathExists(target.parent_path(), true);
     for (const auto& entry : backup_detail::DirectoryEntries(target.parent_path()))
         if (entry.path().filename().string().rfind(".chunkdb.restore.", 0U) == 0U)
@@ -285,16 +284,16 @@ void RestoreBackup(const std::filesystem::path& source, const std::filesystem::p
         if (!PublishNewFile(temporary / kRestoreIncompleteName, std::vector<std::uint8_t>{'C', 'K', 'R', 'I'}))
             throw std::runtime_error("restore temporary directory is already owned");
         SyncDirectoryPath(target.parent_path());
-        Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE");
         EnsureDirectoryPathExists(temporary / "tables", true);
         for (const auto& file : record.files) {
             const auto copied = CopyBackupFile(backup / file.relative_path, temporary, file.relative_path, file.size);
             if (copied.crc32 != file.crc32) throw std::runtime_error("backup changed while being restored");
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RESTORE_COPY_FAIL_ONCE"))
                 throw std::runtime_error("injected restore copy failure");
-            Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_FILE_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_FILE_ONCE");
         }
-        Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_ONCE");
         auto directory_manifest = *ReadDataDirManifest(temporary);
         RequireOpenableFeatures(directory_manifest.features, AccessMode::kReadWrite);
         const auto old_directory_id = directory_manifest.data_dir_id;
@@ -319,7 +318,7 @@ void RestoreBackup(const std::filesystem::path& source, const std::filesystem::p
         for (auto& file : record.files) file = InspectBackupFile(temporary, file.relative_path);
         ValidateBackupContents(temporary, record);
         SyncBackupTree(temporary);
-        Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_SYNC_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_SYNC_ONCE");
         // An initially empty target may still be used, but only if it is empty
         // now. The final exclusive rename never overwrites a competing entry.
         RequireBackupTarget(backup, target);
@@ -327,9 +326,9 @@ void RestoreBackup(const std::filesystem::path& source, const std::filesystem::p
             throw std::runtime_error("restore destination ceased to be empty");
         ExclusiveMove(temporary, target);
         moved = true;
-        Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_RENAME_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_RENAME_ONCE");
         SyncDirectoryPath(target.parent_path());
-        Crash("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_PARENT_SYNC_ONCE");
         CompleteBackupGuard(target, kRestoreIncompleteName, "RESTORE");
         // No cleanup or fallible callback follows the completion point.
     } catch (const CommitOwnerRestoreOwnershipError&) {

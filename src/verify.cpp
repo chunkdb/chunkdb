@@ -40,6 +40,7 @@
 #include "archive_base_format.hpp"
 #include "txn_intent_format.hpp"
 #include "shared_file_input.hpp"
+#include "snapshot_generation.hpp"
 #include "commit_group_coordinator.hpp"
 
 #ifdef _WIN32
@@ -184,20 +185,8 @@ struct CheckedIndex {
     std::map<chunkdb::ChunkCoord, std::uint64_t> wal_cuts;
 };
 
-void RequirePlain(const std::filesystem::path& path, bool directory = false) {
-    std::error_code error;
-    const auto status = std::filesystem::symlink_status(path, error);
-    if (error || (directory ? !std::filesystem::is_directory(status) : !std::filesystem::is_regular_file(status)))
-        throw std::runtime_error("missing or non-plain checked path " + path.string());
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
-        throw std::runtime_error("checked path is a reparse point " + path.string());
-#endif
-}
-
 std::vector<std::uint8_t> ReadSmallRecord(const std::filesystem::path& path, std::size_t limit) {
-    RequirePlain(path);
+    chunkdb::RequirePlainPath(path);
     chunkdb::SharedFileInput input(path);
     if (!input) throw std::runtime_error("cannot open checked record " + path.string());
     std::vector<std::uint8_t> bytes(limit + 1U);
@@ -236,7 +225,7 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
     std::map<chunkdb::LargeChunkCoord, chunkdb::IndexInventoryEntry> entries;
     const auto path = root / chunkdb::kChunkIndexFileName;
     ++counters->checked;
-    RequirePlain(path);
+    chunkdb::RequirePlainPath(path);
     chunkdb::SharedFileInput inventory(path);
     if (!inventory) throw std::runtime_error("missing or unreadable coordinate inventory");
     result.inventory = chunkdb::ReadIndexInventory(inventory, Measure(inventory, path), geometry,
@@ -245,7 +234,7 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
     const auto read_log = [&](const std::filesystem::path& log_path, const chunkdb::LargeChunkCoord& large,
         std::optional<std::uint64_t> cut, bool listed) {
         ++counters->checked;
-        RequirePlain(log_path);
+        chunkdb::RequirePlainPath(log_path);
         chunkdb::SharedFileInput input(log_path);
         if (!input) throw std::runtime_error("missing or unreadable coordinate log " + log_path.string());
         const auto size = Measure(input, log_path);
@@ -268,7 +257,7 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
     };
     for (const auto& [large, entry] : entries) {
         auto selected = chunkdb::LargeChunkDirectory(root, large, geometry.dims()) / chunkdb::kChunkIndexFileName;
-        RequirePlain(selected.parent_path(), true);
+        chunkdb::RequirePlainPath(selected.parent_path(), true);
         auto cut = entry.committed_bytes;
         if (result.inventory.compaction_pending) {
             if (!MatchesReplacement(selected, entry)) {
@@ -283,7 +272,7 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
     for (const auto& directory : chunkdb::backup_detail::DirectoryEntries(root)) {
         chunkdb::LargeChunkCoord large{};
         if (!chunkdb::ParseLargeChunkName(directory.path().filename().string(), geometry.dims(), &large)) continue;
-        RequirePlain(directory.path(), true);
+        chunkdb::RequirePlainPath(directory.path(), true);
         if (entries.contains(large)) continue;
         const auto log = directory.path() / chunkdb::kChunkIndexFileName;
         if (!std::filesystem::exists(log)) continue;
@@ -303,7 +292,7 @@ std::map<chunkdb::ChunkCoord, std::uint64_t> VisibilityCuts(const std::filesyste
     const auto admit_cut = [&](const chunkdb::ChunkCoord& coord, std::uint64_t cut) {
         const auto path = chunkdb::ChunkWalPath(root, geometry, coord);
         if (cut != 0U) {
-            RequirePlain(path);
+            chunkdb::RequirePlainPath(path);
             if (std::filesystem::file_size(path) < cut) throw std::runtime_error("rollback WAL is shorter than its committed cut");
         }
         const auto [at, inserted] = cuts.emplace(coord, cut);
@@ -313,7 +302,7 @@ std::map<chunkdb::ChunkCoord, std::uint64_t> VisibilityCuts(const std::filesyste
     for (const auto& file : chunkdb::backup_detail::DirectoryEntries(directory)) {
         const auto name = file.path().filename().string();
         if (IsTmpArtifactName(name) || file.path().extension() != ".rollback") continue;
-        RequirePlain(file.path());
+        chunkdb::RequirePlainPath(file.path());
         const bool transaction = chunkdb::IsTxnIntentArtifactName(name);
         const auto bytes = transaction
             ? chunkdb::LoadRecoveryTxnIntent(file.path(), geometry.dims(), manifest.store_id)
@@ -381,7 +370,7 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
         if (std::filesystem::exists(wal_path)) {
             ++counters->checked;
             const auto cut = index->wal_cuts.find(coord);
-            RequirePlain(wal_path);
+            chunkdb::RequirePlainPath(wal_path);
             chunkdb::SharedFileInput input(wal_path);
             const auto measured = Measure(input, wal_path);
             const auto admitted = cut == index->wal_cuts.end() ? measured : cut->second;
@@ -726,7 +715,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                     version_path,
                     size_ec ? size_ec.message() : "expected exactly 16 bytes");
             } else {
-                const auto bytes = chunkdb::LoadFile(version_path);
+                const auto bytes = chunkdb::LoadFile(version_path, chunkdb::kVersionClockRecordSize);
                 std::uint64_t ceiling = 0;
                 if (!chunkdb::TryParseVersionClockRecord(bytes, &ceiling)) {
                     Report(
@@ -755,7 +744,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         try {
             std::uint64_t generation = 0;
             if (!chunkdb::TryParseSnapshotGenerationRecord(
-                    chunkdb::LoadFile(snapshot_path),
+                    chunkdb::LoadFile(snapshot_path, chunkdb::kSnapshotGenerationRecordSize),
                     &generation)) {
                 Report(
                     counters,
@@ -802,7 +791,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         ++counters->checked;
         try {
             if (!chunkdb::IsValidInitializedStoreMarker(
-                    chunkdb::LoadFile(initialized_path))) {
+                    chunkdb::LoadFile(initialized_path, chunkdb::kInitializedMarkerRecordSize))) {
                 Report(
                     counters,
                     true,
@@ -878,7 +867,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             continue;
         }
         has_storage_artifacts = true;
-        try { RequirePlain(entry.path(), true); }
+        try { chunkdb::RequirePlainPath(entry.path(), true); }
         catch (const std::exception& error) {
             Report(counters, true, "large_chunk_path_invalid", entry.path(), error.what());
             continue;
@@ -901,7 +890,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                 chunkdb::ParseChunkFileStem(file.path().stem().string(), geometry.dims(), &coord);
 
             if (ext == ".chk" || ext == ".wal") {
-                try { RequirePlain(file.path()); }
+                try { chunkdb::RequirePlainPath(file.path()); }
                 catch (const std::exception& error) {
                     Report(counters, true, "chunk_path_invalid", file.path(), error.what());
                     continue;
@@ -1219,7 +1208,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (name == chunkdb::kCatalogRevisionFileName) {
             ++counters->checked;
             try {
-                (void)chunkdb::DecodeCatalogRevision(chunkdb::LoadFile(entry.path()));
+                if (!chunkdb::ReadCatalogRevision(data_dir))
+                    throw std::runtime_error("catalog revision record disappeared during verification");
             } catch (const std::exception& error) {
                 // The next catalog statement or catalog watch replaces it with a new epoch.
                 Report(counters, false, "catalog_revision_invalid", entry.path(), error.what());
@@ -1231,7 +1221,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             try {
                 if (!std::filesystem::is_regular_file(entry.symlink_status()))
                     throw std::runtime_error("users record is not a regular file");
-                (void)chunkdb::DecodeUsers(chunkdb::LoadFile(entry.path()));
+                if (!chunkdb::ReadUsersFile(data_dir)) throw std::runtime_error("users file disappeared during verification");
             } catch (const std::exception& error) {
                 Report(counters, true, "users_invalid", entry.path(), error.what());
             }
@@ -1276,7 +1266,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     if (expected) {
         if (!Present(tables_dir)) return;
         try {
-            RequirePlain(tables_dir, true);
+            chunkdb::RequirePlainPath(tables_dir, true);
         } catch (const std::runtime_error& error) {
             Report(counters, true, "feature_ownership_invalid", tables_dir, error.what());
             return;

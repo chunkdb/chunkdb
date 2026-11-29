@@ -5,10 +5,18 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
 namespace chunkdb {
+
+[[nodiscard]] std::system_error BuildErrnoError(
+    std::string_view action, const std::filesystem::path& path, int error);
+#ifdef _WIN32
+[[nodiscard]] std::system_error BuildWin32Error(
+    std::string_view action, const std::filesystem::path& path, unsigned long error);
+#endif
 
 // A file or directory sync (fsync, fdatasync, F_FULLFSYNC, FlushFileBuffers)
 // that failed. The kernel may already have dropped the dirty pages, so a
@@ -24,7 +32,8 @@ class SyncFailedError : public std::system_error {
 void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label);
 void SyncOwnerDirectoryHandle(void* handle, const std::filesystem::path& label);
 #else
-void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label);
+// Use fsync on POSIX filesystems where the caller also needs file metadata.
+void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label, bool sync_metadata = false);
 void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label);
 #endif
 

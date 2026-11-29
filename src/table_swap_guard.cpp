@@ -1,12 +1,12 @@
 #include "table_swap_guard.hpp"
 
 #include <algorithm>
-#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <vector>
 
+#include "shared_file_input.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/table_catalog.hpp"
@@ -50,17 +50,10 @@ void Validate(const std::filesystem::path& path, const SwapGuard& guard) {
 }
 
 std::optional<SwapGuard> ReadGuard(const std::filesystem::path& path) {
-    const auto type = EntryType(path);
-    if (type == std::filesystem::file_type::not_found) return std::nullopt;
-    if (type != std::filesystem::file_type::regular) Bad(path, "record is not a regular file");
-    const auto size = std::filesystem::file_size(path);
-    if (size < kNoNamesSize + 2U || size > kMaxSize) Bad(path, "record length");
-    std::ifstream input(path, std::ios::binary);
-    if (!input) Bad(path, "cannot read record");
-    Bytes bytes(static_cast<std::size_t>(size));
-    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!input || input.peek() != std::char_traits<char>::eof() || input.bad())
-        Bad(path, "record changed while reading");
+    const auto image = ReadOptionalRegularFile(path, kMaxSize, "swap guard");
+    if (!image) return std::nullopt;
+    const auto& bytes = *image;
+    if (bytes.size() < kNoNamesSize + 2U) Bad(path, "record length");
     if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin()) || ReadLe16(bytes, 4U) != 1U || ReadLe16(bytes, 6U) != 0U)
         Bad(path, "magic, version or reserved field");
     const auto end = bytes.size() - 4U;
@@ -142,9 +135,6 @@ SwapStep NextStep(const std::filesystem::path& root, const SwapPaths& paths, con
     }
 }
 
-void Crash(const char* key) {
-    if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
-}
 
 void InjectFailure(const char* key, const char* action, const std::filesystem::path& path) {
     if (ConsumeFailpointEnv(key))
@@ -155,17 +145,17 @@ void RemoveGuard(const SwapPaths& paths, const std::filesystem::path& root) {
     InjectFailure("CHUNKDB_FAILPOINT_SWAP_TABLES_REMOVE_GUARD_FAIL_ONCE", "removing swap guard", paths.pending);
     if (!std::filesystem::remove(paths.pending))
         throw std::runtime_error("swap guard disappeared: " + paths.pending.string());
-    Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_UNLINK_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_UNLINK_ONCE");
     InjectFailure("CHUNKDB_FAILPOINT_SWAP_TABLES_REMOVE_SYNC_FAIL_ONCE", "syncing swap guard removal", paths.pending);
     SyncDirectoryPath(root);
-    Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_REMOVE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_REMOVE_ONCE");
 }
 
 std::error_code ParkFirst(const SwapPaths& paths) {
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_PARK_FIRST_FAIL_ONCE"))
         return std::make_error_code(std::errc::io_error);
     const auto moved = MoveDirectoryNoReplace(paths.first, paths.parked);
-    if (!moved) Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_PARK_FIRST_ONCE");
+    if (!moved) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_PARK_FIRST_ONCE");
     return moved;
 }
 
@@ -179,18 +169,18 @@ void Complete(const std::filesystem::path& root, const SwapPaths& paths, SwapSte
             InjectFailure("CHUNKDB_FAILPOINT_SWAP_TABLES_MOVE_SECOND_FAIL_ONCE", "moving second swap table", paths.second);
             if (const auto moved = MoveDirectoryNoReplace(paths.second, paths.first))
                 throw std::filesystem::filesystem_error("cannot move second swap table", paths.second, paths.first, moved);
-            Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_MOVE_SECOND_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_MOVE_SECOND_ONCE");
             [[fallthrough]];
         case SwapStep::kMoveParked:
             InjectFailure("CHUNKDB_FAILPOINT_SWAP_TABLES_MOVE_PARKED_FAIL_ONCE", "moving parked swap table", paths.parked);
             if (const auto moved = MoveDirectoryNoReplace(paths.parked, paths.second))
                 throw std::filesystem::filesystem_error("cannot move parked swap table", paths.parked, paths.second, moved);
-            Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_MOVE_PARKED_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_MOVE_PARKED_ONCE");
             [[fallthrough]];
         case SwapStep::kSync:
             InjectFailure("CHUNKDB_FAILPOINT_SWAP_TABLES_SYNC_FAIL_ONCE", "syncing swapped tables", paths.tables);
             SyncDirectoryPath(paths.tables);
-            Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_TABLES_SYNC_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_TABLES_SYNC_ONCE");
             RemoveGuard(paths, root);
             break;
     }
@@ -292,7 +282,7 @@ void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
         recovery_required = TableSwapPending(root);
         throw;
     }
-    Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_SYNC_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_SYNC_ONCE");
     if (const auto moved = ParkFirst(paths)) {
         // The first rename failed without moving either table. Refuse only
         // after durably taking back the decision.

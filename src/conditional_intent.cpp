@@ -30,7 +30,6 @@ namespace {
 
 constexpr std::array<std::uint8_t, 4> kRollbackIntentMagic = {'C', 'K', 'R', 'B'};
 constexpr std::array<std::uint8_t, 4> kCommittedIntentMagic = {'C', 'K', 'R', 'C'};
-constexpr std::size_t kRollbackIntentRecordSize = 16;
 constexpr std::string_view kRollbackIntentSuffix = ".rollback";
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeConditionalIntent(
@@ -148,11 +147,6 @@ std::filesystem::path WalPathForConditionalIntent(
 
 namespace {
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
 }  // namespace
 
@@ -374,8 +368,10 @@ std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
     if (existing) {
         ConditionalIntentState existing_state = ConditionalIntentState::kRollback;
         std::uint64_t existing_boundary = 0;
-        if (!TryParseIntent(
-                LoadFile(intent_path), &existing_state, &existing_boundary)) {
+        SharedFileHandle input(intent_path);
+        const auto size = input.Size();
+        if (size != kRollbackIntentRecordSize ||
+            !TryParseIntent(ReadMeasuredFile(input, size, intent_path), &existing_state, &existing_boundary)) {
             PoisonDurability(
                 "invalid pre-existing conditional intent " +
                 intent_path.string());
@@ -383,6 +379,7 @@ std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
                 "invalid pre-existing conditional intent: " +
                 intent_path.string());
         }
+        input.Close();
         (void)existing_boundary;
         if (existing_state == ConditionalIntentState::kRollback) {
             PoisonDurability(

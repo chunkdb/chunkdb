@@ -15,13 +15,6 @@
 #include "wal_replay.hpp"
 #include "shared_file_input.hpp"
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace chunkdb {
 
 namespace {
@@ -40,16 +33,6 @@ std::vector<std::uint8_t> Prefix(std::istream& input, std::size_t count) {
     if (input.gcount() != static_cast<std::streamsize>(count))
         throw std::runtime_error("coordinate artifact header is truncated");
     return bytes;
-}
-void RequirePlainPath(const std::filesystem::path& path, bool directory) {
-    const auto status = std::filesystem::symlink_status(path);
-    if (directory ? !std::filesystem::is_directory(status) : !std::filesystem::is_regular_file(status))
-        throw std::runtime_error("coordinate artifact is not an owned plain path: " + path.string());
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
-        throw std::runtime_error("coordinate artifact is a reparse point: " + path.string());
-#endif
 }
 }
 

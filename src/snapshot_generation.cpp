@@ -34,6 +34,7 @@
 #include "chunkdb/zrle.hpp"
 
 #include "snapshot_generation.hpp"
+#include "shared_file_input.hpp"
 #include "txn_history.hpp"
 #include "file_permissions.hpp"
 
@@ -63,7 +64,6 @@ constexpr std::uint64_t kReadOnlySnapshotBackoffMaxUs = 20'000;
 constexpr std::string_view kSnapshotGenerationFile = "chunkdb.snapshot";
 constexpr std::array<std::uint8_t, 4> kSnapshotGenerationMagic = {
     'C', 'K', 'S', 'G'};
-constexpr std::size_t kSnapshotGenerationRecordSize = 16;
 thread_local std::vector<ChunkStore*> g_snapshot_write_stack;
 
 // A snapshot artifact that exists but cannot be read *right now*. On Windows
@@ -416,15 +416,11 @@ class MappedSnapshotCounter {
     return {session, state};
 }
 
-void CrashAtSnapshotFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
 [[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(
     const std::filesystem::path& path,
-    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>* reader = nullptr) {
+    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>* reader = nullptr,
+    std::uint64_t limit = std::numeric_limits<std::uint64_t>::max()) {
     std::error_code status_ec;
     const auto status = std::filesystem::symlink_status(path, status_ec);
     if (status_ec == std::errc::no_such_file_or_directory ||
@@ -444,8 +440,11 @@ void CrashAtSnapshotFailpoint(const char* key) {
     try {
         return {
             .present = true,
-            .bytes = reader == nullptr ? LoadFile(path) : (*reader)(path),
+            .bytes = reader == nullptr ? LoadFile(path, limit) : (*reader)(path),
         };
+    } catch (const FileSizeLimitError&) {
+        // A present fixed record with an invalid extent is malformed.
+        return {.present = true, .bytes = {}};
     } catch (const std::exception& load_error) {
         // An atomic replacement/removal between status and open is namespace
         // instability, not proof of damage. If the path is now absent, record
@@ -522,7 +521,7 @@ void CrashAtSnapshotFailpoint(const char* key) {
     observation(collection, ReadOnlySnapshotArtifact::kImage);
     snapshot.wal = ReadArtifactForSnapshot(wal_path);
     observation(collection, ReadOnlySnapshotArtifact::kWal);
-    snapshot.intent = ReadArtifactForSnapshot(intent_path);
+    snapshot.intent = ReadArtifactForSnapshot(intent_path, nullptr, kRollbackIntentRecordSize);
     snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
     observation(collection, ReadOnlySnapshotArtifact::kIntent);
     return snapshot;
@@ -531,7 +530,7 @@ void CrashAtSnapshotFailpoint(const char* key) {
 [[nodiscard]] SnapshotGenerationObservation ReadSnapshotGeneration(
     const std::filesystem::path& path,
     bool record_required) {
-    const auto artifact = ReadArtifactForSnapshot(path);
+    const auto artifact = ReadArtifactForSnapshot(path, nullptr, kSnapshotGenerationRecordSize);
     if (!artifact.present) {
         // Generation zero is the implicit stable epoch of a store no writer
         // has opened yet. A writer durably creates an odd record before it
@@ -815,7 +814,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     }
 
     const auto artifact =
-        ReadArtifactForSnapshot(snapshot_generation_path_);
+        ReadArtifactForSnapshot(snapshot_generation_path_, nullptr, kSnapshotGenerationRecordSize);
     std::uint64_t persisted = 0;
     if (artifact.present &&
         !TryParseSnapshotGenerationRecord(
@@ -835,7 +834,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
         // not run, and only a writer runs it.
         if ((persisted & 1U) != 0U &&
             !SnapshotWriterLease(SnapshotLeasePath(data_dir_, false), SnapshotWriterLease::Role::kReader).WriterPresent()) {
-            const auto again = ReadArtifactForSnapshot(snapshot_generation_path_);
+            const auto again = ReadArtifactForSnapshot(snapshot_generation_path_, nullptr, kSnapshotGenerationRecordSize);
             std::uint64_t current = 0;
             if (again.present && !TryParseSnapshotGenerationRecord(again.bytes, &current)) {
                 throw std::runtime_error(
@@ -891,7 +890,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     }
     snapshot_generation_ = recovery_generation;
     snapshot_generation_record_seen_ = true;
-    CrashAtSnapshotFailpoint(
+    CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
 }
 
@@ -910,7 +909,7 @@ void ChunkStore::FinishSnapshotGenerationRecovery() {
         throw std::runtime_error(
             "injected snapshot generation end failure");
     }
-    CrashAtSnapshotFailpoint(
+    CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
     // Recovery has completed all artifact mutations. The durable session
     // remains odd until clean shutdown; live readers use this mapped bracket.
@@ -942,7 +941,7 @@ void ChunkStore::BeginSnapshotGenerationWrite() {
         if (snapshot_generation_mapping_->CompareExchange(current, desired)) {
             if (first) {
                 stats_snapshot_generation_odd_publications_.fetch_add(1, std::memory_order_relaxed);
-                CrashAtSnapshotFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
             }
             break;
         }
@@ -962,7 +961,7 @@ void ChunkStore::FinishSnapshotGenerationWrite() {
                 AbandonSnapshotGenerationWrite(true);
                 throw std::runtime_error("injected snapshot generation end failure");
             }
-            CrashAtSnapshotFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
         }
         auto desired = current - kGenerationCountOne;
         if (last && !failed) desired = (desired + kGenerationEpochStep) & ~kGenerationOdd;

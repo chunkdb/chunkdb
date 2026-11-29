@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <system_error>
 
+#include "shared_file_input.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
@@ -213,46 +214,6 @@ void AppendOption(std::vector<std::uint8_t>& out, std::uint16_t type, std::uint6
     WriteLe16(out, type);
     WriteLe16(out, 8U);
     WriteLe64(out, value);
-}
-
-// Returns the file's bytes, or std::nullopt when the file does not exist.
-std::optional<std::vector<std::uint8_t>> ReadManifestFile(
-    const std::filesystem::path& path,
-    std::size_t max_size,
-    const char* what) {
-    std::error_code status_ec;
-    const auto status = std::filesystem::symlink_status(path, status_ec);
-    if (status_ec == std::errc::no_such_file_or_directory ||
-        (!status_ec && status.type() == std::filesystem::file_type::not_found)) {
-        return std::nullopt;
-    }
-    if (status_ec) {
-        throw std::runtime_error(
-            std::string("cannot inspect ") + what + " " + path.string() + ": " +
-            status_ec.message());
-    }
-    if (status.type() != std::filesystem::file_type::regular) {
-        throw std::runtime_error(std::string(what) + " " + path.string() + " is not a regular file");
-    }
-    std::error_code size_ec;
-    const auto size = std::filesystem::file_size(path, size_ec);
-    if (size_ec) {
-        throw std::runtime_error(
-            std::string("cannot inspect ") + what + " " + path.string() + ": " +
-            size_ec.message());
-    }
-    if (size > max_size) {
-        throw std::runtime_error(
-            std::string(what) + " " + path.string() + " is damaged (size is " +
-            std::to_string(size) + " bytes, more than " + std::to_string(max_size) +
-            "); restore it from a backup of this data directory");
-    }
-    try {
-        return LoadFile(path);
-    } catch (const std::exception& e) {
-        throw std::runtime_error(
-            std::string("cannot read ") + what + " " + path.string() + ": " + e.what());
-    }
 }
 
 [[nodiscard]] bool StartsWith(const std::string& text, std::string_view prefix) {
@@ -477,7 +438,7 @@ StoreManifest ParseStoreManifest(const std::vector<std::uint8_t>& bytes) {
 
 std::optional<StoreManifest> ReadStoreManifest(const std::filesystem::path& data_dir) {
     const auto path = StoreManifestPath(data_dir);
-    const auto bytes = ReadManifestFile(path, kStoreManifestMaxSize, "table manifest");
+    const auto bytes = ReadOptionalRegularFile(path, kStoreManifestMaxSize, "table manifest");
     if (!bytes.has_value()) {
         return std::nullopt;
     }
@@ -765,7 +726,7 @@ void SetDataDirVersionFloor(DataDirManifest* manifest, std::uint64_t floor) {
 std::optional<DataDirManifest> ReadDataDirManifest(const std::filesystem::path& data_dir) {
     const auto path = DataDirManifestPath(data_dir);
     const auto bytes =
-        ReadManifestFile(path, kDataDirManifestMaxSize, "data directory manifest");
+        ReadOptionalRegularFile(path, kDataDirManifestMaxSize, "data directory manifest");
     if (!bytes.has_value()) {
         return std::nullopt;
     }

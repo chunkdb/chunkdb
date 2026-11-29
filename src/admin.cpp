@@ -7,6 +7,7 @@
 #include <system_error>
 
 #include "backup.hpp"
+#include "shared_file_input.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feature_flags.hpp"
@@ -58,12 +59,14 @@ namespace {
 // Reads a clock record or initialized marker; std::nullopt when it is absent.
 // Inspection and read errors throw, since an unreadable clock may hold a
 // higher ceiling than the rebuild would choose.
-std::optional<std::vector<std::uint8_t>> ReadClockRecord(const std::filesystem::path& path) {
-    std::error_code error;
-    const bool present = std::filesystem::exists(path, error);
-    if (error) throw std::runtime_error("cannot inspect " + path.string() + ": " + error.message());
-    if (!present) return std::nullopt;
-    return LoadFile(path);
+std::optional<std::vector<std::uint8_t>> ReadClockRecord(const std::filesystem::path& path, std::size_t limit) {
+    try {
+        return ReadOptionalRegularFile(path, limit, "clock record or initialized marker");
+    } catch (const FileSizeLimitError&) {
+        // An oversized record is malformed. Let the rebuild replace it just
+        // like one with a bad checksum.
+        return std::vector<std::uint8_t>{};
+    }
 }
 
 void PublishClockRecord(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
@@ -110,11 +113,11 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
             .rewritten = false,
             .marker_rewritten = false,
         };
-        if (const auto bytes = ReadClockRecord(table.table_dir / "chunkdb.version")) {
+        if (const auto bytes = ReadClockRecord(table.table_dir / "chunkdb.version", kVersionClockRecordSize)) {
             std::uint64_t ceiling = 0;
             if (TryParseVersionClockRecord(*bytes, &ceiling)) rebuilt.previous_ceiling = ceiling;
         }
-        const auto marker = ReadClockRecord(table.table_dir / ".chunkdb.initialized");
+        const auto marker = ReadClockRecord(table.table_dir / ".chunkdb.initialized", kInitializedMarkerRecordSize);
         const bool keep = rebuilt.previous_ceiling && *rebuilt.previous_ceiling > table.highest;
         if (keep) {
             rebuilt.ceiling = *rebuilt.previous_ceiling;
