@@ -481,6 +481,7 @@ std::string_view FeedEndMessage(FeedEndCause cause) {
         case FeedEndCause::kSwapped: return "watched table was swapped; watch it again";
         case FeedEndCause::kRenamed: return "watched table was renamed; watch it again";
         case FeedEndCause::kMigrationRecovery: return kMigrationRecoveryRequiredMessage;
+        case FeedEndCause::kPromoted: return "watched table was promoted; watch it again";
     }
     throw std::logic_error("unknown watch end cause");
 }

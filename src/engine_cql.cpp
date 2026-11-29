@@ -881,6 +881,7 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
         [&](const cql::DropTable& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
         [&](const cql::RecoverTable& recover) -> std::optional<CatalogScope> { return tables({recover.table}); },
         [&](const cql::RestoreTable& restore) -> std::optional<CatalogScope> { return tables({restore.name}); },
+        [&](const cql::PromoteTable& promote) -> std::optional<CatalogScope> { return tables({promote.table}); },
         [&](const cql::SwapTables& swap) -> std::optional<CatalogScope> { return tables({swap.first, swap.second}); },
         [&](const cql::CreateSlot& create) -> std::optional<CatalogScope> { return tables({create.table}); },
         [&](const cql::DropSlot& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
@@ -1307,6 +1308,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::DropIndex& drop) { table_change(drop, "DROP INDEX", "drop_index"); },
             [&](const cql::DropTable& drop) { table_change(drop, "DROP TABLE", "drop_table"); },
             [&](const cql::RecoverTable& recover) { table_change(recover, "RECOVER TABLE", "recover_table"); },
+            [&](const cql::PromoteTable& promote) { table_change(promote, "PROMOTE TABLE", "promote_table"); },
             [&](const cql::CompactTombstones& compact) { table_change(compact, "COMPACT TOMBSTONES", "compact_tombstones"); },
             [&](const cql::ShowTableStats& stats) { info.verb = "SHOW TABLE STATS"; info.table = stats.table; },
             [&](const cql::CheckTable& check) { info.verb = "CHECK TABLE"; info.table = check.table; },
@@ -2607,9 +2609,8 @@ std::string CommandEngine::ExecuteStatement(
                                                                : MetricsRegistry::CommandClass::kPointWrite;
                     RequireRight(session, set.table, Right::kWrite);
                     RequireNoVersionInTxn(session, set.if_version);
-                    const auto lease = WriteLease(session, set.table);
+                    const auto lease = WriteLease(session, set.table, "SET BLOCK");
                     ChunkStore& store = lease.store();
-                    RequireLocalWrites(store, set.table, "SET BLOCK");
                     RequireDimensions(store.geometry(), set.dims);
                     const auto& layout = store.geometry().layout();
                     std::vector<ChunkStore::BlockColumnValue> values;
@@ -2649,10 +2650,9 @@ std::string CommandEngine::ExecuteStatement(
                                                                : MetricsRegistry::CommandClass::kPointWrite;
                     RequireRight(session, del.table, Right::kWrite);
                     RequireNoVersionInTxn(session, del.if_version);
+                    const auto lease = WriteLease(session, del.table, "DELETE BLOCK");
                     if (session.transaction != nullptr) {
-                        const auto lease = WriteLease(session, del.table);
                         ChunkStore& store = lease.store();
-                        RequireLocalWrites(store, del.table, "DELETE BLOCK");
                         RequireDimensions(store.geometry(), del.dims);
                         auto message = PublishedMessage(del.publish.get(), store, parameters);
                         RequireTxnMessageRoom(*session.transaction, message);
@@ -2662,8 +2662,6 @@ std::string CommandEngine::ExecuteStatement(
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
-                    const auto lease = WriteLease(session, del.table);
-                    RequireLocalWrites(lease.store(), del.table, "DELETE BLOCK");
                     RequireDimensions(lease.store().geometry(), del.dims);
                     const auto message = PublishedMessage(del.publish.get(), lease.store(), parameters);
                     std::optional<ScopedWriteMessage> publishing;
@@ -2714,9 +2712,8 @@ std::string CommandEngine::ExecuteStatement(
                     RequireNoVersionInTxn(session, set.if_version);
                     if (session.transaction != nullptr && set.if_absent)
                         throw std::invalid_argument("IF ABSENT is not used inside a transaction");
-                    const auto lease = WriteLease(session, set.table);
+                    const auto lease = WriteLease(session, set.table, "SET CHUNK");
                     ChunkStore& store = lease.store();
-                    RequireLocalWrites(store, set.table, "SET CHUNK");
                     const auto& geometry = store.geometry();
                     RequireDimensions(geometry, set.dims);
                     const ChunkCoord coord{set.chunk_x, set.chunk_y, set.chunk_z};
@@ -3618,6 +3615,29 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendInteger(reply, result.bytes);
                     return reply;
                 },
+                [&](const cql::PromoteTable& promote) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireRight(session, promote.table, Right::kAdmin);
+                    std::stop_source cancelled;
+                    const auto request_stop = [&] { cancelled.request_stop(); };
+                    std::stop_callback shutdown(session.backup_cancelled, request_stop);
+                    std::stop_callback statement(StatementStopToken(), request_stop);
+                    std::string reply;
+                    (void)catalog_->PromoteTable(promote.table, cancelled.get_token(), [&](const TablePromotionResult& result) {
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforePromotionReply, promote.table);
+                        Protocol::AppendMapHeader(reply, 4U);
+                        Protocol::AppendBulk(reply, "table");
+                        Protocol::AppendBulk(reply, promote.table);
+                        Protocol::AppendBulk(reply, "epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(result.epoch));
+                        Protocol::AppendBulk(reply, "parent_epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(result.parent_epoch));
+                        Protocol::AppendBulk(reply, "fork_revision");
+                        Protocol::AppendInteger(reply, result.fork_revision);
+                    });
+                    return reply;
+                },
                 [&](const cql::SwapTables& swap) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     // Grants stay with names: each table moves under a name the user administers.
@@ -3885,7 +3905,7 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendBulk(reply, "tables"); Protocol::AppendArrayHeader(reply, readable);
                     for (const auto& table : status.tables) {
                         if (!table.features) continue;
-                        Protocol::AppendMapHeader(reply, 7U);
+                        Protocol::AppendMapHeader(reply, 9U);
                         Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
                         // A frozen table is fenced too; its slots' durable frontier stopped with it.
                         const bool frozen = table.frontier_frozen && table.fence;
@@ -3896,6 +3916,8 @@ std::string CommandEngine::ExecuteStatement(
                         else if (table.fence) Protocol::AppendBulk(reply, *table.fence);
                         else Protocol::AppendNull(reply);
                         flags(*table.features);
+                        Protocol::AppendBulk(reply, "role"); Protocol::AppendBulk(reply, table.follower ? "follower" : "primary");
+                        Protocol::AppendBulk(reply, "epoch"); Protocol::AppendBulk(reply, StoreIdHex(*table.epoch));
                     }
                     Protocol::AppendBulk(reply, "fenced"); Protocol::AppendArrayHeader(reply, status.tables.size() - readable);
                     for (const auto& table : status.tables) {
@@ -4112,12 +4134,15 @@ Table::Lease CommandEngine::TxnLease(SessionState& session, const std::string& t
     return LeaseTxnEntry(txn, TxnTable(txn, table));
 }
 
-Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table) {
+Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table, std::string_view verb) {
     if (session.transaction != nullptr) {
         RequireTxnWriteTable(*session.transaction, table);
-        return TxnLease(session, table);
+        auto lease = TxnLease(session, table);
+        RequireLocalWrites(lease.store(), table, verb);
+        return lease;
     }
     auto lease = AcquireNamedTable(session, table);
+    RequireLocalWrites(lease.store(), table, verb);
     catalog_->RequireDiskRoom(session.table.get());
     return lease;
 }
@@ -4668,9 +4693,8 @@ std::string CommandEngine::BlockWriteWithExpressions(
     // E3); WRITE includes READ.
     RequireRight(session, table, Right::kWrite);
     RequireNoVersionInTxn(session, if_version);
-    const auto lease = WriteLease(session, table);
+    const auto lease = WriteLease(session, table, set != nullptr ? "SET BLOCK" : "DELETE BLOCK");
     ChunkStore& store = lease.store();
-    RequireLocalWrites(store, table, set != nullptr ? "SET BLOCK" : "DELETE BLOCK");
     const Geometry& geometry = store.geometry();
     RequireDimensions(geometry, set != nullptr ? set->dims : del->dims);
     const auto& layout = geometry.layout();

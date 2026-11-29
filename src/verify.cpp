@@ -225,6 +225,20 @@ std::uint64_t Measure(std::istream& input, const std::filesystem::path& path) {
     return static_cast<std::uint64_t>(size);
 }
 
+// Fixed clock and marker records are never read into a size derived from disk.
+std::vector<std::uint8_t> ReadFixedStoreRecord(const std::filesystem::path& path) {
+    constexpr std::size_t size = 16U;
+    RequirePlain(path);
+    chunkdb::SharedFileInput input(path);
+    if (!input) throw std::runtime_error("cannot open checked record " + path.string());
+    if (Measure(input, path) != size) return {};
+    std::vector<std::uint8_t> bytes(size);
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+    if (!input || input.peek() != std::char_traits<char>::eof() || input.bad())
+        throw std::runtime_error("checked record changed while reading " + path.string());
+    return bytes;
+}
+
 bool MatchesReplacement(const std::filesystem::path& path, const chunkdb::IndexInventoryEntry& entry) {
     std::error_code error;
     const auto status = std::filesystem::symlink_status(path, error);
@@ -758,7 +772,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                     version_path,
                     size_ec ? size_ec.message() : "expected exactly 16 bytes");
             } else {
-                const auto bytes = chunkdb::LoadFile(version_path);
+                const auto bytes = ReadFixedStoreRecord(version_path);
                 std::uint64_t ceiling = 0;
                 if (!chunkdb::TryParseVersionClockRecord(bytes, &ceiling)) {
                     Report(
@@ -786,15 +800,16 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         ++counters->checked;
         try {
             std::uint64_t generation = 0;
+            const auto bytes = ReadFixedStoreRecord(snapshot_path);
             if (!chunkdb::TryParseSnapshotGenerationRecord(
-                    chunkdb::LoadFile(snapshot_path),
+                    bytes,
                     &generation)) {
                 Report(
                     counters,
                     true,
                     "snapshot_generation_invalid",
                     snapshot_path,
-                    "expected 16-byte CKSG/u64/CRC32 record");
+                    bytes.empty() ? "expected exactly 16 bytes" : "expected checked CKSG/u64/CRC32 record");
             } else if ((generation & 1U) != 0U) {
                 // The fence is odd for the whole writer session, so every
                 // crash leaves it odd: the next writer open runs recovery.
@@ -833,14 +848,15 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         initialized_marker_present = true;
         ++counters->checked;
         try {
+            const auto bytes = ReadFixedStoreRecord(initialized_path);
             if (!chunkdb::IsValidInitializedStoreMarker(
-                    chunkdb::LoadFile(initialized_path))) {
+                    bytes)) {
                 Report(
                     counters,
                     true,
                     "initialized_marker_invalid",
                     initialized_path,
-                    "expected 16-byte CKID/u64(1)/CRC32 record");
+                    bytes.empty() ? "expected exactly 16 bytes" : "expected checked CKID/u64(1)/CRC32 record");
             }
         } catch (const std::exception& e) {
             Report(
@@ -1271,6 +1287,9 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     }
 
     std::string parked_swap_table;
+    chunkdb::PendingPromotion promotion;
+    const auto& promotion_successor = promotion.successor;
+    bool promotion_inventory_valid = false;
     if (check_tables) {
         ++counters->checked;
         try {
@@ -1292,9 +1311,15 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         }
         ++counters->checked;
         try {
-            if (chunkdb::ValidatePendingTableSwap(data_dir, &parked_swap_table))
-                Report(counters, false, "swap_recovery_pending", data_dir / chunkdb::kTableSwapPendingFileName,
-                    "table swap requires a read-write start to finish");
+            if (chunkdb::ValidatePendingTableSwap(data_dir, &parked_swap_table, &promotion)) {
+                if (promotion_successor.empty()) {
+                    Report(counters, false, "swap_recovery_pending", data_dir / chunkdb::kTableSwapPendingFileName,
+                        "table swap requires a read-write start to finish");
+                } else {
+                    promotion.VerifyInventory();
+                    promotion_inventory_valid = true;
+                }
+            }
         } catch (const std::exception& error) {
             Report(counters, true, "swap_pending_invalid", data_dir / chunkdb::kTableSwapPendingFileName, error.what());
         }
@@ -1352,6 +1377,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             const bool staging = name == ".chunkdb.staging";
             const bool backup = name == chunkdb::kBackupStagingName;
             for (const auto& leftover : chunkdb::backup_detail::DirectoryEntries(entry.path())) {
+                if (staging && (leftover.path() == promotion_successor || leftover.path() == promotion.inventory)) continue;
                 Report(
                     counters, false,
                     backup ? "interrupted_backup" : staging ? "interrupted_table_create" : "interrupted_table_drop",
@@ -1418,6 +1444,10 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         }
         ReportInfo(counters, "foreign_entry", entry.path(), "not a table; ignored");
     }
+    // A checked promotion successor still in staging is part of the verified
+    // catalog even when the live name is empty.
+    if (!promotion_successor.empty() && promotion_successor.parent_path() != tables_dir)
+        tables.push_back(promotion_successor);
     std::sort(tables.begin(), tables.end());
     // Every table's owner context is checked before any table's chunks.
     std::set<chunkdb::StoreId> epochs;
@@ -1458,6 +1488,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     if (!scopes_valid) return;
     for (std::size_t i = 0U; i < tables.size(); ++i) {
         const auto& table = tables[i];
+        const auto errors = counters->errors;
         VerifyTable(table, counters, table_scopes[i]);
         if (counters->tables != nullptr) counters->tables->push_back({table, counters->highest_revision});
         if (check_tables) {
@@ -1474,6 +1505,9 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 Report(counters, true, "feature_ownership_invalid", table, error.what());
             }
         }
+        if (table == promotion_successor && promotion_inventory_valid && counters->errors == errors)
+            Report(counters, false, "swap_recovery_pending", data_dir / chunkdb::kTableSwapPendingFileName,
+                "table promotion requires a read-write start to finish");
     }
 }
 

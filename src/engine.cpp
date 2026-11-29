@@ -1182,7 +1182,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         Protocol::AppendBulk(reply, key);
         Protocol::AppendInteger(reply, value);
     };
-    Protocol::AppendMapHeader(reply, 14);
+    Protocol::AppendMapHeader(reply, 15);
     entry("protocol", kProtocolVersion);
     Protocol::AppendBulk(reply, "server_version");
     Protocol::AppendBulk(reply, config_.server_version);
@@ -1220,6 +1220,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         {"block_selection", 18},
         {"channel_binding", 9},
         {"connection_controls", 7},
+        {"failover"},
         {"feed_progress", 3},
         {"lineage", 6},
         {"messages", 20},
@@ -1285,6 +1286,12 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     entry("max_returning_rows", kMaxReturningRows);
     entry("max_expression_nodes", 256U);
     entry("max_message_bytes", kMaxFeedMessageBytes);
+    Protocol::AppendBulk(reply, "replication");
+    Protocol::AppendMapHeader(reply, 2U);
+    Protocol::AppendBulk(reply, "role");
+    Protocol::AppendBulk(reply, catalog_->ReplicationRole());
+    Protocol::AppendBulk(reply, "read_only");
+    Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
     return reply;
 }
 

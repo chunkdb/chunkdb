@@ -10,6 +10,7 @@
 - [Secondary indexes](INDEXES.md): the internal index component and proposed table and query integration.
 - [Messages](MESSAGES.md): application messages in a commit, their WAL TLV and change feed representation.
 - [Replication apply](REPLICATION_APPLY.md): follower tables and single-table APPLY, with proposals for group and catalog apply.
+- [Failover](FAILOVER.md) covers promotion, discovery, lineage and replication durability.
 - [Revisions and frames](FORMAT_V2_DESIGN.md): persistent equality tokens and atomic mutations.
 - [Request I/O](REQUEST_IO.md): polling, reads, dispatch and replies on the request path, and how changes to them are measured.
 - [Table restore](RESTORE_TABLE.md): online RESTORE TABLE, SWAP TABLES, RENAME TO and feed resync.

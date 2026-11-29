@@ -1403,7 +1403,9 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
     cv_.notify_all();
 }
 
-TableCatalog::TableCatalog(CatalogConfig config)
+TableCatalog::TableCatalog(CatalogConfig config) : TableCatalog(std::move(config), nullptr) {}
+
+TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook)
     : config_(std::move(config)) {
     RequireValidQueryLimits(config_.query_limits);
     if (config_.data_dir.empty()) {
@@ -1462,6 +1464,8 @@ TableCatalog::TableCatalog(CatalogConfig config)
     if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
 
+    const auto publication_generation = writable ? std::optional<StoreId>{}
+        : ReadTablePublicationGeneration(config_.data_dir);
     const auto require_recovery_lock = [&] {
         if (!process_lock_ && TableSwapPending(config_.data_dir))
             throw std::runtime_error("pending swap recovery requires the exclusive writer lock: " +
@@ -1504,7 +1508,14 @@ TableCatalog::TableCatalog(CatalogConfig config)
         // gets: the chain ends before any table opens (docs/design/WAL_ARCHIVE.md).
         if (!config_.wal_archive.enabled()) RemoveWalArchiveStaging(config_.data_dir);
     }
+    if (!writable && startup_hook)
+        startup_hook->Run(MigrationTestHook::Point::kBeforeReadOnlyTableInventory, {});
     OpenExistingTables();
+    if (!writable) {
+        RequireNoPendingTableSwap(config_.data_dir);
+        if (ReadTablePublicationGeneration(config_.data_dir) != publication_generation)
+            throw std::runtime_error("table directory publication changed during read-only startup");
+    }
 
     LogMessage(
         LogLevel::kInfo,
@@ -1822,7 +1833,8 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     const GeometryConfig& geometry,
     std::uint32_t geometry_fields,
     const TableOptions& options,
-    std::shared_ptr<const CommitOwnerContext> owner_admission) {
+    std::shared_ptr<const CommitOwnerContext> owner_admission,
+    std::optional<std::uint64_t> admitted_version_floor) {
     StoreConfig store_config;
     store_config.query_limits = config_.query_limits;
     store_config.geometry = geometry;
@@ -1844,7 +1856,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.wal_archive = config_.wal_archive.enabled();
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
-    store_config.initial_version_floor = version_floor_;
+    store_config.initial_version_floor = admitted_version_floor ? *admitted_version_floor : version_floor_;
     store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
         (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);
     try {
@@ -1916,8 +1928,8 @@ void TableCatalog::RequireUnusedEpoch(const StoreId& epoch, std::string_view exc
     const bool served = std::any_of(tables_.begin(), tables_.end(), [&](const auto& entry) {
         return matches(entry, entry.second->store_id());
     });
-    if (served || std::any_of(fenced_.begin(), fenced_.end(), [&](const auto& entry) {
-            return matches(entry, entry.second.epoch);
+    if (served || opening_promotion_epochs_.contains(epoch) || std::any_of(fenced_.begin(), fenced_.end(), [&](const auto& entry) {
+            return matches(entry, entry.second.epoch) || matches(entry, entry.second.pending_epoch);
         }))
         throw TableArgumentError("epoch_in_use", "epoch " + StoreIdHex(epoch) +
             " is already the epoch of a table of this server; a follower and its primary are on different servers");
@@ -1974,6 +1986,21 @@ std::size_t TableCatalog::TableCount() const {
 std::string TableCatalog::FencedMessage(std::string_view table, std::string_view reason) {
     return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
            "; run RECOVER TABLE " + std::string(table);
+}
+
+std::string_view TableCatalog::ReplicationRole() const {
+    std::shared_lock lock(tables_mutex_);
+    if (!fenced_.empty() || migration_health_->failed.load(std::memory_order_acquire)) return "unknown";
+    bool follower = false, primary = false;
+    for (const auto& [_, table] : tables_) {
+        const auto state = table->state_.load(std::memory_order_seq_cst);
+        if (state == Table::State::kFailed || state == Table::State::kGone ||
+            table->feed_cleanup_failed_.load(std::memory_order_acquire))
+            return "unknown";
+        if (table->follower()) follower = true;
+        else primary = true;
+    }
+    return follower ? (primary ? "mixed" : "follower") : "primary";
 }
 
 std::shared_ptr<Table> TableCatalog::Require(std::string_view name) const {
@@ -2100,6 +2127,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     }
     const char* reason = nullptr;
     std::optional<StoreId> fenced_epoch;
+    std::optional<StoreId> pending_epoch;
     {
         std::shared_lock lock(tables_mutex_);
         const auto served = tables_.find(name);
@@ -2107,6 +2135,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         if (fenced != fenced_.end() && fenced->second.table == table) {
             reason = fenced->second.reason;
             fenced_epoch = fenced->second.epoch;
+            pending_epoch = fenced->second.pending_epoch;
         }
         // Another recovery finished first, or the name serves a new table.
         else if (served != tables_.end() && served->second != table) throw not_fenced();
@@ -2135,6 +2164,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     const auto recovery_reason = recovering_swap || reason == kFenceIndexManifest ? reason : kFenceRecovery;
     auto fence = PrepareFence(table, table_name, recovery_reason);
     fence.mapped().epoch = fenced_epoch;
+    fence.mapped().pending_epoch = pending_epoch;
     auto entry = PrepareServed(table_name);
     EnterStatementDecision();
     serving.Dismiss();
@@ -2171,6 +2201,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
             if (recovering_swap) {
                 RequireUnusedEpoch(found.manifest.store_id, table_name);
                 fence.mapped().epoch = found.manifest.store_id;
+                fence.mapped().pending_epoch.reset();
             }
             PublishDroppedPending(found);
             recovered = OpenFoundTable(found);
@@ -3419,6 +3450,8 @@ CatalogFeatureStatus TableCatalog::FeatureStatus() {
             const auto lease = table->Acquire();
             if (!lease) throw TableNotFoundError("table disappeared while reading feature status");
             entry.features = lease->store().features();
+            entry.epoch = table->store_id();
+            entry.follower = table->follower();
             entry.frontier_frozen = table->SlotFrontierFrozen(*lease);
         } catch (const FeedRecoveryRequiredError&) {
             // Its feed cleanup failed, which fences it without a lease.

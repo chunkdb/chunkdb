@@ -131,7 +131,7 @@ int main() {
             assert(reply.find("$15\r\nidle_timeout_ms\r\n:1234\r\n") != std::string::npos);
             assert(reply.find("$11\r\nmax_watches\r\n:7\r\n") != std::string::npos);
             chunkdb::SessionState second;
-            assert(plain.Execute(second, "HELLO 3").starts_with("%14\r\n"));
+            assert(plain.Execute(second, "HELLO 3").starts_with("%15\r\n"));
             assert(second.connection_id != options.connection_id);
             for (const auto value : {0ULL, 86400000ULL, 86400001ULL, 18446744073709551615ULL}) {
                 for (const bool parameter : {false, true}) {
@@ -160,7 +160,7 @@ int main() {
             assert(!pending.greeted && !pending.hello_options.client_name && !pending.hello_options.default_tag);
             const auto challenge = engine.Execute(pending, "HELLO 3 USER admin $1 WITH client_name='applied'", Parameters{login.first});
             const auto final = chunkdb::scram::FinishClientLogin(login, "secret", challenge.substr(7, challenge.size() - 9U));
-            assert(engine.Execute(pending, "AUTH $1", Parameters{final.message}).starts_with("%14\r\n"));
+            assert(engine.Execute(pending, "AUTH $1", Parameters{final.message}).starts_with("%15\r\n"));
             assert(pending.hello_options.client_name == "applied");
         }
 
@@ -186,7 +186,7 @@ int main() {
         assert(!session.close_after_reply);
 
         const std::string auth_ok = LoginOnEngine(engine, session, "admin", "secret");
-        assert(auth_ok.rfind("%14\r\n$8\r\nprotocol\r\n:3\r\n", 0) == 0);
+        assert(auth_ok.rfind("%15\r\n$8\r\nprotocol\r\n:3\r\n", 0) == 0);
         assert(auth_ok.find("$14\r\nserver_version\r\n") != std::string::npos);
         assert(auth_ok.find("$14\r\nmax_line_bytes\r\n:") != std::string::npos);
         assert(auth_ok.find("$14\r\nmax_parameters\r\n:") != std::string::npos);
@@ -314,7 +314,7 @@ int main() {
             clock.Advance(std::chrono::milliseconds(kBanDurationMs + 1U));
             chunkdb::SessionState later_client;
             later_client.remote_address = "203.0.113.10";
-            assert(LoginOnEngine(throttled_engine, later_client, "admin", "secret").rfind("%14\r\n", 0) == 0);
+            assert(LoginOnEngine(throttled_engine, later_client, "admin", "secret").rfind("%15\r\n", 0) == 0);
             assert(later_client.authenticated);
         }
 
@@ -472,7 +472,7 @@ int main() {
                 if (i == 2) break;
                 chunkdb::SessionState own;
                 own.remote_address = "198.51.100.50";
-                assert(LoginOnEngine(shared_engine, own, "guest", "guest-pw").rfind("%14\r\n", 0) == 0);
+                assert(LoginOnEngine(shared_engine, own, "guest", "guest-pw").rfind("%15\r\n", 0) == 0);
             }
             chunkdb::SessionState after;
             after.remote_address = "198.51.100.50";
@@ -499,7 +499,7 @@ int main() {
             for (int round = 0; round < 3; ++round) {
                 assert(attempt(std::nullopt).rfind("-ERR AUTH_FAILED", 0) == 0);
                 assert(attempt(std::nullopt).rfind("-ERR AUTH_FAILED", 0) == 0);
-                assert(attempt("guest-pw").rfind("%14\r\n", 0) == 0);
+                assert(attempt("guest-pw").rfind("%15\r\n", 0) == 0);
             }
             assert(own_engine.AuthFailureTrackedSourcesForTests() == 0U);
         }
@@ -529,7 +529,7 @@ int main() {
             assert(attempt("guest-pw").starts_with("-ERR RATE_LIMITED reason=auth_ban retry_after_ms="));
             clock.Advance(std::chrono::milliseconds(kBanDurationMs + 1U));
             assert(attempt(std::nullopt).rfind("-ERR AUTH_FAILED", 0) == 0);
-            assert(attempt("guest-pw").rfind("%14\r\n", 0) == 0);
+            assert(attempt("guest-pw").rfind("%15\r\n", 0) == 0);
         }
 
         // --auth none: HELLO 3 logs in without a user; HELLO 3 USER is refused.
@@ -537,7 +537,7 @@ int main() {
         {
             chunkdb::SessionState open;
             const std::string reply = open_engine.Execute(open, "HELLO 3\r\n");
-            assert(reply.rfind("%14\r\n", 0) == 0);
+            assert(reply.rfind("%15\r\n", 0) == 0);
             assert(reply.find("$16\r\nserver_signature\r\n_\r\n") != std::string::npos);
             assert(open.authenticated && open.greeted && open.user.empty());
             chunkdb::SessionState named;

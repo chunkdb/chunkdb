@@ -319,10 +319,10 @@ std::string StatementSuggestion(std::string_view word) {
     const auto lower = Lower(word);
     if (lower == "select") return "; read with GET BLOCK, GET AREA or GET CHUNK";
     if (lower == "insert" || lower == "update" || lower == "upsert") return "; write with SET BLOCK or SET CHUNK";
-    const std::array<std::string_view, 28U> keywords{
+    constexpr auto keywords = std::to_array<std::string_view>({
         "get", "set", "delete", "create", "alter", "drop", "show", "describe", "grant", "revoke",
         "begin", "commit", "rollback", "ping", "flush", "watch", "unwatch", "ack", "backup", "migrate",
-        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check"};
+        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check", "promote"});
     std::string_view closest;
     std::size_t best = word.size() < 4U ? 2U : 3U;
     bool tied = false;
@@ -1673,6 +1673,10 @@ class Parser {
             restore.path = Take().text;
             restore.name = Accept("as") ? Name("a table name") : restore.table;
             return restore;
+        }
+        if (Accept("promote")) {
+            Expect("table");
+            return PromoteTable{.table = Name("a table name")};
         }
         if (Accept("swap")) {
             Expect("tables");

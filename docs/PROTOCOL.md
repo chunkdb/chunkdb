@@ -65,6 +65,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `not_applied` | Map of requested option names to maps containing `reason`. |
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
 | `limits` | Map of area, transaction, watch, returning, expression and message ceilings. |
+| `replication` | Map holding the local `role` and Boolean `read_only`. |
 
 An authenticated connection waiting for its next request closes at `idle_timeout_ms`. An open transaction can expire separately under its own duration limit.
 
@@ -108,6 +109,7 @@ The HELLO reply advertises the following capabilities.
 - `slot_members`
 - `block_batches`
 - `secondary_indexes`
+- `failover`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -130,6 +132,8 @@ The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](referen
 An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
 RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
 Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
+The `failover` feature adds `PROMOTE TABLE`, the HELLO `replication` map, and `role` and `epoch` to the entries in SHOW STATUS `tables`.
+The HELLO role is a bulk string. `primary` means only primary tables or an empty catalog, `follower` means only follower tables, and `mixed` means both. `unknown` means a table is out of service, including after feed cleanup fails, or the catalog requires migration or feature recovery. The `read_only` Boolean reports the server's access mode independently. HELLO reports local state at login. Check the target table's serving state before routing writes.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
@@ -189,6 +193,12 @@ The client must receive the terminator and validate the container before treatin
 The statement timeout includes preparation and transfer up to admission of the terminal frame. CANCEL and statement timeout after the start line close the connection without a terminator. KILL, peer close and unexpected input can also stop the stream.
 Each encoded buffer starts its output progress deadline when it is ready to send. Successful writes renew that deadline while bytes remain. A stalled buffer closes the connection even after the terminal frame is admitted.
 Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.
+
+## Manual promotion
+
+`PROMOTE TABLE t` returns a map with bulk strings `table`, `epoch` and `parent_epoch`, and an unsigned `fork_revision`. Epochs are 32 lowercase hexadecimal digits. The server encodes the success reply before publishing the decision and returns it once the new epoch is durable and serving the table name.
+`SET BLOCK`, `DELETE BLOCK` and `SET CHUNK` on a follower return `INVALID_ARGUMENT reason=follower` before disk admission. Promotion of an already writable table returns `INVALID_ARGUMENT reason=not_follower`. An unconfirmed publication or failure opening the durable successor returns `OUTCOME_UNKNOWN stage=table_promotion table=...`. Recover the table and inspect its role and epoch before retrying.
+Clients should refresh version tokens when the epoch changes. Resume table watches using an epoch and revision together. Rediscovery after transport loss leaves the outcome of an unanswered mutation unresolved.
 
 ## Parameters
 
@@ -592,7 +602,7 @@ An ordinary error can use the same code and leave the connection usable, includi
 | `watch_protocol` | PROTOCOL | An open watch receives invalid or disallowed input. |
 | `watch_access_lost` | NO_TABLE, PERMISSION_DENIED | The open watch's authorization is revoked. |
 | `watch_table_dropped` | NO_TABLE | The table of a non-slot watch was dropped. |
-| `watch_feed_failed` | INTERNAL | A table or catalog watch feed fails or stops, or a table leaves service for recovery, migration recovery, rename, or swap. |
+| `watch_feed_failed` | INTERNAL | A table or catalog watch feed fails or stops, or the watched table leaves service for recovery, migration recovery, rename, swap, or promotion. |
 | `slot_watch_failed` | INTERNAL, NO_TABLE, OUT_OF_RANGE, OUTCOME_UNKNOWN, SLOT_LOST | An open slot watch fails. `slot_reason` gives the known loss cause and `stage` gives the publication stage when applicable. |
 | `ack_timeout` | TIMEOUT | The oldest outstanding slot mutation reached its ACK deadline. |
 | `slot_takeover` | KILLED | Another connection took over the slot. |

@@ -666,7 +666,10 @@ class ConditionFailedError : public std::runtime_error {
 // unknown (any other write error means "not applied").
 class WriteOutcomeUnknownError : public std::runtime_error {
   public:
-    enum class Stage { kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync, kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest };
+    enum class Stage {
+        kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync,
+        kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest, kTablePromotion
+    };
     explicit WriteOutcomeUnknownError(std::string message, Stage stage = Stage::kPublication)
         : std::runtime_error(std::move(message)), stage_(stage) {}
     WriteOutcomeUnknownError(const WriteOutcomeUnknownError& error, std::shared_ptr<const std::string> table) noexcept
@@ -681,6 +684,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
             case Stage::kFeatureActivation: return "feature_activation";
             case Stage::kBarrierSync: return "barrier_sync";
             case Stage::kIndexManifest: return "index_manifest";
+            case Stage::kTablePromotion: return "table_promotion";
             case Stage::kPublication: return "write_publication";
         }
         return "write_publication";

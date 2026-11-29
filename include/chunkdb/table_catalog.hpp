@@ -202,6 +202,8 @@ struct CatalogTableStatus {
     // Table::SlotFrontierFrozen: fenced, and its slots' durable frontier
     // stopped advancing.
     bool frontier_frozen = false;
+    std::optional<StoreId> epoch{};
+    bool follower = false;
 };
 
 struct CatalogFeatureStatus {
@@ -258,6 +260,12 @@ struct TableRestoreResult {
     // With an area: its chunks, and the revisions of the commits it splits.
     std::uint64_t chunks = 0;
     std::vector<std::uint64_t> split_revisions{};
+};
+
+struct TablePromotionResult {
+    StoreId epoch{};
+    StoreId parent_epoch{};
+    std::uint64_t fork_revision = 0U;
 };
 
 // One table of a catalog. A connection keeps a shared_ptr<Table> for the
@@ -601,6 +609,7 @@ class TableCatalog {
     // Opens the data directory and its existing tables. A writer initializes
     // a new directory with an empty catalog.
     explicit TableCatalog(CatalogConfig config);
+    TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook);
     ~TableCatalog();
 
     TableCatalog(const TableCatalog&) = delete;
@@ -649,6 +658,8 @@ class TableCatalog {
     // Capture the requested name-to-table mapping and fences under one lock.
     [[nodiscard]] std::vector<CatalogTableView> CatalogTables(std::span<const std::string> names, bool all) const;
     [[nodiscard]] std::size_t TableCount() const;
+    // Local role summary for HELLO, without inspecting individual stores.
+    [[nodiscard]] std::string_view ReplicationRole() const;
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -780,6 +791,11 @@ class TableCatalog {
     // table, features or options the catalog cannot serve, read-only catalog)
     // or std::runtime_error (damaged or changed backup, I/O, cancellation).
     TableRestoreResult RestoreTable(const TableRestoreRequest& request);
+    // Publishes a writable successor of a follower at its completed cut.
+    TablePromotionResult PromoteTable(std::string_view name, std::stop_token cancelled = {});
+    // Allows the caller to prepare its reply before the durable decision.
+    TablePromotionResult PromoteTable(std::string_view name, std::stop_token cancelled,
+        const std::function<void(const TablePromotionResult&)>& before_publish);
     // Exchanges the names of two served tables with one atomic directory
     // exchange (docs/design/RESTORE_TABLE.md). Waits for running commands and
     // backup pins on both, makes their acknowledged writes durable, closes
@@ -863,7 +879,8 @@ class TableCatalog {
         const GeometryConfig& geometry,
         std::uint32_t geometry_fields,
         const TableOptions& options,
-        std::shared_ptr<const CommitOwnerContext> owner_admission = {});
+        std::shared_ptr<const CommitOwnerContext> owner_admission = {},
+        std::optional<std::uint64_t> admitted_version_floor = {});
     // " --flag value (table 'name' stores value)" for every option named in
     // default_option_fields that differs from `stored`; empty when none.
     [[nodiscard]] std::string OptionFlagMismatches(
@@ -937,6 +954,8 @@ class TableCatalog {
         // The epoch on disk under this name, which can differ from table
         // after a swap. A rename can leave a fence with no directory.
         std::optional<StoreId> epoch{};
+        // A guarded promotion can still publish this successor.
+        std::optional<StoreId> pending_epoch{};
     };
     using FenceNode = std::map<std::string, Fenced, std::less<>>::node_type;
     // Made before the step that may fail, so that fencing does not allocate.
@@ -975,6 +994,8 @@ class TableCatalog {
     // Staging directory names of running restores and migration creates, which
     // RECOVER TABLE leaves alone; changed under operations_mutex_.
     std::set<std::string, std::less<>> active_staging_;
+    // Successor epochs reserved through promotion replay under operations_mutex_.
+    std::set<StoreId> opening_promotion_epochs_;
     mutable std::shared_mutex tables_mutex_;
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables_;
     // Out of service until RecoverTable; disjoint from tables_, which

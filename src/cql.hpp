@@ -498,6 +498,10 @@ struct ScanChunks {
     std::optional<ScanBlockRange> blocks{};
 };
 
+struct PromoteTable {
+    std::string table;
+};
+
 using MigrationStatement = std::variant<CreateTable, AlterTable, DropTable, GrantRight, CreateSlot, DropSlot>;
 // A migration of several steps is one unit (docs/reference/MIGRATIONS.md):
 // `statement` is its first step and `then` the steps after it, in order.
@@ -567,7 +571,8 @@ using Statement = std::variant<
     CheckTable,
     GetBlockPoints,
     CreateIndex,
-    DropIndex>;
+    DropIndex,
+    PromoteTable>;
 
 struct Parsed {
     Statement statement;
