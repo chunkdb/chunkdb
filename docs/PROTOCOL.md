@@ -104,6 +104,7 @@ The HELLO reply advertises the following capabilities.
 - `watch_area_replace`
 - `watch_catalog`
 - `watch_channel`
+- `slot_members`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -120,6 +121,7 @@ The `messages` feature permits [PUBLISH](#messages) on writes and the `messages`
 The `slot_partitions` feature advertises CREATE SLOT PARTITIONS, WATCH SLOT PARTITION, and the SHOW SLOTS `partitions` array.
 The `replication_watch` feature permits WATCH table REPLICATION and its single-table replication stream.
 The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
+The `slot_members` feature advertises WATCH SLOT MEMBER, generation-qualified ACK, and the rebalance push.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
@@ -161,7 +163,7 @@ An accepted cancellation normally ends that statement with `CANCELLED applied=fa
 Missing or unauthorized targets return false.
 Self-KILL sends its reply before closing.
 KILL closes a pending read-only reply immediately and releases its retained state.
-WATCH has completed its initiating statement, so CANCEL returns false and KILL releases its subscription and slot ownership.
+Once WATCH replies, its initiating statement has completed and CANCEL returns false. KILL closes the watch, releases its subscription and frees any manual slot claim. A killed member follows the group's disconnect timeout.
 
 ## Backup stream
 
@@ -411,8 +413,32 @@ Block projections preserve all metadata columns; empty metadata domains emit no 
 
 A slot permits one watch per partition; a slot created without PARTITIONS has one, and `WATCH ... SLOT 's' PARTITION p, ...` holds some partitions of a partitioned slot, see [partitions](reference/FEED.md#partitions).
 A watch asking for a partition another watch holds receives SLOT_BUSY, and a lost slot receives SLOT_LOST.
-The slot claim is released before the terminal reply or connection closure for lost access, an ACK timeout, or an output deadline, so a new WATCH can claim it immediately.
+Manual slot watches release their claim before the terminal reply or connection closure for lost access, an ACK timeout, or an output deadline, so a new WATCH can claim it immediately.
 A slot belongs to its owner; another user needs ADMIN on `*` to watch it, see [feed statements](reference/FEED.md#arguments).
+
+### Slot members
+
+`WATCH t SLOT 's' MEMBER 'name' ACK TIMEOUT ms` joins a slot with at least two partitions. MEMBER takes a quoted slot-style name and disallows PARTITION, AFTER and TAKEOVER.
+The timeout is 1 to 2147483647 milliseconds. A member rejoining after rebalance uses the same name and timeout.
+The reply is `{epoch, revision, generation, partitions}`. The generation is an opaque bulk string that identifies this WATCH and includes the table writer's incarnation. The `partitions` array contains the sorted, nonempty list of partition numbers the watch owns.
+The watch starts at the lowest saved position among its assignments and skips entries at or below each partition's saved position. Each partition's changes stream in revision order.
+
+For members, send `ACK revision GENERATION 'generation'`. Valid ACKs have no success reply and apply only to the partitions of that generation. A missing or mismatched generation on a live member watch, or any generation on a manual watch, receives `INVALID_ARGUMENT reason=slot_generation`. This also rejects a token from an earlier writer after a restart.
+When a member's assignment changes, the server fences that generation against further ACKs, saves its accepted ACKs, discards unsent feed output, and sends the terminal push `[rebalance, epoch, revision]`. The revision is the lowest saved position of the finishing watch's partitions.
+The connection returns to ordinary statements after the push. The server closes the connection if a partial frame or a pinned TLS write prevents a push at a frame boundary, or if the push cannot be sent immediately.
+A queued rebalance still ends the old watch if the slot is dropped before the push is sent.
+A joining watch enters its irreversible statement decision just before publishing the assignment and fencing any donor watches. Cancellation before that decision leaves the membership unchanged. After the decision, CANCEL returns false while the watch waits for the old transports to finish and their accepted ACKs to be saved.
+The membership decision is in memory. An authenticated WATCH marks the catalog only when it binds the slot's first owner.
+Already sent, unacknowledged mutations can replay from the new owner's saved partition position. The old generation cannot acknowledge them after the fence.
+
+UNWATCH leaves the group. If UNWATCH takes effect before a concurrent rebalance fences the generation, the connection receives the remaining queued frames and OK. A successor waits for that transport to retire.
+An ACK deadline expires from the time the oldest unacknowledged mutation was fully sent, using the server's monotonic clock. A live watch receives best-effort `TIMEOUT reason=ack_timeout` and leaves when its socket closes.
+A member's transport closes when queued output makes no write progress for `--client-io-timeout-ms`, including within-share output. The deadline is suspended while the server pauses writes for rebalance.
+Once the successful WATCH reply has been sent, a disconnect reserves the assignment for the ACK timeout from detection unless rebalance already fenced the generation or its ACK deadline already expired. This includes closure before the feed loop starts. A member returning from rebalance has the same timeout after the old stream ends to rejoin.
+`SLOT_BUSY reason=member_busy` means the member name already has a watch or is reserved after a disconnect. `SLOT_BUSY reason=group_full` means there is no unreserved partition for a new member. Manual watches and member groups are mutually exclusive on the same slot. A manual watch of a slot with a group receives `SLOT_BUSY reason=group_active`.
+Assignments and generations live in memory. A restart keeps the saved per-partition positions. See [Member groups](reference/FEED.md#member-groups).
+
+### Ending a watch
 
 DROP TABLE ends watches with NO_TABLE; a fenced or recovered table ends them with INTERNAL, and a new WATCH resumes; watches have no idle timeout.
 SWAP TABLES and RENAME TO end watches with INTERNAL `watched table was swapped; watch it again` or `watched table was renamed; watch it again`; watch the table by its name from the saved position.

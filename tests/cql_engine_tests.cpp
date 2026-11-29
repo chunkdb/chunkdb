@@ -343,6 +343,7 @@ void TestHello() {
         "watch_area_replace",
         "watch_catalog",
         "watch_channel",
+        "slot_members",
     };
     constexpr std::string_view kWirePrefix[]{
         "protocol_foundation",
@@ -368,6 +369,7 @@ void TestHello() {
         "messages",
         "slot_partitions",
         "replication_watch",
+        "watch_channel",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
     const auto features_at = hello.find(kFeaturesKey);
@@ -390,6 +392,7 @@ void TestHello() {
         const auto erased = remaining_features.erase(name);
         assert(erased == 1U);
         if (wire_position < std::size(kWirePrefix)) assert(name == kWirePrefix[wire_position]);
+        else if (wire_position == std::size(kWirePrefix)) assert(name == "slot_members");
         ++wire_position;
     }
     assert(wire_position >= std::size(kWirePrefix));

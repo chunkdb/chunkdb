@@ -706,6 +706,20 @@ void TestWatch() {
     ExpectError("WATCH world SLOT 's' PARTITION 256", "between 0 and 255");
     ExpectError("WATCH world SLOT 's' PARTITION 1 PARTITION 2", "PARTITION is given twice");
     ExpectError("WATCH world SLOT 's' PARTITION", "expected a partition");
+    const auto member = Get<cql::Watch>("WATCH world MEMBER 'worker' SLOT 's' ACK TIMEOUT 10 CHANNEL 'audit'");
+    assert(member.member == "worker" && member.ack_timeout_ms == 10U && member.partitions.empty());
+    assert((member.channels == std::vector<std::string>{"audit"}));
+    assert(Get<cql::Ack>("ACK 42 GENERATION 'incarnation-9'").generation == "incarnation-9" &&
+        Get<cql::Ack>("ACK 42").generation.empty());
+    ExpectError("ACK 42 GENERATION 9", "expected a nonempty quoted ACK generation");
+    ExpectError("WATCH world REPLICATION MEMBER 'worker'", "WATCH REPLICATION takes only AFTER");
+    ExpectError("WATCH world MEMBER 'worker'", "requires SLOT and ACK TIMEOUT");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker'", "requires SLOT and ACK TIMEOUT");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' MEMBER 'other' ACK TIMEOUT 10", "MEMBER is given twice");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' PARTITION 0 ACK TIMEOUT 10", "MEMBER cannot be combined");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' TAKEOVER ACK TIMEOUT 10", "MEMBER cannot be combined");
+    ExpectError("WATCH world SLOT 's' MEMBER 'worker' AFTER 00000000000000000000000000000000 0 ACK TIMEOUT 10",
+        "MEMBER cannot be combined");
     (void)Get<cql::Unwatch>("UNWATCH");
     ExpectError("WATCH world AREA 2 0 TO 1 0", "bounds are reversed");
     ExpectError("WATCH world AFTER abc 0", "32 hex digits");

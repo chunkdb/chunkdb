@@ -14,6 +14,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2076,13 +2077,17 @@ std::string CommandEngine::ExecuteStatement(
         CatalogRefresh catalog_refresh{*catalog_feed_, CatalogScopeOf(parsed.statement), session.user, hook_};
         // Mark before admitting the decision. A stop accepted during admission
         // releases the mark without taking a statement revision.
-        std::optional<ScopedDecisionHook> catalog_mark;
-        if (catalog_refresh.scope) catalog_mark.emplace([this, &catalog_refresh] {
+        const auto mark_catalog = [this, &catalog_refresh] {
             if (catalog_refresh.marked) return;
             catalog_feed_->Begin();
             catalog_refresh.marked = true;
             if (auto* test = hook_.load(std::memory_order_acquire)) test->Run(CommandEngineTestHook::Point::kAfterCatalogMark, {});
-        }, catalog_refresh.decided);
+        };
+        std::optional<ScopedDecisionHook> catalog_mark;
+        // WATCH can enter an in-memory decision to change live ownership.
+        // Its catalog mark belongs to the separate first-owner publication.
+        if (catalog_refresh.scope && !std::holds_alternative<cql::Watch>(parsed.statement))
+            catalog_mark.emplace(mark_catalog, catalog_refresh.decided);
         return std::visit(
             Overloaded{
                 [&](const cql::ShowConnections&) {
@@ -2265,13 +2270,22 @@ std::string CommandEngine::ExecuteStatement(
                     if (!watch.catalog && watch.table.empty()) return ReplaceWatchAreas(session, watch.areas);
                     // The open watch, its rights check and its count stay as they are.
                     if (session.Watching()) return Protocol::Error("INVALID_ARGUMENT", "a watch is already open");
-                    const auto start_reply = [](const FeedPosition& position) {
+                    const auto start_reply = [](const FeedPosition& position, std::string_view generation = {},
+                        std::span<const std::uint16_t> partitions = {}) {
                         std::string reply;
-                        Protocol::AppendMapHeader(reply, 2U);
+                        Protocol::AppendMapHeader(reply, generation.empty() ? 2U : 4U);
                         Protocol::AppendBulk(reply, "epoch");
                         Protocol::AppendBulk(reply, StoreIdHex(position.epoch));
                         Protocol::AppendBulk(reply, "revision");
                         Protocol::AppendInteger(reply, position.revision);
+                        if (!generation.empty()) {
+                            Protocol::AppendBulk(reply, "generation");
+                            Protocol::AppendBulk(reply, generation);
+                            Protocol::AppendBulk(reply, "partitions");
+                            Protocol::AppendArrayHeader(reply, partitions.size());
+                            for (const auto partition : partitions)
+                                Protocol::AppendInteger(reply, static_cast<std::uint64_t>(partition));
+                        }
                         return reply;
                     };
                     if (watch.catalog) {
@@ -2324,6 +2338,7 @@ std::string CommandEngine::ExecuteStatement(
                         .partitions = watch.partitions,
                         .replication = watch.replication,
                         .channels = filters.channels,
+                        .member = watch.member,
                     };
                     if (watch.slot) {
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
@@ -2343,12 +2358,15 @@ std::string CommandEngine::ExecuteStatement(
                         // A reply encoding failure must release the claim without publishing the watch.
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchReply, watch.table);
-                        auto reply = start_reply(state->position());
+                        auto reply = start_reply(state->position(), state->member_generation(), state->member_partitions());
                         // The catch-up worker can only release the claim after publication.
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotOwnerBind, watch.table);
-                        if (session.watch_right && state->BindOwner(authorize_owner) != session.user)
-                            session.watch_right->RequireEveryTableAdmin();
+                        if (session.watch_right) {
+                            ScopedDecisionHook owner_mark(mark_catalog, catalog_refresh.decided);
+                            if (state->BindOwner(authorize_owner) != session.user)
+                                session.watch_right->RequireEveryTableAdmin();
+                        }
                         if (reservation) reservation->Publish(state);
                         session.slot_watch = std::move(state);
                         session.table = std::move(table);

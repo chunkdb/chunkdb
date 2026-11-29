@@ -84,6 +84,8 @@ Clients can send binary `$n` parameters for SET BLOCK values and expressions, bl
 
 Feed and scan positions are revisions ordered within a table epoch. A reported chunk version can be raised to the table's name floor after a swap, rename, or restore. Use it as an equality token with IF VERSION, which also detects changes to other blocks of the chunk. DESCRIBE reports the schema `version` and the completed commit `revision` as separate fields. A server started with `--read-only` reports a null revision frontier.
 
+`WATCH table SLOT 'name' MEMBER 'worker' ACK TIMEOUT ms` joins a partitioned slot and returns the assigned partitions and the token to quote in `ACK revision GENERATION 'token'`. After a `rebalance` push, issue WATCH again with the same member name and timeout. See [Member groups](reference/FEED.md#member-groups).
+
 ## Conditions
 
 WHERE keeps only present blocks for which the condition is true in GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS. IF in SET BLOCK and DELETE BLOCK also requires true. A table CHECK rejects false and accepts unknown. See [Table checks](reference/TABLES.md#checks).
