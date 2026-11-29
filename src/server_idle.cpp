@@ -13,6 +13,7 @@
 #include <array>
 #include <climits>
 #include <limits>
+#include <new>
 #include <unordered_map>
 
 #ifdef CHUNKDB_WITH_OPENSSL
@@ -65,6 +66,7 @@ void IdleIo::Start() {
     data_credit_ = std::make_shared<ConnectionByteBudget>(2147483648ULL, wake);
     control_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
     data_output_credit_ = std::make_shared<ConnectionByteBudget>(2147483648ULL, wake);
+    pipeline_output_credit_ = std::make_shared<ConnectionByteBudget>(kPipelineOutputBytes, [] {});
     control_output_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
     // SHOW CONNECTIONS listings have their own output reserve, so their slow
     // readers cannot hold what login and error replies need.
@@ -135,8 +137,6 @@ void IdleIo::ReplyStopped(ServerConnection& connection, StatementStopReason reas
     if (reason == StatementStopReason::kKilled) {
         connection.killed_statement_reply = true;
         connection.session.close_after_reply = true;
-        // A gathered prefix still needs the worker's output reservation.
-        // Otherwise return the abandoned reply's credit before admission.
         if (!keep_reply_credit) {
             connection.reply_credit.reset();
             connection.reply_credit_bytes = 0U;
@@ -683,16 +683,49 @@ void IdleIo::PumpCredits() {
     pump(data_waiters_, data_credit_, true);
 }
 
+void IdleIo::ArmPipelineReply(const std::shared_ptr<ServerConnection>& connection,
+    const std::shared_ptr<PipelineReply>& reply, PipelineReply::Clock::time_point ready) {
+    {
+        std::lock_guard lock(mutex_);
+        if (!server_.running_.load()) return;
+        incoming_pipelines_.push_back({connection, reply, ready});
+        reply->armed = true;
+    }
+    Wake();
+}
+
+void IdleIo::ReleasePipelineReply(PipelineReply& reply) {
+    std::unique_lock lock(reply.mutex);
+    reply.released = true;
+    if (!reply.registered) return;
+    {
+        std::lock_guard io_lock(mutex_);
+        pipeline_released_ = true;
+    }
+    Wake();
+    reply.unregistered.wait(lock, [&] { return !reply.registered; });
+}
+
 bool IdleIo::WriteBuffer(ServerConnection& connection) {
-    const auto remaining = connection.response.size() - connection.response_offset;
+    if (connection.response_offset != connection.response.size() && !connection.reply_credit)
+        throw std::logic_error("reply write requires reserved output credit");
+    return WriteBuffer(connection, connection.response, connection.response_offset,
+        connection.response_write_size, connection.io_wait);
+}
+
+bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view bytes, std::size_t& offset,
+    int& write_size, short& wait, int send_flags) {
+#ifndef CHUNKDB_WITH_OPENSSL
+    (void)write_size;
+#endif
+    const auto remaining = bytes.size() - offset;
     if (remaining != 0U) {
-        if (!connection.reply_credit) throw std::logic_error("reply write requires reserved output credit");
         auto* write_hook = server_.delivery_test_hook_.load(std::memory_order_acquire);
-        if (write_hook) write_hook->Run(FeedDeliveryTestHook::Point::kBeforeReplyBufferWrite, connection.response.size());
+        if (write_hook) write_hook->Run(FeedDeliveryTestHook::Point::kBeforeReplyBufferWrite, bytes.size());
         const auto take = [&](std::size_t limit) {
             auto offered = std::min(remaining, limit);
             if (write_hook) {
-                offered = std::clamp(write_hook->ReplyWriteLimit(connection.session.connection_id, connection.response_offset, offered),
+                offered = std::clamp(write_hook->ReplyWriteLimit(connection.session.connection_id, offset, offered),
                     std::size_t{1}, offered);
             }
             return static_cast<int>(offered);
@@ -701,41 +734,39 @@ bool IdleIo::WriteBuffer(ServerConnection& connection) {
 #ifdef CHUNKDB_WITH_OPENSSL
         if (connection.tls) {
             // As for feed writes, account for progress at TLS record boundaries.
-            if (connection.response_write_size == 0)
-                connection.response_write_size = take(16384U);
+            if (write_size == 0) write_size = take(16384U);
             ERR_clear_error();
-            written = SSL_write(connection.tls, connection.response.data() + connection.response_offset,
-                connection.response_write_size);
+            written = SSL_write(connection.tls, bytes.data() + offset, write_size);
             if (written <= 0) {
                 const auto error = SSL_get_error(connection.tls, written);
                 if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) return false;
-                connection.io_wait = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+                wait = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
                 if (error == SSL_ERROR_WANT_WRITE)
                     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, connection.response_offset);
+                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, offset);
                 return true;
             }
-            connection.response_write_size = 0;
+            write_size = 0;
         } else
 #endif
         {
             written = static_cast<int>(send(connection.socket,
-                connection.response.data() + connection.response_offset, take(65536U), 0));
+                bytes.data() + offset, take(65536U), send_flags));
             if (written < 0) {
                 const auto error = CurrentSocketErrorCode();
                 if (WouldBlock(error)) {
                     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, connection.response_offset);
+                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, offset);
                     return true;
                 }
                 if (IsSocketInterruptedError(error)) return true;
             }
             if (written <= 0) return false;
         }
-        connection.response_offset += static_cast<std::size_t>(written);
+        offset += static_cast<std::size_t>(written);
         if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-            hook->Run(FeedDeliveryTestHook::Point::kAfterReplyBufferWrite, connection.response_offset);
-        connection.io_wait = POLLOUT;
+            hook->Run(FeedDeliveryTestHook::Point::kAfterReplyBufferWrite, offset);
+        wait = POLLOUT;
     }
     return true;
 }
@@ -863,8 +894,20 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
             if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeTimedReplyResume, connection.session.connection_id);
         if (std::chrono::steady_clock::now() >= *connection.output_deadline) {
-            LogTransportTimeout(connection, MakeWriteDeadlineTermination(connection.response_offset, connection.response.size()));
+            const auto& prefix = connection.response_prefix;
+            LogTransportTimeout(connection, prefix ? MakeWriteDeadlineTermination(prefix->offset, prefix->size) :
+                MakeWriteDeadlineTermination(connection.response_offset, connection.response.size()));
             return false;
+        }
+        if (auto& prefix = connection.response_prefix; prefix) {
+            const auto offset = prefix->offset;
+            if (!WriteBuffer(connection, prefix->View(), prefix->offset, prefix->write_size, connection.io_wait)) return false;
+            const bool prefix_done = prefix->offset == prefix->size;
+            if (prefix->offset != offset && (!prefix_done || !connection.response.empty() || connection.reply_continuation))
+                connection.output_deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+            if (!prefix_done) return true;
+            prefix.reset();
         }
     }
     // Only a held-back login reply has a time before which it is not written.
@@ -1114,8 +1157,10 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
             !connection->waiting_credit) {
             ExpireFrame(*connection);
         } else {
+            const auto& prefix = connection->response_prefix;
             const auto termination = connection->output_deadline
-                ? MakeWriteDeadlineTermination(connection->response_offset, connection->response.size())
+                ? (prefix ? MakeWriteDeadlineTermination(prefix->offset, prefix->size) :
+                    MakeWriteDeadlineTermination(connection->response_offset, connection->response.size()))
                 : MakePhaseDeadlineTermination("read", connection->request_line.empty() ?
                     "request line deadline exceeded" : "payload deadline exceeded");
             LogTransportTimeout(*connection, termination);
@@ -1173,6 +1218,70 @@ void IdleIo::Run() {
     std::vector<server_detail::ReadinessPoller::Ready> ready;
     std::vector<std::shared_ptr<BackupInput>> backup_arrived;
     std::unordered_map<std::uint64_t, std::shared_ptr<BackupInput>> backup_inputs;
+    struct PipelineOutput {
+        PipelineOutput(std::uint64_t token, DeferredPipeline args) : args(std::move(args)), deadline(token) {}
+        DeferredPipeline args;
+        ConnectionDeadlines::Entry deadline;
+    };
+    std::vector<DeferredPipeline> pipeline_arrived;
+    std::unordered_map<std::uint64_t, PipelineOutput> pipelines;
+    const auto retire_pipeline = [&](const auto& entry, PipelineReply& reply) {
+        poller_.Remove(entry->first);
+        deadlines.Remove(entry->second.deadline);
+        pipelines.erase(entry);
+        if (std::exchange(reply.registered, false)) reply.unregistered.notify_one();
+    };
+    const auto flush_pipeline = [&](const auto& entry) {
+        const auto reply = entry->second.args.reply;
+        const auto connection = entry->second.args.connection.lock();
+        std::lock_guard lock(reply->mutex);
+        if (reply->released || !connection || connection->record->killed.load()) {
+            retire_pipeline(entry, *reply);
+            return;
+        }
+        const auto registration_failed = [&](const std::exception& error) {
+            reply->failed = true;
+            LogMessage(LogLevel::kError, LogComponent::kServer, "cannot register pipelined output", {{"error", error.what()}});
+        };
+        if (reply->writing)
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeTimedReplyResume, connection->session.connection_id);
+        if (Clock::now() >= reply->deadline) {
+            LogTransportTimeout(*connection, MakeWriteDeadlineTermination(reply->offset, reply->size));
+            reply->failed = true;
+        } else {
+            reply->writing = true;
+            const auto before = reply->offset;
+            // A kept POSIX socket can still be in bounded blocking mode.
+            // TLS and Windows sockets are already nonblocking.
+#ifdef _WIN32
+            constexpr int flags = 0;
+#else
+            constexpr int flags = MSG_DONTWAIT;
+#endif
+            reply->failed = !WriteBuffer(*connection, reply->View(), reply->offset,
+                reply->write_size, reply->wait, flags);
+            if (!reply->failed && reply->offset != reply->size) {
+                if (reply->offset != before)
+                    reply->deadline = Clock::now() + std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+                try {
+                    poller_.Set(entry->first, connection->socket, reply->wait);
+                    reply->registered = true;
+                    deadlines.Set(entry->second.deadline, reply->deadline);
+                    return;
+                } catch (const std::runtime_error& error) {
+                    registration_failed(error);
+                } catch (const std::invalid_argument& error) {
+                    registration_failed(error);
+                } catch (const std::bad_alloc& error) {
+                    registration_failed(error);
+                }
+            }
+        }
+        retire_pipeline(entry, *reply);
+        // The worker still owns the statement and will clean up the socket.
+        if (reply->failed) (void)ShutdownSocket(connection->socket);
+    };
     const auto stop_backup = [](BackupInput& input) {
         auto watching = BackupInput::kWatching;
         if (input.state.compare_exchange_strong(watching, BackupInput::kPeerInput))
@@ -1229,6 +1338,7 @@ void IdleIo::Run() {
     try {
         while (server_.running_.load()) {
             poller_.DrainWake();
+            bool pipeline_released;
             {
                 std::lock_guard lock(mutex_);
                 arrived.swap(incoming_);
@@ -1237,7 +1347,23 @@ void IdleIo::Run() {
                 incoming_statements_.clear();
                 touched.swap(touched_incoming_);
                 backup_arrived.swap(incoming_backup_inputs_);
+                pipeline_arrived.swap(incoming_pipelines_);
+                pipeline_released = std::exchange(pipeline_released_, false);
             }
+            if (pipeline_released) {
+                for (auto it = pipelines.begin(); it != pipelines.end();) {
+                    const auto entry = it++;
+                    const auto reply = entry->second.args.reply;
+                    std::lock_guard lock(reply->mutex);
+                    if (reply->released) retire_pipeline(entry, *reply);
+                }
+            }
+            for (auto& args : pipeline_arrived) {
+                const auto token = ++next_token;
+                auto& pipeline = pipelines.try_emplace(token, token, std::move(args)).first->second;
+                deadlines.Set(pipeline.deadline, pipeline.args.ready);
+            }
+            pipeline_arrived.clear();
             for (const auto& input : backup_arrived) {
                 std::lock_guard lock(input->mutex);
                 if (input->state.load() != BackupInput::kWatching) continue;
@@ -1277,7 +1403,10 @@ void IdleIo::Run() {
             serve.erase(std::unique(serve.begin(), serve.end()), serve.end());
             for (const auto token : serve) {
                 const auto found = clients.find(token);
-                if (found == clients.end()) continue;
+                if (found == clients.end()) {
+                    if (const auto pipeline = pipelines.find(token); pipeline != pipelines.end()) flush_pipeline(pipeline);
+                    continue;
+                }
                 auto connection = found->second.connection;
                 // Closed while its stopped statement was answered.
                 if (connection->socket == kInvalidSocket) connection.reset();
@@ -1326,6 +1455,7 @@ void IdleIo::Run() {
                 if (found == clients.end()) {
                     if (const auto backup = backup_inputs.find(reported.token); backup != backup_inputs.end())
                         stop_backup(*backup->second);
+                    else if (pipelines.contains(reported.token)) serve.push_back(reported.token);
                     continue;
                 }
                 // A writable reply is not input: Write runs in its phase regardless.
@@ -1342,6 +1472,12 @@ void IdleIo::Run() {
     // The poller will not wait again. Workers can close their borrowed sockets,
     // including when an error prevented removal of a kernel registration.
     for (const auto& entry : backup_inputs) release_backup(*entry.second);
+    for (const auto& entry : pipelines) {
+        auto& reply = *entry.second.args.reply;
+        std::lock_guard lock(reply.mutex);
+        reply.registered = false;
+        reply.unregistered.notify_one();
+    }
     for (const auto& entry : clients) if (entry.second.connection) server_.CloseClient(*entry.second.connection);
     const auto close_queued = [&](const auto& tracked) {
         if (tracked.statement) (void)tracked.statement->RequestStop(StatementStopReason::kKilled);
@@ -1356,5 +1492,6 @@ void IdleIo::Run() {
     for (const auto& connection : incoming_) if (connection) server_.CloseClient(*connection);
     incoming_.clear();
     incoming_backup_inputs_.clear();
+    incoming_pipelines_.clear();
 }
 }  // namespace chunkdb

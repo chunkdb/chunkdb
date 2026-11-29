@@ -4353,6 +4353,11 @@ class PipelineIoObserver : public chunkdb::FeedDeliveryTestHook {
   public:
     std::function<void(Point, std::size_t)> on_event;
     std::function<std::size_t(std::uint64_t, std::size_t, std::size_t)> write_limit;
+    std::optional<std::chrono::milliseconds> flush_delay;
+
+    std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept override {
+        return flush_delay.value_or(delay);
+    }
 
     void Run(Point point, std::size_t value) override {
         if (point == Point::kBeforeReplyBufferWrite) {
@@ -4472,6 +4477,114 @@ template <typename Client> void TestPipelinedReplyGathering(bool tls) {
     assert((observer.TakeWrites() == std::vector<std::size_t>{version.size(), 14U}));
 }
 
+template <typename Client> void TestPipelinedDataReplyGathering(bool tls) {
+    PipelineIoObserver observer;
+    observer.flush_delay = std::chrono::seconds(10);
+    auto config = BaseServerConfig();
+    config.tls_enabled = tls;
+    config.max_line_bytes = 128U;
+    ServerHarness harness(tls ? "gathered-data-tls" : "gathered-data", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    Client client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+
+    client.SendLine("GET BLOCK 0 0 FROM default");
+    assert(client.ReadReply() == "_\r\n");
+    assert(observer.TakeWrites() == std::vector<std::size_t>{3U});
+    client.SendLine("GET BLOCK 0 0 FROM missing");
+    const auto expected_error = client.ReadReply();
+    assert(expected_error.starts_with("-ERR NO_TABLE"));
+    assert(observer.TakeWrites() == std::vector<std::size_t>{expected_error.size()});
+
+    observer.SendChunk(client, id, "GET BLOCK 0 0 FROM default\r\nGET BLOCK 0 0 FROM missing\r\n"
+        "sEt BLOCK 0 0 IN default bits = b'1000'\nGET BLOCK 0 0 FROM default\r\nGET BLOCK 1 0 FROM default\r\n");
+    assert(client.ReadReply() == "_\r\n");
+    assert(client.ReadReply() == expected_error);
+    const auto version = client.ReadReply();
+    assert(version.starts_with(':'));
+    const auto bits = BitsReply("\x01");
+    assert(client.ReadReply() == bits);
+    assert(client.ReadReply() == "_\r\n");
+    assert((observer.TakeWrites() == std::vector<std::size_t>{3U + expected_error.size() + version.size(), bits.size() + 3U}));
+
+    observer.SendChunk(client, id, "GET BLOCK 1 0 FROM default\r\nGET BLOCK 1 0 FROM default\r\nGET BLOCK " +
+        std::string(config.max_line_bytes, 'x') + "\r\nSET BLOCK 1 0 IN default bits = b'1000'\r\n");
+    assert(client.ReadReply() == "_\r\n");
+    assert(client.ReadReply() == "_\r\n");
+    const auto terminal = client.ReadReply();
+    assert(terminal == "-ERR PROTOCOL reason=request_line_limit request line exceeds max_line_bytes\r\n");
+    assert(client.WaitForClose(std::chrono::seconds(5)) && client.Received().empty());
+    assert((observer.TakeWrites() == std::vector<std::size_t>{6U, terminal.size()}));
+
+    Client check("127.0.0.1", harness.port);
+    check.SetReadDeadline(std::chrono::seconds(10));
+    check.Hello();
+    check.SendLine("GET BLOCK 1 0 FROM default");
+    assert(check.ReadReply() == "_\r\n");
+}
+
+void TestPipelinedDataReplyByteBudget() {
+    PipelineIoObserver observer;
+    observer.flush_delay = std::chrono::seconds(10);
+    ServerHarness harness("pipeline-reply-bytes", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    const auto id = HelloId(client);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    client.SendLine("CREATE TABLE payload (kind u8 DEFAULT 0, v bytes(4096)) CHUNK 4 x 4");
+    assert(client.ReadLine() == "+OK\r\n");
+    const std::string small(2035U, 's'), large(4096U, 'l');
+    client.SendBytes("SET BLOCK 0 0 IN payload v=$1\r\n" + Frame(small));
+    (void)ReadVersion(client);
+    client.SendBytes("SET BLOCK 1 0 IN payload v=$1\r\n" + Frame(large));
+    (void)ReadVersion(client);
+    (void)observer.TakeWrites();
+    const auto small_reply = "*1\r\n$2035\r\n" + small + "\r\n";
+    const auto large_reply = "*1\r\n$4096\r\n" + large + "\r\n";
+    assert(small_reply.size() == 2048U);
+    const std::string get_small = "GET BLOCK 0 0 FROM payload COLUMNS v\r\n";
+    const std::string get_large = "GET BLOCK 1 0 FROM payload COLUMNS v\r\n";
+    {
+        auto credit = chunkdb::FeedDeliveryTestAccess::ReservePipelineReplyCredit(*harness.server, 16777216U);
+        assert(credit);
+        observer.SendChunk(client, id, get_small + get_small);
+        assert(client.ReadReply() == small_reply);
+        assert(client.ReadReply() == small_reply);
+        assert((observer.TakeWrites() == std::vector<std::size_t>{small_reply.size(), small_reply.size()}));
+    }
+    observer.SendChunk(client, id, get_small + get_small + get_small + get_large);
+    for (std::size_t i = 0U; i < 3U; ++i) assert(client.ReadReply() == small_reply);
+    assert(client.ReadReply() == large_reply);
+    assert((observer.TakeWrites() == std::vector<std::size_t>{4096U, small_reply.size(), large_reply.size()}));
+}
+
+void TestPipelinedDataSplitAtEveryByte() {
+    PipelineIoObserver observer;
+    ServerHarness harness("pipeline-data-splits", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    const std::string batch = "GET BLOCK 1 0 FROM default\nSET BLOCK 0 0 IN default bits = b'1000'\r\n"
+        "GET BLOCK 0 0 FROM default\n";
+    for (std::size_t split = 1U; split < batch.size(); ++split) {
+        RawClient client("127.0.0.1", harness.port);
+        client.SetReadDeadline(std::chrono::seconds(10));
+        const auto id = HelloId(client);
+        if (split == 1U) chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+        observer.SendChunk(client, id, batch.substr(0U, split));
+        observer.WaitForOffset(split);
+        observer.SendChunk(client, id, batch.substr(split));
+        assert(client.ReadReply() == "_\r\n");
+        (void)ReadVersion(client);
+        assert(client.ReadReply() == BitsReply("\x01"));
+        observer.WaitForOffset(batch.size());
+        client.ShutdownWrite();
+        assert(client.WaitForClose(std::chrono::seconds(5)) && client.Received().empty());
+    }
+}
+
 void TestKillWithGatheredReply() {
     PipelineIoObserver observer;
     ServerHarness harness("kill-gathered-reply", BaseStoreConfig(),
@@ -4519,23 +4632,89 @@ void TestPipelinedRequestsSplitAtEveryByte() {
 }
 
 void TestPipelinedTransactionBoundary() {
+    PipelineIoObserver observer;
+    observer.flush_delay = std::chrono::seconds(10);
     ServerHarness harness("pipeline-transaction", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
     RawClient client("127.0.0.1", harness.port);
     client.SetReadDeadline(std::chrono::seconds(10));
-    client.Hello();
-    client.SendBytes("PING\r\nPING\r\nBEGIN\r\nSET BLOCK 0 0 IN default bits = b'1000'\r\n"
-        "PING\r\nGET BLOCK 0 0 FROM default\r\nROLLBACK\r\nPING\r\nPING\r\nGET BLOCK 0 0 FROM default\r\n");
-    assert(client.ReadLine() == "+PONG\r\n");
-    assert(client.ReadLine() == "+PONG\r\n");
+    const auto id = HelloId(client);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    const std::string get = "GET BLOCK 0 0 FROM default\r\n";
+    observer.SendChunk(client, id, get + get + "BEGIN\r\nSET BLOCK 0 0 IN default bits = b'1000'\r\n" +
+        get + get + "ROLLBACK\r\n" + get + get);
+    assert(client.ReadLine() == "_\r\n");
+    assert(client.ReadLine() == "_\r\n");
     assert(client.ReadLine() == "+OK\r\n");
     assert(client.ReadLine() == "_\r\n");
-    assert(client.ReadLine() == "+PONG\r\n");
+    const auto bits = BitsReply("\x01");
+    assert(client.ReadReply() == bits);
+    assert(client.ReadReply() == bits);
+    assert(client.ReadLine() == "+OK\r\n");
+    assert(client.ReadLine() == "_\r\n");
+    assert(client.ReadLine() == "_\r\n");
+    assert((observer.TakeWrites() == std::vector<std::size_t>{6U, 5U, 3U, bits.size(), bits.size(), 5U, 6U}));
+}
+
+void TestPipelinedStatementTimeoutBoundary() {
+    PipelineIoObserver observer;
+    ServerHarness harness("pipeline-statement-timeout", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3 WITH statement_timeout_ms=10000");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    observer.SendChunk(client, id, "GET BLOCK 0 0 FROM default\r\nGET BLOCK 0 0 FROM default\r\n");
+    assert(client.ReadReply() == "_\r\n");
+    assert(client.ReadReply() == "_\r\n");
+    assert((observer.TakeWrites() == std::vector<std::size_t>{3U, 3U}));
+}
+
+template <typename Client> void TestPipelinedDataFlushWhileExecuting(bool tls, bool expire) {
+    PipelineIoObserver observer;
+    PipelinePause executing("buffered point execution"), resume("deferred output resume");
+    ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
+    auto config = BaseServerConfig();
+    config.tls_enabled = tls;
+    if (expire) config.client_io_timeout_ms = 1000U;
+    ServerHarness harness(expire ? "pipeline-deferred-output-deadline" : "pipeline-flush-during-execution", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release {
+        PipelinePause& executing;
+        PipelinePause& resume;
+        ~Release() { executing.Release(); resume.Release(); }
+    } release{executing, resume};
+    Client client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    observer.on_event = [&](auto point, std::size_t value) {
+        using Point = PipelineIoObserver::Point;
+        if (value != id) return;
+        if (point == Point::kBeforeBufferedPointExecution) executing.Hold();
+        if (expire && point == Point::kBeforeTimedReplyResume) resume.Hold();
+    };
+    observer.write_limit = [id](std::uint64_t connection, std::size_t offset, std::size_t offered) {
+        return connection == id && offset == 0U && offered == 3U ? 1U : offered;
+    };
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    observer.SendChunk(client, id, "GET BLOCK 0 0 FROM default\r\nSET BLOCK 0 0 IN default bits = b'1000'\r\n"
+        "GET BLOCK 0 0 FROM default\r\n");
+    executing.Wait();
+    if (expire) {
+        resume.Wait();
+        resume.ExpireAfter(std::chrono::milliseconds(config.client_io_timeout_ms));
+        resume.Release();
+        assert(client.WaitForClose(std::chrono::seconds(5)) && client.Received() == "_");
+        assert(logs.Contains("reply progress deadline exceeded after 1 of 3 bytes in the current reply buffer"));
+        return;
+    }
+    assert(client.ReadReply() == "_\r\n");
+    assert((observer.TakeWrites() == std::vector<std::size_t>{3U, 3U}));
+    executing.Release();
+    (void)ReadVersion(client);
     assert(client.ReadReply() == BitsReply("\x01"));
-    assert(client.ReadLine() == "+OK\r\n");
-    assert(client.ReadLine() == "+PONG\r\n");
-    assert(client.ReadLine() == "+PONG\r\n");
-    assert(client.ReadLine() == "_\r\n");
 }
 
 void TestPipelinedAuthenticatedAdmission(bool expire_refusal) {
@@ -4626,6 +4805,7 @@ void TestPipelinedReplyDeadline(bool handoff) {
 
 void TestPipelinedSlowReader() {
     PipelineIoObserver observer;
+    observer.flush_delay = std::chrono::seconds(10);
     PipelinePause first_statement("first statement start"), resume("short-write handoff");
     std::promise<void> other_queued;
     auto config = BaseServerConfig();
@@ -4646,7 +4826,7 @@ void TestPipelinedSlowReader() {
 
     observer.write_limit = [slow_id](std::uint64_t connection, std::size_t offset, std::size_t offered) {
         if (connection != slow_id || offset != 0U) return offered;
-        assert(offered == 17U);
+        assert(offered == 13U);
         return std::size_t{2};
     };
     observer.on_event = [&](auto point, std::size_t value) {
@@ -4657,7 +4837,7 @@ void TestPipelinedSlowReader() {
     };
 
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
-    observer.SendChunk(slow, slow_id, "GET BLOCK 0 0 FROM default\r\nPING\r\nPING\r\n");
+    observer.SendChunk(slow, slow_id, "GET BLOCK 0 0 FROM default\r\nGET BLOCK 0 0 FROM default\r\nPING\r\n");
     first_statement.Wait();
     fast.SendLine("PING");
     assert(other_queued.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
@@ -4669,7 +4849,7 @@ void TestPipelinedSlowReader() {
     resume.Release();
     slow.SetReadDeadline(std::chrono::seconds(10));
     assert(slow.ReadLine() == "_\r\n");
-    assert(slow.ReadLine() == "+PONG\r\n");
+    assert(slow.ReadLine() == "_\r\n");
     assert(slow.ReadLine() == "+PONG\r\n");
     slow.ShutdownWrite();
     assert(slow.WaitForClose(std::chrono::seconds(5)));
@@ -10167,11 +10347,19 @@ int main(int argc, char** argv) {
         run("TestTableCommandsRequireAuth", TestTableCommandsRequireAuth);
         run("TestReadRelatedChunksAtOneCut", TestReadRelatedChunksAtOneCut);
         run("TestPipelinedReplyGathering", [] { TestPipelinedReplyGathering<RawClient>(false); });
+        run("TestPipelinedDataReplyGathering", [] { TestPipelinedDataReplyGathering<RawClient>(false); });
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestPipelinedReplyGatheringTls", [] { TestPipelinedReplyGathering<TlsClient>(true); });
+        run("TestPipelinedDataReplyGatheringTls", [] { TestPipelinedDataReplyGathering<TlsClient>(true); });
+        run("TestPipelinedDataFlushWhileExecutingTls", [] { TestPipelinedDataFlushWhileExecuting<TlsClient>(true, false); });
 #endif
         run("TestPipelinedRequestsSplitAtEveryByte", TestPipelinedRequestsSplitAtEveryByte);
+        run("TestPipelinedDataSplitAtEveryByte", TestPipelinedDataSplitAtEveryByte);
+        run("TestPipelinedDataReplyByteBudget", TestPipelinedDataReplyByteBudget);
         run("TestPipelinedTransactionBoundary", TestPipelinedTransactionBoundary);
+        run("TestPipelinedStatementTimeoutBoundary", TestPipelinedStatementTimeoutBoundary);
+        run("TestPipelinedDataFlushWhileExecuting", [] { TestPipelinedDataFlushWhileExecuting<RawClient>(false, false); });
+        run("TestPipelinedDeferredOutputDeadline", [] { TestPipelinedDataFlushWhileExecuting<RawClient>(false, true); });
         run("TestPipelinedAuthenticatedReplyPrecedesAdmissionWait", [] { TestPipelinedAuthenticatedAdmission(false); });
         run("TestPipelinedAdmissionRefusalChecksDeadlineAfterHandoff", [] { TestPipelinedAuthenticatedAdmission(true); });
         run("TestPipelinedReplyKeepsFirstDeadline", [] { TestPipelinedReplyDeadline(false); });

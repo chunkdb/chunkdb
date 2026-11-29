@@ -12,6 +12,7 @@
 #include <utility>
 struct ssl_st;
 namespace chunkdb {
+struct PipelineReply;
 struct ConnectionRecord {
     std::mutex mutex;
     std::uint64_t incarnation = 0U;
@@ -51,6 +52,7 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::vector<std::optional<std::string>> parameters;
     std::size_t response_offset = 0U;
     std::size_t response_replies = 1U; // Logical replies in the current output buffer.
+    std::shared_ptr<PipelineReply> response_prefix{}; // A batch, possibly followed by a standalone reply.
     bool worker_admission_refusal = false; // Check its deadline when the I/O owner takes it back.
     int response_write_size = 0;
     std::unique_ptr<ReplyContinuation> reply_continuation;

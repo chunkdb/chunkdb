@@ -35,21 +35,26 @@ One feed thread (`FeedIo`) takes exclusive ownership after the WATCH reply. It r
 Socket readiness, a due deadline, buffered work, or slot output can serve a single watch. Shared source publication and rights notifications still visit all watches, and membership changes refresh their per-table shares. A registration failure closes the affected watch after any slot claim is released. The reader handles a clean read EOF after queued controls.
 The feed I/O heap schedules ordinary progress pushes and stalled writes for slot members and excess output. The slot catch-up worker has its own heap for durable progress and the oldest sent, unacknowledged mutation. The worker still sweeps every 100 ms for deferred ACK persistence and terminal slot state.
 
-On main before reply gathering (`cb7fe899`), each ordinary reply completed before the worker parsed the next buffered request.
-Gathering lets a worker hold up to 512 bytes and 15 completed replies while it processes already-buffered, complete `PING` lines on an unauthenticated server, outside a transaction and with slow-statement logging and the connection's statement timeout disabled. The last reply makes at most 16 in a group. The existing ordinary reservation covers the retained bytes, and the first reply starts the group's write deadline. A plain socket that accepts the whole group does so in one `send`. TLS passes the contiguous group to `SSL_write` and keeps the buffer and length across a retry. A short write hands the same bytes and offset back to `IdleIo`. Before attempting each gathered write, the owner checks the latest progress deadline, including after handoff.
-Only a bare, case-insensitive `PING` followed by LF or CRLF can extend the group. The worker needs the existing data line credit and must acquire the connection record mutex without waiting before staging a reply. Authenticated pipelines write pending output before user admission. If the worker hands back an admission refusal, `IdleIo` checks that reply's own deadline before writing it. Closing, watch and decision-entered replies and reply continuations drain before the connection starts further work.
+## Reply gathering
+
+The first gathering change (`9e841de7`) let a worker stage a small reply when it had a bare PING buffered. The worker can now look ahead to a complete, frame-free GET BLOCK, SET BLOCK or DELETE BLOCK line as well. The normal parser and execution path still process each request in order. Gathering requires `--auth none`, slow-statement logging and the connection's statement timeout disabled, and no open transaction. It uses the existing data line credit and tries the connection record mutex without waiting before staging output. Before parsing and publishing a point statement, the worker releases that mutex for session controls and schedules the prefix flush.
+
+- A group holds at most 16 replies and 4096 encoded bytes. Its buffer takes a 4096-byte reservation from a separate 16 MiB pool, including while a deferred timer retains it or after a short write. A full pool leads to an ordinary write. The ordinary 64 KiB reservation and larger-reply admission still cover each reply being built. If the next reply exceeds the group's remaining bytes, the worker sends the prefix and then that reply separately. No extra input is read to fill a group.
+- An ordinary error can occupy any position in a group. A connection-closing reply follows earlier replies and no statement behind it starts. The worker drains a prefix before the parser rejects an overlong line or starts work that needs frames, an I/O control handoff, or a watch or stream. A transaction's BEGIN, COMMIT and ROLLBACK keep their own replies. Replies within a transaction are written separately.
+- A decision-entered reply can end a group. The worker sends that result before starting subsequent work. Consecutive changing SET BLOCK requests therefore each send their own result. A short write keeps the decision status and sends the remaining bytes through the I/O owner.
+- The first ready reply starts the output deadline. When a buffered point request follows a prefix, the worker schedules its flush on `IdleIo` for 2 ms after the first reply became ready, capped at half the configured output interval. The worker can reclaim and send the group first. If the I/O owner gets there first, it can send the prefix during admission or execution of the point request and wait on socket readiness after a short write. The worker reclaims the exact buffer and cursor after any readiness registration is removed. TLS retries keep the same bytes and requested length. Progress renews the deadline, and every attempt to write a gathered buffer checks it. A stalled output closes the transport, and already-running work can still finish. If the worker hands back a user admission refusal, `IdleIo` checks that reply's own deadline before writing it.
 
 ## Costs
 
 1. Both pollers still scan the registered descriptor array on Windows and other platforms using `poll`. A publication wake can still revisit all feed subscriptions on any platform.
-2. Replies outside the bounded `PING` lookahead still take a separate write. A client at depth one pays the pending-input and gathering state checks, the record-lock ownership check, the branch for gathered replies and handed-back refusals, and the logical reply count load and reset. There are no additional locks, heap allocations, syscalls or clock reads on the sequential success path. Gathered replies take a record try-lock, check the clock before writing, and copy a small prefix into the existing output reservation.
+2. With depth one, `pending.empty()` bypasses lookahead and batch admission. The worker calls the same ordinary writer with its existing post-execution clock reading, reply reservation, and receive path. There are no new per-request locks, heap allocations, syscalls or clock reads. Batches take a record try-lock, reserve and allocate their buffer, and copy staged bytes once. A point successor also pays one timer publication per batch. The deferred I/O path takes a nonblocking send and registers interest if more bytes remain.
 3. 4096-byte reads: a large frame or a long pipeline pays one system call per 4096 bytes.
 
 ## Changes, in order
 
 1. Readiness polling with registered interest is implemented for both I/O owners. Each feed heap keeps at most one entry per watch and moves that entry as the earliest deadline changes.
-2. Gather more ordinary data replies once execution can either yield before a storage wait or let the transport owner write pending replies during that wait. Preserve the first unsent byte's deadline and send decision-entered replies before executing further work.
-3. Larger reads: reads take up to the free room of the connection's line credit, and line credit is charged as the line bound plus that read size, so the aggregate line bound still holds.
+2. The bounded point pipeline gathers replies and lets the transport owner flush them during a slow point statement. Broader gathering would need to handle authenticated admission, configured statement deadlines, and requests with parameter frames. Decision-entered, streaming and transaction boundaries still constrain those extensions.
+3. Larger reads can take up to the free room of the connection's line credit. Charge the line bound plus the new read size to preserve the aggregate line bound.
 
 Each change is its own PR on the request path, measured with the commands below before and after, with absolute numbers, the machine and the run count.
 
@@ -76,7 +81,7 @@ chunkdb_server_bench --server-mode spawn --port 0 --tests ping,set,get,world,can
 ```
 
 The third run needs a descriptor limit above 10100 for the bench process (`ulimit -n`), since it holds both ends of every connection.
-Depth 1 is the sequential regression control. Compare depth 16 `ping` across revisions for gathering. Record absolute requests/s, blocks/s and p50/p99, including the `world`, `canvas` and `simulation` rows. The idle-connection run measures readiness costs and the `set` and `world` rows can also measure larger reads.
+Depth 1 is the sequential regression control. Compare depth 16 `ping` and `get` across revisions for gathering. Record absolute requests/s, blocks/s and p50/p99, including the `world`, `canvas` and `simulation` rows. The idle-connection run measures readiness costs and the `set` and `world` rows can also measure larger reads.
 
 Confirm gathering separately from the timing runs. For example, on Linux run:
 
@@ -86,7 +91,7 @@ strace -f -yy -e trace=sendto,sendmsg,write,writev -o ping.writes \
   --requests 16000 --pipeline 16 --pipeline-burst --output json
 ```
 
-Use the reported listener port to identify writes on the server end of the application socket. Count successful writes of `+PONG` bytes and divide by completed requests. A write containing several consecutive `+PONG` replies confirms gathering. Exclude HELLO, wake sockets and client sends. Keep the raw trace apart from the timing results.
+Use the reported listener port to identify writes on the server end of the application socket. Count successful reply writes and divide by completed requests. A write containing several consecutive `+PONG` replies confirms gathering. Repeat with `--tests get` and count complete RESP values in each write. Exclude setup traffic, HELLO, wake sockets and client sends. Keep the raw trace apart from the timing results.
 
 For feed readiness, pair a no-watch run with otherwise identical runs using `--watch default:64 --watch-mode progress` and `--watch default:64 --watch-mode ordinary`. Use `--watch-delivery measure --report-cpu` on the watched runs and `--report-cpu` on the control. Record request throughput and latency, process and reader CPU, delivered pushes, resyncs and catch-up time on both revisions. Repeat with `--watch default:64:slots` for durable delivery.
 
@@ -96,4 +101,4 @@ For idle-slot scheduling, measure an additional interval with 64 slot watches an
 
 Each run is recorded here with its numbers, machine, build and run count before the change it measures merges.
 Paired results for registered readiness polling on `IdleIo` and `FeedIo` are pending.
-Paired results for reply gathering are pending.
+Paired results for PING and point reply gathering are pending.

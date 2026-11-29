@@ -2,6 +2,7 @@
 
 A connection sends one CQL statement per line. Ordinary replies arrive in request order even when requests are pipelined.
 One TCP read or TLS read can contain several replies or part of a reply. Parse each reply using its protocol framing.
+The server may send several small replies together. Each request still executes in order. An ordinary error occupies one reply position and the next request can proceed under the normal session rules. A [connection-closing reply](#connection-closing-replies) ends the pipeline. A terminal framing error follows the replies to earlier requests.
 WATCH changes the connection into a push stream, where a successful ACK has no reply.
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 [CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
@@ -17,6 +18,7 @@ A PROXY protocol v2 header and the TLS handshake each have their own `--client-i
 Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start. An unfinished greeting receives `PROTOCOL reason=hello_timeout` before the connection closes if the server can send a reply.
 After authentication, each request line must arrive within `--client-io-timeout-ms` of its first byte, each frame header within it of the end of the line or of the previous frame, and each frame body, kept or drained, within it of the end of its header. A stalled line closes the connection. A frame that misses its deadline receives `PROTOCOL reason=parameter_timeout` before the connection closes.
 The server checks the frame deadline before decoding buffered or newly readable bytes that could finish the frame.
+When replies are sent together, the output progress deadline starts when the first reply is ready. Sending bytes renews that deadline. A stalled output closes the connection, and a statement already executing can still reach its decision.
 Waiting for the server's input credit does not count: a request's frame deadline starts again when the credit is granted, and a wait longer than `--client-io-timeout-ms` receives `BUSY reason=input_budget` and the connection closes.
 Before authentication a request does not wait for input credit: each kept frame is charged the length its header gives when the header arrives, and a frame the server's login input credit cannot hold receives `BUSY reason=input_budget` and the connection closes.
 
