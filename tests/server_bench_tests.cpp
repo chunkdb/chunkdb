@@ -1947,6 +1947,14 @@ int main(int argc, char** argv) {
     TestFailedLoginClients();
     TestSpawnModeStartsAndStops();
     TestOutputContainsPercentilesAndJsonFields();
+    {
+        chunkdb::server_bench::BenchmarkReport report{};
+        assert(chunkdb::server_bench::RenderJsonReport(report).find("archive_enabled") == std::string::npos);
+        report.archive_dir = "archive";
+        report.archive_interval_ms = 250U;
+        const auto json = chunkdb::server_bench::RenderJsonReport(report);
+        assert(json.find("\"archive_enabled\":true,\"archive_interval_ms\":250") != std::string::npos);
+    }
     TestIdleClientsNoteWhenRequestsLessThanClients();
     TestIdleConnections();
     TestParseArgsGridScenariosAndDurability();

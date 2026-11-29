@@ -74,13 +74,15 @@ struct Fixture {
         return LargeChunkDirectory(root, geometry.ChunkToLarge(coord), geometry.dims()) / kChunkIndexFileName;
     }
     Bytes LogBytes(ChunkCoord coord, ChunkIndexKind kind = ChunkIndexKind::kDeleted,
-        std::uint64_t revision = 10U, std::uint64_t schema = 1U) const {
+        std::uint64_t revision = 10U, std::uint64_t schema = 1U,
+        std::optional<std::uint32_t> present_blocks = std::nullopt) const {
         auto bytes = SerializeChunkIndexHeader({manifest.store_id, geometry.dims(), geometry.ChunkToLarge(coord)});
         if (kind == ChunkIndexKind::kForget) {
             const auto deleted = SerializeChunkIndexRecord({ChunkIndexKind::kDeleted, coord, revision, revision * 10U, schema}, geometry, geometry.ChunkToLarge(coord));
             bytes.insert(bytes.end(), deleted.begin(), deleted.end());
         }
-        const auto record = SerializeChunkIndexRecord({kind, coord, revision, revision * 10U, schema}, geometry, geometry.ChunkToLarge(coord));
+        const auto record = SerializeChunkIndexRecord({kind, coord, revision, revision * 10U, schema, present_blocks},
+            geometry, geometry.ChunkToLarge(coord));
         bytes.insert(bytes.end(), record.begin(), record.end());
         return bytes;
     }
@@ -331,6 +333,70 @@ void CompactionDecisions() {
     fixture.Check(true, "coordinate_index_invalid");
 }
 
+void PresentBlockCountMatchesArtifact() {
+    for (const auto dims : {std::uint8_t{2}, std::uint8_t{3}}) {
+        Fixture fixture(dims);
+        const auto coord = fixture.Coord();
+        const auto count = [&](std::uint64_t revision, std::uint32_t blocks) {
+            const auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, revision, 1U, blocks);
+            Save(fixture.Log(coord), bytes);
+            fixture.Inventory({{.coord = fixture.geometry.ChunkToLarge(coord), .committed_bytes = bytes.size()}});
+        };
+        fixture.Image(coord, 10U, true);
+        fixture.Wal(coord, 11U, false);
+        count(10U, 1U); fixture.Check();
+        count(10U, 2U); fixture.Check(true, "index_present_blocks_mismatch");
+        count(11U, 0U); fixture.Check();
+        count(11U, 1U); fixture.Check(true, "index_present_blocks_mismatch");
+        count(9U, 1U); fixture.Check();
+
+        // Collection can publish the tombstone before removing the older image.
+        const auto large = fixture.geometry.ChunkToLarge(coord);
+        const auto deleted = SerializeChunkIndexRecord({ChunkIndexKind::kDeleted, coord, 11U, 110U, 1U},
+            fixture.geometry, large);
+        for (const auto blocks : {1U, 2U}) {
+            auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, blocks);
+            bytes.insert(bytes.end(), deleted.begin(), deleted.end());
+            Save(fixture.Log(coord), bytes);
+            fixture.Inventory({{.coord = large, .committed_bytes = bytes.size()}});
+            if (blocks == 1U) fixture.Check();
+            else fixture.Check(true, "index_present_blocks_mismatch");
+        }
+
+        // The old first-shard crash left a complete log outside the inventory.
+        count(10U, 1U);
+        fixture.Inventory({});
+        fixture.Check(false, "index_log_unlisted");
+        const auto orphan = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 2U);
+        Save(fixture.Log(coord), orphan);
+        fixture.Check(true, "index_present_blocks_mismatch");
+
+        std::filesystem::remove(fixture.Log(coord));
+        const auto sidecar = ChunkCountPath(fixture.root, fixture.geometry, coord);
+        Save(sidecar, fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 1U));
+        fixture.Check();
+        Save(sidecar, orphan);
+        fixture.Check(true, "index_present_blocks_mismatch");
+    }
+}
+
+void CountFileNamespace() {
+    Fixture fixture(2U);
+    const auto coord = fixture.Coord();
+    const auto sidecar = ChunkCountPath(fixture.root, fixture.geometry, coord);
+    fixture.Image(coord, 10U, true);
+    Save(sidecar.parent_path() / "notes.count", Bytes{'n'});
+    fixture.Check();
+
+    const auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 1U);
+    const auto malformed = sidecar.parent_path() / "C_not_a_coordinate.count";
+    Save(malformed, bytes);
+    fixture.Check(true, "coordinate_index_invalid");
+    std::filesystem::remove(malformed);
+    Save(fixture.root / "L_0_0" / sidecar.filename(), bytes);
+    fixture.Check(true, "coordinate_index_invalid");
+}
+
 void CheckedBindings() {
     Fixture fixture(3U);
     const auto coord = fixture.Coord();
@@ -459,6 +525,8 @@ int main(int argc, char** argv) {
     run("header-only", HeaderOnlyWalMetadata);
     run("retained", RetainedOverlapAndResurrection); run("unlisted", UnlistedAndForgetBindings);
     run("compaction", CompactionDecisions); run("bindings", CheckedBindings); run("archive", ArchiveDescriptors);
+    run("present-blocks", PresentBlockCountMatchesArtifact);
+    run("count-namespace", CountFileNamespace);
     run("rollback", RollbackVisibility);
     run("aliases", ManagedAliases);
     run("identity-cuts", ImageBaseTimeAndConflictingVisibilityCuts);

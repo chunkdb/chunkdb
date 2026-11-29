@@ -252,7 +252,7 @@ The script builds `build/fuzz` and runs each target for the given seconds.
 It starts from seeds written by `chunkdb_fuzz_seeds` with the production serializers, the corpus kept in `build/fuzz/fuzz/corpus`, and `fuzz/regression`.
 Metadata harnesses test both the raw input and a copy with its outer CRC repaired.
 Storage harnesses also repair WAL header and frame checksums or the image directory checksum.
-The request harness runs the server's own `ReadParameterFrames`.
+The request harness feeds fragments to the same `PendingLineBuffer` and `ParameterFrameDecoder` that the server uses.
 
 CI runs every target for 30 seconds on each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
 A failing run uploads the crash inputs as an artifact.

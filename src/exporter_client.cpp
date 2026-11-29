@@ -61,7 +61,7 @@ struct Value {
 }  // namespace
 
 std::string ReadPasswordFile(const std::string& path) {
-    return ReadFirstLineSecret(path, "password", true);
+    return ReadFirstLineSecret(path, "the password", true);
 }
 
 struct ChunkConnection::State {

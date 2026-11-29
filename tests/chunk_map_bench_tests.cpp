@@ -239,7 +239,7 @@ void TestDefaultDataDirUsesTempParent() {
     const auto args = Parse({});
     assert(args.data_dir.empty());
     const auto workspace = bench::WorkspacePath(args.data_dir, "chunkdb-bench-test");
-    assert(workspace.parent_path() == std::filesystem::temp_directory_path());
+    assert(std::filesystem::equivalent(workspace.parent_path(), std::filesystem::temp_directory_path()));
     assert(!args.help && args.runs == 15 && args.ops == 204800 && args.chunks == 16384);
 }
 
