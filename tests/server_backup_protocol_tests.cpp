@@ -7,6 +7,7 @@
 #include "chunkdb/logging.hpp"
 #include "server_slots_test_utils.hpp"
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
@@ -221,6 +222,19 @@ class StreamPause : public CommandEngineTestHook {
 };
 
 enum class StopStream { kCancel, kKill, kDisconnect, kTimeout };
+
+void BufferedPipelineRefusesBackupStream() {
+    // TLS sends both short requests in one record, so the second line is
+    // already buffered when the worker starts the first.
+    Harness harness(true, false);
+    auto client = harness.Connect();
+    client->Send("BACKUP STREAM\r\nPING\r\n");
+    const auto reply = client->Read();
+    assert(reply.type == '-' && reply.value == "ERR INVALID_ARGUMENT reason=backup_stream_pipeline "
+        "BACKUP STREAM requires a connection without pipelined input");
+    Closed(*client);
+}
+
 void StreamStopped(bool tls, StopStream stop) {
     StreamPause pause;
     Harness harness(tls, false);
@@ -368,6 +382,12 @@ void CopyAndResync(bool tls) {
     harness.catalog->SetBackupHookForTests(&pause);
     client->Line(Backup(backup.filename()));
     pause.Wait();
+    const auto connections = writer->Command("SHOW CONNECTIONS");
+    const auto copying = std::find_if(connections.items.begin(), connections.items.end(), [](const auto& item) {
+        return Field(item, "statement").value == "BACKUP";
+    });
+    assert(copying != connections.items.end() && Field(*copying, "state").value == "running");
+    assert(Field(*copying, "progress").type == '_');
     // Copy is held after the pin phase, and both data writes and DDL finish.
     const auto after = Number(writer->Command("SET BLOCK 0 0 IN t n = 8"));
     writer->Ok("ALTER TABLE t ADD COLUMN extra u16 DEFAULT 9");
@@ -622,7 +642,10 @@ void DropDuringListingAndPin(bool tls) {
     auto writer = harness.Connect(); writer->Ok("CREATE TABLE a (n u8) CHUNK 2 x 2");
     auto backup = harness.Connect(); harness.catalog->SetBackupHookForTests(&pause);
     backup->Line(Backup("snapshot")); pause.Wait();
-    writer->Line("DROP TABLE a"); pause.Release();
+    writer->Line("DROP TABLE a");
+    // Before pinning a multi-table cut, the backup holds feature admission exclusively.
+    BackupTestAccess::WaitFeatureMetadataReader(*harness.catalog);
+    pause.Release();
     const auto response = backup->Read(); harness.catalog->SetBackupHookForTests(nullptr);
     const auto dropped = writer->Read();
     assert(dropped.type == '+' && dropped.value == "OK");
@@ -680,7 +703,12 @@ void RestoreStatement() {
     Error(admin->Command(restore), "TABLE_EXISTS");
     Error(admin->Command("RESTORE TABLE absent FROM " + Quoted("it's-snap") + " AS other"), "INVALID_ARGUMENT");
     Error(admin->Command("RESTORE TABLE t FROM '../escape' AS other"), "INVALID_ARGUMENT");
-    Error(admin->Command("RESTORE TABLE t FROM 'missing' AS other"), "INTERNAL");
+    const auto missing = admin->Command("RESTORE TABLE t FROM 'missing' AS other");
+    assert(missing.type == '-' &&
+        missing.value == "ERR INVALID_ARGUMENT reason=invalid_argument backup 'missing' does not exist under --backup-dir");
+    std::filesystem::create_directory(destinations.path() / "no-marker");
+    Error(admin->Command("RESTORE TABLE t FROM 'no-marker' AS other"), "INTERNAL");
+    assert(harness.catalog->Find("other") == nullptr);
     admin->Ok("BEGIN");
     Error(admin->Command(restore + " AS other"), "INVALID_ARGUMENT");
     admin->Ok("ROLLBACK");
@@ -691,8 +719,19 @@ void RestoreStatement() {
     const auto verifier = scram::FormatVerifier(test::PrepareLoginVerifier("pw", salt, scram::kMinIterations));
     admin->Ok("CREATE USER operator VERIFIER '" + verifier + "'");
     admin->Ok("GRANT ADMIN ON t TO operator");
+    admin->Ok("GRANT READ ON by_table_admin TO operator");
     Client user(harness.port, false); user.Login("operator", "pw");
-    Error(user.Command(restore + " AS by_table_admin"), "PERMISSION_DENIED");
+    {
+        const auto denied = user.Command(restore + " AS by_table_admin");
+        assert(denied.type == '-' && denied.value == "ERR PERMISSION_DENIED reason=permission_denied "
+            "right=MANAGES%20USERS%20or%20ADMIN%20on%20*%20or%20(BACKUP%20and%20ADMIN%20on%20table) table=by_table_admin "
+            "BACKUP, MANAGES USERS or ADMIN on *; ask an administrator to grant this right");
+        admin->Ok("GRANT BACKUP ON * TO operator");
+        const auto missing_admin = user.Command(restore + " AS by_table_admin");
+        assert(missing_admin.type == '-' && missing_admin.value == "ERR PERMISSION_DENIED reason=permission_denied "
+            "right=ADMIN table=by_table_admin ADMIN on by_table_admin; ask an administrator to grant this right");
+        admin->Ok("REVOKE BACKUP ON * FROM operator");
+    }
     admin->Ok("GRANT ADMIN ON * TO operator");
     assert(user.Command(restore + " AS by_admin").type == '%');
     admin->Ok("REVOKE ADMIN ON * FROM operator");
@@ -917,6 +956,7 @@ int main() {
         StreamStopped(tls, StopStream::kKill);
         StreamStopped(tls, StopStream::kDisconnect);
         if (!tls) Disconnect(false, false, true);
+        if (tls) BufferedPipelineRefusesBackupStream();
 #ifdef CHUNKDB_WITH_OPENSSL
         if (tls) Disconnect(true, true);
 #endif

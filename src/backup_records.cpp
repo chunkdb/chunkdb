@@ -261,7 +261,7 @@ class SafeDirectory {
                 if (error != 0 && error != EEXIST)
                     throw BuildErrnoError("cannot create safe backup directory", at / part, error);
                 created = result == 0;
-                if (created) SyncOwnerDirectoryDescriptor(fd_, at);
+                if (created) SyncOwnerDirectoryDescriptor(fd_, at, /*notify_observer=*/false);
             }
             at /= part;
             const int next = ::openat(fd_, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -353,7 +353,7 @@ class SafeDirectory {
 #ifdef _WIN32
         SyncDirectoryPath(path_);
 #else
-        SyncOwnerDirectoryDescriptor(fd_, path_);
+        SyncOwnerDirectoryDescriptor(fd_, path_, /*notify_observer=*/false);
 #endif
     }
     void Replace(std::string_view from, std::string_view to) const {
@@ -545,12 +545,14 @@ class ExclusiveOutput {
         }
     }
     void Finish() {
+        // A copied owner file has the same path as the later owner rewrite's
+        // sync. Keep the observer at the rewrite boundary.
 #ifdef _WIN32
-        SyncOwnerFileHandle(handle_, path_);
+        SyncOwnerFileHandle(handle_, path_, /*notify_observer=*/false);
         const auto handle = handle_; handle_ = INVALID_HANDLE_VALUE;
         if (!CloseHandle(handle)) throw BuildWin32Error("backup copy close failed", path_, GetLastError());
 #else
-        SyncOwnerFileDescriptor(fd_, path_, /*sync_metadata=*/true);
+        SyncOwnerFileDescriptor(fd_, path_, /*sync_metadata=*/true, /*notify_observer=*/false);
         const auto fd = fd_; fd_ = -1;
         if (::close(fd) != 0) throw BuildErrnoError("backup copy close failed", path_, errno);
 #endif
@@ -1006,7 +1008,9 @@ std::filesystem::path ResolveBackupTarget(const std::filesystem::path& directory
     return ResolveBackupPath(directory, requested, true, hook);
 }
 std::filesystem::path ResolveBackupSource(const std::filesystem::path& directory, const std::filesystem::path& requested) {
-    return ResolveBackupPath(directory, requested, false, nullptr);
+    const auto target = ResolveBackupPath(directory, requested, false, nullptr);
+    if (!Present(target)) throw std::invalid_argument("backup '" + requested.string() + "' does not exist under --backup-dir");
+    return target;
 }
 void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
     if (target.empty()) throw std::invalid_argument("backup target is empty");

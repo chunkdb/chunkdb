@@ -23,6 +23,7 @@ void SyncDirectoryPath(const std::filesystem::path& path);
 void SyncFilePath(const std::filesystem::path& path, bool inject_failure);
 void SyncDirectoryPath(const std::filesystem::path& path, bool inject_failure);
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failure);
+[[nodiscard]] bool SyncDirectoryPathIfPresent(const std::filesystem::path& path, bool inject_failure);
 #endif
 // Syncs the directory holding `path`'s entry.
 void SyncParentDirectory(const std::filesystem::path& path);

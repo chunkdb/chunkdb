@@ -574,7 +574,12 @@ void SecondaryIndex::Clear() noexcept {
 void SecondaryIndex::LoadOrThrow(bool load_runs) {
     Clear();
     const auto path = ManifestPath(directory_);
-    const auto image = ReadOptionalRegularFile(path, kMaxManifestBytes, "index manifest");
+    std::optional<std::vector<std::uint8_t>> image;
+    try {
+        image = ReadOptionalRegularFile(path, kMaxManifestBytes, "index manifest");
+    } catch (const FileSizeLimitError&) {
+        throw FileSizeLimitError("index manifest is larger than any manifest");
+    }
     if (!image) throw std::runtime_error("the index has no manifest");
     auto manifest = ParseIndexManifest(*image);
     issued_ = std::max(issued_, manifest.generation);

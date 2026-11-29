@@ -61,6 +61,44 @@ bool FeedSlotPartitionsOverlap(const std::vector<std::uint16_t>& first, const st
     return false;
 }
 
+void BalanceFeedSlotMembers(FeedSlotAssignments& members, std::uint32_t count, std::span<const std::uint16_t> reserved) {
+    if (members.empty()) return;
+    std::vector<bool> used(count);
+    for (const auto partition : reserved) used[partition] = true;
+    const auto available = count - reserved.size();
+    const auto base = available / members.size();
+    const auto extras = available % members.size();
+    struct Share {
+        FeedSlotAssignments::iterator member{};
+        std::size_t size = 0U;
+    };
+    std::vector<Share> shares;
+    for (auto member = members.begin(); member != members.end(); ++member) shares.push_back({member});
+    // An extra place saves a move only for a member whose old share exceeds base.
+    std::stable_sort(shares.begin(), shares.end(), [](const auto& a, const auto& b) {
+        return a.member->second.size() > b.member->second.size();
+    });
+    for (std::size_t i = 0U; i < shares.size(); ++i) {
+        auto& share = shares[i];
+        share.size = base + (i < extras ? 1U : 0U);
+        auto& held = share.member->second;
+        if (held.size() > share.size) held.resize(share.size);
+        for (const auto partition : held) used[partition] = true;
+    }
+    std::sort(shares.begin(), shares.end(), [](const auto& a, const auto& b) {
+        return a.member->first < b.member->first;
+    });
+    std::size_t free = 0U;
+    for (const auto& share : shares) {
+        auto& held = share.member->second;
+        while (held.size() < share.size) {
+            while (used[free]) ++free;
+            held.push_back(static_cast<std::uint16_t>(free++));
+        }
+        std::sort(held.begin(), held.end());
+    }
+}
+
 FeedSlot FeedSlotPartitionView(FeedSlot slot, const std::vector<std::uint16_t>& held) {
     if (slot.partitions.empty() || held.empty()) return slot;
     auto lowest = std::numeric_limits<std::uint64_t>::max();

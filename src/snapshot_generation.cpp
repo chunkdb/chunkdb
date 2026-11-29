@@ -926,6 +926,10 @@ void ChunkStore::FinishSnapshotGenerationRecovery() {
     }
 }
 
+bool ChunkStore::SnapshotGenerationFailed() const {
+    return snapshot_generation_mapping_ && snapshot_generation_mapping_->IsFailed();
+}
+
 void ChunkStore::BeginSnapshotGenerationWrite() {
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("read-only store cannot begin a snapshot generation write");

@@ -191,7 +191,7 @@ void ExpiredFrameRefusesReadableRemainder(Transport& transport) {
     assert(ready && connection.phase == Phase::kReply && connection.session.close_after_reply);
     assert(!connection.session.request_admitted);
     assert(BIO_ctrl_pending(input) == queued);
-    const auto expected = Protocol::Error("PROTOCOL", "incomplete parameter frame");
+    const std::string expected = "-ERR PROTOCOL reason=parameter_timeout incomplete parameter frame\r\n";
     assert(connection.response == expected);
     IdleTransportTestAccess::Serve(transport.io, ready);
     assert(!ready);

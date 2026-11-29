@@ -833,26 +833,26 @@ bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool in
 #endif
 
 #ifdef _WIN32
-void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label) {
+void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label, bool notify_observer) {
     if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_OWNER_FILE_SYNC_DISK_FULL_ONCE"))
         throw BuildWin32Error("failed to sync owner object", label, ERROR_DISK_FULL);
     FlushHandleChecked(static_cast<HANDLE>(handle), label, "failed to sync owner object");
-    NoteFileSynced(label);
+    if (notify_observer) NoteFileSynced(label);
 }
 void SyncOwnerDirectoryHandle(void* handle, const std::filesystem::path& label) {
     SyncDirectoryHandle(static_cast<HANDLE>(handle), label, false);
     NoteDirectorySynced(label);
 }
 #else
-void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label, bool sync_metadata) {
+void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label, bool sync_metadata, bool notify_observer) {
     if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_OWNER_FILE_SYNC_DISK_FULL_ONCE"))
         throw SyncFailedError(BuildErrnoError("failed to sync owner object", label, ENOSPC));
     SyncFdDurably(fd, label, false, false, false, sync_metadata);
-    NoteFileSynced(label);
+    if (notify_observer) NoteFileSynced(label);
 }
-void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label) {
+void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label, bool notify_observer) {
     SyncFdDurably(fd, label, true);
-    NoteDirectorySynced(label);
+    if (notify_observer) NoteDirectorySynced(label);
 }
 #endif
 
@@ -889,6 +889,12 @@ bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failur
 
 void SyncDirectoryPath(const std::filesystem::path& path, bool inject_failure) {
     if (SyncDirectoryAt(path, false, inject_failure)) NoteDirectorySynced(path);
+}
+
+bool SyncDirectoryPathIfPresent(const std::filesystem::path& path, bool inject_failure) {
+    if (!SyncDirectoryAt(path, true, inject_failure)) return false;
+    NoteDirectorySynced(path);
+    return true;
 }
 #endif
 

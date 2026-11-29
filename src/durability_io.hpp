@@ -70,13 +70,15 @@ class ScopedDurabilitySync {
 
 // Sync the already admitted native generation without reopening its path.
 // Labels are diagnostic and observer values, never I/O instructions.
+// Copy callers can suppress test observer notifications for staging syncs.
 #ifdef _WIN32
-void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label);
+void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label, bool notify_observer = true);
 void SyncOwnerDirectoryHandle(void* handle, const std::filesystem::path& label);
 #else
 // Use fsync on POSIX filesystems where the caller also needs file metadata.
-void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label, bool sync_metadata = false);
-void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label);
+void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label,
+    bool sync_metadata = false, bool notify_observer = true);
+void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label, bool notify_observer = true);
 #endif
 
 using AtomicFileSink = std::function<void(std::span<const std::uint8_t>)>;

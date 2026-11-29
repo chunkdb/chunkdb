@@ -16,7 +16,7 @@ namespace chunkdb {
 class ChangeFeed;
 struct FeedSlotTestHook {
     enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain,
-        kBeforeOwnerPersist };
+        kBeforeOwnerPersist, kBeforeMemberGroupCreate, kAfterMemberClaim, kAfterMemberHolder };
     virtual ~FeedSlotTestHook() = default;
     virtual void Run(Point point, std::uint64_t captured) = 0;
     // Only the diagnostic timestamps use this clock.
@@ -89,6 +89,9 @@ class FeedSlots {
     void UseAckState(const std::shared_ptr<FeedSlotAckState>& state) noexcept { acknowledgements_ = state; }
     // For the given partitions of a partitioned slot; empty for all of them.
     void StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
+    // Force a retiring member's accepted position without exposing a newly
+    // staged ACK to the background batch before this handoff sees its result.
+    bool PersistMemberAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
     bool FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false, std::string_view prefix = {},
         const std::function<void(std::size_t)>& reserve = {}) const;
@@ -111,10 +114,12 @@ class FeedSlots {
     std::size_t StageForArchive(const std::filesystem::path& directory);
 
   private:
+    friend class Table;
     friend struct FeedSlotTestAccess;
     struct SyncTiming;
     // Under mutex_.
     [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
+    [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
     void Persist(FeedSlotRecords next);
     void Run();
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing);

@@ -611,18 +611,22 @@ void RecoveryTrimKeepsCapturedPrefix(const std::string& executable) {
             assert(lease->store().ApproxLoadedChunkCount() == 0U);
         }
         // Startup already repaired this crash tail. Reinstall its exact
-        // bytes to exercise load-time retirement against a cold seed token.
+        // bytes so the first post-restart write must repair the tail before
+        // it appends, while a cold reader still holds its seed token.
         Save(wal_path, torn);
         FeedWalPrefixTestAccess::SetHook(&hook);
         auto capture = std::async(std::launch::async, [&] {
             return FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
         });
         hook.Wait(false); // Keep the cold replay's original unknown-entry token.
-        auto load = std::async(std::launch::async, [&] {
+        auto write = std::async(std::launch::async, [&] {
             auto lease = table->Acquire();
-            return txn_test::ReadCounter(lease->store(), {});
+            auto& store = lease->store();
+            txn_test::WriteCounter(store, {}, 33U);
+            return store.GetChunkVersion(0, 0);
         });
         hook.Wait(true); // Trim has completed; the regular chunk is not admitted yet.
+        assert(LoadFile(wal_path) == repaired);
         hook.Release(false);
         auto reader = capture.get();
         const auto change = reader.Next();
@@ -630,11 +634,20 @@ void RecoveryTrimKeepsCapturedPrefix(const std::string& executable) {
         assert(change->blocks[0].after->at(0) == ColumnValue{BitsValue{feed_test::Bits(11U)}});
         assert(!reader.Next());
         hook.Release(true);
-        assert(load.get() == 11U);
+        const auto written = write.get();
+        assert(written > change->position.revision);
         FeedWalPrefixTestAccess::SetHook(nullptr);
+        FeedSlotTestAccess::Sync(*table);
+        auto after_write = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
+        const auto original = after_write.Next();
+        assert(original && original->position == change->position);
+        const auto appended = after_write.Next();
+        assert(appended && appended->position.revision == written && appended->blocks.size() == 1U);
+        assert(appended->blocks[0].after->at(0) == ColumnValue{BitsValue{feed_test::Bits(33U)}});
+        assert(!after_write.Next());
     }
 }
-void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, bool header, bool cold_catch_up = true) {
+void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, bool header) {
     test::ScopedTempDir directory("chunkdb-completed-feed-crash-tail");
     const auto config = CrashConfig(directory.path(), mode);
     FeedPosition start;
@@ -681,10 +694,8 @@ void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, 
     };
     // Catch-up before any chunk load/write must ignore the crash tail on a cold chunk.
     const auto recovered = ReadLe64(torn, kWalHeaderSize + 4U);
-    if (cold_catch_up) {
-        catch_up({{recovered, 11U}});
-        assert(LoadFile(wal_path) == torn);
-    }
+    catch_up({{recovered, 11U}});
+    assert(LoadFile(wal_path) == torn);
     std::uint64_t next;
     {
         auto lease = table->Acquire();
@@ -717,9 +728,6 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--restart-header") {
         RestartWriteAndCatchUp(std::filesystem::absolute(argv[0]).string(), DurabilityMode::kRelaxed, true); return 0;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--restart-write") {
-        RestartWriteAndCatchUp(std::filesystem::absolute(argv[0]).string(), DurabilityMode::kRelaxed, false, false); return 0;
     }
     assert(argc == 1);
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
