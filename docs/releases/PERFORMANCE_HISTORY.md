@@ -94,7 +94,7 @@ Scenarios:
 - `mixed` (70/30 read/write)
 - `world`, `canvas`, `simulation` (grid-world workloads, see [Hot-Path Budgets](../../CONTRIBUTING.md#hot-path-budgets))
 
-Spawn mode takes `--durability-mode` and `--server-workers` for the server it starts; a connection holds a server worker until it closes, so use at least as many workers as `--clients`.
+Spawn mode takes `--durability-mode` and `--server-workers` for the server it starts. Workers execute statements, and multiple clients can share a smaller worker pool. Keep the worker count fixed when comparing runs.
 
 Primary mode is `external` (connect to an already running server).  
 Use `spawn` only when you explicitly want the benchmark to start/stop its own server.
@@ -103,6 +103,13 @@ Use `spawn` only when you explicitly want the benchmark to start/stop its own se
 # external mode (default): benchmark a pre-started server
 printf 'change-me\n' > ./admin.password
 ./build/chunkdb_server --listen-uri chunk://127.0.0.1:4242/ --admin-user admin --admin-password-file ./admin.password --data-dir ./data --durability relaxed --workers 4
+```
+
+After the server is ready, create the benchmark table and run the workload from a second terminal:
+
+```bash
+chunk-cli --uri chunk://admin@127.0.0.1:4242/ --password-file ./admin.password \
+  "CREATE TABLE IF NOT EXISTS default (bits bits(16)) CHUNK 16 x 16"
 ./build/chunkdb_server_bench \
   --uri chunk://admin@127.0.0.1:4242/ --password-file ./admin.password \
   --clients 50 --pipeline 1 \

@@ -10,15 +10,18 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
+#include "../src/shared_file_input.hpp"
 #include "chunkdb/logging.hpp"
 #include "test_utils.hpp"
 #include "../src/process_lock.hpp"
@@ -77,12 +80,10 @@ std::filesystem::path WriterMetaPath(const std::filesystem::path& data_dir) {
     return LockDir(data_dir) / "writer.meta";
 }
 
-std::unordered_map<std::string, std::string> ReadKvFile(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        throw std::runtime_error("failed to open metadata file: " + path.string());
-    }
-
+std::optional<std::unordered_map<std::string, std::string>> ReadKvFile(const std::filesystem::path& path) try {
+    // Allow the heartbeat to replace the name while this handle reads it.
+    chunkdb::SharedFileInput in(path);
+    in.exceptions(std::ios::badbit);
     std::unordered_map<std::string, std::string> map;
     std::string line;
     while (std::getline(in, line)) {
@@ -96,6 +97,15 @@ std::unordered_map<std::string, std::string> ReadKvFile(const std::filesystem::p
         map.emplace(line.substr(0, eq), line.substr(eq + 1));
     }
     return map;
+} catch (const std::system_error& error) {
+    if (error.code() == std::errc::no_such_file_or_directory) return std::nullopt;
+#ifdef _WIN32
+    if (error.code().category() == std::system_category() &&
+        (error.code().value() == ERROR_FILE_NOT_FOUND || error.code().value() == ERROR_PATH_NOT_FOUND ||
+         error.code().value() == ERROR_SHARING_VIOLATION || error.code().value() == ERROR_DELETE_PENDING))
+        return std::nullopt;
+#endif
+    throw;
 }
 
 std::unordered_map<std::string, std::string> WaitReadMeta(
@@ -105,13 +115,9 @@ std::unordered_map<std::string, std::string> WaitReadMeta(
     const auto meta_path = WriterMetaPath(data_dir);
 
     while (Clock::now() < deadline) {
-        std::error_code ec;
-        if (std::filesystem::exists(meta_path, ec) && !ec) {
-            const auto map = ReadKvFile(meta_path);
-            if (!map.empty() && map.contains("session_id") && map.contains("pid") && map.contains("heartbeat_ms")) {
-                return map;
-            }
-        }
+        auto map = ReadKvFile(meta_path);
+        if (map && map->contains("session_id") && map->contains("pid") && map->contains("heartbeat_ms"))
+            return std::move(*map);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
@@ -310,16 +316,20 @@ void TestOtherHostHeartbeatRefusesTakeover(std::string_view heartbeat) {
     const std::string metadata = "session_id=other-session\npid=999999\nhost=chunkdb-test-other-host\n"
                                  "heartbeat_ms=" + std::string(heartbeat) + "\nmode=writer\n";
     WriteTextFile(path, metadata);
-    bool refused = false;
-    try {
-        chunkdb::ChunkStore writer(BuildConfig(directory.path()));
-    } catch (const std::runtime_error& error) {
-        const std::string_view message(error.what());
-        refused = message.find("already has an active writer on another host") != std::string_view::npos &&
-            message.find("writer metadata must be cleared") != std::string_view::npos;
+    using Mode = chunkdb::ProcessLock::Mode;
+    for (const auto mode : {Mode::kExclusive, Mode::kShared}) {
+        bool refused = false;
+        try {
+            chunkdb::ProcessLock writer(directory.path(), mode);
+        } catch (const std::runtime_error& error) {
+            const std::string_view message(error.what());
+            refused = message.find("already has an active writer on another host") != std::string_view::npos &&
+                message.find("writer metadata must be cleared") != std::string_view::npos;
+        }
+        const auto retained = ReadKvFile(path);
+        assert(refused && retained && retained->at("heartbeat_ms") == heartbeat);
+        assert(CountStaleMeta(directory.path()) == 0U);
     }
-    assert(refused && ReadKvFile(path).at("heartbeat_ms") == heartbeat);
-    assert(CountStaleMeta(directory.path()) == 0U);
 }
 
 void TestUnreadableWriterMetadataRefusesStartup() {
@@ -350,7 +360,8 @@ void TestUnreadableWriterMetadataRefusesStartup() {
     assert(refused);
 #ifdef _WIN32
     assert(CloseHandle(held) != 0);
-    assert(ReadKvFile(path).at("session_id") == "other-session");
+    const auto retained = ReadKvFile(path);
+    assert(retained && retained->at("session_id") == "other-session");
 #else
     assert(std::filesystem::is_symlink(std::filesystem::symlink_status(path)));
 #endif
@@ -358,7 +369,8 @@ void TestUnreadableWriterMetadataRefusesStartup() {
     assert(std::filesystem::remove(path));
     // The refused constructor must also release the OS lock.
     chunkdb::ProcessLock writer(directory.path());
-    assert(ReadKvFile(path).contains("heartbeat_ms"));
+    const auto published = ReadKvFile(path);
+    assert(published && published->contains("heartbeat_ms"));
 }
 
 void TestCleanShutdownReleasesWriterOwnership() {
@@ -371,7 +383,8 @@ void TestCleanShutdownReleasesWriterOwnership() {
         session_a = meta.at("session_id");
         assert(!session_a.empty());
     }
-    assert(ReadKvFile(WriterMetaPath(data_dir)).at("session_id") == session_a);
+    const auto retained = ReadKvFile(WriterMetaPath(data_dir));
+    assert(retained && retained->at("session_id") == session_a);
 
     // After clean shutdown, writer lock state should be removable/re-creatable.
     {
@@ -444,14 +457,10 @@ void TestHeartbeatDoesNotConsumeAtomicWriteFailpoints() {
     std::string last_seen = heartbeat_before;
     while (advanced < 2 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        std::unordered_map<std::string, std::string> meta;
-        try {
-            meta = ReadKvFile(WriterMetaPath(data_dir));
-        } catch (const std::exception&) {
-            continue;  // mid-replace; retry
-        }
-        const auto it = meta.find("heartbeat_ms");
-        if (it != meta.end() && it->second != last_seen) {
+        const auto meta = ReadKvFile(WriterMetaPath(data_dir));
+        if (!meta) continue;
+        const auto it = meta->find("heartbeat_ms");
+        if (it != meta->end() && it->second != last_seen) {
             last_seen = it->second;
             ++advanced;
         }

@@ -9,6 +9,8 @@
 
 namespace chunkdb {
 
+class WalFrameBuilder;
+
 // Borrowed owners remain unchanged and exclusively locked until this stage
 // is destroyed. Views are ordered by chunk coordinate within one table.
 struct TxnBlockMutableChunk {
@@ -48,6 +50,24 @@ class PreparedTxnBlockStage {
     void Commit() noexcept;
 
   private:
+    friend class ChunkStore;
+    // The coordinator samples OpenCount after reserving the version and
+    // keeps these owners locked until the stage has published or unwound.
+    [[nodiscard]] static PreparedTxnBlockStage PrepareForCommit(const TxnBlockRebasePlan& plan,
+        const Geometry& geometry, std::span<const TxnBlockMutableChunk> current,
+        std::shared_ptr<TxnHistory> history, const std::shared_ptr<detail::ChunkStorageAccount>& account,
+        std::uint64_t version);
+    [[nodiscard]] static PreparedTxnBlockStage PreparePlan(const TxnBlockRebasePlan& plan,
+        const Geometry& geometry, std::span<const TxnBlockMutableChunk> current,
+        std::shared_ptr<TxnHistory> history, const std::shared_ptr<detail::ChunkStorageAccount>& account,
+        bool keep_history, detail::ChunkStoragePolicyPtr policy);
+    void AppendSpans(ChunkCoord coord, std::size_t merge_gap, WalFrameBuilder& frame,
+        std::pmr::memory_resource* memory) const;
+    [[nodiscard]] const ChunkColumnState* Metadata(ChunkCoord coord) const;
+    // The runtime coordinator applies only after the disk decision.
+    void ApplyForCommit() noexcept;
+    void ApplyEdits(bool irrevocable) noexcept;
+
     enum class Phase { kPrepared, kBound, kApplied, kUndone, kCommitted, kMoved };
     struct ByteEdit {
         std::size_t chunk = 0U;
@@ -76,6 +96,7 @@ class PreparedTxnBlockStage {
     };
     template <class T> using Storage = std::vector<T, detail::ChunkStorageAllocator<T>>;
     PreparedTxnBlockStage(std::shared_ptr<TxnHistory> history, detail::ChunkStoragePolicyPtr policy) noexcept;
+    [[nodiscard]] const ChunkEdit& FindEdit(ChunkCoord coord) const;
     std::shared_ptr<TxnHistory> history_;
     detail::ChunkStoragePolicyPtr policy_;
     Storage<ChunkEdit> chunks_;

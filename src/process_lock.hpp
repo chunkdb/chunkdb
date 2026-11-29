@@ -14,13 +14,14 @@
 
 namespace chunkdb {
 
-// The writer lock of a data directory (`.chunkdb.lock/`): an exclusive OS
-// lock on `writer.lock` plus `writer.meta` naming the holder and its host,
-// refreshed by a heartbeat thread. Held for the lifetime of the object.
+// The OS writer lock on `.chunkdb.lock/writer.lock` is held for the lifetime
+// of the object. The exclusive owner also publishes its heartbeat in writer.meta.
 class ProcessLock {
   public:
     // Throws when another process holds the lock or it cannot be created.
     explicit ProcessLock(const std::filesystem::path& data_dir);
+    enum class Mode { kExclusive, kShared };
+    ProcessLock(const std::filesystem::path& data_dir, Mode mode);
     // Every lock pins the directory `data_dir` reaches, following a link at
     // `data_dir` itself once, so a writer can stage commit owner artifacts
     // relative to it. The pin is taken before the lock directory is created,
@@ -35,7 +36,6 @@ class ProcessLock {
   private:
     friend class CommitOwnerArtifactIo;
     struct RootDirectoryOwner;
-    ProcessLock(const std::filesystem::path& data_dir, bool pin_root);
     [[nodiscard]] std::intptr_t NativeRootForArtifacts() const noexcept;
     using HeartbeatClock = std::chrono::steady_clock;
     [[nodiscard]] std::string BuildWriterMetadata(std::uint64_t heartbeat_ms) const;

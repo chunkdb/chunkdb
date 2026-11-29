@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backup.hpp"
+#include "chunkdb/byte_budget.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 
@@ -57,6 +58,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
   private:
     friend class ChunkServer;
     friend struct FeedDeliveryTestAccess;
+    friend struct IdleTransportTestAccess;
     void Run();
     bool Initialize(ServerConnection& connection);
     bool Progress(ServerConnection& connection);
@@ -79,6 +81,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, bool control);
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, server_detail::ConnectionByteBudget& pool);
     bool RejectProtocol(ServerConnection& connection, const std::exception& error);
+    void ExpireFrame(ServerConnection& connection);
     void ReplyTerminalInputError(ServerConnection& connection, std::string response);
     void RestartPieceDeadline(ServerConnection& connection, std::chrono::steady_clock::time_point now);
     // One connection's step on this thread; its failure closes only it.
@@ -103,6 +106,8 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     std::shared_ptr<server_detail::ConnectionByteBudget> data_credit_, control_credit_, line_credit_, data_line_credit_;
     std::shared_ptr<server_detail::ConnectionByteBudget> data_output_credit_, control_output_credit_, listing_output_credit_;
     std::shared_ptr<server_detail::ConnectionByteBudget> login_credit_, login_line_credit_;
+    // Cache admission never waits for space or takes it from frame credit.
+    const std::shared_ptr<ServerByteBudget> block_syntax_budget_ = std::make_shared<ServerByteBudget>(16777216U);
     std::deque<std::weak_ptr<ServerConnection>> data_waiters_, control_waiters_;
     std::atomic<std::size_t> data_waiter_count_{0U};
     struct TrackedStatement {

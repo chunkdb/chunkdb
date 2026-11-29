@@ -3,8 +3,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <map>
+#include <set>
 #include <thread>
 
 #include "feed_slot_records.hpp"
@@ -13,7 +15,8 @@
 namespace chunkdb {
 class ChangeFeed;
 struct FeedSlotTestHook {
-    enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain };
+    enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain,
+        kBeforeOwnerPersist, kBeforeMemberGroupCreate, kAfterMemberClaim, kAfterMemberHolder };
     virtual ~FeedSlotTestHook() = default;
     virtual void Run(Point point, std::uint64_t captured) = 0;
     // Only the diagnostic timestamps use this clock.
@@ -22,21 +25,37 @@ struct FeedSlotTestHook {
 };
 struct FeedSlotTestAccess {
     static void Sync(Table& table);
+    static std::size_t PrefixEntries(Table& table);
     static FeedArchiveReader CompletedPrefix(Table& table, std::string_view name, FeedPosition after);
     static void EnableChunkForms(FeedArchiveReader& reader, std::size_t budget);
     static void SetEntryBudget(FeedArchiveReader& reader, std::size_t budget);
     static void Filter(FeedArchiveReader& reader, const FeedSlotFilters& filters);
     static void Retain(Table& table);
     static void SetHook(Table& table, FeedSlotTestHook* hook);
-    static void StageAck(Table& table, std::string_view name, FeedPosition position);
+    static void StageAck(Table& table, std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
+    static bool StageAndFlushAck(Table& table, std::string_view name, FeedPosition position,
+        const std::vector<std::uint16_t>& partitions);
     static bool FlushAcks(Table& table, bool force, std::chrono::steady_clock::time_point now);
 };
 
 // The Table owns this state across store replacements. The current manager's
 // records mutex protects it; replacement drains leases and stops that manager.
 struct FeedSlotAckState {
-    std::map<std::string, std::uint64_t> pending;
+    // Slots without partitions, by name.
+    std::map<std::string, std::uint64_t, std::less<>> pending;
+    // Partitioned slots, by name and partition.
+    std::map<std::pair<std::string, std::uint16_t>, std::uint64_t> partition_pending;
     std::chrono::steady_clock::time_point flushed = std::chrono::steady_clock::now();
+    [[nodiscard]] bool empty() const noexcept { return pending.empty() && partition_pending.empty(); }
+    void Erase(std::string_view name) noexcept {
+        if (const auto found = pending.find(name); found != pending.end()) pending.erase(found);
+        std::erase_if(partition_pending, [&](const auto& item) { return item.first.first == name; });
+    }
+};
+
+struct FeedSlotStatus {
+    FeedPosition position{};
+    std::uint64_t durable_watermark = 0U;
 };
 
 // Store-owned state. The table stops its worker before pausing/replacing the
@@ -44,7 +63,9 @@ struct FeedSlotAckState {
 // holding records takes a chunk or publish lock.
 class FeedSlots {
   public:
-    FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval);
+    // With `wal_archive`, every checkpoint archives its WAL and retention
+    // removes only segments the WAL archiver has staged.
+    FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval, bool wal_archive = false);
     // Read-only admission before rollback/tail repair or alias removal.
     static void ValidateRecoveryAliases(const ChunkStore& store);
     ~FeedSlots();
@@ -53,17 +74,30 @@ class FeedSlots {
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] std::size_t max_bytes() const noexcept { return max_bytes_; }
     [[nodiscard]] bool ArchiveRequired() const noexcept;
+    // Slots or pinned readers: the worker that syncs slots and retains runs.
+    [[nodiscard]] bool WorkerRequired() const noexcept;
+    // `partitions` is 1 for a slot without partitions, or 2 to 256.
     [[nodiscard]] FeedSlot Create(std::string_view name, std::uint64_t completed, bool if_not_exists = false, const FeedSlotFilters& filters = {},
-        std::optional<std::string> owner = std::nullopt);
-    // Records `owner` for a slot that has none; a recorded owner never changes.
-    void BindOwner(std::string_view name, const std::string& owner);
+        std::optional<std::string> owner = std::nullopt, std::uint32_t partitions = 1U);
+    // Throws std::out_of_range when `slot` would not fit the records.
+    void RequireRoom(const FeedSlotRecord& slot) const;
+    // Records the first owner, or authorizes against the owner already on disk.
+    [[nodiscard]] std::string BindOwner(std::string_view name, std::string user,
+        const std::function<void(std::string_view)>& authorize_owner);
     void Drop(std::string_view name, bool if_exists = false);
     void Advance(std::string_view name, FeedPosition position);
     void UseAckState(const std::shared_ptr<FeedSlotAckState>& state) noexcept { acknowledgements_ = state; }
-    void StageAck(std::string_view name, FeedPosition position);
+    // For the given partitions of a partitioned slot; empty for all of them.
+    void StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
+    // Force a retiring member's accepted position without exposing a newly
+    // staged ACK to the background batch before this handoff sees its result.
+    bool PersistMemberAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
     bool FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-    [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false) const;
+    [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false, std::string_view prefix = {},
+        const std::function<void(std::size_t)>& reserve = {}) const;
     [[nodiscard]] FeedSlot Get(std::string_view name) const;
+    // Returns only positions and reports an unavailable slot by exception.
+    [[nodiscard]] FeedSlotStatus GetStatus(std::string_view name, const std::vector<std::uint16_t>& held = {}) const;
     // Slots, lost ones included.
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] FeedArchiveReader Reader(FeedPosition after);
@@ -74,10 +108,18 @@ class FeedSlots {
     [[nodiscard]] std::filesystem::path PrepareArchive(ChunkCoord coord);
     void Sync(std::uint64_t completed);
     void Retain();
+    // Hard-links each archived segment and its base descriptor not staged
+    // yet into `directory` and syncs it; the segments then count as staged.
+    // Returns how many segments it staged.
+    std::size_t StageForArchive(const std::filesystem::path& directory);
 
   private:
+    friend class Table;
     friend struct FeedSlotTestAccess;
     struct SyncTiming;
+    // Under mutex_.
+    [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
+    [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
     void Persist(FeedSlotRecords next);
     void Run();
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing);
@@ -102,6 +144,9 @@ class FeedSlots {
     std::atomic<bool> archive_dir_prepared_{false};
     // Whether a pass synced every WAL and image; under the WAL barrier lock.
     bool synced_ = false;
+    const bool wal_archive_;
+    // Archived WAL file names the WAL archiver has staged; under mutex_.
+    std::set<std::string> staged_;
 };
 
 }  // namespace chunkdb

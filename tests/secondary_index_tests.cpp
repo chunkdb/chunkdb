@@ -498,13 +498,11 @@ void LayersFollowChunkState() {
             }
             // A manifest larger than any manifest is refused before it is read.
             {
-                const auto saved = path / "saved";
-                std::filesystem::copy_file(SecondaryIndex::ManifestPath(path), saved);
                 std::ofstream(SecondaryIndex::ManifestPath(path), std::ios::binary | std::ios::trunc)
                     << std::string(1000U, 'x');
                 auto [index, report] = open(identity);
-                assert(!report.rebuilt.empty() && index->Verify(model.Source()).empty());
-                std::filesystem::remove(saved);
+                assert(report.rebuilt == "index manifest is larger than any manifest");
+                assert(index->Verify(model.Source()).empty());
             }
             // Another table epoch, or a missing manifest, rebuilds.
             {

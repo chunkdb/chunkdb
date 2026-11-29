@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "sectioned_chunk_form.hpp"
+#include "wal_writer.hpp"
 
 namespace chunkdb {
 namespace {
@@ -147,7 +148,6 @@ PreparedTxnBlockStage PreparedTxnBlockStage::Prepare(const TxnBlockDeltas& delta
         }
     }
     auto policy = detail::ChunkStoragePolicy::Create(account);
-    PreparedTxnBlockStage stage(std::move(history), policy);
     PreparedMemoryResource resource(policy);
     Storage<TxnBlockCurrentChunk> read{detail::ChunkStorageAllocator<TxnBlockCurrentChunk>(policy)};
     read.reserve(current.size());
@@ -155,21 +155,46 @@ PreparedTxnBlockStage PreparedTxnBlockStage::Prepare(const TxnBlockDeltas& delta
         read.push_back({source.coord, *source.version, *source.written, source.payload, source.presence,
             source.vars, source.chunk_columns->get()});
     auto plan = PlanTxnBlockRebase(deltas, current_table_id, geometry, read, variable_limit, &resource);
+    return PreparePlan(plan, geometry, current, std::move(history), account, /*keep_history=*/true, std::move(policy));
+}
+
+PreparedTxnBlockStage PreparedTxnBlockStage::PrepareForCommit(const TxnBlockRebasePlan& plan, const Geometry& geometry,
+    std::span<const TxnBlockMutableChunk> current, std::shared_ptr<TxnHistory> history,
+    const std::shared_ptr<detail::ChunkStorageAccount>& account, std::uint64_t version) {
+    // COMMIT already reserved version under the chunk locks. A reader
+    // registering after a zero count can only see version or later.
+    const bool keep_history = history->OpenCount() != 0U;
+    auto stage = PreparePlan(plan, geometry, current, std::move(history), account, keep_history,
+        detail::ChunkStoragePolicy::Create(account));
+    stage.BindHistoryTag(version);
+    return stage;
+}
+
+PreparedTxnBlockStage PreparedTxnBlockStage::PreparePlan(const TxnBlockRebasePlan& plan, const Geometry& geometry,
+    std::span<const TxnBlockMutableChunk> current, std::shared_ptr<TxnHistory> history,
+    const std::shared_ptr<detail::ChunkStorageAccount>& account, bool keep_history, detail::ChunkStoragePolicyPtr policy) {
+    PreparedTxnBlockStage stage(std::move(history), std::move(policy));
     // Inspect the entire changed cohort before any original policy is adopted.
-    for (const auto& chunk : plan.chunks) TxnOriginalVariables::Validate(*FindMutable(current, chunk.coord).vars);
+    if (keep_history)
+        for (const auto& chunk : plan.chunks) TxnOriginalVariables::Validate(*FindMutable(current, chunk.coord).vars);
     stage.chunks_.reserve(plan.chunks.size());
     for (const auto& chunk : plan.chunks) {
         const auto& source = FindMutable(current, chunk.coord);
-        auto replacement_policy = detail::ChunkStoragePolicy::Create(account);
-        auto replacement = detail::ChunkVarsStorageAccess::Merge(*source.vars, chunk.variables,
-            chunk.resulting_variable_entries, chunk.resulting_variable_bytes, replacement_policy);
-        auto before = stage.history_->ReservePhysical(source.coord, BeforeView(source), *source.vars, account);
+        detail::ChunkStoragePolicyPtr replacement_policy;
+        ChunkVars replacement;
+        if (keep_history || !chunk.variables.empty()) {
+            replacement_policy = detail::ChunkStoragePolicy::Create(account);
+            replacement = detail::ChunkVarsStorageAccess::Merge(*source.vars, chunk.variables,
+                chunk.resulting_variable_entries, chunk.resulting_variable_bytes, replacement_policy);
+        }
+        TxnHistory::Reservation before;
+        if (keep_history) before = stage.history_->ReservePhysical(source.coord, BeforeView(source), *source.vars, account);
         auto metadata = *source.written ? *source.chunk_columns : geometry.default_chunk_columns();
         stage.chunks_.emplace_back(source, std::move(replacement_policy), std::move(replacement),
             std::move(before), std::move(metadata));
     }
 
-    Storage<Patch> patches{detail::ChunkStorageAllocator<Patch>(policy)};
+    Storage<Patch> patches{detail::ChunkStorageAllocator<Patch>(stage.policy_)};
     std::size_t chunk_index = 0U;
     for (const auto& row : plan.rows) {
         while (chunk_index < stage.chunks_.size() && !(stage.chunks_[chunk_index].target.coord == row.key.chunk)) ++chunk_index;
@@ -235,16 +260,32 @@ void PreparedTxnBlockStage::BindHistoryTag(std::uint64_t tag) {
             *chunk.target.present_blocks != chunk.before_present || chunk.target.chunk_columns->get() != chunk.original_metadata)
             throw std::invalid_argument("physical block stage original owner changed before tag binding");
     }
-    for (auto& chunk : chunks_) chunk.history.mapped().tag = tag;
+    for (auto& chunk : chunks_)
+        if (!chunk.history.empty()) chunk.history.mapped().tag = tag;
     phase_ = Phase::kBound;
 }
 void PreparedTxnBlockStage::Apply() noexcept {
+    ApplyEdits(false);
+}
+
+void PreparedTxnBlockStage::ApplyForCommit() noexcept {
+    ApplyEdits(true);
+}
+
+void PreparedTxnBlockStage::ApplyEdits(bool irrevocable) noexcept {
     if (phase_ != Phase::kBound) std::terminate();
+    // No rollback is needed after the commit record is visible. When no
+    // snapshot needs the old state, a move can free the old variables now.
     for (auto& chunk : chunks_) {
-        auto& before = *chunk.history.mapped().physical;
-        before.originals->Attach();
-        std::swap(*chunk.target.vars, chunk.replacement);
-        std::swap(before.vars, chunk.replacement);
+        if (!chunk.history.empty()) {
+            auto& before = *chunk.history.mapped().physical;
+            before.originals->Attach();
+            std::swap(*chunk.target.vars, chunk.replacement);
+            std::swap(before.vars, chunk.replacement);
+        } else {
+            if (!irrevocable) std::terminate();
+            if (chunk.replacement_policy.get()) *chunk.target.vars = std::move(chunk.replacement);
+        }
         chunk.target.chunk_columns->swap(chunk.metadata);
         *chunk.target.written = true;
         *chunk.target.present_blocks = chunk.after_present;
@@ -277,9 +318,45 @@ void PreparedTxnBlockStage::Commit() noexcept {
     if (phase_ != Phase::kApplied) std::terminate();
     phase_ = Phase::kCommitted;
     for (auto& chunk : chunks_) {
-        history_->Publish(chunk.history);
-        chunk.replacement_policy->TransferToRegularStorage();
+        if (!chunk.history.empty()) history_->Publish(chunk.history);
+        if (chunk.replacement_policy.get()) chunk.replacement_policy->TransferToRegularStorage();
         chunk.replacement_policy = {};
+    }
+}
+
+const PreparedTxnBlockStage::ChunkEdit& PreparedTxnBlockStage::FindEdit(ChunkCoord coord) const {
+    const auto found = std::lower_bound(chunks_.begin(), chunks_.end(), coord,
+        [](const ChunkEdit& chunk, ChunkCoord key) { return chunk.target.coord < key; });
+    if (found == chunks_.end() || found->target.coord != coord)
+        throw std::logic_error("physical block stage is missing a prepared chunk");
+    return *found;
+}
+
+const ChunkColumnState* PreparedTxnBlockStage::Metadata(ChunkCoord coord) const {
+    return FindEdit(coord).metadata.get();
+}
+
+void PreparedTxnBlockStage::AppendSpans(ChunkCoord coord, std::size_t merge_gap,
+    WalFrameBuilder& frame, std::pmr::memory_resource* memory) const {
+    const auto& chunk = FindEdit(coord);
+    const auto index = static_cast<std::size_t>(&chunk - chunks_.data());
+    auto it = std::lower_bound(edits_.begin(), edits_.end(), index,
+        [](const ByteEdit& edit, std::size_t key) { return edit.chunk < key; });
+    std::pmr::vector<std::uint8_t> bytes(memory);
+    while (it != edits_.end() && it->chunk == index) {
+        const bool presence = it->presence;
+        const auto original = presence ? chunk.target.presence : chunk.target.payload;
+        const auto base = presence ? chunk.target.payload.size() : 0U;
+        const auto begin = it->offset;
+        bytes.clear();
+        do {
+            const auto end = begin + bytes.size();
+            const auto gap = original.subspan(end, it->offset - end);
+            bytes.insert(bytes.end(), gap.begin(), gap.end());
+            bytes.push_back(it++->after);
+        } while (it != edits_.end() && it->chunk == index && it->presence == presence &&
+            it->offset - (begin + bytes.size()) <= merge_gap);
+        frame.AppendSpan(static_cast<std::uint32_t>(base + begin), bytes.data(), bytes.size());
     }
 }
 

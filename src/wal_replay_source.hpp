@@ -1,5 +1,6 @@
 #pragma once
 
+#include "commit_group_wal.hpp"
 #include "wal_replay.hpp"
 
 namespace chunkdb::wal_detail {
@@ -28,5 +29,9 @@ WalReplayResult ReplayFromSource(ReplaySource& source, const Geometry& geometry,
     ChunkVars* vars, std::vector<WalFrameBoundary>* boundaries,
     std::shared_ptr<const ChunkColumnState>* chunk_columns,
     std::optional<std::uint64_t> base_commit_time_ms = {}, std::optional<WalKnownIdentity> retained_identity = {});
+
+CommitGroupWalScan ScanCommitGroupWalFromSource(ReplaySource& source, CommitGroupWalSchema& schema,
+    const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
+    const std::function<void(const CommitGroupWalFrame&)>& visit);
 
 }  // namespace chunkdb::wal_detail
