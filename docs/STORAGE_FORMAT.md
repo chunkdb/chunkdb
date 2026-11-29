@@ -724,6 +724,8 @@ WATCH REPLICATION uses a separate in-memory history under the ordinary feed's me
 Starting capture on a table with existing history, collection and compaction use the existing version clock for live resume positions. The coordinate index still stores the collecting chunk's producing revision and time and the existing deletion floor.
 The replication stream adds no on-disk records or flags, and slot archives contain the existing ordinary feed history.
 
+The CREATE SLOT and DROP SLOT epoch guard uses the existing 16-byte table epoch. Slot records have no per-creation receipt.
+
 `chunkdb.slots` is at most 1 MiB, atomically replaced and file/directory synced in every durability mode:
 
 1. `CKSL`, format tag `4:u16`, dimensions `u8`, header flags `u8`, table epoch (16 bytes).

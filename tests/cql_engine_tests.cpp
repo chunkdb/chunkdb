@@ -1746,6 +1746,28 @@ void TestStructuredStorageErrors() {
     f.engine->SetHookForTests(nullptr);
 }
 
+void TestSlotEpochGuard() {
+    Fixture f;
+    const auto epoch = chunkdb::StoreIdHex(f.catalog->Require("world")->store_id());
+    const auto unrelated = chunkdb::StoreIdHex(f.catalog->Require("plain")->store_id());
+    assert(epoch != unrelated);
+    const auto guard = " IF EPOCH '" + epoch + "'";
+    const auto wrong_guard = " IF EPOCH '" + unrelated + "'";
+
+    ExpectError(f.Run("CREATE SLOT 'guarded' ON world IF EPOCH 'short'"), "SYNTAX");
+    ExpectError(f.Run("CREATE SLOT 'guarded' ON world" + wrong_guard),
+        "INVALID_ARGUMENT slot table epoch does not match IF EPOCH");
+    ExpectReply(f.Run("SHOW SLOTS ON world"), "*0\r\n");
+    ExpectReply(f.Run("CREATE SLOT 'guarded' ON world" + guard + " NO BEFORE"), "+OK\r\n");
+    ExpectError(f.Run("DROP SLOT IF EXISTS 'missing' ON world" + wrong_guard),
+        "INVALID_ARGUMENT slot table epoch does not match IF EPOCH");
+    ExpectError(f.Run("DROP SLOT IF EXISTS 'guarded' ON world" + wrong_guard),
+        "INVALID_ARGUMENT slot table epoch does not match IF EPOCH");
+    assert(f.catalog->Require("world")->ListFeedSlots().size() == 1U);
+    ExpectReply(f.Run("DROP SLOT 'guarded' ON world" + guard), "+OK\r\n");
+    ExpectReply(f.Run("SHOW SLOTS ON world"), "*0\r\n");
+}
+
 void TestSlotListingDuringDrop() {
     for (const bool after_find : {false, true}) {
         Fixture f;
@@ -1859,6 +1881,7 @@ int main(int argc, char** argv) {
     TestTableStatsSamplerStartupRetries();
     TestShowStatus();
     TestSlotStatements();
+    TestSlotEpochGuard();
     TestReadOnlySlotWithoutOwner();
     TestSlotListingDuringDrop();
     TestStructuredStorageErrors();

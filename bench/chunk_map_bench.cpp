@@ -55,6 +55,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "bench_data_dir.hpp"
 #include "chunk_map_bench_args.hpp"
 #include "chunkdb/bench_build.hpp"
 #include "chunkdb/chunk_store.hpp"
@@ -64,9 +65,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using chunkdb::chunk_map_bench::Args;
-using chunkdb::chunk_map_bench::DataDirs;
 using chunkdb::chunk_map_bench::kSegmentOps;
-using chunkdb::chunk_map_bench::RunDir;
+using chunkdb::bench::OwnedDataDir;
 
 constexpr std::uint64_t kSeed = 135;
 // Chunks per world row: 16 large chunks of 8x8 chunks.
@@ -406,10 +406,10 @@ void RequireUnchanged(const chunkdb::StoreRuntimeStats& before, const chunkdb::S
 }
 
 RunTimings RunOnce(
-    const Args& args, const DataDirs& data_dirs, std::size_t run, const Sequence (&sequences)[kSideCount]) {
+    const Args& args, const std::filesystem::path& workspace, std::size_t run, const Sequence (&sequences)[kSideCount]) {
     // Declared before the store, so the store is closed before its
     // directory is deleted.
-    const RunDir dir(data_dirs, run);
+    const OwnedDataDir dir(workspace / ("run-" + std::to_string(run)), args.keep_data);
 
     World world{
         .store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(dir.path(), args.chunks)),
@@ -526,9 +526,12 @@ int main(int argc, char** argv) {
                   << " wal_group_commit_updates=" << kNoThreshold << " checkpoints=off"
                   << " chunk_lock_mode=" << chunkdb::ChunkLockModeName()
                   << " failpoints=" << kFailpoints << '\n';
-        const DataDirs data_dirs(args.data_dir, args.keep_data);
+        const OwnedDataDir workspace(
+            chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-chunk-map-bench"), args.keep_data,
+            chunkdb::bench::DataDirCleanup::kEmpty);
+        if (args.keep_data) std::cerr << "benchmark data kept in " << workspace.path() << '\n';
         for (std::size_t run = 0; run < args.runs; ++run) {
-            const RunTimings timings = RunOnce(args, data_dirs, run, sequences);
+            const RunTimings timings = RunOnce(args, workspace.path(), run, sequences);
             for (int metric = 0; metric < kMetricCount; ++metric) {
                 for (int side = 0; side < kSideCount; ++side) {
                     const auto& timing = timings[metric][side];

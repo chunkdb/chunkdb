@@ -359,11 +359,13 @@ struct CreateSlot {
     // PARTITIONS n, 1 to 256.
     std::optional<std::uint32_t> partitions{};
     std::vector<std::string> channels{};
+    std::optional<StoreId> if_epoch{};
 };
 struct DropSlot {
     std::string name;
     std::string table;
     bool if_exists = false;
+    std::optional<StoreId> if_epoch{};
 };
 struct ShowSlots {
     std::optional<std::string> table;

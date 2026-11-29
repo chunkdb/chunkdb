@@ -20,6 +20,8 @@ A checkpoint that publishes a changed coordinate-index count syncs its image and
 
 Conditional SET CHUNK makes its rollback boundary durable before attempting the change. In relaxed mode its new data can still be lost. A message shares its publishing write or transaction's durability. A checkpoint can discard message history once the WAL is no longer needed. Slot delivery stays within the durable frontier, and saved ACKs govern retention. CHANNEL filters are persisted with the slot and apply to live delivery and replay. Filtered commits still count toward retention. Slot progress can advance through processed revisions while a later commit waits for durability, after any earlier merged CHUNKS frame is sent.
 
+An IF EPOCH mismatch on CREATE SLOT or DROP SLOT returns INVALID_ARGUMENT before slot publication or removal. A connection loss before the CREATE SLOT reply leaves its outcome unconfirmed. SHOW SLOTS identifies the table epoch and slot name, with no receipt for the specific creation request.
+
 Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk revision and one WAL frame for the complete edit list.
 Without IF it has the ordinary write guarantees in the table above. With IF it uses the same rollback boundary and decision as `SET CHUNK ... META`.
 The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.

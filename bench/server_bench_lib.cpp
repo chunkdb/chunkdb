@@ -1,7 +1,12 @@
 #include "chunkdb/server_bench.hpp"
 #include "chunkdb/bench_build.hpp"
+#include "bench_args.hpp"
+#include "bench_data_dir.hpp"
+#include "bench_statistics.hpp"
+#include "bench_workers.hpp"
 #include "server_bench_geometry.hpp"
 #include "server_bench_cpu.hpp"
+#include "server_bench_watch_clock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +21,6 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -41,8 +45,10 @@
 #include "chunkdb/uri.hpp"
 #include "crypto.hpp"
 #include "scram.hpp"
+#include "secret_file.hpp"
 #include "user_registry.hpp"
 #include "sectioned_chunk_form.hpp"
+#include "store_manifest.hpp"
 #include "server_bench_system.hpp"
 
 #ifdef _WIN32
@@ -62,6 +68,10 @@
 #endif
 
 namespace chunkdb::server_bench {
+
+using bench::ParseSize;
+using bench::PercentileFromSorted;
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -225,46 +235,9 @@ constexpr std::array<double, 8> kPercentiles{
     throw std::invalid_argument("invalid --tests entry: " + std::string(token));
 }
 
-[[nodiscard]] std::size_t ParsePositiveSize(std::string_view text, const char* arg_name) {
-    std::size_t consumed = 0;
-    const auto value = std::stoull(std::string(text), &consumed, 10);
-    if (consumed != text.size() || value == 0) {
-        throw std::invalid_argument("invalid value for " + std::string(arg_name) + ": " + std::string(text));
-    }
-    return static_cast<std::size_t>(value);
-}
-
 void RequireGeometrySize(std::size_t value, const char* flag, std::size_t maximum) {
     if (value == 0U || value > maximum)
         throw std::invalid_argument(std::string(flag) + " must be between 1 and " + std::to_string(maximum));
-}
-
-[[nodiscard]] std::size_t ParseGeometrySize(std::string_view text, const char* flag, std::size_t maximum) {
-    std::size_t value = 0U;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) value = 0U;
-    RequireGeometrySize(value, flag, maximum);
-    return value;
-}
-
-[[nodiscard]] std::uint32_t ParseU32(std::string_view text, const char* arg_name) {
-    std::size_t consumed = 0;
-    const auto value = std::stoull(std::string(text), &consumed, 10);
-    if (consumed != text.size() || value > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::invalid_argument("invalid value for " + std::string(arg_name) + ": " + std::string(text));
-    }
-    return static_cast<std::uint32_t>(value);
-}
-
-[[nodiscard]] std::uint16_t ParsePort(std::string_view text) {
-    std::size_t consumed = 0;
-    const auto value = std::stoul(std::string(text), &consumed, 10);
-    // 0 lets a spawned server listen on a free port; ValidateEnabledArgs
-    // refuses it for an external server.
-    if (consumed != text.size() || value > 65535) {
-        throw std::invalid_argument("invalid --port value: " + std::string(text));
-    }
-    return static_cast<std::uint16_t>(value);
 }
 
 [[nodiscard]] ServerMode ParseServerMode(std::string_view text) {
@@ -320,41 +293,37 @@ class ScopedSocketPlatform {
 }
 #endif
 
-void RemoveDataDirForBenchmark(const std::filesystem::path& data_dir) {
-    if (!std::filesystem::exists(data_dir)) {
-        return;
-    }
-
+void RemoveDataDirForBenchmark(bench::OwnedDataDir& workspace) {
 #ifdef _WIN32
     constexpr int kMaxRetries = 12;
     for (int attempt = 0; attempt < kMaxRetries; ++attempt) {
-        std::error_code ec;
-        std::filesystem::remove_all(data_dir, ec);
-        if (!std::filesystem::exists(data_dir)) {
+        try {
+            workspace.Remove();
             return;
-        }
-        if (!ec || !IsWindowsSharingViolation(ec)) {
-            break;
+        } catch (const std::filesystem::filesystem_error& error) {
+            if (!IsWindowsSharingViolation(error.code())) throw;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
     }
 #endif
-
-    std::error_code ec;
-    std::filesystem::remove_all(data_dir, ec);
-    if (!std::filesystem::exists(data_dir)) {
-        return;
-    }
-
-    std::string message = "cannot remove benchmark temp dir '" + data_dir.string() + "'";
-    if (ec) {
-        message += " (error " + std::to_string(ec.value()) + ": " + ec.message() + ")";
-    }
-    throw std::runtime_error(message);
+    workspace.Remove();
 }
 
 class PeerClosed : public std::runtime_error {
   public: PeerClosed() : std::runtime_error("peer closed the connection") {}
+};
+
+class WireServerError : public std::runtime_error {
+  public:
+    explicit WireServerError(const std::string& line) : std::runtime_error("server error response: " + line) {
+        if (line.starts_with("-ERR ")) code_ = line.substr(5, line.find(' ', 5) - 5);
+    }
+    [[nodiscard]] bool RejectsSlotCreation() const {
+        return code_ == "SYNTAX" || code_ == "INVALID_ARGUMENT" || code_ == "PERMISSION_DENIED" ||
+            code_ == "NO_TABLE";
+    }
+  private:
+    std::string code_;
 };
 
 class Client {
@@ -758,7 +727,7 @@ ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth
     budget.Wire(client);
     budget.Allocation(raw.size());
     ReplyValue value; value.type = line.front(); value.text = line.substr(1);
-    if (value.type == '-') throw std::runtime_error("server error response: " + line);
+    if (value.type == '-') throw WireServerError(line);
     if (value.type == '*' || value.type == '%' || value.type == '>') {
         if (value.text == "-1" && value.type == '*') { value.type = '_'; value.text.clear(); return value; }
         auto count = Unsigned(value.text);
@@ -848,6 +817,56 @@ WatchPosition WatchStart(Client& client) {
     return position;
 }
 
+enum class SlotCreation { kNotSent, kRejected, kUnconfirmed, kConfirmed };
+
+struct OwnedWatchSlot {
+    std::string name;
+    std::string epoch;
+    SlotCreation creation = SlotCreation::kNotSent;
+};
+
+std::string DescribeEpoch(Client& client, const std::string& table) {
+    client.SendLine("DESCRIBE " + table);
+    const auto reply = ReadValue(client);
+    const auto& epoch = Field(reply, "epoch");
+    if (epoch.type != '$') throw std::runtime_error("invalid table epoch type");
+    ValidateEpoch(epoch.text);
+    return epoch.text;
+}
+
+void DropWatchSlots(const Args& args, const std::vector<OwnedWatchSlot>& slots) {
+    std::unique_ptr<Client> admin;
+    std::string failure;
+    const auto unverified = [&](const OwnedWatchSlot& slot, std::string_view reason) {
+        if (!failure.empty()) failure += "; ";
+        failure += "slot '" + slot.name + "' on table '" + args.watch_table + "' at epoch '" + slot.epoch +
+            "' remains unverified: " + std::string(reason);
+    };
+    for (const auto& slot : slots) {
+        if (slot.creation == SlotCreation::kUnconfirmed) {
+            // The public slot record has no creation receipt. An identical
+            // name and epoch alone cannot identify which request created it.
+            unverified(slot, "CREATE SLOT outcome unknown");
+            continue;
+        }
+        if (slot.creation != SlotCreation::kConfirmed) continue;
+        try {
+            if (!admin) {
+                admin = std::make_unique<Client>(args.host, args.port, args.io_timeout_ms);
+                Hello(*admin, args);
+            }
+            admin->SendLine("DROP SLOT IF EXISTS '" + slot.name + "' ON " + args.watch_table +
+                " IF EPOCH '" + slot.epoch + "'");
+            const auto reply = ReadValue(*admin);
+            if (reply.type != '+' || reply.text != "OK") throw std::runtime_error("unexpected reply: " + reply.text);
+        } catch (const std::exception& error) {
+            unverified(slot, error.what());
+            admin.reset();
+        }
+    }
+    if (!failure.empty()) throw std::runtime_error(failure);
+}
+
 // Only the reader parses input; Unwatch sends UNWATCH and sets a bounded stop
 // deadline. Quiet readiness is allowed; EOF, malformed data and recv errors
 // remain failures. An ordinary watch sends no ACK. A slot watch acknowledges
@@ -855,18 +874,21 @@ WatchPosition WatchStart(Client& client) {
 // runs dry; sends share one lock with UNWATCH.
 class WatchingClient {
   public:
-    WatchingClient(const Args& args, std::size_t index) : client_(args.host, args.port, args.io_timeout_ms),
-        timeout_(args.io_timeout_ms), args_(args), index_(index), measure_(args.watch_delivery == "measure") {
+    WatchingClient(const Args& args, std::size_t index, OwnedWatchSlot* slot, const detail::WatchClock& watch_now)
+        : client_(args.host, args.port, args.io_timeout_ms), timeout_(args.io_timeout_ms), args_(args),
+          slot_(slot ? slot->name : std::string{}), index_(index), measure_(args.watch_delivery == "measure") {
         Hello(client_, args);
         std::string filters;
         if (args.watch_mode == "progress") filters = " AREA -1 -1 TO -1 -1";
         if (args.watch_mode == "filtered") filters = " AREA 0 0 TO 0 0 COLUMNS bits NO BEFORE";
         if (args.watch_mode == "chunks") filters = " CHUNKS";
         std::string command = "WATCH " + args.watch_table;
-        if (args.watch_slots) {
+        if (slot) {
             // The slot persists the mode's filters; WATCH inherits them.
-            slot_ = "bench_watch_" + std::to_string(index);
-            client_.SendLine("CREATE SLOT IF NOT EXISTS '" + slot_ + "' ON " + args.watch_table + filters);
+            const auto create = "CREATE SLOT '" + slot_ + "' ON " + args.watch_table +
+                " IF EPOCH '" + slot->epoch + "'" + filters;
+            slot->creation = SlotCreation::kUnconfirmed;
+            client_.SendLine(create);
             const auto sent = Clock::now();
             if (measure_) {
                 // The first slot on a table checkpoints every chunk that has
@@ -877,19 +899,27 @@ class WatchingClient {
                     if (Clock::now() >= deadline)
                         throw std::runtime_error("CREATE SLOT reply exceeded --slot-create-timeout-ms");
             }
-            const auto created = ReadValue(client_);
+            try {
+                const auto created = ReadValue(client_);
+                if (created.type != '+' || created.text != "OK") throw std::runtime_error("CREATE SLOT failed: " + created.text);
+                slot->creation = SlotCreation::kConfirmed;
+            } catch (const WireServerError& error) {
+                if (error.RejectsSlotCreation()) slot->creation = SlotCreation::kRejected;
+                throw;
+            }
             slot_create_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - sent).count();
-            if (created.type != '+' || created.text != "OK") throw std::runtime_error("CREATE SLOT failed: " + created.text);
             command += " SLOT '" + slot_ + "'";
         } else command += filters;
         client_.SendLine(command);
         position_ = WatchStart(client_);
+        if (slot && position_.epoch != slot->epoch)
+            throw std::runtime_error("WATCH started on a different epoch than the created slot");
         acknowledged_ = position_.revision;
         ackable_ = position_.revision;
         initial_bytes_ = client_.consumed_bytes();
-        start_ = Clock::now();
+        start_ = watch_now(index_);
         client_.SetStopDeadline(&stop_deadline_);
-        reader_ = std::thread([this] {
+        reader_ = std::thread([this, &watch_now] {
             try {
                 for (;;) {
                     const auto deadline = stop_deadline_.load(std::memory_order_acquire);
@@ -900,6 +930,7 @@ class WatchingClient {
                     if (value.type == '+' && value.text == "OK") {
                         if (stop_deadline_.load(std::memory_order_acquire) == 0)
                             throw std::runtime_error("unsolicited UNWATCH completion");
+                        end_ = watch_now(index_);
                         if (args_.report_cpu) cpu_s_ = ThreadCpuSeconds().value_or(0.0);
                         return;
                     }
@@ -950,14 +981,16 @@ class WatchingClient {
                              std::memory_order_release);
         client_.SendLine("UNWATCH");
     }
+    void WaitForUnwatch() {
+        reader_.join();
+    }
     // Adds this watch's counts to the result; the duration is the longest watch's.
     void Finish(ScenarioResult* result) {
-        reader_.join();
         if (error_) std::rethrow_exception(error_);
         if (args_.report_cpu) result->watch_cpu_s += cpu_s_;
         result->watch_bytes += client_.consumed_bytes() - initial_bytes_;
         result->watch_changes += changes_; result->watch_progress += progress_; result->watch_chunks += chunks_; result->watch_other += other_;
-        result->watch_duration_s = std::max(result->watch_duration_s, std::chrono::duration<double>(Clock::now() - start_).count());
+        result->watch_duration_s = std::max(result->watch_duration_s, std::chrono::duration<double>(end_ - start_).count());
         WatcherResult watcher;
         watcher.index = index_; watcher.slot = !slot_.empty();
         watcher.changes = changes_; watcher.chunks = chunks_; watcher.progress = progress_; watcher.other = other_;
@@ -969,11 +1002,6 @@ class WatchingClient {
             watcher.catch_up_s = std::chrono::duration<double>(advanced_ - *writes_end_).count();
         watcher.slot_create_ms = slot_create_ms_;
         result->watchers.push_back(watcher);
-        if (slot_.empty()) return;
-        client_.SetStopDeadline(nullptr);
-        client_.SendLine("DROP SLOT IF EXISTS '" + slot_ + "' ON " + args_.watch_table);
-        const auto dropped = ReadValue(client_);
-        if (dropped.type != '+' || dropped.text != "OK") throw std::runtime_error("DROP SLOT failed: " + dropped.text);
     }
   private:
     // Strict delivery bounds the whole wait by the I/O timeout. Measurement
@@ -1066,6 +1094,7 @@ class WatchingClient {
     std::condition_variable event_cv_;
     WatchPosition position_;
     Clock::time_point start_;
+    Clock::time_point end_{};  // Set by the reader before WaitForUnwatch joins it.
     std::atomic<Clock::duration::rep> stop_deadline_{0};
     std::size_t index_;
     bool measure_;
@@ -1608,25 +1637,6 @@ void FillRegion(const Args& args, const GeometryInfo& geometry) {
     }
 }
 
-[[nodiscard]] double PercentileFromSorted(
-    const std::vector<double>& sorted_ms,
-    double p) {
-    if (sorted_ms.empty()) {
-        return 0.0;
-    }
-    if (p <= 0.0) {
-        return sorted_ms.front();
-    }
-    if (p >= 100.0) {
-        return sorted_ms.back();
-    }
-    const double rank = (p / 100.0) * static_cast<double>(sorted_ms.size() - 1);
-    const std::size_t lower = static_cast<std::size_t>(rank);
-    const std::size_t upper = std::min<std::size_t>(lower + 1, sorted_ms.size() - 1);
-    const double fraction = rank - static_cast<double>(lower);
-    return sorted_ms[lower] + (sorted_ms[upper] - sorted_ms[lower]) * fraction;
-}
-
 // One login as the bench user with a wrong password; returns the refusal, a
 // failed login or, once the address is banned, the ban.
 std::string FailedLogin(const Args& args) {
@@ -1710,11 +1720,14 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     for (const auto& [name, value] : stats) out << " " << name << "=" << value;
 }
 
-[[nodiscard]] ScenarioResult RunScenario(
+[[nodiscard]] ScenarioResult RunScenarioWithWatches(
     Scenario scenario,
     const Args& args,
     const GeometryInfo& geometry,
-    const SystemWindow::EngineStats& engine_stats) {
+    const SystemWindow::EngineStats& engine_stats,
+    std::vector<OwnedWatchSlot>& slots,
+    const detail::WatchClock& watch_now,
+    const detail::WorkerLauncher& worker_launcher) {
     const auto payload = ScenarioPayloadInfo(scenario, geometry);
     const auto work_split = BuildWorkSplit(args.requests, args.clients);
     if (IsGridScenario(scenario)) {
@@ -1722,8 +1735,12 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     }
 
     std::vector<std::unique_ptr<WatchingClient>> watches;
-    if (!args.watch_table.empty())
-        for (std::size_t i = 0; i < args.watch_count; ++i) watches.push_back(std::make_unique<WatchingClient>(args, i));
+    if (!args.watch_table.empty()) {
+        watches.reserve(args.watch_count);
+        for (std::size_t i = 0; i < args.watch_count; ++i) {
+            watches.push_back(std::make_unique<WatchingClient>(args, i, slots.empty() ? nullptr : &slots[i], watch_now));
+        }
+    }
     // Logged in before the timed window and silent through it; closed after it.
     std::vector<std::unique_ptr<Client>> idle;
     idle.reserve(args.idle_connections);
@@ -1751,7 +1768,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     // The --failed-logins clients start once every measured client has logged in.
     const auto measured_clients = CountActiveWorkers(work_split);
     std::mutex login_mutex;
-    std::condition_variable login_changed;
+    std::condition_variable_any login_changed;
+    std::stop_source cancellation;
     std::size_t logged_in = 0;
     bool measured_done = false;
     std::atomic<std::size_t> failed_logins{0};
@@ -1761,14 +1779,19 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     if (args.system_stats) system_window.emplace(engine_stats);
     const auto usage_start = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
     const auto start = Clock::now();
-    std::vector<std::thread> workers;
-    workers.reserve(work_split.size());
+    bench::WorkerPool workers(work_split.size(), cancellation);
+    bench::WorkerPool failing(args.failed_logins, cancellation);
+    const auto launch = [&](detail::WorkerGroup group, auto work) {
+        if (worker_launcher) return worker_launcher(group, cancellation.get_token(), std::move(work));
+        return std::jthread(std::move(work));
+    };
 
     for (const auto& work : work_split) {
         if (work.request_count == 0) {
             continue;
         }
-        workers.emplace_back([&, work]() {
+        workers.Start([&, work](std::stop_token stop) {
+            if (stop.stop_requested()) return;
             const auto cpu_start = args.report_cpu ? ThreadCpuSeconds() : std::nullopt;
             try {
                 Client client(args.host, args.port, args.io_timeout_ms);
@@ -1838,22 +1861,25 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 constexpr std::size_t kBurstBytes = 4096U;
                 std::string burst;
                 const auto send_burst = [&] {
-                    if (burst.empty()) return;
+                    if (burst.empty()) return true;
+                    if (stop.stop_requested()) return false;
                     client.SendBurst(burst);
                     ++local_bursts;
                     const auto sent_at = Clock::now();
                     burst.clear();
                     for (auto& request : pending) request.sent_at = sent_at;
-                    while (!pending.empty()) consume_one();
+                    while (!pending.empty()) {
+                        if (stop.stop_requested()) return false;
+                        consume_one();
+                    }
+                    return true;
                 };
                 for (std::size_t i = 0; i < work.request_count; ++i) {
-                    if (failed.load(std::memory_order_acquire)) {
-                        return;
-                    }
+                    if (stop.stop_requested()) return;
                     const RequestPlan plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, geometry);
                     if (args.pipeline_burst) {
                         const auto bytes = plan.command.size() + 2U + (plan.payload.empty() ? 0U : plan.payload.size() + 2U);
-                        if (bytes > kBurstBytes - burst.size()) send_burst();
+                        if (bytes > kBurstBytes - burst.size() && !send_burst()) return;
                         burst.append(plan.command).append("\r\n");
                         if (!plan.payload.empty()) burst.append(plan.payload).append("\r\n");
                     } else if (plan.payload.empty()) {
@@ -1869,13 +1895,14 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     local_max_in_flight = std::max(local_max_in_flight, pending.size());
 
                     if (args.pipeline_burst) {
-                        if (pending.size() >= args.pipeline || burst.size() >= kBurstBytes) send_burst();
+                        if ((pending.size() >= args.pipeline || burst.size() >= kBurstBytes) && !send_burst()) return;
                     } else if (pending.size() >= args.pipeline) {
                         consume_one();
                     }
                 }
-                send_burst();
+                if (!send_burst()) return;
                 while (!pending.empty()) {
+                    if (stop.stop_requested()) return;
                     consume_one();
                 }
                 const double cpu_s = args.report_cpu ? detail::CpuCounterDelta(cpu_start, ThreadCpuSeconds()) : 0.0;
@@ -1906,25 +1933,25 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 }
             } catch (const std::exception& e) {
                 failed.store(true, std::memory_order_release);
+                (void)cancellation.request_stop();
                 std::lock_guard lock(error_mutex);
                 if (first_error.empty()) {
                     first_error = e.what();
                 }
             }
-        });
+        }, [&](auto worker) { return launch(detail::WorkerGroup::kMeasured, std::move(worker)); });
     }
-    std::vector<std::thread> failing;
-    failing.reserve(args.failed_logins);
     for (std::size_t i = 0; i < args.failed_logins; ++i) {
-        failing.emplace_back([&]() {
+        failing.Start([&](std::stop_token stop) {
             {
                 std::unique_lock lock(login_mutex);
-                login_changed.wait(lock, [&] { return logged_in == measured_clients || measured_done; });
+                if (!login_changed.wait(lock, stop, [&] { return logged_in == measured_clients || measured_done; }))
+                    return;
             }
             // Each client makes at least one attempt; one after the measured
             // clients finish is outside the timed window.
             try {
-                for (bool more = true; more && !failed.load(std::memory_order_acquire);) {
+                for (bool more = true; more && !stop.stop_requested();) {
                     (void)FailedLogin(args);
                     failed_logins.fetch_add(1U, std::memory_order_relaxed);
                     std::lock_guard lock(login_mutex);
@@ -1932,16 +1959,13 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 }
             } catch (const std::exception& e) {
                 failed.store(true, std::memory_order_release);
+                (void)cancellation.request_stop();
                 std::lock_guard lock(error_mutex);
                 if (first_error.empty()) first_error = std::string("failed-login client: ") + e.what();
             }
-        });
+        }, [&](auto worker) { return launch(detail::WorkerGroup::kFailedLogin, std::move(worker)); });
     }
-    for (auto& worker : workers) {
-        if (worker.joinable()) {
-            worker.join();
-        }
-    }
+    workers.Wait();
     const auto end = Clock::now();
     const auto usage_end = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
     {
@@ -1951,8 +1975,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     login_changed.notify_all();
     auto system_stats = system_window ? system_window->Finish() : std::vector<std::pair<std::string, std::string>>{};
     for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
-    for (auto& client : failing) client.join();
-    if (!failing.empty() && !failed.load(std::memory_order_acquire)) AwaitLoginAfterBan(args);
+    failing.Wait();
+    if (args.failed_logins != 0U && !failed.load(std::memory_order_acquire)) AwaitLoginAfterBan(args);
 
     if (failed.load(std::memory_order_acquire)) {
         auto message = "scenario=" + std::string(ScenarioName(scenario)) +
@@ -2024,7 +2048,38 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     for (const auto& watch : watches) watch->Unwatch();
+    for (const auto& watch : watches) watch->WaitForUnwatch();
     for (const auto& watch : watches) watch->Finish(&result);
+    return result;
+}
+
+[[nodiscard]] ScenarioResult RunScenario(
+    Scenario scenario, const Args& args, const GeometryInfo& geometry,
+    const SystemWindow::EngineStats& engine_stats, const detail::WatchClock& watch_now,
+    const detail::WorkerLauncher& worker_launcher) {
+    std::vector<OwnedWatchSlot> slots;
+    if (args.watch_slots && !args.watch_table.empty()) {
+        Client metadata(args.host, args.port, args.io_timeout_ms);
+        Hello(metadata, args);
+        const auto epoch = DescribeEpoch(metadata, args.watch_table);
+        const auto prefix = "bench_" + StoreIdHex(NewStoreId()) + "_";
+        slots.reserve(args.watch_count);
+        for (std::size_t i = 0; i < args.watch_count; ++i) slots.push_back({prefix + std::to_string(i), epoch});
+    }
+    ScenarioResult result;
+    try {
+        result = RunScenarioWithWatches(scenario, args, geometry, engine_stats, slots, watch_now, worker_launcher);
+    } catch (const std::exception& error) {
+        // The scenario has already closed its watch sockets and joined the
+        // readers. Use a fresh session even when WATCH or UNWATCH failed.
+        try {
+            DropWatchSlots(args, slots);
+        } catch (const std::exception& cleanup) {
+            throw std::runtime_error(std::string(error.what()) + "; slot cleanup failed: " + cleanup.what());
+        }
+        throw;
+    }
+    DropWatchSlots(args, slots);
     return result;
 }
 
@@ -2172,6 +2227,8 @@ bool TakeoverTerminal(std::string_view line) {
 void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false) {
     if (args.port == 0 && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--port 0 requires --server-mode spawn");
+    if (args.keyspace == 0 || args.keyspace > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("--keyspace must be between 1 and " + std::to_string(std::numeric_limits<int>::max()));
     if (args.server_mode != ServerMode::kSpawn && (geometry_flags_supplied || args.chunk_blocks != 16U || args.block_bits != 16U))
         throw std::invalid_argument("--chunk-blocks and --block-bits require --server-mode spawn");
     if (!args.archive_dir.empty() && args.server_mode != ServerMode::kSpawn)
@@ -2393,16 +2450,17 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--port") {
-            args.port = ParsePort(require_value("--port"));
+            // 0 asks the spawned server for a free port. External mode rejects it.
+            args.port = ParseSize<std::uint16_t>(require_value("--port"), "--port", 0);
             port_overridden = true;
             continue;
         }
         if (arg == "--clients") {
-            args.clients = ParsePositiveSize(require_value("--clients"), "--clients");
+            args.clients = ParseSize(require_value("--clients"), "--clients");
             continue;
         }
         if (arg == "--pipeline") {
-            args.pipeline = ParsePositiveSize(require_value("--pipeline"), "--pipeline");
+            args.pipeline = ParseSize(require_value("--pipeline"), "--pipeline");
             continue;
         }
         if (arg == "--pipeline-burst") {
@@ -2411,7 +2469,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--requests" || arg == "--ops") {
             const std::string value = require_value(arg.c_str());
-            args.requests = ParsePositiveSize(value, arg.c_str());
+            args.requests = ParseSize(value, arg.c_str());
             continue;
         }
         if (arg == "--tests") {
@@ -2428,11 +2486,11 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--keyspace") {
-            args.keyspace = ParsePositiveSize(require_value("--keyspace"), "--keyspace");
+            args.keyspace = ParseSize(require_value("--keyspace"), "--keyspace");
             continue;
         }
         if (arg == "--seed") {
-            args.seed = ParseU32(require_value("--seed"), "--seed");
+            args.seed = ParseSize<std::uint32_t>(require_value("--seed"), "--seed", 0);
             continue;
         }
         if (arg == "--watch") {
@@ -2442,7 +2500,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
                 args.watch_table.resize(args.watch_table.size() - 6U);
             }
             if (const auto colon = args.watch_table.find(':'); colon != std::string::npos) {
-                args.watch_count = ParsePositiveSize(std::string_view(args.watch_table).substr(colon + 1U), "--watch");
+                args.watch_count = ParseSize(std::string_view(args.watch_table).substr(colon + 1U), "--watch");
                 args.watch_table.resize(colon);
             }
             if (args.watch_table.empty() || args.watch_table.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos ||
@@ -2471,37 +2529,29 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--slot-create-timeout-ms") {
-            const auto value = require_value("--slot-create-timeout-ms");
-            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), args.slot_create_timeout_ms);
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
-                args.slot_create_timeout_ms == 0 || args.slot_create_timeout_ms > 86400000) {
-                throw std::invalid_argument("--slot-create-timeout-ms must be between 1 and 86400000");
-            }
+            args.slot_create_timeout_ms = ParseSize<std::size_t>(
+                require_value("--slot-create-timeout-ms"), "--slot-create-timeout-ms", 1, 86400000);
             continue;
         }
         if (arg == "--io-timeout-ms") {
-            const auto value = require_value("--io-timeout-ms");
-            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), args.io_timeout_ms);
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
-                args.io_timeout_ms == 0 || args.io_timeout_ms > 86400000) {
-                throw std::invalid_argument("--io-timeout-ms must be between 1 and 86400000");
-            }
+            args.io_timeout_ms = ParseSize<std::size_t>(require_value("--io-timeout-ms"), "--io-timeout-ms", 1, 86400000);
             continue;
         }
         if (arg == "--server-workers") {
-            args.server_workers = ParsePositiveSize(require_value("--server-workers"), "--server-workers");
+            args.server_workers = ParseSize(require_value("--server-workers"), "--server-workers");
             continue;
         }
         if (arg == "--chunk-blocks" || arg == "--block-bits") {
             const bool chunk_blocks = arg == "--chunk-blocks";
             const auto value = require_value(arg.c_str());
             auto& width = chunk_blocks ? args.chunk_blocks : args.block_bits;
-            width = ParseGeometrySize(value, arg.c_str(), chunk_blocks ? kMaxSquareChunkSide : kMaxFixedBitsPerBlock);
+            width = ParseSize<std::size_t>(value, arg.c_str(), 1,
+                                           chunk_blocks ? kMaxSquareChunkSide : kMaxFixedBitsPerBlock);
             geometry_flags_supplied = true;
             continue;
         }
         if (arg == "--failed-logins") {
-            args.failed_logins = ParsePositiveSize(require_value("--failed-logins"), "--failed-logins");
+            args.failed_logins = ParseSize(require_value("--failed-logins"), "--failed-logins");
             continue;
         }
         if (arg == "--system-stats") {
@@ -2509,7 +2559,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--idle-connections") {
-            args.idle_connections = ParsePositiveSize(require_value("--idle-connections"), "--idle-connections");
+            args.idle_connections = ParseSize(require_value("--idle-connections"), "--idle-connections");
             continue;
         }
         if (arg == "--durability-mode") {
@@ -2523,9 +2573,8 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--archive-interval-ms") {
-            args.archive_interval_ms = ParsePositiveSize(require_value("--archive-interval-ms"), "--archive-interval-ms");
-            if (args.archive_interval_ms < 100U || args.archive_interval_ms > 86400000U)
-                throw std::invalid_argument("--archive-interval-ms must be 100..86400000");
+            args.archive_interval_ms = ParseSize<std::uint64_t>(
+                require_value("--archive-interval-ms"), "--archive-interval-ms", 100, 86400000);
             continue;
         }
         if (arg == "--user") {
@@ -2534,10 +2583,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--password-file") {
-            std::ifstream file(require_value("--password-file"));
-            if (!std::getline(file, args.password)) {
-                throw std::invalid_argument("cannot read --password-file");
-            }
+            args.password = ReadFirstLineSecret(require_value("--password-file"), "--password-file");
             continue;
         }
         if (arg == "--log-level") {
@@ -2587,15 +2633,17 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     if (args.tests.empty()) {
         throw std::invalid_argument("--tests must not be empty");
     }
-    if (args.keyspace == 0) {
-        throw std::invalid_argument("--keyspace must be > 0");
-    }
     ValidateEnabledArgs(args, geometry_flags_supplied);
     if (args.server_mode == ServerMode::kSpawn) (void)SpawnGeometry(args);
     return args;
 }
 
 BenchmarkReport Run(const Args& requested) {
+    return detail::RunWithWatchClock(requested, [](std::size_t) { return Clock::now(); });
+}
+
+BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchClock& watch_now,
+    const WorkerLauncher& worker_launcher) {
     ValidateEnabledArgs(requested);
     const auto spawn_geometry = requested.server_mode == ServerMode::kSpawn ? SpawnGeometry(requested) : GeometryConfig{};
     // A spawned server on port 0 sets the port the clients use.
@@ -2656,7 +2704,7 @@ BenchmarkReport Run(const Args& requested) {
         report.results.reserve(args.tests.size());
         for (const Scenario scenario : args.tests) {
             report.results.push_back(scenario == Scenario::kTakeover
-                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats));
+                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher));
         }
     };
 
@@ -2665,9 +2713,11 @@ BenchmarkReport Run(const Args& requested) {
         return report;
     }
 
-    const auto data_dir = std::filesystem::temp_directory_path() /
-                          ("chunkdb-server-bench-" +
-                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const bench::OwnedDataDir workspace(bench::WorkspacePath({}, "chunkdb-server-bench"),
+        false, bench::DataDirCleanup::kEmpty);
+    // Close the catalog before explicit cleanup of its own directory.
+    bench::OwnedDataDir storage(workspace.path() / "catalog", true);
+    const auto& data_dir = storage.path();
 
     std::shared_ptr<TableCatalog> catalog;
     std::shared_ptr<CommandEngine> engine;
@@ -2740,6 +2790,16 @@ BenchmarkReport Run(const Args& requested) {
 
         report.spawned_server = true;
         report.chunk_lock_mode = chunkdb::ChunkLockModeName();
+#ifdef CHUNKDB_FAILPOINTS
+        report.failpoints = true;
+#else
+        report.failpoints = false;
+#endif
+#ifdef CHUNKDB_BENCH_CONSTANT_COMMIT_TIME
+        report.commit_time_mode = "constant";
+#else
+        report.commit_time_mode = "wall-clock";
+#endif
         report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
         stats_catalog = catalog.get();
         report.archive_dir = args.archive_dir;
@@ -2756,7 +2816,7 @@ BenchmarkReport Run(const Args& requested) {
         engine.reset();
         catalog.reset();
         if (args.system_stats) report.server_close_s = std::chrono::duration<double>(Clock::now() - close_started).count();
-        RemoveDataDirForBenchmark(data_dir);
+        RemoveDataDirForBenchmark(storage);
         return report;
     } catch (...) {
         if (server != nullptr) {
@@ -2770,7 +2830,7 @@ BenchmarkReport Run(const Args& requested) {
         catalog.reset();
         std::error_code cleanup_ec;
         try {
-            RemoveDataDirForBenchmark(data_dir);
+            RemoveDataDirForBenchmark(storage);
         } catch (...) {
             cleanup_ec = std::make_error_code(std::errc::io_error);
         }
@@ -2793,7 +2853,9 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     }
     out << " spawned=" << (report.spawned_server ? "yes" : "no") << "\n";
     out << "endpoint=" << report.host << ":" << report.port
-        << " chunk_lock_mode=" << report.chunk_lock_mode << "\n";
+        << " chunk_lock_mode=" << report.chunk_lock_mode
+        << " failpoints=" << (report.failpoints ? (*report.failpoints ? "on" : "off") : "unknown")
+        << " commit_time_mode=" << report.commit_time_mode << "\n";
     out << "requests=" << report.requests
         << " requested_clients=" << report.requested_clients
         << " active_clients=" << report.active_clients
@@ -2902,6 +2964,8 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"watch\":\"" << JsonEscape(report.watch) << "\",";
     out << "\"keepalive\":\"on\",";
     out << "\"chunk_lock_mode\":\"" << JsonEscape(report.chunk_lock_mode) << "\",";
+    out << "\"failpoints\":" << (report.failpoints ? (*report.failpoints ? "true" : "false") : "null") << ",";
+    out << "\"commit_time_mode\":\"" << JsonEscape(report.commit_time_mode) << "\",";
     out << "\"source_commit\":\"" << JsonEscape(report.source_commit) << "\",";
     out << "\"source_state\":\"" << JsonEscape(report.source_state) << "\",";
     out << "\"benchmark_source_sha256\":\"" << JsonEscape(report.benchmark_source_sha256) << "\",";

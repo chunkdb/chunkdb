@@ -3,6 +3,7 @@
 #include "cql_lexer.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "expr.hpp"
+#include "replication_push.hpp"
 
 #include <algorithm>
 #include <array>
@@ -532,6 +533,18 @@ class Parser {
             Fail(token.column, "slot names must match [a-z_][a-z0-9_]* and have 1 to 63 bytes");
         }
         return Take().text;
+    }
+
+    [[nodiscard]] std::optional<StoreId> IfSlotEpoch() {
+        if (!IsKeyword(Peek(), "if") || !IsKeyword(PeekSecond(), "epoch")) return std::nullopt;
+        if (steps_) Fail(Peek().column, "MIGRATE does not take IF EPOCH");
+        Take();
+        Take();
+        const auto& token = Peek();
+        const auto epoch = token.kind == TokenKind::kText ? ParseEpochHex(token.text) : std::nullopt;
+        if (!epoch) Fail(token.column, "IF EPOCH requires 32 quoted hex digits");
+        Take();
+        return epoch;
     }
 
     [[nodiscard]] Integer IntegerToken(const char* what) {
@@ -1374,6 +1387,7 @@ class Parser {
                 create.name = SlotName();
                 Expect("on");
                 create.table = Name("a table name");
+                create.if_epoch = IfSlotEpoch();
                 while (true) {
                     const auto column = Peek().column;
                     if (Accept("owner")) {
@@ -1600,6 +1614,7 @@ class Parser {
                 drop.name = SlotName();
                 Expect("on");
                 drop.table = Name("a table name");
+                drop.if_epoch = IfSlotEpoch();
                 return drop;
             }
             if (Accept("user")) {

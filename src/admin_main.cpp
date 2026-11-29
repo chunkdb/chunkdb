@@ -6,7 +6,6 @@
 
 #include <charconv>
 #include <exception>
-#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -14,6 +13,7 @@
 #include <vector>
 
 #include "admin.hpp"
+#include "secret_file.hpp"
 
 namespace {
 
@@ -29,15 +29,7 @@ void PrintUsage() {
 }
 
 int ResetPasswordCommand(const std::string& data_dir, const std::string& user, const std::string& password_file) {
-    std::ifstream file(password_file, std::ios::binary);
-    if (!file) {
-        throw std::invalid_argument("cannot read " + password_file);
-    }
-    std::string password;
-    std::getline(file, password);
-    if (!password.empty() && password.back() == '\r') {
-        password.pop_back();
-    }
+    const auto password = chunkdb::ReadFirstLineSecret(password_file, "password");
     chunkdb::ResetPassword(data_dir, user, password);
     std::cout << "password of " << user << " reset\n";
     return 0;
