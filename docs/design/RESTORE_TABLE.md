@@ -72,16 +72,26 @@ Open transactions on either table end with CONFLICT at their next statement, bec
 `ALTER TABLE t RENAME TO u` admits like SWAP: the feature and backup metadata gates shared, then the table's DDL lock, exclusive access and the catalog's table operations.
 It needs ADMIN on both names, because the grants move with the table: each user's grant on `t` goes to `u`, the higher right kept where a user has both, and `t` keeps none.
 The name `u` must be free: no table, no fence, and no directory under `tables/`.
-It makes acknowledged writes durable with a WAL barrier and closes the store; CANCEL, KILL CONNECTION or a statement timeout stops it only before that.
-The grants are copied to `u` first, then the name floor is recorded if the table is ordinary, then one rename that cannot replace an entry moves `tables/t` to `tables/u`.
-The parent directory is synced before the renamed table opens, and the grants on `t` are removed last.
+It makes acknowledged writes durable with a WAL barrier and raises the directory version floor before entering the statement decision.
+CANCEL, KILL CONNECTION or a statement timeout can stop the rename before that decision.
+When the users file holds grants that change, the server syncs a version-2 journal before closing the store.
+The server records the name floor for an ordinary table, moves `tables/t` to `tables/u` without replacing an entry, and syncs the parent directory.
+The server then publishes the grants to any live users registry, writes the users file and removes the journal.
 GRANT and REVOKE take the catalog's table operations too, as DROP TABLE and MIGRATE change grants under them, so each runs before or after the whole rename.
-A crash leaves the directory under one of the names, complete; the grants never name neither, and at worst name both, as a crash during DROP TABLE can leave grants of a dropped name.
-A refused rename puts the copied grants back and reopens the table under `t` with its recorded name floor, or fences `t` if the replacement's sync was unconfirmed.
-A grant copy whose outcome is unknown also attempts to restore the prior grants on `u`.
-A failure to sync the rename fences both names, as a failed swap does, because a crash could still undo it; the grants then stay on both names.
-A failure to open the renamed table fences `u`; the rename is durable, so the grants on `t` are removed.
-Each fence lasts until RECOVER TABLE of its name or a restart; RECOVER TABLE t then finds no directory and frees the name.
+At startup the writer uses the journal's table identity to determine which directory contains the table.
+If it is still at `tables/t`, the writer discards the journal and leaves the grants as they were.
+If it is at `tables/u`, the writer syncs the parent directory and completes the grant change.
+DROP TABLE journals the removal of its grants the same way, with its move to `.chunkdb.dropped/` as the commit point.
+A refused directory move discards the journal and reopens the table under `t` with its grants and any recorded name floor.
+A name-floor write failure leaves the table and grants under `t` and discards the journal.
+A name-floor replacement with an unconfirmed sync fences `t` until RECOVER TABLE or a restart.
+A failure to sync the rename fences both names, as a failed swap does, because a crash could still undo it; with a journal the catalog refuses statements until the restart that decides it.
+A failure to write the grants after a durable rename fences the new name and the catalog refuses statements until restart.
+When a live users registry is present, its grants already follow the rename at this point.
+A failure to open the renamed table fences `u`; the rename is durable, and the grants moved with it.
+An unresolved grant journal requires a writer restart.
+With no unresolved grant journal, a table fence can be cleared by RECOVER TABLE of that name or a restart.
+If `tables/t` is gone, RECOVER TABLE t frees that name.
 The epoch, lineage, slots and their positions stay: a consumer resumes by the new name with its saved position, without resync, and the old name reaches nothing.
 Watches of the table end with INTERNAL `watched table was renamed; watch it again`, and open transactions end with CONFLICT.
 MIGRATE does not take RENAME TO: its redo journal has no directory rename.
@@ -103,7 +113,8 @@ A protocol test holds a restore after each progress report and checks SHOW CONNE
 Catalog tests restore into a new name, compare chunks, versions, tombstones and slots with the backup cut, and check the new epoch and lineage.
 Failure tests inject copy, verification and publication failures and show that no table or staging directory remains.
 Subprocess crash tests stop at every restore step and every swap step; the restarted catalog has the table completely or not at all, and both names or neither exchanged.
-Rename tests check epoch, data, tombstones and slots under the new name, the ended watch, the refusals and each injected failure, the grants after a failed copy or open, and a REVOKE that waits for the rename; crash tests stop before the rename, after it and after its sync.
+Rename tests check epoch, data, tombstones and slots under the new name, the ended watch, the refusals and each injected failure, the grants after a failed journal, name floor, users write or open, and a REVOKE that waits for the rename.
+Crash tests stop before the rename, after it and after its sync, and with grants after the journal, after the name floor, after the move and around the users write.
 Feed tests watch a swapped name from the old epoch and receive resync, or continue from the exact fork revision.
 Slot tests watch restored and swapped slots without AFTER and receive resync until an acknowledgement, and check the marks after each swap crash point and a refused swap.
 `chunkdb_verify` reports pending Windows swaps and checks their guards and table identities.

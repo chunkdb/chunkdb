@@ -110,8 +110,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     std::filesystem::path rollback_intent_path;
     try {
         rollback_intent_path =
-            WriteConditionalRollbackIntent(
-                chunk_coord, chunk, committed_wal_size);
+            WriteConditionalRollbackIntent(chunk_coord, committed_wal_size);
     } catch (...) {
         snapshot_write.Finish();
         throw;
@@ -239,9 +238,9 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     chunk->version = reserved_version;
     chunk->written = true;
     chunk->commit_time_ms = commit_time_ms;
-    chunk->present_blocks = PresentBlockCount(chunk->presence_bitmap);
+    const auto before_count = std::exchange(chunk->present_blocks, PresentBlockCount(chunk->presence_bitmap));
     keep.coordinate.Publish(chunk->present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk->chunk_columns.get()),
-        reserved_version);
+        reserved_version, before_count, chunk->present_blocks);
     // Still under the chunk's lock, so no read sees the new state without
     // the kept one. No rollback needs the replaced state any more: it is
     // freed before the checkpoint serializes the new one.

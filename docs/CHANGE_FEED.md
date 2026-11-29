@@ -72,21 +72,23 @@ The `slot_partitions` HELLO feature exposes partitioned slots. Each chunk is ass
 
 Store applied positions per partition. AFTER is one bound for the whole watch. If partition 0 is applied through 100 and partition 1 through 40, resume both from 40 and deduplicate per partition. ACK raises every held partition through the acknowledged revision. SHOW SLOTS lists the individual ACKs. The lowest ACK across the slot controls retention.
 
-TAKEOVER reserves the requested partitions. It saves the current holder's accepted ACK and closes that watch, releasing its partitions. If several watches hold the requested set, or a handoff already reserved part of it, TAKEOVER returns SLOT_BUSY.
+TAKEOVER reserves the requested partitions. It saves the current holder's accepted ACK and closes that watch, releasing its partitions. If several watches hold the requested set, or a handoff already reserved part of it, TAKEOVER returns SLOT_BUSY. An authorized takeover can target a watch as soon as its WATCH success reply arrives.
 
 ## Select areas and change forms
 
 AREA matches the union of up to 64 inclusive ranges in chunk coordinates. Give x and y for a 2D table and x, y and z for a 3D table. On an ordinary table watch, send `WATCH AREA 0 0 TO 3 3, AREA 8 8 TO 9 9` on the watch connection. The reply follows old-area output and gives the boundary for later pushes. Fetch a baseline for newly included chunks.
 
-A slot's AREA, COLUMNS, NO BEFORE and CHUNKS options are fixed at creation and inherited on attach. Column projections follow stable IDs through renames. Dropping a projected column makes the slot lost. NO BEFORE replaces before rows with null. CHUNKS sends full post-commit forms in the selected projection, using null for a deleted chunk. Ordinary and unpartitioned CHUNKS watches may merge while lagging. A partitioned CHUNKS watch keeps each matching commit's revision.
+A slot's AREA, COLUMNS, CHANNEL, NO BEFORE and CHUNKS options are fixed at creation and inherited on attach. Column projections follow stable IDs through renames. Dropping a projected column makes the slot lost. NO BEFORE replaces before rows with null. CHUNKS sends full post-commit forms in the selected projection, using null for a deleted chunk. Ordinary and unpartitioned CHUNKS watches may merge while lagging. A partitioned CHUNKS watch keeps each matching commit's revision.
 
-Progress advances through filtered-out revisions. Acknowledge it once up to date to release retained history, including writes outside your areas. Inspect `acked`, `revision`, `retained_bytes` and `lost_reason` in SHOW SLOTS. Ordinary watches resync when live history runs out. Slots become lost if they exceed `slot_max_bytes`. A slot event that cannot fit within `feed_buffer_bytes` fails with OUT_OF_RANGE. See [Feed limits](SERVER_FLAGS.md#transactions-and-change-feed) for live, output and retention settings.
+With the `watch_channel` HELLO capability, `CHANNEL 'world.updated'` selects commits publishing on that channel in WATCH or CREATE SLOT. A matching commit carries its data and message, subject to the other filters. An ordinary CHUNKS resume resyncs if a matching retained commit lacks complete forms. A durable slot can use its retained archive prefix.
+
+Progress advances through filtered-out revisions. Acknowledge it once up to date to release retained history, including commits skipped by AREA or CHANNEL. Inspect `acked`, `revision`, `retained_bytes` and `lost_reason` in SHOW SLOTS. Ordinary watches resync when live history runs out. Slots become lost if they exceed `slot_max_bytes`. A slot event that cannot fit within `feed_buffer_bytes` fails with OUT_OF_RANGE. See [Feed limits](SERVER_FLAGS.md#transactions-and-change-feed) for live, output and retention settings.
 
 ## Watch the catalog
 
-Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push is a snapshot of the visible records available to the feed. If a table is busy or fenced, its slots can be unreadable during capture. Previously published records stay visible, and a later refresh sends newly readable records as changes. Slot ACKs and lag stay out of this feed.
+Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push is a snapshot of the visible records available to the feed. If a table is busy or fenced, its slots can be unreadable during capture. Previously published records stay visible, and a later refresh sends newly readable records as changes. The wire snapshot's `whole` field describes completeness of table identities. It can be true even while slot records are deferred. Slot ACKs and lag stay out of this feed.
 
-Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, replace your catalog with the snapshot that follows and apply later deltas. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy.
+Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, replace your catalog with the snapshot that follows and apply later deltas. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy. Positions saved before catalog slot records reported `channels` resync.
 
 ## Publish a message with a write
 
@@ -96,4 +98,8 @@ SET BLOCK 0 0 IN world kind = 2 PUBLISH 'world.updated' 'new kind'
 
 With `messages` enabled, SET BLOCK, DELETE BLOCK and SET CHUNK can append PUBLISH. A commit can publish one message of up to 16384 bytes, even when its data are unchanged. A rejected conditional write or a rolled-back transaction publishes nothing. The message follows the data's durability and appears in a trailing `messages` array in the commit's change or chunks push. CHUNKS keeps message pushes separate. AREA drops a message along with a push that keeps no matching rows, chunk-column changes or chunk forms. A partitioned watch can receive the message on each matching fragment of the same commit. Replay requires retained history. Rebuilding table state cannot recover discarded messages.
 
-[Feed statements](reference/FEED.md) cover controls, errors and single-table follower APPLY. Applications supply APPLY pushes. See the [wire format](PROTOCOL.md#watch-and-durable-slots) for push layouts and [Operations](OPERATIONS.md) for running the server.
+## Replicate a table
+
+`WATCH world REPLICATION` streams a table for mirroring with live history and requires REPLICATION on `*`. Start capture before taking the backup that seeds the mirror. Resume from its epoch and cut with AFTER. Rebuild from a new copy if the watch sends resync. Applications forward commit and progress pushes to follower APPLY and handle schema and maintenance pushes separately. See [Replication watch](reference/FEED.md#watch-replication).
+
+See [Feed statements](reference/FEED.md), the [wire format](PROTOCOL.md#watch-and-durable-slots), and [Operations](OPERATIONS.md).

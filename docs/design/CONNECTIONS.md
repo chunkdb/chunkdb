@@ -96,7 +96,7 @@ A monotonic clock read can cost more than a microsecond where the kernel has no 
 The read that buffers a request's first bytes takes one, and the Parse that follows it starts the line and frame deadlines and the statement admission time from it, since parsing does not wait.
 The worker takes one more after execution; it starts the output deadline, checks a held-back time and, when the first send finishes the reply, starts the idle deadline, which can therefore begin up to that send's 2 ms bound early.
 The bounded receive uses the same reading and needs twice the 2 ms bound left before the idle deadline, because that send waits at most 2 ms.
-Only a held-back reply, an unfinished reply's progress deadline and the I/O owner's tracking of a statement deadline add reads.
+Checking an in-flight frame on read readiness, a held-back reply, an unfinished reply's progress deadline, and the I/O owner's tracking of a statement deadline can add reads.
 For a request on a kept plain connection that arrives whole within the bounded receive, the transport reads the clock this often; execution adds the same two reads (start time and reply metrics) on both, and a configured slow-statement log one more.
 
 | Request | main | before (2f010ef3) | now |

@@ -36,7 +36,7 @@ OK
 
 ## Back up and restore
 
-With BACKUP or MANAGES USERS, run `BACKUP TO 'snapshot'` to copy the catalog and data into `snapshot` under the server's `--backup-dir`. The destination must be absent or empty. Use a safe relative path outside the live data directory. A backup has one completed cut per table. Copying can overlap writes, and those cuts can differ across tables. Both backup forms need a writable server with exclusive access to its data directory.
+With BACKUP or MANAGES USERS, run `BACKUP TO 'snapshot'` to copy the catalog and data into `snapshot` under the server's `--backup-dir`. The destination must be absent or empty. Use a safe relative path outside the live data directory. Each table has its own recorded revision at a common backup cut. The server pauses table admission for a multi-table capture, then writes can continue while files are linked and copied. Both backup forms need a writable server with exclusive access to its data directory.
 
 `BACKUP STREAM` works without `--backup-dir`. Download it with the Go client's `BackupStream` or, with a CLI that has the stream command, `chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckst`. A protocol client must validate the container and receive the empty terminator before publishing the file. Sync the saved file and its parent directory for local crash durability. See [backup stream framing](PROTOCOL.md#backup-stream).
 
@@ -86,7 +86,7 @@ Use SHOW STATUS for feature masks and table health, SHOW METRICS for counters an
 | Resource | Settings and what to watch for |
 | --- | --- |
 | Loaded chunks | `--max-loaded-chunks` and `--cache-max-bytes` trigger eviction. Cache bytes are estimated at load and checkpoint, and active chunks can keep use above the target. |
-| Transaction memory | `--txn-max-bytes` and `--txn-total-bytes` bound private writes. `--txn-history-bytes` and `--txn-history-total-bytes` bound retained earlier chunk states. History pressure can cancel old transactions. |
+| Transaction memory | `--txn-max-bytes` and `--txn-total-bytes` bound snapshot bookkeeping, private chunk state, and block observations, edits and commit staging. `--txn-history-bytes` and `--txn-history-total-bytes` bound retained earlier chunk states. History pressure can cancel old transactions. |
 | Feed | `feed_buffer_bytes` per table and `--feed-total-bytes` across tables bound live feed history. `slot_max_bytes` caps retained history per slot. Watch for resync and SLOT_LOST. |
 | Query replies | `--max-area-chunks` bounds visited chunk cells and `--max-area-response-bytes` bounds area, block-page, aggregate and RETURNING replies. Use smaller pages on a limit error. |
 | Disk space | `--min-free-disk-bytes` and table `max_disk_bytes` use periodic samples. Affected writes return DISK_FULL before mutation when a sampled limit is reached. Keep space for backups, checkpoints and WAL repair. |
@@ -95,6 +95,6 @@ Use SHOW STATUS for feature masks and table health, SHOW METRICS for counters an
 
 Run SHOW STATUS and `DESCRIBE world` to find the affected table and reason. Monitor `chunkdb_table_fenced` and `chunkdb_slot_frontier_frozen`. A frozen frontier means a durability fence has stopped slot advancement. Some fences leave coherent reads available. Check the server log and address the reported cause before running `RECOVER TABLE world` with table ADMIN on the writer. A failed recovery leaves the table fenced. Reconnect affected watches from their saved positions.
 
-For an uncertain SWAP or RENAME, inspect and recover any fenced names or restart the writer. After a failed RENAME, check both names with DESCRIBE, even after INTERNAL. The table may already serve under the new name while the old name still has exact grants. With MANAGES USERS, inspect SHOW USERS and use REVOKE to remove stale grants before reusing either name. A pending migration or feature-activation decision needs a writer restart.
+For an uncertain SWAP or a RENAME without grant changes, inspect and recover any fenced names or restart the writer. If a failed RENAME or DROP leaves grant recovery pending, restart the writer before retrying or reusing either name. Recovery follows the directory move and applies the matching grants. After a failed RENAME, check both names with DESCRIBE once recovery completes. Pending migration and feature-activation decisions also need a writer restart.
 
 For missing or damaged artifacts, use [chunkdb_verify](BACKUP.md#2-verify-and-restore) and restore from a verified copy. CHECK TABLE can list damaged chunks on a serving table with table ADMIN or MONITOR. If you need to salvage unaffected chunks, `BACKUP TO 'salvage' SKIP DAMAGED` records which chunks it excludes.

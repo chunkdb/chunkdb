@@ -30,21 +30,23 @@ Upgrade binaries that access the directory before enabling a bit they lack. To r
 
 Starting a writer with `--archive-dir` or `--archive-command` durably enables the opt-in `wal_archive` bit at startup without a separate CQL command. The bit remains set when archiving stops. Take the rollback backup before the first startup with either flag if you need to return to a binary without archive support. See [WAL archive](SERVER_FLAGS.md#wal-archive).
 
-| Feature | Data it governs |
-| --- | --- |
-| `feed_slots` (`0x1`) | Table slots, archive and feed WAL metadata. |
-| `migrations` (`0x2`) | Directory migration ledger and recovery decisions. |
-| `table_lineage` (`0x4`) | Table parent epoch and fork revision. |
-| `slot_filters` (`0x8`) | Table slot filters and stable projection IDs. |
-| `feature_activation` (`0x10`) | Directory activation decisions. |
-| `chunk_model` (`0x20`) | Directory and tables. Required for the current dimensional format and both column domains. |
-| `commit_groups` (`0x40`) | Directory and tables. The commit owner scope and canonical owner root, created INACTIVE. |
-| `catalog_revision` (`0x80`) | Directory catalog epoch and revision for WATCH CATALOG. |
-| `slot_partitions` (`0x100`) | Directory and tables. Partitioned slot records and their per-partition ACKs. |
-| `messages` (`0x200`) | Directory and tables. Message WAL metadata. |
-| `wal_archive` (`0x800`) | Directory. Continuous WAL archive chains. |
+<!-- Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes). -->
 
-The [slot file header](STORAGE_FORMAT.md#feed-slots-and-archives) requires support for flag `0x2` for multi-area slots and flag `0x4` for partition records. The partition flag stays set after it is first written. Clients check for the `slot_partitions` HELLO capability before using PARTITIONS or PARTITION. Use a backup predating any feature or flag the target binary lacks. With `commit_groups`, a named table entry that is a symlink or junction refuses opening. Without that feature, the server skips such an entry with a warning.
+| Bit mask | Feature | Scope and owned metadata | Rollback backup |
+|---|---|---|---|
+| `0x1` | `feed_slots` | Tables: slots, feed archive, writer identity and collection records. | Before the feature was enabled. |
+| `0x2` | `migrations` | Directory: migration ledger and redo decisions. | Before the feature was enabled. |
+| `0x4` | `table_lineage` | Tables: parent epoch and fork revision. | Before the feature was enabled. |
+| `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before slots using multi-area or channel filters were created for a binary that lacks support for those filters. |
+| `0x10` | `feature_activation` | Directory: checked activation decisions. | Before the feature was enabled. |
+| `0x20` | `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | A reader must support bit `0x20` to open the current layout. |
+| `0x40` | `commit_groups` | Directory and tables: the commit owner scope and its canonical owner root, created INACTIVE. | Before the feature was enabled. |
+| `0x80` | `catalog_revision` | Directory: `chunkdb.catalog`, the catalog epoch and revision of WATCH CATALOG. | Before the feature was enabled. |
+| `0x100` | `slot_partitions` | Directory and tables: partitioned slot records and per-partition positions (slot header flag `0x4`). | Before the feature was enabled. |
+| `0x200` | `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before the feature was enabled. |
+| `0x800` | `wal_archive` | Directory: continuous WAL archive chains. | Before the feature was enabled. |
+
+The [slot file header](STORAGE_FORMAT.md#feed-slots-and-archives) requires support for each recorded flag. Flag `0x2` marks multi-area slots, `0x4` marks partition records, and `0x8` marks channel filters. The partition flag stays set after it is first written. Clients check HELLO for `slot_partitions` before using PARTITIONS or PARTITION, and for `watch_channel` before using CHANNEL. Use a backup predating any feature or flag the target binary lacks. With `commit_groups`, a named table entry that is a symlink or junction refuses opening. Without that feature, the server skips such an entry with a warning.
 
 The directory records the enabled features and each table manifest records its table features. Writer startup completes a surviving activation decision. Read-only startup refuses a pending decision. If publication is uncertain, the server returns OUTCOME_UNKNOWN and fences serving until recovery. A directory without a manifest that has undecided creation temporary files is refused and those files are kept. Use an empty directory for a fresh store.
 
@@ -54,7 +56,7 @@ Restore keeps committed revisions and creates new table epochs with the backed-u
 
 ## Stable boundaries
 
-The [durability contract](DURABILITY_CONTRACT.md) applies throughout 2.x. The server supports one writer per data directory and single-table [follower APPLY](reference/FEED.md#apply). Distributed commits and shared multi-writer operation are outside the contract.
+The [durability contract](DURABILITY_CONTRACT.md) applies throughout 2.x. The server supports one writer per data directory, [WATCH REPLICATION](reference/FEED.md#watch-replication) and single-table [follower APPLY](reference/FEED.md#apply). Transactions can read several tables and write one. Distributed commits and shared multi-writer operation are outside the contract.
 
 Native platforms are Linux, macOS and Windows 10 or later. Native Windows TLS uses [MSYS2 UCRT64 and OpenSSL](WINDOWS_NATIVE.md). The filesystem and devices must support the required durability operations.
 
