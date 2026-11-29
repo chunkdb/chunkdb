@@ -107,13 +107,18 @@ bool TryParseConditionalIntent(
     return TryParseIntent(bytes, out_state, out_committed_wal_size);
 }
 
-ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path) {
+std::vector<std::uint8_t> ReadConditionalIntentBytes(const std::filesystem::path& path) {
     SharedFileInput input(path);
     std::vector<std::uint8_t> bytes(kRollbackIntentRecordSize);
     input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (input.gcount() != static_cast<std::streamsize>(bytes.size()) ||
         input.peek() != std::char_traits<char>::eof() || input.bad())
         throw std::runtime_error("invalid conditional rollback intent length: " + path.string());
+    return bytes;
+}
+
+ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path) {
+    const auto bytes = ReadConditionalIntentBytes(path);
     ConditionalIntentRecord record;
     if (!TryParseIntent(bytes, &record.state, &record.wal_boundary))
         throw std::runtime_error("invalid conditional rollback intent: " + path.string());
@@ -218,6 +223,7 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
         }
         pending.push_back({intent_path, coord, intent_state, committed_size});
     }
+    ValidateRollbackArchiveAliases(data_dir_, geometry_, rollback_cuts);
     if (validate_only) return;
     for (const auto& action : pending) {
         const auto& intent_path = action.path;
@@ -253,14 +259,17 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
                             "failed to remove rejected WAL while recovering " +
                             intent_path.string() + ": " + remove_ec.message());
                     }
+                    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_RECOVERY_AFTER_WAL_UNLINK_ONCE");
                     SyncDirectoryPath(wal_path.parent_path());
                 } else {
-                    std::error_code resize_ec;
-                    std::filesystem::resize_file(wal_path, committed_size, resize_ec);
-                    if (resize_ec) {
-                        throw std::runtime_error(
-                            "failed to truncate rejected WAL while recovering " +
-                            intent_path.string() + ": " + resize_ec.message());
+                    if (actual_size != committed_size) {
+                        std::error_code resize_ec;
+                        std::filesystem::resize_file(wal_path, committed_size, resize_ec);
+                        if (resize_ec) {
+                            throw std::runtime_error(
+                                "failed to truncate rejected WAL while recovering " +
+                                intent_path.string() + ": " + resize_ec.message());
+                        }
                     }
                     SyncFilePath(wal_path);
                 }
@@ -268,6 +277,10 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
                 throw std::runtime_error(
                     "WAL required by conditional rollback intent is missing: " +
                     intent_path.string());
+            } else {
+                // An earlier recovery may have removed the name without
+                // making that removal durable. Sync before clearing CKRB.
+                (void)SyncDirectoryPathIfPresent(wal_path.parent_path());
             }
         }
 
@@ -299,32 +312,25 @@ std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
             intent_path.string());
     }
     std::error_code exists_ec;
-    const bool existing = std::filesystem::exists(intent_path, exists_ec);
-    if (exists_ec) {
+    const auto status = std::filesystem::symlink_status(intent_path, exists_ec);
+    if (exists_ec && exists_ec != std::errc::no_such_file_or_directory) {
         throw std::runtime_error(
             "failed to inspect conditional intent " + intent_path.string() +
             ": " + exists_ec.message());
     }
-    if (existing) {
-        ConditionalIntentState existing_state = ConditionalIntentState::kRollback;
-        std::uint64_t existing_boundary = 0;
-        if (!TryParseIntent(
-                LoadFile(intent_path), &existing_state, &existing_boundary)) {
-            PoisonDurability(
-                "invalid pre-existing conditional intent " +
-                intent_path.string());
-            throw std::runtime_error(
-                "invalid pre-existing conditional intent: " +
-                intent_path.string());
-        }
-        (void)existing_boundary;
-        if (existing_state == ConditionalIntentState::kRollback) {
-            PoisonDurability(
-                "unresolved rollback intent appeared while the store was live: " +
-                intent_path.string());
-            throw std::runtime_error(
-                "unresolved rollback intent appeared while the store was live: " +
-                intent_path.string());
+    if (std::filesystem::exists(status)) {
+        try {
+            if (ReadConditionalIntent(intent_path).state == ConditionalIntentState::kRollback)
+                throw std::runtime_error(
+                    "unresolved rollback intent appeared while the store was live: " +
+                    intent_path.string());
+        } catch (const std::exception& error) {
+            PoisonDurability(std::string());
+            try { PoisonDurability(error.what()); }
+            catch (const std::bad_alloc&) {
+                // The store is already fail-closed if saving the diagnostic fails.
+            }
+            throw;
         }
         // A committed marker retained after a prior unlink failure is safe,
         // but it must be durably removed before publishing a new rollback

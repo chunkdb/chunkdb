@@ -457,6 +457,51 @@ void DuplicateSegments() {
     Reject([&] { (void)fixture.Reader(0U, 3U); });
 }
 
+void ArchivedAliasCannotCrossRollbackCut() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const ChunkCoord coord{0, 0};
+    const auto archive = fixture.Archive(coord, 2U, 3U);
+    const auto live = ChunkWalPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto first = fixture.Frame(2U, 8U), second = fixture.Frame(3U, 9U);
+    const auto wal = fixture.Wal(coord, {first, second});
+    Save(archive, wal);
+    std::filesystem::create_directories(live.parent_path());
+    std::filesystem::create_hard_link(archive, live);
+    const auto intent = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto cut = [&](std::uint64_t boundary) {
+        std::vector<std::uint8_t> bytes{'C', 'K', 'R', 'B'};
+        WriteLe64(bytes, boundary);
+        WriteLe32(bytes, Crc32(bytes));
+        Save(intent, bytes);
+    };
+    for (const auto boundary : {std::uint64_t{0U}, static_cast<std::uint64_t>(kWalHeaderSize + first.size())}) {
+        cut(boundary);
+        Reject([&] { (void)fixture.Reader(0U, 3U); }, "aliased archived WAL extends past its rollback cut");
+        // Admission also checks aliases outside the requested replay interval.
+        Reject([&] { (void)fixture.Reader(0U, 1U); }, "aliased archived WAL extends past its rollback cut");
+        assert(LoadFile(live) == wal && LoadFile(archive) == wal);
+    }
+    cut(wal.size());
+    auto reader = fixture.Reader(0U, 3U);
+    assert(reader.Next()->position.revision == 2U && reader.Next()->position.revision == 3U && !reader.Next());
+}
+
+void ArchiveNamesRequireCanonicalRevisions() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const ChunkCoord coord{0, 0};
+    const auto archive = fixture.Archive(coord, 2U, 2U);
+    const auto padded = archive.parent_path() / "C_0_0.02-02.wal";
+    const auto wal = fixture.Wal(coord, {fixture.Frame(2U, 8U)});
+    Save(padded, wal);
+    Reject([&] { (void)fixture.Reader(0U, 2U); }, "invalid feed archive WAL name");
+    std::filesystem::rename(padded, archive);
+    Save(archive.parent_path() / "notes.1-2.wal", {});
+    auto reader = fixture.Reader(0U, 2U);
+    assert(reader.Next()->position.revision == 2U && !reader.Next());
+}
+
 void ArchivesOpenOnlyWhenReached() {
     Fixture fixture;
     fixture.NeverWritten(); fixture.NeverWritten({1, 0}, 3U);
@@ -546,6 +591,8 @@ int main() {
     DamageAndEpoch();
     FailedTransactionCannotResumePartially();
     DuplicateSegments();
+    ArchivedAliasCannotCrossRollbackCut();
+    ArchiveNamesRequireCanonicalRevisions();
     ArchivesOpenOnlyWhenReached();
     CapturedLiveCursorIgnoresFutureSchemaImage();
     LiveBaseClassificationValidatesHeader();

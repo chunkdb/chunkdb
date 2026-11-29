@@ -589,7 +589,7 @@ A flush that would make more than 8 runs merges instead; flushes and merges drop
 Intents live under `.chunkdb.intents/`; their publication and removal are file/directory synced in every durability mode.
 A conditional intent is named from its canonical WAL path relative to the table, with `/` replaced by `__`, plus `.rollback`. For example, `L_0_0__C_0_0.wal.rollback` names the WAL at `L_0_0/C_0_0.wal`.
 Recovery, offline verification and feed archive scans require the table's coordinate dimensions, canonical signed decimal coordinates, and the large-chunk directory that owns those coordinates.
-Its exact 16-byte record is `CKRB` (rollback) or `CKRC` (committed), pre-command WAL byte length `u64`, then CRC32 over the first 12 bytes. Recovery and disk-scanning feed replay check the fixed size before interpreting the record.
+Its exact 16-byte record is `CKRB` (rollback) or `CKRC` (committed), pre-command WAL byte length `u64`, then CRC32 over the first 12 bytes. Recovery, conditional writes, read-only chunk snapshots, and disk-scanning feed replay use a bounded read and check that the record is exactly 16 bytes.
 A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and has `40 + (8 * dims + 8) * count` bytes:
 
 1. `CKTI`, format `u16` equal to 2, state `u8` (0 rollback, 1 committed), and table dimension count `u8`.
@@ -605,7 +605,9 @@ Recovery counts are independent of current statement limits, and streamed shape,
 Overlapping rollback decisions for one coordinate must agree on the committed cut. A nonzero cut must end at the end of the WAL header or a complete valid frame. Writer recovery checks cuts before mutation, and disk-scanning feed replay checks every cut before returning any revisions.
 It resolves conditional intents first, then transaction intents.
 
-Rollback truncates/removes each WAL to its recorded boundary; a missing or shorter nonzero prefix is damage.
+Rollback truncates or removes each WAL to its recorded boundary. A missing or shorter nonzero prefix is damage.
+For a zero cut, recovery syncs the WAL directory if it exists before clearing the intent, including when a previous attempt already unlinked the WAL.
+If the live WAL also has an archived name, recovery and disk-scanning feed replay refuse an archived extent past the rollback cut, including a zero cut.
 Committed intents preserve WAL effects, including WALs subsequently checkpointed away; removal and directory sync finish recovery idempotently.
 Failure repairing an uncommitted operation fences the affected store until recovery; post-commit cleanup does not turn a committed operation into a rejected one.
 
@@ -648,7 +650,8 @@ Owners are user names with the same rule; a slot without an owner records the us
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
 Checkpoint archives use `.chunkdb.feed/C_<cx>_<cy>.<first>.chk` for the hard-linked old base image, when one existed, and `C_<cx>_<cy>.<first>-<last>.wal` for a closed WAL range.
-Three-dimensional archive stems include the z coordinate.
+Three-dimensional archive stems include the z coordinate. The first and last revisions are nonzero decimal integers without leading zeroes, and the last is at least the first.
+Startup, replay, retention, and verification use the same WAL filename grammar. They ignore `.wal` entries without a `C_` prefix and refuse malformed names with that prefix.
 Each WAL range retains a checked `C_<coordinates>.<first>.base` descriptor with magic `CKFB`, format tag `2:u16`, dimensions `u8`, base kind `u8`, table epoch, active chunk coordinates, first revision, base revision, base time, base schema, image length, image SHA-256, and final CRC32.
 Its base kind is 0 never written, 1 image, or 2 retained empty; the base revision is strictly below the first segment revision.
 Image bases require matching complete image identity, byte length, and digest; nonimage bases have zero image fields.

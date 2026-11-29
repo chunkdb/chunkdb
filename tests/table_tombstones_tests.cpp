@@ -155,6 +155,35 @@ void CompactionFailureFencesUntilRecovery() {
         assert(lease->store().RetainedDeletionFloor() == (fail_at == 1U ? 0U : deleted));
     }
 }
+void CompactionCheckpointLogsOnlyAfterFencing() {
+    test::ScopedTempDir directory("chunkdb-table-tombstone-checkpoint-error");
+    TableCatalog catalog(Config(directory.path()));
+    const auto deleted = Populate(catalog);
+    constexpr std::string_view cause = "injected checkpoint failure before image replacement";
+    unsigned logs = 0U;
+    SetLogSinkForTests([&](const std::string& line) {
+        if (line.find(cause) == std::string::npos) return;
+        const auto fence = catalog.Fence("t");
+        assert(fence && fence->reason == "tombstone compaction failed during publication");
+        assert(FeatureActivationTestAccess::CanLockMetadataExclusively(catalog));
+        assert(line.find("tombstone compaction failed") != std::string::npos);
+        ++logs;
+    });
+#ifdef _WIN32
+    _putenv_s("CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", "1");
+#else
+    setenv("CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", "1", 1);
+#endif
+    bool refused = false;
+    try { (void)catalog.CompactTombstones("t", deleted + 1U); }
+    catch (const std::runtime_error& error) { refused = std::string_view(error.what()) == cause; }
+    ResetLogSinkForTests();
+    assert(refused && logs == 1U && !catalog.Find("t"));
+    catalog.RecoverTable("t");
+    auto lease = catalog.Require("t")->Acquire();
+    assert(lease && lease->store().GetBlockBits(2, 0) == "01000000");
+    assert(lease->store().RetainedDeletionFloor() == 0U);
+}
 void RepeatedCompactionRetainsCurrentState() {
     test::ScopedTempDir directory("chunkdb-repeated-tombstone-compaction");
     const auto config = Config(directory.path());
@@ -501,7 +530,11 @@ int main(int argc, char** argv) {
         CrashRequiredResurrection(argv[0]); CrashCollection(argv[0]); return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--required-replay") { RequiredResurrectionSurvivesCompaction(); return 0; }
-    if (argc == 1) { CompactionReopensAndReportsHistoryFloor(); CompactionFailureFencesUntilRecovery(); }
+    if (argc == 1) {
+        CompactionReopensAndReportsHistoryFloor();
+        CompactionFailureFencesUntilRecovery();
+        CompactionCheckpointLogsOnlyAfterFencing();
+    }
     ResumeAllocationFailureDoesNotEscapeCleanup();
     if (argc == 1) RequiredResurrectionSurvivesCompaction();
     if (argc == 1) RepeatedCompactionRetainsCurrentState();

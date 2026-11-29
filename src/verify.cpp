@@ -505,16 +505,25 @@ void VerifyFeedArtifacts(
         const auto extension = file.path().extension().string();
         const auto range = dot == std::string::npos ? std::string_view{} :
             std::string_view(name).substr(dot + 1U, name.size() - dot - 1U - extension.size());
-        const auto dash = range.find('-');
         const bool base = extension == ".chk";
         const bool descriptor = extension == ".base";
-        if (dot == std::string::npos ||
+        if (extension == ".wal") {
+            try {
+                const auto segment = chunkdb::ParseFeedArchiveWalName(name, geometry.dims());
+                if (!segment) {
+                    ReportInfo(counters, "foreign_entry", file.path(), "not an archived WAL");
+                    continue;
+                }
+                coord = segment->coord;
+                first = segment->first;
+                last = segment->last;
+            } catch (const std::runtime_error& error) {
+                Report(counters, true, "feed_archive_name_invalid", file.path(), error.what());
+                continue;
+            }
+        } else if ((!base && !descriptor) || dot == std::string::npos ||
             !chunkdb::ParseChunkFileStem(name.substr(0U, dot), geometry.dims(), &coord) ||
-            ((base || descriptor) ? !ParseNumber(range, &first) :
-                extension != ".wal" || dash == std::string_view::npos ||
-                !ParseNumber(range.substr(0U, dash), &first) ||
-                !ParseNumber(range.substr(dash + 1U), &last) || last < first) || first == 0U ||
-            range != ((base || descriptor) ? std::to_string(first) : std::to_string(first) + "-" + std::to_string(last))) {
+            !ParseNumber(range, &first) || first == 0U || range != std::to_string(first)) {
             Report(counters, true, "feed_archive_name_invalid", file.path(), "");
             continue;
         }

@@ -12,6 +12,15 @@ namespace chunkdb {
 inline constexpr std::string_view kFeedSlotsFileName = "chunkdb.slots";
 inline constexpr std::string_view kFeedArchiveDirName = ".chunkdb.feed";
 
+struct FeedArchiveWalName {
+    ChunkCoord coord;
+    std::uint64_t first = 0U;
+    std::uint64_t last = 0U;
+};
+// Foreign entries return no name. Malformed C_*.wal entries are damage.
+[[nodiscard]] std::optional<FeedArchiveWalName> ParseFeedArchiveWalName(
+    std::string_view name, std::uint8_t dims);
+
 struct FeedSlotRecord {
     std::string name;
     std::uint64_t written = 0;

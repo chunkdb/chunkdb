@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -11,10 +12,31 @@
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "store_manifest.hpp"
 #include "user_registry.hpp"
 
 namespace chunkdb {
+
+std::optional<FeedArchiveWalName> ParseFeedArchiveWalName(std::string_view name, std::uint8_t dims) {
+    if (!name.starts_with("C_") || !name.ends_with(".wal")) return std::nullopt;
+    const auto stem = name.substr(0U, name.size() - 4U);
+    const auto dot = stem.find('.');
+    const auto dash = dot == std::string_view::npos ? dot : stem.find('-', dot + 1U);
+    const auto revision = [](std::string_view digits, std::uint64_t& value) {
+        if (digits.empty() || digits.front() == '0') return false;
+        const auto end = digits.data() + digits.size();
+        const auto parsed = std::from_chars(digits.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    FeedArchiveWalName result;
+    if (dash == std::string_view::npos || !ParseChunkFileStem(stem.substr(0U, dot), dims, &result.coord) ||
+        !revision(stem.substr(dot + 1U, dash - dot - 1U), result.first) ||
+        !revision(stem.substr(dash + 1U), result.last) || result.last < result.first)
+        throw std::runtime_error("invalid feed archive WAL name: " + std::string(name));
+    return result;
+}
+
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'S', 'L'};
 constexpr std::size_t kFixedBytes = 4U + 2U + 2U + 16U + 8U + 4U + 4U;

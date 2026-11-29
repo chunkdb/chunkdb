@@ -158,6 +158,8 @@ APPLY $1
 
 ## Notes
 
+Slot catch-up requires canonical archived WAL names. The first and last revisions in an archived WAL filename are decimal with no leading zeroes. A malformed archived WAL name is a storage error.
+
 CREATE SLOT accepts AREA, COLUMNS, NO BEFORE, CHUNKS, and OWNER once each, in any order after ON.
 COLUMNS also accepts parentheses around its names.
 Under `--auth none`, CREATE SLOT without OWNER records no owner.

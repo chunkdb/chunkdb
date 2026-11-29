@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -43,6 +44,8 @@ struct ChunkIndexRecord;
 void ValidateRollbackWalBoundary(const std::filesystem::path& data_dir, const Geometry& geometry,
     const StoreId& table_id, FeatureFlags features, const ChunkCoord& coord, std::uint64_t boundary,
     const ChunkIndexRecord* retained = nullptr);
+void ValidateRollbackArchiveAliases(const std::filesystem::path& data_dir, const Geometry& geometry,
+    const std::map<ChunkCoord, std::uint64_t>& cuts);
 
 struct StartupRecoveryScan {
     std::uint64_t wal_files = 0;
@@ -258,6 +261,7 @@ struct ConditionalIntentRecord {
     ConditionalIntentState state = ConditionalIntentState::kRollback;
     std::uint64_t wal_boundary = 0U;
 };
+[[nodiscard]] std::vector<std::uint8_t> ReadConditionalIntentBytes(const std::filesystem::path& path);
 [[nodiscard]] ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path);
 [[nodiscard]] bool TryParseConditionalIntent(
     const std::vector<std::uint8_t>& bytes,

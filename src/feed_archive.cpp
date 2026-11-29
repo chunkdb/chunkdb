@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <charconv>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -136,33 +135,6 @@ class ReadFile {
     int file_ = -1;
 #endif
 };
-
-template <typename T>
-bool Number(std::string_view text, T* value) {
-    if (text.empty()) return false;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), *value);
-    return ec == std::errc{} && end == text.data() + text.size();
-}
-
-struct ArchiveName {
-    ChunkCoord coord;
-    std::uint64_t first = 0;
-    std::uint64_t last = 0;
-};
-
-std::optional<ArchiveName> ParseArchiveName(std::string_view name, std::uint8_t dims) {
-    if (!name.ends_with(".wal")) return std::nullopt;
-    name.remove_suffix(4U);
-    const auto dot = name.find('.');
-    if (dot == std::string_view::npos) return std::nullopt;
-    const auto dash = name.find('-', dot + 1U);
-    ArchiveName result;
-    if (dash == std::string_view::npos || !ParseChunkFileStem(name.substr(0U, dot), dims, &result.coord) ||
-        !Number(name.substr(dot + 1U, dash - dot - 1U), &result.first) ||
-        !Number(name.substr(dash + 1U), &result.last) || result.first == 0U || result.last < result.first)
-        throw std::runtime_error("invalid feed archive name " + std::string(name));
-    return result;
-}
 
 std::optional<std::int64_t> Absolute(std::int64_t chunk, std::uint32_t width, std::size_t local) {
     const auto factor = static_cast<std::uint64_t>(width);
@@ -340,10 +312,11 @@ struct FeedArchiveReader::Impl {
                 retained ? &*retained : nullptr);
         }
 
+        ValidateRollbackArchiveAliases(root, geometry, rollback_cuts);
         const auto archives = root / kFeedArchiveDirName;
         if (std::filesystem::exists(archives)) for (const auto& item : std::filesystem::directory_iterator(archives)) {
             if (!item.is_regular_file()) continue;
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (!name || name->last <= from.revision || name->first > through) continue;
             Cursor cursor;
             cursor.coord = name->coord;
@@ -405,7 +378,7 @@ struct FeedArchiveReader::Impl {
         const auto directory = root / kFeedArchiveDirName;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
             if (!item.is_regular_file()) continue;
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (!name || name->last <= position.revision || name->first > through) continue;
             Cursor cursor;
             cursor.coord = name->coord;
@@ -458,7 +431,7 @@ struct FeedArchiveReader::Impl {
         if (cursor.last != 0U && !cursor.movable) return cursor.path;
         const auto directory = root / kFeedArchiveDirName;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (name && name->coord == cursor.coord && name->first == cursor.first) return item.path();
         }
         return cursor.path;

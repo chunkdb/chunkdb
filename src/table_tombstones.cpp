@@ -101,7 +101,7 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
                     if (retained && retained->revision == chunk->version &&
                         !ChunkPopulated(store->geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) continue;
                 }
-                if (!store->CheckpointChunk(coord, chunk))
+                if (!store->CheckpointChunk(coord, chunk, nullptr, nullptr, ChunkStore::CheckpointFailureLog::kCaller))
                     throw std::runtime_error("tombstone compaction could not checkpoint current state");
             }
             if (!page.more) break;

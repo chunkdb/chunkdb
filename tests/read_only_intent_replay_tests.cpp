@@ -392,7 +392,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
             writer.SetBlockBits(0, 0, "10101");
         }
         WriteBytes(IntentPath(config), {'C', 'K', 'R'});
-        ExpectReadOnlyLoadFailure(config, "malformed conditional intent");
+        ExpectReadOnlyLoadFailure(config, "invalid conditional rollback intent length");
     }
 
     {
@@ -458,6 +458,38 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         WriteBytes(IntentPath(config), IntentBytes(false, boundary));
         AssertReadOnlyBitsWithoutMutation(config, "10101");
     }
+}
+
+void TestOversizedConditionalIntentFencesWriterAndRefusesReadOnly() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-oversized-conditional-intent");
+    const auto config = BaseConfig(dir.path());
+    std::filesystem::path path;
+    auto oversized = IntentBytes(true, 0U);
+    oversized.push_back(0U);
+    std::vector<std::uint8_t> original_wal;
+    {
+        chunkdb::ChunkStore writer(config);
+        writer.SetBlockBits(0, 0, "10101");
+        original_wal = ReadBytes(WalPath(config));
+        path = IntentPath(config);
+        WriteBytes(path, oversized);
+        bool refused = false;
+        try {
+            ApplyConditional(ConditionalKind::kCas, &writer, writer.GetChunkVersion(0, 0));
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).starts_with("invalid conditional rollback intent length");
+        }
+        assert(refused);
+        bool fenced = false;
+        try { writer.SetBlockBits(0, 0, "00001"); }
+        catch (const std::runtime_error& error) {
+            fenced = std::string_view(error.what()).find("store is fail-closed") != std::string_view::npos;
+        }
+        assert(fenced);
+        assert(writer.GetBlockBits(0, 0) == "10101");
+    }
+    ExpectReadOnlyLoadFailure(config, "invalid conditional rollback intent length");
+    assert(ReadBytes(path) == oversized && ReadBytes(WalPath(config)) == original_wal);
 }
 
 void TestReadOnlyAtConditionalPublicationPhases() {
@@ -1247,6 +1279,7 @@ int main() {
     TestRetainedCkrcIsCommittedAndNonMutating();
     TestFailedWalRepairStillRefusesReadOnlyAfterClose();
     TestInvalidIntentAndWalStatesFailClosed();
+    TestOversizedConditionalIntentFencesWriterAndRefusesReadOnly();
     TestReadOnlyAtConditionalPublicationPhases();
     TestReadOnlyDuringCheckpointAndGcReplacement();
     TestExactTwoTransactionAbaSchedule();

@@ -62,17 +62,9 @@ std::vector<Segment> Segments(const std::filesystem::path& root, std::uint8_t di
     if (!std::filesystem::exists(directory)) return {};
     std::vector<Segment> result;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        auto name = entry.path().filename().string();
-        if (!name.ends_with(".wal")) continue;
-        name.resize(name.size() - 4U);
-        const auto dot = name.find('.'), dash = name.find('-', dot);
-        ChunkCoord coord;
-        std::uint64_t first = 0U, last = 0U;
-        if (dot == std::string::npos || dash == std::string::npos ||
-            !ParseChunkFileStem(std::string_view(name).substr(0U, dot), dims, &coord) ||
-            !Number(std::string_view(name).substr(dot + 1U, dash - dot - 1U), &first) ||
-            !Number(std::string_view(name).substr(dash + 1U), &last)) continue;
-        if (first == 0U || last < first) throw std::runtime_error("invalid archived WAL range: " + name);
+        const auto name = ParseFeedArchiveWalName(entry.path().filename().string(), dims);
+        if (!name) continue;
+        const auto [coord, first, last] = *name;
         const auto base = directory / (ChunkFileStem(coord, dims) + "." + std::to_string(first) + ".chk");
         const auto descriptor = directory / ArchiveBaseFileName(coord, dims, first);
         auto bytes = std::filesystem::file_size(entry.path());

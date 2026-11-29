@@ -189,7 +189,8 @@ bool ChunkStore::CheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     bool* out_image_committed,
-    std::unique_lock<RegularChunkMutex>* release) {
+    std::unique_lock<RegularChunkMutex>* release,
+    CheckpointFailureLog failure_log) {
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
     }
@@ -524,16 +525,18 @@ bool ChunkStore::CheckpointChunk(
         // available; a failure publishing the even generation still leaves
         // the store odd and fail-closed.
         snapshot_write.Finish();
-        LogMessage(
-            LogLevel::kError,
-            LogComponent::kRecovery,
-            "checkpoint failed",
-            {
-                {"chunk_x", std::to_string(chunk_coord.x)},
-                {"chunk_y", std::to_string(chunk_coord.y)},
-                {"image_committed", image_committed ? "true" : "false"},
-                {"error", e.what()},
-            });
+        if (failure_log == CheckpointFailureLog::kCheckpoint) {
+            LogMessage(
+                LogLevel::kError,
+                LogComponent::kRecovery,
+                "checkpoint failed",
+                {
+                    {"chunk_x", std::to_string(chunk_coord.x)},
+                    {"chunk_y", std::to_string(chunk_coord.y)},
+                    {"image_committed", image_committed ? "true" : "false"},
+                    {"error", e.what()},
+                });
+        }
         throw;
     }
 }
