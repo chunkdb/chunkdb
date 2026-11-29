@@ -134,6 +134,7 @@ void ExpectAllOrNone(const std::filesystem::path& dir, DurabilityMode mode, bool
     {
         ChunkStore store(CrashConfig(dir, mode));
         assert(!HasTxnIntent(dir));
+        assert(store.CoordinateStats().present_blocks == (committed ? 3U : 2U));
         const auto a = ReadCounter(store, kA);
         const auto b = ReadCounter(store, kB);
         const auto c = ReadCounter(store, kC);
@@ -288,6 +289,7 @@ int RunCommit3DChild(const std::filesystem::path& dir, DurabilityMode mode, cons
 void ExpectAllOrNone3D(const std::filesystem::path& dir, DurabilityMode mode, bool committed) {
     ChunkStore store(Crash3DConfig(dir, mode));
     assert(!HasTxnIntent(dir));
+    assert(store.CoordinateStats().present_blocks == (committed ? 3U : 2U));
     if (committed) {
         assert(Counter3D(store, kA3) == 10U && Counter3D(store, kB3) == 20U && Counter3D(store, kC3) == 30U);
         assert(Tag(store, kA3) == 11U && Tag(store, kB3) == 21U && Tag(store, kC3) == 31U);
@@ -439,6 +441,7 @@ void TestUnconditionalWholeStateCrash(const std::string& executable) {
                 assert(reserved != 0U);
                 ChunkStore store(Crash3DConfig(dir.path(), mode));
                 assert(!HasRollbackIntent(dir.path()));
+                assert(store.CoordinateStats().present_blocks == (applied && target == "c" ? 3U : 2U));
                 const auto state = store.ReadChunkState(coord);
                 if (applied) {
                     assert(state.written && state.version == reserved);

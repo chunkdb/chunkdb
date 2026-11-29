@@ -64,8 +64,9 @@ It marks a sender-drained revision; slot progress also stays within the durable 
 
 A slot is a named consumer that retains changes until its saved acknowledgement advances.
 A restore or SWAP TABLES moves a slot away from its consumer's position, so its next watch without AFTER starts with resync until an acknowledgement passes it; a watch with AFTER follows the epoch and lineage rules above.
-Create it with fixed AREA, COLUMNS, NO BEFORE, or CHUNKS filters when a consumer needs a restricted stream.
+Create it with fixed AREA, COLUMNS, CHANNEL, NO BEFORE, or CHUNKS filters when a consumer needs a restricted stream.
 WATCH inherits these filters; changing them requires a different slot.
+`PARTITIONS n` splits a slot by chunk so that several consumers share it, each with its own partitions and positions; see [partitions](reference/FEED.md#partitions).
 Projection IDs survive renames, but dropping a projected column makes its slot lost with `reason=schema_filter`.
 Acknowledgements alone cannot make writes to another system atomic.
 Store your applied position together with your output, and ignore repeated positions after a crash.
@@ -93,11 +94,11 @@ An ordinary watch resyncs instead of queuing a change larger than its share.
 A slot becomes lost when its retained history exceeds its limit.
 Reducing a table's limits can also trigger resync or mark existing slots lost.
 
-## Slots watched with AREA
+## Slots watched with AREA or CHANNEL
 
 ACK accepts at most the last change, chunks or progress revision delivered to your application.
-A slot watch with AREA filters mutations, while progress can advance its ACK through completed writes outside its areas.
-Writes outside its areas still add to the slot's retained history until acknowledged, which can exceed `slot_max_bytes` and mark the slot lost.
+A slot with AREA or CHANNEL can skip mutations. Progress can advance its ACK through completed commits that the watch skipped.
+Skipped commits still add to the slot's retained history until acknowledged, which can exceed `slot_max_bytes` and mark the slot lost.
 Consume and acknowledge progress as well as mutations, or raise `slot_max_bytes` to cover the writes between acknowledgements.
 SHOW SLOTS reports each slot's retained bytes.
 
@@ -121,8 +122,8 @@ Omitting this option disables the mutation deadline.
 CHUNKS delivers exact post-commit whole-chunk forms, including unchanged blocks; a null form denotes deletion.
 COLUMNS projects each form in its declared column order, matching GET CHUNK with the same projection.
 Queued forms retain their commit's values even when later writes change the chunk.
-A CHUNKS watch that lags merges its next pushes, so each chunk arrives with its newest form; see [Feed statements](reference/FEED.md#notes).
-An ordinary resume over earlier row-only history requires resync; a slot can use its retained archive prefix.
+A lagging ordinary CHUNKS watch or CHUNKS watch of an unpartitioned slot merges its next pushes, so each chunk arrives with its newest form. A partitioned slot sends each change in order. See [Feed statements](reference/FEED.md#notes).
+An ordinary CHUNKS resume requires resync if a commit that matches its channel filter lacks complete chunk forms. A watch without CHANNEL checks every commit for complete forms. A slot can use its retained archive prefix.
 
 `WATCH table SLOT 'consumer' TAKEOVER` replaces the slot's watching connection.
 The server persists its last accepted ACK and closes it before attaching the replacement.

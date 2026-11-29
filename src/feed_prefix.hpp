@@ -70,6 +70,7 @@ class FeedWalPrefixIndex {
     void Clear() noexcept;
     [[nodiscard]] std::vector<FeedWalPrefix> Capture(std::uint64_t through) const;
   private:
+    friend struct FeedSlotTestAccess;
     mutable std::mutex mutex_;
     std::map<ChunkCoord, std::shared_ptr<Entry>> entries_;
 };

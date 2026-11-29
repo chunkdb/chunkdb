@@ -32,8 +32,9 @@ The current backup supports the commit paths that write at most one table. Activ
 The store owns the feed's stable per-thread Producer registry even without subscriptions.
 Before reserving a version, a write stores its lower bound on its own aligned producer; the bound remains through postcommit durability work and is cleared at scope completion.
 Clock loads, bound publication and version reservation use the watermark's sequentially consistent Dekker pairing.
-For a single table, backup samples S = next revision minus one, then reads the clock and producer bounds until every in-flight bound <=S clears.
-Waiting may poll/yield; writers take no completion mutex and perform no completion notification or syscall.
+For a single table, backup samples S = next revision minus one, then checks the clock and producer bounds for writes in flight through S. A multi-table backup samples its revisions after the leases drain.
+The backup sleeps on the registry's completion condition variable until the cut completes or CANCEL or shutdown requests stop.
+A writer clearing its bound checks the waiter count. If it sees a waiter, it takes the completion mutex and notifies the waiters.
 Feed End clears its capture buffers and detaches its registry reference; ended subscriptions cannot later clear another feed's buffers.
 The store keeps producer nodes alive through feed recreation and until its own close.
 
