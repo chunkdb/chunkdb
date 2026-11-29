@@ -35,7 +35,6 @@
 #include <climits>
 
 #include "server_socket.hpp"
-#include "server_io.hpp"
 #include "server_tls.hpp"
 #include "server_feed.hpp"
 #include "server_idle.hpp"

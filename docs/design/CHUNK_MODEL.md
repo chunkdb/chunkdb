@@ -74,7 +74,7 @@ An unlisted cell can then hold a populated snapshot state only when a later writ
 The writer publishes membership and then the kept state under its exclusive chunk lock, and eviction cannot remove a chunk a writer holds, so the reader takes the shared lock of a cached chunk before it checks the history.
 A cell with no populated state at the snapshot is skipped without reading its files; the transaction's own writes are checked first, and every covered cell stays in its conflict set.
 A scan at a READ ONLY snapshot first waits for the completed revision to cover the snapshot; it lists the coordinates populated now or written after the snapshot and reads each at the snapshot.
-Ordinary writes update membership only on population transitions, with no index I/O for updates to an already populated chunk.
+Ordinary writes update membership only on population transitions and adjust the table's present-block total only when it changes. A transaction publishes the net changes to the populated-chunk and present-block totals together after publishing its member identities. A checkpoint with a changed saved count syncs its image and atomically replaces the chunk's count file. Count publication leaves the retained inventory and its read-only cache identity intact.
 A new coordinate reserves its in-memory map node before the write can commit, and ordinary writes publish no persistent live hint before their commit decision.
 Each stable coordinate node carries atomic producing identity and population state; writes to an existing node publish those fields and raise their run's revision bound before completing their producer bound without taking the ordered-map mutex.
 The index groups consecutive coordinates into runs of up to 64, each with an upper bound of its revisions; a write raises its run's bound after storing its revision, with one compare-and-swap and no lock.
@@ -199,8 +199,8 @@ Different epochs, positions below retained history, unissued future positions an
 
 ## Durable slot filters
 
-The checked `CKSL` record uses format tag 4, a table dimensionality byte of 2 or 3 at offset 6, and a flags byte at offset 7 whose only defined bit preserves the filtered-record capability.
-Each slot may also carry an owner, selected by slot flag `0x40`.
+The checked `CKSL` record uses format tag 4, a table dimensionality byte of 2 or 3 at offset 6, and header flags at offset 7. Header flag `0x1` enables the filtered record format. Header flag `0x2` requires `0x1` and adds a one-byte area count (1 through 64) to each slot with areas. Without `0x2`, an area filter stores one area. Header flag `0x4` adds the partition count and, for multiple partitions, their positions and flags after the owner field.
+Slot flag `0x40` records an owner. Slot flag `0x80` marks a slot that needs resync after restore, SWAP TABLES or quarantine. A partitioned slot sets it whenever any partition needs resync. A lost slot cannot carry `0x80`.
 The epoch, durable watermark, slot count, per-slot flags and projection IDs retain their checked meanings, and an AREA stores signed little-endian first coordinates followed by last coordinates for every active axis.
 Every AREA must match the record dimensionality, have ordered endpoints on all active axes, and have zero inactive coordinates; decoding with a known table dimensionality refuses a mismatch before returning records.
 The complete CRC, slot and byte limits are checked before publication, truncated or malformed records are refused without mutation, and earlier record tags require explicit recreation rather than a dimensionality fallback.

@@ -1,6 +1,6 @@
 #pragma once
 #include "chunkdb/server.hpp"
-#include "server_io.hpp"
+#include "request_framing.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 #include "statement_control.hpp"
@@ -47,6 +47,8 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::unique_ptr<server_detail::ParameterFrameDecoder> frames;
     std::vector<std::optional<std::string>> parameters;
     std::size_t response_offset = 0U;
+    std::size_t response_replies = 1U; // Logical replies in the current output buffer.
+    bool worker_admission_refusal = false; // Check its deadline when the I/O owner takes it back.
     int response_write_size = 0;
     std::unique_ptr<ReplyContinuation> reply_continuation;
     std::shared_ptr<server_detail::ConnectionByteBudget::Credit> line_credit, payload_credit;
@@ -82,8 +84,9 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     // a change that only the poll loop acts on, such as a rights change.
     void WakePoll() noexcept;
     bool Add(std::shared_ptr<ServerConnection> connection);
-    bool RegisterSlot(std::shared_ptr<SlotWatch> state);
+    std::unique_ptr<SlotWatchReservation> ReserveSlot();
   private:
+    class ReservedSlot;
     friend struct FeedDeliveryTestAccess;
     friend struct AckDeadlineIoTestAccess;
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
@@ -101,10 +104,13 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
         bool right_lost = false;
         std::size_t share = 0U, buffer_bytes = 0U;
         std::chrono::steady_clock::time_point next_progress{};
-        // Queued frames charged to the slot excess pool, and when this queue
-        // last made write progress while holding them.
+        // The deadline covers every member frame and manual excess-pool frames.
         std::size_t excess_frames = 0U;
-        std::chrono::steady_clock::time_point excess_progress{};
+        std::optional<std::chrono::steady_clock::time_point> write_progress{};
+        [[nodiscard]] bool IsMember() const {
+            const auto& slot = connection->session.slot_watch;
+            return slot && !slot->member_generation().empty();
+        }
         // An ordinary CHUNKS watch with unsent output merges its next pushes
         // here; `held` is a push read after them that waits for their frame.
         FeedChunksMerge merge;
@@ -124,8 +130,9 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     void ReleaseOutput(Watch& watch, const std::shared_ptr<SlotWatch>& slot);
     // Request cleanup without blocking I/O; ready only after the slot claim is released.
     bool ReadyToEnd(Watch& watch);
-    // Marks a watch dead when its excess-pool output made no write progress for the client I/O timeout;
-    // never while a closing watch waits for the worker.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> WriteDeadline(const Watch& watch) const;
+    // Marks a watch dead when deadline-covered output made no write progress for the client I/O timeout;
+    // never while cleanup or rebalance prevents the socket from writing.
     bool ExpireStalledWrite(Watch& watch, std::chrono::steady_clock::time_point now);
     void Reject(Watch& watch, std::string message);
     // Whether the user still has READ on the watched table: one atomic load
@@ -144,6 +151,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     std::atomic<std::size_t> slot_count_{0};
     std::atomic<bool> catchup_signaled_{false};
     std::vector<std::shared_ptr<SlotWatch>> slots_;
+    std::size_t reserved_slots_ = 0U; // Covered by the same allocation as slots_.
     std::thread catchup_thread_;
 };
 }

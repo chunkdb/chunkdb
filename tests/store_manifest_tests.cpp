@@ -197,7 +197,8 @@ void TestNewStoreRecordsGeometryAndId() {
     for (const auto& feature : chunkdb::kFeatureRegistry)
         if ((manifest.features.incompat & feature.incompat) != 0U) enabled.push_back(feature.name);
     assert(enabled == (std::vector<std::string_view>{
-        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups", "messages"}));
+        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups",
+        "messages", "slot_partitions", "write_tags"}));
     // Every option is recorded, as the store was opened with it.
     const auto config = Config(data_dir, geometry);
     assert(manifest.options == chunkdb::EncodeTableOptions(chunkdb::TableOptions{
@@ -929,6 +930,7 @@ void TestVerifyStandaloneOwner(const std::string& verify) {
     std::string output;
     assert(Run(verify, args, log, &output) == 0);
     assert(Contains(output, "commit_groups") && Contains(output, " errors=0"));
+    assert(Contains(output, "messages,slot_partitions,write_tags]"));
 
     const auto index_path = data_dir / "chunkdb.index";
     auto index = ReadBytes(index_path);
@@ -1139,14 +1141,19 @@ void TestNamedFeatureRegistry() {
         assert((bits & feature.incompat) == 0U);
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
-            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision));
+            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
+            feature.incompat != chunkdb::kFeatureWalArchive));
     }
     assert(!chunkdb::FindFeature("unknown"));
+    const auto* archive = chunkdb::FindFeature("wal_archive");
+    assert(archive && archive->incompat == chunkdb::kFeatureWalArchive);
     assert(bits == chunkdb::kKnownFeatures.incompat);
+    assert((chunkdb::kKnownFeatures.incompat & chunkdb::kFeatureWalArchive) != 0U);
+    assert(chunkdb::kDefaultFeatures.incompat == (bits & ~chunkdb::kFeatureWalArchive));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
     assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);
-    assert(table.incompat == 621U);
+    assert(table.incompat == 1901U);
     assert(table.ro_compat == 0U && table.compat == 0U);
     assert(chunkdb::UnknownFeatures(future).incompat == (1U << 30U));
 }

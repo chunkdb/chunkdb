@@ -50,6 +50,7 @@ A function is `COUNT(*)`, `SUM(column)`, `MIN(column)`, `MAX(column)` or `AVG(co
 - `COUNT(*)`: the present blocks.
 - `SUM`, `MIN`, `MAX`, `AVG`: a block column of an integer (`uN`, `iN`) or float (`f32`, `f64`) type.
 - Each function appears at most once.
+- WHERE and BY CHUNK may appear in either order, once each.
 - `WHERE`: a [condition](../CQL.md#conditions); only present blocks for which it is true count, and a block where it is false or NULL is skipped.
 - `BY CHUNK`: one result row per chunk instead of one result for all chunks.
 
@@ -63,7 +64,7 @@ A function is `COUNT(*)`, `SUM(column)`, `MIN(column)`, `MAX(column)` or `AVG(co
 - Integer MIN and MAX: the value, a big number for a u64 value above the signed int64 range.
 - Integer AVG: a double, the exact sum and the count, each rounded to f64, divided in f64.
 - Float SUM and AVG: a double, adding the values as f64 in coordinate order of the chunks and block index order within a chunk; a NaN, or infinities of both signs, give NaN.
-- Float MIN and MAX: a value of the column's type; NaN orders above every other value, as in PostgreSQL.
+- Float MIN and MAX use the RESP double type, with f32 values printed at f32 precision. NaN orders above every other value.
 
 ## Errors
 
@@ -71,7 +72,7 @@ A function is `COUNT(*)`, `SUM(column)`, `MIN(column)`, `MAX(column)` or `AVG(co
 | --- | --- | --- |
 | NO_TABLE | The table is absent or inaccessible. | Create it or request access. |
 | PERMISSION_DENIED | You lack READ. | Request access. |
-| SYNTAX | The statement repeats a function or WHERE, has `COUNT(column)`, or its condition does not parse or exceeds its limits. | Check the syntax and the [condition rules](../CQL.md#conditions). |
+| SYNTAX | The statement repeats a function, WHERE or BY CHUNK, has `COUNT(column)`, or its condition does not parse or exceeds its limits. | Check the syntax and the [condition rules](../CQL.md#conditions). |
 | INVALID_ARGUMENT | A column is unknown, or holds no integer or float values. | Check DESCRIBE. |
 | INVALID_ARGUMENT | WHERE names an unknown column, mixes types, has a parameter with no column to take its type from or of the wrong size, or divides an integer by zero. | Check DESCRIBE and the condition. |
 | INVALID_ARGUMENT | The coordinates differ from the table's dims, or the selector covers more chunks than the limit. | Aggregate smaller areas and combine their results. |

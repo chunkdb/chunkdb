@@ -56,9 +56,9 @@ DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [
 ## Returns
 
 - GET: one `column = value` line per column, or `NULL` when the block is absent.
-- SET and DELETE: the containing chunk's version after the statement.
+- SET and DELETE return the containing chunk's version after the statement. An unchanged write can return the existing version. Deleting from a never-written chunk returns zero if there is no PUBLISH.
 - SET and DELETE with RETURNING: `applied`, `version` and `rows`, described below.
-- Transaction writes: `(applies at COMMIT)` in the CLI shell.
+- Transaction writes without RETURNING encode null. The CLI shell prints `(applies at COMMIT)`.
 
 WITH VERSION returns `[chunk_version, row_or_null]`; WITH SCHEMA returns `[schema_version, row_or_null]`.
 Combining them returns `[chunk_version, schema_version, row_or_null]` in either clause order.
@@ -71,7 +71,7 @@ Never-written chunks and chunks forgotten by [tombstone compaction](CHUNKS.md#to
 The schema version is present even when the row is absent.
 
 With RETURNING, `applied` is false when IF VERSION or the IF condition refuses the write, which then changes nothing and returns no rows.
-`version` is the chunk's version after the write, or its current version when refused, null for a never-written chunk; inside a transaction it is that of the transaction's view, null for a chunk the transaction wrote.
+`version` is the chunk's version after the write, or its current version when refused. A refusal on a never-written chunk returns null. An applied no-op deletion from a never-written chunk returns zero. Inside a transaction it is the version in the transaction's view, null for a chunk the transaction wrote.
 Each row is `[x, y, values...]`, with `z` after `y` in a three-dimensional table.
 An OLD row exists only for a block present before the write; a NEW row holds the values a GET BLOCK reads after the write, including the defaults of a new block.
 A NEW row holds a [DEFAULT COMMIT_TIME](TABLES.md#commit-time) column as the write stamps it; inside a transaction, where that time is known only at COMMIT, RETURNING NEW of such a column is refused with INVALID_ARGUMENT.
@@ -88,6 +88,8 @@ Other refusals, such as an unknown column or a value out of range, are errors as
 | VERSION_MISMATCH | Without RETURNING: another write changed the chunk. | Read it again and recompute your update. |
 | CONDITION_FAILED | Without RETURNING: the IF condition is false or unknown; `current` is the chunk's version. | Read the block again and decide again. |
 | OUT_OF_RANGE | A computed value does not fit its column, such as `coins - 3` below zero in a u16 column. | Change the expression or add a condition. |
+| OUT_OF_RANGE | A GET BLOCK reply exceeds 67108864 encoded bytes. | Request fewer COLUMNS. |
+| INVALID_ARGUMENT reason=follower | The destination is a follower. | Write on the primary. |
 | OUT_OF_RANGE reason=returning_limit | The RETURNING rows exceed a bound; nothing changed. | Return fewer columns. |
 | INVALID_ARGUMENT reason=feature_disabled | PUBLISH on a table without the `messages` feature. | Run `ENABLE FEATURE 'messages'`, see [Tables](TABLES.md#feature-activation). |
 | INVALID_ARGUMENT | A second PUBLISH in one transaction, or a NULL message. | Publish one message per transaction. |
@@ -97,8 +99,7 @@ Other refusals, such as an unknown column or a value out of range, are errors as
 
 ## Notes
 
-A new block uses each omitted column's default, then NULL if allowed, then zero or empty.
-A REQUIRED column without a default must be supplied.
+SET BLOCK must supply every REQUIRED block column when creating a block, even if it has a default. Other omitted columns take their default, then NULL if allowed, then zero or empty.
 A REQUIRED chunk column without a default must be initialized by a complete chunk form or `SET CHUNK ... META` before the first block write.
 Absent blocks differ from present blocks whose values are zero or NULL.
 A rejected value changes nothing.
@@ -108,7 +109,7 @@ A follower reports the primary's producing revision.
 SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 Compare revisions only within the same table epoch, obtained from DESCRIBE.
 IF VERSION still compares for equality; another chunk's write does not change this chunk's version.
-An absent chunk supplies no token, and zero does not mean create-if-absent.
+GET BLOCK WITH VERSION returns null when no chunk version is retained. Use `IF NOT EXISTS` to test block absence.
 
 A condition and computed values read the block with the write, so no other write comes between; see [Expressions in writes](EXPRESSIONS.md#in-writes).
 RETURNING reads the block the same way, so it needs WRITE, which includes READ.
@@ -130,6 +131,6 @@ SET BLOCK 4 2 IN orders status = 2 PUBLISH 'orders.paid' $1
 ## Limits
 
 Value bounds follow the table's column types and `var_max_chunk_bytes`.
-RETURNING returns at most `max_returning_rows` (65536) rows in a reply of at most `max_response_bytes`, both reported by HELLO; over either bound the write is refused with `OUT_OF_RANGE reason=returning_limit` and changes nothing.
-A message has at most `max_message_bytes` (16384) bytes, reported by HELLO.
+RETURNING produces at most one row for a block write. HELLO reports `limits.max_returning_rows` (65536) and `max_response_bytes`. A row that exceeds either reply bound causes `OUT_OF_RANGE reason=returning_limit` and leaves the write unapplied.
+A message has at most `limits.max_message_bytes` (16384) bytes, reported by HELLO. The same syntax and limits apply to SET CHUNK.
 See [Transactions](../TRANSACTIONS.md#limits) for transaction bounds and [Protocol](../PROTOCOL.md#parameters) for parameter bounds.

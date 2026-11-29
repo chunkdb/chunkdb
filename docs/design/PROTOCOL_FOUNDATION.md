@@ -37,7 +37,7 @@ It adds the following fields; the SCRAM intermediate exchange remains unchanged,
 | `options` | Map of actually applied option names to effective values. |
 | `not_applied` | Map of ignored requested names to `{reason}`; unknown names use `reason=unknown_option`. |
 | `idle_timeout_ms` | Effective configured idle timeout; current default 60000. |
-| `limits` | Map containing all seven limits below. |
+| `limits` | Map containing all eight limits below. |
 
 Known options are `client_name` (text, at most 8192 bytes or `--max-line-bytes` when smaller), `statement_timeout_ms` (nonnegative milliseconds; zero disables), and `default_tag` (bytes, maximum 256).
 Names are case-insensitive and normalized to lowercase; duplicate names are `INVALID_ARGUMENT reason=duplicate_option`.
@@ -45,7 +45,8 @@ Invalid known values are `INVALID_ARGUMENT reason=option_value option=<name>`, n
 Unknown options are lexically parsed, accepted and reported as not applied; they never increment authentication-failure counters.
 Parameters in WITH follow the same framing rules as all other parameters, independently of SCRAM's authentication parameter.
 Before authentication HELLO carries at most 12 parameters, enough for `$1` of USER, every known option and eight unknown ones; more receive `PROTOCOL` and close without their frames being read.
-Unset options use server defaults. An explicit TAG on a standalone write or BEGIN overrides `default_tag`, including an empty tag. Inside a transaction, a statement tag must match the tag chosen by BEGIN.
+Unset session options use server defaults where applicable.
+An explicit TAG on a standalone write or BEGIN overrides `default_tag`, including an empty tag. Inside a transaction, a statement tag must match the tag chosen by BEGIN.
 
 | Limit key | Value and ownership |
 | --- | --- |
@@ -56,11 +57,9 @@ Unset options use server defaults. An explicit TAG on a standalone write or BEGI
 | `max_watches` | Effective server configuration; current default 64. |
 | `max_returning_rows` | 65536, the most rows one RETURNING answers (E4). |
 | `max_expression_nodes` | 256, the ceiling from E1 for the expressions of SET BLOCK and DELETE BLOCK and the WHERE of AGGREGATE and SCAN CHUNKS. |
+| `max_message_bytes` | 16384 bytes per published message. |
 
-Unavailable capabilities do not become supported merely because their numeric ceilings appear in HELLO.
-The initial capability names are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, and `lineage`.
-`statement_timeout`, `write_tags`, `returning`, `expressions`, `watch_catalog`, and `feed_coalescing` appear only when their actual implementation is available.
-Task 51 stores negotiated session options in a session structure that task 54 can move off the worker stack.
+HELLO advertises the names listed in the [protocol reference](../PROTOCOL.md#transport-and-greeting). The expression grammar and CHUNKS coalescing are implemented and have no `expressions` or `feed_coalescing` capability names.
 The connection model reports the effective statement timeout in `options`. A supplied default tag appears in `options` if `write_tags` is enabled in the directory at HELLO. Before activation it appears in `not_applied` with `reason=feature_disabled`.
 The current write path stores tags in [WAL frame metadata](../STORAGE_FORMAT.md#frames-and-records).
 
@@ -160,7 +159,10 @@ A naked map would be indistinguishable from an ordinary reply, so it is not the 
 | `progress` | `[progress,epoch,revision]`. |
 | `resync` | `[resync,epoch,revision,parent_epoch,fork_revision]`. |
 | `chunks` | `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`. |
-| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn]`. |
+| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn,whole]`. |
+| `replication` | `[replication,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn,txn_tables]`. |
+| `collect` | `[collect,epoch,revision,chunks]`. |
+| `compact` | `[compact,epoch,revision,before]`. |
 
 `columns` and `chunk_columns` use the existing column-description maps; unknown map keys and type names follow A1.
 Block entries are `[x,y,before,after]` in 2D or `[x,y,z,before,after]` in 3D.
@@ -184,34 +186,40 @@ ACK remains monotonic, in the watch epoch and no greater than the last eligible 
 
 A `chunks` push carries mutations exactly like `change`, so a fully written `chunks` frame delivered to the application is ACK-eligible and starts (or keeps) the deadline of the oldest unacknowledged mutation; progress stays ACK-eligible but never starts or extends the timeout; schema, resync and unknown pushes move nothing.
 
-CREATE SLOT persists normalized AREA, COLUMNS, NO BEFORE and CHUNKS filters with its ACK position.
+CREATE SLOT persists normalized AREA, COLUMNS, CHANNEL, NO BEFORE and CHUNKS filters with its ACK position.
 WATCH omitting filters inherits them; explicitly supplied filters must match exactly after canonicalization, or return INVALID_ARGUMENT reason=slot_filters.
 Column projections persist stable column ids in declared order; equivalent area bounds normalize identically, independent of spelling.
+Channel filters persist distinct names in lexical order.
 A dropped projected column makes the slot lost with reason=schema_filter; it never silently broadens or changes the projection.
 Changing filters requires creating a different slot; IF NOT EXISTS must compare filters rather than silently accept incompatible existing state.
-Task 51 implements these fixed filters, including a CHUNKS event for each relevant committed chunk; task 56 adds lagging-consumer coalescing; watches and slots take several areas.
+Task 51 implements these fixed filters, including CHUNKS forms for relevant committed chunks. Task 56 adds lagging-consumer coalescing for ordinary watches and unpartitioned slots. Watches and slots take several areas.
 The chunk push prefix is selected by dims and does not depend on the form format.
 
-CREATE SLOT accepts each AREA, COLUMNS, NO BEFORE, CHUNKS and OWNER suffix once, in any order after `ON table`.
+CREATE SLOT accepts an AREA list, COLUMNS, CHANNEL, NO BEFORE, CHUNKS, OWNER and PARTITIONS, each once in any order after `ON table`.
 OWNER names the user the slot belongs to, by default the user running CREATE SLOT; IF NOT EXISTS with OWNER also requires an existing slot to have that owner, or returns INVALID_ARGUMENT reason=slot_filters.
+PARTITIONS fixes the count at creation. A WATCH SLOT can hold a subset, and ACK advances each partition it holds. See [Slot partitions](SLOT_PARTITIONS.md).
 SHOW SLOTS retains `table`, `name`, `epoch`, `acked`, `retained_bytes` and `lost`, adding the following keys.
 
 | Key | Shape |
 | --- | --- |
-| `filters` | Map `{area,columns,column_ids,no_before,chunks}`. |
-| `filters.area` | Null for no area; otherwise `[lower_axis_0,…,lower_axis_d-1,upper_axis_0,…,upper_axis_d-1]`, with signed coordinates and inclusive bounds. |
+| `filters` | Map `{area,areas,column_ids,columns,no_before,chunks,channels}`. |
+| `filters.area` | The sole area, or null for none or several. |
+| `filters.areas` | Null for the whole table. Otherwise, the list of areas, each with signed lower and upper coordinates and inclusive bounds. |
 | `filters.columns` | Null for all columns; otherwise `[bulk_name_or_null,…]`, aligned with `column_ids`. |
 | `filters.column_ids` | Null for all columns; otherwise `[unsigned_column_id,…]`, containing persisted stable IDs in projection order. |
 | `filters.no_before` | Boolean; false by default. |
 | `filters.chunks` | Boolean; false by default. |
+| `filters.channels` | Sorted array of distinct channel names, or null with no channel filter. |
 | `lost_reason` | Null for a live slot; `retention_limit` or `schema_filter` for a persisted loss. |
 | `owner` | Bulk user name, shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner. |
+| `partitions` | Array after `owner` containing one `{partition, acked, attached, peer, last_ack_ms}` map per partition. The slot's top-level `acked` is the lowest partition position. Each holder's peer address and ACK age come from live state. |
 
 Area arrays contain `2*d` values: `[x0,y0,x1,y1]` in 2D and `[x0,y0,z0,x1,y1,z1]` in 3D, and clients do not hard-code four entries.
 A rename changes only the display name; a dropped ID retains its position with a null display name.
 Persisted IDs determine WATCH and IF NOT EXISTS identity, rather than names that can change.
-Checked slot records use format 4, with the table dimensionality and a filter-format header flag owned by incompatibility bit 8.
+Checked slot records use format 4, with table dimensionality and header flags for the filter format, counted areas and partitions. The partition format is owned by incompatibility bit `0x100`. See [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
 Their flags store loss, AREA, COLUMNS, NO BEFORE, CHUNKS, schema-filter loss and an owner; projection IDs retain declared order.
+Header flag `0x8` adds the channel list to each slot, as specified in [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
 The filter-format flag never clears after filtering metadata was recorded.
 The owner needs no feature bit; earlier development formats 1 to 3 are refused.
 Schema replacement and startup compare every live projection ID before serving, persisting schema-filter loss for a missing ID.
@@ -228,15 +236,16 @@ All accepted TCP connections, including TLS, set keepalive with `--tcp-keepalive
 Platform rounding and probe counts are documented; this OS probe interval is not a promise of an exact consumer-death detection time.
 
 TAKEOVER serializes with old-claim ACK validation, revokes that claim, stops its reader/pump, and closes its connection with best-effort KILLED reason=slot_takeover.
+It first checks and reserves every requested partition. The reservation blocks competing claims until the replacement attaches or the request fails.
 It publishes only the last actually received and validated ACK, including a pending durable publication, before attaching the new owner.
 It never automatically ACKs merely sent/delivered changes, chunks or progress; unacknowledged revisions remain replayable.
 The replacement starts at the persisted ACK; crash before persistence can replay events, never lose acknowledged durable progress.
-A claim generation fences late old ACKs; no two valid claims can send or update the same slot concurrently.
+A claim generation fences late old ACKs. Valid claims can send and acknowledge concurrently when they hold disjoint partitions.
 Lock ordering never waits for socket drainage or worker shutdown while holding table/catalog locks.
 Concurrent ownership handoffs return SLOT_BUSY reason=takeover_pending rather than create a second owner.
-An ordinary attach needs READ; a slot another user owns, or one without a recorded owner attached by ADMIN on `*`, additionally needs ADMIN on `*` for as long as the watch lasts.
+An ordinary attach needs READ. Watching a slot another user owns additionally needs ADMIN on `*` for as long as the watch lasts.
 Takeover of the same user's connection needs READ, and another user's connection additionally needs ADMIN on `*`, matching G2.
-A slot without a recorded owner takes the user of its first granted attach that ADMIN on `*` does not allow, saved before the watch starts.
+A slot without a recorded owner takes the user of its first authenticated attachment, saved before the watch starts. The slot record lock serializes owner binding and authorization against the recorded owner.
 
 ## Lineage and restoration (A9)
 
@@ -317,7 +326,7 @@ Rollback to a build lacking an enabled incompatibility feature requires an expli
 - Framing: lexical occurrence count alone determines consumption; bounded drains return one reply and never consume a pipelined request as payload.
 - Positions: published frontier never crosses an active producer, and a slot's sent/ACK frontier never crosses unsent relevant changes or durable progress.
 - Reads: schema, values and version agree on one read boundary; no allocation revision is presented as a committed version.
-- Ownership: one live claim per slot; stale claim ACKs are fenced, timeout ignores progress, and takeover cannot lose an already persisted ACK.
+- Ownership: one live claim per slot partition. Stale claim ACKs are fenced, timeout ignores progress, and takeover preserves already persisted ACKs.
 - Formats: new bits are declared before dependent bytes are visible, feature activation recovers wholly, and backup lineage describes its actual cut.
 - Extension: unknown kinds/keys/trailing fields survive in all three decoders without consuming replies or corrupting known typed columns.
 
@@ -328,7 +337,7 @@ Format/crash tests cover activation before/after each durable decision/publicati
 Verifier tests reject feature ownership contradictions and damaged records without mutating data.
 The implementation gate includes full ctest, MinGW, ASan, TSan, crash and stress jobs plus Go vet/race tests, JS build/tests, CLI tests and independent per-repository reviews.
 
-Linux measurements run only through `~/chunkdb-bench/measure.sh`, under coordinator-reserved windows, with both profiles, paired intervals and that window's noise floor.
+Record the hardware, Linux version and benchmark command for measurements of both profiles.
 Separate budgets measure unused sessions/watches, lexical framing, plain reads versus WITH clauses, ordered-frontier bookkeeping, expanded feed encoding/progress, filters and slot ownership.
 Any per-commit metadata cost is measured separately rather than hidden in an aggregate; feature-off paths keep their existing encoding/locking/worker paths.
-Pass criterion: no relaxed scenario has paired median below −5% with its 95% interval entirely below −5%; absolute results and window provenance accompany each feature.
+Pass criterion: no relaxed scenario has paired median below −5% with its 95% interval entirely below −5%.

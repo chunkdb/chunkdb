@@ -3,7 +3,7 @@
 Each table keeps its revision clock in `tables/<name>/chunkdb.version` and `tables/<name>/.chunkdb.initialized`.
 The server refuses to open a table whose clock is missing, malformed or the wrong size, or whose marker is invalid, so it never gives out a revision twice; the error names `chunkdb_admin rebuild-version-clock`.
 The server accepts both files missing on a table that holds no data, and rewrites a lost marker beside a valid clock at startup.
-A clock the server cannot read because of its permissions or a disk error is not rebuilt; fix the file's access first.
+Fix any permission, disk, or directory traversal error before rebuilding. The rebuild needs a readable clock if one exists and a readable table inventory to determine the highest stored revision.
 Restore a consistent [backup](BACKUP.md) when you have one; rebuild the clock when no backup holds the lost files.
 
 ## Docker

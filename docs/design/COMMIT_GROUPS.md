@@ -116,10 +116,8 @@ Later access to a table uses that original cut rather than taking a new snapshot
 Tables created after the cut cannot silently join that transaction.
 Only touched table identities are required to remain valid at commit.
 
-Snapshot registration briefly drains existing table mutation admission in stable table order and then captures the vector under the directory publication gate.
-This admission pause keeps the same store owner and leaves feed senders attached; it does not use the DDL path that stops or replaces a store.
-It registers history before producers resume, so a completed cut never relies on a discarded before-state.
-Metadata admission excludes concurrent multi-table lease acquisition while that ordered drain runs.
+Session capture registers candidate snapshots and verifies a common completed boundary without draining ordinary table admission. It records an unavailable entry when a table cannot certify that cut.
+Active group publication will also require a directory gate to keep a vector from straddling publication of its member revisions.
 No directory publication gate is held while waiting for table leases to drain.
 Ordinary single-table writes use their existing table admission and do not acquire the directory gate.
 Snapshot registration cost is measured separately from the unused single-write path.

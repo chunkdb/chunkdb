@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
@@ -16,6 +17,7 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
+#include "../src/checkpoint.hpp"
 
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -350,8 +352,7 @@ void SetFailpoint(const char* name) {
 #endif
 }
 
-// Runs `write`; true when it threw a capacity timeout, which no test here
-// expects.
+// Runs `write` and reports whether it threw the capacity timeout.
 template <typename Write>
 bool TimedOutOnCapacity(Write&& write) {
     try {
@@ -704,56 +705,42 @@ void TestWalOpenHandleCapTimesOutUnderContention() {
     config.checkpoint_update_interval = 10'000;
     config.checkpoint_wal_bytes = 10'000'000;
 
-#ifdef _WIN32
-    _putenv_s("CHUNKDB_FAILPOINT_WAL_APPEND_HOLD_MS_ONCE", "1500");
-#else
-    setenv("CHUNKDB_FAILPOINT_WAL_APPEND_HOLD_MS_ONCE", "1500", 1);
-#endif
-
     {
         chunkdb::ChunkStore store(config);
-        std::atomic<bool> first_done{false};
-        std::atomic<bool> second_done{false};
-        std::atomic<bool> timed_out{false};
-        std::string second_error;
-
-        std::thread first([&]() {
-            store.SetBlockBits(0, 0, MakeBits(1));
-            first_done.store(true);
+        const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool synced = false, release = false;
+        struct ResetObserver {
+            ~ResetObserver() { chunkdb::SetFileSyncObserverForTests({}); }
+        } reset;
+        chunkdb::SetFileSyncObserverForTests([&](const std::filesystem::path& path) {
+            if (path != wal) return;
+            std::unique_lock lock(mutex);
+            synced = true;
+            changed.notify_all();
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return release; }));
         });
-
-        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (store.OpenWalStreamCountForTests() == 0 &&
-               std::chrono::steady_clock::now() < wait_deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto first = std::async(std::launch::async, [&] { store.SetBlockBits(0, 0, MakeBits(1)); });
+        {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return synced; }));
         }
         assert(store.OpenWalStreamCountForTests() == 1);
-
-        std::thread second([&]() {
-            try {
-                store.SetBlockBits(
-                    static_cast<std::int64_t>(config.geometry.chunk_width_blocks),
-                    0,
-                    MakeBits(2));
-            } catch (const std::runtime_error& e) {
-                second_error = e.what();
-                if (second_error.find("timed out waiting for WAL stream capacity") != std::string::npos) {
-                    timed_out.store(true);
-                }
-            }
-            second_done.store(true);
+        const auto second_x = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+        auto second = std::async(std::launch::async, [&] {
+            return TimedOutOnCapacity([&] { store.SetBlockBits(second_x, 0, MakeBits(2)); });
         });
-
-        second.join();
-        first.join();
-
-        assert(first_done.load());
-        assert(second_done.load());
-        assert(timed_out.load());
+        assert(second.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        {
+            std::lock_guard lock(mutex);
+            release = true;
+            changed.notify_all();
+        }
+        first.get();
+        assert(second.get());
         assert(store.GetBlockBits(0, 0) == MakeBits(1));
-        assert(store.GetBlockBits(
-                   static_cast<std::int64_t>(config.geometry.chunk_width_blocks),
-                   0) == MakeBits(0));
+        assert(store.GetBlockBits(second_x, 0) == MakeBits(0));
     }
 
     RemoveAllWithRetry(data_dir);

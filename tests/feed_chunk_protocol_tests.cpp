@@ -155,12 +155,13 @@ void CheckedHistoricalProjection() {
 void RetainedMetadataBudget() {
     FeedEntry entry;
     if constexpr (sizeof(void*) == 8U) {
-        // The pre-tag entry had three aligned slots for kind, dims and the
-        // chunk-form boolean. Its untagged ring charge must stay the same.
+        // The pre-tag entry has three aligned slots for kind, dims and
+        // the chunk-form boolean. Its untagged ring charge must stay the same.
         const auto previous_bytes = 5U * sizeof(void*) + 2U * sizeof(std::uint64_t) +
             sizeof(entry.position) + sizeof(entry.user) + sizeof(entry.blocks) +
             sizeof(entry.chunk_forms) + sizeof(entry.columns) + sizeof(entry.protocol_frame) +
-            sizeof(entry.chunk_columns) + sizeof(entry.chunk_changes) + sizeof(entry.messages);
+            sizeof(entry.chunk_columns) + sizeof(entry.chunk_changes) + sizeof(entry.messages) +
+            sizeof(entry.message_chunk);
         assert(FeedEntryRetainedBytes(entry) == previous_bytes);
     }
     const auto untagged = FeedEntryRetainedBytes(entry);

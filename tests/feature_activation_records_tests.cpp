@@ -142,7 +142,7 @@ void RuntimeActivation() {
     test::ScopedTempDir fresh("chunkdb-feature-baseline"); config.data_dir = fresh.path();
     {
         TableCatalog catalog(config);
-        assert(DescribeFeatures(ReadDataDirManifest(fresh.path())->features) == DescribeFeatures(kKnownFeatures));
+        assert(DescribeFeatures(ReadDataDirManifest(fresh.path())->features) == DescribeFeatures(kDefaultFeatures));
         auto table = catalog.Create("world", {1U, 1U, 2U, 2U, 8U}, config.default_options);
         assert(DescribeFeatures(table->Acquire()->store().features()) == DescribeFeatures(kTableBaselineFeatures));
     }

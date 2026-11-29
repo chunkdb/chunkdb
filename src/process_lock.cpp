@@ -402,20 +402,23 @@ std::intptr_t ProcessLock::NativeRootForArtifacts() const noexcept {
     return root_directory_ ? root_directory_->native : -1;
 }
 
-ProcessLock::ProcessLock(const std::filesystem::path& data_dir) : ProcessLock(data_dir, false) {}
+ProcessLock::ProcessLock(const std::filesystem::path& data_dir) : ProcessLock(data_dir, Mode::kExclusive) {}
 
-ProcessLock::ProcessLock(const std::filesystem::path& data_dir, PinRootForArtifacts) : ProcessLock(data_dir, true) {}
+ProcessLock::ProcessLock(const std::filesystem::path& data_dir, PinRootForArtifacts) : ProcessLock(data_dir) {}
 
-ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
+ProcessLock::ProcessLock(const std::filesystem::path& data_dir, Mode mode)
     : data_dir_(std::filesystem::weakly_canonical(data_dir)) {
+    const bool exclusive = mode == Mode::kExclusive;
     lock_dir_ = data_dir_ / std::string(kProcessLockDirName);
     lock_file_path_ = lock_dir_ / "writer.lock";
-    meta_path_ = lock_dir_ / "writer.meta";
-    host_ = CurrentHostName();
+    const auto metadata = lock_dir_ / "writer.meta";
+    if (exclusive) {
+        meta_path_ = metadata;
+        host_ = CurrentHostName();
+    }
 
     // A link at the root itself is followed once: the pin is the directory
     // it reaches, and owner artifacts are reached only relative to the pin.
-    (void)pin_root;
     root_directory_ = std::make_unique<RootDirectoryOwner>(data_dir);
     EnsureProcessLockDirectory(lock_dir_);
 
@@ -424,17 +427,17 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
     HANDLE handle = CreateFileW(
         lock_file_path_.c_str(),
         GENERIC_READ | GENERIC_WRITE,
-        0,
+        exclusive ? 0U : FILE_SHARE_READ | FILE_SHARE_WRITE,
         security.attributes(),
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        // The file is opened without sharing, so a held lock shows up as a
-        // sharing violation; anything else is a failure to open the file.
+        // An exclusive open conflicts with every writer's open, while
+        // shared writers permit each other's read/write handles.
         if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
-            ThrowActiveWriter(data_dir_, lock_file_path_, meta_path_);
+            ThrowActiveWriter(data_dir_, lock_file_path_, metadata);
         }
         LogMessage(
             LogLevel::kError,
@@ -461,7 +464,7 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
     int lock_error = 0;
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_PROCESS_LOCK_FLOCK_FAIL_ONCE")) {
         lock_error = ENOLCK;
-    } else if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    } else if (::flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
         lock_error = errno;
     }
     if (lock_error != 0) {
@@ -469,7 +472,7 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
         // Only a held lock means another writer; any other error is a
         // failure to take the lock and is reported as it is.
         if (lock_error == EWOULDBLOCK || lock_error == EAGAIN) {
-            ThrowActiveWriter(data_dir_, lock_file_path_, meta_path_);
+            ThrowActiveWriter(data_dir_, lock_file_path_, metadata);
         }
         const std::error_code ec(lock_error, std::generic_category());
         LogMessage(
@@ -483,6 +486,8 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
 
     lock_fd_ = fd;
 #endif
+
+    if (!exclusive) return;
 
     // The OS lock is held from here on; a failure below must not leave it
     // (or the heartbeat thread) behind, since no destructor runs.
