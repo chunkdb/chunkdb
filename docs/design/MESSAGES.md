@@ -35,7 +35,7 @@ When a write uses relaxed WAL batching, its message waits in the same batch as i
 Transaction COMMIT makes its message and data durable before acknowledging success in every durability mode.
 Chunk recovery validates the TLV and ignores it for state.
 An ordinary watch decodes it from the frame the write captured.
-A slot replays it from live and archived WALs, so a slot consumer receives every message of the history it retains, across restarts.
+A slot replays messages from live and archived WALs, subject to the watch's filters, across restarts.
 A checkpoint without slots drops the WAL and with it the message history, as it drops the history of row changes; backups contain no catch-up history.
 
 ## Feed
@@ -46,6 +46,7 @@ A lagging CHUNKS watch never merges a push that carries a message with other pus
 Other pushes keep their element count, so clients that read the elements they know keep working.
 AREA drops a change that keeps no data in its areas, with its message: a message belongs to its commit's data.
 COLUMNS, NO BEFORE and CHUNKS shape the data and never drop a change that carries a message, so a watch without AREA receives a published change even when it has no blocks.
+On a partitioned slot, each watch that keeps data from a commit receives its message. Without AREA, the watch holding the chunk of the WAL frame that carries the message can also receive it when it keeps no data. Live delivery and archive replay use the same rule.
 HELLO lists the `messages` feature.
 
 ## Cost

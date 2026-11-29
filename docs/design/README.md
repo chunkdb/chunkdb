@@ -10,7 +10,6 @@
 - [Secondary indexes](INDEXES.md): the internal index component and proposed table and query integration.
 - [Messages](MESSAGES.md): application messages in a commit, their WAL TLV and change feed representation.
 - [Replication apply](REPLICATION_APPLY.md): follower tables and single-table APPLY, with proposals for group and catalog apply.
-- [Replication feed](REPLICATION_FEED.md): proposed sender for follower updates.
 - [Revisions and frames](FORMAT_V2_DESIGN.md): persistent equality tokens and atomic mutations.
 - [Request I/O](REQUEST_IO.md): polling, reads, dispatch and replies on the request path, and how changes to them are measured.
 - [Table restore](RESTORE_TABLE.md): online RESTORE TABLE, SWAP TABLES, RENAME TO and feed resync.
@@ -18,6 +17,8 @@
 - [Tables](TABLES_DESIGN.md): catalog leases and directory publication.
 - [Transactions](TRANSACTIONS_DESIGN.md): snapshot history and durable decisions.
 - [Users](USERS_DESIGN.md): SCRAM, rights and metadata recovery.
-- [WAL archive](WAL_ARCHIVE.md): proposed continuous archiving and point-in-time restore.
+- [WAL archive](WAL_ARCHIVE.md): continuous archiving, retention, recovery to a seal and backup scope, with proposed restore by time or revision.
+- [Slot partitions](SLOT_PARTITIONS.md): partitioned slots, per-partition positions and consumer groups.
+- [Replication feed](REPLICATION_FEED.md): proposed sender for follower updates.
 
 - [Persistence design](PERSISTENCE.md) records checkpoint, rollback, publication, and platform sync details.

@@ -12,6 +12,7 @@ MIGRATE 'migration_demo_table' CREATE TABLE migration_demo (kind u8) CHUNK 2 x 2
 MIGRATE 'migration_demo_table' CREATE TABLE migration_demo (kind u8) CHUNK 2 x 2
 MIGRATE 'migration_demo_label' ALTER TABLE migration_demo ADD COLUMN label text(16) NULL
 MIGRATE 'migration_demo_levels' ALTER TABLE migration_demo ADD COLUMN level u8 NULL; ALTER TABLE migration_demo ADD COLUMN rank u8 NULL
+MIGRATE 'migration_demo_levels' ALTER TABLE migration_demo ADD COLUMN level u8 NULL; ALTER TABLE migration_demo ADD COLUMN rank u8 NULL
 SHOW MIGRATIONS
 ```
 
@@ -20,9 +21,28 @@ applied
 skipped
 applied
 applied
-1) name = migration_demo_table, applied_ms = <time-ms>, user = admin, statement = CREATE TABLE migration_demo (kind u8) CHUNK 2 x 2
-2) name = migration_demo_label, applied_ms = <time-ms>, user = admin, statement = ALTER TABLE migration_demo ADD COLUMN label text(16) NULL
-3) name = migration_demo_levels, applied_ms = <time-ms>, user = admin, statement = ALTER TABLE migration_demo ADD COLUMN level u8 NULL; ALTER TABLE migration_demo ADD COLUMN rank u8 NULL
+skipped
+1)
+  name = migration_demo_table
+  applied_ms = <time-ms>
+  user = admin
+  statement = CREATE TABLE migration_demo (kind u8) CHUNK 2 x 2
+  outcome = applied
+  steps = [CREATE TABLE migration_demo (kind u8) CHUNK 2 x 2]
+2)
+  name = migration_demo_label
+  applied_ms = <time-ms>
+  user = admin
+  statement = ALTER TABLE migration_demo ADD COLUMN label text(16) NULL
+  outcome = applied
+  steps = [ALTER TABLE migration_demo ADD COLUMN label text(16) NULL]
+3)
+  name = migration_demo_levels
+  applied_ms = <time-ms>
+  user = admin
+  statement = ALTER TABLE migration_demo ADD COLUMN level u8 NULL; ALTER TABLE migration_demo ADD COLUMN rank u8 NULL
+  outcome = applied
+  steps = [ALTER TABLE migration_demo ADD COLUMN level u8 NULL, ALTER TABLE migration_demo ADD COLUMN rank u8 NULL]
 ```
 
 SHOW MIGRATIONS also lists the other recorded migrations within your rights.
@@ -37,15 +57,15 @@ SHOW MIGRATIONS
 ## Arguments
 
 - `name`: quoted `[a-z_][a-z0-9_]*`, from 1 through 63 bytes.
-- `statement` can be CREATE TABLE, ALTER TABLE, DROP TABLE, GRANT, REVOKE, CREATE SLOT or DROP SLOT. The inner syntax excludes parameters and ALTER TABLE ... RENAME TO. Follower creation uses standalone CREATE TABLE.
+- `statement` can be CREATE TABLE, ALTER TABLE, DROP TABLE, GRANT, REVOKE, CREATE SLOT or DROP SLOT. The inner syntax excludes parameters and ALTER TABLE ... RENAME TO. Follower creation uses standalone CREATE TABLE. Use standalone CREATE SLOT for a PARTITIONS clause.
 - Several statements separated by `;`, at most 64, are the steps of one migration on one table or grant target; see [Steps](#steps).
 - Conditional IF NOT EXISTS and IF EXISTS forms are supported inside a migration.
 
 ## Returns
 
-- New name: `applied`, including when the inner statement does nothing.
-- Same name and statement: `skipped`.
-- SHOW MIGRATIONS returns records in application order, with `name`, `applied_ms`, `user`, and `statement` in each map. `applied_ms` is Unix milliseconds. Under SCRAM, `user` is null without MANAGES USERS. An unauthenticated migration records an empty user name.
+- A new name returns `applied`, including when all steps do nothing.
+- The same name and statement text return `skipped` and leave the original record intact.
+- SHOW MIGRATIONS lists completed units within your rights in application order. Each map contains `name`, `applied_ms`, `user`, `statement`, `outcome` (`applied`), and `steps` (the ordered step text, including for a single step), in that order. `applied_ms` is Unix milliseconds. Under SCRAM, `user` is null without MANAGES USERS. A migration applied under `--auth none` records an empty user name.
 
 ## Errors
 
@@ -60,12 +80,13 @@ SHOW MIGRATIONS
 | OUT_OF_RANGE | The ledger exceeds 16384 records or 16777216 bytes. | Stop adding new migration names. |
 | OUTCOME_UNKNOWN stage=migration_completion | Publishing or completing the migration decision failed, so the outcome is unknown. | Restart the writer to recover, then retry the same name and text. |
 | INTERNAL | The inner statement names a fenced table. | Run [RECOVER TABLE](TABLES.md#notes), then retry the same name and text. |
+| INTERNAL | SHOW MIGRATIONS requires migration recovery. | Restart the writer. |
 
 ## Notes
 
 Migration names are shared by all tables and users; give each application's names a distinct prefix.
 A record is within your rights when you have ADMIN on the table its statement names, or MANAGES USERS for GRANT and REVOKE.
-A record whose statement this server cannot parse is within your rights only with ADMIN on `*`.
+A record whose statement this server cannot parse has `steps` set to null and is within your rights only with ADMIN on `*`.
 Records name tables by name: after a table is dropped and created again, its earlier records belong to whoever administers the new table.
 Rights are checked before an existing name returns skipped or conflict.
 A name recorded outside your rights returns PERMISSION_DENIED whatever statement you submit, without its statement.
@@ -89,7 +110,8 @@ The steps of a migration apply in order as one unit, with one record for the who
 A failure before the decision is published leaves every step unapplied and records nothing.
 If a published decision survives a failure or crash, restarting the writer finishes the unit and records it.
 Each step sees the table as the steps before it left it, so a later step can name a column an earlier step added, and IF NOT EXISTS and IF EXISTS test that state.
-SHOW MIGRATIONS lists the migration once, with every step in its statement; each step needs its own rights, and a record is within your rights only when every step is.
+Each step needs its own rights. SHOW MIGRATIONS includes the whole record only when every step is within your rights.
+`statement` keeps the full text used to compare retries. Each entry in `steps` omits spaces and tabs around that step and preserves the original text inside it, including any quoted semicolon.
 When a migration includes a table or slot change, every step names the same table; DROP TABLE runs as a migration of its own.
 A migration of only GRANT and REVOKE steps uses the same grant target in every step, either a table name, a prefix followed by `*`, or `*`.
 CREATE TABLE can be only the first step; with IF NOT EXISTS and an existing table, the other steps change that table.

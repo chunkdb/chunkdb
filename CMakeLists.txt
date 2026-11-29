@@ -93,6 +93,7 @@ add_library(chunkdb_core STATIC
     src/change_feed.cpp
     src/catalog_feed.cpp
     src/catalog_revision.cpp
+    src/feed_slot_partitions.cpp
     src/feed_slot_records.cpp
     src/feed_slots.cpp
     src/slot_watch.cpp
@@ -112,6 +113,8 @@ add_library(chunkdb_core STATIC
     src/user_registry.cpp
     src/user_admission.cpp
     src/verify.cpp
+    src/chunk_check.cpp
+    src/quarantine_record.cpp
     src/durability_io.cpp
     src/file_permissions.cpp
     src/audit_log.cpp
@@ -180,6 +183,7 @@ add_library(chunkdb_core STATIC
     src/zrle.cpp
     src/secondary_index.cpp
     src/table_disk_guard.cpp
+    src/wal_archive.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -408,6 +412,25 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_restore_table_crash_test PRIVATE chunkdb_tools)
     add_test(NAME restore_table_crash COMMAND chunkdb_restore_table_crash_test)
     set_tests_properties(restore_table_crash PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_restore_table_area_test tests/restore_table_area_tests.cpp)
+    target_link_libraries(chunkdb_restore_table_area_test PRIVATE chunkdb_tools)
+    target_include_directories(chunkdb_restore_table_area_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_dependencies(chunkdb_restore_table_area_test chunkdb_restore)
+    add_test(NAME restore_table_area COMMAND chunkdb_restore_table_area_test $<TARGET_FILE:chunkdb_restore>)
+    set_tests_properties(restore_table_area PROPERTIES TIMEOUT 180 LABELS "crash")
+
+    add_executable(chunkdb_check_table_test tests/check_table_tests.cpp)
+    target_link_libraries(chunkdb_check_table_test PRIVATE chunkdb_tools)
+    target_include_directories(chunkdb_check_table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME check_table COMMAND chunkdb_check_table_test)
+    set_tests_properties(check_table PROPERTIES TIMEOUT 120 LABELS "smoke")
+
+    add_executable(chunkdb_backup_skip_damaged_test tests/backup_skip_damaged_tests.cpp)
+    target_link_libraries(chunkdb_backup_skip_damaged_test PRIVATE chunkdb_tools)
+    target_include_directories(chunkdb_backup_skip_damaged_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME backup_skip_damaged COMMAND chunkdb_backup_skip_damaged_test)
+    set_tests_properties(backup_skip_damaged PROPERTIES TIMEOUT 120 LABELS "smoke")
 
     add_executable(chunkdb_geometry_bit_test tests/geometry_bit_tests.cpp)
     target_link_libraries(chunkdb_geometry_bit_test PRIVATE chunkdb_core)
@@ -670,6 +693,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_dependencies(chunkdb_admin_rebuild_version_clock_test chunkdb_admin)
     add_test(NAME admin_rebuild_version_clock COMMAND chunkdb_admin_rebuild_version_clock_test $<TARGET_FILE:chunkdb_admin>)
 
+    add_executable(chunkdb_admin_quarantine_test tests/admin_quarantine_tests.cpp)
+    target_link_libraries(chunkdb_admin_quarantine_test PRIVATE chunkdb_tools)
+    target_include_directories(chunkdb_admin_quarantine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_dependencies(chunkdb_admin_quarantine_test chunkdb_admin)
+    add_test(NAME admin_quarantine COMMAND chunkdb_admin_quarantine_test $<TARGET_FILE:chunkdb_admin>)
+    set_tests_properties(admin_quarantine PROPERTIES TIMEOUT 120 LABELS "crash")
+
     add_executable(chunkdb_user_admission_test tests/user_admission_tests.cpp)
     target_link_libraries(chunkdb_user_admission_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_user_admission_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -695,7 +725,8 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     add_test(NAME migrations_crash COMMAND chunkdb_migrations_crash_test)
-    set_tests_properties(migrations_crash PROPERTIES TIMEOUT 600)
+    add_test(NAME migrations_unit_boundaries_crash COMMAND chunkdb_migrations_crash_test --unit-boundaries)
+    set_tests_properties(migrations_crash migrations_unit_boundaries_crash PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_catalog_revision_crash_test tests/catalog_revision_crash_tests.cpp)
     target_link_libraries(chunkdb_catalog_revision_crash_test PRIVATE chunkdb_core)
@@ -1202,6 +1233,18 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feed_slots_crash COMMAND chunkdb_feed_slots_crash_test)
     set_tests_properties(feed_slots_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_wal_archive_test tests/wal_archive_tests.cpp)
+    target_link_libraries(chunkdb_wal_archive_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_wal_archive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME wal_archive COMMAND chunkdb_wal_archive_test)
+    set_tests_properties(wal_archive PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_wal_archive_crash_test tests/wal_archive_crash_tests.cpp)
+    target_link_libraries(chunkdb_wal_archive_crash_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_wal_archive_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME wal_archive_crash COMMAND chunkdb_wal_archive_crash_test)
+    set_tests_properties(wal_archive_crash PROPERTIES TIMEOUT 300 LABELS "crash")
+
     add_executable(chunkdb_feed_slots_durability_test tests/feed_slots_durability_tests.cpp)
     target_link_libraries(chunkdb_feed_slots_durability_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_feed_slots_durability_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1409,6 +1452,10 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_secondary_index_test
         chunkdb_expiry_test
         chunkdb_byte_budgets_test
+        chunkdb_check_table_test
+        chunkdb_restore_table_area_test
+        chunkdb_admin_quarantine_test
+        chunkdb_backup_skip_damaged_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test)
@@ -1416,6 +1463,7 @@ if(CHUNKDB_BUILD_TESTS)
     if(NOT WIN32)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_exporter_test)
     endif()
+    list(APPEND CHUNKDB_TEST_TARGETS chunkdb_wal_archive_test chunkdb_wal_archive_crash_test)
     if(MSVC)
         set(CHUNKDB_TEST_UNDEBUG_OPTION /UNDEBUG)
     else()
@@ -1587,6 +1635,7 @@ if(CHUNKDB_BUILD_TESTS)
         backup_crash
         restore_crash
         migrations_crash
+        migrations_unit_boundaries_crash
         feed_slots_crash
         durability_crash_hardening
         snapshot_generation_linger
@@ -1605,10 +1654,12 @@ if(CHUNKDB_BUILD_TESTS)
     if(NOT WIN32)
         list(APPEND CHUNKDB_CRASH_TESTS expiry_crash)
     endif()
+    list(APPEND CHUNKDB_CRASH_TESTS wal_archive_crash)
 
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_SMOKE_TESTS server_tls_error_queue)
     endif()
+    list(APPEND CHUNKDB_SMOKE_TESTS wal_archive)
     set_tests_properties(${CHUNKDB_SMOKE_TESTS} PROPERTIES LABELS "smoke")
     set_tests_properties(${CHUNKDB_STRESS_TESTS} PROPERTIES LABELS "stress")
     set_tests_properties(${CHUNKDB_CRASH_TESTS} PROPERTIES LABELS "crash")
