@@ -662,4 +662,9 @@ class CommandEngine {
         const std::function<void(std::size_t)>* reserve_reply = nullptr);
 };
 
+#ifdef CHUNKDB_FAILPOINTS
+// Override auth's monotonic clock on this thread until reset with nullptr.
+void SetAuthClockForTests(const std::chrono::steady_clock::time_point* now) noexcept;
+#endif
+
 }  // namespace chunkdb

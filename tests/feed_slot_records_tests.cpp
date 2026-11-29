@@ -243,8 +243,13 @@ void AdmissionBounds() {
     for (std::size_t at = 32U; at < 36U; ++at) bytes[at] = 0xffU;
     Checksum(bytes);
     Reject([&] { (void)ParseFeedSlotRecords(bytes, epoch); });
+    bytes = SerializeFeedSlotRecords(records);
     bytes.resize(1024U * 1024U + 1U, 0U);
-    Reject([&] { (void)ParseFeedSlotRecords(bytes, epoch); });
+    Checksum(bytes);
+    std::string size_error;
+    try { (void)ParseFeedSlotRecords(bytes, epoch); }
+    catch (const std::runtime_error& error) { size_error = error.what(); }
+    assert(size_error == "invalid chunkdb.slots: size");
     for (std::size_t i = 0U; i < 1024U; ++i) {
         FeedSlotRecord slot{"slot_" + std::to_string(i), 0U, false};
         slot.filters.column_ids.emplace();

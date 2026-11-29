@@ -82,6 +82,7 @@ KILL CONNECTION id
 | INTERNAL | RELOAD TLS cannot load the certificate and key. | Fix the files. The previous certificate stays in use. |
 | INTERNAL | Required persistence or copying fails, a backed-up chunk is damaged, a restore source is incomplete, damaged or changed, or the server stops a restore before publication. | Check the error and [Durability](../DURABILITY_CONTRACT.md). For a damaged chunk, see [Repair damaged chunks](../BACKUP.md#repair-damaged-chunks). |
 | OUTCOME_UNKNOWN stage=publication_guard_reinstatement | BACKUP TO could not confirm the destination's publication state. | Inspect and verify the destination before retrying. |
+| INVALID_ARGUMENT | RESTORE TABLE names a missing backup. | Check the backup name relative to `--backup-dir`. |
 
 ## Notes
 

@@ -100,6 +100,7 @@ A writer start without archiving ends the chain.
 ## Failures
 
 An interrupted BACKUP STREAM without its complete trailer is unusable for restore. A stalled buffer can end the stream at its write deadline even after the terminal frame was admitted. A complete input is validated before offline restore publishes its guarded destination.
+An online RESTORE TABLE whose backup path is missing at source resolution returns INVALID_ARGUMENT before it stages or publishes a table.
 
 An ordinary rejected mutation changes nothing, except when its error explicitly reports an unknown write outcome.
 An unknown outcome means the durable decision could not be confirmed.

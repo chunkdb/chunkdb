@@ -212,24 +212,40 @@ void WriteLe32(std::vector<std::uint8_t>* out, std::uint32_t v) {
     out->push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
 }
 
-std::size_t CountTmpArtifactsForTarget(const std::filesystem::path& target_path) {
+std::vector<std::filesystem::path> TmpArtifactsForTarget(const std::filesystem::path& target_path) {
     const auto parent = target_path.parent_path();
     if (!std::filesystem::exists(parent)) {
-        return 0;
+        return {};
     }
 
     const std::string prefix = target_path.filename().string() + ".tmp.";
-    std::size_t count = 0;
+    std::vector<std::filesystem::path> artifacts;
     for (const auto& entry : std::filesystem::directory_iterator(parent)) {
         if (!entry.is_regular_file()) {
             continue;
         }
         const auto name = entry.path().filename().string();
         if (name.rfind(prefix, 0) == 0) {
-            ++count;
+            artifacts.push_back(entry.path());
         }
     }
-    return count;
+    return artifacts;
+}
+
+void RunCrashChild(const std::string& executable, std::string_view mode,
+    const std::filesystem::path& directory, int expected, std::string_view extra_args = {}) {
+    std::string command = "\"" + executable + "\" " + std::string(mode) + " \"" + directory.string() + "\"";
+    if (!extra_args.empty()) command.append(" ").append(extra_args);
+#ifdef _WIN32
+    // cmd strips the command's outer quotes before interpreting its arguments.
+    command = "\"" + command + "\"";
+#endif
+    const int status = std::system(command.c_str());
+#ifdef _WIN32
+    assert(status == expected);
+#else
+    assert(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == expected);
+#endif
 }
 
 void TestCrashPointAfterTempFlushBeforeRename() {
@@ -260,19 +276,18 @@ void TestCrashPointAfterTempFlushBeforeRename() {
         assert(std::filesystem::exists(data_path));
         const auto after_fail = ReadBytes(data_path);
         assert(after_fail == baseline);
-        assert(CountTmpArtifactsForTarget(data_path) >= 1);
+        assert(!TmpArtifactsForTarget(data_path).empty());
     }
 
+    const auto artifacts = TmpArtifactsForTarget(data_path);
+    assert(!artifacts.empty());
+    const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    for (const auto& artifact : artifacts) std::filesystem::last_write_time(artifact, old);
     {
         chunkdb::ChunkStore recovered(config);
         assert(recovered.GetBlockBits(0, 0) == "00001111");
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(600));
-    {
-        chunkdb::ChunkStore recovered(config);
-        assert(recovered.GetBlockBits(0, 0) == "00001111");
-    }
-    assert(CountTmpArtifactsForTarget(data_path) == 0);
+    assert(TmpArtifactsForTarget(data_path).empty());
 
     RemoveAllWithRetry(data_dir);
 }
@@ -308,27 +323,51 @@ void TestOrphanTempArtifactCleanup() {
     RemoveAllWithRetry(data_dir);
 }
 
-void TestFlushFailureInjectionFailsLoudly() {
-    const auto data_dir = TempDataDir("sync-fail");
+[[noreturn]] void RunCheckpointTempSyncCrashChild(const std::filesystem::path& data_dir) {
     const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncCheckpoint);
+    chunkdb::ChunkStore store(config);
+    const auto coord = store.geometry().BlockToChunk(0, 0);
+    const auto data_path = chunkdb::ChunkDataPath(store.data_dir(), store.geometry(), coord);
+    const auto wal_path = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), coord);
+    store.SetBlockBits(0, 0, "00110011");
+    const auto baseline = ReadBytes(data_path);
 
-    const chunkdb::Geometry geometry(config.geometry);
-    const chunkdb::ChunkCoord coord = geometry.BlockToChunk(0, 0);
-    const auto data_path = chunkdb::ChunkDataPath(data_dir, geometry, coord);
+    ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
+    std::atomic<bool> wal_synced{false};
+    struct ResetSyncObserver {
+        ~ResetSyncObserver() { chunkdb::SetFileSyncObserverForTests({}); }
+    } reset_sync_observer;
+    chunkdb::SetFileSyncObserverForTests([&](const std::filesystem::path& path) {
+        if (path == wal_path) wal_synced.store(true, std::memory_order_relaxed);
+    });
+    constexpr const char* kFailpoint = "CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE";
+    ScopedEnv fail(kFailpoint, "1");
+    // The WAL commit precedes the inline checkpoint, so this must succeed.
+    store.SetBlockBits(0, 0, "11001100");
+    assert(wal_synced.load(std::memory_order_relaxed));
+    const char* armed = std::getenv(kFailpoint);
+    assert(armed == nullptr || armed[0] == '\0');
+    assert(logs.Contains("inline checkpoint failed"));
+#ifdef _WIN32
+    assert(logs.Contains("failed to flush temporary file"));
+#elif defined(__APPLE__)
+    assert(logs.Contains("failed to F_FULLFSYNC file"));
+#else
+    assert(logs.Contains("failed to fdatasync file"));
+#endif
+    assert(logs.Contains(data_path.filename().string() + ".tmp."));
+    assert(store.GetBlockBits(0, 0) == "11001100");
+    assert(ReadBytes(data_path) == baseline);
+    // Leave pending writes and maintenance untouched by the store destructor.
+    chunkdb::ExitAbruptly(86);
+}
 
+void TestCheckpointTempSyncFailureKeepsAcknowledgedWrite(const std::string& executable) {
+    const auto data_dir = TempDataDir("sync-fail");
+    RunCrashChild(executable, "--checkpoint-temp-sync-crash-child", data_dir, 86);
     {
-        chunkdb::ChunkStore store(config);
-        store.SetBlockBits(0, 0, "00110011");
-        const auto baseline = ReadBytes(data_path);
-
-        {
-            ScopedEnv fp("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE", "1");
-            // Checkpoint temp-sync failure is post-commit (the WAL append
-            // succeeded), so the command succeeds and the image is retried.
-            store.SetBlockBits(0, 0, "11001100");
-        }
-        assert(store.GetBlockBits(0, 0) == "11001100");
-        assert(ReadBytes(data_path) == baseline);
+        chunkdb::ChunkStore recovered(BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncCheckpoint));
+        assert(recovered.GetBlockBits(0, 0) == "11001100");
     }
 
     RemoveAllWithRetry(data_dir);
@@ -1030,18 +1069,7 @@ void RunConditionalCrashBoundaryCase(
         seed.WalBarrier();
     }
 
-    std::string command =
-        "\"" + executable + "\" --conditional-crash-child \"" +
-        data_dir.string() + "\" " + kind + " " + failpoint;
-#ifdef _WIN32
-    // system() runs `cmd /c <command>`, and cmd strips the outermost pair of
-    // quotes from the whole line. With two quoted paths that mangles the
-    // command and the child never launches. Wrap the whole command in one more
-    // quote pair so cmd strips those and passes the intended command intact.
-    command = "\"" + command + "\"";
-#endif
-    const int status = std::system(command.c_str());
-    assert(status != 0);
+    RunCrashChild(executable, "--conditional-crash-child", data_dir, 86, kind + " " + failpoint);
 
     {
         auto read_only_config = config;
@@ -1072,15 +1100,7 @@ void RunConditionalCrashBoundaryCase(
         assert(!HasConditionalIntent(data_dir));
     }
 
-    std::string post_recovery_command =
-        "\"" + executable + "\" --post-recovery-write-crash-child \"" +
-        data_dir.string() + "\"";
-#ifdef _WIN32
-    post_recovery_command = "\"" + post_recovery_command + "\"";
-#endif
-    const int post_recovery_status =
-        std::system(post_recovery_command.c_str());
-    assert(post_recovery_status != 0);
+    RunCrashChild(executable, "--post-recovery-write-crash-child", data_dir, 87);
 
     {
         chunkdb::ChunkStore restarted(config);
@@ -1166,14 +1186,7 @@ void TestConditionalIntentCrashBoundaries(const std::string& executable) {
 // table identity if initialization restarts before the manifest is published.
 void TestManifestCrashBoundaries(const std::string& executable) {
     const auto run_child = [&](const std::filesystem::path& data_dir, const char* failpoint) {
-        std::string command =
-            "\"" + executable + "\" --manifest-crash-child \"" + data_dir.string() + "\" " +
-            failpoint;
-#ifdef _WIN32
-        command = "\"" + command + "\"";
-#endif
-        const int status = std::system(command.c_str());
-        assert(status != 0);
+        RunCrashChild(executable, "--manifest-crash-child", data_dir, 86, failpoint);
     };
     const auto names = [](const std::filesystem::path& data_dir) {
         std::vector<std::string> entries;
@@ -1314,6 +1327,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--post-recovery-write-crash-child") {
         return RunPostRecoveryWriteCrashChild(argv[2]);
     }
+    if (argc == 3 && std::string(argv[1]) == "--checkpoint-temp-sync-crash-child") {
+        RunCheckpointTempSyncCrashChild(argv[2]);
+    }
     if (argc == 4 && std::string(argv[1]) == "--manifest-crash-child") {
         return RunManifestCrashChild(argv[2], argv[3]);
     }
@@ -1330,7 +1346,7 @@ int main(int argc, char** argv) {
     TestWalFirstCreateAfterDirectoryCreateBeforeParentSync();
     TestWalAfterFailedDirectoryPreparationSyncsParent();
     TestOrphanTempArtifactCleanup();
-    TestFlushFailureInjectionFailsLoudly();
+    TestCheckpointTempSyncFailureKeepsAcknowledgedWrite(argv[0]);
     TestRejectedWriteAfterWalSyncFailureDoesNotResurrect();
     TestVersionClockDirectorySyncFailureFencesStore();
     TestRelaxedGroupCommitFlushFailureRollsBackOnlyRejectedWrite();

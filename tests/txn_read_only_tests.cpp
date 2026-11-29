@@ -21,8 +21,9 @@
 
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
-#include "change_feed.hpp"
+#include "feed_completion_test_access.hpp"
 #include "statement_control.hpp"
+#include "txn_snapshot_test_access.hpp"
 #include "txn_test_utils.hpp"
 
 namespace {
@@ -384,40 +385,69 @@ struct ScanWait final : chunkdb::FeedTestHook {
     void Run(Point point, std::uint64_t) override {
         if (point == Point::kBeforeCompletionWait) waiting.set_value();
     }
-    void Wait() { assert(waiting.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready); }
+    void Wait(chunkdb::ChunkStore& store) {
+        assert(waiting.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        chunkdb::FeedTestAccess::SynchronizeCompletionWait(store);
+    }
 };
 
-// A direct store snapshot can include an unfinished version. The scan
-// checks its producer and reaches the wait before that writer is released.
+// CQL reads the completed cut it captured before the held write. A direct
+// store snapshot includes the unfinished version and waits for its producer.
 void TestScanWaitsForIncludedWrites() {
     ScanWait hook;
-    Fixture f;
+    Fixture f({}, chunkdb::kDefaultTxnHistoryBytes, std::chrono::seconds(60));
     const auto first = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
+    ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
     PausedWrite paused(f, &hook);
     auto& store = paused.Store();
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+    ExpectContains(f.Run(f.a, "AGGREGATE AREA 0 0 TO 1 1 FROM t SUM(n)"), "$6\r\nsum(n)\r\n:1\r\n");
+    const auto scanned = f.Run(f.a, "SCAN CHUNKS FROM t");
+    ExpectContains(scanned, "$6\r\nchunks\r\n*1\r\n" + Row(0, 0, first));
+    ExpectContains(scanned, "$8\r\nposition\r\n:" + std::to_string(first) + "\r\n");
     const auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(60));
     assert(store.GetBlockWithVersionAt(*snapshot, 0, 0).version == first);
     chunkdb::ChunkIdentityScanPage page;
     std::thread scanner([&] { page = store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U); });
-    hook.Wait();
+    hook.Wait(store);
     const auto version = paused.Finish();
     scanner.join();
     assert(page.entries.size() == 2U && page.entries[0].version == first && page.entries[1].version == version);
     assert(page.position == version);
+    ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
 }
 
 // CQL refuses a table that missed its completed cut. A direct store scan
 // waiting for an unfinished version can still be cancelled.
 void TestScanWaitEnds() {
-    Fixture f({}, chunkdb::kDefaultTxnHistoryBytes, std::chrono::milliseconds(300));
+    Fixture f({}, chunkdb::kDefaultTxnHistoryBytes, std::chrono::seconds(60));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
     {
+        ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
         PausedWrite paused(f);
+        auto& store = paused.Store();
+        bool expired = false;
+        try {
+            const auto snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
+            (void)store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U);
+        } catch (const chunkdb::TransactionConflictError& error) {
+            expired = error.reason() == chunkdb::TxnConflictReason::kDuration;
+        }
+        assert(expired);
+
         SessionState reader;
         f.Hello(reader);
         ExpectReply(f.Run(reader, "BEGIN READ ONLY"), "+OK\r\n");
         ExpectError(f.Run(reader, "SCAN CHUNKS FROM t"), "CONFLICT reason=snapshot_busy");
         ExpectReply(f.Run(reader, "ROLLBACK"), "+OK\r\n");
+
+        // Inject a store deadline after catalog capture to exercise SCAN's error reply.
+        f.a.transaction->tables.at("t").snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
+        ExpectReply(f.Run(f.a, "SCAN CHUNKS FROM t"),
+            "-ERR CONFLICT reason=duration the transaction's duration limit passed while its snapshot waited for writes\r\n");
+        ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
         (void)paused.Finish();
     }
     ScanWait hook;
@@ -426,27 +456,27 @@ void TestScanWaitEnds() {
     const auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(60));
     chunkdb::StatementControl control(std::chrono::steady_clock::now(), 0U);
     assert(control.Start());
-    bool stopped = false;
-    std::thread scanner([&] {
+    auto scanner = std::async(std::launch::async, [&] {
         chunkdb::ScopedStatementControl scope(&control);
         try {
             (void)store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U);
         } catch (const chunkdb::StatementStoppedError& error) {
-            stopped = error.reason() == chunkdb::StatementStopReason::kCancelled;
+            return error.reason() == chunkdb::StatementStopReason::kCancelled;
         }
+        return false;
     });
-    hook.Wait();
+    hook.Wait(store);
     assert(control.RequestStop(chunkdb::StatementStopReason::kCancelled));
-    scanner.join();
-    assert(stopped);
+    assert(scanner.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    assert(scanner.get());
     (void)paused.Finish();
     // Once the write completed, the same snapshot scans without waiting.
     assert(store.ScanChunkIdentitiesAt(*snapshot, false, {}, 10U).entries.size() == 2U);
 }
 
 // Ordinary transactions move units between chunks while plain writes add
-// and empty another chunk; every read-only transaction sees the same total
-// in AGGREGATE, SCAN WITH DATA pages and point reads.
+// and empty another chunk. AGGREGATE sees the same total in every read-only
+// transaction, and SCAN WITH DATA sees one stable set of chunk coordinates.
 void TestReadersBesideWriters() {
     Fixture f;
     constexpr int kChunks = 4;
