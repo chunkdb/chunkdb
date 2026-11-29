@@ -92,24 +92,26 @@ void KeepsTheBackedUpName() {
 
 void RestoreBeforeWriteTagsActivation() {
     test::ScopedTempDir dir("chunkdb-restore-before-write-tags");
+    // Match the resolved root used by RESTORE TABLE before its no-follow walk.
+    const auto root = std::filesystem::canonical(dir.path());
     const auto legacy = [](const std::filesystem::path& path) {
         CatalogConfig config;
         config.data_dir = path;
         config.background_maintenance = false;
         { TableCatalog initialized(config); }
-        auto root = *ReadDataDirManifest(path);
-        root.features.incompat &= ~kFeatureWriteTags;
-        AtomicWrite(DataDirManifestPath(path), SerializeDataDirManifest(root), true, true);
+        auto manifest = *ReadDataDirManifest(path);
+        manifest.features.incompat &= ~kFeatureWriteTags;
+        AtomicWrite(DataDirManifestPath(path), SerializeDataDirManifest(manifest), true, true);
         return config;
     };
-    const auto config = legacy(dir.path() / "source");
+    const auto config = legacy(root / "source");
     TableCatalog catalog(config);
     const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
     {
         auto lease = table->Acquire();
         lease->store().SetBlockBits(0, 0, "00000011");
     }
-    const auto before = dir.path() / "before";
+    const auto before = root / "before";
     (void)catalog.BackupTo(before, {});
     assert(catalog.EnableFeature("write_tags"));
     const auto restored = catalog.RestoreTable({.backup = before, .table = "t", .name = "restored"});
@@ -128,9 +130,9 @@ void RestoreBeforeWriteTagsActivation() {
         auto lease = table->Acquire();
         lease->store().SetBlockBits(1, 0, "00000101");
     }
-    const auto after = dir.path() / "after";
+    const auto after = root / "after";
     (void)catalog.BackupTo(after, {});
-    TableCatalog destination(legacy(dir.path() / "destination"));
+    TableCatalog destination(legacy(root / "destination"));
     assert(Throws<std::invalid_argument>([&] {
         (void)destination.RestoreTable({.backup = after, .table = "t", .name = "refused"});
     }).find("the backed-up table has features") != std::string::npos);
