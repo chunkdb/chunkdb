@@ -1,5 +1,6 @@
 #include "cql.hpp"
 #include "cql_lexer.hpp"
+#include "chunkdb/feed_slots.hpp"
 #include "expr.hpp"
 
 #include <algorithm>
@@ -317,10 +318,10 @@ std::string StatementSuggestion(std::string_view word) {
     const auto lower = Lower(word);
     if (lower == "select") return "; read with GET BLOCK, GET AREA or GET CHUNK";
     if (lower == "insert" || lower == "update" || lower == "upsert") return "; write with SET BLOCK or SET CHUNK";
-    const std::array<std::string_view, 27U> keywords{
+    const std::array<std::string_view, 28U> keywords{
         "get", "set", "delete", "create", "alter", "drop", "show", "describe", "grant", "revoke",
         "begin", "commit", "rollback", "ping", "flush", "watch", "unwatch", "ack", "backup", "migrate",
-        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate"};
+        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check"};
     std::string_view closest;
     std::size_t best = word.size() < 4U ? 2U : 3U;
     bool tied = false;
@@ -388,8 +389,8 @@ class Parser {
         return result;
     }
 
-    [[nodiscard]] Parsed Statement() {
-        Parsed parsed{.statement = ParseStatement(), .parameters = 0};
+    [[nodiscard]] Parsed Statement(std::vector<std::string>* step_texts = nullptr) {
+        Parsed parsed{.statement = ParseStatement(step_texts), .parameters = 0};
         if (Peek().kind != TokenKind::kEnd) {
             Fail(Peek().column, "expected the end of the statement, got " + Quote(Peek()));
         }
@@ -400,7 +401,7 @@ class Parser {
   private:
     // Tokens are read as the parser reaches them, so the first error in the
     // line is the one reported. A deque keeps earlier tokens in place.
-    [[nodiscard]] const Token& Peek() {
+    [[nodiscard]] Token& Peek() {
         if (next_ == tokens_.size()) {
             tokens_.push_back(Next());
         }
@@ -429,8 +430,8 @@ class Parser {
         }
         return tokens_[next_ + 1U];
     }
-    const Token& Take() {
-        const Token& token = Peek();
+    Token& Take() {
+        Token& token = Peek();
         if (token.kind != TokenKind::kEnd) {
             ++next_;
         }
@@ -438,7 +439,10 @@ class Parser {
     }
 
     [[nodiscard]] bool IsKeyword(const Token& token, std::string_view keyword) const {
-        return token.kind == TokenKind::kWord && Lower(token.text) == keyword;
+        return token.kind == TokenKind::kWord &&
+            std::equal(token.text.begin(), token.text.end(), keyword.begin(), keyword.end(), [](char actual, char lower) {
+                return (actual >= 'A' && actual <= 'Z' ? static_cast<char>(actual - 'A' + 'a') : actual) == lower;
+            });
     }
     // NULL, TRUE, FALSE, INF and NAN, which Value reads as values.
     [[nodiscard]] static bool IsLiteralWord(const Token& token) {
@@ -481,10 +485,10 @@ class Parser {
         if (token.kind != TokenKind::kWord) {
             Fail(token.column, std::string("expected ") + what + ", got " + Quote(token));
         }
-        if (token.text != Lower(token.text)) {
+        if (std::any_of(token.text.begin(), token.text.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) {
             Fail(token.column, "names are lowercase: " + Quote(token));
         }
-        return Take().text;
+        return std::move(Take().text);
     }
 
     // The `epoch revision` after AFTER: 32 hex digits, read as text so that a
@@ -561,11 +565,11 @@ class Parser {
                 return value;
             }
             case TokenKind::kText:
-                return Text{.value = Take().text};
+                return Text{.value = std::move(Take().text)};
             case TokenKind::kBytes:
                 return BytesOf(Take());
             case TokenKind::kBits:
-                return Bits{.digits = Take().text};
+                return Bits{.digits = std::move(Take().text)};
             case TokenKind::kParameter: {
                 const std::size_t column = token.column;
                 if (!parameter_allowed) {
@@ -802,6 +806,30 @@ class Parser {
         Expect("to");
         if (Point(out.x1, out.y1, out.z1) != out.dims)
             Fail(1, blocks ? "BLOCKS endpoints have different dimensions" : "AREA endpoints have different dimensions");
+    }
+
+    // CHUNK c | AREA a TO b | AREA AROUND c RADIUS r, or nothing.
+    [[nodiscard]] std::optional<ChunkAreaSelector> OptionalChunkSelector() {
+        ChunkAreaSelector selector;
+        if (Accept("chunk")) {
+            selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
+            selector.last = selector.first;
+        } else if (Accept("area")) {
+            if (Accept("around")) {
+                selector.around = true;
+                selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
+                Expect("radius");
+                selector.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
+            } else {
+                selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
+                Expect("to");
+                if (Point(selector.last.x, selector.last.y, selector.last.z, true) != selector.dims)
+                    Fail(1, "AREA endpoints have different dimensions");
+            }
+        } else {
+            return std::nullopt;
+        }
+        return selector;
     }
 
     // After AGGREGATE: CHUNK c | AREA a TO b | AREA AROUND c RADIUS r |
@@ -1055,7 +1083,7 @@ class Parser {
         return grant;
     }
 
-    [[nodiscard]] cql::Statement ParseStatement() {
+    [[nodiscard]] cql::Statement ParseStatement(std::vector<std::string>* step_texts = nullptr) {
         const Token& first = Peek();
         if (Accept("backup")) {
             if (Accept("stream")) return Backup{};
@@ -1063,7 +1091,12 @@ class Parser {
             const auto& path = Peek();
             if (path.kind != TokenKind::kText)
                 Fail(path.column, "expected a quoted backup path, got " + Quote(path));
-            return Backup{Take().text};
+            Backup backup{.path = Take().text};
+            if (Accept("skip")) {
+                Expect("damaged");
+                backup.skip_damaged = true;
+            }
+            return backup;
         }
         if (Accept("migrate")) {
             Migrate migration;
@@ -1095,7 +1128,14 @@ class Parser {
                 if (const auto* alter = std::get_if<AlterTable>(target);
                     alter != nullptr && std::holds_alternative<RenameTable>(alter->change))
                     Fail(column, "MIGRATE cannot rename a table; run ALTER TABLE ... RENAME TO on its own");
-                if (Peek().kind != TokenKind::kEnd || Peek().text != ";") break;
+                const auto& end_of_step = Peek();
+                if (end_of_step.kind != TokenKind::kEnd) break;
+                if (step_texts != nullptr) {
+                    auto text = line_.substr(column - 1U, end_of_step.column - column);
+                    text.remove_suffix(text.size() - (text.find_last_not_of(" \t") + 1U));
+                    step_texts->emplace_back(text);
+                }
+                if (end_of_step.text != ";") break;
                 if (step == kMaxMigrationSteps)
                     Fail(Peek().column, "a migration has at most " + std::to_string(kMaxMigrationSteps) + " steps");
                 // Past the `;`, which Take keeps as the end.
@@ -1258,6 +1298,11 @@ class Parser {
                     if (Accept("owner")) {
                         if (create.owner) Fail(column, "OWNER is given twice");
                         create.owner = Name("a user name");
+                    } else if (Accept("partitions")) {
+                        if (create.partitions) Fail(column, "PARTITIONS is given twice");
+                        const auto count_column = Peek().column;
+                        create.partitions = static_cast<std::uint32_t>(Unsigned("a partition count", kMaxFeedSlotPartitions));
+                        if (*create.partitions == 0U) Fail(count_column, "a partition count must be between 1 and 256");
                     } else if (!FeedFilter(create)) break;
                 }
                 return create;
@@ -1530,6 +1575,12 @@ class Parser {
             Expect("table");
             return RecoverTable{.table = Name("a table name")};
         }
+        if (Accept("check")) {
+            Expect("table");
+            CheckTable check{.table = Name("a table name"), .area = {}};
+            check.area = OptionalChunkSelector();
+            return check;
+        }
         if (Accept("restore")) {
             Expect("table");
             RestoreTable restore{.table = Name("a table name"), .path = {}, .name = {}};
@@ -1608,10 +1659,22 @@ class Parser {
                 if (Accept("slot")) {
                     if (watch.slot) Fail(column, "SLOT is given twice");
                     watch.slot = SlotName();
+                } else if (Accept("replication")) {
+                    if (watch.replication) Fail(column, "REPLICATION is given twice");
+                    watch.replication = true;
                 } else if (FeedFilter(watch)) {
                 } else if (Accept("takeover")) {
                     if (watch.takeover) Fail(column, "TAKEOVER is given twice");
                     watch.takeover = true;
+                } else if (Accept("partition")) {
+                    if (!watch.partitions.empty()) Fail(column, "PARTITION is given twice");
+                    do {
+                        const auto at = Peek().column;
+                        const auto partition = static_cast<std::uint16_t>(Unsigned("a partition", kMaxFeedSlotPartitions - 1U));
+                        if (std::find(watch.partitions.begin(), watch.partitions.end(), partition) != watch.partitions.end())
+                            Fail(at, "partition " + std::to_string(partition) + " is given twice");
+                        watch.partitions.push_back(partition);
+                    } while (AcceptToken(TokenKind::kComma));
                 } else if (Accept("ack")) {
                     if (watch.ack_timeout_ms) Fail(column, "ACK TIMEOUT is given twice");
                     Expect("timeout");
@@ -1622,8 +1685,12 @@ class Parser {
                     watch.after = AfterPosition();
                 } else break;
             }
+            if (watch.replication && (watch.slot || !watch.areas.empty() || watch.columns || watch.no_before ||
+                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty()))
+                Fail(1, "WATCH REPLICATION takes only AFTER");
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
             if (watch.takeover && !watch.slot) Fail(1, "TAKEOVER requires SLOT");
+            if (!watch.partitions.empty() && !watch.slot) Fail(1, "PARTITION requires SLOT");
             return watch;
         }
         if (Accept("scan")) {
@@ -1731,9 +1798,10 @@ Parsed Parse(std::string_view line) {
     return Parser(line).Statement();
 }
 
-std::vector<Statement> ParseMigrationSteps(std::string_view text) {
+std::vector<Statement> ParseMigrationSteps(std::string_view text, std::vector<std::string>* step_texts) {
     const std::string line = "MIGRATE 'steps' " + std::string(text);
-    const auto parsed = Parse(line);
+    std::vector<std::string> texts;
+    const auto parsed = Parser(line).Statement(step_texts != nullptr ? &texts : nullptr);
     const auto& migrate = std::get<Migrate>(parsed.statement);
     std::vector<Statement> steps;
     const auto add = [&](const MigrationStatement& step) {
@@ -1741,6 +1809,7 @@ std::vector<Statement> ParseMigrationSteps(std::string_view text) {
     };
     add(migrate.statement);
     for (const auto& step : migrate.then) add(step);
+    if (step_texts != nullptr) *step_texts = std::move(texts);
     return steps;
 }
 

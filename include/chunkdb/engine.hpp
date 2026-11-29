@@ -30,9 +30,13 @@
 
 namespace chunkdb {
 
+class IdleIo;
+class ServerByteBudget;
+
 namespace cql {
 struct SetBlock;
 struct DeleteBlock;
+struct Parsed;
 }  // namespace cql
 
 // The wire protocol this engine speaks: CQL statements with typed replies
@@ -62,7 +66,8 @@ enum class ServerRight : std::uint8_t;
 struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
-        kBeforeCatalogRefresh, kAfterCatalogMark };
+        kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
+        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -260,6 +265,12 @@ struct ChannelBindings {
     std::vector<std::uint8_t> tls_server_end_point;
 };
 
+class SlotWatchReservation {
+  public:
+    virtual ~SlotWatchReservation() = default;
+    virtual void Publish(std::shared_ptr<SlotWatch> watch) noexcept = 0;
+};
+
 struct SessionState {
     // Transport schedules delayed authentication replies without sleeping.
     std::chrono::steady_clock::time_point reply_not_before{};
@@ -279,7 +290,8 @@ struct SessionState {
     std::shared_ptr<CatalogSubscription> catalog_watch;
     // A WATCH of any kind is open.
     [[nodiscard]] bool Watching() const noexcept { return watch || slot_watch || catalog_watch; }
-    std::function<bool(std::shared_ptr<SlotWatch>)> register_slot_watch;
+    std::function<bool()> reserve_watch{};
+    std::function<std::unique_ptr<SlotWatchReservation>()> reserve_slot_watch{};
     FeedOptions watch_options;
     // Server shutdown interrupts backup work, independent of client lifetime.
     std::stop_token backup_cancelled;
@@ -353,6 +365,8 @@ class CommandEngine {
         // SET BLOCK bounds actual frame lengths together. Other forms keep
         // their existing per-frame bound (a chunk may hold many blocks).
         std::size_t parameter_bytes_limit = std::numeric_limits<std::size_t>::max();
+        // Syntax only. Execution still resolves rights and the current schema.
+        std::shared_ptr<const cql::Parsed> parsed_block{};
     };
     [[nodiscard]] PayloadRequest PlanPayload(SessionState& session, std::string_view line) const;
 
@@ -374,10 +388,10 @@ class CommandEngine {
     // `*`, or MANAGES USERS when the watch shows users: PERMISSION_DENIED, or
     // AUTH_REQUIRED once the user was dropped.
     [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped);
-    // WATCH AREA ... on a connection that watches: the open watch without
-    // SLOT keeps a chunk inside any of `areas` from its next push on. The
-    // reply is `{epoch, revision}`, the last position read with the old areas.
+    // WATCH AREA changes the areas of an ordinary watch without SLOT.
+    // The reply is `{epoch, revision}`, the last position read with the old areas.
     [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);
+    [[nodiscard]] static std::string LostReplicationWatchReply(bool user_dropped);
     [[nodiscard]] const std::shared_ptr<MetricsRegistry>& metrics() const noexcept {
         return metrics_;
     }
@@ -399,6 +413,21 @@ class CommandEngine {
     }
 
   private:
+    friend class ChunkServer;
+    friend class IdleIo;
+
+    [[nodiscard]] PayloadRequest PlanPayloadWithSyntaxCache(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
+
+    [[nodiscard]] std::string ExecutePlanned(
+        SessionState& session,
+        std::string_view line,
+        std::span<const std::optional<std::string>> parameters,
+        std::unique_ptr<ReplyContinuation>* continuation,
+        const std::function<void(std::size_t)>* reserve_reply,
+        BackupStreamTransport* backup_stream,
+        const cql::Parsed* planned);
+
     struct IpAuthFailureState {
         std::size_t failures = 0;
         // The part of `failures` per attempted user name; a login clears only
@@ -442,7 +471,8 @@ class CommandEngine {
         StatementLogInfo* info,
         std::unique_ptr<ReplyContinuation>* continuation,
         const std::function<void(std::size_t)>* reserve_reply,
-        BackupStreamTransport* backup_stream);
+        BackupStreamTransport* backup_stream,
+        const cql::Parsed* planned);
     // Writes the audit and slow-statement lines of a finished statement.
     void LogStatement(
         const SessionState& session,
@@ -452,7 +482,8 @@ class CommandEngine {
     // Writes the audit line of a login attempt that ended with `response`.
     void AuditLogin(const SessionState& session, std::string_view user, bool known_user, bool unbound_refused,
                     bool succeeded, const std::string& response) const;
-    [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line) const;
+    [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
     // AUTH_REQUIRED for a session whose user was dropped, closing it after
     // the reply; empty while the user exists.
     [[nodiscard]] std::string LostUserReply(SessionState& session) const;

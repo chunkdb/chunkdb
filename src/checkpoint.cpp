@@ -27,6 +27,7 @@
 #include "wal_stream_pool.hpp"
 #include "wal_writer.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "change_feed.hpp"
 #include "statement_control.hpp"
 
 #ifdef _WIN32
@@ -218,6 +219,7 @@ bool ChunkStore::CheckpointChunk(
     // rollback intent still needs at the next start; replacing that WAL with
     // an image would make the store unopenable.
     ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     // The image and the WAL change, in relaxed mode without a sync.
     chunk->wal_boundary_durable = false;
     if (!ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) {
@@ -298,9 +300,12 @@ bool ChunkStore::CheckpointChunk(
         if (!chunk_populated && !follower_base_) {
             if (chunk->version != 0U) {
                 if (std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
-                coordinate_index_->PublishTombstone({.kind = ChunkIndexKind::kDeleted, .coord = chunk_coord,
+                const ChunkIndexRecord record{.kind = ChunkIndexKind::kDeleted, .coord = chunk_coord,
                     .revision = chunk->version, .commit_time_ms = chunk->commit_time_ms,
-                    .schema_version = geometry_.chunk_schema().version});
+                    .schema_version = geometry_.chunk_schema().version};
+                if (coordinate_index_->PublishTombstone(record) && replication_checkpoint_feed_)
+                    replication_checkpoint_feed_->RecordCollection(*this, record);
+                coordinate_index_->RemoveCheckpointCount(chunk_coord, chunk->coordinate_node);
                 // The tombstone is durable; the image and WAL still hold the same empty state.
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_EMPTY_GC_AFTER_TOMBSTONE_ONCE")) ExitAbruptly(86);
             }
@@ -406,6 +411,7 @@ bool ChunkStore::CheckpointChunk(
                 "injected checkpoint failure after image replacement");
         }
         PauseCheckpointBeforeWalRemovalForTests();
+        ThrowIfDurabilityPoisoned();
         if (archive_enabled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_IMAGE_PUBLISH_ONCE")) ExitAbruptly(86);
         if (!files.active) CloseWalAppendStream(chunk);
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_WAL_REMOVE_FAIL_ONCE")) {
@@ -535,9 +541,9 @@ bool ChunkStore::CheckpointChunk(
         // Every checkpoint failure boundary leaves a reader-safe old/new
         // combination: the prior WAL remains until image publication is
         // complete, and a published image may coexist with that WAL. Close
-        // this generation so the existing same-process retry path remains
-        // available; a failure publishing the even generation still leaves
-        // the store odd and fail-closed.
+        // this generation so readers can still use the old/new pair. An
+        // unpublished temporary file can be rewritten in a later checkpoint,
+        // while a failed sync of a live artifact has already fenced the store.
         snapshot_write.Finish();
         LogMessage(
             LogLevel::kError,

@@ -156,8 +156,11 @@ void RemoveGuard(const SwapPaths& paths, const std::filesystem::path& root) {
     if (!std::filesystem::remove(paths.pending))
         throw std::runtime_error("swap guard disappeared: " + paths.pending.string());
     Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_UNLINK_ONCE");
-    InjectFailure("CHUNKDB_FAILPOINT_SWAP_TABLES_REMOVE_SYNC_FAIL_ONCE", "syncing swap guard removal", paths.pending);
+#ifdef CHUNKDB_FAILPOINTS
+    SyncDirectoryPath(root, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_REMOVE_SYNC_FAIL_ONCE"));
+#else
     SyncDirectoryPath(root);
+#endif
     Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_GUARD_REMOVE_ONCE");
 }
 
@@ -188,24 +191,17 @@ void Complete(const std::filesystem::path& root, const SwapPaths& paths, SwapSte
             Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_MOVE_PARKED_ONCE");
             [[fallthrough]];
         case SwapStep::kSync:
-            InjectFailure("CHUNKDB_FAILPOINT_SWAP_TABLES_SYNC_FAIL_ONCE", "syncing swapped tables", paths.tables);
+#ifdef CHUNKDB_FAILPOINTS
+            SyncDirectoryPath(paths.tables, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_SYNC_FAIL_ONCE"));
+#else
             SyncDirectoryPath(paths.tables);
+#endif
             Crash("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_TABLES_SYNC_ONCE");
             RemoveGuard(paths, root);
             break;
     }
 }
 
-void Recover(const std::filesystem::path& root, const SwapGuard& guard) {
-    const auto paths = Paths(root, guard);
-    const auto step = NextStep(root, paths, guard);
-    // A running swap can fail to sync publication while leaving the name
-    // visible. Make the decision durable before moving anything in recovery.
-    SyncDirectoryPath(root);
-    Complete(root, paths, step);
-}
-
-#ifdef _WIN32
 Bytes Encode(const SwapGuard& guard) {
     Bytes bytes(kMagic.begin(), kMagic.end());
     WriteLe16(bytes, 1U);
@@ -221,7 +217,16 @@ Bytes Encode(const SwapGuard& guard) {
     WriteLe32(bytes, Crc32(bytes));
     return bytes;
 }
-#endif
+
+void Recover(const std::filesystem::path& root, const SwapGuard& guard) {
+    const auto paths = Paths(root, guard);
+    const auto step = NextStep(root, paths, guard);
+    // The visible guard may have failed its publication sync. Write the
+    // validated decision to a fresh file before depending on it for a move.
+    AtomicWrite(paths.pending, Encode(guard), /*fsync_file=*/true, /*fsync_directory=*/true,
+        nullptr, nullptr, /*enable_generic_failpoints=*/false);
+    Complete(root, paths, step);
+}
 
 }  // namespace
 

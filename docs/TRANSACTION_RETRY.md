@@ -43,8 +43,7 @@ error: CONFLICT reason=chunk_changed a chunk the transaction read or wrote chang
 ```
 
 The conflicting commit writes nothing.
-The CLI closes this transaction automatically.
-With a direct client, send ROLLBACK after a statement conflict before retrying.
+In this example COMMIT closes the transaction even though it reports CONFLICT. When an earlier statement reports CONFLICT, direct clients need ROLLBACK or COMMIT to clear the aborted transaction. The CLI rolls it back automatically.
 
 ## 4. Reread and recompute
 

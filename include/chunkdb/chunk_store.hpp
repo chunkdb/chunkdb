@@ -42,12 +42,14 @@
 
 namespace chunkdb {
 
+class ChangeFeed;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
 struct FeedMessage;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
+class DurabilitySyncState;
 
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
@@ -396,6 +398,9 @@ struct StoreConfig {
     // Per durable change-feed slot, including archived base images.
     std::size_t slot_max_bytes = 1024ULL * 1024ULL * 1024ULL;
     std::chrono::milliseconds slot_sync_interval{100};
+    // Every checkpoint seals its WAL into the feed archive, which keeps each
+    // segment until the WAL archiver has staged it (docs/design/WAL_ARCHIVE.md).
+    bool wal_archive = false;
     // The chunk-column domain, sharing the block schema's revision history.
     std::optional<TableSchema> chunk_schema = std::nullopt;
     QueryLimits query_limits{};
@@ -766,6 +771,11 @@ enum class CachePausePoint {
     kLargeChunkAfterReservation,
     // Failed-load retirement is published, before the last local owner leaves.
     kLargeChunkAfterRetirement,
+    // CHECK TABLE took the eviction count for a chunk outside the cache,
+    // before it reads the chunk's files.
+    kCheckTableBeforeRead,
+    // CHECK TABLE read those files, before it looks for a race.
+    kCheckTableAfterRead,
     kCount,
 };
 
@@ -1041,6 +1051,23 @@ class ChunkStore {
     [[nodiscard]] std::uint64_t RetainedTombstoneCount();
     [[nodiscard]] std::uint64_t RetainedDeletionFloor();
     [[nodiscard]] bool HasWrittenChunkIdentities() const;
+    // Damage chunkdb_verify finds in a chunk's files: its code, the file
+    // relative to the table directory, and what is wrong.
+    struct ChunkFileDamage {
+        std::string code;
+        std::filesystem::path path;
+        std::string detail;
+    };
+    // Checks the image and WAL of chunk `coord` as chunkdb_verify checks
+    // them (CHECK TABLE). A cached chunk is checked under its exclusive lock,
+    // so statements on that chunk wait for the check; a chunk that is not
+    // cached is read without locks and read again when a load or an eviction
+    // races the read. After repeated races it is loaded, checked and evicted
+    // again; when that load fails, the damage the last read found is returned.
+    // Returns the first damage, or nothing for sound files or a chunk without
+    // files. The checkpoint can stop a long WAL replay.
+    [[nodiscard]] std::optional<ChunkFileDamage> CheckChunkFiles(const ChunkCoord& coord,
+        const std::function<void()>& read_checkpoint = {});
     [[nodiscard]] ChunkMutationResult CasChunkState(
         std::int64_t chunk_x,
         std::int64_t chunk_y,
@@ -1335,6 +1362,7 @@ class ChunkStore {
     friend class StoreResources;
     friend class TableCatalog;
     friend class Table;
+    friend class CommandEngine;
     friend class ChangeFeed;
     friend class FeedWriteGuard;
     friend struct FeedTestAccess;
@@ -1343,6 +1371,23 @@ class ChunkStore {
     friend struct BackupTestAccess;
     friend struct FeatureActivationTestAccess;
     friend struct UnsyncedTestAccess;
+    friend class WalArchiver;
+
+    struct ArchiveSeal {
+        // Every frame at or below it is in a sealed segment.
+        std::uint64_t revision = 0;
+        // Issued from the commit-time counter before `revision` was sampled.
+        std::uint64_t time_bound_ms = 0;
+    };
+    // Issues a time bound, samples a cut as backup does, and seals every
+    // frame at or below it into archived WAL segments by checkpointing each
+    // chunk whose live WAL holds one; std::nullopt when a running backup
+    // deferred a checkpoint (docs/design/WAL_ARCHIVE.md).
+    [[nodiscard]] std::optional<ArchiveSeal> SealForArchive();
+    // Hard-links every archived segment and its base descriptor not staged
+    // yet into `directory`, syncs it, then lets slot retention remove what is
+    // staged. Returns how many segments it staged.
+    std::size_t StageForArchive(const std::filesystem::path& directory);
 
     // What a WAL barrier still has to sync (see unsynced_files_).
     struct UnsyncedArtifacts {
@@ -1350,6 +1395,7 @@ class ChunkStore {
         std::unordered_set<std::string> dirs;
         std::unordered_set<std::string> swept_dirs;
         bool overflow = false;
+        bool durability_failed_on_close = false;
     };
     // TABLESET and a failed TABLEDROP replace a table's store with a new one
     // and must carry over what the old one owed: its group-commit batches,
@@ -1635,6 +1681,7 @@ class ChunkStore {
     // store refuses further mutations and barriers (fail-closed); the reason is
     // preserved for the error surfaced to callers.
     std::atomic<bool> durability_poisoned_{false};
+    std::unique_ptr<DurabilitySyncState> durability_sync_state_;
     mutable std::mutex poison_mutex_;
     std::string poison_reason_;
 
@@ -1643,6 +1690,9 @@ class ChunkStore {
     // unsynced artifacts before the drain or sees the durability floor the
     // barrier sets with it and publishes durably.
     mutable std::mutex checkpoint_publish_mutex_;
+    // Checkpoints can run while table admission and its regular feed are paused.
+    // Protected by checkpoint_publish_mutex_; kept while the sender is paused.
+    std::shared_ptr<ChangeFeed> replication_checkpoint_feed_{};
 
     // Files/directories written without an fsync in relaxed paths. The WAL
     // barrier drains this set. Above unsynced_limit_ entries the files of
@@ -1822,7 +1872,9 @@ class ChunkStore {
 
     [[nodiscard]] std::shared_ptr<LargeChunk> GetOrCreateLargeChunk(const LargeChunkCoord& large_coord);
     void RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected);
-    [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord);
+    inline static const std::function<void()> kNoChunkLoadCheckpoint{};
+    [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
+        const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint);
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);
@@ -1867,7 +1919,8 @@ class ChunkStore {
     void RequireVarWrite(const ChunkVars& current, const VarUpdate& update,
         std::size_t chunk_variable_bytes = 0U, std::size_t previous_chunk_variable_bytes = 0U) const;
     [[nodiscard]] LoadedChunkPayload LoadChunkPayload(const ChunkCoord& chunk_coord, bool authoritative_prefix = false,
-        const std::shared_ptr<ChunkCoordinateIndex>& recovery_index = {});
+        const std::shared_ptr<ChunkCoordinateIndex>& recovery_index = {},
+        const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint);
     [[nodiscard]] std::vector<ChunkCoord> AdmitCoordinateArtifacts(ChunkCoordinateIndex& index);
     bool AdmitCoordinateArtifact(const std::filesystem::path& path, const ChunkCoord& coord);
     void PrepareCoordinateIndex();
@@ -2041,7 +2094,7 @@ class ChunkStore {
     void NoteUnsyncedDir(const std::filesystem::path& path);
     // Keeps the unsynced set within unsynced_limit_. Requires unsynced_mutex_.
     void LimitUnsyncedLocked();
-    // Puts a failed barrier's drained artifacts back into the unsynced set;
+    // Puts artifacts from an interrupted drain back into the unsynced set;
     // out of memory, it sets the overflow flag instead.
     void RestoreUnsynced(UnsyncedArtifacts drained);
 
@@ -2097,8 +2150,8 @@ class ChunkStore {
         const std::vector<std::filesystem::path>& files,
         const std::vector<std::filesystem::path>& dirs);
     // Ends the caller's own sync of `forgotten`: they are no longer in
-    // flight and, unless `synced`, are tracked again.
-    void FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool synced);
+    // flight and, if `restore` is set, are tracked again.
+    void FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool restore);
     // Adds `artifacts` to the unsynced set. Requires unsynced_mutex_.
     void InsertUnsyncedLocked(const UnsyncedArtifacts& artifacts);
     [[nodiscard]] std::uint64_t CurrentWalFileSize(
@@ -2181,18 +2234,29 @@ class ChunkStore {
     // restore its memory state, wal_batch, and counters.
     // The columns one block write sets (block_ops.cpp).
     struct BlockWrite;
+    // Slots resolved by CommandEngine against this store's leased layout.
+    struct BlockColumnValue {
+        std::size_t index = 0U;
+        ColumnValue value{};
+    };
+    [[nodiscard]] ChunkMutationResult SetBlockByIndex(std::int64_t x, std::int64_t y, std::int64_t z,
+        const std::vector<BlockColumnValue>& values, std::optional<std::uint64_t> expected_version);
+    void SetBlockInStateByIndex(ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z,
+        const std::vector<BlockColumnValue>& values) const;
     [[nodiscard]] bool BlockExistsAtAddress(const ChunkCoord& coord, std::size_t index);
     [[nodiscard]] std::optional<std::string> ReadBlockBitsAtAddress(const ChunkCoord& coord, std::size_t index);
     void SetBlockBitsAtAddress(const ChunkCoord& coord, std::size_t index, std::string_view bits);
     [[nodiscard]] ChunkMutationResult UnsetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
         std::optional<std::uint64_t> expected_version);
+    template <typename Assignment>
     [[nodiscard]] ChunkMutationResult SetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
-        const std::vector<ColumnAssignment>& values, std::optional<std::uint64_t> expected_version);
+        const std::vector<Assignment>& values, std::optional<std::uint64_t> expected_version);
     [[nodiscard]] std::optional<std::vector<ColumnValue>> GetBlockAtAddress(const ChunkCoord& coord, std::size_t index);
     [[nodiscard]] BlockReadMetadata GetBlockWithVersionAtAddress(const ChunkCoord& coord, std::size_t index);
     // With `coord`, the table has checks: the block must pass them, and a
     // block that fails leaves `state` as it was.
-    void SetBlockInStateAtIndex(ChunkState& state, std::size_t index, const std::vector<ColumnAssignment>& values,
+    template <typename Assignment>
+    void SetBlockInStateAtIndex(ChunkState& state, std::size_t index, const std::vector<Assignment>& values,
         const std::optional<ChunkCoord>& coord) const;
     void UnsetBlockInStateAtIndex(ChunkState& state, std::size_t index) const;
     [[nodiscard]] std::optional<std::vector<ColumnValue>> BlockInStateAtIndex(const ChunkState& state, std::size_t index) const;
@@ -2200,7 +2264,8 @@ class ChunkStore {
     static BlockWrite& ThreadBlockWrite();
     // SET BLOCK's values of block `block_index`, checked and encoded, in this
     // thread's BlockWrite.
-    BlockWrite& PrepareSetBlockWrite(const std::vector<ColumnAssignment>& values, std::size_t block_index) const;
+    template <typename Assignment>
+    BlockWrite& PrepareSetBlockWrite(const std::vector<Assignment>& values, std::size_t block_index) const;
     // Adds the columns a new block takes when not given (DEFAULT, NULL or
     // zero); throws for a REQUIRED one.
     void AddNewBlockColumns(BlockWrite& write, std::size_t block_index) const;

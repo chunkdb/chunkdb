@@ -780,7 +780,7 @@ CoordinatePage ChunkCoordinateIndex::CurrentPage(bool has_cursor, const ChunkCoo
     return page;
 }
 
-void ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
+bool ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
     Check();
     if (read_only_ || record.kind != ChunkIndexKind::kDeleted || record.present_blocks)
         throw std::invalid_argument("only a writer may retain an empty chunk boundary");
@@ -822,13 +822,18 @@ void ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
         node->checkpoint_count_revision = record.revision;
         node->checkpoint_blocks = 0U;
     }
-    if (node->has_count_file) {
-        const auto path = ChunkCountPath(root_, geometry_, record.coord);
-        std::filesystem::remove(path);
-        SyncDirectoryPath(path.parent_path());
-        node->has_count_file = false;
-        node->rewrite_count_file = false;
-    }
+    return !already_retained;
+}
+
+void ChunkCoordinateIndex::RemoveCheckpointCount(const ChunkCoord& coord, ChunkCoordinateNode* node) {
+    if (!node) node = Find(coord);
+    if (!node || !node->has_count_file) return;
+    const auto path = ChunkCountPath(root_, geometry_, coord);
+    const ScopedDurabilitySync count_sync(nullptr);
+    std::filesystem::remove(path);
+    SyncDirectoryPath(path.parent_path());
+    node->has_count_file = false;
+    node->rewrite_count_file = false;
 }
 
 void ChunkCoordinateIndex::PublishCheckpointCount(ChunkCoordinateNode& node, const ChunkIndexRecord& record) {
@@ -842,8 +847,11 @@ void ChunkCoordinateIndex::PublishCheckpointCount(ChunkCoordinateNode& node, con
     bytes.insert(bytes.end(), encoded.begin(), encoded.end());
     bool replaced = false;
     try {
+        // Only this derived file is being published. The image is already
+        // durable and its WAL stays in place if this checkpoint fails.
+        const ScopedDurabilitySync count_sync(nullptr);
         AtomicWrite(ChunkCountPath(root_, geometry_, record.coord), bytes, true, true, &replaced,
-            "CHUNKDB_FAILPOINT_COUNT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", false, [] {
+            nullptr, false, [] {
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_COUNT_BEFORE_REPLACE_ENOSPC_ONCE"))
                     throw std::system_error(ENOSPC, std::generic_category(), "coordinate count publication");
                 Crash("CHUNKDB_FAILPOINT_CRASH_COUNT_BEFORE_REPLACE_ONCE");

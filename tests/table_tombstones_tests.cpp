@@ -564,18 +564,26 @@ void CountPublicationFailuresKeepWriterUsable() {
     assert(PublishedCountRecord(store, {}).present_blocks == 1U);
 
     store.SetBlockBits(1, 0, "00000010");
-    constexpr auto after_rename = "CHUNKDB_FAILPOINT_COUNT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE";
+    const auto shard = ChunkCountPath(store.data_dir(), store.geometry(), {}).parent_path();
+    bool armed = false;
+    SetDirectorySyncObserverForTests([&](const std::filesystem::path& synced) {
+        if (armed || synced != shard) return;
+        // The changed image has synced. The next directory sync publishes the count.
+        constexpr auto fail = "CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE";
 #ifdef _WIN32
-    assert(_putenv_s(after_rename, "1") == 0);
+        assert(_putenv_s(fail, "1") == 0);
 #else
-    assert(setenv(after_rename, "1", 1) == 0);
+        assert(setenv(fail, "1", 1) == 0);
 #endif
+        armed = true;
+    });
     bool sync_failed = false;
     try { store.CheckpointForTests(0, 0); }
-    catch (const std::runtime_error& error) {
-        sync_failed = std::string_view(error.what()).find("after replace before directory sync") != std::string_view::npos;
+    catch (const SyncFailedError& error) {
+        sync_failed = !error.fenced_table();
     }
-    assert(sync_failed && std::filesystem::is_regular_file(ChunkWalPath(store.data_dir(), store.geometry(), {})));
+    SetDirectorySyncObserverForTests({});
+    assert(armed && sync_failed && std::filesystem::is_regular_file(ChunkWalPath(store.data_dir(), store.geometry(), {})));
     assert(PublishedCountRecord(store, {}).present_blocks == 2U);
     store.SetBlockBits(4, 0, "00000100");
     store.UnsetBlock(1, 0);

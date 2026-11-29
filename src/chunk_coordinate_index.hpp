@@ -153,13 +153,16 @@ class ChunkCoordinateIndex {
     [[nodiscard]] std::uint64_t inventory_generation() const noexcept { return inventory_generation_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t tombstone_count() const;
     [[nodiscard]] std::uint64_t populated_count() const;
+    // True if this call installed a new deletion boundary.
+    bool PublishTombstone(const ChunkIndexRecord& record);
     [[nodiscard]] StoreCoordinateStats stats() const;
     // A transaction calls this once after publishing all its members.
     void PublishStatsDelta(const CoordinateStatsDelta& delta) noexcept;
     // The caller owns the coordinate's checkpoint files and has published
     // the image identified by the record.
     void PublishCheckpointCount(ChunkCoordinateNode& node, const ChunkIndexRecord& record);
-    void PublishTombstone(const ChunkIndexRecord& record);
+    // After the tombstone and its replication event have been published.
+    void RemoveCheckpointCount(const ChunkCoord& coord, ChunkCoordinateNode* node);
     void Compact(std::uint64_t before, std::uint64_t completed_frontier);
 
   private:

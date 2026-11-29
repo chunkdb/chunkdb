@@ -3,6 +3,7 @@
 // commits are sent as WATCH t REPLICATION pushes built from its chunk forms.
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -410,6 +411,29 @@ void TestApplyTxnTables() {
     assert(follower.Run("ALTER TABLE f RENAME TO g") == "+OK\r\n");
     assert(follower.Apply(another_table) == "+applied\r\n");
     assert(DescribeField(follower.Run("DESCRIBE g"), "revision") == ":4");
+}
+
+void TestReplicationWatchOnFollower() {
+    Pair pair;
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    const auto first = FormVersion(Form(pair.follower.Run("GET CHUNK 0 0 FROM f")));
+
+    auto watcher = Greeted(*pair.follower.engine);
+    const auto reply = pair.follower.engine->Execute(*watcher,
+        "WATCH f REPLICATION AFTER " + pair.epoch + " " + std::to_string(first) + "\r\n");
+    assert(reply.starts_with("%2\r\n") && watcher->watch);
+    pair.ExpectSameRevision();
+
+    assert(pair.primary.Run("SET BLOCK 1 0 IN t n = 2").front() == ':');
+    assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
+    const auto next = watcher->watch->Next(std::chrono::seconds(5));
+    assert(next && next->kind == FeedEntry::Kind::kReplication && next->protocol_frame);
+    const auto push = DecodeReplicationValue(*next->protocol_frame);
+    assert(push.type == '>' && push.items.size() == 10U && push.items[0].text == "replication");
+    assert(push.items[2].unsigned_value == first + 1U && push.items[9].type == '_');
+    pair.ExpectSameChunk(0, 0);
+    pair.ExpectSameRevision();
 }
 
 void TestFollowerRevisionCeiling() {
@@ -957,6 +981,7 @@ int main(int argc, char** argv) {
     TestDuplicateEpochRefusesStartup();
     TestApplyForms();
     TestApplyTxnTables();
+    TestReplicationWatchOnFollower();
     TestFollowerRevisionCeiling();
     TestApplyRows();
     TestApplyCommitTimeAndExpiry();
