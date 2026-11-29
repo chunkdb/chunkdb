@@ -1185,7 +1185,9 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_test(NAME chunk_map_bench_smoke COMMAND chunkdb_chunk_map_bench --chunks 256 --ops 2048 --runs 2)
     add_test(NAME chunk_map_bench_lookup_breakdown
-        COMMAND chunkdb_chunk_map_bench --chunks 256 --ops 2048 --runs 2 --lookup-breakdown)
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCHUNK_MAP_BENCH=$<TARGET_FILE:chunkdb_chunk_map_bench>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/chunk_map_bench_lookup_breakdown.cmake")
     add_test(NAME local_bench_cli
         COMMAND "${CMAKE_COMMAND}"
             "-DSMALL_BENCH=$<TARGET_FILE:chunkdb_bench>"
