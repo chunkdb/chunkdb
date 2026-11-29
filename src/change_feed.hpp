@@ -32,6 +32,9 @@ struct FeedTestHook {
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };
 struct FeedTestAccess {
+#ifdef CHUNKDB_FAILPOINTS
+    static void SynchronizeCompletionWait(ChunkStore& store);
+#endif
     static void SetHook(Table& table, FeedTestHook* hook);
     // Quiescent tests only: install before starting writers, remove after joining them.
     static void SetWriteHook(Table& table, FeedTestHook* hook);
@@ -111,9 +114,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void Pause();
     // Exclusive table control only, after Pause has drained and joined the sender.
     void ResizeBudget(std::size_t budget);
-    // With `ended`, a static text, watches end with INTERNAL `ended` instead
-    // of NO_TABLE.
-    void End(const char* ended = nullptr);
+    // Record why the feed ended so each watch can report the terminal reply.
+    void End(FeedEndCause cause = FeedEndCause::kStopped);
     [[nodiscard]] bool attached() const noexcept { return clock_ != nullptr; }
     [[nodiscard]] std::size_t budget() const noexcept { return budget_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t CompletedWatermark() const;
@@ -275,7 +277,7 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     std::uint64_t watermark_ = 0;
     std::uint64_t drained_watermark_ = 0;
     bool closed_ = false;
-    const char* ended_ = nullptr;
+    FeedEndCause end_cause_ = FeedEndCause::kStopped;
     std::exception_ptr error_;
     mutable ChunkState before_scratch_, after_scratch_;
     mutable std::vector<std::uint8_t> value_scratch_;
@@ -306,7 +308,6 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
   private:
     friend class ChangeFeed;
     friend class FeedWriteGuard;
-    friend struct BackupTestAccess;
     friend struct FeedTestAccess;
     ChangeFeed::Producer& ThreadProducer();
     const std::uint64_t id_;

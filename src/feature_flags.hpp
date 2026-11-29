@@ -44,6 +44,9 @@ inline constexpr std::uint32_t kFeatureMessages = 512U;
 // checkpointing through a live archive chain.
 inline constexpr std::uint32_t kFeatureWalArchive = 0x800U;
 
+// Table-local incompatibility, installed and removed with index definitions.
+inline constexpr std::uint32_t kFeatureSecondaryIndexes = 0x1000U;
+
 struct FeatureDefinition {
     std::string_view name;
     std::uint32_t incompat;
@@ -65,6 +68,7 @@ inline constexpr auto kFeatureRegistry = [] {
         {"slot_partitions", kFeatureSlotPartitions, true, "partitioned slot records and per-partition positions"},
         {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
         {"wal_archive", kFeatureWalArchive, false, "continuous WAL archive chains", false},
+        {"secondary_indexes", kFeatureSecondaryIndexes, false, "admission of table index definitions and derived runs", false},
     });
     // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.
     const auto partitions = std::ranges::find(features, kFeatureSlotPartitions, &FeatureDefinition::incompat);
@@ -107,11 +111,12 @@ inline constexpr FeatureFlags kTableBaselineFeatures =
     };
 }
 
-[[nodiscard]] constexpr FeatureFlags UnknownFeatures(const FeatureFlags& flags) noexcept {
+[[nodiscard]] constexpr FeatureFlags UnknownFeatures(
+    const FeatureFlags& flags, const FeatureFlags& supported = kKnownFeatures) noexcept {
     return FeatureFlags{
-        .incompat = flags.incompat & ~kKnownFeatures.incompat,
-        .ro_compat = flags.ro_compat & ~kKnownFeatures.ro_compat,
-        .compat = flags.compat & ~kKnownFeatures.compat,
+        .incompat = flags.incompat & ~supported.incompat,
+        .ro_compat = flags.ro_compat & ~supported.ro_compat,
+        .compat = flags.compat & ~supported.compat,
     };
 }
 
@@ -155,6 +160,7 @@ inline void RequireFeature(const FeatureFlags& flags, const FeatureDefinition& f
 // Throws when a store with these flags may not be opened in `access_mode` by
 // this build: any unknown incompat bit, or an unknown ro_compat bit for a
 // read-write open. Unknown compat bits are allowed.
-void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode);
+void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode,
+    const FeatureFlags& supported = kKnownFeatures);
 
 }  // namespace chunkdb

@@ -39,6 +39,7 @@ struct ChunkFileCheck {
     std::uint64_t revision = 0;
     std::uint64_t commit_time_ms = 0;
     bool populated = false;
+    std::uint64_t checkpoint_revision = 0;
 
     // The first error: damage a chunk load refuses. Warnings, such as a WAL
     // tail a crash left, are not damage.
@@ -61,11 +62,13 @@ using ChunkPresenceVisitor = std::function<void(const std::filesystem::path&, st
 // checked. Never throws for damage; it reports a finding. A WAL read
 // checkpoint may throw StatementStoppedError or CheckTableShutdownError.
 // The optional presence visitor sees the image and any newer recovered state.
+// The optional state is filled with the complete replay result in the current schema.
 [[nodiscard]] ChunkFileCheck CheckChunkFiles(const std::filesystem::path& table_dir, const Geometry& geometry,
     const StoreId& epoch, FeatureFlags features, const ChunkCoord& coord,
     const std::optional<ChunkIndexRecord>& retained, std::optional<std::uint64_t> wal_cut = std::nullopt,
     bool check_wal = true, std::optional<std::uint64_t> wal_bytes = std::nullopt,
-    const std::function<void()>& read_checkpoint = {}, const ChunkPresenceVisitor& visit_presence = {});
+    const std::function<void()>& read_checkpoint = {}, const ChunkPresenceVisitor& visit_presence = {},
+    ChunkState* state = nullptr);
 
 // The coordinates of the chunks with an image or a WAL in the table
 // directory `table_dir`, in ascending order. Listing takes no lock.

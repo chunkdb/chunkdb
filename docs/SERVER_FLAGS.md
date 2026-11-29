@@ -211,8 +211,8 @@ With `--auth scram` the directory must already have users, because `--read-only`
 | Flag | Default | Meaning |
 |---|---|---|
 | `--txn-max-duration-ms` | `5000` | Transaction lifetime from BEGIN, also for BEGIN READ ONLY; expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
-| `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, GET BLOCKS or AGGREGATE, including empty cells and cells visited by a page. |
-| `--max-area-response-bytes` | `67108864` | Complete encoded GET AREA, GET BLOCKS or AGGREGATE reply, including page headers and cursor. Also bounds RETURNING. |
+| `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, rectangular GET BLOCKS or AGGREGATE, including empty cells and cells visited by a page. |
+| `--max-area-response-bytes` | `67108864` | Complete encoded GET AREA, GET BLOCKS or AGGREGATE reply, including metadata, page headers and cursor. Also bounds RETURNING. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
 | `--txn-max-read-chunks` | `8192` | Distinct chunks read by one transaction; a BEGIN READ ONLY transaction keeps no read set and has no such limit. |
 | `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state, block observations and edits, and block commit staging for one transaction. |
@@ -252,7 +252,7 @@ An explicitly supplied option flag must also match every existing table's stored
 Omit flags to use different stored options, or change a table with `ALTER TABLE ... SET`.
 The var_max_chunk_bytes option has no flag; its default is 1048576 bytes.
 Set it through CQL, from 13 through 67108864 bytes.
-See the [Durability](DURABILITY_CONTRACT.md).
+See [Operations](OPERATIONS.md) for setup and recovery and the [durability contract](DURABILITY_CONTRACT.md) for acknowledgement guarantees.
 
 ## Table geometry
 

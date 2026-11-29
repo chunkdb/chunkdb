@@ -1,6 +1,6 @@
-# GET BLOCK, SET BLOCK, DELETE BLOCK
+# GET BLOCK, GET BLOCKS by point, SET BLOCK, DELETE BLOCK
 
-You read, update, or remove one grid cell in a table.
+You can read one or several grid cells and update or remove individual cells.
 Run examples in the [CLI shell](../QUICK_START.md#2-connect-the-shell).
 
 ## Examples
@@ -30,6 +30,7 @@ NULL
 
 ```text
 GET BLOCK x y [z] FROM table [COLUMNS column, ...] [WITH VERSION] [WITH SCHEMA]
+GET BLOCKS (x y [z]) [, (x y [z]), ...] FROM table [COLUMNS column, ...] [WITH VERSION] [WITH SCHEMA]
 SET BLOCK x y [z] IN table column = expression [, ...] [IF VERSION version | IF condition] [RETURNING [OLD | NEW] (* | column, ...)]
     [PUBLISH 'channel' message]
 DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [OLD] (* | column, ...)]
@@ -93,13 +94,12 @@ Other refusals, such as an unknown column or a value out of range, are errors as
 | INVALID_ARGUMENT reason=feature_disabled | PUBLISH on a table without the `messages` feature. | Run `ENABLE FEATURE 'messages'`, see [Tables](TABLES.md#feature-activation). |
 | INVALID_ARGUMENT | A second PUBLISH in one transaction, or a NULL message. | Publish one message per transaction. |
 | SYNTAX | A message literal exceeds `max_message_bytes`. | Send a shorter message. |
-| PROTOCOL | A message parameter frame exceeds `max_message_bytes` and the server closes the connection. | Reconnect and send a shorter message. |
+| PROTOCOL `reason=parameter_frame_limit` | A message parameter frame exceeds `max_message_bytes` and the server closes the connection. | Reconnect and send a shorter message. |
 | CONFLICT | Your transaction loses its snapshot. | Follow [Retry a transaction](../TRANSACTION_RETRY.md). |
 
 ## Notes
 
-A new block uses each omitted column's default, then NULL if allowed, then zero or empty.
-A REQUIRED column without a default must be supplied.
+SET BLOCK must supply every REQUIRED block column when creating a block, even if it has a default. Other omitted columns take their default, then NULL if allowed, then zero or empty.
 A REQUIRED chunk column without a default must be initialized by a complete chunk form or `SET CHUNK ... META` before the first block write.
 Absent blocks differ from present blocks whose values are zero or NULL.
 A rejected value changes nothing.
@@ -113,6 +113,27 @@ GET BLOCK WITH VERSION returns null when no chunk version is retained. Use `IF N
 
 A condition and computed values read the block with the write, so no other write comes between; see [Expressions in writes](EXPRESSIONS.md#in-writes).
 RETURNING reads the block the same way, so it needs WRITE, which includes READ.
+
+## Read several specified points
+
+```text
+GET BLOCKS (-3 4), (10 12), (8 9) FROM world COLUMNS kind WITH SCHEMA
+```
+
+The server returns an array with one entry per requested point in input order, keeping duplicates and using NULL for absent rows.
+With VERSION, each entry is `[chunk_version, row_or_null]`, as for GET BLOCK.
+With SCHEMA, the whole reply is `[schema_version, entries]`, including when every row is absent.
+The coordinates are implicit in the entry order.
+This form requires READ and supports up to 1024 points under the request-line limit.
+The complete encoded reply, including metadata and framing, must fit `max_response_bytes` from HELLO.
+A larger reply fails with `OUT_OF_RANGE reason=response_limit`. Send fewer points or columns.
+
+Outside a transaction, the server reads each point independently, even within the same chunk.
+Inside a transaction, the reads use its snapshot and see its private writes.
+In a read-write transaction, each distinct containing chunk counts once toward the transaction's read limit and adds a whole-chunk dependency.
+A cancelled or timed-out read leaves the read set unchanged.
+For a rectangle, use [GET BLOCKS with TO](CHUNKS.md#syntax).
+To edit a list of blocks within one chunk, use [SET CHUNK BLOCKS](CHUNKS.md#edit-several-blocks-in-one-chunk).
 
 ## Publish
 

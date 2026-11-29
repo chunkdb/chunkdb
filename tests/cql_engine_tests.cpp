@@ -24,10 +24,12 @@
 
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/protocol.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
 #include "../src/chunk_store_internal.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/feed_slot_records.hpp"
 #include "../src/populated_index_format.hpp"
 #include "../src/store_manifest.hpp"
@@ -62,7 +64,7 @@ void ExpectError(const std::string& reply, const std::string& part) {
         "PROTOCOL", "AUTH_REQUIRED", "AUTH_FAILED", "SYNTAX", "UNKNOWN_COMMAND",
         "INVALID_ARGUMENT", "OUT_OF_RANGE", "NO_TABLE", "PERMISSION_DENIED", "TABLE_EXISTS",
         "VERSION_MISMATCH", "SCHEMA_MISMATCH", "CONFLICT", "MIGRATION_MISMATCH", "SLOT_BUSY",
-        "SLOT_LOST", "BUSY", "INTERNAL", "OUTCOME_UNKNOWN", "DISK_FULL", "RATE_LIMITED"};
+        "SLOT_LOST", "BUSY", "INTERNAL", "OUTCOME_UNKNOWN", "DISK_FULL", "RATE_LIMITED", "CANCELLED"};
     const bool has_code = std::find(std::begin(known_codes), std::end(known_codes), code) != std::end(known_codes);
     const bool matches = has_code
         ? reply.starts_with("-ERR " + code + " ") &&
@@ -239,6 +241,10 @@ void TestDescribeRevisionAndReadOnlyUnknown() {
     assert(Contains(reply, "$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n"));
     assert(Contains(engine.Execute(session, "GET BLOCK 0 0 FROM world COLUMNS id WITH VERSION\r\n"),
                     "*2\r\n:" + std::to_string(committed) + "\r\n*1\r\n:1\r\n"));
+    ExpectReply(engine.Execute(session, "GET BLOCKS (0 0), (1 0) FROM world COLUMNS id\r\n"),
+        "*2\r\n*1\r\n:1\r\n_\r\n");
+    ExpectError(engine.Execute(session, "SET CHUNK 0 0 IN world BLOCKS (SET 0 0 id=2)\r\n"),
+        "INVALID_ARGUMENT opened its data directory read-only");
 }
 
 void TestHello() {
@@ -257,7 +263,7 @@ void TestHello() {
     chunkdb::SessionState before;
     const auto early_payload = engine.PlanPayload(before, "SET CHUNK 0 0 IN world $1\r\n");
     assert(early_payload.plan == CommandEngine::PayloadPlan::kDiscard && early_payload.frame_count == 0U);
-    assert(early_payload.reject_response == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+    assert(early_payload.reject_response == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
     const auto wrong_hello = engine.PlanPayload(before, "HELLO 4 USER admin $1\r\n");
     assert(wrong_hello.plan == CommandEngine::PayloadPlan::kDiscard && wrong_hello.frame_count == 0U);
     chunkdb::SessionState retrying;
@@ -278,10 +284,10 @@ void TestHello() {
     for (const auto& line : {twelve + ",o13=$13\r\n", twelve + ",o13=$13 BOGUS\r\n", twelve + ",o2=$13\r\n"}) {
         const auto too_many = engine.PlanPayload(retrying, line);
         assert(too_many.plan == CommandEngine::PayloadPlan::kDiscard && too_many.frame_count == 0U);
-        assert(too_many.reject_response == "-ERR PROTOCOL reason=protocol HELLO takes at most 12 parameters\r\n");
+        assert(too_many.reject_response == "-ERR PROTOCOL reason=hello_parameter_limit HELLO takes at most 12 parameters\r\n");
     }
     chunkdb::SessionState refused;
-    assert(engine.RejectPayload(refused, twelve, "-ERR PROTOCOL reason=protocol HELLO takes at most 12 parameters\r\n")
+    assert(engine.RejectPayload(refused, twelve, "-ERR PROTOCOL reason=hello_parameter_limit HELLO takes at most 12 parameters\r\n")
                .starts_with("-ERR PROTOCOL "));
     assert(refused.close_after_reply && refused.failed_auth_attempts == 0U);
     ExpectError(engine.Execute(before, "GET BLOCK 0 0 FROM world\r\n"), "PROTOCOL expected HELLO 3");
@@ -342,6 +348,9 @@ void TestHello() {
         "watch_area_replace",
         "watch_catalog",
         "watch_channel",
+        "slot_members",
+        "block_batches",
+        "secondary_indexes",
     };
     constexpr std::string_view kWirePrefix[]{
         "protocol_foundation",
@@ -367,6 +376,10 @@ void TestHello() {
         "messages",
         "slot_partitions",
         "replication_watch",
+        "watch_channel",
+        "slot_members",
+        "block_batches",
+        "secondary_indexes",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
     const auto features_at = hello.find(kFeaturesKey);
@@ -501,6 +514,19 @@ void TestBitStringTable() {
     ExpectError(f.Run("DELETE BLOCK 5 5 FROM plain IF VERSION " + std::to_string(version + 1)), "VERSION_MISMATCH");
     (void)VersionOf(f.Run("DELETE BLOCK 5 5 FROM plain IF VERSION " + std::to_string(version)));
     ExpectReply(f.Run("GET BLOCK 5 5 FROM plain"), "_\r\n");
+}
+
+void TestPackedBlockReadValues() {
+    Fixture f;
+    ExpectReply(f.Run("CREATE TABLE packed (aligned u8 DEFAULT 0, small bits(3) NULL, wide bits(65) NULL) CHUNK 2 x 2"),
+        "+OK\r\n");
+    const std::string wide = "1" + std::string(63U, '0') + "1";
+    (void)VersionOf(f.Run("SET BLOCK 1 1 IN packed aligned=200, small=b'101', wide=b'" + wide + "'"));
+    const std::string wide_bytes = "\x01" + std::string(7U, '\0') + "\x01";
+    const auto small = chunkdb::Protocol::Bulk("\x05");
+    const auto bulk = chunkdb::Protocol::Bulk(wide_bytes);
+    ExpectReply(f.Run("GET BLOCK 1 1 FROM packed"), "*3\r\n:200\r\n" + small + bulk);
+    ExpectReply(f.Run("GET BLOCK 1 1 FROM packed COLUMNS wide, small"), "*2\r\n" + bulk + small);
 }
 
 void TestPlanParameters() {
@@ -775,6 +801,44 @@ void TestNonAsciiLiteral() {
     ExpectReply(f.Run("GET BLOCK 0 0 FROM world COLUMNS name"), "*1\r\n$" + std::to_string(text.size()) + "\r\n" + text + "\r\n");
 }
 
+void TestSetChunkBlockEdits() {
+    Fixture f;
+    ExpectReply(f.Run("CREATE TABLE p (n u8 REQUIRED, name text(8) NULL) CHUNK 2 x 2 x 2 "
+        "CHUNK COLUMNS (owner u8 REQUIRED)"), "+OK\r\n");
+    const std::string batch = "SET CHUNK -1 0 -1 IN p BLOCKS ";
+    const std::string points = "GET BLOCKS (-2 0 -2), (-1 1 -1), (-2 1 -1) FROM p";
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1)"), "INVALID_ARGUMENT REQUIRED chunk columns");
+    (void)VersionOf(f.Run("SET CHUNK -1 0 -1 IN p META owner=5"));
+    (void)VersionOf(f.Run("SET BLOCK -1 1 -1 IN p n=8"));
+    const auto previous = VersionOf(f.Run("SET BLOCK -2 0 -2 IN p n=9, name='keep'"));
+    const auto old = f.Run(points + " WITH VERSION");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1), (SET -2 1 -1 name='bad')"), "INVALID_ARGUMENT");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1), (DELETE -2 0 -2)"), "INVALID_ARGUMENT appears twice");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1), (DELETE 0 0 -2)"), "INVALID_ARGUMENT named chunk");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1) IF ABSENT"), "VERSION_MISMATCH");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=1) IF VERSION " + std::to_string(previous - 1U)), "VERSION_MISMATCH");
+    ExpectReply(f.Run(points + " WITH VERSION"), old);
+
+    const auto changed = VersionOf(f.Run(batch + "(SET -2 0 -2 n=$2), (DELETE -1 1 -1), "
+        "(SET -2 1 -1 n=3, name=$1) IF VERSION " + std::to_string(previous), {"new", LittleEndian(1U, 8U)}));
+    assert(changed > previous);
+    const auto applied = "*3\r\n*2\r\n:1\r\n$4\r\nkeep\r\n_\r\n*2\r\n:3\r\n$3\r\nnew\r\n";
+    ExpectReply(f.Run(points), applied);
+    assert(VersionOf(f.Run(batch + "(SET -2 0 -2 n=1)")) == changed);
+
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(batch + "(SET -2 0 -2 n=4), (DELETE -2 1 -1)"), "_\r\n");
+    ExpectError(f.Run(batch + "(SET -2 0 -2 n=5), (SET -2 1 -1 name='bad')"), "INVALID_ARGUMENT");
+    ExpectReply(f.Run(points + " COLUMNS n WITH VERSION"), "*3\r\n*2\r\n_\r\n*1\r\n:4\r\n*2\r\n_\r\n_\r\n*2\r\n_\r\n_\r\n");
+    ExpectReply(f.Run("ROLLBACK"), "+OK\r\n");
+    ExpectReply(f.Run(points), applied);
+
+    ExpectReply(f.Run("BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(batch + "(SET -2 0 -2 n=4), (DELETE -2 1 -1)"), "_\r\n");
+    assert(VersionOf(f.Run("COMMIT")) > changed);
+    ExpectReply(f.Run(points + " COLUMNS n"), "*3\r\n*1\r\n:4\r\n_\r\n_\r\n");
+}
+
 void TestAreaStatements() {
     Fixture f;
     (void)VersionOf(f.Run("SET BLOCK 0 0 IN world id = 1, name = 'x'"));
@@ -921,6 +985,62 @@ void TestTableStatements() {
     // Presence and payload of a bool table: 1 + 1 bytes for 2 x 2 blocks,
     // 8 + 8 for 8 x 8.
     assert(plan.parameter_limits.at(0) == small + 14U);
+}
+
+void TestSecondaryIndexDDL() {
+    Fixture f;
+    ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "feature_disabled");
+    const auto manifest_path = f.dir.path() / "tables" / "world";
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    ExpectReply(f.Run("ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
+    assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    ExpectError(f.Run("CREATE INDEX by_name ON world (name)"), "require a fixed-width block column");
+    ExpectError(f.Run("CREATE INDEX bad ON world (missing)"), "unknown block column");
+    ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
+    const auto describe = f.Run("DESCRIBE world");
+    assert(Contains(describe, "$7\r\nindexes\r\n*1\r\n%4\r\n"));
+    assert(Contains(describe, "$6\r\ncolumn\r\n$2\r\nid\r\n"));
+    ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "index_exists");
+    ExpectReply(f.Run("CREATE INDEX IF NOT EXISTS by_id ON world (name)"), "+OK\r\n");
+    ExpectError(f.Run("ALTER TABLE world RENAME COLUMN id TO renamed"), "drop index 'by_id'");
+    ExpectError(f.Run("ALTER TABLE world DROP COLUMN id"), "drop index 'by_id'");
+    ExpectError(f.Run("ALTER TABLE world ALTER COLUMN id TYPE u16"), "drop index 'by_id'");
+    ExpectReply(f.Run("ALTER TABLE world ADD COLUMN extra u8 NULL"), "+OK\r\n");
+    assert(Contains(f.Run("DESCRIBE world"), "$5\r\nby_id\r\n"));
+    ExpectReply(f.Run("DROP INDEX by_id ON world"), "+OK\r\n");
+    assert(!Contains(f.Run("DESCRIBE world"), "$7\r\nindexes\r\n"));
+    assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
+    assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
+    assert(!std::filesystem::exists(f.dir.path() / "tables" / "world" / "indexes" / "1"));
+    ExpectReply(f.Run("DROP INDEX IF EXISTS by_id ON world"), "+OK\r\n");
+    ExpectError(f.Run("DROP INDEX by_id ON world"), "index_not_found");
+    ExpectReply(f.Run("ALTER TABLE world RENAME COLUMN id TO renamed"), "+OK\r\n");
+}
+
+void TestCancelSecondaryIndexBuild() {
+    Fixture f;
+    ExpectReply(f.Run("ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    assert(VersionOf(f.Run("SET BLOCK 0 0 IN world id = 7")) != 0U);
+    chunkdb::StatementControl control(chunkdb::StatementControl::Clock::time_point{}, 0U);
+    assert(control.Start());
+    bool stopped = false;
+    chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& directory) {
+        if (stopped || directory.parent_path().filename() != "indexes") return;
+        const auto progress = control.progress();
+        // Creating the directory may sync it before the first chunk is read.
+        if (!progress || progress->chunks_done != 1U) return;
+        assert(progress->chunks_total == 1U);
+        stopped = control.RequestStop(chunkdb::StatementStopReason::kCancelled);
+    });
+    {
+        const chunkdb::ScopedStatementControl statement(&control);
+        ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "CANCELLED");
+    }
+    chunkdb::SetDirectorySyncObserverForTests({});
+    assert(stopped && f.catalog->Require("world")->Info().indexes.empty());
+    assert(!std::filesystem::exists(f.dir.path() / "tables" / "world" / "indexes" / "1"));
+    ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
 }
 
 // A column type is checked before its DEFAULT is read or encoded, in CREATE
@@ -1424,14 +1544,18 @@ int main(int argc, char** argv) {
     TestParameters();
     TestErrors();
     TestBitStringTable();
+    TestPackedBlockReadValues();
     TestPlanParameters();
     TestPlanParametersBoundsTheirTotal();
     TestDistinctLargeMaximumParameters();
     TestChunkStatements();
+    TestSetChunkBlockEdits();
     TestAreaStatements();
     TestPagedAreaInTransactionAfterEmptyingWrite();
     TestAreaFromFiles();
     TestTableStatements();
+    TestSecondaryIndexDDL();
+    TestCancelSecondaryIndexBuild();
     TestColumnTypeBeforeDefault();
     TestConditionalObjects();
     TestConcurrentConditionalCreate();

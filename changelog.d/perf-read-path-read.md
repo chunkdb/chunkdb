@@ -1,0 +1,2 @@
+- Reduce temporary allocations and repeated work in GET BLOCK, GET CHUNK and GET AREA replies. (#138)
+- Check remaining area page space before encoding a row and release the chunk lock before decoding fixed block values. (#138)
