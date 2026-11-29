@@ -61,6 +61,7 @@ A filesystem rollback or a cold copy of the directory keeps the epoch: consumers
 
 Backups leave `chunkdb.catalog` out: a restored directory starts a new epoch, and an offline restore also gives it a new `data_dir_id`.
 RESTORE TABLE and SWAP TABLES are catalog statements in the same directory and take revisions like the others.
+`chunkdb_restore --table` marks an existing catalog's record before publishing the table, so the next writer start moves past positions recorded before the restore.
 
 ## Failures
 

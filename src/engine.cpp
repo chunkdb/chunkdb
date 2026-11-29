@@ -3,6 +3,7 @@
 #include "backup.hpp"
 #include "catalog_feed.hpp"
 #include "chunk_store_internal.hpp"
+#include "durability_io.hpp"
 #include "source_address.hpp"
 
 #include <algorithm>
@@ -942,8 +943,9 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
             return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}, {"table", outcome->table()}});
         return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}});
     }
+    const auto* sync = dynamic_cast<const SyncFailedError*>(&error);
     if (const auto* io = dynamic_cast<const std::system_error*>(&error);
-        io != nullptr && io->code() == std::errc::no_space_on_device)
+        io != nullptr && io->code() == std::errc::no_space_on_device && (!sync || !sync->fenced_table()))
         return Protocol::Error("DISK_FULL", "storage has no free space; free space before retrying", {{"reason", "disk_full"}});
     LogMessage(
         LogLevel::kError,
@@ -1119,7 +1121,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     }
     entry("connection_id", session.connection_id);
     Protocol::AppendBulk(reply, "features");
-    Protocol::AppendArrayHeader(reply, 21);
+    Protocol::AppendArrayHeader(reply, 22);
     Protocol::AppendBulk(reply, "protocol_foundation");
     Protocol::AppendBulk(reply, "ordered_versions");
     Protocol::AppendBulk(reply, "read_metadata");
@@ -1141,6 +1143,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     Protocol::AppendBulk(reply, "block_selection");
     Protocol::AppendBulk(reply, "replication_apply");
     Protocol::AppendBulk(reply, "messages");
+    Protocol::AppendBulk(reply, "slot_partitions");
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, session.hello_options.client_name ? 2U : 1U);
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));

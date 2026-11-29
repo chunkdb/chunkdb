@@ -276,6 +276,36 @@ void SlotImageDimensions() {
     assert(!std::filesystem::exists(fixture.root / kMigrationsFileName));
 }
 
+void SlotImageRequiresPartitionsFeature() {
+    for (const bool partitioned_before : {false, true}) {
+        Fixture fixture;
+        fixture.table.features.incompat &= ~kFeatureSlotPartitions;
+        const auto manifest = SerializeStoreManifest(fixture.table);
+        const auto manifest_path = "tables/default/table.manifest";
+        const auto slots_path = "tables/default/chunkdb.slots";
+        Save(fixture.root / manifest_path, manifest);
+        FeedSlotRecords records{fixture.table.store_id, 0U, {{"first", 0U, false}}};
+        if (partitioned_before) records.slots.front().partitions.resize(2U);
+        const auto before = SerializeFeedSlotRecords(records);
+        Save(fixture.root / slots_path, before);
+        records.slots.front().partitions.clear();
+        records.slots.push_back({"next", 0U, false});
+        if (!partitioned_before) records.slots.back().partitions.resize(2U);
+        const auto after = SerializeFeedSlotRecords(records);
+        auto journal = fixture.Journal();
+        journal.record.statement = "CREATE SLOT 'next' ON default";
+        journal.files = {{manifest_path, manifest, manifest}, {slots_path, before, after},
+            {std::string(kMigrationsFileName), std::nullopt, EncodeMigrationRecords(fixture.data_id, {journal.record})}};
+        const auto pending = EncodeMigrationJournal(journal);
+        Save(fixture.root / kMigrationPendingFileName, pending);
+        Reject([&] { CompleteMigrationJournal(fixture.root, journal); });
+        assert(LoadFile(fixture.root / manifest_path) == manifest);
+        assert(LoadFile(fixture.root / slots_path) == before);
+        assert(LoadFile(fixture.root / kMigrationPendingFileName) == pending);
+        assert(!std::filesystem::exists(fixture.root / kMigrationsFileName));
+    }
+}
+
 void JournalStatementRestrictions() {
     Fixture fixture;
     const auto unsupported = [](auto&& call) {
@@ -592,6 +622,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--slot-dimensions") { SlotImageDimensions(); return 0; }
     RecordTextWithoutGrammar(); RecordTextUtf8();
     Records(); RecordDamage(); JournalAndVerification(); JournalDamage(); DiskIdentity(); CompletionPreflight(); DirectoryPublication(); PathAliases();
-    JournalStatementRestrictions(); ConditionalLedgerOnlyCodec(); SlotImageDimensions(); CatalogOperationJournal();
-    std::cout << "14 migration codec and verification groups passed\n";
+    JournalStatementRestrictions(); ConditionalLedgerOnlyCodec(); SlotImageDimensions(); SlotImageRequiresPartitionsFeature();
+    CatalogOperationJournal();
+    std::cout << "15 migration codec and verification groups passed\n";
 }
