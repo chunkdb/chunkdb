@@ -8,7 +8,8 @@ namespace chunkdb {
 
 struct MigrationTestHook {
     enum class Point { kBeforeAdmission, kPrepared, kAfterDecision, kBeforeTableExclusive, kBeforeUserUpdate, kBeforeCatalogAdmission, kBeforeNarrowingScan, kBeforeTxnLeaseWait, kBeforeTxnCohortPublication, kBeforeUserPublication,
-        kAfterBackupPinRelease, kAfterAdmissionResume, kMigrationCreateStaged, kBeforeListingAdmission };
+        kAfterBackupPinRelease, kAfterAdmissionResume, kMigrationCreateStaged, kBeforeListingAdmission,
+        kBeforePromotionCopy, kBeforeReadOnlyTableInventory };
     virtual ~MigrationTestHook() = default;
     virtual void Run(Point point, std::string_view name) = 0;
 };

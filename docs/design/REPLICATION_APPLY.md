@@ -24,6 +24,7 @@ MIGRATE applies the same refusal to ALTER TABLE and CREATE SLOT steps on a follo
 It serves reads, read-only transactions, WATCH, SCAN CHUNKS, DESCRIBE and SHOW TABLE STATS, and takes DROP TABLE, RENAME TO, SWAP TABLES and ALTER TABLE SET of its local options (durability, checkpoints, feed and slot limits).
 Follower checkpoints keep empty chunks.
 BACKUP of the follower and RESTORE TABLE give a writable table with a new epoch and lineage pointing to the primary's epoch at the cut.
+[PROMOTE TABLE](FAILOVER.md) ends follower mode under the existing table name and publishes a new epoch at the applied cut.
 
 ## APPLY
 

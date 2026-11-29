@@ -19,6 +19,15 @@ namespace chunkdb {
 struct TableRuntimeStats {
     std::string table;
     StoreRuntimeStats stats{};
+    std::optional<std::uint64_t> present_blocks{};
+    std::optional<std::uint64_t> image_bytes{};
+    std::optional<std::uint64_t> wal_bytes{};
+    std::optional<std::uint64_t> archive_bytes{};
+    std::optional<std::uint64_t> index_bytes{};
+    std::optional<std::uint64_t> wal_archive_bytes{};
+    std::optional<std::uint64_t> cache_bytes{};
+    std::optional<std::uint64_t> feed_bytes{};
+    std::optional<std::uint64_t> open_transactions{};
 };
 
 // Thread-safe runtime metrics with bounded label cardinality: every label

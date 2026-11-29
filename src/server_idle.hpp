@@ -4,6 +4,7 @@
 #include "chunkdb/byte_budget.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
+#include "statement_control.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -17,7 +18,7 @@
 
 namespace chunkdb {
 class ChunkServer;
-class StatementControl;
+struct FeedDeliveryTestHook;
 struct ServerConnection;
 
 // The bound of a worker's first wait after a reply on a plain POSIX socket,
@@ -63,7 +64,10 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     bool Initialize(ServerConnection& connection);
     bool Progress(ServerConnection& connection);
     bool Read(ServerConnection& connection);
-    bool Parse(ServerConnection& connection, bool worker = false);
+    bool ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook);
+    // A gathering worker can already own the record mutex for a complete,
+    // frame-free PING that needs neither admission nor deadline registration.
+    bool Parse(ServerConnection& connection, bool worker = false, bool record_locked = false);
     // keep: the writing worker waits for this connection's next request, so
     // its ordinary reply reservation, data line credit and buffers stay.
     // now: a clock reading the caller took just before, for the held-back
@@ -71,6 +75,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     bool Write(ServerConnection& connection, bool keep = false,
         std::optional<std::chrono::steady_clock::time_point> now = std::nullopt);
     bool WriteBuffer(ServerConnection& connection);
+    void ResetRequest(ServerConnection& connection, bool keep);
     void StreamBackup(ServerConnection& connection, WorkerWait& wait,
         const std::shared_ptr<StatementControl>& control,
         const std::function<void(const BackupStreamWrite&)>& produce, bool& close_on_error);
@@ -78,6 +83,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     void ReleaseKept(ServerConnection& connection);
     // listing: a SHOW CONNECTIONS reply, charged to the listing reserve.
     void Reply(ServerConnection& connection, std::string response, bool listing = false);
+    void ReplyStopped(ServerConnection& connection, StatementStopReason reason, bool keep_reply_credit = false);
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, bool control);
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, server_detail::ConnectionByteBudget& pool);
     bool RejectProtocol(ServerConnection& connection, const std::exception& error);

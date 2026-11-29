@@ -210,6 +210,15 @@ void TestChannelBindingEvents() {
         LineWith(lines, {"\"event\":\"login\"", "\"connection\":24", "\"user\":\"admin\"", "\"ok\":false",
                          "\"error_code\":\"AUTH_FAILED\"", "\"reason\":\"channel_binding_required\""});
     }
+    {
+        Engine e(chunkdb::EngineConfig{.max_auth_failures = 1U});
+        auto relayed = tls(e, 25);
+        assert(bound_login(e, relayed, relay).starts_with(
+            "-ERR AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding "));
+        assert(relayed.close_after_reply);
+        LineWith(Lines(e.audit_path), {"\"connection\":25", "\"user\":\"admin\"", "\"error_code\":\"AUTH_FAILED\"",
+                                      "\"reason\":\"channel_binding\""});
+    }
     chunkdb::EngineConfig config;
     config.require_channel_binding = true;
     Engine strict(config);

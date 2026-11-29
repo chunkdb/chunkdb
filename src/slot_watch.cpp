@@ -310,6 +310,20 @@ bool SlotWatch::ExpireAckDeadline(std::chrono::steady_clock::time_point now) {
     if (cancelled_ || unwatch_) return false;
     return AckDeadlineExpiredLocked(now);
 }
+std::optional<std::chrono::steady_clock::time_point> SlotWatch::AckDeadline() const {
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::milliseconds;
+    if (!options_.ack_timeout_ms) return std::nullopt;
+    std::lock_guard lock(mutex_);
+    if (cancelled_ || unwatch_ || takeover_ || finished_ || ack_expired_ ||
+        receipts_.empty() || !receipts_.front().sent) return std::nullopt;
+    constexpr auto max_ms = std::chrono::duration_cast<Milliseconds>(Clock::duration::max()).count();
+    if (*options_.ack_timeout_ms > static_cast<std::uint64_t>(max_ms)) return std::nullopt;
+    const auto timeout = std::chrono::ceil<Clock::duration>(Milliseconds(static_cast<Milliseconds::rep>(*options_.ack_timeout_ms)));
+    const auto sent = *receipts_.front().sent;
+    if (sent >= Clock::time_point::max() - timeout) return std::nullopt;
+    return sent + timeout;
+}
 bool SlotWatch::AckDeadlineExpiredLocked(std::chrono::steady_clock::time_point now) {
     if (ack_expired_) return true;
     if (!options_.ack_timeout_ms || receipts_.empty() || !receipts_.front().sent) return false;
@@ -362,13 +376,32 @@ void SlotWatch::Unwatch() {
     }
     unwatch_ = true;
 }
+void SlotWatch::NotifySocket() noexcept {
+    if (io_ready_.load(std::memory_order_acquire)) {
+        if (auto notifier = notifier_.lock()) {
+            notifier->WakeSlotSocket(*this);
+            return;
+        }
+    }
+    if (options_.notify) options_.notify();
+}
+void SlotWatch::NotifyWork(WorkSignal signal) noexcept {
+    if (io_ready_.load(std::memory_order_acquire)) {
+        if (auto notifier = notifier_.lock()) {
+            notifier->WakeSlotWork(*this, signal);
+            return;
+        }
+    }
+    if (options_.notify) options_.notify();
+}
 void SlotWatch::Cancel() noexcept {
     CancelAt(!member_generation_.empty() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{});
 }
 void SlotWatch::CancelAt(std::chrono::steady_clock::time_point now) noexcept {
     {
         std::lock_guard lock(mutex_);
-        if (!member_generation_.empty() && !cancelled_) {
+        if (cancelled_ || (finished_ && member_generation_.empty())) return;
+        if (!member_generation_.empty()) {
             disconnected_at_ = now;
             if ((active_ || member_reply_sent_) && !unwatch_ && !finished_ && !AckDeadlineExpiredLocked(now)) {
                 if (const auto claim = generation_.lock())
@@ -379,7 +412,8 @@ void SlotWatch::CancelAt(std::chrono::steady_clock::time_point now) noexcept {
     }
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterSlotCancel, 0U);
-    if (options_.notify) options_.notify();
+    NotifyWork();
+    NotifySocket();
 }
 void SlotWatch::MarkTakeoverReady() noexcept {
     takeover_ready_.store(true, std::memory_order_release);
@@ -390,6 +424,7 @@ void SlotWatch::MemberReplySent() {
 }
 bool SlotWatch::Activate() {
     std::lock_guard lock(mutex_);
+    io_ready_.store(true, std::memory_order_release);
     return !std::exchange(active_, true);
 }
 void SlotWatch::RequestTakeoverAndWait() {
@@ -398,7 +433,8 @@ void SlotWatch::RequestTakeoverAndWait() {
     lock.unlock();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterTakeoverFence, 0U);
-    if (options_.notify) options_.notify();
+    NotifyWork();
+    NotifySocket();
     lock.lock();
     closed_cv_.wait(lock, [&] { return finished_ && socket_closed_; });
     if (takeover_error_) std::rethrow_exception(takeover_error_);
@@ -411,6 +447,7 @@ bool SlotWatch::ReleaseConnectionForReturn() {
         if (generation->takeover_pending.load(std::memory_order_acquire)) return false;
         takeover_ready_.store(false, std::memory_order_release);
     } else takeover_ready_.store(false, std::memory_order_release);
+    io_ready_.store(false, std::memory_order_release);
     ReleaseMember();
     return true;
 }
@@ -452,7 +489,7 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     merge_.Clear();
     merged_.reset();
     prepared_.reset();
-    (void)LeaveExcessQueue();  // Finish wakes the worker for the next waiter.
+    (void)LeaveExcessQueue();  // The credit wake also serves the next waiter.
     archive_.reset();
     live_.reset();
     claim_.reset();
@@ -485,7 +522,8 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     closed_cv_.notify_all();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterSlotFinish, 0U);
-    if (options_.notify) options_.notify();
+    NotifyWork(WorkSignal::kCredit);
+    NotifySocket();
 }
 bool SlotWatch::FlushAck(bool force) {
     std::uint64_t acknowledged;
@@ -566,18 +604,23 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
         if (excess && queues) prepared.Drop(); // Only the head keeps a frame above the share built.
         return Admission::kWait;
     };
+    const auto wait_for_table_credit = [&] {
+        waiting_table_credit_ = true;
+        return wait_elsewhere();
+    };
     // Unacknowledged receipts stay within the share; the first one always fits.
     const auto held = receipts_.size() * kReceiptBytes;
     if (held != 0U && (held > quota_ || receipt_bytes > quota_ - held)) return wait_elsewhere();
     if (!excess) {
         if (held > quota_ - charge || unsent_ > quota_ - charge - held) return wait_elsewhere();
         if (!prepared.built) return Admission::kBuild;
-        if (!Charge(*table_bytes_, charge, table_budget)) return wait_elsewhere();
+        if (!Charge(*table_bytes_, charge, table_budget)) return wait_for_table_credit();
     } else if (!queues) {
         // Progress and resync frames are a few bytes and are rebuilt for each
         // attempt, so they never queue: they use the pool whenever this watch
         // has no unsent output and the pool has room.
-        if (unsent_ != 0U || !Charge(pool_->bytes, size, table_budget)) return Admission::kWait;
+        if (unsent_ != 0U) return Admission::kWait;
+        if (!Charge(pool_->bytes, size, table_budget)) return wait_for_table_credit();
         excess_ = size;
         for (auto& output : prepared.next) output.excess = true;
     } else {
@@ -589,8 +632,15 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
         std::lock_guard pool_lock(pool_->mutex);
         auto& waiters = pool_->waiters;
         if (!queued_) { waiters.push_back(this); queued_ = true; }
-        if (waiters.front() != this) { prepared.Drop(); return Admission::kWait; }
-        if (size > table_budget - std::min(table_budget, pool_->bytes.load(std::memory_order_acquire))) return Admission::kWait;
+        if (waiters.front() != this) {
+            waiting_pool_turn_ = true;
+            prepared.Drop();
+            return Admission::kWait;
+        }
+        if (size > table_budget - std::min(table_budget, pool_->bytes.load(std::memory_order_acquire))) {
+            waiting_table_credit_ = true;
+            return Admission::kWait;
+        }
         if (!prepared.built) return Admission::kBuild;
         // Only the catch-up worker charges, so no admission saw a refund.
         if (!Charge(pool_->bytes, size, table_budget)) return Admission::kWait;
@@ -599,9 +649,11 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
             Release(0U, size);
             waiters.pop_front(); queued_ = false; left_head = true;
             prepared.Drop();
+            waiting_table_credit_ = true;
             return Admission::kWait;
         }
         waiters.pop_front(); queued_ = false;
+        left_head = true;
         excess_ = size;
         for (auto& output : prepared.next) output.excess = true;
     }
@@ -615,7 +667,7 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     { std::lock_guard lock(mutex_); if (!output_.empty()) return false; }
     if (!prepared_ || prepared_->original != original || prepared_->schema != schema_ || prepared_->filtered != filtered) {
         // A different entry gives up this watch's place in the pool queue.
-        if (LeaveExcessQueue() && options_.notify) options_.notify();
+        if (LeaveExcessQueue()) NotifyWork(WorkSignal::kPoolTurn);
         prepared_.emplace();
         prepared_->original = original;
         prepared_->schema = schema_;
@@ -626,13 +678,13 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     for (;;) {
         bool left_head = false;
         const auto admission = Admit(*prepared_, left_head);
-        if (left_head && options_.notify) options_.notify(); // The next waiter may proceed.
+        if (left_head) NotifyWork(WorkSignal::kPoolTurn); // The next waiter may proceed.
         if (admission == Admission::kAdmitted) break;
         if (admission == Admission::kWait) return false;
         Build(*prepared_);
     }
     // A frame that fits the share after all leaves the queue; success wakes the next waiter.
-    if (queued_) (void)LeaveExcessQueue();
+    if (queued_ && LeaveExcessQueue()) NotifyWork(WorkSignal::kPoolTurn);
     const auto kind = prepared_->kind;
     const auto schema_version = prepared_->schema_version;
     const auto size = prepared_->size;
@@ -645,19 +697,19 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kSchema) schema_ = schema_version;
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kProgress)
         next_progress_ = std::chrono::steady_clock::now() + options_.progress_interval;
-    if (options_.notify) options_.notify();
+    NotifySocket();
     return true;
 }
 bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     // The cursor has passed the merged pushes; no progress before their frame.
     if (Merging()) return FlushMerge();
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_progress_) return false;
+    if (now < next_progress_) { progress_wait_ = next_progress_; return false; }
     next_progress_ = now + options_.progress_interval;
     auto position = cursor_;
     if (joined_ && live_ && !pending_) {
         const auto live_position = live_->Progress();
-        if (!live_position) return false;
+        if (!live_position) { progress_wait_ = next_progress_; return false; }
         position.revision = std::max(position.revision, live_position->revision);
     }
     position.revision = std::min(position.revision, durable_watermark);
@@ -784,7 +836,11 @@ bool SlotWatch::Work() {
     }
     if (!pending_) pending_ = live_->Next();
     if (!pending_) return Progress(slot.durable_watermark) || changed;
-    if (pending_->kind == FeedEntry::Kind::kEnd) throw TableNotFoundError("watched table was dropped");
+    if (pending_->kind == FeedEntry::Kind::kEnd) {
+        const auto cause = table_->watch_end_cause_.load(std::memory_order_acquire);
+        if (cause == FeedEndCause::kDropped) throw TableNotFoundError(std::string(FeedEndMessage(cause)));
+        throw std::runtime_error(std::string(FeedEndMessage(cause)));
+    }
     if (pending_->kind == FeedEntry::Kind::kResync) {
         join_ = pending_->position.revision;
         joined_ = false;
@@ -847,6 +903,9 @@ bool SlotWatch::FlushMerge() {
     return true;
 }
 bool SlotWatch::WorkStep() {
+    progress_wait_.reset();
+    waiting_table_credit_ = false;
+    waiting_pool_turn_ = false;
     { std::lock_guard lock(mutex_); if (finished_ || (!active_ && !cancelled_)) return false; }
     const auto finish_failure = [&](std::string_view code, std::string_view message, const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer, "slot watch terminated", {{"error", error.what()}});
@@ -863,9 +922,11 @@ bool SlotWatch::WorkStep() {
         // A loss reason belongs to SLOT_LOST, not to a table that ended.
         const auto* lost = code == "SLOT_LOST" ? dynamic_cast<const FeedSlotLostError*>(&error) : nullptr;
         const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error);
-        const auto reply = outcome ? Protocol::Error("OUTCOME_UNKNOWN", message.substr(0U, 96U), {{"stage", outcome->stage()}})
-            : lost ? Protocol::Error(code, message.substr(0U, 96U), {{"reason", lost->reason()}})
-                                : Protocol::Error(code, message.substr(0U, 96U));
+        const auto detail = message.substr(0U, 96U);
+        const auto reply = outcome
+            ? Protocol::Error("OUTCOME_UNKNOWN", detail, {{"reason", "slot_watch_failed"}, {"stage", outcome->stage()}})
+            : lost ? Protocol::Error(code, detail, {{"reason", "slot_watch_failed"}, {"slot_reason", lost->reason()}})
+                   : Protocol::Error(code, detail, {{"reason", "slot_watch_failed"}});
         Finish(Output{std::make_shared<const std::string>(reply), {}, true, false});
     };
     const auto fail = [&](std::string_view code, const std::exception& error) {
@@ -874,8 +935,9 @@ bool SlotWatch::WorkStep() {
         // A table fenced or recovered is not dropped: say how to resume.
         try {
             if (!table_->Acquire()) {
-                if (const char* ended = table_->ended_.load(std::memory_order_acquire)) {
-                    finish_failure("INTERNAL", ended, error);
+                const auto cause = table_->watch_end_cause_.load(std::memory_order_acquire);
+                if (cause != FeedEndCause::kDropped) {
+                    finish_failure("INTERNAL", FeedEndMessage(cause), error);
                     return;
                 }
                 code = "NO_TABLE";

@@ -13,6 +13,7 @@ namespace chunkdb {
 [[nodiscard]] std::size_t ChunkReplyCaptureBound(const ChunkLayout& layout, std::size_t state_bytes);
 [[nodiscard]] std::size_t BlockReplyCaptureBound(const ChunkLayout& layout, std::span<const std::size_t> columns,
     bool all_columns = false);
+[[nodiscard]] std::size_t BlockBatchReplyCaptureBound(std::size_t decoded_bytes, std::size_t wanted_capacity);
 
 // A reply built in order from framing text and encoded bulk bodies it owns.
 // Joined, it is the ordinary reply; as a continuation, it writes the same

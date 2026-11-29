@@ -53,14 +53,14 @@ KILL CONNECTION id
 
 ## Returns
 
-- PING: `PONG`.
+- PING: `PONG`. A pipeline of PING commands receives one ordered `PONG` per command. Several replies can arrive together. See [protocol framing](../PROTOCOL.md).
 - FLUSH WAL: `OK` after every write acknowledged before its arrival is durable.
 - A failed FLUSH WAL sync reports `OUTCOME_UNKNOWN stage=barrier_sync` and the affected table. Later barriers report the fence until RECOVER TABLE or a writer restart runs recovery. FLUSH WAL still attempts the other tables.
 - SHOW METRICS: Prometheus text, obtained through an authenticated connection with MONITOR or ADMIN on all tables; [chunkdb_exporter](../EXPORTER.md) serves it to Prometheus over HTTP.
 - `chunkdb_connections_rejected_total` counts refusals for invalid PROXY headers and the per-address handshake limit. `chunkdb_background_checkpoints_total` counts checkpoints completed by background maintenance.
 - In SHOW METRICS, `chunkdb_open_wal_streams`, `chunkdb_wal_*`, `chunkdb_evictions_total`, `chunkdb_eviction_*`, `chunkdb_checkpoints_total`, `chunkdb_background_*`, `chunkdb_compressed_checkpoint_images_total`, `chunkdb_empty_chunk_gcs_total`, `chunkdb_unique_loaded_chunks_total`, `chunkdb_txn_history_*`, `chunkdb_table_fenced`, `chunkdb_slot_frontier_frozen` and the [expiry metrics](#notes) have a `table` label.
-  The remaining metrics are server-wide.
   When an exclusive statement holds a table or waits for its leases, when failed change feed cleanup has fenced it, or when it is being dropped, SHOW METRICS can emit its `chunkdb_table_fenced` sample and any applicable expiry samples without waiting for a lease.
+- The [table stats](CHUNKS.md#table-stats) gauges also carry a `table` label. `chunkdb_txn_history_bytes` reports `history_bytes`. The other gauges use `chunkdb_table_` followed by `present_blocks`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `wal_archive_bytes`, `cache_bytes`, `feed_bytes` or `open_transactions`. The first scrape starts background collection of local file usage. The sampler pauses for 10 ms between batches of up to 256 entries and for one second between passes. Scrapes read completed samples from memory. File gauges can be absent before the first sample and after an unsuccessful sample. The continuous archive gauge uses the archiver's separate observations and is absent when archiving is disabled. On a read-only server the local sampler also checks for a new coordinate generation. The present-block gauge reports the last validated snapshot, whether produced by the sampler or by a statement, and is absent until one succeeds.
 - `chunkdb_table_fenced` is 1 for each table that SHOW STATUS reports fenced or frozen, also one out of service, and 0 for each other table. `chunkdb_slot_frontier_frozen` is 1 for each table that SHOW STATUS reports frozen, one with a slot that is not lost whose store failed closed after a durability failure: slot passes stop and the slots' durable `revision` stays until RECOVER TABLE or a restart; it is 0 for each other table that is serving. The [metric names](../EXPORTER.md#metrics) are fixed for 2.x.
 - BACKUP TO returns `tables`, `files`, `bytes`, and `cuts`, in that order. The first three fields are counts. Each entry of `cuts` contains `table`, `epoch`, and `revision`. SKIP DAMAGED appends `skipped`, with one entry per omitted chunk containing `table`, `chunk` coordinates, damaged `file`, `code`, and `detail`.
 - BACKUP STREAM sends the complete backup over the connection. See [backup stream framing](../PROTOCOL.md#backup-stream).
@@ -68,13 +68,13 @@ KILL CONNECTION id
 - RELOAD TLS: `OK` once connections that start from then on use the certificate and key read again from the `--tls-cert` and `--tls-key` files.
 - SHOW CONNECTIONS: an array of maps with `id`, `user`, `peer`, `state`, `statement`, and `progress`.
 - CANCEL: `{cancelled: bool}`, indicating whether cancellation was accepted before the target statement's decision boundary.
-- KILL CONNECTION: `{killed: bool}`, indicating whether closure was requested for the target connection.
+- KILL CONNECTION: `{killed: bool}`, indicating whether closure was requested for the target connection. An accepted self-kill includes `reason: "self_kill"`.
 
 ## Errors
 
 | Error | When | What to do |
 | --- | --- | --- |
-| PERMISSION_DENIED | FLUSH WAL requires a WRITE grant or higher. SHOW METRICS requires MONITOR or ADMIN on `*`. RELOAD TLS requires ADMIN on `*`. Both backup forms require BACKUP or MANAGES USERS. RESTORE TABLE requires MANAGES USERS, ADMIN on `*`, or both BACKUP and ADMIN on the destination name. | Request the required right. |
+| PERMISSION_DENIED | FLUSH WAL requires a WRITE grant or higher. SHOW METRICS requires MONITOR or ADMIN on `*`. RELOAD TLS requires ADMIN on `*`. Both backup forms require BACKUP or MANAGES USERS. RESTORE TABLE requires MANAGES USERS, ADMIN on `*`, or both BACKUP and ADMIN on the destination name. | Check `right` and `table`, then request access. |
 | TABLE_EXISTS | RESTORE TABLE names a table that exists. | Restore under another name with AS. |
 | BUSY | Another backup is running. | Wait for it to finish. |
 | INVALID_ARGUMENT | Backup configuration, destination or source is invalid, the backup has no such table, or its features or stored options differ from what this server serves. | Follow [Backup and restore](../BACKUP.md). |
@@ -84,6 +84,8 @@ KILL CONNECTION id
 | INTERNAL | Required persistence or copying fails, a backed-up chunk is damaged, a restore source is incomplete, damaged or changed, or the server stops a restore before publication. | Check the error and [Durability](../DURABILITY_CONTRACT.md). For a damaged chunk, see [Repair damaged chunks](../BACKUP.md#repair-damaged-chunks). |
 | OUTCOME_UNKNOWN stage=publication_guard_reinstatement | BACKUP TO could not confirm the destination's publication state. | Inspect and verify the destination before retrying. |
 | INVALID_ARGUMENT | RESTORE TABLE names a missing backup. | Check the backup name relative to `--backup-dir`. |
+
+PERMISSION_DENIED includes the required `right` and its `table` scope. See [protocol errors](../PROTOCOL.md#errors-and-uris) and [connection-closing replies](../PROTOCOL.md#connection-closing-replies).
 
 ## Notes
 
@@ -111,12 +113,14 @@ Connection identifiers are exact unsigned integers scoped to the server process.
 A user may list and control connections of the same live user incarnation; ADMIN on `*` permits access to all connections, and MONITOR lists all connections without controlling them.
 Dropping and recreating a user does not grant the replacement user access to the previous user's connections.
 An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains only the statement verb.
-`progress` reports work while RESTORE TABLE is copying or awaiting publication, BACKUP STREAM is sending its file inventory and contents, or CHECK TABLE is checking chunks.
+`progress` reports work while RESTORE TABLE is copying or awaiting publication, BACKUP STREAM is sending its file inventory and contents, CHECK TABLE is checking chunks, or CREATE INDEX is building an index.
 CHECK TABLE reports chunks as files.
+CREATE INDEX adds `chunks_done` and `chunks_total` to the progress map and sets the file and byte counters to zero.
 At other times `progress` is null.
 A listing that exceeds 1048576 encoded bytes returns `OUT_OF_RANGE reason=response_limit` without a partial listing. `BUSY reason=reply_budget` indicates that the listing output reserve is occupied.
 Missing, unauthorized, idle, self, and decision-entered targets return `cancelled: false`. Missing or unauthorized KILL CONNECTION targets return `killed: false`.
 Killing a connection preserves the real outcome of a statement that already entered its decision boundary.
+When KILL wins before the decision on a queued or running statement, the target can receive `CANCELLED reason=connection_killed applied=false` before closing. See [connection-closing replies](../PROTOCOL.md#connection-closing-replies).
 Self-KILL returns its reply before closing the connection.
 These statements also run inside an open or aborted transaction and on a read-only server.
 

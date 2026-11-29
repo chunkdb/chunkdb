@@ -105,6 +105,13 @@ void ReplyParts::Prepend(std::string_view prefix) {
         size_ += prefix.size();
     }
 }
+std::size_t BlockBatchReplyCaptureBound(std::size_t decoded_bytes, std::size_t wanted_capacity) {
+    // A grow holds the previous string and its new buffer, whose capacity can
+    // round up on reserve. The decoded-row allowance includes framing scratch.
+    if (wanted_capacity > (std::numeric_limits<std::size_t>::max() - decoded_bytes) / 3U)
+        throw ReplyAdmissionError("reply capture bound overflows");
+    return decoded_bytes + 3U * wanted_capacity;
+}
 void ReplyParts::AppendBulk(std::vector<std::uint8_t> body) {
     text_ += "$" + std::to_string(body.size()) + "\r\n";
     size_ += text_.size() + body.size();

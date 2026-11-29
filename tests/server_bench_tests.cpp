@@ -251,7 +251,8 @@ void TestSpawnGeometryWithWideBlockWrites() {
     using chunkdb::server_bench::ParseArgs;
     using chunkdb::server_bench::Run;
     const auto args = ParseArgs({"bench", "--chunk-blocks", "3", "--block-bits", "65535", "--server-mode", "spawn",
-        "--port", "0", "--tests", "set,simulation", "--clients", "1", "--pipeline", "2", "--requests", "4", "--keyspace", "3",
+        "--port", "0", "--tests", "set,simulation", "--clients", "1", "--pipeline", "2", "--pipeline-burst",
+        "--requests", "4", "--keyspace", "3",
         "--log-level", "warn"});
     assert(args.chunk_blocks == 3U && args.block_bits == 65535U);
     const auto report = Run(args);
@@ -261,6 +262,26 @@ void TestSpawnGeometryWithWideBlockWrites() {
     assert(report.results[1].name == "simulation" && report.results[1].completed_requests == 4U);
     assert(report.results[1].completed_blocks == 36U);
     assert(report.results[1].payload_bytes == (9U * 65535U + 7U) / 8U + 2U);
+    for (const auto& result : report.results) {
+        assert(result.request_bursts == 4U && result.max_in_flight == 1U);
+    }
+}
+
+void TestPipelineBurst() {
+    using namespace chunkdb::server_bench;
+    assert(!ParseArgs({"bench"}).pipeline_burst);
+    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping,simulation",
+        "--clients", "1", "--pipeline", "3", "--pipeline-burst", "--requests", "5", "--keyspace", "16",
+        "--log-level", "warn"});
+    assert(args.pipeline_burst);
+    const auto report = Run(args);
+    assert(report.pipeline_burst && report.results.size() == 2U);
+    for (const auto& result : report.results) {
+        assert(result.completed_requests == 5U);
+        assert(result.max_in_flight == 3U && result.request_bursts == 2U);
+    }
+    assert(RenderJsonReport(report).find("\"pipeline_burst\":true,") != std::string::npos);
+    assert(RenderJsonReport(report).find("\"request_bursts\":2,") != std::string::npos);
 }
 
 void TestIoTimeoutValidation() {
@@ -885,7 +906,7 @@ void TestShortGridMixAndClippedAreas() {
 void TestChunkReadsCoverNullAndForms() {
     ExternalServerHarness harness("chunk-null");
     chunkdb::SessionState session;
-    assert(harness.engine->Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(harness.engine->Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
     assert(harness.engine->Execute(session, "GET CHUNK 0 0 FROM default\n") == "_\r\n");
     const chunkdb::server_bench::Args args{
         .server_mode = chunkdb::server_bench::ServerMode::kExternal,
@@ -1592,6 +1613,7 @@ int main(int argc, char** argv) {
     TestParseArgsNewFlags();
     TestSpawnGeometryFlagValidation();
     TestSpawnGeometryWithWideBlockWrites();
+    TestPipelineBurst();
     TestIoTimeoutValidation();
     TestBenchmarkReceiveTimeout();
     TestSystemStatsOnTimeout();
