@@ -1,11 +1,13 @@
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <functional>
 #include <future>
 #include <map>
 #include <new>
+#include <system_error>
 
 #include "chunkdb/logging.hpp"
 #include "server_slots_test_utils.hpp"
@@ -52,6 +54,28 @@ struct SlotAckDeadlineTestAccess {
     static std::uint64_t Cursor(const SlotWatch& watch) { return watch.cursor_.revision; }
 };
 struct AckDeadlineIoTestAccess {
+    static void RebalancingMember(ChunkServer& server, const std::shared_ptr<SlotWatch>& slot,
+        const std::function<void()>& fence) {
+        FeedIo io(server);
+        FeedIo::Watch watch;
+        watch.connection = std::make_shared<ServerConnection>();
+        watch.connection->session.slot_watch = slot;
+        io.Pull(watch, 4096U);
+        assert(!watch.output.empty() && watch.offset == 0U);
+        const auto deadline = io.WriteDeadline(watch);
+        assert(deadline);
+        fence();
+        assert(slot->Rebalancing() && !slot->Finished());
+        io.Pull(watch, 4096U);
+        assert(!io.WriteDeadline(watch)); // The poller must not wake for the stale deadline either.
+        assert(!io.ExpireStalledWrite(watch, *deadline + std::chrono::seconds(1)) && !watch.dead);
+        assert(slot->WorkStep() && slot->Finished());
+        io.Pull(watch, 4096U);
+        assert(watch.unwatch && watch.return_ready && !watch.close && watch.output.size() == 1U);
+        assert(watch.output.front().bytes->starts_with(">3\r\n$9\r\nrebalance\r\n"));
+        io.Advance(watch, watch.bytes);
+        assert(slot->ReleaseConnectionForReturn());
+    }
     static void DrainMemberLeave(ChunkServer& server, const std::shared_ptr<SlotWatch>& slot, std::uint64_t revision) {
         FeedIo io(server);
         FeedIo::Watch watch;
@@ -367,6 +391,16 @@ std::shared_ptr<SlotWatch> FeedDeliveryTestAccess::Member(ChunkServer& server, s
         return slot->options_.member && *slot->options_.member == name && !slot->Finished();
     });
     return found == io->slots_.end() ? nullptr : *found;
+}
+
+bool FeedDeliveryTestAccess::Kill(ChunkServer& server, std::uint64_t id) {
+    std::shared_ptr<ServerConnection> connection;
+    {
+        std::lock_guard lock(server.connections_mutex_);
+        const auto found = server.connections_.find(id);
+        if (found != server.connections_.end()) connection = found->second.lock();
+    }
+    return connection && connection->session.connection_controls->kill(SessionControlAccess{.admin_all = true}, id);
 }
 
 // The peer must have stopped reading. A fixed send buffer turns off
@@ -2105,6 +2139,118 @@ void MemberRebalance(Client& client, std::uint64_t revision) {
     assert(client.Command("PING").value == "PONG");
 }
 
+class MemberTransportSchedule final : public FeedDeliveryTestHook {
+  public:
+    explicit MemberTransportSchedule(Point point) : point_(point) {}
+    void Run(Point point, std::size_t) override {
+        std::unique_lock lock(mutex_);
+        if (point == point_ && !paused) {
+            paused = true;
+            changed_.notify_all();
+            changed_.wait(lock, [&] { return released_; });
+        } else if (point == Point::kAfterSlotFinish) {
+            finished = true;
+        } else if (point == Point::kAfterSlotSocketClose) {
+            closed = true;
+        }
+        changed_.notify_all();
+    }
+    void Wait(const bool& flag) {
+        std::unique_lock lock(mutex_);
+        assert(changed_.wait_for(lock, 10s, [&] { return flag; }));
+    }
+    void Release() { std::lock_guard lock(mutex_); released_ = true; changed_.notify_all(); }
+    bool paused = false, finished = false, closed = false;
+
+  private:
+    const Point point_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool released_ = false;
+};
+
+void SlotMemberDropDuringRebalance(bool tls) {
+    MemberTransportSchedule schedule(FeedDeliveryTestHook::Point::kBeforeIoScan);
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect(), alpha = harness.Connect(), beta = harness.Connect();
+    Create(*writer, " PARTITIONS 2");
+    const auto initial = Start(alpha->Command(kAlphaMemberWatch)).second;
+    const auto sent = Set(*writer, 1U);
+    FeedSlotTestAccess::Sync(*harness.catalog->Find("t"));
+    assert(Change(NextChange(*alpha)) == sent);
+
+    FeedDeliveryTestAccess::SetHook(harness.server(), &schedule);
+    Cleanup clear([&] { schedule.Release(); FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    schedule.Wait(schedule.paused);
+    beta->Line(kBetaMemberWatch);
+    schedule.Wait(schedule.finished); // The push is queued, but feed I/O cannot take it yet.
+    writer->Ok("DROP SLOT 'consumer' ON t");
+    schedule.Release();
+    Error(beta->Read(), "SLOT_LOST");
+    MemberRebalance(*alpha, initial); // PING must work after the rebalance even though the claim was dropped.
+    writer->Ok("CREATE SLOT 'consumer' ON t PARTITIONS 2");
+    (void)MemberAssignmentReply(alpha->Command(kAlphaMemberWatch), {0U, 1U});
+    Unwatch(*alpha);
+}
+
+void SlotMemberCatalogMark(bool tls) {
+    struct Marks final : CommandEngineTestHook {
+        std::atomic<unsigned> count{0U};
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kAfterCatalogMark) ++count;
+        }
+    } marks;
+    Harness harness(tls, true, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect(), alpha = harness.Connect(), beta = harness.Connect();
+    Create(*writer, " PARTITIONS 2");
+    (void)harness.catalog->Find("t")->CreateFeedSlot("unowned", false, {}, std::nullopt, false, 2U);
+    harness.engine().SetHookForTests(&marks);
+    Cleanup clear([&] { harness.engine().SetHookForTests(nullptr); });
+
+    const auto initial = Start(alpha->Command(kAlphaMemberWatch)).second;
+    beta->Line(kBetaMemberWatch);
+    MemberRebalance(*alpha, initial);
+    (void)MemberAssignmentReply(beta->Read(), {1U});
+    (void)MemberAssignmentReply(alpha->Command(kAlphaMemberWatch), {0U});
+    assert(marks.count == 0U); // Joining and rejoining owned slots only change the in-memory group.
+
+    (void)MemberAssignmentReply(writer->Command("WATCH t SLOT 'unowned' MEMBER 'first' ACK TIMEOUT 3600000"), {0U, 1U});
+    assert(marks.count == 1U);
+    Unwatch(*writer);
+    const auto listed = writer->Command("SHOW SLOTS ON t");
+    assert(Field(Slot(listed, "t", "unowned"), "owner").value == "admin");
+}
+
+void SlotMemberKilledAfterReply(bool tls) {
+    MemberTransportSchedule schedule(FeedDeliveryTestHook::Point::kAfterMemberWatchReply);
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect();
+    Create(*writer, " PARTITIONS 2");
+    Client alpha(harness.port, tls);
+    const auto id = Number(Field(alpha.Command("HELLO 3"), "connection_id"));
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &schedule);
+    Cleanup clear([&] { schedule.Release(); FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    alpha.Line(kAlphaMemberWatch);
+    schedule.Wait(schedule.paused);
+    (void)MemberAssignmentReply(alpha.Read(), {0U, 1U});
+    const auto state = FeedDeliveryTestAccess::Member(harness.server(), "alpha");
+    assert(state);
+    const auto group = SlotAckDeadlineTestAccess::Group(*state);
+    // Invoke the same KILL callback from this thread, independent of which
+    // transport thread completed the reply and is now paused.
+    assert(FeedDeliveryTestAccess::Kill(harness.server(), id));
+    schedule.Release();
+    Closed(alpha);
+    schedule.Wait(schedule.closed);
+    schedule.Wait(schedule.finished);
+    Error(writer->Command(kBetaMemberWatch), "SLOT_BUSY reason=group_full");
+    const auto closed_at = SlotAckDeadlineTestAccess::DisconnectedAt(*state);
+    assert(group->Refresh(closed_at + 1h - 1ms) && group->ReadyClaims().empty());
+    assert(!group->Refresh(closed_at + 1h));
+    (void)MemberAssignmentReply(writer->Command(kBetaMemberWatch), {0U, 1U});
+    Unwatch(*writer);
+}
+
 void SlotMembersWire(bool tls) {
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
     auto writer = harness.Connect(), alpha = harness.Connect(), beta = harness.Connect();
@@ -2225,13 +2371,15 @@ void SlotMemberRetirement(bool tls) {
     Create(*writer, " PARTITIONS 2");
     writer->Ok("CREATE SLOT 'expired' ON t PARTITIONS 2");
     writer->Ok("CREATE SLOT 'stalled' ON t PARTITIONS 2");
+    writer->Ok("CREATE SLOT 'handoff' ON t PARTITIONS 2");
     auto table = harness.catalog->Find("t");
     auto observed = table->SubscribeFeed();
     const FeedOptions options{.ack_timeout_ms = 1000U, .member = "alpha"};
     auto alpha = SlotWatch::Create(table, "consumer", options);
     auto expired = SlotWatch::Create(table, "expired", options);
     auto stalled = SlotWatch::Create(table, "stalled", options);
-    for (const auto& watch : {alpha, expired, stalled}) assert(watch->Activate());
+    auto handoff = SlotWatch::Create(table, "handoff", options);
+    for (const auto& watch : {alpha, expired, stalled, handoff}) assert(watch->Activate());
     const auto revision = Set(*writer, 1U);
     const auto entry = feed_test::Next(*observed);
     assert(entry->position.revision == revision);
@@ -2281,6 +2429,20 @@ void SlotMemberRetirement(bool tls) {
     const auto closed_at = SlotAckDeadlineTestAccess::DisconnectedAt(*stalled);
     assert(stalled_group->Refresh(closed_at + 999ms) && stalled_group->ReadyClaims().empty());
     assert(!stalled_group->Refresh(closed_at + 1000ms));
+
+    assert(SlotAckDeadlineTestAccess::Publish(*handoff, entry));
+    SlotAckDeadlineTestAccess::UseTransport(*handoff);
+    std::promise<void> fenced;
+    std::once_flag fence_signal;
+    auto handoff_join = joining;
+    handoff_join.notify = [&] { std::call_once(fence_signal, [&] { fenced.set_value(); }); };
+    std::future<std::shared_ptr<SlotWatch>> successor;
+    Cleanup close_handoff([&] { handoff->SocketClosed(); });
+    AckDeadlineIoTestAccess::RebalancingMember(harness.server(), handoff, [&] {
+        successor = std::async(std::launch::async, [&] { return SlotWatch::Create(table, "handoff", handoff_join); });
+        assert(fenced.get_future().wait_for(10s) == std::future_status::ready);
+    });
+    assert(successor.get()->member_partitions() == std::vector<std::uint16_t>{1U});
 }
 
 void SlotMemberRestart(bool tls) {
@@ -2373,6 +2535,38 @@ void SlotMemberListing(bool) {
     FeedSlotTestAccess::SetHook(*table, nullptr);
 }
 
+void SlotMemberClearedHook(bool) {
+    struct ClaimCounter final : FeedSlotTestHook {
+        std::atomic<unsigned> calls{0U};
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kAfterMemberClaim) ++calls;
+        }
+    } old_hook, new_hook;
+    test::ScopedTempDir directory("chunkdb-slot-member-clear-hook");
+    TableCatalog catalog(feed_test::Config(directory.path()));
+    auto table = feed_test::CreateDefault(catalog);
+    (void)table->CreateFeedSlot("workers", false, {}, std::nullopt, false, 2U);
+    auto alpha = SlotWatch::Create(table, "workers", {.ack_timeout_ms = 3600000U, .member = "alpha"});
+    assert(alpha->Activate());
+    FeedSlotTestAccess::SetHook(*table, &old_hook);
+    std::promise<void> planned;
+    std::once_flag signal;
+    const FeedOptions options{.ack_timeout_ms = 3600000U, .notify = [&] {
+        std::call_once(signal, [&] { planned.set_value(); });
+    }, .member = "beta"};
+    auto joining = std::async(std::launch::async, [&] { return SlotWatch::Create(table, "workers", options); });
+    assert(planned.get_future().wait_for(10s) == std::future_status::ready);
+    assert(alpha->Rebalancing());
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    // Keep the old hook alive to detect a stale callback without a use-after-free.
+    FeedSlotTestAccess::SetHook(*table, &new_hook);
+    assert(alpha->WorkStep() && alpha->Finished());
+    auto beta = joining.get();
+    assert(beta->member_partitions() == std::vector<std::uint16_t>{1U});
+    assert(old_hook.calls == 0U && new_hook.calls == 1U);
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+}
+
 void SlotMemberDisconnect(bool tls) {
     struct DisconnectSchedule : FeedDeliveryTestHook {
         std::mutex mutex;
@@ -2440,7 +2634,15 @@ void SlotMemberDisconnect(bool tls) {
 }
 
 void SlotMemberHandoffFailure(bool) {
-    for (const bool replaced : {false, true}) {
+    enum class Failure { kBeforeReplace, kAfterReplace, kRetention };
+    for (const auto failure_point : {Failure::kBeforeReplace, Failure::kAfterReplace, Failure::kRetention}) {
+        struct RetentionFailure final : FeedSlotTestHook {
+            void Run(Point point, std::uint64_t) override {
+                if (point == Point::kAfterRetention)
+                    throw std::filesystem::filesystem_error("injected archive unlink failure",
+                        std::make_error_code(std::errc::permission_denied));
+            }
+        } retention_failure;
         test::ScopedTempDir directory("chunkdb-slot-member-handoff-failure");
         auto config = feed_test::Config(directory.path());
         config.slot_sync_interval = 1h;
@@ -2464,21 +2666,33 @@ void SlotMemberHandoffFailure(bool) {
         auto waiting = std::async(std::launch::async, [&] { return SlotWatch::Create(table, "workers", joining); });
         assert(planned.get_future().wait_for(10s) == std::future_status::ready);
         assert(alpha->Rebalancing() && group->ReadyClaims().size() == 1U);
-        {
+        if (failure_point == Failure::kRetention) {
+            FeedSlotTestAccess::SetHook(*table, &retention_failure);
+            assert(alpha->WorkStep() && alpha->Finished());
+            FeedSlotTestAccess::SetHook(*table, nullptr);
+            const auto output = alpha->Take(4096U);
+            assert(output && output->terminal && output->bytes->starts_with("-ERR INTERNAL"));
+            assert(output->bytes->find("injected archive unlink failure") != std::string::npos);
+            alpha->Consumed(output->bytes->size());
+            auto beta = waiting.get();
+            assert(beta->position().revision == revision && beta->member_partitions() == (std::vector<std::uint16_t>{0U, 1U}));
+            assert(group->ReadyClaims().size() == 1U);
+        } else {
+            const bool replaced = failure_point == Failure::kAfterReplace;
             txn_test::ScopedEnv failure(replaced ? "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE"
                 : "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE", "1");
             assert(alpha->WorkStep() && alpha->Finished());
+            try { (void)waiting.get(); assert(false); }
+            catch (const WriteOutcomeUnknownError& error) { assert(replaced && error.stage() == "slot_records"); }
+            catch (const std::runtime_error& error) {
+                assert(!replaced && std::string_view(error.what()).find("injected") != std::string_view::npos);
+            }
+            assert(group->ReadyClaims().empty());
         }
-        try { (void)waiting.get(); assert(false); }
-        catch (const WriteOutcomeUnknownError& error) { assert(replaced && error.stage() == "slot_records"); }
-        catch (const std::runtime_error& error) {
-            assert(!replaced && std::string_view(error.what()).find("injected") != std::string_view::npos);
-        }
-        assert(group->ReadyClaims().empty());
         const auto records = ReadFeedSlotRecords(directory.path() / "tables" / "default", initial.position.epoch);
         assert(records && records->slots.size() == 1U);
         for (const auto& partition : records->slots.front().partitions)
-            assert(partition.written == (replaced ? revision : initial.position.revision));
+            assert(partition.written == (failure_point == Failure::kBeforeReplace ? initial.position.revision : revision));
     }
 }
 
@@ -4178,9 +4392,12 @@ int main(int argc, char** argv) {
         run("migration-unit-drop-slot", UnitDropsClaimedSlot);
         run("slot-partitions", SlotPartitions); run("partition-takeover", PartitionTakeover);
         run("slot-member-engine", SlotMemberEngine); run("slot-members-wire", SlotMembersWire);
+        run("slot-member-drop-during-rebalance", SlotMemberDropDuringRebalance);
+        run("slot-member-catalog-mark", SlotMemberCatalogMark);
+        run("slot-member-killed-after-reply", SlotMemberKilledAfterReply);
         run("slot-member-join-decision", SlotMemberJoinDecision); run("slot-member-allocation-failure", SlotMemberAllocationFailure);
         run("slot-member-retirement", SlotMemberRetirement); run("slot-member-restart", SlotMemberRestart);
-        run("slot-member-listing", SlotMemberListing);
+        run("slot-member-listing", SlotMemberListing); run("slot-member-cleared-hook", SlotMemberClearedHook);
         run("slot-member-disconnect", SlotMemberDisconnect); run("slot-member-handoff-failure", SlotMemberHandoffFailure);
         run("partitioned-several-areas", PartitionedSeveralAreas);
         run("partition-filters", PartitionFilters); run("partition-dimensional", PartitionDimensional);

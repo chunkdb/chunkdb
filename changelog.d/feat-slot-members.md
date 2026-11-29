@@ -1,1 +1,2 @@
 - Add partitioned slot member groups with deterministic reassignment, writer-scoped acknowledgements, and timeout takeover from saved partition positions. (#156)
+- Preserve member handoffs while the server pauses delivery, and honor disconnect reservations as soon as a successful member WATCH reply is sent. (#156)

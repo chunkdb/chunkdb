@@ -36,7 +36,7 @@ struct FeedDeliveryTestHook {
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterStatementTrackerScan,
         kBeforeBufferedStatementPublication, kBeforeTakeoverReservation, kBeforeWorkerIdleWait, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
-        kBeforeListenerPublication, kAfterListenerPublication,
+        kBeforeListenerPublication, kAfterListenerPublication, kAfterMemberWatchReply,
         kBeforeIoPoll }; // kBeforeIoPoll passes the number of watch sockets polled.
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
@@ -53,6 +53,7 @@ struct FeedDeliveryTestAccess {
     static void SetPendingObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static std::shared_ptr<StatementControl> CurrentStatement(ChunkServer& server, std::uint64_t id);
     static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);
+    static bool Kill(ChunkServer& server, std::uint64_t id);
     static bool ConnectionStillOwned(ChunkServer& server, std::uint64_t id);
     // Whether the connection's socket is nonblocking; nothing where that cannot be read.
     static std::optional<bool> SocketNonBlocking(ChunkServer& server, std::uint64_t id);
@@ -200,6 +201,8 @@ class SlotWatch {
     AckResult Ack(std::uint64_t revision, std::string_view generation = {});
     void Unwatch();
     void Cancel() noexcept;
+    // The transport has written the complete successful member WATCH reply.
+    void MemberReplySent();
     // True when the watch was not active yet.
     bool Activate();
     // Only the catch-up worker calls these operations. A step returns false
@@ -279,6 +282,9 @@ class SlotWatch {
     const std::shared_ptr<Table> table_;
     std::shared_ptr<FeedSlotClaim> claim_;
     const std::weak_ptr<FeedSlotClaim> generation_;
+    // The transport needs the rebalance fence even after DROP removes the
+    // group and the worker releases its claim.
+    const std::shared_ptr<FeedSlotClaim> member_claim_;
     const std::shared_ptr<std::atomic<std::size_t>> table_bytes_;
     const std::shared_ptr<FeedExcessPool> pool_;
     const FeedPosition start_;
@@ -294,6 +300,7 @@ class SlotWatch {
     bool takeover_ = false, socket_closed_ = false;
     // A real transport releases a member only after retiring its old output.
     bool member_transport_ = false; // Set before publishing to the worker.
+    bool member_reply_sent_ = false;
     bool member_finishing_ = false;
     FeedSlotGroup::End member_end_ = FeedSlotGroup::End::kAbandon;
     std::optional<std::chrono::steady_clock::time_point> disconnected_at_{};

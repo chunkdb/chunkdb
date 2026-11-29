@@ -265,10 +265,16 @@ void FeedIo::Queue(Watch& watch, std::shared_ptr<const std::string> bytes, std::
     if (excess) ++watch.excess_frames;
     if (!watch.write_progress && (excess || watch.IsMember())) watch.write_progress = std::chrono::steady_clock::now();
 }
+std::optional<std::chrono::steady_clock::time_point> FeedIo::WriteDeadline(const Watch& watch) const {
+    if (watch.dead || watch.closing || !watch.write_progress) return std::nullopt;
+    const auto& slot = watch.connection->session.slot_watch;
+    if (slot && slot->Rebalancing() && !watch.return_ready && !watch.close) return std::nullopt;
+    return *watch.write_progress + std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+}
 bool FeedIo::ExpireStalledWrite(Watch& watch, std::chrono::steady_clock::time_point now) {
+    const auto deadline = WriteDeadline(watch);
+    if (!deadline || now < *deadline) return false;
     const auto timeout = std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
-    // A closing watch writes nothing until the worker releases its slot; that wait is not the client's.
-    if (watch.dead || watch.closing || !watch.write_progress || now < *watch.write_progress + timeout) return false;
     LogMessage(LogLevel::kWarn, LogComponent::kServer, "slot watch made no write progress",
         {{"unsent_bytes", std::to_string(watch.bytes)}, {"timeout_ms", std::to_string(timeout.count())}});
     watch.dead = true;
@@ -810,8 +816,7 @@ void FeedIo::Run() {
                     // Buffered pushes and a replacement reply can advance after earlier output drains.
                     if (watch.output.empty() && (!watch.merge.empty() || watch.held || watch.area_reply)) wait_until(now);
                 }
-                if (watch.write_progress && !watch.dead)
-                    wait_until(*watch.write_progress + std::chrono::milliseconds(server_.config_.client_io_timeout_ms));
+                if (const auto deadline = WriteDeadline(watch)) wait_until(*deadline);
 #ifdef CHUNKDB_WITH_OPENSSL
                 if (!handoff && watch.write_size == 0 && !watch.unwatch && !watch.close && !watch.read_paused && !watch.area_reply && watch.connection->tls &&
                     SSL_pending(watch.connection->tls) > 0) buffered_tls = true;

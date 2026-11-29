@@ -784,6 +784,12 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
                 std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
         return true;
     }
+    if (const auto& slot = connection.session.slot_watch;
+        slot && !slot->member_generation().empty() && !connection.response.empty() && connection.response.front() == '%') {
+        slot->MemberReplySent();
+        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kAfterMemberWatchReply, connection.session.connection_id);
+    }
     ++connection.completed_replies;
     std::string{}.swap(connection.response);
     // A kept connection returns what a larger reply reserved beyond the

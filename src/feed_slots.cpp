@@ -21,6 +21,7 @@
 #include "wal_replay.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "shared_file_input.hpp"
+#include "statement_control.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -522,6 +523,7 @@ std::string FeedSlots::BindOwner(std::string_view name, std::string user,
     RequireFeedSlotOwnerRoom(next);
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedSlotTestHook::Point::kBeforeOwnerPersist, 0U);
+    EnterStatementDecision();
     Persist(std::move(next));
     return user;
 }

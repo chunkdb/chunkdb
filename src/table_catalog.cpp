@@ -892,7 +892,6 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
             throw std::invalid_argument("member ACK TIMEOUT must be at most 2147483647 milliseconds");
         std::shared_ptr<FeedSlotGroup> group;
         std::shared_ptr<FeedSlotClaim> claim;
-        FeedSlotTestHook* hook = nullptr;
         bool reserved = false;
         ScopeExit abandon([&] {
             if (!reserved) return;
@@ -905,13 +904,13 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
             ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
             const auto slot = validate(*store);
             if (slot.partitions.empty()) throw std::invalid_argument("MEMBER requires a partitioned slot");
-            hook = store->feed_slots_->hook_.load(std::memory_order_acquire);
             if (const auto claims = slot_claims_.find(std::string(name));
                 claims != slot_claims_.end() && !holders(claims->second).empty())
                 throw FeedSlotBusyError("feed slot already has a manual watch");
             if (const auto found = slot_groups_.find(name); found != slot_groups_.end()) group = found->second;
             else {
-                if (hook) hook->Run(FeedSlotTestHook::Point::kBeforeMemberGroupCreate, 0U);
+                if (auto* hook = store->feed_slots_->hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedSlotTestHook::Point::kBeforeMemberGroupCreate, 0U);
                 group = std::make_shared<FeedSlotGroup>(FeedSlotPartitionCount(slot.partitions));
                 slot_groups_.emplace(name, group);
             }
@@ -928,8 +927,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         // Neither is held while we wait for them.
         if (options.notify) options.notify();
         group->Await(claim);
-        if (hook) hook->Run(FeedSlotTestHook::Point::kAfterMemberClaim, 0U);
-        auto slot = ReadClaimedFeedSlot(claim);
+        auto slot = ReadClaimedFeedSlot(claim, /*attaching_member=*/true);
         abandon.Dismiss();
         return {std::move(slot), std::move(claim)};
     }
@@ -1017,11 +1015,15 @@ std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>
     return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
 
-FeedSlot Table::ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
+FeedSlot Table::ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim, bool attaching_member) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    const auto slot = lease->store().feed_slots_->Get(claim->name);
+    auto& slots = *lease->store().feed_slots_;
+    if (attaching_member)
+        if (auto* hook = slots.hook_.load(std::memory_order_acquire))
+            hook->Run(FeedSlotTestHook::Point::kAfterMemberClaim, 0U);
+    const auto slot = slots.Get(claim->name);
     if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
         slot.schema_filter_lost ? "schema_filter" : "retention_limit");
     return FeedSlotPartitionView(slot, claim->partitions);
@@ -1055,12 +1057,17 @@ void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim,
     lease->store().feed_slots_->StageAck(claim->name, position, claim->partitions);
 }
 
-void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
+void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& slots = *lease->store().feed_slots_;
-    if (slots.PersistMemberAck(claim->name, position, claim->partitions)) slots.Retain();
+    if (slots.PersistMemberAck(claim->name, position, claim->partitions)) {
+        // The records already cover this ACK. A later archive-cleanup
+        // exception must not be reported as a failed ACK to the group.
+        written = position.revision;
+        slots.Retain();
+    }
 }
 
 void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force) {

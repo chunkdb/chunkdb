@@ -35,6 +35,7 @@ A message a write or transaction publishes is stored in its WAL frame, so it has
 
 A member handoff fences new ACKs from the retiring generation and flushes its accepted ACKs through the durable frontier before granting any of its partitions to another watch. UNWATCH, ACK timeout and disconnect use the same forced record publication. The handoff receives the result of that publication before releasing the claim.
 If the flush fails with accepted ACKs still unwritten, the group refuses new watches with that failure. An ambiguous slot record publication reports `OUTCOME_UNKNOWN stage=slot_records` and requires table recovery or a writer restart. A definite failure in the group can be cleared by restarting the writer.
+If archive cleanup fails after the final ACK is confirmed, the retiring watch can report the cleanup error. A successor can still start from the saved position when the slot remains usable.
 After restart, members join from the exact positions in the atomic slot record. An ACK that had yet to reach that record can replay its changes. Membership changes preserve each partition's position and resync flag except where a flushed ACK advances it.
 
 ## Make earlier writes durable

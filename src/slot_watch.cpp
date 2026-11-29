@@ -257,7 +257,8 @@ std::string SlotWatch::BindOwner(const std::function<void(std::string_view)>& au
 }
 SlotWatch::SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
     FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors)
-    : table_(std::move(table)), claim_(std::move(claim)), generation_(claim_), table_bytes_(claim_->output_bytes), pool_(claim_->excess), start_(start), options_(std::move(options)),
+    : table_(std::move(table)), claim_(std::move(claim)), generation_(claim_),
+      member_claim_(claim_->generation.empty() ? nullptr : claim_), table_bytes_(claim_->output_bytes), pool_(claim_->excess), start_(start), options_(std::move(options)),
       member_generation_(claim_->generation), partition_floors_(std::move(partition_floors)),
       quota_(budget()), sent_(start.revision), acknowledged_(start.revision), written_(start.revision), resync_(resync), cursor_(start), next_progress_(std::chrono::steady_clock::now() + options_.progress_interval) {}
 SlotWatch::~SlotWatch() {
@@ -366,7 +367,7 @@ void SlotWatch::CancelAt(std::chrono::steady_clock::time_point now) noexcept {
         std::lock_guard lock(mutex_);
         if (!member_generation_.empty() && !cancelled_) {
             disconnected_at_ = now;
-            if (active_ && !unwatch_ && !finished_ && !AckDeadlineExpiredLocked(now)) {
+            if ((active_ || member_reply_sent_) && !unwatch_ && !finished_ && !AckDeadlineExpiredLocked(now)) {
                 if (const auto claim = generation_.lock())
                     if (const auto group = claim->group.lock()) group->Disconnect(claim);
             }
@@ -376,6 +377,10 @@ void SlotWatch::CancelAt(std::chrono::steady_clock::time_point now) noexcept {
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterSlotCancel, 0U);
     if (options_.notify) options_.notify();
+}
+void SlotWatch::MemberReplySent() {
+    std::lock_guard lock(mutex_);
+    member_reply_sent_ = true;
 }
 bool SlotWatch::Activate() {
     std::lock_guard lock(mutex_);
@@ -406,9 +411,7 @@ bool SlotWatch::ReleaseConnectionForReturn() {
 }
 bool SlotWatch::TakingOver() const { std::lock_guard lock(mutex_); return takeover_; }
 bool SlotWatch::Rebalancing() const {
-    if (member_generation_.empty()) return false;
-    const auto claim = generation_.lock();
-    return claim && claim->rebalance.load(std::memory_order_acquire);
+    return member_claim_ && member_claim_->rebalance.load(std::memory_order_acquire);
 }
 void SlotWatch::ReleaseMember() noexcept {
     if (member_generation_.empty()) return;
@@ -488,7 +491,7 @@ bool SlotWatch::FlushAck(bool force) {
     if (!member_handoff) table_->StageClaimedFeedSlotAck(claim_, position);
     if (force && table_->ReadClaimedFeedSlot(claim_).durable_watermark < acknowledged)
         table_->SyncClaimedFeedSlot(claim_);
-    if (member_handoff) table_->PersistClaimedMemberAck(claim_, position);
+    if (member_handoff) table_->PersistClaimedMemberAck(claim_, position, written_);
     else table_->FlushClaimedFeedSlotAcks(claim_, force);
     written_ = table_->ReadClaimedFeedSlot(claim_).position.revision;
     return acknowledged <= written_;
@@ -659,10 +662,11 @@ bool SlotWatch::Progress(const FeedSlot& slot) {
     return Publish(entry);
 }
 bool SlotWatch::Work() {
-    bool cancelled, unwatch, takeover, active, expired;
+    bool cancelled, unwatch, takeover, admitted, expired;
     {
         std::lock_guard lock(mutex_);
-        cancelled = cancelled_; unwatch = unwatch_; takeover = takeover_; active = active_; expired = ack_expired_;
+        cancelled = cancelled_; unwatch = unwatch_; takeover = takeover_; expired = ack_expired_;
+        admitted = active_ || member_reply_sent_;
     }
     if (takeover) {
         if (!FlushAck(true)) return false;
@@ -671,8 +675,8 @@ bool SlotWatch::Work() {
     }
     if (cancelled) {
         if (!member_generation_.empty()) {
-            if (active && !FlushAck(true)) return false;
-            const auto end = !active ? FeedSlotGroup::End::kAbandon
+            if (admitted && !FlushAck(true)) return false;
+            const auto end = !admitted ? FeedSlotGroup::End::kAbandon
                 : (unwatch || expired) ? FeedSlotGroup::End::kLeave
                 : Rebalancing() ? FeedSlotGroup::End::kRejoin : FeedSlotGroup::End::kDisconnect;
             Finish(std::nullopt, end);
