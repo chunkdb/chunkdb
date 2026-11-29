@@ -84,6 +84,7 @@ Cancelling one request never carries over to the next request on that connection
 `--statement-timeout-ms` defaults to zero, which disables the timeout.
 HELLO `statement_timeout_ms` overrides the default, including explicit zero.
 Its checked monotonic interval starts when a complete request is admitted and includes queue wait.
+An unprocessed statement deadline stays in the I/O poll timeout calculation even if it expires after the cancellation scan.
 Handshake, partial-input and output deadlines remain independent transport deadlines.
 Large replies validate their total bound before their first byte and encode bounded continuations after releasing storage locks.
 A reply continuation owns immutable chunk state, schema and projection until its final byte; no borrowed mutable storage spans survive lock release.

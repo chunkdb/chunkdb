@@ -593,8 +593,11 @@ void IdleIo::CheckStatements() {
             tracked.statement.reset();
             continue;
         }
-        if (const auto deadline = tracked.statement->deadline(); deadline && std::chrono::steady_clock::now() >= *deadline)
+        if (const auto deadline = tracked.statement->deadline(); deadline && !tracked.deadline_processed &&
+            std::chrono::steady_clock::now() >= *deadline) {
             (void)tracked.statement->RequestStop(StatementStopReason::kTimeout);
+            tracked.deadline_processed = true;
+        }
         if (const auto stopped = tracked.statement->TakeQueuedStop()) {
             tracked.io_claimed = true;
             if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
@@ -1297,8 +1300,11 @@ void IdleIo::Run() {
                 timeout = timeout < 0 ? bounded : std::min(timeout, bounded);
             };
             if (const auto deadline = deadlines.Next()) wait_until(*deadline);
+            // A deadline can pass after CheckStatements. Poll with zero timeout
+            // for it until that scan dispatches the stop, then retire the timer.
             for (const auto& tracked : statements_)
-                if (const auto deadline = tracked.statement->deadline(); deadline && *deadline > now) wait_until(*deadline);
+                if (const auto deadline = tracked.statement->deadline(); deadline && !tracked.deadline_processed)
+                    wait_until(*deadline);
             std::erase_if(backup_inputs, [&](const auto& entry) {
                 if (entry.second->state.load() == BackupInput::kWatching) return false;
                 poller_.Remove(entry.first);

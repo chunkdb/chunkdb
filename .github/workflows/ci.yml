@@ -290,8 +290,9 @@ jobs:
       - name: Build
         run: cmake --build build-asan-ubsan --parallel "$(getconf _NPROCESSORS_ONLN)"
 
+      # Stream case and phase markers even if the job ends before the test timeout.
       - name: Smoke Tests
-        run: ctest --test-dir build-asan-ubsan -L smoke --output-on-failure
+        run: ctest --test-dir build-asan-ubsan -L smoke --verbose
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats
@@ -344,7 +345,7 @@ jobs:
           test -n "$names"
           shard=$(printf '%s\n' "$names" | awk -v shard=${{ matrix.shard }} 'NR % 2 == shard % 2' | paste -sd'|' -)
           echo "shard ${{ matrix.shard }} of 2: $(printf '%s\n' "$names" | awk -v shard=${{ matrix.shard }} 'NR % 2 == shard % 2' | wc -l) of $(printf '%s\n' "$names" | wc -l) tests"
-          ctest --test-dir build-tsan -L smoke -R "^($shard)$" --output-on-failure
+          ctest --test-dir build-tsan -L smoke -R "^($shard)$" --verbose
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats

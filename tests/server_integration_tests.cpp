@@ -82,14 +82,11 @@ std::shared_ptr<ServerByteBudget> FeedDeliveryTestAccess::BlockSyntaxBudget(Chun
     if (const auto io = server.IdleIoHandle()) return io->block_syntax_budget_;
     return {};
 }
-void FeedDeliveryTestAccess::PublishKilledFlag(ChunkServer& server, std::uint64_t id) {
-    std::shared_ptr<ServerConnection> connection;
-    {
-        std::lock_guard lock(server.connections_mutex_);
-        connection = server.connections_.at(id).lock();
-    }
+std::shared_ptr<ConnectionRecord> FeedDeliveryTestAccess::Record(ChunkServer& server, std::uint64_t id) {
+    std::lock_guard lock(server.connections_mutex_);
+    const auto connection = server.connections_.at(id).lock();
     assert(connection);
-    connection->record->killed.store(true);
+    return connection->record;
 }
 std::size_t FeedDeliveryTestAccess::FillActiveClientSendQueue(ChunkServer& server, int bytes) {
     std::lock_guard lock(server.active_clients_mutex_);
@@ -1687,13 +1684,15 @@ struct ServerHarness {
 
     void StartAndWait() {
         chunkdb::test::FeedPhaseWatchdog::Phase("harness: start and await listener");
-        thread = std::thread([this] {
+        thread = std::thread([this, report = chunkdb::test::FeedPhaseWatchdog::Reporter()] {
+            report("server: enter Run");
             try {
                 server->Run();
             } catch (const std::exception&) {
                 std::lock_guard lock(run_error_mutex);
                 run_error = std::current_exception();
             }
+            report("server: leave Run");
         });
         try {
             WaitUntilListening();
@@ -1982,6 +1981,10 @@ void TestStopDoesNotCloseQueuedReplyOwner() {
     QueuedOwnershipHook hook(false);
     auto config = BaseServerConfig(); config.worker_threads = 1U;
     ServerHarness harness("stop-queued-reply", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release {
+        QueuedOwnershipHook& hook;
+        ~Release() { hook.ReleaseIo(); hook.ReleaseWorker(); }
+    } release{hook};
     RawClient worker("127.0.0.1", harness.port); worker.Hello();
     RawClient target("127.0.0.1", harness.port);
     target.SendLine("HELLO 3");
@@ -2242,7 +2245,9 @@ class IdleQueuePressureHook : public chunkdb::FeedDeliveryTestHook {
         if (point == Point::kBeforeWorkerHandle && !entered_) {
             entered_ = true;
             changed_.notify_all();
+            report_("statement worker: held before handling request");
             changed_.wait(lock, [&] { return released_; });
+            report_("statement worker: resumed handling request");
         }
         if (point == Point::kIdleQueueBackpressure) {
             assert(value == 1U);
@@ -2266,6 +2271,7 @@ class IdleQueuePressureHook : public chunkdb::FeedDeliveryTestHook {
     std::mutex mutex_;
     std::condition_variable changed_;
     bool entered_ = false, released_ = false, backpressure_ = false;
+    const std::function<void(std::string_view)> report_ = chunkdb::test::FeedPhaseWatchdog::Reporter();
 };
 
 void FreezeUserAdmission(ServerHarness& harness) {
@@ -4387,13 +4393,17 @@ class PipelineIoObserver : public chunkdb::FeedDeliveryTestHook {
 };
 
 struct PipelinePause {
+    explicit PipelinePause(std::string_view stage) : stage(stage) {}
     void Hold() {
         std::unique_lock lock(mutex);
         entered = true;
         changed.notify_all();
+        report(std::string("pipeline: paused at ") + std::string(stage));
         changed.wait(lock, [&] { return released; });
+        report(std::string("pipeline: resumed from ") + std::string(stage));
     }
     void Wait() {
+        chunkdb::test::FeedPhaseWatchdog::Phase(std::string("client: await pipeline pause at ") + std::string(stage));
         std::unique_lock lock(mutex);
         assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return entered; }));
     }
@@ -4408,6 +4418,8 @@ struct PipelinePause {
     std::mutex mutex;
     std::condition_variable changed;
     bool entered = false, released = false;
+    const std::string_view stage;
+    const std::function<void(std::string_view)> report = chunkdb::test::FeedPhaseWatchdog::Reporter();
 };
 
 template <typename Client> void TestPipelinedReplyGathering(bool tls) {
@@ -4454,11 +4466,14 @@ void TestKillWithGatheredReply() {
     RawClient client("127.0.0.1", harness.port);
     client.SetReadDeadline(std::chrono::seconds(10));
     const auto id = HelloId(client);
-    observer.on_event = [&, id](auto point, std::size_t value) {
+    // Resolve the record before the worker takes its mutex. Stop scans the
+    // registry while holding its mutex and then takes each record mutex.
+    const auto record = chunkdb::FeedDeliveryTestAccess::Record(*harness.server, id);
+    observer.on_event = [record, id](auto point, std::size_t value) {
         // Model a KILL that found the connection before the worker took its
         // record lock and published the flag just before this PING was registered.
         if (point == PipelineIoObserver::Point::kBeforeBufferedStatementPublication && value == id)
-            chunkdb::FeedDeliveryTestAccess::PublishKilledFlag(*harness.server, id);
+            record->killed.store(true);
     };
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
     observer.SendChunk(client, id, "PING\r\nPING\r\nPING\r\n");
@@ -4512,7 +4527,7 @@ void TestPipelinedTransactionBoundary() {
 
 void TestPipelinedAuthenticatedAdmission(bool expire_refusal) {
     PipelineIoObserver observer;
-    PipelinePause first_statement, resume;
+    PipelinePause first_statement("first statement start"), resume("refusal handoff");
     ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
     auto config = BaseServerConfig();
     if (expire_refusal) config.client_io_timeout_ms = 2000U;
@@ -4564,7 +4579,7 @@ void TestPipelinedAuthenticatedAdmission(bool expire_refusal) {
 
 void TestPipelinedReplyDeadline(bool handoff) {
     PipelineIoObserver observer;
-    PipelinePause resume;
+    PipelinePause resume(handoff ? "short-write handoff" : "buffered PING publication");
     ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
     auto config = BaseServerConfig();
     config.client_io_timeout_ms = 1000U;
@@ -4598,7 +4613,7 @@ void TestPipelinedReplyDeadline(bool handoff) {
 
 void TestPipelinedSlowReader() {
     PipelineIoObserver observer;
-    PipelinePause first_statement, resume;
+    PipelinePause first_statement("first statement start"), resume("short-write handoff");
     std::promise<void> other_queued;
     auto config = BaseServerConfig();
     config.worker_threads = 1U;
@@ -4610,8 +4625,10 @@ void TestPipelinedSlowReader() {
         ~Release() { first.Release(); resume.Release(); }
     } release{first_statement, resume};
     RawClient slow("127.0.0.1", harness.port);
+    slow.SetReadDeadline(std::chrono::seconds(10));
     const auto slow_id = HelloId(slow);
     RawClient fast("127.0.0.1", harness.port);
+    fast.SetReadDeadline(std::chrono::seconds(10));
     const auto fast_id = HelloId(fast);
 
     observer.write_limit = [slow_id](std::uint64_t connection, std::size_t offset, std::size_t offered) {
@@ -5930,6 +5947,51 @@ void TestQueuedStatementTimeoutPreservesConnection() {
     queued.SendLine("PING"); assert(queued.ReadLine() == "+PONG\r\n");
 }
 
+void TestStatementDeadlineExpiresAfterScan() {
+    struct DeadlineGapHook final : IdleQueuePressureHook {
+        void Run(Point point, std::size_t value) override {
+            IdleQueuePressureHook::Run(point, value);
+            if (point == Point::kAfterStatementQueued && value == target) {
+                // Give I/O a pass with the target already queued. Publish this
+                // wake from I/O itself so it is drained before the scan below.
+                chunkdb::FeedDeliveryTestAccess::WakeTransport(*server);
+            }
+            if (point != Point::kAfterStatementTrackerScan || value != 2U || crossed.load()) return;
+            const auto statement = chunkdb::FeedDeliveryTestAccess::CurrentStatement(*server, target);
+            assert(statement && statement->deadline());
+            report("idle I/O: waiting for statement deadline between scan and poll");
+            std::mutex mutex;
+            std::condition_variable timer;
+            std::unique_lock lock(mutex);
+            (void)timer.wait_until(lock, *statement->deadline(), [] { return false; });
+            crossed.store(true);
+        }
+        chunkdb::ChunkServer* server = nullptr;
+        std::uint64_t target = 0U;
+        std::atomic<bool> crossed{false};
+        const std::function<void(std::string_view)> report = chunkdb::test::FeedPhaseWatchdog::Reporter();
+    } hook;
+    auto config = BaseServerConfig(); config.worker_threads = 1U;
+    ServerHarness harness("statement-deadline-after-scan", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { IdleQueuePressureHook& hook; ~Release() { hook.Release(); } } release{hook};
+    RawClient worker("127.0.0.1", harness.port); worker.SetReadDeadline(std::chrono::seconds(10)); worker.Hello();
+    RawClient queued("127.0.0.1", harness.port); queued.SetReadDeadline(std::chrono::seconds(10));
+    queued.SendLine("HELLO 3 WITH statement_timeout_ms=2000");
+    hook.target = std::stoull(ReadHelloReply(queued).at("connection_id"));
+    hook.server = harness.server.get();
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    worker.SendLine("PING"); hook.WaitWorker();
+    // Both sockets are queued or worker-owned. Keep the worker held and send
+    // nothing else so the poll timeout alone must drive the cancellation.
+    queued.SendLine("PING");
+    assert(queued.ReadLine().starts_with("-ERR TIMEOUT applied=false"));
+    assert(hook.crossed.load());
+    hook.Release();
+    assert(worker.ReadLine() == "+PONG\r\n");
+    queued.SendLine("PING"); assert(queued.ReadLine() == "+PONG\r\n");
+}
+
 // Holds the first statement a worker takes and records the connections whose
 // statements were queued for a worker.
 class HeldWorkerQueueHook : public chunkdb::FeedDeliveryTestHook {
@@ -6783,7 +6845,9 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
             ++prefills;
             ready = true;
             changed.notify_all();
+            report("reply transport: paused after partial request read");
             changed.wait(lock, [&] { return released; });
+            report("reply transport: partial request read resumed");
         }
         bool Wait() {
             std::unique_lock lock(mutex);
@@ -6804,6 +6868,7 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
             return "reply progress deadline exceeded after " + std::to_string(blocked_at) +
                 " of " + std::to_string(blocked_size) + " bytes in the current reply buffer";
         }
+        const std::function<void(std::string_view)> report = chunkdb::test::FeedPhaseWatchdog::Reporter();
     } hook;
 
     // This response remains in progress across several transport intervals.
@@ -10006,6 +10071,7 @@ int main(int argc, char** argv) {
         run("TestLongIdleConnectionTimeoutReleasesWorker", [] { TestLongIdleConnectionTimeoutReleasesWorker(); });
         run("TestBeforeHelloIdleDeadlineRemainsBounded", [] { TestLongIdleConnectionTimeoutReleasesWorker(false); });
         run("TestQueuedStatementTimeoutPreservesConnection", TestQueuedStatementTimeoutPreservesConnection);
+        run("TestStatementDeadlineExpiresAfterScan", TestStatementDeadlineExpiresAfterScan);
         run("TestServerDefaultStatementTimeout", TestServerDefaultStatementTimeout);
         run("TestWideNullableReadHasBoundedReplyAdmission", TestWideNullableReadHasBoundedReplyAdmission);
         run("TestReplyAdmissionPrecedesMutation", TestReplyAdmissionPrecedesMutation);

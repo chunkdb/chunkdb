@@ -10,9 +10,11 @@
 #include <ctime>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -28,8 +30,8 @@
 #endif
 
 namespace chunkdb::test {
-// Only the thread running a group publishes phases. The observer owns no
-// server pointers and leaves production deadlines and scheduling unchanged.
+// The test thread publishes its phase, and worker hooks can report their own.
+// The observer owns no server pointers.
 class FeedPhaseWatchdog {
   public:
     explicit FeedPhaseWatchdog(std::string name,
@@ -57,12 +59,18 @@ class FeedPhaseWatchdog {
                         continue;
                     }
                 }
-                std::fprintf(stderr, "TIMEOUT pid=%ld case=%s phase=%s worker=%s limit_ms=%lld last_change=%s now=%s "
+                std::fprintf(stderr, "TIMEOUT pid=%ld case=%s phase=%s limit_ms=%lld last_change=%s now=%s "
                              "waited_ms=%lld suspended_ms=%s\n", Pid(), name.c_str(), state->phase.data(),
-                             state->worker_phase.data(), static_cast<long long>(limit.count()),
+                             static_cast<long long>(limit.count()),
                              state->changed_at.utc.data(), now.utc.data(),
                              static_cast<long long>(now.total_ms - state->changed_at.total_ms),
                              now.Suspended(state->changed_at).c_str());
+                for (const auto& [thread, phase] : state->worker_phases) {
+                    std::ostringstream id;
+                    id << thread;
+                    std::fprintf(stderr, "WORKER pid=%ld case=%s thread=%s last_phase=%s\n",
+                                 Pid(), name.c_str(), id.str().c_str(), phase.data());
+                }
                 std::fflush(stderr);
                 std::_Exit(124);
             }
@@ -196,7 +204,7 @@ class FeedPhaseWatchdog {
         std::mutex mutex;
         std::condition_variable changed;
         std::array<char, 256> phase{"group entry"};
-        std::array<char, 256> worker_phase{"none"};
+        std::map<std::thread::id, std::array<char, 256>> worker_phases;
         HostClocks changed_at = HostClocks::Now();
         std::size_t generation = 0U;
         std::int64_t simulated_suspension_ms = 0;
@@ -207,7 +215,7 @@ class FeedPhaseWatchdog {
         {
             std::lock_guard lock(state->mutex);
             if (state->done) return;
-            auto& destination = worker ? state->worker_phase : state->phase;
+            auto& destination = worker ? state->worker_phases[std::this_thread::get_id()] : state->phase;
             std::snprintf(destination.data(), destination.size(), "%.*s",
                           static_cast<int>(std::min(phase.size(), destination.size() - 1U)), phase.data());
             ++state->generation;
