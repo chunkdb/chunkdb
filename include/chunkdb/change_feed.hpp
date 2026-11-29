@@ -65,6 +65,8 @@ struct FeedOptions {
     bool replication = false;
     // Empty accepts every commit; otherwise at least one channel must match.
     std::vector<std::string> channels{};
+    // An explicitly named member of a partitioned slot's group.
+    std::optional<std::string> member{};
 };
 
 struct FeedBlockChange {
@@ -106,6 +108,8 @@ inline constexpr std::size_t kMaxFeedChannelBytes = 63U;
 inline constexpr std::size_t kMaxFeedMessageBytes = 16384U;
 // Whether `channel` is a valid channel name.
 [[nodiscard]] bool IsValidFeedChannel(std::string_view channel) noexcept;
+
+enum class FeedEndCause : std::uint8_t { kStopped, kDropped, kFenced, kRecovered, kSwapped, kRenamed, kMigrationRecovery };
 
 struct FeedEntry {
     enum class Kind { kChange, kChunks, kSchema, kResync, kProgress, kEnd, kReplication, kCollect, kCompact };

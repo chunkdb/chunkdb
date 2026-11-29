@@ -624,12 +624,9 @@ void TestScanExtremeCoordinateLargeChunks() {
     assert(after_min_row.has_more);
 }
 
-// CHUNKRANGE and CHUNKRADIUS probe each coordinate of their shape directly;
-// they never run the scan-candidate walk. Pin that down so the walk stays
-// free to prune: the results must not depend on the cache state, and the two
-// commands must not touch the scan counters at all.
-void TestRangeAndRadiusDoNotUseTheScanWalk() {
-    chunkdb::test::ScopedTempDir dir("chunkdb-world-range-no-scan-walk");
+// The populated range and radius coordinates are the same with a cold or warm cache.
+void TestRangeAndRadiusAgreeWarmAndCold() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-world-range-warm-cold");
 
     std::vector<chunkdb::ChunkCoord> populated;
     for (std::int64_t cx = -4; cx <= 4; ++cx) {
@@ -1759,7 +1756,7 @@ int main() {
     TestScanMergesCacheEvenWhereADirectoryExists();
     TestScanCursorSweepAgreesWarmAndCold();
     TestScanExtremeCoordinateLargeChunks();
-    TestRangeAndRadiusDoNotUseTheScanWalk();
+    TestRangeAndRadiusAgreeWarmAndCold();
     TestScanAndRange();
     TestScanDuplicateArtifactsStayEnumerable();
     TestScanSeesUnloadedCheckpoints();

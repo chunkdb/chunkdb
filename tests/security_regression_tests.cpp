@@ -19,56 +19,37 @@
 #include "chunkdb/table_catalog.hpp"
 
 #include "chunk_store_internal.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "txn_intent_format.hpp"
 #include "test_utils.hpp"
 
 namespace {
 
-// WalPathForConditionalIntent reconstructs a WAL path from a filename read off
-// disk by splitting on "__". Without component validation a planted name such
-// as "..__..__etc__passwd.rollback" resolves outside the data directory, and
-// the result feeds std::filesystem::resize_file() and remove() during startup
-// recovery. Legitimate names are always coordinate-derived and can never
-// contain an empty, "." or ".." component.
-void TestWalPathForConditionalIntentRejectsTraversal() {
+// Recovery derives the WAL path from checked coordinates before truncating it.
+void TestConditionalIntentNamesRequireCanonicalWalPaths() {
+    const chunkdb::Geometry geometry({4U, 4U, 2U, 2U, 8U});
     const std::filesystem::path data_dir = "/tmp/chunkdb-intent-grammar";
-
-    // A legitimate WAL path must round-trip unchanged.
-    const std::filesystem::path wal_path = data_dir / "L_0_0" / "C_1_2.wal";
-    const auto intent_path = chunkdb::ConditionalIntentPathForWal(data_dir, wal_path);
-    assert(chunkdb::WalPathForConditionalIntent(data_dir, intent_path) == wal_path);
-
-    // Negative coordinates round-trip too: std::to_string emits '-', never '_'.
-    const std::filesystem::path negative_wal = data_dir / "L_-1_-3" / "C_-5_-8.wal";
-    const auto negative_intent = chunkdb::ConditionalIntentPathForWal(data_dir, negative_wal);
-    assert(chunkdb::WalPathForConditionalIntent(data_dir, negative_intent) == negative_wal);
-
-    const auto intent_dir = chunkdb::ConditionalIntentDirectory(data_dir);
-    const auto rejects = [&](const std::string& file_name) {
-        bool threw = false;
-        try {
-            (void)chunkdb::WalPathForConditionalIntent(data_dir, intent_dir / file_name);
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        assert(threw && "malformed intent file name must be rejected");
-    };
-
-    rejects("..__..__etc__passwd.rollback");   // classic traversal
-    rejects("..__C_0_0.wal.rollback");         // single parent escape
-    rejects("__L_0_0__C_0_0.wal.rollback");    // leading empty component
-    rejects("L_0_0____C_0_0.wal.rollback");    // empty component in the middle
-    rejects("L_0_0__..__C_0_0.wal.rollback");  // parent escape in the middle
-    rejects("L_0_0__.__C_0_0.wal.rollback");   // current-dir component
-    rejects("L_0_0__C_0_0.wal__.rollback");    // trailing empty component
-
-    // A name that does not carry the suffix at all is rejected as before.
-    bool threw = false;
-    try {
-        (void)chunkdb::WalPathForConditionalIntent(data_dir, intent_dir / "L_0_0__C_0_0.wal");
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    for (const auto coord : {chunkdb::ChunkCoord{1, 2}, chunkdb::ChunkCoord{-5, -8}}) {
+        const auto intent = chunkdb::ConditionalIntentPath(data_dir, geometry, coord);
+        const auto name = intent.filename().string();
+        assert(name == (coord.x < 0 ? "L_-2_-2__C_-5_-8.wal.rollback" : "L_0_0__C_1_2.wal.rollback"));
+        chunkdb::ChunkCoord parsed;
+        assert(chunkdb::ParseConditionalIntentFileName(name, geometry, &parsed));
+        assert(chunkdb::ChunkWalPath(data_dir, geometry, parsed) == chunkdb::ChunkWalPath(data_dir, geometry, coord));
     }
-    assert(threw && "a non-intent file name must be rejected");
+
+    const chunkdb::ChunkCoord prior{4, 7};
+    for (const auto name : {
+            "..__..__etc__passwd.rollback", "..__C_0_0.wal.rollback",
+            "__L_0_0__C_0_0.wal.rollback", "L_0_0____C_0_0.wal.rollback",
+            "L_0_0__..__C_0_0.wal.rollback", "L_0_0__.__C_0_0.wal.rollback",
+            "L_0_0__C_0_0.wal__.rollback", "L_0_0__C_0_0.wal",
+            "L_0_0__C_00_0.wal.rollback", "L_1_0__C_0_0.wal.rollback",
+            "L_0_0__C_0_0_0.wal.rollback", "L_0_0__C_0_0.chk.rollback"}) {
+        auto parsed = prior;
+        assert(!chunkdb::ParseConditionalIntentFileName(name, geometry, &parsed));
+        assert(parsed == prior);
+    }
 }
 
 // The server must fail closed rather than listen with authentication silently
@@ -98,7 +79,7 @@ void TestEngineRefusesAuthEnabledWithoutUsers() {
 }  // namespace
 
 int main() {
-    TestWalPathForConditionalIntentRejectsTraversal();
+    TestConditionalIntentNamesRequireCanonicalWalPaths();
     TestEngineRefusesAuthEnabledWithoutUsers();
     return 0;
 }

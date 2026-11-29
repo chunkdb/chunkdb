@@ -27,8 +27,13 @@ class PartsContinuation final : public ReplyContinuation {
     using Piece = ReplyParts::Piece;
     PartsContinuation(std::vector<Piece> pieces, std::size_t size) : pieces_(std::move(pieces)), size_(size) {}
     std::string Next(std::size_t max_bytes) override {
-        if (max_bytes == 0U) throw std::invalid_argument("reply continuation needs output credit");
         std::string out;
+        NextInto(out, max_bytes);
+        return out;
+    }
+    void NextInto(std::string& out, std::size_t max_bytes) override {
+        if (max_bytes == 0U) throw std::invalid_argument("reply continuation needs output credit");
+        out.clear();
         out.reserve(std::min(max_bytes, size_ - written_));
         while (out.size() < max_bytes && piece_ < pieces_.size()) {
             auto& piece = pieces_[piece_];
@@ -48,7 +53,6 @@ class PartsContinuation final : public ReplyContinuation {
             }
         }
         written_ += out.size();
-        return out;
     }
     bool done() const noexcept override { return piece_ == pieces_.size(); }
     std::size_t encoded_size() const noexcept override { return size_; }
@@ -73,7 +77,8 @@ std::size_t ChunkReplyCaptureBound(const ChunkLayout& layout, std::size_t state_
     }
     return CaptureWithBuffers(bytes);
 }
-std::size_t BlockReplyCaptureBound(const ChunkLayout& layout, std::span<const std::size_t> columns) {
+std::size_t BlockReplyCaptureBound(
+    const ChunkLayout& layout, std::span<const std::size_t> columns, bool all_columns) {
     std::size_t bytes = 1024U;
     std::size_t variable = 0U;
     for (const auto& column : layout.schema().columns) {
@@ -83,13 +88,29 @@ std::size_t BlockReplyCaptureBound(const ChunkLayout& layout, std::span<const st
     }
     AddCapture(bytes, variable);
     std::size_t encoded = 0U;
-    for (const auto index : columns) {
+    const auto count = all_columns ? layout.schema().columns.size() : columns.size();
+    for (std::size_t slot = 0U; slot < count; ++slot) {
+        const auto index = all_columns ? slot : columns[slot];
         AddCapture(bytes, 64U);
         const auto& type = layout.schema().columns.at(index).type;
         encoded += std::min<std::size_t>(std::max<std::size_t>(32U, type.size), kMaxChunkRangeResponseBytes - encoded);
     }
     AddCapture(bytes, encoded);
     return CaptureWithBuffers(bytes);
+}
+void ReplyParts::Prepend(std::string_view prefix) {
+    if (pieces_.empty()) text_.insert(0U, prefix);
+    else {
+        pieces_.front().text.insert(0U, prefix);
+        size_ += prefix.size();
+    }
+}
+std::size_t BlockBatchReplyCaptureBound(std::size_t decoded_bytes, std::size_t wanted_capacity) {
+    // A grow holds the previous string and its new buffer, whose capacity can
+    // round up on reserve. The decoded-row allowance includes framing scratch.
+    if (wanted_capacity > (std::numeric_limits<std::size_t>::max() - decoded_bytes) / 3U)
+        throw ReplyAdmissionError("reply capture bound overflows");
+    return decoded_bytes + 3U * wanted_capacity;
 }
 void ReplyParts::AppendBulk(std::vector<std::uint8_t> body) {
     text_ += "$" + std::to_string(body.size()) + "\r\n";

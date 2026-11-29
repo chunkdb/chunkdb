@@ -26,7 +26,7 @@
 namespace chunkdb {
 
 inline constexpr std::string_view kIndexesDirectoryName = "indexes";
-[[nodiscard]] bool IsSecondaryIndexDataFile(const std::string& name);
+inline constexpr std::string_view kIndexOwnerFile = "owner";
 // The most bytes of a value a key holds: a text or bytes column with a
 // larger max needs a PREFIX, a wider bits(N) column cannot be indexed.
 inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;
@@ -67,7 +67,7 @@ void AppendVarIndexKey(std::span<const std::uint8_t> value, std::uint32_t prefix
 // empty value where VARS has no entry.
 [[nodiscard]] std::vector<IndexEntry> ChunkIndexEntries(const ChunkLayout& layout, std::size_t column_index,
     std::uint32_t prefix, const ChunkCoord& coord, std::span<const std::uint8_t> presence,
-    std::span<const std::uint8_t> payload, const ChunkVars& vars);
+    std::span<const std::uint8_t> payload, const ChunkVars& vars, std::size_t reserve_entries = 0U);
 
 // What the files of an index are bound to.
 struct IndexIdentity {
@@ -79,7 +79,6 @@ struct IndexIdentity {
     std::uint64_t schema_version = 1U;
     friend bool operator==(const IndexIdentity&, const IndexIdentity&) = default;
 };
-[[nodiscard]] std::optional<IndexIdentity> ReadSecondaryIndexIdentity(const std::filesystem::path& directory);
 enum class IndexState : std::uint8_t { kBuilding = 1, kReady = 2 };
 struct IndexRunRef {
     std::uint64_t generation = 0U;
@@ -113,18 +112,77 @@ struct IndexRunChunk {
 struct IndexChunkSource {
     std::function<void(const std::function<void(const ChunkCoord&, std::uint64_t, bool)>&)> for_each{};
     std::function<ChunkState(const ChunkCoord&)> read{};
+    // A table retains the raw revisions of empty chunks so an index run
+    // ahead of a checkpoint can prove it covered that checkpoint.
+    bool retain_empty_revisions = false;
+    // Checkpoint revisions for offline verification, before WAL reconciliation.
+    std::function<void(const std::function<void(const ChunkCoord&, std::uint64_t)>&)> checkpoints{};
 };
 
-// The layers of one index: an in-memory delta and up to kMaxIndexRuns runs
-// on disk. A chunk's entries come from the newest layer that covers it.
-// Not thread-safe; its owner serializes calls.
+// The layers of one index: a resident delta or a committed unlisted run,
+// plus up to kMaxIndexRuns manifest runs. A chunk's entries come from the
+// newest layer that covers it. The owner serializes layer access.
 class SecondaryIndex {
+    friend struct SecondaryIndexTestAccess;
+    struct DeltaChunk {
+        std::uint64_t revision = 0U;
+        std::vector<IndexEntry> entries{};
+        std::size_t bytes = 0U;
+    };
+    struct Cover {
+        // Stable run generation, or kDelta for the resident delta.
+        std::uint64_t generation = 0U;
+        std::uint64_t revision = 0U;
+    };
+    using Delta = std::map<ChunkCoord, DeltaChunk>;
+    using Covers = std::map<ChunkCoord, Cover>;
+
   public:
+    // Allocates both map nodes ahead of the chunk's durability decision.
+    class PreparedChunk {
+      public:
+        void Publish() noexcept;
+      private:
+        friend class SecondaryIndex;
+        SecondaryIndex* index_ = nullptr;
+        Delta::node_type delta_{};
+        Covers::node_type cover_{};
+    };
+    // Preparation only owns private nodes and can run alongside other index
+    // work. The owner serializes publication with every layer operation.
+    [[nodiscard]] PreparedChunk PrepareChunk(const ChunkCoord& coord, std::uint64_t revision,
+        std::vector<IndexEntry> entries);
+    // Upper bound for the resident storage requested by one fixed-width
+    // replacement, including its preparation and coverage nodes.
+    [[nodiscard]] static std::size_t FixedStageBytes(std::size_t present, std::size_t key_bytes) noexcept;
+
+    using FixedChunks = std::function<void(const std::function<void(const ChunkCoord&,
+        std::span<const std::uint8_t>, std::span<const std::uint8_t>)>&)>;
+    class PreparedRun {
+      public:
+        void Publish() noexcept;
+      private:
+        friend class SecondaryIndex;
+        struct RemoveFile {
+            void operator()(std::filesystem::path* path) const noexcept;
+        };
+        using File = std::unique_ptr<std::filesystem::path, RemoveFile>;
+        SecondaryIndex* index_ = nullptr;
+        File file_{};
+        IndexRunRef ref_{};
+    };
+    // An oversized fixed-width replacement is sorted in bounded batches,
+    // then written as one unlisted run. The chunks must be in coordinate
+    // order. The caller serializes preparation against other layer changes.
+    [[nodiscard]] PreparedRun PrepareRun(std::uint64_t revision, std::size_t chunk_count, const FixedChunks& chunks);
+    [[nodiscard]] bool has_pending_run() const noexcept { return pending_run_.has_value(); }
+
     // `directory` is the index's own directory; `column_index` the place of
     // the indexed column in the layout. A read-only index never writes or
     // removes a file: what it cannot trust it recomputes in memory.
     SecondaryIndex(std::filesystem::path directory, const ChunkLayout& layout, std::size_t column_index,
-        IndexIdentity identity, bool read_only = false);
+        IndexIdentity identity, bool read_only = false, std::size_t rebuild_delta_bytes = 0U,
+        std::function<void()> check_cancelled = {});
 
     struct OpenReport {
         // Why the index was rebuilt from chunk state; empty when it was not.
@@ -140,14 +198,18 @@ class SecondaryIndex {
     OpenReport Open(const IndexChunkSource& source);
     // Recomputes every chunk of `source` and replaces the persisted layers.
     void Rebuild(const IndexChunkSource& source);
+    // Load and validate files without repairing them. Verify compares
+    // persisted entries at matching recovered revisions, after this checks
+    // every authoritative replay base has durable coverage.
+    void OpenForVerification(const IndexChunkSource& source);
 
     // The delta covers `coord` at `revision` with `entries`, ordered.
     void Replace(const ChunkCoord& coord, std::uint64_t revision, std::vector<IndexEntry> entries);
     // The delta covers `coord` with no populated state.
     void Forget(const ChunkCoord& coord);
-    // Writes the delta as the newest run and publishes a manifest that lists
-    // it; merges instead when kMaxIndexRuns runs exist, and afterwards when
-    // the delta reached a quarter of the oldest run's entries. Entries
+    // Publishes the committed unlisted run, or writes the delta as the
+    // newest run. Merges instead when kMaxIndexRuns runs exist, and
+    // afterwards when the newest run reaches a quarter of the oldest. Entries
     // removed at or before `oldest_snapshot`, the oldest open snapshot's
     // revision, are dropped.
     void Flush(std::uint64_t oldest_snapshot = kNoOpenSnapshot);
@@ -174,22 +236,14 @@ class SecondaryIndex {
     [[nodiscard]] bool failed() const noexcept { return failed_; }
     [[nodiscard]] std::size_t runs() const noexcept { return manifest_.runs.size(); }
     [[nodiscard]] std::size_t delta_chunks() const noexcept { return delta_.size(); }
+    [[nodiscard]] std::size_t delta_bytes() const noexcept { return delta_bytes_; }
     [[nodiscard]] std::uint64_t manifest_generation() const noexcept { return manifest_.generation; }
     [[nodiscard]] const std::filesystem::path& directory() const noexcept { return directory_; }
     [[nodiscard]] static std::filesystem::path ManifestPath(const std::filesystem::path& directory);
     [[nodiscard]] static std::filesystem::path RunPath(const std::filesystem::path& directory, std::uint64_t generation);
 
   private:
-    struct DeltaChunk {
-        std::uint64_t revision = 0U;
-        std::vector<IndexEntry> entries;
-    };
-    struct Cover {
-        // Index in manifest_.runs, or kDelta.
-        std::size_t layer = 0U;
-        std::uint64_t revision = 0U;
-    };
-    static constexpr std::size_t kDelta = static_cast<std::size_t>(-1);
+    static constexpr std::uint64_t kDelta = 0U;
 
     OpenReport OpenLayers(const IndexChunkSource& source, bool rebuild);
     void LoadOrThrow(bool load_runs);
@@ -201,28 +255,41 @@ class SecondaryIndex {
     void RemoveUnlisted();
     void Clear() noexcept;
     void PublishManifest(IndexManifest next);
+    using RunChunks = std::function<void(const std::function<void(const IndexRunChunk&)>&)>;
+    using RunEntries = std::function<void(const std::function<void(const IndexEntry&)>&)>;
     [[nodiscard]] IndexRunRef WriteRun(std::uint64_t generation, const std::vector<IndexRunChunk>& chunks,
-        const std::function<void(const std::function<void(const IndexEntry&)>&)>& entries) const;
+        const RunEntries& entries) const;
+    [[nodiscard]] IndexRunRef WriteRunFile(const std::filesystem::path& path, std::uint64_t generation,
+        bool durable, std::size_t chunk_count, const RunChunks& chunks, const RunEntries& entries) const;
+    void FlushPendingRun();
     void RefreshCovers(const IndexChunkSource& source, OpenReport* report);
+    void ReplaceFromSource(const ChunkCoord& coord, const ChunkState& state);
     [[nodiscard]] std::vector<IndexEntry> EntriesOf(const ChunkState& state, const ChunkCoord& coord) const;
-    [[nodiscard]] std::uint64_t DeltaEntries() const noexcept;
+    [[nodiscard]] static DeltaChunk MakeDeltaChunk(std::uint64_t revision, std::vector<IndexEntry> entries) noexcept;
+    void ResetDelta() noexcept;
+    void CheckCancelled() const { if (check_cancelled_) check_cancelled_(); }
 
     std::filesystem::path directory_;
     const ChunkLayout& layout_;
     std::size_t column_index_;
     IndexIdentity identity_;
     bool read_only_;
+    std::size_t rebuild_delta_bytes_ = 0U;
+    std::function<void()> check_cancelled_{};
     // Set until the in-memory layers follow a manifest replacement, or when
     // opening or rebuilding the layers fails.
     bool failed_ = false;
+    bool verification_open_ = false;
     // The highest generation this index may have put on disk.
     std::uint64_t issued_ = 0U;
     IndexManifest manifest_{};
     std::vector<std::uint64_t> run_entries_;
     // A read-only open pins the files it validated, in manifest order.
     std::vector<std::unique_ptr<SharedFileInput>> run_inputs_{};
-    std::map<ChunkCoord, DeltaChunk> delta_;
-    std::map<ChunkCoord, Cover> covers_;
+    Delta delta_;
+    std::size_t delta_bytes_ = 0U;
+    std::optional<IndexRunRef> pending_run_{};
+    Covers covers_;
 };
 
 }  // namespace chunkdb

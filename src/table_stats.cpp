@@ -1,7 +1,6 @@
 #include "table_stats.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -16,9 +15,9 @@
 #include "chunk_store_internal.hpp"
 #include "feed_slot_records.hpp"
 #include "populated_index_format.hpp"
-#include "secondary_index.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "wal_archive.hpp"
 
 namespace chunkdb {
@@ -33,18 +32,6 @@ bool AsciiName(const fs::path& name) {
 }
 
 bool Gone(const std::error_code& error) { return error == std::errc::no_such_file_or_directory; }
-
-bool IsOwnedIndex(const fs::path& path, const StoreId& epoch, std::uint8_t dims) {
-    const auto filename = path.filename();
-    if (!AsciiName(filename)) return false;
-    const auto name = filename.string();
-    if (name.empty() || name.front() == '0') return false;
-    std::uint32_t id = 0U;
-    const auto parsed = std::from_chars(name.data(), name.data() + name.size(), id);
-    if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size()) return false;
-    const auto identity = ReadSecondaryIndexIdentity(path);
-    return identity && identity->epoch == epoch && identity->dims == dims && identity->index_id == id;
-}
 
 enum class Place { kRoot, kLarge, kIndexes, kIndexFiles, kLocalArchive, kOther };
 struct TableStatsSampleStopped {};
@@ -127,7 +114,9 @@ TableFileUsage ReadTableFileUsage(const fs::path& root, const std::string& table
     RequireTableFileEpoch(root, table, epoch);
     const auto child = [&](Place parent, const fs::path& path) -> std::optional<Place> {
         if (parent == Place::kLocalArchive) return Place::kLocalArchive;
-        if (parent == Place::kIndexes && IsOwnedIndex(path, epoch, geometry.dims())) return Place::kIndexFiles;
+        if (parent == Place::kIndexFiles ||
+            (parent == Place::kIndexes && AsciiName(path.filename()) && OwnsTableIndexDirectory(path, epoch)))
+            return Place::kIndexFiles;
         if (parent == Place::kRoot) {
             const auto name = path.filename();
             if (name == kIndexesDirectoryName) return Place::kIndexes;
@@ -144,7 +133,7 @@ TableFileUsage ReadTableFileUsage(const fs::path& root, const std::string& table
         if (place == Place::kLocalArchive) return &TableFileUsage::archive_bytes;
         if ((place == Place::kRoot || place == Place::kLarge) && file.filename() == kChunkIndexFileName)
             return &TableFileUsage::index_bytes;
-        if (place == Place::kIndexFiles && AsciiName(file.filename()) && IsSecondaryIndexDataFile(file.filename().string()))
+        if (place == Place::kIndexFiles)
             return &TableFileUsage::index_bytes;
         if (place != Place::kLarge || !AsciiName(file.stem())) return nullptr;
         const auto extension = file.extension();

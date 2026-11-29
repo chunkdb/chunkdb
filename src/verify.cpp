@@ -35,6 +35,7 @@
 #include "migrations_records.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "txn_history.hpp"
 #include "wal_replay.hpp"
@@ -120,7 +121,7 @@ void Report(
     if (is_error) {
         ++counters->errors;
         if (counters->damage != nullptr && code != "version_clock_missing" && code != "version_clock_invalid" &&
-            code != "initialized_marker_invalid")
+            code != "version_bookkeeping_missing" && code != "initialized_marker_invalid")
             ++*counters->damage;
     } else {
         ++counters->warnings;
@@ -366,9 +367,9 @@ void ApplyBoundary(const chunkdb::Geometry& geometry, const chunkdb::ChunkIndexR
 }
 
 
-void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geometry& geometry,
+chunkdb::ChunkFileCheck VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geometry& geometry,
     const chunkdb::StoreManifest& manifest, const chunkdb::ChunkCoord& coord,
-    CheckedIndex* index, VerifyCounters* counters) {
+    CheckedIndex* index, VerifyCounters* counters, chunkdb::ChunkState* state = nullptr) {
     std::optional<chunkdb::ChunkIndexRecord> retained;
     std::optional<std::uint64_t> wal_cut;
     if (index != nullptr) {
@@ -393,12 +394,52 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
     // Without an index, retained-base admission failed independently: only
     // the image is checked.
     const auto check = chunkdb::CheckChunkFiles(root, geometry, manifest.store_id, manifest.features, coord,
-        retained, wal_cut, index != nullptr, std::nullopt, {}, check_count);
+        retained, wal_cut, index != nullptr, std::nullopt, {}, check_count, state);
     counters->checked += check.files;
     for (const auto revision : check.revisions) ObserveRevision(counters, revision);
     for (const auto& finding : check.findings) Report(counters, finding.error, finding.code, finding.path, finding.detail);
     if (index != nullptr && check.complete && index->unpublished.contains(coord))
         index->artifacts.emplace(coord, CheckedIndex::Artifact{check.revision, check.commit_time_ms, check.populated});
+    return check;
+}
+
+void VerifySecondaryIndexes(const std::filesystem::path& root, const chunkdb::Geometry& geometry,
+    const chunkdb::StoreManifest& manifest, const chunkdb::IndexChunkSource& source, VerifyCounters* counters) {
+    if (manifest.indexes.empty()) return;
+    const auto indexes = root / chunkdb::kIndexesDirectoryName;
+    try {
+        if (Present(indexes)) RequirePlain(indexes, true);
+    } catch (const std::runtime_error& error) {
+        Report(counters, true, "secondary_index_invalid", indexes, error.what());
+        return;
+    }
+    for (const auto& definition : manifest.indexes) {
+        auto path = indexes / std::to_string(definition.id);
+        ++counters->checked;
+        try {
+            const auto directory = chunkdb::TableIndexDirectory(root, manifest.store_id, definition.id);
+            path = chunkdb::SecondaryIndex::ManifestPath(directory);
+            if (Present(directory)) {
+                RequirePlain(directory, true);
+                if (!chunkdb::OwnsTableIndexDirectory(directory, manifest.store_id, definition.id))
+                    throw std::runtime_error("secondary index directory has no matching table owner");
+            }
+            if (!Present(path)) {
+                // Backups omit runs. The table is usable after rebuilding
+                // this derived state, even if the files were removed.
+                Report(counters, false, "secondary_index_missing", path, "writer open will rebuild the index");
+                continue;
+            }
+            const auto column = chunkdb::RequireFixedIndexColumn(manifest.schema, definition.column_id);
+            chunkdb::SecondaryIndex index(directory, geometry.layout(), column,
+                chunkdb::TableIndexIdentity(manifest, definition), true);
+            index.OpenForVerification(source);
+            for (const auto& problem : index.Verify(source))
+                Report(counters, true, "secondary_index_invalid", path, problem);
+        } catch (const std::runtime_error& error) {
+            Report(counters, true, "secondary_index_invalid", path, error.what());
+        }
+    }
 }
 
 template <typename T>
@@ -488,16 +529,25 @@ void VerifyFeedArtifacts(
         const auto extension = file.path().extension().string();
         const auto range = dot == std::string::npos ? std::string_view{} :
             std::string_view(name).substr(dot + 1U, name.size() - dot - 1U - extension.size());
-        const auto dash = range.find('-');
         const bool base = extension == ".chk";
         const bool descriptor = extension == ".base";
-        if (dot == std::string::npos ||
+        if (extension == ".wal") {
+            try {
+                const auto segment = chunkdb::ParseFeedArchiveWalName(name, geometry.dims());
+                if (!segment) {
+                    ReportInfo(counters, "foreign_entry", file.path(), "not an archived WAL");
+                    continue;
+                }
+                coord = segment->coord;
+                first = segment->first;
+                last = segment->last;
+            } catch (const std::runtime_error& error) {
+                Report(counters, true, "feed_archive_name_invalid", file.path(), error.what());
+                continue;
+            }
+        } else if ((!base && !descriptor) || dot == std::string::npos ||
             !chunkdb::ParseChunkFileStem(name.substr(0U, dot), geometry.dims(), &coord) ||
-            ((base || descriptor) ? !ParseNumber(range, &first) :
-                extension != ".wal" || dash == std::string_view::npos ||
-                !ParseNumber(range.substr(0U, dash), &first) ||
-                !ParseNumber(range.substr(dash + 1U), &last) || last < first) || first == 0U ||
-            range != ((base || descriptor) ? std::to_string(first) : std::to_string(first) + "-" + std::to_string(last))) {
+            !ParseNumber(range, &first) || first == 0U || range != std::to_string(first)) {
             Report(counters, true, "feed_archive_name_invalid", file.path(), "");
             continue;
         }
@@ -586,7 +636,6 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
     std::optional<chunkdb::CommitOwnerScope> owner_scope, TableVerifyContext context = TableVerifyContext::kCatalog) {
     counters->highest_revision = 0;
     bool initialized_marker_present = false;
-    bool has_storage_artifacts = false;
 
     // Chunk artifacts are interpreted with the geometry the store was
     // created with, which only the manifest records.
@@ -811,6 +860,9 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
     }
 
     std::set<chunkdb::ChunkCoord> checked_coords;
+    const bool verify_secondary = counters->damage == nullptr && index && !store_manifest->indexes.empty();
+    std::map<chunkdb::ChunkCoord, std::pair<std::uint64_t, bool>> secondary_chunks;
+    std::map<chunkdb::ChunkCoord, std::uint64_t> secondary_checkpoints;
     for (const auto& entry : chunkdb::backup_detail::DirectoryEntries(data_dir)) {
         const auto name = entry.path().filename().string();
 
@@ -852,6 +904,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         if (name.rfind(".chunkdb", 0) == 0 || name.rfind(".", 0) == 0) {
             continue;
         }
+        if (name == chunkdb::kIndexesDirectoryName) continue;
         if (name == kGroupOwnerName && standalone_owner) continue;
         if (IsGroupOwnerName(name)) {
             ReportUnclaimedGroupOwner(counters, entry.path());
@@ -881,10 +934,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             continue;
         }
 
-        if (!store_geometry) {
-            has_storage_artifacts = has_storage_artifacts || name.starts_with("L_");
-            continue;
-        }
+        if (!store_geometry) continue;
         chunkdb::LargeChunkCoord large{};
         if (!chunkdb::ParseLargeChunkName(name, store_geometry->dims(), &large)) {
             if (name.starts_with("L_")) {
@@ -894,7 +944,6 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             ReportInfo(counters, "foreign_entry", entry.path(), "not chunkdb data; ignored");
             continue;
         }
-        has_storage_artifacts = true;
         try { RequirePlain(entry.path(), true); }
         catch (const std::exception& error) {
             Report(counters, true, "large_chunk_path_invalid", entry.path(), error.what());
@@ -935,8 +984,14 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                         "expected_dir=" + chunkdb::LargeChunkDirectory({}, expected, geometry.dims()).string());
                     continue;
                 }
-                if (checked_coords.insert(coord).second)
-                    VerifyChunkArtifacts(data_dir, geometry, *store_manifest, coord, index ? &*index : nullptr, counters);
+                if (checked_coords.insert(coord).second) {
+                    const auto check = VerifyChunkArtifacts(data_dir, geometry, *store_manifest, coord,
+                        index ? &*index : nullptr, counters);
+                    if (verify_secondary && check.complete && check.revision != 0U)
+                        secondary_chunks.emplace(coord, std::pair{check.revision, check.populated});
+                    if (verify_secondary && check.checkpoint_revision != 0U)
+                        secondary_checkpoints.emplace(coord, check.checkpoint_revision);
+                }
             } else if (chunkdb::IsChunkCountFileName(file.path())) {
                 // Verified with the shard's coordinate index.
             } else if (file_name == chunkdb::kChunkIndexFileName || file_name == std::string(chunkdb::kChunkIndexFileName) + ".compact") {
@@ -958,6 +1013,33 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                 Report(counters, false, "unexpected_file", file.path(), "");
             }
         }
+    }
+    if (verify_secondary) {
+        // A durable tombstone can be the entire replay base: checkpoint
+        // removes both chunk files once the empty boundary is published.
+        for (const auto& [coord, boundary] : index->retained) {
+            if (boundary.kind != chunkdb::ChunkIndexKind::kDeleted) continue;
+            secondary_chunks.try_emplace(coord, std::pair{boundary.revision, false});
+            auto& checkpoint = secondary_checkpoints[coord];
+            checkpoint = std::max(checkpoint, boundary.revision);
+        }
+        const chunkdb::IndexChunkSource source{
+            .for_each = [&](const auto& visit) {
+                for (const auto& [coord, state] : secondary_chunks) visit(coord, state.first, state.second);
+            },
+            .read = [&](const chunkdb::ChunkCoord& coord) {
+                chunkdb::ChunkState state;
+                VerifyChunkArtifacts(data_dir, *store_geometry, *store_manifest, coord, &*index, counters, &state);
+                if (state.version != secondary_chunks.at(coord).first)
+                    throw std::runtime_error("chunk changed while verifying its secondary index");
+                return state;
+            },
+            .retain_empty_revisions = true,
+            .checkpoints = [&](const auto& visit) {
+                for (const auto& [coord, revision] : secondary_checkpoints) visit(coord, revision);
+            },
+        };
+        VerifySecondaryIndexes(data_dir, *store_geometry, *store_manifest, source, counters);
     }
     if (index && store_geometry) for (const auto& [coord, boundary] : index->unpublished) {
         const auto artifact = index->artifacts.find(coord);
@@ -1050,16 +1132,15 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                         "expected 16-byte CKRB-or-CKRC/u64/CRC32 record");
                     continue;
                 }
-                try {
-                    (void)chunkdb::WalPathForConditionalIntent(
-                        data_dir, file.path());
-                } catch (const std::exception& name_error) {
+                chunkdb::ChunkCoord coord;
+                if (!store_geometry || !chunkdb::ParseConditionalIntentFileName(file_name, *store_geometry, &coord)) {
                     Report(
                         counters,
                         true,
                         "conditional_rollback_invalid",
                         file.path(),
-                        name_error.what());
+                        store_geometry ? "expected the canonical WAL path flattened into a .rollback name"
+                                       : "table manifest was not admitted");
                     continue;
                 }
                 Report(
@@ -1094,17 +1175,24 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             true,
             "version_clock_missing",
             version_path,
-            "initialized store cannot safely issue deterministic chunk versions");
-    } else if (
-        !version_present && !version_exists_ec && store_geometry.has_value() &&
-        !initialized_marker_present && has_storage_artifacts) {
-        Report(
-            counters,
-            false,
-            "version_bookkeeping_missing",
-            version_path,
-            "chunk data without version-clock bookkeeping; read-write startup "
-            "will start a new clock");
+            "initialized store cannot safely issue deterministic chunk versions; "
+            "run chunkdb_admin rebuild-version-clock offline");
+    } else if (!version_present && !version_exists_ec && !initialized_exists_ec && store_geometry) {
+        const auto inventory = chunkdb::ScanStartupRecovery(data_dir);
+        if (inventory.scan_error) {
+            Report(counters, true, "version_clock_uninspectable", version_path,
+                "both version records are missing and the startup inventory is unavailable: " +
+                    inventory.scan_error.message() +
+                    "; restore access to the table files before running chunkdb_admin rebuild-version-clock offline");
+        } else if (inventory.wal_files != 0U || inventory.checkpoint_files != 0U || inventory.scan_capped) {
+            Report(
+                counters,
+                true,
+                "version_bookkeeping_missing",
+                version_path,
+                "both version records are missing and the startup inventory cannot prove this is a new store; "
+                "run chunkdb_admin rebuild-version-clock offline");
+        }
     }
 }
 
@@ -1269,8 +1357,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                     backup ? "interrupted_backup" : staging ? "interrupted_table_create" : "interrupted_table_drop",
                     leftover.path(),
                     backup ? "backup staging remains; the next backup or writer start removes recognized copies owned by this data directory; inspect unrecognized entries"
-                            : staging ? "a table creation was interrupted; the next writer start removes it"
-                            : "a table drop was interrupted; the next writer start removes it");
+                            : staging ? "an unpublished table remains; a writer with the exclusive lock removes it"
+                            : "a dropped table remains; a writer with the exclusive lock removes it");
             }
             continue;
         }
@@ -1579,7 +1667,7 @@ chunkdb::ChunkFileCheck chunkdb::CheckChunkFiles(const std::filesystem::path& ro
     const StoreId& epoch, FeatureFlags features, const ChunkCoord& coord,
     const std::optional<ChunkIndexRecord>& retained, std::optional<std::uint64_t> wal_cut, bool check_wal,
     std::optional<std::uint64_t> wal_bytes, const std::function<void()>& read_checkpoint,
-    const ChunkPresenceVisitor& visit_presence) {
+    const ChunkPresenceVisitor& visit_presence, ChunkState* state) {
     ChunkFileCheck result;
     const auto report = [&result](bool error, std::string code, const std::filesystem::path& path, std::string detail) {
         result.findings.push_back({error, std::move(code), path, std::move(detail)});
@@ -1601,6 +1689,7 @@ chunkdb::ChunkFileCheck chunkdb::CheckChunkFiles(const std::filesystem::path& ro
             vars = std::move(image.vars); columns = std::move(image.chunk_columns);
             revision = image.revision; time = image.commit_time_ms; schema = image.schema_version;
             result.revisions.push_back(revision);
+            result.checkpoint_revision = revision;
             if (visit_presence) visit_presence(image_path, revision, time, presence);
         } catch (const std::exception& error) {
             report(true, "chunk_image_invalid", image_path, error.what());
@@ -1652,10 +1741,16 @@ chunkdb::ChunkFileCheck chunkdb::CheckChunkFiles(const std::filesystem::path& ro
         }
         if (visit_presence && revision != image_revision) visit_presence(wal_path, revision, time, presence);
         BringChunkColumnsToSchema(geometry, schema, geometry.chunk_schema().version, &columns);
-        result.complete = true;
+        result.populated = ChunkPopulated(geometry, presence, columns.get());
+        if (state != nullptr) {
+            BringToCurrentSchema(geometry, schema, presence, &payload, &vars);
+            *state = ChunkState{.version = revision, .payload = std::move(payload),
+                .presence_bitmap = std::move(presence), .vars = std::move(vars),
+                .written = revision != 0U, .commit_time_ms = time, .chunk_columns = std::move(columns)};
+        }
         result.revision = revision;
         result.commit_time_ms = time;
-        result.populated = ChunkPopulated(geometry, presence, columns.get());
+        result.complete = true;
     } catch (const StatementStoppedError&) {
         throw;
     } catch (const CheckTableShutdownError&) {

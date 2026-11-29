@@ -50,6 +50,7 @@ class CommitOwnerContext;
 class SlotWatch;
 struct FeedSlotClaim;
 struct FeedSlotStatus;
+class FeedSlotGroup;
 struct FeedExcessPool;
 struct FeedSlotAckState;
 
@@ -88,6 +89,12 @@ class TableExistsError : public std::runtime_error {
 class TableFencedError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
+};
+
+class IndexDdlCommittedError : public std::runtime_error {
+  public:
+    IndexDdlCommittedError()
+        : std::runtime_error("index definition committed; run RECOVER TABLE before using the table") {}
 };
 
 // Bits naming TableOptions fields, for CatalogConfig::default_option_fields.
@@ -182,6 +189,7 @@ struct TableInfo {
     TableSchema chunk_schema{};
     // A follower table (docs/design/REPLICATION_APPLY.md).
     bool follower = false;
+    std::vector<TableIndexDefinition> indexes{};
 };
 
 struct CatalogTableStatus {
@@ -359,6 +367,7 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::optional<ExpiryStatus> Expiry(std::uint64_t now_ms) const;
 
   private:
+    friend struct CatalogFeedTestAccess;
     friend struct ExpiryTestAccess;
     friend class SlotWatch;
     friend class TableCatalog;
@@ -376,12 +385,17 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
         bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
     [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim);
+    [[nodiscard]] FeedSlot ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim);
+    // Under exclusive admission, after the slot has been dropped.
+    void InvalidateFeedSlotClaims(const std::string& name);
     [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(const Lease& lease, bool include_lost, std::string_view prefix = {},
         const std::function<void(std::size_t)>& reserve = {});
     // Binds an unowned slot or authorizes the claim against its recorded owner.
     [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
         const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
+    // Updates written as soon as the final ACK is published, before retention.
+    void PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
     [[nodiscard]] FeedArchiveReader ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after);
@@ -486,9 +500,8 @@ class Table : public std::enable_shared_from_this<Table> {
     std::shared_ptr<MaintenancePool> expiry_pool_;
     std::shared_ptr<MaintenanceTask> expiry_task_;
     std::atomic<bool> feed_cleanup_failed_{false};
-    // Why watches of a table that left service end, when not dropped: a static
-    // text, set before the exclusive section that ends them.
-    std::atomic<const char*> ended_{nullptr};
+    // Published before the exclusive section ends watches on this table.
+    std::atomic<FeedEndCause> watch_end_cause_{FeedEndCause::kStopped};
     const std::shared_ptr<MigrationHealth> migration_health_;
     Geometry geometry_;
 
@@ -509,6 +522,7 @@ class Table : public std::enable_shared_from_this<Table> {
     // Written only while state_ is kBusy and no lease is active.
     std::shared_ptr<ChunkStore> store_;
     TableOptions options_;
+    std::shared_ptr<const std::vector<TableIndexDefinition>> indexes_{};
     // Changes to expire_column reset these under mutex_ with no leases active.
     // A sweep updates its counters and frontier while holding a lease.
     std::uint64_t expiry_generation_ = 0U;
@@ -521,6 +535,11 @@ class Table : public std::enable_shared_from_this<Table> {
     std::size_t feed_subscriptions_ = 0;
     // Per slot, the claims of its watches: one, or one per set of partitions.
     std::map<std::string, std::vector<std::weak_ptr<FeedSlotClaim>>> slot_claims_;
+    std::map<std::string, std::shared_ptr<FeedSlotGroup>, std::less<>> slot_groups_;
+    // Created on the first group attach of this table writer. Generations
+    // from an earlier writer cannot qualify an ACK against this one.
+    std::optional<StoreId> slot_member_incarnation_{};
+    std::uint64_t next_slot_member_generation_ = 1U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;
@@ -542,6 +561,7 @@ struct TableFence {
     std::optional<TableInfo> info;
     // Requested only by metrics, for a table outside the serving catalog.
     std::optional<Table::ExpiryStatus> expiry{};
+    bool catalog_uncertain = false;
 };
 
 struct CatalogTableView {
@@ -549,6 +569,7 @@ struct CatalogTableView {
     // Pins the table's metadata and epoch even if its catalog name is retired.
     std::shared_ptr<Table> table{};
     bool fenced = false;
+    bool catalog_uncertain = false;
 };
 
 struct CatalogTxnSnapshot {
@@ -677,6 +698,10 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptionsUpdate& update);
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
+    void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
+        const std::function<void(bool)>& refresh = {});
+    void DropIndex(std::string_view table, std::string_view name, bool if_exists,
+        const std::function<void(bool)>& refresh = {});
     // Changes the table's columns (docs/design/COLUMNS_DESIGN.md): writes the next
     // schema version, which `change` makes from the current one
     // (AddColumn, DropColumn, RenameColumn of chunkdb/schema.hpp), into the
@@ -860,7 +885,7 @@ class TableCatalog {
         const TableOptions& options,
         const std::function<void(StoreManifest*)>& change,
         const char* dir_sync_failpoint,
-        const std::optional<TableSchema>& chunk_schema = std::nullopt);
+        const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr);
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps
     // writes from adding values that do not fit meanwhile. Returns the first
@@ -904,7 +929,7 @@ class TableCatalog {
     void RemoveDroppedTree(const std::filesystem::path& dropped) noexcept;
     // Ends an exclusive section with the table out of service: removed from
     // the catalog and gone for every connection holding it.
-    void RetireTable(Table& table, const TableOptions& options);
+    void RetireTable(Table& table, const TableOptions& options, FeedEndCause cause);
     struct Fenced {
         // nullptr for a table that never served.
         std::shared_ptr<Table> table;
@@ -929,6 +954,8 @@ class TableCatalog {
     CatalogConfig config_;
     std::shared_ptr<StoreResources> resources_;
     std::unique_ptr<ProcessLock> process_lock_;
+    // Shared writer admission excludes exclusive recovery without authorizing it.
+    std::unique_ptr<ProcessLock> shared_process_lock_;
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;

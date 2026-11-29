@@ -233,6 +233,7 @@ The server logs a warning for anything it cannot remove.
 - RESTORE TABLE `TABLE_EXISTS`: restore under another name with AS.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
 - `chunkdb_restore --area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
+- RESTORE TABLE `INVALID_ARGUMENT` for a missing backup names the backup. Check its name relative to `--backup-dir`.
 
 Stopping the server aborts unfinished backups. BACKUP TO continues after a client disconnect.
 See [Server statements](reference/SERVER.md), [Storage format](STORAGE_FORMAT.md), and [Durability](DURABILITY_CONTRACT.md).

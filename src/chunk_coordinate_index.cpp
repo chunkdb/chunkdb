@@ -783,6 +783,21 @@ std::optional<ChunkIndexRecord> ChunkCoordinateIndex::EmptyBoundary(const ChunkC
     return at == coordinates_.end() ? std::nullopt : at->second.retained_empty;
 }
 
+std::vector<RecoveredCoordinateIdentity> ChunkCoordinateIndex::CurrentIdentities(
+    bool has_cursor, const ChunkCoord& cursor) const {
+    Check();
+    std::vector<RecoveredCoordinateIdentity> page;
+    page.reserve(kMaxChunkScanLimit);
+    std::lock_guard lock(mutex_);
+    auto at = has_cursor ? coordinates_.upper_bound(cursor) : coordinates_.begin();
+    for (; at != coordinates_.end() && page.size() < kMaxChunkScanLimit; ++at) {
+        const auto revision = at->second.revision.load(std::memory_order_acquire);
+        if (revision != 0U)
+            page.push_back({at->first, revision, at->second.populated.load(std::memory_order_acquire)});
+    }
+    return page;
+}
+
 CoordinatePage ChunkCoordinateIndex::CurrentPage(bool has_cursor, const ChunkCoord& cursor, std::size_t limit) const {
     Check();
     if (limit == 0U || limit > kMaxChunkScanLimit) throw std::invalid_argument("invalid current coordinate page limit");

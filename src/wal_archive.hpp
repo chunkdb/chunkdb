@@ -15,6 +15,7 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/wal_archive.hpp"
+#include "feed_slot_records.hpp"
 
 namespace chunkdb {
 
@@ -97,12 +98,6 @@ struct WalArchiveRecord {
 [[nodiscard]] std::optional<std::uint64_t> ParseWalArchiveRecordName(std::string_view name);
 // The epoch a `table.<epoch>` name holds; std::nullopt for another name.
 [[nodiscard]] std::optional<StoreId> ParseWalArchiveTableDirName(std::string_view name);
-struct WalArchiveSegmentName {
-    ChunkCoord coord{};
-    std::uint64_t first = 0U;
-    std::uint64_t last = 0U;
-};
-[[nodiscard]] std::optional<WalArchiveSegmentName> ParseWalArchiveSegmentName(std::string_view name, std::uint8_t dims);
 // The last revision of a sealed segment name `C_<coordinates>.<first>-<last>.wal`.
 [[nodiscard]] std::optional<std::uint64_t> WalArchiveSegmentLast(std::string_view name);
 // Also refuses an archive directory that contains the data directory or lies in it.

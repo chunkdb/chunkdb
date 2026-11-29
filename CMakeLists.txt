@@ -183,8 +183,9 @@ add_library(chunkdb_core STATIC
     src/zrle.cpp
     src/secondary_index.cpp
     src/table_disk_guard.cpp
-    src/table_stats.cpp
     src/wal_archive.cpp
+    src/table_indexes.cpp
+    src/table_stats.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -564,6 +565,8 @@ if(CHUNKDB_BUILD_TESTS)
         target_link_options(chunkdb_typed_chunk_form_size_test PRIVATE -static-libstdc++ -static-libgcc)
     endif()
 
+    target_link_libraries(chunkdb_secondary_index_test PRIVATE chunkdb_tools)
+
     # Its crash children verify the recovered directory.
     target_link_libraries(chunkdb_table_tombstones_test PRIVATE chunkdb_tools)
 
@@ -651,6 +654,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_durability_kill_recovery_test tests/durability_kill_recovery_test.cpp)
     target_link_libraries(chunkdb_durability_kill_recovery_test PRIVATE chunkdb_core)
     add_test(NAME durability_kill_recovery COMMAND chunkdb_durability_kill_recovery_test)
+    set_tests_properties(durability_kill_recovery PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(chunkdb_hot_contention_eviction_cycle_stress_test tests/hot_contention_eviction_cycle_stress_test.cpp)
     target_link_libraries(chunkdb_hot_contention_eviction_cycle_stress_test PRIVATE chunkdb_core)
@@ -864,6 +868,8 @@ if(CHUNKDB_BUILD_TESTS)
     set_tests_properties(chunk_vars PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_server_process_test tests/server_process_tests.cpp)
+    target_link_libraries(chunkdb_server_process_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_server_process_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_dependencies(chunkdb_server_process_test chunkdb_server)
     if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
         # The server under test then supports chunks:// listeners.

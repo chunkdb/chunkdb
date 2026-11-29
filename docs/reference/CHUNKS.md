@@ -84,6 +84,7 @@ The metadata write populates the chunk before any block exists.
 GET CHUNK cx cy [cz] FROM table [COLUMNS column, ...]
 SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
 SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
+SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
     [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition]
 SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
@@ -95,6 +96,10 @@ selection:
     AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1]
     AREA AROUND cx cy [cz] RADIUS radius
     BLOCKS x0 y0 [z0] TO x1 y1 [z1]
+
+edit:
+    SET x y [z] column = value [, ...]
+    DELETE x y [z]
 ```
 
 ## Arguments
@@ -127,7 +132,7 @@ selection:
 - GET CHUNK returns a binary form. The CLI summarizes version, schema version, commit time and presence. `--blocks` adds individual values.
 - Unwritten chunk: `NULL`, with no version token.
 - SET CHUNK: destination chunk version; the input's version and time do not select the committed identity.
-- GET AREA and GET BLOCKS return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
+- GET AREA and GET BLOCKS with TO return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
 - SCAN CHUNKS: `chunks`, `more`, `epoch`, `position`, and `retained_deletion_floor`; with WHERE or BLOCKS, `after` follows `more`.
 - Each scan row contains the active chunk coordinates and the version used by IF VERSION, followed by a form or null when WITH DATA is present.
 - For a written chunk in an ordinary table, the returned version is its producing revision or the table's name floor, whichever is higher.
@@ -158,10 +163,12 @@ selection:
 | INVALID_ARGUMENT | Encoded scan rows exceed the scan reply byte limit. | Request fewer rows or read chunk forms individually with GET CHUNK. |
 | OUT_OF_RANGE reason=area_entry_too_large | One chunk cannot fit the response limit. | Read it with GET CHUNK or fewer COLUMNS; continue AFTER it. |
 | RESYNC_REQUIRED reason=history_lost | SINCE is below the retained-deletion floor. | Rebuild the consumer's state and resume at an admitted position. |
+| DISK_FULL reason=disk_full | The filesystem ran out of space during the request, including a WAL write or close during eviction that could be rolled back. | Free space before retrying. |
+| INTERNAL | A conditional write is rejected if a boundary sync or WAL repair fails. | If SHOW STATUS reports a fence, run RECOVER TABLE or restart the writer before retrying. |
 
 ## Notes
 
-SET CHUNK without COLUMNS replaces both column domains, including text and bytes.
+SET CHUNK with a full form replaces both column domains, including text and bytes.
 A projected write replaces presence and selected block columns while preserving metadata.
 Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
 Absent positions lose all block values.
@@ -170,10 +177,32 @@ The form's schema must match the table, and its projected flag and descriptors m
 Deleting every block leaves a written empty chunk with a version.
 Collection preserves its producing version and time in a durable tombstone.
 An active transaction keeps its earlier snapshot within the [Transactions](../TRANSACTIONS.md#limits) bounds.
-Reads and no-op writes do not make an unwritten chunk written.
+Reading an unwritten chunk leaves it unwritten.
 
 Plain area reads and scan pages do not share a snapshot.
 Use [Transactions](../TRANSACTIONS.md) when you need a consistent view of one table.
+Reads on a fenced table can still load a cold chunk if the cache can make room. Eviction leaves dirty batches and unresolved WALs in memory until orderly close or recovery.
+
+## Edit several blocks in one chunk
+
+```text
+SET CHUNK 0 0 IN world BLOCKS (SET 0 0 kind = 3), (SET 1 0 kind = 5), (DELETE 0 1)
+```
+
+Each edit uses global block coordinates and must name a distinct block in the specified chunk.
+SET assigns literal or parameter values to named block columns. It retains other values of existing blocks and initializes new blocks by the usual [SET BLOCK rules](BLOCKS.md#notes).
+DELETE clears the block and its values.
+The edits use the same block checks and variable-byte limits as individual edits, in list order.
+Other blocks and chunk columns stay as they were. Initialize REQUIRED chunk columns before the first BLOCKS write.
+
+The statement requires WRITE and accepts 1 to 1024 edits under the request-line limit.
+If a condition or validation fails, the whole edit list is refused.
+A successful write outside a transaction returns one chunk version and a changing batch makes one commit.
+An unconditional batch uses the table's ordinary durability mode. With IF it follows the conditional chunk-write path.
+Outside a transaction, an unchanged batch retains the existing version unless it publishes a message. A first accepted batch establishes a version, including one that only deletes absent blocks.
+In a read-write transaction the reply is NULL and the batch stages a chunk-level write for COMMIT.
+Both IF clauses are available outside transactions.
+For the WAL and sync guarantees, see [Durability](../DURABILITY_CONTRACT.md#guarantees).
 
 ## Table stats
 
@@ -181,14 +210,14 @@ SHOW TABLE STATS needs READ on the table, or MONITOR.
 
 | Field | What it measures and when it changes |
 | --- | --- |
-| `chunks`, `present_blocks`, `tombstones` | The coordinate index's counts of populated chunks, occupied block positions and currently retained deletions. `present_blocks` includes positions with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. A writer reads the counts in constant time. A read-only server refreshes the index from committed storage as it does for scans. Each transaction publishes its changes to `chunks` and `present_blocks` together. |
+| `chunks`, `present_blocks`, `tombstones` | The coordinate index's counts of populated chunks listed by SCAN CHUNKS, occupied block positions and currently retained deletions. `present_blocks` includes positions with zero or NULL values. Chunk metadata and tombstones contribute zero blocks. A writer reads the counts in constant time. A read-only server refreshes the index from committed storage as it does for scans. Each transaction publishes its changes to `chunks` and `present_blocks` together. |
 | `loaded_chunks`, `cache_bytes` | The count of cached chunks and the table's share of the cache budget estimate. The estimate includes chunk objects, payload, presence, variable values and offsets, chunk columns, WAL batch and write scratch allocations. Each referencing chunk is charged for shared chunk-column state. The charge is refreshed at cache load, read-only refresh and checkpoint, and released when the cached instance is freed. Between those events it can lag changes to the buffers. |
 | `slots`, `watches`, `feed_bytes` | Durable slots including lost slots, open watches including slot watches, and the table's current live feed memory charge. |
 | `history_bytes`, `open_transactions` | The current charge for retained chunk states, including bookkeeping, and the number of snapshots still registered for this table. A transaction can hold a snapshot of the table before accessing it. |
 | `files`, `disk_bytes` | Regular files under the table's directory and the sum of their lengths, including the local feed archive, metadata and auxiliary files. |
 | `image_bytes`, `wal_bytes` | Lengths of live checkpoint images and live WALs at canonical coordinate paths. |
-| `index_bytes` | Lengths of the coordinate inventory, shard logs and per-chunk count files, plus secondary index manifests and run files in `indexes/<id>/` whose manifest matches the table epoch, dimensions and index ID. |
-| `archive_bytes` | Lengths of regular files in the table's local feed archive, including retained WALs, pinned base images and base descriptors. Included in `disk_bytes`. |
+| `index_bytes` | Lengths of the coordinate inventory, shard logs and per-chunk count files, plus regular files in secondary index directories owned by the table, including replacement directories. |
+| `archive_bytes` | Lengths of regular files in the table's local feed archive (`.chunkdb.feed/`), including retained WALs, pinned base images and base descriptors. Included in `disk_bytes`. |
 | `wal_archive_bytes` | The archiver's last completed count. With `--archive-dir`, it counts sealed WAL lengths in the table epoch's directory at the destination. With `--archive-command`, it counts sealed WAL lengths staged locally for shipment. Null when disabled or unavailable. |
 | `wal_archive_state` | `disabled` when continuous archiving is off, `available` after a successful observation including an empty archive, or `unavailable` before a complete observation or after its file usage could not be measured. A directory-mode archive whose previously observed directory disappears becomes unavailable on the next observation. |
 
@@ -230,6 +259,7 @@ BEFORE n forgets eligible retained tombstones through `min(n - 1, completed_revi
 Forgetting a tombstone removes its version token and permanently raises the cumulative deletion floor.
 Requests below that floor receive `RESYNC_REQUIRED` with `floor`, `epoch`, and a known current frontier.
 Compaction does not discard a durable slot's independently retained history.
+A failure during publication, including a checkpoint failure, fences the table before the server logs the cause. Use RECOVER TABLE or restart the writer to bring the table back into service.
 
 ## Filter a scan
 

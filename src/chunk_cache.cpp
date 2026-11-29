@@ -469,7 +469,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
             LoadStableReadOnlyChunkDiskSnapshot(
                 data_path,
                 wal_path,
-                ConditionalIntentPathForWal(data_dir_, wal_path),
+                ConditionalIntentPath(data_dir_, geometry_, chunk_coord),
                 ConditionalIntentDirectory(data_dir_),
                 snapshot_generation_path_,
                 snapshot_generation_record_seen_,

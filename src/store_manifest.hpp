@@ -68,6 +68,14 @@ inline constexpr std::uint16_t kOptionExpireColumn = 13;           // u32 block 
 inline constexpr std::uint16_t kOptionNameFloor = 15;              // u64, > 0
 inline constexpr std::uint16_t kOptionMaxDiskBytes = 12;           // u64, > 0; absent for no limit
 
+inline constexpr std::uint16_t kOptionSecondaryIndexes = 17;
+
+[[nodiscard]] bool IsValidIndexName(std::string_view name) noexcept;
+[[nodiscard]] std::size_t RequireFixedIndexColumn(const TableSchema& schema, std::uint32_t column_id);
+
+void RequireCompatibleIndexColumns(const std::vector<TableIndexDefinition>& indexes,
+    const TableSchema& before, const TableSchema& after);
+
 struct StoreManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
     // block_bits is the schema's fixed bits per block; ParseStoreManifest
@@ -90,6 +98,7 @@ struct StoreManifest {
     std::optional<CommitOwnerScope> commit_owner{};
     // Owned like the lineage: option replacements keep it. 0 when absent.
     std::uint64_t name_floor = 0;
+    std::vector<TableIndexDefinition> indexes{};
 };
 
 // Options area holding every option of `options`.
