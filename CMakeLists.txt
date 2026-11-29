@@ -193,6 +193,12 @@ target_include_directories(chunkdb_core
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+# Keep the mutex type consistent between the core and consumers, including
+# test targets that undefine NDEBUG even in release configurations.
+target_compile_definitions(chunkdb_core
+    PUBLIC "$<$<OR:$<CONFIG:Debug>,$<STREQUAL:$<CONFIG>,>>:CHUNKDB_CHECK_SHARED_MUTEX_OWNERS>"
+)
+
 if(WIN32)
     # Auth-failure source bucketing uses inet_pton/inet_ntop (ws2_32).
     target_link_libraries(chunkdb_core PUBLIC ws2_32 bcrypt advapi32)

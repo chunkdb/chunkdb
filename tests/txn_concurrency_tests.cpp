@@ -8,9 +8,13 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -21,13 +25,17 @@ namespace {
 using chunkdb::ChunkCoord;
 using chunkdb::ChunkState;
 using chunkdb::ChunkStore;
+using chunkdb::TxnChunkWrite;
 using chunkdb::test::ScopedTempDir;
 using chunkdb::txn_test::Config;
 using chunkdb::txn_test::CounterBits;
 using chunkdb::txn_test::CounterOf;
+using chunkdb::txn_test::HasTxnIntent;
 using chunkdb::txn_test::Increment;
 using chunkdb::txn_test::kTxnDuration;
 using chunkdb::txn_test::ReadCounter;
+using chunkdb::txn_test::ScopedEnv;
+using chunkdb::txn_test::SetCounter;
 using chunkdb::txn_test::Transfer;
 using chunkdb::txn_test::WriteCounter;
 
@@ -37,6 +45,54 @@ constexpr std::size_t kCounterChunks = 3;
 constexpr ChunkCoord kTransferA{5, 5};
 constexpr ChunkCoord kTransferB{6, 5};
 constexpr std::uint32_t kTransferTotal = 10'000;
+
+void TestBarrierWaitsForFailedTransactionBoundary() {
+    ScopedTempDir dir("chunkdb-txn-boundary-barrier");
+    const auto config = Config(dir.path(), chunkdb::DurabilityMode::kRelaxed);
+    const ChunkCoord coord{0, 0};
+    {
+        ChunkStore store(config);
+        WriteCounter(store, coord, 1U);
+        auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+        auto state = store.ReadChunkStateAt(*snapshot, coord);
+        SetCounter(&state, 2U);
+
+        // The barrier has flushed pending WALs and released their chunk
+        // locks before the transaction takes its rollback boundary.
+        store.ArmBarrierBeforeDrainPauseForTests();
+        auto barrier = std::async(std::launch::async, [&] {
+            try {
+                store.WalBarrier();
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).starts_with("store is fail-closed");
+            }
+            return false;
+        });
+        assert(store.WaitForBarrierBeforeDrainForTests());
+
+        store.ArmWalBoundarySyncPauseForTests(/*after_failure=*/true);
+        const ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BOUNDARY_FSYNC_EIO_ONCE", "1");
+        auto commit = std::async(std::launch::async, [&] {
+            try {
+                (void)store.CommitTransaction(*snapshot, {coord}, {TxnChunkWrite{.coord = coord, .state = std::move(state)}});
+            } catch (const std::runtime_error& error) {
+                return std::string_view(error.what()).starts_with("the write was not applied: a WAL boundary sync failed:");
+            }
+            return false;
+        });
+        assert(store.WaitForWalBoundarySyncPauseForTests());
+        store.ResumeBarrierBeforeDrainForTests();
+        const bool waited = store.WaitForWalBoundarySyncWaiterForTests();
+        store.ResumeWalBoundarySyncForTests();
+
+        assert(commit.get());
+        assert(barrier.get());
+        assert(waited);
+        assert(!HasTxnIntent(dir.path()));
+    }
+    ChunkStore reopened(config);
+    assert(ReadCounter(reopened, coord) == 1U);
+}
 
 void TestConcurrentTransactions(chunkdb::DurabilityMode mode) {
     ScopedTempDir dir("chunkdb-txn-concurrency");
@@ -171,6 +227,7 @@ void TestConcurrentTransactions(chunkdb::DurabilityMode mode) {
 }  // namespace
 
 int main() {
+    TestBarrierWaitsForFailedTransactionBoundary();
     TestConcurrentTransactions(chunkdb::DurabilityMode::kRelaxed);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncWal);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncCheckpoint);

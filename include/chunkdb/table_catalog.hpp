@@ -24,6 +24,7 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/change_feed.hpp"
+#include "chunkdb/checked_shared_mutex.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "chunkdb/migration_health.hpp"
 #include "chunkdb/geometry.hpp"
@@ -1000,7 +1001,7 @@ class TableCatalog {
     std::set<std::string, std::less<>> active_staging_;
     // Successor epochs reserved through promotion replay under operations_mutex_.
     std::set<StoreId> opening_promotion_epochs_;
-    mutable std::shared_mutex tables_mutex_;
+    mutable detail::CheckedSharedMutex tables_mutex_;
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables_;
     // Out of service until RecoverTable; disjoint from tables_, which
     // tables_mutex_ guards with it.

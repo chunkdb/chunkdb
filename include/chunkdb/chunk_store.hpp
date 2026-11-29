@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "chunkdb/byte_budget.hpp"
+#include "chunkdb/checked_shared_mutex.hpp"
 #include "chunkdb/chunk_vars.hpp"
 #include "chunkdb/backup_gate.hpp"
 #include "chunkdb/area_selector.hpp"
@@ -1501,7 +1502,7 @@ class ChunkStore {
     [[nodiscard]] UnsyncedArtifacts TakeUnsynced();
     // Returns the number of file sync attempts, including files found by sweeps.
     [[nodiscard]] std::size_t SyncUnsynced(const UnsyncedArtifacts& drained);
-    [[nodiscard]] std::unique_lock<std::shared_mutex> LockWalBoundarySyncCompletion();
+    [[nodiscard]] std::unique_lock<detail::CheckedSharedMutex> LockWalBoundarySyncCompletion();
 
     class SnapshotGenerationWriteGuard {
       public:
@@ -1828,7 +1829,7 @@ class ChunkStore {
     mutable std::mutex wal_barrier_mutex_;
     // Boundaries hold a shared lock until their native sync result is known.
     // A barrier or slot pass takes it exclusively at its completion point.
-    std::shared_mutex wal_boundary_sync_mutex_;
+    detail::CheckedSharedMutex wal_boundary_sync_mutex_;
     mutable std::mutex durability_hook_mutex_;
     std::condition_variable durability_hook_cv_;
     bool barrier_after_drain_armed_ = false;
@@ -2705,7 +2706,7 @@ class StoreResources {
     std::atomic<std::uint64_t> access_clock_{0};
     // Held shared by an eviction pass, exclusively to add or remove a store,
     // so a store never leaves while a pass works on its chunks.
-    mutable std::shared_mutex stores_mutex_;
+    mutable detail::CheckedSharedMutex stores_mutex_;
     std::vector<ChunkStore*> stores_;
 
     // Guards the pool. Opening a stream reserves its place under it, so the

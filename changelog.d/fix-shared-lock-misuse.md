@@ -1,0 +1,1 @@
+- Diagnose shared mutex acquisitions by their exclusive owner in debug builds and cover a transaction WAL-boundary failure racing barrier completion (#130)

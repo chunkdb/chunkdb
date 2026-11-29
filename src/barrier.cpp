@@ -500,7 +500,7 @@ void ChunkStore::PauseWalBoundarySyncForTests(bool failed) {
     durability_hook_cv_.wait(lock, [this] { return wal_boundary_sync_pause_resumed_; });
 }
 
-std::unique_lock<std::shared_mutex> ChunkStore::LockWalBoundarySyncCompletion() {
+std::unique_lock<detail::CheckedSharedMutex> ChunkStore::LockWalBoundarySyncCompletion() {
     std::unique_lock lock(wal_boundary_sync_mutex_, std::defer_lock);
 #ifdef CHUNKDB_FAILPOINTS
     if (!lock.try_lock()) {
