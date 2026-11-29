@@ -5,6 +5,7 @@
 #include <new>
 #include <stdexcept>
 #include <stop_token>
+#include <thread>
 
 #include "chunk_store_internal.hpp"
 #include "durability_io.hpp"
@@ -92,24 +93,26 @@ void KeepsTheBackedUpName() {
 
 void RestoreBeforeWriteTagsActivation() {
     test::ScopedTempDir dir("chunkdb-restore-before-write-tags");
+    // Match the resolved root used by RESTORE TABLE before its no-follow walk.
+    const auto root = std::filesystem::canonical(dir.path());
     const auto legacy = [](const std::filesystem::path& path) {
         CatalogConfig config;
         config.data_dir = path;
         config.background_maintenance = false;
         { TableCatalog initialized(config); }
-        auto root = *ReadDataDirManifest(path);
-        root.features.incompat &= ~kFeatureWriteTags;
-        AtomicWrite(DataDirManifestPath(path), SerializeDataDirManifest(root), true, true);
+        auto manifest = *ReadDataDirManifest(path);
+        manifest.features.incompat &= ~kFeatureWriteTags;
+        AtomicWrite(DataDirManifestPath(path), SerializeDataDirManifest(manifest), true, true);
         return config;
     };
-    const auto config = legacy(dir.path() / "source");
+    const auto config = legacy(root / "source");
     TableCatalog catalog(config);
     const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
     {
         auto lease = table->Acquire();
         lease->store().SetBlockBits(0, 0, "00000011");
     }
-    const auto before = dir.path() / "before";
+    const auto before = root / "before";
     (void)catalog.BackupTo(before, {});
     assert(catalog.EnableFeature("write_tags"));
     const auto restored = catalog.RestoreTable({.backup = before, .table = "t", .name = "restored"});
@@ -128,9 +131,9 @@ void RestoreBeforeWriteTagsActivation() {
         auto lease = table->Acquire();
         lease->store().SetBlockBits(1, 0, "00000101");
     }
-    const auto after = dir.path() / "after";
+    const auto after = root / "after";
     (void)catalog.BackupTo(after, {});
-    TableCatalog destination(legacy(dir.path() / "destination"));
+    TableCatalog destination(legacy(root / "destination"));
     assert(Throws<std::invalid_argument>([&] {
         (void)destination.RestoreTable({.backup = after, .table = "t", .name = "refused"});
     }).find("the backed-up table has features") != std::string::npos);
@@ -1038,12 +1041,25 @@ void SwapMarksSlots() {
 void SwapSlotSyncFailureFencesParticipant() {
     Swapped swapped{Source()};
     auto& catalog = swapped.catalog;
+    assert(!Resyncs(catalog, "t"));
     {
-        // Fails publication of the source slot's resync mark, before any exchange.
-        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        assert(Throws([&] { catalog.SwapTables("t", "t_restored"); }).find("directory") != std::string::npos);
+        const auto directory = swapped.source.data / "tables/t";
+        const auto swap_thread = std::this_thread::get_id();
+        struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset;
+        // Report a sync failure to SWAP after it replaces the source slot records.
+        SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (std::this_thread::get_id() != swap_thread || path != directory) return;
+            const auto slots = ReadFeedSlotRecords(directory, swapped.source.epoch);
+            assert(slots && slots->slots.size() == 1U);
+            if (!slots->slots.front().resync) return;
+            assert(ScopedDurabilitySync::Current());
+            ScopedDurabilitySync::Fail();
+            throw std::runtime_error("injected slot record directory sync failure");
+        });
+        assert(Throws([&] { catalog.SwapTables("t", "t_restored"); }) == "injected slot record directory sync failure");
     }
     assert(catalog.Fence("t") && !catalog.Fence("t_restored"));
+    assert(catalog.Require("t_restored")->store_id() == swapped.restored);
     Throws<TableFencedError>([&] { catalog.SwapTables("t", "t_restored"); });
     catalog.RecoverTable("t");
     swapped.Check(false);

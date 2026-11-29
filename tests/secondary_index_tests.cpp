@@ -308,6 +308,22 @@ void KeysKeepValueOrder() {
     Reject([] { RequireIndexableColumn(Make(7U, "bits", ColumnKind::kBits, 2056U), 0U); });
 }
 
+void IndexEntriesSortByKeyCoordAndBlock() {
+    const std::vector<IndexEntry> expected{
+        {.key = {}, .coord = {9, 0}},
+        {.key = {0x80U}, .coord = {9, 0}},
+        {.key = {0x80U, 0U}, .coord = {0, 1}, .block = 4U},
+        {.key = {0x80U, 0U}, .coord = {1, 0}, .block = 1U},
+        {.key = {0x80U, 0U}, .coord = {1, 0}, .block = 2U},
+        {.key = {0x80U, 0xFFU}, .coord = {0, 0}},
+    };
+    auto entries = expected;
+    std::reverse(entries.begin(), entries.end());
+    std::sort(entries.begin(), entries.end(), IndexEntryLess);
+    assert(Same(entries, expected));
+    assert(!IndexEntryLess(expected[2], expected[2]));
+}
+
 void EntriesSkipNullNanAndAbsentBlocks() {
     const ChunkLayout layout(Schema(), kBlocks, 1U << 20U);
     std::map<std::uint32_t, Block> blocks;
@@ -1976,6 +1992,7 @@ int main(int argc, char** argv) {
     InlineEvictionKeepsIndexedWalForMaintenance();
     BackupKeepsDefinitionsAndRestoreRebuildsRuns();
     KeysKeepValueOrder();
+    IndexEntriesSortByKeyCoordAndBlock();
     EntriesSkipNullNanAndAbsentBlocks();
     ManifestRoundTripAndDamage();
     MalformedRunNamesDoNotReserveGenerations();

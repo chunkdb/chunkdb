@@ -815,7 +815,8 @@ void FeedIo::WritePlain(Watch& watch) {
 bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
     auto& connection = *watch.connection;
     const auto& slot = connection.session.slot_watch;
-    if (ready & (POLLERR | POLLHUP | POLLNVAL)) watch.dead = true;
+    const bool hangup = (ready & POLLHUP) != 0;
+    if ((ready & (POLLERR | POLLNVAL)) || (hangup && connection.tls)) watch.dead = true;
     if (connection.record->killed.load()) {
         if (slot) {
             slot->Cancel();
@@ -828,8 +829,10 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
             (!slot || (!slot->TakingOver() && !slot->Rebalancing()));
     };
     if (!watch.dead) {
-        // A TLS write WANT_* must finish before another TLS operation.
-        if (!connection.record->killed.load() && can_read() && (watch.read_again || (ready & watch.read_wait))) {
+        // Winsock can report a plain read-side shutdown with unread controls.
+        // Let recv observe EOF after those controls. A TLS write WANT_* must
+        // finish before another TLS operation.
+        if (!connection.record->killed.load() && can_read() && (watch.read_again || (ready & watch.read_wait) || hangup)) {
             watch.read_again = false;
             Read(watch);
         }
@@ -860,6 +863,9 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
             (!watch.write_blocked || (ready & watch.write_wait) || watch.close_immediate || send_rebalance ||
              (write_deadline && Clock::now() >= *write_deadline)))
             Write(watch);
+        // A hangup with neither readable input nor a writable output path
+        // cannot make progress. Avoid polling it repeatedly on blocked output.
+        if (hangup && watch.write_blocked && !(ready & watch.write_wait) && !can_read()) watch.dead = true;
         // A stalled rebalance control cannot hold the next member's assignment.
         if (send_rebalance && !watch.output.empty()) watch.dead = true;
         if (watch.close_immediate && !close_wait) watch.dead = true;

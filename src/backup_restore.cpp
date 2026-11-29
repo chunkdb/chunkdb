@@ -620,10 +620,11 @@ std::vector<std::uint64_t> ReadArchiveChain(const std::filesystem::path& root, c
 }
 
 WalArchiveRecord ReadAnchoredSeal(const std::filesystem::path& root, const StoreId& directory,
-    const BackupRecord::ArchiveAnchor& anchor, std::uint64_t stamp, std::optional<std::uint64_t> predecessor) {
+    const BackupRecord::ArchiveAnchor& anchor, std::uint64_t stamp, std::uint64_t predecessor) {
     const auto path = root / WalArchiveRecordName(stamp);
     auto record = ReadArchiveSeal(path, directory, stamp);
-    if (record.chain != anchor.chain || (predecessor && record.predecessor_ms != *predecessor))
+    // The backup anchor can follow a seal outside the restore chain.
+    if (record.chain != anchor.chain || (predecessor != 0U && record.predecessor_ms != predecessor))
         throw std::runtime_error("WAL archive seal changed chains or predecessors: " + path.string());
     return record;
 }
@@ -656,7 +657,7 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
         const Geometry geometry(manifest->geometry, manifest->schema, *manifest->chunk_schema);
         const ChunkCoordinateIndex retained(table_path, geometry, base.epoch, true);
         std::vector<WalArchiveRevisionSeal> positions;
-        std::optional<std::uint64_t> predecessor;
+        std::uint64_t predecessor = 0U;
         for (const auto stamp : chain) {
             const auto record = ReadAnchoredSeal(root, directory, anchor, stamp, predecessor);
             predecessor = stamp;
@@ -674,7 +675,7 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
         selected_epochs.insert(base.epoch);
     }
     const auto selected = std::lower_bound(chain.begin(), chain.end(), selected_stamp);
-    const auto previous = selected != chain.begin() ? std::optional{*std::prev(selected)} : std::nullopt;
+    const auto previous = selected == chain.begin() ? 0U : *std::prev(selected);
     plan.seal = ReadAnchoredSeal(root, directory, anchor, selected_stamp, previous);
     if (selected_revision) {
         std::erase_if(plan.seal.tables, [&](const auto& table) { return !selected_epochs.contains(table.epoch); });
@@ -687,7 +688,7 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
             if (table.state == WalArchiveTableState::kSealed) selected_epochs.insert(table.epoch);
     }
     std::set<StoreId> boundary_epochs;
-    std::optional<std::uint64_t> predecessor;
+    std::uint64_t predecessor = 0U;
     bool covered = false;
     for (const auto stamp : chain) {
         if (stamp > plan.seal.captured_ms) break;
@@ -895,12 +896,13 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
     std::vector<crypto::Sha256Digest> coverage;
     coverage.reserve(chain.size());
     const auto load = [&](std::size_t i) {
-        return ReadAnchoredSeal(root, directory, anchor, chain[i], i == 0U ? std::nullopt : std::optional{chain[i - 1U]});
+        return ReadAnchoredSeal(root, directory, anchor, chain[i], i == 0U ? 0U : chain[i - 1U]);
     };
     const auto after = std::upper_bound(chain.begin(), chain.end(), until_ms);
-    const auto selected = after == chain.begin() ? std::nullopt :
-        std::optional{static_cast<std::size_t>(std::distance(chain.begin(), after) - 1)};
-    auto catalog_seal = selected ? load(*selected) : WalArchiveRecord{};
+    const auto selected_index = after == chain.begin() ? chain.size() :
+        static_cast<std::size_t>(std::distance(chain.begin(), after) - 1);
+    const bool has_catalog_seal = selected_index < chain.size();
+    auto catalog_seal = has_catalog_seal ? load(selected_index) : WalArchiveRecord{};
     for (auto& entry : catalog_seal.tables) std::vector<WalArchiveFile>{}.swap(entry.files);
     std::set<StoreId> selected_epochs;
     for (const auto* entry : CatalogTablesAtTime(catalog_seal, table_name)) selected_epochs.insert(entry->epoch);
@@ -925,7 +927,7 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
         if (!record.certified_time_bounds)
             throw std::runtime_error("WAL archive seal has no certified time bounds; take a new backup: " + WalArchiveRecordName(chain[i]));
         coverage.push_back(record.coverage.value());
-        if (selected && i == *selected && record.coverage != catalog_seal.coverage)
+        if (i == selected_index && record.coverage != catalog_seal.coverage)
             throw std::runtime_error("WAL archive seal changed while selecting a time cut");
         if (i == 0U)
             for (const auto* entry : CatalogTablesAtTime(record, {})) anchor_epochs.insert(entry->epoch);
@@ -959,9 +961,9 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
         return std::pair{lo, hi};
     };
     std::string unavailable;
-    const auto [requested_lo, requested_hi] = selected ? interval(catalog_seal, *selected, &unavailable) :
+    const auto [requested_lo, requested_hi] = has_catalog_seal ? interval(catalog_seal, selected_index, &unavailable) :
         std::pair{earliest, std::uint64_t{0U}};
-    if (!selected || until_ms < requested_lo || until_ms > requested_hi) {
+    if (!has_catalog_seal || until_ms < requested_lo || until_ms > requested_hi) {
         // Report actual intervals, including holes, without retaining each
         // seal's catalog merely to format an out-of-range diagnostic.
         frontiers.clear();
@@ -1005,7 +1007,7 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
                 const auto [it, added] = plan.files[entry.epoch].try_emplace(file.name, file);
                 if (!added && it->second != file) throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
             }
-            if (i < *selected) continue;
+            if (i < selected_index) continue;
             if (!entry.manifest.empty()) manifests[entry.epoch].try_emplace(entry.schema_version, entry.manifest);
             if (i <= frontiers.at(entry.epoch).record_index && compatible(entry) && entry.time_bound_ms > until_ms) {
                 std::vector<WalArchiveFile>{}.swap(entry.files);

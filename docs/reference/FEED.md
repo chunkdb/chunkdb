@@ -218,6 +218,7 @@ After ordinary UNWATCH, the subscription is removed and its configured history l
 
 Slot delivery stops at the durable frontier, including in relaxed mode.
 ACK persistence is asynchronous; UNWATCH persists that watch's eligible ACK before returning.
+On plain TCP, a client can send its last ACK and UNWATCH, half-close its write side, and read through OK.
 When a manual slot watch ends after losing access or exceeding an ACK or output deadline, its claim is released before the terminal reply or socket closure, so reconnecting can claim it immediately. For member lifecycle rules, see [Member groups](#member-groups).
 After a crash, changes can repeat.
 Store the applied position atomically with your own output to prevent duplicate effects.

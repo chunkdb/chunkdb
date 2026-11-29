@@ -203,7 +203,7 @@ An unconditional batch uses the table's ordinary durability mode. With IF it fol
 Outside a transaction, an unchanged batch retains the existing version unless it publishes a message. A first accepted batch establishes a version, including one that only deletes absent blocks.
 In a read-write transaction the reply is NULL and the batch stages a chunk-level write for COMMIT.
 Both IF clauses are available outside transactions.
-For the WAL and sync guarantees, see [Durability](../DURABILITY_CONTRACT.md#guarantees).
+For the WAL and sync guarantees, see [What success means](../DURABILITY_CONTRACT.md#what-success-means).
 
 ## Table stats
 

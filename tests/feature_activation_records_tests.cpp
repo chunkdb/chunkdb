@@ -62,11 +62,14 @@ std::map<std::string, Bytes> Tree(const std::filesystem::path& root) {
         // temporary files on its own schedule. It is not activation state,
         // so it is skipped before anything reads it.
         if (relative == ".chunkdb.lock/writer.meta" || relative.starts_with(".chunkdb.lock/writer.meta.tmp.")) continue;
-        // The empty writer lock is held without sharing on Windows. Preserve
-        // its inventory entry without reopening the live OS lock handle.
-        if (relative == ".chunkdb.lock/writer.lock")
+        // Preserve empty lock files in the inventory. On Windows the
+        // root writer lock denies sharing and snapshot leases lock a byte.
+        const auto name = entry.path().filename();
+        const bool lock_file = entry.path().parent_path().filename() == ".chunkdb.lock" &&
+            (name == "writer.lock" || name == "snapshot.owner" || name == "snapshot.writer");
+        if (lock_file)
             assert(entry.is_regular_file() && entry.file_size() == 0U);
-        tree.emplace(relative, entry.is_regular_file() && relative != ".chunkdb.lock/writer.lock"
+        tree.emplace(relative, !lock_file && entry.is_regular_file()
             ? LoadFile(entry.path()) : Bytes{});
     }
     return tree;

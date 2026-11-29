@@ -254,11 +254,14 @@ Table::FileStats Table::SampledFileStats() const {
 
 void TableCatalog::StartTableStatsSampler() {
     try {
-        std::call_once(table_stats_sampler_started_, [this] {
-            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_STATS_THREAD_START_FAIL_ONCE"))
-                throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-            table_stats_sampler_ = std::jthread([this](std::stop_token stop) { RunTableStatsSampler(stop); });
-        });
+        std::lock_guard lock(table_stats_sampler_mutex_);
+        if (table_stats_sampler_started_) return;
+        // Commit the start only after thread creation succeeds. An exception
+        // must leave the next metrics request free to try again.
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_STATS_THREAD_START_FAIL_ONCE"))
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        table_stats_sampler_ = std::jthread([this](std::stop_token stop) { RunTableStatsSampler(stop); });
+        table_stats_sampler_started_ = true;
     } catch (const std::system_error& error) {
         LogMessage(LogLevel::kWarn, LogComponent::kStore, "cannot start table file metrics sampler", {{"error", error.what()}});
     }

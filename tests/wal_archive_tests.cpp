@@ -777,7 +777,12 @@ void RestoreLegacyArchiveSealWithoutPinnedImages() {
         return AddColumn(schema, {.id = 0U, .name = "note", .type = {ColumnKind::kBytes, 16U},
             .nullable = true, .default_value = {}});
     });
-    assert(fixture.table->Acquire()->store().SetBlock(0, 0, {{"note", BytesValue{{7U}}}}, std::nullopt).ok);
+    {
+        const auto lease = fixture.table->Acquire();
+        const std::vector<ColumnAssignment> note{{"note", BytesValue{{7U}}}};
+        const auto update = lease->store().SetBlock(0, 0, note, std::nullopt);
+        assert(update.ok);
+    }
     fixture.catalog.RunArchivePass();
     const auto mixed = Records(fixture.archive, fixture.directory).back();
     assert(mixed.coverage);
@@ -1142,6 +1147,7 @@ void RestoreTimeMatchesModel() {
         assert(std::filesystem::exists(refused / kRestoreIncompleteName));
         Throws([&] { TableCatalog unsafe(Config(refused)); });
     };
+    refuse(999U, "[1050, 1399]"); // Before any seal in the backup's chain.
     refuse(1049U, "[1050, 1399]");
     refuse(1400U, "[1050, 1399]");
     const auto middle_path = fixture.archive / WalArchiveDirectoryDirName(fixture.directory) / WalArchiveRecordName(1250U);
@@ -1194,7 +1200,9 @@ void RestoreTimeWithAppliedSchema(bool seal_required_schema) {
     clock.Set(1150U);
     {
         const auto lease = fixture.catalog.Require("default")->Acquire();
-        assert(lease->store().SetBlock(0, 0, {{"note", BytesValue{{7U}}}}, std::nullopt).ok);
+        const std::vector<ColumnAssignment> note{{"note", BytesValue{{7U}}}};
+        const auto update = lease->store().SetBlock(0, 0, note, std::nullopt);
+        assert(update.ok);
     }
     if (seal_required_schema) {
         clock.Set(1250U);

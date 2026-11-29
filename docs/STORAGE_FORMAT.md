@@ -73,7 +73,7 @@ Noncanonical names, wrong axis counts, or artifacts placed in another large dire
 SHOW TABLE STATS reports the lengths of these live images, WALs and index files. The local feed archive contributes to `archive_bytes`. The archiver samples continuous archive WALs separately by table epoch at the directory destination or in command staging and publishes the count as `wal_archive_bytes`. See [Table stats](reference/CHUNKS.md#table-stats).
 
 The exclusive writer's `data_dir/.chunkdb.lock/writer.meta` holds its identity and heartbeat. The `heartbeat_ms` field is an unsigned decimal Unix timestamp in milliseconds, refreshed every 250 ms while the writer holds the lock.
-The reader accepts up to 4096 bytes. The last record remains after shutdown and its timestamp is diagnostic. See [writer ownership](DURABILITY_CONTRACT.md#writer-ownership).
+The reader accepts up to 4096 bytes. The last record remains after shutdown and its timestamp is diagnostic. A writer can archive a stale local record in the same directory as `writer.meta.stale.<unix_ms>`. See [writer ownership](DURABILITY_CONTRACT.md#writer-ownership).
 
 The catalog's directory names match `[a-z0-9][a-z0-9_-]{0,63}`, excluding `con`, `prn`, `aux`, `nul`, `com0`–`com9` and `lpt0`–`lpt9`; CQL identifiers follow the grammar in [CQL](CQL.md).
 Entries in `tables/` with invalid names are ignored; a table directory with a valid name and no manifest is damage.

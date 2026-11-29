@@ -409,7 +409,8 @@ jobs:
       - name: Reply write deadline diagnostics
         shell: msys2 {0}
         run: |
-          grep -F 'steady reader: complete=' build/Testing/Temporary/LastTest.log
+          set -e
+          grep -F 'PASS TestSteadyReaderRenewsReplyProgressDeadline' build/Testing/Temporary/LastTest.log
           grep -F 'steady reader: send_buffer=' build/Testing/Temporary/LastTest.log
 
       - name: Benchmark Snapshot (Windows)
@@ -507,7 +508,8 @@ jobs:
       - name: Reply write deadline diagnostics
         shell: msys2 {0}
         run: |
-          grep -F 'steady reader: complete=' build-tls/Testing/Temporary/LastTest.log
+          set -e
+          grep -F 'PASS TestSteadyReaderRenewsReplyProgressDeadline' build-tls/Testing/Temporary/LastTest.log
           grep -F 'steady reader: send_buffer=' build-tls/Testing/Temporary/LastTest.log
 
       - name: Verify OpenSSL Was Linked

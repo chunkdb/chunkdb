@@ -118,7 +118,8 @@ void CaptureRejectsRevisionDrift() {
     auto first = catalog.Create("a", {1U, 1U, 2U, 2U, 8U}, catalog.default_options());
     auto last = catalog.Create("b", {1U, 1U, 2U, 2U, 8U}, catalog.default_options());
     if (last->store_id() < first->store_id()) std::swap(first, last);
-    auto& last_store = last->Acquire()->store();
+    const auto last_lease = last->Acquire();
+    auto& last_store = last_lease->store();
     last_store.ArmTxnPauseForTests(TxnPausePoint::kRegisterBeforePublish);
     auto capture = std::async(std::launch::async, [&] { return catalog.CaptureTxnSnapshots(60s); });
     assert(last_store.WaitForTxnPauseForTests(TxnPausePoint::kRegisterBeforePublish));
@@ -481,7 +482,9 @@ void DdlWaitsForCrossTableCommit(std::string_view ddl) {
     assert(run(transaction, "GET BLOCK 0 0 FROM dependency") == "_\r\n");
     assert(run(transaction, "SET BLOCK 0 0 IN writer n = 1") == "_\r\n");
     const auto dependency = catalog->Require("dependency");
-    auto& writer = catalog->Require("writer")->Acquire()->store();
+    const auto writer_table = catalog->Require("writer");
+    const auto writer_lease = writer_table->Acquire();
+    auto& writer = writer_lease->store();
     constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
     writer.ArmTxnPauseForTests(point);
     auto commit = std::async(std::launch::async, [&] { return run(transaction, "COMMIT"); });

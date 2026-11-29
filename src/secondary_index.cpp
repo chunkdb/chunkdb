@@ -421,7 +421,16 @@ void RequireIndexableColumn(const Column& column, std::uint32_t prefix) {
 }
 
 bool IndexEntryLess(const IndexEntry& first, const IndexEntry& second) noexcept {
-    if (first.key != second.key) return first.key < second.key;
+    const auto common = std::min(first.key.size(), second.key.size());
+    // Keep the byte count bounded for GCC's optimized sort. Every encoded
+    // key fits in one comparison.
+    for (std::size_t offset = 0U; offset < common;) {
+        const auto count = std::min(common - offset, kMaxEncodedKeyBytes);
+        const auto order = std::memcmp(first.key.data() + offset, second.key.data() + offset, count);
+        if (order != 0) return order < 0;
+        offset += count;
+    }
+    if (first.key.size() != second.key.size()) return first.key.size() < second.key.size();
     if (!(first.coord == second.coord)) return first.coord < second.coord;
     return first.block < second.block;
 }
