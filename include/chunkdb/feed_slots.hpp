@@ -13,6 +13,8 @@ class FeedSlots;
 
 inline constexpr std::size_t kDefaultSlotMaxBytes = 1024ULL * 1024ULL * 1024ULL;
 inline constexpr std::chrono::milliseconds kDefaultSlotSyncInterval{100};
+// CREATE SLOT ... PARTITIONS takes 1 to this many.
+inline constexpr std::uint32_t kMaxFeedSlotPartitions = 256U;
 
 // Stable IDs survive column renames and determine projection identity.
 struct FeedSlotFilters {
@@ -27,6 +29,22 @@ struct FeedSlotFilters {
     std::vector<std::string> channels{};
     friend bool operator==(const FeedSlotFilters&, const FeedSlotFilters&) = default;
     [[nodiscard]] bool empty() const noexcept { return areas.empty() && !column_ids && !no_before && !chunks && channels.empty(); }
+};
+
+// One partition of a partitioned slot (docs/design/SLOT_PARTITIONS.md).
+struct FeedSlotPartition {
+    // The acknowledged revision of the partition's changes.
+    std::uint64_t written = 0;
+    // Its next watch starts with resync.
+    bool resync = false;
+    friend bool operator==(const FeedSlotPartition&, const FeedSlotPartition&) = default;
+};
+
+// A table listing's snapshot of a watch. One holder can cover several partitions.
+struct FeedSlotHolder {
+    std::string user{};
+    std::string peer{};
+    std::optional<std::chrono::steady_clock::time_point> last_ack{};
 };
 
 struct FeedSlot {
@@ -45,12 +63,16 @@ struct FeedSlot {
     bool resync = false;
     // Filled by a table listing: a watch holds the slot.
     bool attached = false;
-    // Filled by a table listing of an attached slot: the watch's user, the
-    // "[address]:port" of its client, empty when unknown, and when its last
-    // accepted ACK arrived, std::nullopt before its first.
+    // A sole attached watch's user and client address, empty when unknown.
     std::string watch_user{};
     std::string peer{};
+    // Most recent accepted ACK among the attached watches (if any).
     std::optional<std::chrono::steady_clock::time_point> last_ack{};
+    // Empty for a slot without partitions; otherwise one per partition, and
+    // `position` and `resync` are the lowest of them and any of them.
+    std::vector<FeedSlotPartition> partitions{};
+    // Filled by a table listing: the current holder of each partition, if any.
+    std::vector<std::shared_ptr<const FeedSlotHolder>> partition_holders{};
 };
 
 class FeedSlotFiltersError : public std::invalid_argument {
@@ -109,9 +131,9 @@ class FeedArchiveReader {
     struct Impl;
     explicit FeedArchiveReader(std::unique_ptr<Impl> impl);
     void EnableChunkForms(std::size_t budget);
-    // Keeps of each change only what a slot watch with `filters` sends,
+    // Keeps of each change only what a slot watch with these filters and partition floors sends,
     // before the budget counts it; Next then returns the frames it sends.
-    void Filter(const FeedSlotFilters& filters);
+    void Filter(const FeedSlotFilters& filters, const std::vector<std::uint64_t>& partition_floors = {});
     // Applies to the changes read after it.
     void SetEntryBudget(std::size_t budget);
     std::unique_ptr<Impl> impl_;

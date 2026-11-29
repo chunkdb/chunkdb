@@ -20,7 +20,7 @@ class StatementControl;
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops; callbacks never change delivery decisions.
 struct FeedDeliveryTestHook {
-    enum class Point { kBeforeIoDrain, kBeforeIoJoin, kAfterIoJoin, kBeforeCatchUpJoin, kAfterCatchUpJoin,
+    enum class Point { kBeforeIoDrain, kBeforeIoJoin, kAfterIoJoin, kBeforeCatchUpJoin, kAfterCatchUpJoin, kBeforeCatchUpWait,
         kBeforeWorkerJoin, kAfterWorkerJoin, kBeforeClientShutdown, kAfterClientShutdown, kBeforeClientIdleRead,
         kBeforePendingWait, kBeforePendingShutdown, kAfterRunPendingStop,
         kWorkerReady, kAfterPendingWait, kBeforeWorkerHandle, kAfterWorkerHandle,
@@ -81,7 +81,8 @@ struct FeedSlotClaim {
     std::mutex owner_mutex;
     std::weak_ptr<SlotWatch> owner;
     const std::string user;
-    const std::uint64_t completed;
+    // Set before the watch receives this claim, after a takeover if needed.
+    std::uint64_t completed;
     // Table-wide slot output charges: output within watch shares and
     // receipts, and output above a share. Each stays within the table budget.
     const std::shared_ptr<std::atomic<std::size_t>> output_bytes;
@@ -92,6 +93,12 @@ struct FeedSlotClaim {
     // its epoch; kNoAck before the first.
     static constexpr std::chrono::steady_clock::rep kNoAck = std::numeric_limits<std::chrono::steady_clock::rep>::min();
     std::atomic<std::chrono::steady_clock::rep> last_ack{kNoAck};
+    // The partitions held, sorted; empty for the whole slot. Set before the
+    // claim is published.
+    std::vector<std::uint16_t> partitions{};
+    // Set and cleared under exclusive table admission. While set, this
+    // claim blocks overlapping claims but holds no watch.
+    bool takeover_reserved = false;
     FeedSlotClaim(std::string value, std::uint64_t revision, std::shared_ptr<std::atomic<std::size_t>> bytes,
         std::shared_ptr<FeedExcessPool> pool, std::string owner_user, std::string client = {})
         : name(std::move(value)), user(std::move(owner_user)), completed(revision), output_bytes(std::move(bytes)),
@@ -113,19 +120,16 @@ class SlotWatch {
     };
     // `authorize_owner` throws to refuse a user name: the slot's recorded
     // owner, and on takeover the user of the replaced watch. `user` is the
-    // claim's user; claiming never records an owner. `peer` is the
+    // claim's user; claiming leaves owner binding to BindOwner. `peer` is the
     // "[address]:port" of the watch's client, which SHOW SLOTS reports.
     static std::shared_ptr<SlotWatch> Create(std::shared_ptr<Table> table,
         std::string name, FeedOptions options, bool takeover = false, std::string user = {},
         const std::function<void(std::string_view)>& authorize_owner = {}, std::string peer = {});
     ~SlotWatch();
     [[nodiscard]] FeedPosition position() const noexcept { return start_; }
-    // The slot's owner when it was claimed, or as BindOwner recorded it.
-    [[nodiscard]] const std::optional<std::string>& owner() const noexcept { return slot_owner_; }
-    // Records `user` as the owner of a slot claimed without one, before the
-    // watch is activated. A failure ends this watch; it records nothing
-    // unless the outcome of the write is unknown, which fences the store.
-    void BindOwner(const std::string& user);
+    // Returns the recorded owner, binding or authorizing under the records
+    // lock before activation. A failure releases the claim.
+    [[nodiscard]] std::string BindOwner(const std::function<void(std::string_view)>& authorize_owner);
     [[nodiscard]] std::size_t budget() const noexcept { return options_.buffer_bytes.value_or(table_->FeedBufferBytes()); }
     [[nodiscard]] std::optional<Output> Take(std::size_t room);
     void SetQuota(std::size_t bytes);
@@ -156,12 +160,13 @@ class SlotWatch {
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
     std::atomic<bool> io_ready_{false};
     SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
-        FeedPosition start, FeedOptions options, bool resync);
-    // `filtered`: the archive reader already kept only what this watch sends.
+        FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors);
+    // `filtered`: the source already contains only what this watch sends.
     bool Publish(const std::shared_ptr<const FeedEntry>& entry, bool filtered = false);
-    // True when the slot has filters (FeedSlotFilters::empty).
+    // True when replay needs to restrict entries before budgeting.
     [[nodiscard]] bool Filtered() const noexcept {
-        return !options_.areas.empty() || options_.column_ids || options_.no_before || options_.chunks || !options_.channels.empty();
+        return !options_.areas.empty() || options_.column_ids || options_.no_before || options_.chunks ||
+            !partition_floors_.empty() || !options_.channels.empty();
     }
     void Finish(std::optional<Output> control);
     bool Work();
@@ -211,12 +216,15 @@ class SlotWatch {
     bool LeaveExcessQueue() noexcept;
     const std::shared_ptr<Table> table_;
     std::shared_ptr<FeedSlotClaim> claim_;
-    std::optional<std::string> slot_owner_;
     const std::weak_ptr<FeedSlotClaim> generation_;
     const std::shared_ptr<std::atomic<std::size_t>> table_bytes_;
     const std::shared_ptr<FeedExcessPool> pool_;
     const FeedPosition start_;
     const FeedOptions options_;
+    // Together with options_, these scope the prepared-frame cache to this
+    // watch's area set, projection and partition floors. Slot watches do
+    // not join the live feed's shared projection cache.
+    const std::vector<std::uint64_t> partition_floors_{};
     mutable std::mutex mutex_;
     std::condition_variable closed_cv_;
     std::exception_ptr takeover_error_;

@@ -185,6 +185,9 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     if (request.kind == MigrationRequest::Kind::kCreateSlot && exists &&
                         existing->filters != MigrationSlotFilters(request, lease->store().geometry().dims(), lease->store().geometry().layout().schema()))
                         throw FeedSlotFiltersError("feed slot filters differ from existing slot");
+                    // A migration creates only slots without partitions.
+                    if (request.kind == MigrationRequest::Kind::kCreateSlot && exists && !existing->partitions.empty())
+                        throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
                     if (request.kind == MigrationRequest::Kind::kCreateSlot && exists && request.slot_owner_given &&
                         existing->owner != request.slot_owner)
                         throw FeedSlotFiltersError("feed slot owner differs from existing slot");
@@ -402,8 +405,10 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     const auto filters = MigrationSlotFilters(request, store->geometry().dims(), store->geometry().layout().schema());
                     // Validate every field before syncing a baseline or preparing publication.
                     if (request.slot_owner) RequireValidFeedSlotOwner(*request.slot_owner);
+                    FeedSlotRecord created{request.slot, 0U, false, filters, false, request.slot_owner};
                     (void)SerializeFeedSlotRecords(FeedSlotRecords{.epoch = journal.table_id, .durable_watermark = 0U,
-                        .slots = {{request.slot, 0U, false, filters, false, request.slot_owner}}, .dims = dims});
+                        .slots = {created}, .dims = dims});
+                    RequireFeedSlotRoom(slots, created);
                     RequireFeature(store->features(), *FindFeature("feed_slots"));
                     if (!filters.empty()) RequireFeature(store->features(), *FindFeature("slot_filters"));
                     table->PrepareFeedSlotBaseline(*store);
@@ -411,7 +416,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     store->feed_slots_->Sync(completed);
                     slots = ReadFeedSlotRecords(table->dir_, journal.table_id, dims).value_or(
                         FeedSlotRecords{.epoch = journal.table_id, .durable_watermark = completed, .slots = {}, .dims = dims});
-                    slots.slots.push_back({request.slot, completed, false, filters, false, request.slot_owner});
+                    created.written = completed;
+                    slots.slots.push_back(std::move(created));
                     slots.filter_format = slots.filter_format || !filters.empty();
                     // The unchanged manifest image binds redo to the participant
                     // identity; slot creation must not enable missing bits.
@@ -472,6 +478,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
             store->HandOverUnsyncedOnClose(unsynced);
             store.reset();
+            if (unsynced->durability_failed_on_close)
+                throw std::runtime_error("a participating table failed a durability step while closing for migration");
         }
         CompleteMigrationJournal(config_.data_dir, journal);
         version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
@@ -495,10 +503,11 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 if (request.kind == MigrationRequest::Kind::kDropSlot) {
                     const auto at = table->slot_claims_.find(request.slot);
                     if (at != table->slot_claims_.end()) {
-                        if (const auto claim = at->second.lock()) claim->valid.store(false, std::memory_order_release);
+                        for (const auto& held : at->second)
+                            if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
                         table->slot_claims_.erase(at);
                     }
-                    table->slot_ack_state_->pending.erase(request.slot);
+                    table->slot_ack_state_->Erase(request.slot);
                 }
                 table->EndExclusive(std::move(reopened), next_options);
             }
@@ -985,16 +994,20 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     if (at != slots->slots.end()) {
                         if (!step.if_not_exists) throw std::invalid_argument("feed slot already exists: " + step.slot);
                         if (at->filters != filters) throw FeedSlotFiltersError("feed slot filters differ from existing slot");
+                        if (!at->partitions.empty()) throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
                         if (step.slot_owner_given && at->owner != step.slot_owner)
                             throw FeedSlotFiltersError("feed slot owner differs from existing slot");
                         break;
                     }
                     if (step.slot_owner) RequireValidFeedSlotOwner(*step.slot_owner);
+                    FeedSlotRecord created_slot{step.slot, 0U, false, filters, false, step.slot_owner};
                     (void)SerializeFeedSlotRecords(FeedSlotRecords{.epoch = journal.table_id, .durable_watermark = 0U,
-                        .slots = {{step.slot, 0U, false, filters, false, step.slot_owner}}, .dims = dims});
+                        .slots = {created_slot}, .dims = dims});
+                    RequireFeedSlotRoom(*slots, created_slot);
                     if (!filters.empty()) RequireFeature(store->features(), *FindFeature("slot_filters"));
                     prepare_baseline();
-                    slots->slots.push_back({step.slot, completed, false, filters, false, step.slot_owner});
+                    created_slot.written = completed;
+                    slots->slots.push_back(std::move(created_slot));
                     slots->filter_format = slots->filter_format || !filters.empty();
                     slots_changed = true;
                     break;
@@ -1056,6 +1069,8 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
             store->HandOverUnsyncedOnClose(unsynced);
             store.reset();
+            if (unsynced->durability_failed_on_close)
+                throw std::runtime_error("a participating table failed a durability step while closing for migration");
         }
         CompleteMigrationJournal(config_.data_dir, journal);
         forget_staging();
@@ -1075,10 +1090,11 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             for (const auto& slot : dropped_slots) {
                 const auto at = table->slot_claims_.find(slot);
                 if (at != table->slot_claims_.end()) {
-                    if (const auto claim = at->second.lock()) claim->valid.store(false, std::memory_order_release);
+                    for (const auto& held : at->second)
+                        if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
                     table->slot_claims_.erase(at);
                 }
-                table->slot_ack_state_->pending.erase(slot);
+                table->slot_ack_state_->Erase(slot);
             }
             table->EndExclusive(std::move(reopened), next_options);
             serving_finished = true;

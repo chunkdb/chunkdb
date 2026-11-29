@@ -197,7 +197,7 @@ void TestNewStoreRecordsGeometryAndId() {
     for (const auto& feature : chunkdb::kFeatureRegistry)
         if ((manifest.features.incompat & feature.incompat) != 0U) enabled.push_back(feature.name);
     assert(enabled == (std::vector<std::string_view>{
-        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups", "messages"}));
+        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups", "messages", "slot_partitions"}));
     // Every option is recorded, as the store was opened with it.
     const auto config = Config(data_dir, geometry);
     assert(manifest.options == chunkdb::EncodeTableOptions(chunkdb::TableOptions{
@@ -1139,14 +1139,15 @@ void TestNamedFeatureRegistry() {
         assert((bits & feature.incompat) == 0U);
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
-            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision));
+            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
+            feature.incompat != chunkdb::kFeatureWalArchive));
     }
     assert(!chunkdb::FindFeature("unknown"));
     assert(bits == chunkdb::kKnownFeatures.incompat);
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
     assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);
-    assert(table.incompat == 621U);
+    assert(table.incompat == 877U);
     assert(table.ro_compat == 0U && table.compat == 0U);
     assert(chunkdb::UnknownFeatures(future).incompat == (1U << 30U));
 }

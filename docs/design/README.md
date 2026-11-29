@@ -18,5 +18,6 @@
 - [Transactions](TRANSACTIONS_DESIGN.md): snapshot history and durable decisions.
 - [Users](USERS_DESIGN.md): SCRAM, rights and metadata recovery.
 - [WAL archive](WAL_ARCHIVE.md): sealed segments, seal records, retention, point-in-time restore and BACKUP STREAM.
+- [Slot partitions](SLOT_PARTITIONS.md): partitioned slots, per-partition positions and consumer groups.
 
 - [Persistence design](PERSISTENCE.md) records checkpoint, rollback, publication, and platform sync details.

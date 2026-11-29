@@ -60,6 +60,8 @@ struct FeedOptions {
     // Publication/control wake notification: must not block, throw or re-enter.
     // Runs on the sender or exclusive table control, never ordinary writers.
     std::function<void()> notify{};
+    // A slot watch's partitions of a partitioned slot; empty for every partition.
+    std::vector<std::uint16_t> partitions{};
     // Empty accepts every commit; otherwise at least one channel must match.
     std::vector<std::string> channels{};
 };
@@ -123,7 +125,10 @@ struct FeedEntry {
     std::vector<FeedChunkChange> chunk_changes;
     // The messages the commit published, in kChange and kChunks entries; at
     // most one today.
-    std::vector<FeedMessage> messages;
+    std::vector<FeedMessage> messages{};
+    // Chunk of the WAL frame carrying the message, for partition routing
+    // when a watch keeps no data from this commit.
+    std::optional<ChunkCoord> message_chunk{};
 };
 
 // A subscription has one reader. Different subscriptions are independent.

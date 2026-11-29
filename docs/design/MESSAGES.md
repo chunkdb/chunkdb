@@ -35,7 +35,7 @@ When a write uses relaxed WAL batching, its message waits in the same batch as i
 Transaction COMMIT makes its message and data durable before acknowledging success in every durability mode.
 Chunk recovery validates the TLV and ignores it for state.
 An ordinary watch decodes it from the frame the write captured.
-A slot replays it from live and archived WALs, so a slot consumer receives every message of the history it retains, across restarts.
+A slot replays messages from live and archived WALs, subject to the watch's filters, across restarts.
 A checkpoint without slots drops the WAL and with it the message history, as it drops the history of row changes; backups contain no catch-up history.
 
 ## Feed
@@ -47,6 +47,7 @@ Other pushes keep their element count, so clients that read the elements they kn
 CHANNEL on WATCH or CREATE SLOT selects commits that publish on any of up to 64 quoted channel names. A matching change carries its message and the same data it would carry without CHANNEL.
 AREA drops a change that keeps no data in its areas, with its message. The message belongs to the whole commit, so a transaction can keep its message when only a different chunk survives the AREA filter.
 COLUMNS, NO BEFORE and CHUNKS shape the data of qualifying commits. A watch without AREA can receive a matching message even when its change has no blocks.
+On a partitioned slot, each watch that keeps data from a commit receives its message. Without AREA, the watch holding the chunk of the WAL frame that carries the message can also receive it when it keeps no data. Live delivery and archive replay use the same rule.
 Channel sets are ordered and deduplicated before use as projection keys or slot filters. A slot persists its set in the [slot records](../STORAGE_FORMAT.md#feed-slots-and-archives) and applies it during live delivery and replay.
 The archive reader walks a revision's frames in coordinate order. It reads the first frame's channel before collecting output for a filtered slot, and still validates and applies skipped frames to its replay state.
 HELLO lists `messages` for publishing and `watch_channel` for filtering.

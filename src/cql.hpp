@@ -326,6 +326,8 @@ struct CreateSlot {
     bool no_before = false;
     bool chunks = false;
     std::optional<std::string> owner{};
+    // PARTITIONS n, 1 to 256.
+    std::optional<std::uint32_t> partitions{};
     std::vector<std::string> channels{};
 };
 struct DropSlot {
@@ -345,6 +347,8 @@ struct FlushWal {};
 struct Backup {
     // A path selects BACKUP TO; no path selects BACKUP STREAM.
     std::optional<std::string> path{};
+    // SKIP DAMAGED: leave out chunks whose files fail their checks.
+    bool skip_damaged = false;
 };
 // Restores table `table` of a completed backup as a new table `name`
 // (docs/design/RESTORE_TABLE.md); without AS, `name` is `table`.
@@ -383,6 +387,8 @@ struct Watch {
     std::optional<FeedPosition> after{};
     std::optional<std::uint64_t> ack_timeout_ms{};
     bool takeover = false;
+    // PARTITION p, ...: the partitions of a partitioned slot; empty for the slot's share.
+    std::vector<std::uint16_t> partitions{};
     std::vector<std::string> channels{};
 };
 struct Unwatch {};
@@ -475,6 +481,12 @@ struct CompactTombstones {
 struct ShowTableStats { std::string table; };
 // APPLY $1: one WATCH t REPLICATION push (docs/design/REPLICATION_APPLY.md).
 struct Apply { Parameter push; };
+// Checks the files of every chunk of `table`, or of those `area` selects, as
+// chunkdb_verify does, while the table serves.
+struct CheckTable {
+    std::string table;
+    std::optional<ChunkAreaSelector> area;
+};
 
 using Statement = std::variant<
     GetBlock,
@@ -521,7 +533,8 @@ using Statement = std::variant<
     ShowMigrations,
     CompactTombstones,
     ShowTableStats,
-    Apply>;
+    Apply,
+    CheckTable>;
 
 struct Parsed {
     Statement statement;

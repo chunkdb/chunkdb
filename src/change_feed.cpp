@@ -502,6 +502,7 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Decode(const RawWrite& write) const
             // One frame of a commit carries its message.
             if (!entry->messages.empty()) throw std::logic_error("a feed change carries more than one message");
             entry->messages.push_back(std::move(*frame.message));
+            entry->message_chunk = raw.coord;
             value_bytes += entry->messages.capacity() * sizeof(FeedMessage) +
                 entry->messages.back().channel.capacity() + entry->messages.back().payload.capacity();
             if (EntryBytes(*entry) > budget_) return nullptr;
