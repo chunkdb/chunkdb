@@ -15,6 +15,7 @@
 
 namespace chunkdb {
 class ChunkServer;
+class ServerByteBudget;
 class StatementControl;
 
 // Isolated delivery schedule hook. Install before test writes and retain it
@@ -34,7 +35,8 @@ struct FeedDeliveryTestHook {
         kBeforeBufferedStatementPublication, kBeforeTakeoverReservation, kBeforeWorkerIdleWait, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
-        kBeforeIoPoll }; // kBeforeIoPoll passes the number of watch sockets polled.
+        kBeforeIoPoll, // Passes the number of watch sockets polled.
+        kBeforeCatchUpWait };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     // Only the archive open diagnostic uses this duration.
@@ -60,6 +62,7 @@ struct FeedDeliveryTestAccess {
     static std::shared_ptr<void> ReserveReplyCredit(ChunkServer& server, std::size_t bytes);
     // Holds `bytes` of the SHOW CONNECTIONS output reserve.
     static std::shared_ptr<void> ReserveListingReplyCredit(ChunkServer& server, std::size_t bytes);
+    static std::shared_ptr<ServerByteBudget> BlockSyntaxBudget(ChunkServer& server);
     // For a connection the I/O thread holds idle; nullopt when it is gone.
     static std::optional<std::size_t> RequestLineCapacity(ChunkServer& server, std::uint64_t id);
   private:
@@ -166,13 +169,13 @@ class SlotWatch {
     // True when replay needs to restrict entries before budgeting.
     [[nodiscard]] bool Filtered() const noexcept {
         return !options_.areas.empty() || options_.column_ids || options_.no_before || options_.chunks ||
-            !partition_floors_.empty();
+            !partition_floors_.empty() || !options_.channels.empty();
     }
     void Finish(std::optional<Output> control);
     bool Work();
     bool FlushAck(bool force);
     // True when it published a progress frame, or the merged pushes before it.
-    bool Progress(const FeedSlot& slot);
+    bool Progress(std::uint64_t durable_watermark);
     // Publishes or merges `pending_`, which the archive reader already
     // filtered when `filtered`; false when it waits for room.
     bool Deliver(bool filtered);

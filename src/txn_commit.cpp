@@ -940,6 +940,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
 
     // Memory takes the new states; the replaced ones go to the history (into
     // nodes made before the intent) for older snapshots. Moves only.
+    CoordinateStatsDelta stats_delta;
     for (auto& change : changes) {
         auto& chunk = *change.target->chunk;
         ChunkState previous{
@@ -958,8 +959,9 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         chunk.version = version;
         chunk.written = true;
         chunk.commit_time_ms = commit_time_ms;
-        chunk.present_blocks = PresentBlockCount(chunk.presence_bitmap);
-        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()), version);
+        const auto before_count = std::exchange(chunk.present_blocks, PresentBlockCount(chunk.presence_bitmap));
+        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()),
+            version, before_count, chunk.present_blocks, &stats_delta);
         chunk.pending_updates += 1;
         chunk.wal_bytes += change.bytes.size();
         if (keep_states) {
@@ -967,6 +969,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             txn_history_->Publish(change.keep.node);
         }
     }
+    coordinate_index_->PublishStatsDelta(stats_delta);
     feed->Commit();
     locks.Release();
     txn_history_->PauseForTests(TxnPausePoint::kBeforePostCommitOutcome);

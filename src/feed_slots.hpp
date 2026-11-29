@@ -53,6 +53,11 @@ struct FeedSlotAckState {
     }
 };
 
+struct FeedSlotStatus {
+    FeedPosition position{};
+    std::uint64_t durable_watermark = 0U;
+};
+
 // Store-owned state. The table stops its worker before pausing/replacing the
 // feed or the store. Lock order is chunk -> publish -> records; no operation
 // holding records takes a chunk or publish lock.
@@ -88,6 +93,8 @@ class FeedSlots {
     [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false, std::string_view prefix = {},
         const std::function<void(std::size_t)>& reserve = {}) const;
     [[nodiscard]] FeedSlot Get(std::string_view name) const;
+    // Returns only positions and reports an unavailable slot by exception.
+    [[nodiscard]] FeedSlotStatus GetStatus(std::string_view name, const std::vector<std::uint16_t>& held = {}) const;
     // Slots, lost ones included.
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] FeedArchiveReader Reader(FeedPosition after);
@@ -106,6 +113,8 @@ class FeedSlots {
   private:
     friend struct FeedSlotTestAccess;
     struct SyncTiming;
+    // Under mutex_.
+    [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
     void Persist(FeedSlotRecords next);
     void Run();
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing);

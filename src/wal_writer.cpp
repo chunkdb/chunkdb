@@ -349,16 +349,17 @@ std::size_t WalFrameBuilder::Finish(std::uint64_t revision, std::uint64_t commit
         throw std::invalid_argument("WAL frame body too large");
     }
 
-    std::vector<std::uint8_t> header;
-    header.reserve(kWalFrameFixedHeaderSize);
-    header.insert(header.end(), kWalFrameMagic, kWalFrameMagic + kWalFrameMagicSize);
-    WriteLe64(header, revision);
-    WriteLe64(header, commit_time_ms);
-    WriteLe16(header, frame_flags_);
-    WriteLe16(header, tlv_size_);
-    WriteLe32(header, static_cast<std::uint32_t>(record_count_));
-    WriteLe32(header, static_cast<std::uint32_t>(body_size));
-    std::copy(header.begin(), header.end(), batch_->begin() + static_cast<std::ptrdiff_t>(header_index_));
+    auto* out = std::copy_n(kWalFrameMagic, kWalFrameMagicSize, batch_->data() + header_index_);
+    const auto write_le = [&out](auto value) {
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            *out++ = static_cast<std::uint8_t>(value >> (8U * i));
+    };
+    write_le(revision);
+    write_le(commit_time_ms);
+    write_le(frame_flags_);
+    write_le(tlv_size_);
+    write_le(static_cast<std::uint32_t>(record_count_));
+    write_le(static_cast<std::uint32_t>(body_size));
 
     // The header CRC covers everything after the magic up to the end of the
     // TLV area, so a tag is as protected as the revision.
@@ -366,9 +367,8 @@ std::size_t WalFrameBuilder::Finish(std::uint64_t revision, std::uint64_t commit
     const std::uint32_t header_crc = Crc32(
         batch_->data() + header_index_ + kWalFrameMagicSize,
         crc_at - header_index_ - kWalFrameMagicSize);
-    for (std::size_t i = 0; i < 4U; ++i) {
-        (*batch_)[crc_at + i] = static_cast<std::uint8_t>((header_crc >> (8U * i)) & 0xFFU);
-    }
+    out = batch_->data() + crc_at;
+    write_le(header_crc);
 
     WriteLe32(*batch_, Crc32(batch_->data() + records_begin_, body_size));
     finished_ = true;
