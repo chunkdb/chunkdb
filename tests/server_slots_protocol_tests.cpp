@@ -14,6 +14,7 @@
 #include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "statement_control.hpp"
+#include "test_utils.hpp"
 #ifdef CHUNKDB_WITH_OPENSSL
 #include <openssl/bio.h>
 #include <openssl/pem.h>
@@ -3614,6 +3615,23 @@ void Fence(Client& writer) {
     Error(migration_error, "OUTCOME_UNKNOWN");
     assert(migration_error.value.find("stage=migration_completion") != std::string::npos);
 }
+
+void TempDirectoryOwnership(bool) {
+    const test::ScopedTempDir root("chunkdb-temp-directory-ownership");
+    const test::ScopedTempDir first(root.path(), "fixture");
+    const auto marker = first.path() / "marker";
+    assert(std::filesystem::create_directory(marker));
+    std::filesystem::path second_path;
+    {
+        const test::ScopedTempDir second(root.path(), "fixture");
+        second_path = second.path();
+        assert(second_path != first.path());
+        assert(std::filesystem::is_directory(second_path));
+    }
+    assert(!std::filesystem::exists(second_path));
+    assert(std::filesystem::is_directory(marker));
+}
+
 void FencedWatch(bool tls) {
     Harness harness(tls); auto writer = harness.Connect(); Create(*writer);
     auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
@@ -3779,6 +3797,7 @@ int main(int argc, char** argv) {
             std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " migration fence groups passed\n";
             continue;
         }
+        run("temp-directory-ownership", TempDirectoryOwnership);
         run("conditional-objects", ConditionalObjects);
         run("slot-record-outcome", SlotRecordOutcome);
         run("takeover-fence", TakeoverFence); run("takeover", Takeover); run("takeover-rights", TakeoverRights); run("takeover-UNWATCH-return", TakeoverUnwatchReturn); run("takeover-stalled-socket", TakeoverStalledSocket);
