@@ -4,11 +4,11 @@ CQL reads and changes chunkdb grids by coordinate. Keywords are case-insensitive
 
 ## Try the statement families
 
-Run the examples in order as the first administrator in the [chunk-cli shell](QUICK_START.md#2-connect-the-shell). Start with a fresh server to get the outputs shown here. An epoch is shown as `<epoch>`.
+Run the examples in order as the first administrator in the [chunk-cli shell](QUICK_START.md#2-connect-the-shell). Use a fresh data directory to get the outputs shown here. An epoch is shown as `<epoch>`.
 
 | Family | Try it below |
 | --- | --- |
-| [Tables](reference/TABLES.md) | Define a grid with CREATE TABLE. Other table statements include ALTER TABLE, DROP TABLE, RECOVER TABLE, CHECK TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, and ENABLE FEATURE. |
+| [Tables](reference/TABLES.md) | Define a grid with CREATE TABLE. Other table statements include ALTER TABLE, DROP TABLE, RECOVER TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, and ENABLE FEATURE. |
 | [Blocks](reference/BLOCKS.md) | Write and read a cell with SET BLOCK and GET BLOCK. DELETE BLOCK removes it. |
 | [Expressions](reference/EXPRESSIONS.md) | Compute a value, guard a write with IF, or filter reads with WHERE. |
 | [Chunks and areas](reference/CHUNKS.md) | List populated chunks with SCAN CHUNKS. Use GET CHUNK or SET CHUNK for one chunk and GET AREA or GET BLOCKS for a region. See also COMPACT TOMBSTONES and SHOW TABLE STATS. |
@@ -50,7 +50,7 @@ GET BLOCK 0 0 FROM cql_grid
 COMMIT
 MIGRATE 'cql_grid_label' ALTER TABLE cql_grid ADD COLUMN label text(16) NULL
 MIGRATE 'cql_grid_label' ALTER TABLE cql_grid ADD COLUMN label text(16) NULL
-CREATE SLOT 'cql_reader' ON cql_grid
+CREATE SLOT IF NOT EXISTS 'cql_reader' ON cql_grid
 SHOW USERS
 PING
 ```
@@ -78,7 +78,7 @@ Use lowercase names. In an expression, double-quote a column that reads as a key
 
 Values include integers such as `-12`, floats such as `1.5`, `2e-3`, `inf`, `-inf`, and `nan`, booleans, and `NULL`. A float literal rounds to the nearest f64, including subnormals such as `1e-310`. An out-of-range literal such as `1e999` gives SYNTAX. Use single quotes for text and double any embedded quote, as in `'it''s'`. Use `x'0a0bff'` for bytes or `b'1010'` for bits, with the first digit representing the lowest bit.
 
-GET BLOCK metadata clauses and the options of GET AREA, GET BLOCKS, AGGREGATE, CREATE SLOT, SHOW SLOTS, and WATCH on a table may appear in any order, once each. A repeat gives SYNTAX. Block writes take the clauses in the order IF, RETURNING, PUBLISH. RETURNING includes block values in the reply. PUBLISH attaches a message to the commit's change. See [Block replies](reference/BLOCKS.md#returns) and [Publish](reference/BLOCKS.md#publish).
+GET BLOCK metadata clauses and the trailing options of GET AREA, GET BLOCKS, AGGREGATE, CREATE SLOT, SHOW SLOTS, and WATCH on a table may appear in any order, once each. A repeat gives SYNTAX. Place `IF NOT EXISTS` immediately after `CREATE SLOT`, before the slot name. Block writes take the clauses in the order IF, RETURNING, PUBLISH. RETURNING includes block values in the reply. PUBLISH attaches a message to the commit's change. See [Block replies](reference/BLOCKS.md#returns) and [Publish](reference/BLOCKS.md#publish).
 
 Clients can send binary `$n` parameters for SET BLOCK values and expressions, block-write IF conditions and IF VERSION, WHERE in GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS, SET CHUNK forms and META values, PUBLISH messages, APPLY pushes, and CREATE USER and ALTER USER verifiers including ADD VERIFIER. HELLO WITH options and the SCRAM exchanges `HELLO 3 USER <name> $1` and `AUTH $1` also accept parameters. See [Protocol](PROTOCOL.md#parameters).
 
@@ -93,6 +93,6 @@ Use boolean values, EXISTS, comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), IS [N
 - `column` reads the block and `chunk.column` reads its containing chunk. For an absent block, EXISTS is false and block columns are NULL. Chunk columns keep their values.
 - `POS_X`, `POS_Y`, and `POS_Z` are block coordinates. `POS_Z` is zero in 2D. NOW() is Unix milliseconds at the start of a read or the commit time of an ordinary write. Transaction writes cannot use NOW().
 - A parameter takes its type from a column operand. An expression such as `$1 < $2` cannot supply that type. A float literal compared with an f32 column is rounded to f32, so f32 0.1 compares equal to the literal `0.1`. Arithmetic with a float literal uses f64, which can represent finite values beyond the f32 range.
-- Integer arithmetic is exact within the signed 128-bit range. Overflow gives OUT_OF_RANGE. Division or remainder by zero gives INVALID_ARGUMENT. Integer division truncates toward zero and the remainder takes the dividend's sign. Mixed integer and float arithmetic uses f64 and comparisons between them are exact. NaN equals nothing and negative zero equals zero.
+- Integer arithmetic is exact within the signed 128-bit range. Overflow gives OUT_OF_RANGE. Integer division or remainder by zero gives INVALID_ARGUMENT. Integer division truncates toward zero and the remainder takes the dividend's sign. Mixed integer and float arithmetic uses f64 and comparisons between them are exact. In floating-point arithmetic, dividing a nonzero finite value by zero yields signed infinity. Dividing zero by zero or taking a remainder with a zero divisor yields NaN. NaN equals nothing and negative zero equals zero.
 - Text and bytes compare bytewise. Bits and booleans support equality and inequality. Arithmetic with NULL yields NULL and comparisons with NULL are unknown. AND, OR, and NOT use three-valued logic. LEAST and GREATEST ignore NULL arguments, and COALESCE returns the first non-NULL argument.
 - Arithmetic of equal precedence groups from left to right. Write `(a < b) AND (b < c)` for a pair of comparisons. A condition has at most 256 nodes, reported as `max_expression_nodes` by HELLO, and at most 32 levels.

@@ -18,7 +18,7 @@ SET BLOCK must supply each REQUIRED block column when creating a block, even if 
 
 When SET CHUNK with META initializes a chunk, omitted columns take their DEFAULT, including REQUIRED columns with a DEFAULT. Other omitted columns use NULL if allowed, then zero or the type's empty value. A REQUIRED chunk column without a default must be initialized with META or a complete chunk form before the first SET BLOCK.
 
-A chunk is populated if it has a present block or if any chunk column differs from its default row. Set metadata on an empty 3D chunk, list it, and write a block. The aggregate checks the defaulted chunk column. The final write omits the REQUIRED block column at an absent position and is refused. Run this in the [chunk-cli shell](QUICK_START.md#2-connect-the-shell).
+A chunk is populated if it has a present block or if any chunk column differs from its default row. Set metadata on an empty 3D chunk, list it, and write a block. The aggregate checks the defaulted chunk column. The final write omits the REQUIRED block column at an absent position and is refused. The output shows versions from a fresh data directory. Run this in the [chunk-cli shell](QUICK_START.md#2-connect-the-shell).
 
 ```cql docs-check
 CREATE TABLE voxel_guide (kind u8 REQUIRED DEFAULT 1, label text(16) NULL) CHUNK 2 x 2 x 2 CHUNK COLUMNS (owner u16 DEFAULT 0, zone u8 REQUIRED DEFAULT 2)

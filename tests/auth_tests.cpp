@@ -16,6 +16,7 @@
 #include "catalog_test_utils.hpp"
 #include "chunkdb/engine.hpp"
 #include "login_helpers.hpp"
+#include "test_utils.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/typed_chunk_form.hpp"
 
@@ -69,9 +70,24 @@ std::shared_ptr<chunkdb::TableCatalog> BuildCatalog(const std::filesystem::path&
     return catalog;
 }
 
+void TestPersistedAdministratorName() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-auth-persisted-admin");
+    const auto catalog = BuildCatalog(dir.path());
+    (void)chunkdb::test::MakeUsers(dir.path(), "ops", "secret");
+    const auto users = chunkdb::test::MakeUsers(dir.path(), "admin", "secret");
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.users = users}, catalog);
+
+    chunkdb::SessionState wrong_name;
+    assert(chunkdb::test::LoginOnEngine(engine, wrong_name, "admin", "secret").starts_with("-ERR AUTH_FAILED "));
+    chunkdb::SessionState existing_admin;
+    assert(chunkdb::test::LoginOnEngine(engine, existing_admin, "ops", "secret").starts_with("%"));
+    assert(engine.Execute(existing_admin, "PING\r\n") == "+PONG\r\n");
+}
+
 }  // namespace
 
 int main() {
+    TestPersistedAdministratorName();
     const auto data_dir = TempDataDir();
 
     {

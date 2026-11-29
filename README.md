@@ -12,13 +12,13 @@ Follow the [Docker startup steps](docs/QUICK_START.md#1-start-the-server) to sta
 
 With a fresh volume, [install chunk-cli and connect using the generated password](docs/QUICK_START.md#2-connect-the-shell).
 
-With an existing volume, export `CHUNKDB_PASSWORD` with the existing administrator password. With chunk-cli installed, open the shell using that password.
+With an existing volume, export `CHUNKDB_PASSWORD` with your existing administrator password. Replace `admin` in the URI with your existing administrator username if you chose a different one.
 
 ```sh
 chunk-cli --uri 'chunk://admin@127.0.0.1:4242/' shell
 ```
 
-Enter these statements at the `chunk>` prompt on a server where `example_grid` does not exist.
+Enter these statements at the `chunk>` prompt on a server where `example_grid` does not exist. The output shows versions from a fresh data directory. An existing volume can return higher versions.
 
 ```cql docs-check session=main
 CREATE TABLE example_grid (kind u8, name text(16) NULL) CHUNK 2 x 2

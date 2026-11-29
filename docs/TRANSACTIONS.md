@@ -4,7 +4,7 @@ Use a transaction to read one consistent view of a table or commit changes to se
 
 ## Commit two changes together
 
-Move 10 gold between two players whose blocks are in different chunks. Run this on a server where `transfer_guide` does not exist, using the [chunk-cli shell](QUICK_START.md#2-connect-the-shell).
+Move 10 gold between two players whose blocks are in different chunks. The output shows versions from a fresh data directory. A directory that has been used before can return higher versions. Run this on a server where `transfer_guide` does not exist, using the [chunk-cli shell](QUICK_START.md#2-connect-the-shell).
 
 ```cql docs-check
 CREATE TABLE transfer_guide (gold u16) CHUNK 2 x 2
