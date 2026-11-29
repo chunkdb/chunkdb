@@ -5,8 +5,7 @@ The watch requires REPLICATION on `*`, independent of table rights. Revoking REP
 HELLO advertises `replication_watch`. The only option is AFTER. Replication uses live history and the configured watch linger interval.
 
 The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER at revision 0 in the same epoch also works when capture started before the table's first commit or schema change, including tables created above revision 0.
-Start the watch before BACKUP to retain the live history around its cut. Resume the seeded mirror with that epoch and cut.
-A position outside retained replication history produces `resync`. Rebuild the mirror from a new copy.
+A position outside retained replication history produces `resync`. Stop applying and establish a new baseline. Replication history is lost on primary restart. Backup and WAL archive restore create a writable table in a new epoch. See [Resume or rebuild](../../REPLICATION.md#resume-or-rebuild).
 Starting a new replication capture on a populated primary establishes a fresh cut, including when ordinary watches kept their own history. On a follower, capture starts at its current revision.
 
 | Push | Payload |

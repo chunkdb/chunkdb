@@ -17,3 +17,7 @@ All RESP3 line prefixes end with CRLF; aggregates are followed by their encoded 
 | Push | `>count` | Change, schema and resync events. |
 
 Unsigned values may exceed signed int64 and use big numbers; decode values and metadata without signed truncation or floating-point rounding.
+
+## Pipelined replies
+
+The server may send several small replies together. Each request still executes in order. An ordinary error occupies one reply position and the next request can proceed under the normal session rules. A [connection-closing reply](connection-closing-replies.md#connection-closing-replies) ends the pipeline. A terminal framing error follows the replies to earlier requests.

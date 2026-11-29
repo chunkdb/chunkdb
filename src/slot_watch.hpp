@@ -40,16 +40,20 @@ struct FeedDeliveryTestHook {
         kAfterStatementQueued, kAfterFeedReplyQueue, kFeedInputBackpressure, kAfterRunningStopPublication,
         kBeforeReplyBufferWrite, kAfterReplyBufferWrite, kAfterBlockedReplyWrite, kAfterAuthReplyScheduled,
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterStatementTrackerScan,
-        kBeforeBufferedStatementPublication, kBeforeTakeoverReservation, kBeforeWorkerIdleWait, kBeforeWorkerReceive,
+        kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
+        kBeforeWorkerIdleWait, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
         kBeforeIoPoll, // Passes the number of watch sockets polled.
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
+        kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
+        kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
+    virtual std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept { return delay; }
     virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.
     virtual std::chrono::steady_clock::duration ArchiveOpenElapsed(std::chrono::steady_clock::duration elapsed) const noexcept { return elapsed; }
@@ -77,6 +81,7 @@ struct FeedDeliveryTestAccess {
     static std::optional<std::pair<long, long>> SocketTimeouts(ChunkServer& server, std::uint64_t id);
     static void WakeTransport(ChunkServer& server);
     static std::shared_ptr<void> ReserveReplyCredit(ChunkServer& server, std::size_t bytes);
+    static std::shared_ptr<void> ReservePipelineReplyCredit(ChunkServer& server, std::size_t bytes);
     // Holds `bytes` of the SHOW CONNECTIONS output reserve.
     static std::shared_ptr<void> ReserveListingReplyCredit(ChunkServer& server, std::size_t bytes);
     static std::shared_ptr<ServerByteBudget> BlockSyntaxBudget(ChunkServer& server);

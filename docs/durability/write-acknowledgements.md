@@ -20,3 +20,5 @@ Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk rev
 Without IF it has the ordinary write guarantees in the table above. With IF it uses the same rollback boundary and decision as `SET CHUNK ... META`.
 The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
 In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
+
+In a [protocol pipeline](../protocol/reply-encoding.md#pipelined-replies), each executed statement follows its own durability rules. A reply from a statement that entered its irreversible decision can share a transport write with earlier replies. The server finishes sending it before starting another statement on that connection. Losing the connection before receiving the reply can leave the write outcome unknown.

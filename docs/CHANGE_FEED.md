@@ -100,6 +100,6 @@ With `messages` enabled, SET BLOCK, DELETE BLOCK and SET CHUNK can append PUBLIS
 
 ## Replicate a table
 
-`WATCH world REPLICATION` streams a table for mirroring with live history and requires REPLICATION on `*`. Start capture before taking the backup that seeds the mirror. Resume from its epoch and cut with AFTER. Rebuild from a new copy if the watch sends resync. Applications forward commit and progress pushes to follower APPLY and handle schema and maintenance pushes separately. See [Replication watch](reference/feed/watch-replication.md#watch-replication).
+`WATCH world REPLICATION` streams a table for mirroring with live history and requires REPLICATION on `*`. Resume with AFTER while capture still holds the follower's epoch and position. Applications forward commit and progress pushes to follower APPLY and stop at a gap. A `resync` requires a new baseline. Backup and WAL archive restore create a new epoch. See [Resume or rebuild](REPLICATION.md#resume-or-rebuild) and [Replication watch](reference/feed/watch-replication.md#watch-replication).
 
 See [Feed statements](reference/FEED.md), the [wire format](protocol/watch-and-durable-slots.md#watch-and-durable-slots), and [Operations](OPERATIONS.md).

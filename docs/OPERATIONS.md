@@ -91,6 +91,8 @@ Use SHOW STATUS for feature masks and table health, SHOW METRICS for counters an
 | Query replies | `--max-area-chunks` bounds visited chunk cells and `--max-area-response-bytes` bounds area, block-page, aggregate and RETURNING replies. Use smaller pages on a limit error. |
 | Disk space | `--min-free-disk-bytes` and table `max_disk_bytes` use periodic samples. Affected writes return DISK_FULL before mutation when a sampled limit is reached. Keep space for backups, checkpoints and WAL repair. |
 
+For follower setup, lag checks, promotion and rebuild, see [Operate a follower table](REPLICATION.md).
+
 ## Recover a fenced table
 
 Run SHOW STATUS and `DESCRIBE world` to find the affected table and reason. Monitor `chunkdb_table_fenced` and `chunkdb_slot_frontier_frozen`. A frozen frontier means a durability fence has stopped slot advancement. Some fences leave coherent reads available. Check the server log and address the reported cause before running `RECOVER TABLE world` with table ADMIN on the writer. A failed recovery leaves the table fenced. Reconnect affected watches from their saved positions.

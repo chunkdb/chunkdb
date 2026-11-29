@@ -8,5 +8,6 @@ An eviction that flushes a batch through a temporary stream checks the close bef
 
 One frame represents a block mutation, a whole-chunk mutation, or one written chunk of a transaction.
 
+Pipelined statements follow the same WAL and transaction record rules as individually submitted statements. Reply batches apply to the [network transport](../protocol/reply-encoding.md#pipelined-replies).
 
 See [Frames and records](wal-frames.md), [WAL metadata TLVs](wal-tlvs.md), and [Live-WAL recovery](wal-recovery.md).

@@ -8,10 +8,10 @@
 `WATCH t REPLICATION [AFTER epoch revision]` needs the REPLICATION server right (granted ON *); READ on `t` is not required.
 AFTER is its only option. A mirror needs the whole table.
 HELLO adds feature `replication_watch`.
-The reply is `{epoch, revision}` as for WATCH. AFTER resumes within a continuous interval of replication capture, and a position the live history no longer holds receives `resync` (the mirror then copies the table again).
+The reply is `{epoch, revision}` as for WATCH. AFTER resumes within a continuous interval of replication capture, and a position the live history no longer holds receives `resync` and requires a new baseline.
 A new capture on a primary with existing history uses a fresh clock revision as its lower bound, since an unobserved collection can occur at an otherwise unchanged data revision. Followers start capture at their current revision because their checkpoints keep empty chunks and only APPLY advances their revisions.
 `AFTER epoch 0` continues on a table with no commit and no schema change, whatever its revision: a new table's clock starts at the directory's version floor, so its revision can be above 0 before its first commit.
-A follower seeded from a backup resumes `AFTER epoch cut`; the program starts the replication watch before BACKUP, so the cut stays in the live history.
+With the planned follower restore, the program would start the replication watch before BACKUP to retain the cut, then resume `AFTER epoch cut`. Existing backup and WAL archive restores create a new epoch. See [Resume or rebuild](../REPLICATION.md#resume-or-rebuild).
 Durable gap-free delivery through slots is not part of this box: a mirror that must survive primary restarts without a copy uses a slot when slots accept REPLICATION (later, if needed).
 
 ## Pushes

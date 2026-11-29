@@ -6,3 +6,4 @@ Clients should refresh version tokens when the epoch changes. Resume table watch
 
 The `failover` feature adds `PROMOTE TABLE`, the HELLO `replication` map, and `role` and `epoch` to the entries in SHOW STATUS `tables`.
 The HELLO role is a bulk string. `primary` means only primary tables or an empty catalog, `follower` means only follower tables, and `mixed` means both. `unknown` means a table is out of service, including after feed cleanup fails, or the catalog requires migration or feature recovery. The `read_only` Boolean reports the server's access mode independently. HELLO reports local state at login. Check the target table's serving state before routing writes.
+Promotion on another server does not change this server's HELLO role or redirect its clients. See [Operate a follower table](../REPLICATION.md#promote-a-follower).

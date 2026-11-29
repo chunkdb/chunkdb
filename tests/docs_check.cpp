@@ -1283,6 +1283,7 @@ class Fixture {
         env_["CHUNKDB_PASSWORD"] = env_["CHUNKDB_ADMIN_PASSWORD"];
         env_.erase("CHUNKDB_ADMIN_PASSWORD_FILE");
         env_["EXAMPLE_DIR"] = directory;
+        env_["EXAMPLE_SERVER"] = server.string();
         env_["PATH"] = cli.parent_path().string() + ":" + env_.at("PATH");
         process_ = std::make_unique<Child>(
             // Port 0: the server picks a free port and names it in its INFO ready line.

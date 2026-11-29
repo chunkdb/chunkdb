@@ -70,3 +70,4 @@ Type 14 marks a follower table, which changes only through APPLY; its store id i
 A build that does not know type 14 refuses to open the table.
 At a start the follower's completed revision is the higher of the base revision and the highest revision its coordinate index recovers; its version clock starts above it, below the persisted ceiling when that is higher.
 A follower reports the primary's versions and opens its clock independently of the directory version floor and the table name floor.
+An offline backup or WAL archive restore removes the follower marker and assigns a new table epoch, with lineage identifying the source epoch and restore cut.

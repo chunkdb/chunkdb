@@ -1,24 +1,36 @@
 #include "chunkdb/server.hpp"
 
 #include "chunkdb/logging.hpp"
+#include "cql_lexer.hpp"
 #include "server_feed.hpp"
 #include "server_idle.hpp"
 
 #include <algorithm>
-#include <array>
 #include <climits>
 
 namespace chunkdb {
 using namespace server_detail;
 
 namespace {
-// Looking ahead is safe only for work that does not wait on storage or a
-// transaction. Check only the complete, frame-free spelling at the cursor.
-bool BufferedPing(const PendingLineBuffer& pending, std::size_t max_line_bytes) {
+enum class BufferedRequest { kNone, kPing, kPoint };
+
+// Only admit a complete frame-free point request or a bare PING while output
+// is pending. Everything else uses the normal parser after that output drains.
+BufferedRequest LookAhead(const PendingLineBuffer& pending, std::size_t max_line_bytes) {
     const auto input = std::string_view(pending.bytes).substr(pending.cursor);
-    if (input.size() < 5U || !Protocol::CommandEquals(input.substr(0, 4U), "PING")) return false;
-    return (max_line_bytes >= 5U && input[4] == '\n') ||
-        (max_line_bytes >= 6U && input.substr(4U, 2U) == "\r\n");
+    if (input.size() >= 5U && Protocol::CommandEquals(input.substr(0U, 4U), "PING") &&
+        ((max_line_bytes >= 5U && input[4] == '\n') ||
+            (max_line_bytes >= 6U && input.substr(4U, 2U) == "\r\n"))) return BufferedRequest::kPing;
+    const auto end = input.substr(0U, max_line_bytes).find('\n');
+    if (end == std::string_view::npos) return BufferedRequest::kNone;
+    const auto line = input.substr(0U, end + 1U);
+    auto words = line;
+    const auto verb = cql::lexer::TakeRequestWord(words);
+    if ((Protocol::CommandEquals(verb, "GET") || Protocol::CommandEquals(verb, "SET") ||
+        Protocol::CommandEquals(verb, "DELETE")) &&
+        Protocol::CommandEquals(cql::lexer::TakeRequestWord(words), "BLOCK") && !cql::MayHaveParameters(line))
+        return BufferedRequest::kPoint;
+    return BufferedRequest::kNone;
 }
 }
 
@@ -58,29 +70,48 @@ bool ChunkServer::HandleClient(
         FreeWorker(wait);
         return ParkClient(connection);
     };
-    // An ordinary reply reservation covers this prefix and the next PING's
-    // bounded reply. No further input is read while a prefix is staged.
-    constexpr std::size_t kPrefixBytes = 512U;
-    constexpr std::size_t kMaxReplies = 16U;
-    std::array<char, kPrefixBytes> prefix;
-    std::size_t prefix_size = 0U;
-    std::size_t prefix_replies = 0U;
-    std::chrono::steady_clock::time_point first_deadline{};
-    // A session-control request can hold this mutex while inspecting a
-    // connection. Try it before staging output and carry it through PING
-    // publication and completion so neither waits with an unwritten prefix.
+    std::shared_ptr<PipelineReply> prefix;
+    struct ReleasePrefix {
+        IdleIo& io;
+        const std::shared_ptr<PipelineReply>& reply;
+        ~ReleasePrefix() { if (reply && reply->armed) io.ReleasePipelineReply(reply); }
+    } release{*io, prefix};
+    // Try the record mutex before staging output. Only a bare PING can keep
+    // it through publication; point admission can wait while output drains.
     std::unique_lock record_lock(connection->record->mutex, std::defer_lock);
+    const auto stage_reply = [&](std::chrono::steady_clock::time_point replied) {
+        if (!prefix) {
+            auto credit = io->pipeline_output_credit_->TryAcquire(PipelineReply::kMaxBytes);
+            if (!credit) return false;
+            prefix = std::make_shared<PipelineReply>(std::move(credit), *connection->output_deadline);
+        }
+        std::unique_lock lock(prefix->mutex, std::defer_lock);
+        if (prefix->armed) lock.lock();
+        if (prefix->writing || prefix->failed || replied >= prefix->deadline || !record_lock.try_lock()) {
+            return false;
+        }
+        prefix->Append(connection->response);
+        return true;
+    };
     const auto pack_replies = [&] {
-        if (prefix_replies == 0U) return;
-        if (connection->reply_credit_bytes < kPrefixBytes ||
-            connection->response.capacity() > connection->reply_credit_bytes - kPrefixBytes)
-            throw std::logic_error("buffered PING reply exceeds its reservation");
-        connection->response.insert(0U, prefix.data(), prefix_size);
-        if (connection->response.capacity() > connection->reply_credit_bytes - kPrefixBytes)
-            throw std::logic_error("gathered reply exceeds its reservation");
-        connection->response_replies = prefix_replies + 1U;
-        connection->output_deadline = first_deadline;
-        prefix_size = prefix_replies = 0U;
+        if (!prefix) return true;
+        if (prefix->armed) io->ReleasePipelineReply(prefix);
+        if (prefix->failed) return false;
+        if (prefix->offset == prefix->size) {
+            connection->completed_replies += prefix->replies;
+            prefix.reset();
+            return true;
+        }
+        connection->response_replies = prefix->replies + 1U;
+        connection->output_deadline = prefix->deadline;
+        connection->io_wait = prefix->wait;
+        if (!prefix->writing && !connection->reply_continuation && !session.Watching() &&
+            connection->response.size() <= PipelineReply::kMaxBytes - prefix->size) {
+            prefix->Append(connection->response);
+            std::string{}.swap(connection->response);
+        }
+        connection->response_prefix = std::move(prefix);
+        return true;
     };
     try {
         while (running_.load()) {
@@ -99,10 +130,11 @@ bool ChunkServer::HandleClient(
                 connection->payload_credit.reset();
                 if (stopped) io->ReplyStopped(*connection, *stopped);
                 else io->Reply(*connection, Protocol::Error("BUSY", "reply admission budget is full", {{"reason", "reply_budget"}}));
-                pack_replies();
+                if (!pack_replies()) return false;
                 return park();
             }
             std::optional<StatementStopReason> stopped;
+            const bool in_transaction = !connection->pending.empty() && session.transaction != nullptr;
             {
                 ScopedStatementControl context(control.get());
                 bool close_on_stream_error = false;
@@ -119,6 +151,13 @@ bool ChunkServer::HandleClient(
                         throw ReplyAdmissionError("reply capture budget is full");
                 };
                 const auto& plan = connection->payload;
+                if (prefix && prefix->armed) {
+                    // Starting execution and failing the deferred transport
+                    // arbitrate here. Storage runs with neither mutex held.
+                    std::lock_guard lock(prefix->mutex);
+                    if (prefix->failed || (prefix->offset != prefix->size &&
+                        std::chrono::steady_clock::now() >= prefix->deadline)) return false;
+                }
                 connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
                     engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
                     !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
@@ -142,8 +181,8 @@ bool ChunkServer::HandleClient(
             if (stopped == StatementStopReason::kKilled) {
                 // A started stream already returned through close_on_stream_error.
                 if (record_lock.owns_lock()) record_lock.unlock();
-                io->ReplyStopped(*connection, *stopped, prefix_replies != 0U);
-                pack_replies();
+                io->ReplyStopped(*connection, *stopped, static_cast<bool>(prefix));
+                if (!pack_replies()) return false;
                 return park();
             }
             const auto encoded_buffer = connection->response.capacity() + (connection->reply_continuation ? 65536U : 0U);
@@ -155,7 +194,7 @@ bool ChunkServer::HandleClient(
                 connection->reply_continuation.reset();
                 std::string{}.swap(connection->response);
                 io->Reply(*connection, Protocol::Error("BUSY", "reply capture budget is full", {{"reason", "reply_budget"}}));
-                pack_replies();
+                if (!pack_replies()) return false;
                 return park();
             }
             if (connection->watch_slot) {
@@ -180,22 +219,31 @@ bool ChunkServer::HandleClient(
             // and the idle deadline and bounded receive of a reply finished at once.
             const auto replied = std::chrono::steady_clock::now();
             connection->output_deadline = replied + std::chrono::milliseconds(config_.client_io_timeout_ms);
-            if (!connection->pending.empty() && gather && prefix_replies < kMaxReplies - 1U &&
-                !connection->response.empty() && connection->response.size() <= kPrefixBytes - prefix_size &&
-                connection->response.capacity() <= kPrefixBytes && !connection->reply_continuation &&
-                !connection->irreversible_reply && !session.close_after_reply && !session.Watching() &&
-                !session.transaction && BufferedPing(connection->pending, config_.max_line_bytes) &&
-                (prefix_replies == 0U || replied < first_deadline) &&
-                io->data_line_credit_->Owns(connection->line_credit) && record_lock.try_lock()) {
-                if (prefix_replies == 0U) first_deadline = *connection->output_deadline;
-                std::copy(connection->response.begin(), connection->response.end(), prefix.data() + prefix_size);
-                prefix_size += connection->response.size();
-                ++prefix_replies;
+            auto next_request = BufferedRequest::kNone;
+            if (!connection->pending.empty() && gather && (!prefix || prefix->replies < PipelineReply::kMaxReplies - 1U) &&
+                !connection->response.empty() && connection->response.size() < PipelineReply::kMaxBytes - (prefix ? prefix->size : 0U) &&
+                !connection->reply_continuation && !connection->irreversible_reply && !session.close_after_reply &&
+                !session.Watching() && !in_transaction && !session.transaction &&
+                (next_request = LookAhead(connection->pending, config_.max_line_bytes)) != BufferedRequest::kNone &&
+                io->data_line_credit_->Owns(connection->line_credit) && stage_reply(replied)) {
                 std::string{}.swap(connection->response);
                 io->ResetRequest(*connection, true);
                 connection->phase = ServerConnection::Phase::kInput;
+                if (prefix->armed || next_request == BufferedRequest::kPoint) record_lock.unlock();
+                if (next_request == BufferedRequest::kPoint && !prefix->armed) {
+                    // Publish before parsing or registering the successor.
+                    // Session controls can take the record mutex even if
+                    // publication stalls, and IdleIo can send the prefix.
+                    const auto timeout = std::chrono::milliseconds(config_.client_io_timeout_ms);
+                    auto delay = std::chrono::milliseconds(2);
+                    if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+                        delay = hook->PipelineFlushDelay(delay);
+                    const auto ready = prefix->deadline - timeout + std::min(delay, timeout / 2);
+                    io->ArmPipelineReply(connection, prefix, ready);
+                }
             } else {
-                pack_replies();
+                next_request = BufferedRequest::kNone;
+                if (!pack_replies()) return false;
                 if (!io->Write(*connection, true, replied)) return false;
                 if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
             }
@@ -225,15 +273,18 @@ bool ChunkServer::HandleClient(
             }
             if (connection->phase != ServerConnection::Phase::kReady) {
                 if (record_lock.owns_lock()) record_lock.unlock();
-                if (prefix_replies != 0U) {
-                    // An already-buffered PING can be refused at admission, but
-                    // cannot need more input or a control handoff.
+                if (prefix) {
+                    // A complete frame-free request cannot need another read or
+                    // a control handoff. An admission error follows the prefix.
                     if (connection->phase != ServerConnection::Phase::kReply)
-                        throw std::logic_error("buffered PING did not reach admission");
-                    pack_replies();
+                        throw std::logic_error("buffered request did not reach admission");
+                    if (!pack_replies()) return false;
                 }
                 return park();
             }
+            if (next_request == BufferedRequest::kPoint)
+                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kBeforeBufferedPointExecution, session.connection_id);
         }
     } catch (const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer,

@@ -888,6 +888,16 @@ if(CHUNKDB_BUILD_TESTS)
         COMMAND chunkdb_server_process_test $<TARGET_FILE:chunkdb_server>
     )
     set_tests_properties(server_process PROPERTIES TIMEOUT 300)
+    if(NOT WIN32)
+        target_sources(chunkdb_server_process_test PRIVATE src/server_socket.cpp)
+        add_dependencies(chunkdb_server_process_test chunkdb_restore)
+        if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
+            target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
+            $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
+        set_tests_properties(replication_failures PROPERTIES TIMEOUT 180)
+    endif()
 
     add_executable(chunkdb_store_manifest_test tests/store_manifest_tests.cpp)
     target_link_libraries(chunkdb_store_manifest_test PRIVATE chunkdb_core)
@@ -1187,6 +1197,10 @@ if(CHUNKDB_BUILD_TESTS)
     set_tests_properties(large_world_bench_workers PROPERTIES TIMEOUT 60)
 
     add_test(NAME chunk_map_bench_smoke COMMAND chunkdb_chunk_map_bench --chunks 256 --ops 2048 --runs 2)
+    add_test(NAME chunk_map_bench_lookup_breakdown
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCHUNK_MAP_BENCH=$<TARGET_FILE:chunkdb_chunk_map_bench>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/chunk_map_bench_lookup_breakdown.cmake")
     add_test(NAME local_bench_cli
         COMMAND "${CMAKE_COMMAND}"
             "-DSMALL_BENCH=$<TARGET_FILE:chunkdb_bench>"
@@ -1709,6 +1723,7 @@ if(CHUNKDB_BUILD_TESTS)
         server_integration
         server_bench
         chunk_map_bench_smoke
+        chunk_map_bench_lookup_breakdown
         chunk_map_bench_args
         budget_compare
         txn_history
@@ -1735,9 +1750,6 @@ if(CHUNKDB_BUILD_TESTS)
         large_world_bench_workers
         local_bench_cli
     )
-    if(TEST docs_check_release_docs)
-        list(APPEND CHUNKDB_SMOKE_TESTS docs_check_release_docs)
-    endif()
     if(WIN32)
         add_test(
             NAME server_bench_cleanup_smoke
@@ -1751,6 +1763,9 @@ if(CHUNKDB_BUILD_TESTS)
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_SMOKE_TESTS server_tls_error_queue)
+    endif()
+    if(TEST docs_check_release_docs)
+        list(APPEND CHUNKDB_SMOKE_TESTS docs_check_release_docs)
     endif()
     set_tests_properties(${CHUNKDB_SMOKE_TESTS} PROPERTIES LABELS "smoke")
     set_tests_properties(${CHUNKDB_STRESS_TESTS} PROPERTIES LABELS "stress")
