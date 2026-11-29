@@ -197,7 +197,6 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
         std::shared_ptr<const FeedEntry> entry{};
         std::shared_ptr<const FeedEntry> replication{};
     };
-    Producer& ThreadProducer();
     bool Reserve(std::size_t bytes) noexcept;
     [[nodiscard]] std::size_t EntryBudget() const noexcept;
     // Writers: Reserve, evicting the oldest retained entries before refusing a capture.
