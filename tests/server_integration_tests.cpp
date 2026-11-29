@@ -2016,12 +2016,19 @@ class ProgressiveReplyHook : public chunkdb::FeedDeliveryTestHook {
   public:
     void Run(Point point, std::size_t bytes) override {
         if (point == Point::kBeforeReplyBufferWrite) assert(bytes <= 65536U);
-        if (point == Point::kAfterReplyBufferWrite && bytes == 65536U) {
-            std::unique_lock lock(mutex_);
-            if (entered_) return;
-            entered_ = true; changed_.notify_all();
-            changed_.wait(lock, [&] { return released_; });
+        if (point != Point::kBeforeWorkerHandle && point != Point::kAfterReplyBufferWrite) return;
+        std::unique_lock lock(mutex_);
+        const auto thread = std::this_thread::get_id();
+        if (point == Point::kBeforeWorkerHandle) {
+            worker_ = thread;
+            return;
         }
+        // Pause the worker's first successful send. The transport thread
+        // needs to keep serving controls while the rest of the reply waits.
+        if (entered_ || thread != worker_) return;
+        assert(bytes > 0U);
+        entered_ = true; changed_.notify_all();
+        changed_.wait(lock, [&] { return released_; });
     }
     void Wait() {
         std::unique_lock lock(mutex_);
@@ -2031,6 +2038,7 @@ class ProgressiveReplyHook : public chunkdb::FeedDeliveryTestHook {
   private:
     std::mutex mutex_;
     std::condition_variable changed_;
+    std::thread::id worker_{};
     bool entered_ = false, released_ = false;
 };
 
