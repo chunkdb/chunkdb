@@ -367,6 +367,12 @@ void CopyAndResync(bool tls) {
     harness.catalog->SetBackupHookForTests(&pause);
     client->Line(Backup(backup.filename()));
     pause.Wait();
+    const auto connections = writer->Command("SHOW CONNECTIONS");
+    const auto copying = std::find_if(connections.items.begin(), connections.items.end(), [](const auto& item) {
+        return Field(item, "statement").value == "BACKUP";
+    });
+    assert(copying != connections.items.end() && Field(*copying, "state").value == "running");
+    assert(Field(*copying, "progress").type == '_');
     // Copy is held after the pin phase, and both data writes and DDL finish.
     const auto after = Number(writer->Command("SET BLOCK 0 0 IN t n = 8"));
     writer->Ok("ALTER TABLE t ADD COLUMN extra u16 DEFAULT 9");

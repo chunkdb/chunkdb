@@ -892,6 +892,11 @@ void Lifecycle(bool tls) {
     // AFTER represents the consumer's own committed position independently of ACK.
     assert(Start(second->Command("WATCH t SLOT 'consumer' AFTER " + initial.first + " " + std::to_string(third))) ==
         std::make_pair(initial.first, third));
+    // The start revision is eligible before the watch sends another push.
+    second->Line("ACK " + std::to_string(third));
+    Unwatch(*second);
+    assert(Number(Field(Slot(writer->Command("SHOW SLOTS"), "t", "consumer"), "acked")) == third);
+    assert(Start(second->Command("WATCH t SLOT 'consumer'")) == std::make_pair(initial.first, third));
     const auto fourth = Set(*writer, 10); assert(Change(NextChange(*second)) == fourth);
     second->Line("ACK " + std::to_string(fourth)); Unwatch(*second);
     assert(Number(Field(Slot(writer->Command("SHOW SLOTS"), "t", "consumer"), "acked")) == fourth);

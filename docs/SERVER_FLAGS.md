@@ -252,7 +252,7 @@ An explicitly supplied option flag must also match every existing table's stored
 Omit flags to use different stored options, or change a table with `ALTER TABLE ... SET`.
 The var_max_chunk_bytes option has no flag; its default is 1048576 bytes.
 Set it through CQL, from 13 through 67108864 bytes.
-See the [Durability](DURABILITY_CONTRACT.md).
+See [Operations](OPERATIONS.md) for setup and recovery and the [durability contract](DURABILITY_CONTRACT.md) for acknowledgement guarantees.
 
 ## Table geometry
 
