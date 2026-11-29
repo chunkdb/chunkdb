@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <string_view>
 
 #include "commit_group_journal.hpp"
 #include "commit_group_recovery.hpp"
@@ -85,6 +86,15 @@ class CommitGroupCoordinator {
     // stream the evidence still needed by whole-group planning. The caller
     // retains exclusive quiescence and revalidates the inputs before admission.
     [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryMembership(const CommitGroupRecoveryVisitors& visits) const;
+
+    // Under the same exclusive quiescence as discovery, verify the selected
+    // changed member's canonical image anchor and any certified WAL prefix.
+    // The caller supplies a managed table name from the native inventory (or
+    // an empty name for standalone). The file context must match the epoch.
+    // These checks grant no replay or repair rights. The planner must retain
+    // the observation and revalidate the native sources before admission.
+    [[nodiscard]] CommitGroupRecoveryNativeProofs VerifyRecoveryNativeProofs(
+        std::string_view table, const CommitGroupMember& member) const;
 
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims

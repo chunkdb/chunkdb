@@ -53,6 +53,8 @@ The scan delivers one decoded record at a time. A private temporary radix index 
 
 After the paired scan rechecks the native bindings, the membership pass streams the group facts and each decision member's live-frame status. It also exposes each undecided frame and its WAL boundary facts through the scan's private visitors. Membership facts carry no authority to apply or trim data. The planner must revalidate the inputs and admit rollback bases, certified prefixes, observations and coverage before selecting an outcome.
 
+`VerifyRecoveryNativeProofs` checks a changed decision member's canonical image anchor and any declared certified pre-group WAL prefix. It uses the managed label from the caller's native inventory, or the standalone root, and matches the manifest scope, epoch and dimensions before deriving the chunk paths. It rechecks the canonical owner around the read. The planner still needs to join these facts to the other sources and resolve any earlier GROUP frames before it can authorize replay or repair.
+
 ## Verification
 
 `chunkdb_verify --data-dir <path>` checks the canonical INACTIVE root of a catalog or standalone store whose manifest claims `commit_groups` before checking chunk artifacts.

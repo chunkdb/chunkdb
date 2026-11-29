@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "commit_group_journal.hpp"
@@ -19,6 +20,7 @@ class CommitOwnerDirectoryContext;
 class CommitOwnerBootstrap;
 class CommitOwnerStoreAdmission;
 struct CommitOwnerBootstrapDecision;
+struct CommitGroupRecoveryNativeProofs;
 
 struct CommitOwnerRootArtifact {
     CommitOwnerObjectRef reference;
@@ -129,6 +131,8 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] CommitGroupJournalFile OpenJournalReadOnly(const CommitJournalContext& context) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
         const CommitGroupLiveWalVisitor& visit_wal) const;
+    [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
+        std::string_view table, const CommitGroupMember& member) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;
     [[nodiscard]] static std::shared_ptr<CommitOwnerArtifactIo> OpenBootstrapDirectory(const std::filesystem::path& directory);
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadBootstrapBytes() const;

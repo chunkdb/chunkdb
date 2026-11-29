@@ -127,6 +127,17 @@ void CommitGroupCoordinator::ValidateRecoveryInputs(const CommitGroupRecoveryInp
     if (!current || current->reference != inputs.wals.owner) Fail("canonical owner changed during recovery input discovery");
 }
 
+CommitGroupRecoveryNativeProofs CommitGroupCoordinator::VerifyRecoveryNativeProofs(
+    std::string_view table, const CommitGroupMember& member) const {
+    if (!writable_) Fail("recovery proof verification requires the exclusive writer");
+    const auto owner = ReadOwner();
+    if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("recovery proof verification requires an ACTIVE owner");
+    const auto proofs = io_.ReadRecoveryNativeProofs(table, member);
+    const auto current = ReadOwner();
+    if (!current || current->reference != owner->reference) Fail("canonical owner changed during recovery proof verification");
+    return proofs;
+}
+
 CommitOwnerStagedArtifact CommitGroupCoordinator::InstallInactiveOwner() {
     if (!writable_) Fail("read-only coordinator cannot install an owner");
     return io_.InstallCanonicalInactive();

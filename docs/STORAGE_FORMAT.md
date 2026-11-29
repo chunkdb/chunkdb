@@ -626,6 +626,7 @@ A checksum-valid record with an invalid structure, a seal record, conflicting de
 No path truncates a journal tail in this build.
 The internal coordinator can stage a generation-two ACTIVE root object that names an empty journal generation, but it never replaces the canonical INACTIVE root.
 Internal recovery discovery streams checked decisions, receipts and live GROUP frames under the same ACTIVE owner and exclusive writer. A private temporary index joins each live frame to its exact changed member and reports missing changed frames, observed members and surviving frames with no decision. Revalidation checks native identities and SHA-256 of the full observed journal and WAL bytes, including any interrupted tails. Serving replay refuses GROUP frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
+The native rollback proof reader checks an image anchor's raw extent, SHA-256, checked chunk contents and producing identity. It also checks any certified pre-group WAL prefix to the exact certified byte boundary, including its checked header, complete frames and raw SHA-256. These checks establish only the named artifacts' evidence. [Native rollback proofs](design/COMMIT_GROUP_RECOVERY.md#relaxed-anchors-and-dependency-settlement).
 Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 ## Feed slots and archives

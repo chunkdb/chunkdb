@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <istream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -348,6 +349,10 @@ bool ApplyRetainedEmptyBase(const Geometry& geometry, const ChunkIndexRecord& bo
 [[nodiscard]] std::vector<std::uint8_t> LoadChunkImageFile(
     const std::filesystem::path& path, const Geometry& geometry, ChunkCoord coord,
     const StoreId& store_id, FeatureFlags store_features);
+// Rewind and read the already measured and pinned image generation.
+[[nodiscard]] std::vector<std::uint8_t> ReadChunkImageStream(
+    std::istream& input, std::uint64_t file_size, const std::filesystem::path& label,
+    const Geometry& geometry, ChunkCoord coord, const StoreId& store_id, FeatureFlags store_features);
 
 // The values of block `block_index` of a state laid out by `layout`, one per
 // column in schema order; the block must be present.

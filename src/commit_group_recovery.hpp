@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 #include "commit_group_wal.hpp"
 
@@ -29,6 +30,13 @@ struct CommitGroupRecoveryMember {
     std::uint64_t ordinal = 0U;
     CommitGroupMember expected{};
     bool live_frame = false;
+};
+
+// Native facts for a changed decision member. Presence means the exact source
+// matched at this observation. These facts do not resolve earlier GROUP frames.
+struct CommitGroupRecoveryNativeProofs {
+    std::optional<CommitRollbackBase> image_anchor{};
+    std::optional<CommitWalPrefixCertificate> wal_prefix{};
 };
 
 struct CommitGroupRecoveryVisitors {

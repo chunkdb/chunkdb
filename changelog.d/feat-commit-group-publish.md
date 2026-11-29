@@ -1,3 +1,4 @@
 - Pair checked commit-group journal records with live WAL discovery, bound the journal index memory, and distinguish torn payloads from later framing before planning recovery. (#136)
 - Reconcile exact live WAL members with commit-group decisions and report unresolved membership before recovery planning. (#136)
 - Preserve ambiguous WAL and journal suffixes, and bind recovery discovery to the observed file bytes. (#136)
+- Verify native rollback images and certified WAL prefixes for changed commit-group members. (#136)

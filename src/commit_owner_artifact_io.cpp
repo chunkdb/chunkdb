@@ -17,7 +17,9 @@
 
 #include "durability_io.hpp"
 #include "commit_owner_artifact_identity.hpp"
+#include "commit_group_recovery.hpp"
 #include "commit_group_scratch.hpp"
+#include "chunk_store_internal.hpp"
 #include "file_permissions.hpp"
 #include "process_lock.hpp"
 #include "chunkdb/file_layout.hpp"
@@ -605,11 +607,10 @@ std::optional<std::vector<std::uint8_t>> ReadManifestAt(const Native& directory,
     return bytes;
 }
 
-// The WAL scanner seeks from the beginning and reads exact bounded spans.
-// This adapter retains the native relative open for both reads and measures.
-class NativeWalInput final : public std::streambuf {
+// Expose the measured file or a bounded prefix through its pinned native open.
+class NativeFileInput final : public std::streambuf {
   public:
-    NativeWalInput(const Native& file, std::uint64_t extent) : file_(file), extent_(extent) {}
+    NativeFileInput(const Native& file, std::uint64_t extent) : file_(file), extent_(extent) {}
 
   protected:
     std::streamsize xsgetn(char* output, std::streamsize count) override {
@@ -636,7 +637,28 @@ class NativeWalInput final : public std::streambuf {
 void RequireChildBinding(const Native& parent, const Native& opened, const std::string& name, bool directory,
     const std::filesystem::path& label) {
     const auto current = OpenChild(parent, name, directory, false, false, false, label, true, true);
-    if (!SameObject(opened.get(), current.get())) Damage("path generation changed during live WAL discovery");
+    if (!SameObject(opened.get(), current.get())) Damage("path generation changed during recovery admission");
+}
+
+void HashNativeThrough(const Native& file, std::uint64_t& at, std::uint64_t end, crypto::Sha256& hash) {
+    if (end > std::numeric_limits<std::uint64_t>::max() / 8U) Damage("owner artifact exceeds SHA-256 message limit");
+    std::array<std::uint8_t, 64U * 1024U> block;
+    while (at < end) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(block.size(), end - at));
+        const auto bytes = std::span(block).first(count);
+        ReadAt(file, at, bytes);
+        hash.Update(bytes);
+        at += count;
+    }
+}
+
+void RequireProofBytes(const Native& file, std::uint64_t measured, std::uint64_t bytes, const crypto::Sha256Digest& expected) {
+    crypto::Sha256 hash;
+    std::uint64_t at = 0U;
+    if (Extent(file) != measured) Damage("native proof extent changed during admission");
+    HashNativeThrough(file, at, bytes, hash);
+    if (hash.Finish() != expected) Damage("native proof bytes changed during admission");
+    if (Extent(file) != measured) Damage("native proof extent changed during admission");
 }
 
 bool HasWalSuffix(std::string_view name) {
@@ -706,24 +728,14 @@ class NativeArtifactBindings {
     void FileBytes(const Native& file, std::uint64_t extent, std::uint64_t complete = 0U,
         const crypto::Sha256Digest* scanned = nullptr) {
         crypto::Sha256 content;
-        std::array<std::uint8_t, 64U * 1024U> block;
         std::uint64_t at = 0U;
-        const auto hash_through = [&](std::uint64_t end) {
-            while (at < end) {
-                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(block.size(), end - at));
-                const auto bytes = std::span(block).first(count);
-                ReadAt(file, at, bytes);
-                content.Update(bytes);
-                at += count;
-            }
-        };
         if (scanned) {
             if (complete > extent) Damage("scanned prefix exceeds owner artifact extent");
-            hash_through(complete);
+            HashNativeThrough(file, at, complete, content);
             auto prefix = content;
             if (prefix.Finish() != *scanned) Damage("owner artifact bytes changed during scan");
         }
-        hash_through(extent);
+        HashNativeThrough(file, at, extent, content);
         if (Extent(file) != extent) Damage("owner artifact extent changed during binding");
         hash_.Update(content.Finish());
     }
@@ -775,7 +787,7 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
             const auto extent = bindings.File("wal", wal, file);
             CommitGroupWalScan scan;
             if (schema) {
-                NativeWalInput buffer(file, extent);
+                NativeFileInput buffer(file, extent);
                 std::istream input(&buffer);
                 input.exceptions(std::ios_base::badbit);
                 scan = ScanCommitGroupWal(input, extent, *schema, coord, manifest.store_id, manifest.features, visit_frame);
@@ -787,6 +799,79 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
         });
         RequireChildBinding(table, chunk_dir, name, true, label);
     });
+}
+
+CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std::filesystem::path& label,
+    const CommitOwnerScope& scope, const CommitGroupMember& member) {
+    RequireNoPendingMetadataAt(table, label);
+    const auto manifest_bytes = ReadManifestAt(table, label, false);
+    if (!manifest_bytes) Damage("missing recovery proof table manifest");
+    const auto manifest = ParseStoreManifest(*manifest_bytes);
+    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+    if (manifest.commit_owner != scope || manifest.store_id != member.table_epoch || manifest.geometry.dims != member.dims)
+        Damage("recovery proof table scope, epoch or dimensions differ");
+    if (manifest.schema.pending) Damage("pending table schema needs metadata recovery before proof admission");
+    const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+
+    const auto image_path = ChunkDataPath(label, geometry, member.coord);
+    const auto large_path = image_path.parent_path();
+    const auto large_name = large_path.filename().string();
+    const auto large = OpenChild(table, large_name, true, false, false, false, large_path);
+    const auto image_name = image_path.filename().string();
+    const auto wal_path = ChunkWalPath(label, geometry, member.coord);
+    const auto wal_name = wal_path.filename().string();
+    const auto& base = member.rollback_base;
+    const auto& certificate = member.certified_prefix;
+    CommitGroupRecoveryNativeProofs proofs;
+
+    Native image;
+    if (base.kind == CommitRollbackBaseKind::kImage) {
+        image = OpenChild(large, image_name, false, false, false, true, image_path);
+        if (!image) Damage("missing rollback image anchor");
+        const auto bytes = Extent(image);
+        if (bytes != base.image_bytes) Damage("rollback image anchor extent differs");
+        NativeFileInput buffer(image, bytes);
+        std::istream input(&buffer);
+        input.exceptions(std::ios_base::badbit);
+        const auto raw = ReadChunkImageStream(input, bytes, image_path, geometry, member.coord, member.table_epoch, manifest.features);
+        if (crypto::Sha256Of(raw) != base.image_sha256) Damage("rollback image anchor digest differs");
+        const auto checked = ParseChunkImage(raw, geometry, member.coord, member.table_epoch, manifest.features);
+        if (checked.revision != base.revision || checked.commit_time_ms != base.commit_time_ms ||
+            checked.schema_version != base.schema_version)
+            Damage("rollback image anchor producing identity differs");
+        proofs.image_anchor = base;
+    }
+
+    Native wal;
+    std::uint64_t wal_bytes = 0U;
+    if (certificate.bytes != 0U) {
+        wal = OpenChild(large, wal_name, false, false, false, true, wal_path);
+        if (!wal) Damage("missing certified pre-group WAL");
+        wal_bytes = Extent(wal);
+        if (wal_bytes < certificate.bytes) Damage("WAL is shorter than its certified pre-group prefix");
+        NativeFileInput buffer(wal, certificate.bytes);
+        std::istream input(&buffer);
+        input.exceptions(std::ios_base::badbit);
+        const auto scan = ScanCommitGroupWal(input, certificate.bytes, geometry, member.coord, member.table_epoch,
+            manifest.features, [](const CommitGroupWalFrame&) {});
+        if (scan.end != CommitGroupWalEnd::kComplete || scan.complete_bytes != certificate.bytes)
+            Damage("certified pre-group WAL prefix ends outside a complete boundary");
+        if (scan.complete_sha256 != certificate.sha256) Damage("certified pre-group WAL prefix digest differs");
+        proofs.wal_prefix = certificate;
+    }
+
+    if (image) {
+        RequireChildBinding(large, image, image_name, false, image_path);
+        RequireProofBytes(image, base.image_bytes, base.image_bytes, base.image_sha256);
+    }
+    if (wal) {
+        RequireChildBinding(large, wal, wal_name, false, wal_path);
+        RequireProofBytes(wal, wal_bytes, certificate.bytes, certificate.sha256);
+    }
+    RequireChildBinding(table, large, large_name, true, large_path);
+    if (ReadManifestAt(table, label, false) != manifest_bytes) Damage("table manifest changed during proof admission");
+    RequireNoPendingMetadataAt(table, label);
+    return proofs;
 }
 }  // namespace
 
@@ -1318,6 +1403,51 @@ std::vector<std::string> CommitOwnerArtifactIo::CatalogTableNames() const {
 }
 
 CommitGroupScratchIo CommitOwnerArtifactIo::NewRecoveryScratch() { return MakeRecoveryScratch(); }
+
+CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
+    std::string_view table, const CommitGroupMember& member) const {
+    const auto& scope = impl_->scope;
+    if (member.kind != CommitGroupMemberKind::kChanged ||
+        (member.dims != 2U && member.dims != 3U) || (member.dims == 2U && member.coord.z != 0))
+        Damage("native rollback proof requires a changed member with valid dimensions");
+    if (member.rollback_base.kind != CommitRollbackBaseKind::kImage && member.certified_prefix.bytes == 0U)
+        Damage("member has no image anchor or certified WAL prefix to verify");
+    if (member.certified_prefix.bytes > member.wal_before_bytes)
+        Damage("certified pre-group WAL prefix exceeds the pre-group boundary");
+    if (member.certified_prefix.bytes > std::numeric_limits<std::uint64_t>::max() / 8U)
+        Damage("certified pre-group WAL prefix exceeds SHA-256 message limit");
+
+    RequireNoPendingMetadata();
+    if (scope.role == CommitOwnerRole::kStandalone) {
+        if (!table.empty()) Damage("standalone recovery proof takes no managed table name");
+        return CheckTableProofs(impl_->root, impl_->directory, scope, member);
+    }
+
+    if (!IsValidTableName(table)) Damage("invalid managed table name for recovery proof");
+    const auto catalog_bytes = ReadManifestBytes(true);
+    if (!catalog_bytes) Damage("missing catalog manifest during proof admission");
+    const auto catalog = ParseDataDirManifest(*catalog_bytes);
+    RequireOpenableFeatures(catalog.features, AccessMode::kReadWrite);
+    if (catalog.commit_owner != scope) Damage("catalog claims another commit owner scope");
+    const auto require_no_swap = [&] {
+        const auto name = std::string(kTableSwapPendingFileName);
+        if (OpenChild(impl_->root, name, false, false, false, true, impl_->directory / name))
+            Damage("pending swap needs metadata recovery before proof admission");
+    };
+    require_no_swap();
+
+    const auto label = impl_->directory / "tables";
+    const auto tables = OpenChild(impl_->root, "tables", true, false, false, false, label);
+    const auto name = std::string(table);
+    const auto native_table = OpenChild(tables, name, true, false, false, false, label / name);
+    const auto proofs = CheckTableProofs(native_table, label / name, scope, member);
+    RequireChildBinding(tables, native_table, name, true, label / name);
+    RequireChildBinding(impl_->root, tables, "tables", true, label);
+    require_no_swap();
+    RequireNoPendingMetadata();
+    if (ReadManifestBytes(true) != catalog_bytes) Damage("catalog manifest changed during proof admission");
+    return proofs;
+}
 
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
     const CommitGroupLiveWalVisitor& visit_wal) const {

@@ -19,6 +19,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunk_store_internal.hpp"
 #include "commit_group_coordinator.hpp"
+#include "directory_alias_test_utils.hpp"
 #include "process_lock.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
@@ -486,6 +487,154 @@ MembershipFacts DiscoverMembership(const CommitGroupCoordinator& owner) {
     return facts;
 }
 
+struct NativeProofFiles {
+    Path image_path{};
+    Path wal_path{};
+    Bytes image{};
+    Bytes wal{};
+    CommitGroupMember member{};
+
+    explicit NativeProofFiles(const Path& table_path) {
+        const auto table = RecoveryTable();
+        const Geometry geometry(table.geometry, table.schema);
+        member.table_epoch = kRecoveryEpoch;
+        member.coord = kRecoveryCoords.front();
+        member.revision = 12U;
+        member.commit_time_ms = 34U;
+        member.schema_version = 1U;
+        image_path = ChunkDataPath(table_path, geometry, member.coord);
+        wal_path = ChunkWalPath(table_path, geometry, member.coord);
+        image = SerializeChunkImage(geometry, member.coord, Bytes(geometry.ChunkPayloadBytes(), 7U), FullPresenceBitmap(geometry),
+            CheckpointCompression::kNone, 2U, 20U, kRecoveryEpoch);
+        member.rollback_base = {CommitRollbackBaseKind::kImage, 2U, 20U, 1U, image.size(), crypto::Sha256Of(image)};
+
+        wal = BuildWalHeader(member.coord, kRecoveryEpoch, table.features);
+        // Earlier GROUP bytes may be structurally checked without resolving
+        // whether this earlier group's effects survive replay.
+        AppendRecoveryFrame(wal, {{5U}, 1U, 0U}, 7U, 3U);
+        member.certified_prefix = {wal.size(), crypto::Sha256Of(wal)};
+        {
+            WalFrameBuilder volatile_frame(&wal, 1U);
+            const std::uint8_t value = 8U;
+            volatile_frame.AppendSpan(0U, &value, 1U);
+            (void)volatile_frame.Finish(4U, 32U);
+        }
+        member.wal_before_bytes = wal.size();
+        member.frame_offset = wal.size();
+        AppendRecoveryFrame(wal, {kRecoveryGroup, 2U, 0U});
+        member.frame_bytes = wal.size() - member.frame_offset;
+        member.frame_sha256 = crypto::Sha256Of(std::span(wal).subspan(static_cast<std::size_t>(member.frame_offset)));
+    }
+
+    void SaveImage() const {
+        std::filesystem::create_directories(image_path.parent_path());
+        Save(image_path, image);
+    }
+};
+
+void RecoveryNativeProofs() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    const auto selected = PrepareRecoveryFixture(f.root, owner);
+    const auto table = f.root / "tables" / "alpha";
+    const NativeProofFiles files(table);
+    const auto verify = [&](const CommitGroupMember& member) { return owner.VerifyRecoveryNativeProofs("alpha", member); };
+    RejectWith("requires an ACTIVE owner", [&] { (void)verify(files.member); });
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(selected));
+    const CommitGroupCoordinator reader(f.root, kScope);
+    RejectWith("requires the exclusive writer", [&] { (void)reader.VerifyRecoveryNativeProofs("alpha", files.member); });
+
+    files.SaveImage();
+    Save(files.wal_path, files.wal);
+    const RecoveryRecords records(f.root);
+    records.SaveWal(1U);
+    auto decision = ParseCommitGroupDecision(records.decision, kScope.directory_id);
+    decision.members.front() = files.member;
+    Append(Leaf(f.root, selected.reference_context), SerializeCommitGroupDecision(decision));
+    const auto facts = DiscoverMembership(owner);
+    assert(facts.members.size() == 2U && facts.members.front().live_frame && facts.undecided.size() == 1U);
+    const auto admitted = verify(facts.members.front().expected);
+    assert(admitted.image_anchor == files.member.rollback_base && admitted.wal_prefix == files.member.certified_prefix);
+    auto header_only = files.member;
+    header_only.certified_prefix.bytes = ChunkWalHeaderBytes(header_only.dims);
+    header_only.certified_prefix.sha256 = crypto::Sha256Of(std::span(files.wal).first(
+        static_cast<std::size_t>(header_only.certified_prefix.bytes)));
+    assert(verify(header_only).wal_prefix == header_only.certified_prefix);
+
+    auto request = files.member;
+    request.table_epoch[0] ^= 1U;
+    RejectWith("scope, epoch or dimensions differ", [&] { (void)verify(request); });
+    request = files.member;
+    request.dims = 3U;
+    RejectWith("scope, epoch or dimensions differ", [&] { (void)verify(request); });
+    {
+        test::ScopedDirectoryAlias alias(table, f.root / "tables" / "redirected");
+        RejectWith("owner ", [&] { (void)owner.VerifyRecoveryNativeProofs("redirected", files.member); });
+    }
+
+    request = files.member;
+    ++request.rollback_base.image_bytes;
+    RejectWith("image anchor extent differs", [&] { (void)verify(request); });
+    request = files.member;
+    request.rollback_base.image_sha256.front() ^= 1U;
+    RejectWith("image anchor digest differs", [&] { (void)verify(request); });
+    for (auto field : {&CommitRollbackBase::revision, &CommitRollbackBase::commit_time_ms, &CommitRollbackBase::schema_version}) {
+        request = files.member;
+        ++(request.rollback_base.*field);
+        RejectWith("image anchor producing identity differs", [&] { (void)verify(request); });
+    }
+    auto damaged_image = files.image;
+    damaged_image.back() ^= 1U;
+    Save(files.image_path, damaged_image);
+    request = files.member;
+    request.rollback_base.image_sha256 = crypto::Sha256Of(damaged_image);
+    RejectWith("checksum mismatch", [&] { (void)verify(request); });
+    files.SaveImage();
+
+    request = files.member;
+    request.certified_prefix.sha256.front() ^= 1U;
+    RejectWith("certified pre-group WAL prefix digest differs", [&] { (void)verify(request); });
+    request = files.member;
+    --request.certified_prefix.bytes;
+    request.certified_prefix.sha256 = crypto::Sha256Of(std::span(files.wal).first(static_cast<std::size_t>(request.certified_prefix.bytes)));
+    RejectWith("outside a complete boundary", [&] { (void)verify(request); });
+    request = files.member;
+    request.certified_prefix.bytes = request.wal_before_bytes + 1U;
+    RejectWith("exceeds the pre-group boundary", [&] { (void)verify(request); });
+
+    std::filesystem::remove(files.image_path);
+    RejectWith("missing rollback image anchor", [&] { (void)verify(files.member); });
+    request = files.member;
+    request.rollback_base = {};
+    const auto prefix_only = verify(request);
+    assert(!prefix_only.image_anchor && prefix_only.wal_prefix == files.member.certified_prefix);
+    std::filesystem::remove(files.wal_path);
+    RejectWith("missing certified pre-group WAL", [&] { (void)verify(request); });
+    files.SaveImage();
+    request = files.member;
+    request.certified_prefix = {};
+    const auto image_only = verify(request);
+    assert(image_only.image_anchor == files.member.rollback_base && !image_only.wal_prefix);
+    f.Sentinel();
+}
+
+void StandaloneRecoveryNativeProofs() {
+    Fixture f;
+    const CommitOwnerScope scope{kRecoveryEpoch, {8U}, CommitOwnerRole::kStandalone};
+    auto table = RecoveryTable();
+    table.commit_owner = scope;
+    Save(StoreManifestPath(f.root), SerializeStoreManifest(table));
+    CommitGroupCoordinator owner(f.root, scope, f.lock, false);
+    (void)owner.InstallInactiveOwner();
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(owner.StageActivation().value));
+    const NativeProofFiles files(f.root);
+    files.SaveImage();
+    Save(files.wal_path, files.wal);
+    RejectWith("takes no managed table name", [&] { (void)owner.VerifyRecoveryNativeProofs("alpha", files.member); });
+    const auto proofs = owner.VerifyRecoveryNativeProofs({}, files.member);
+    assert(proofs.image_anchor == files.member.rollback_base && proofs.wal_prefix == files.member.certified_prefix);
+}
+
 void RecoveryMembership() {
     Fixture f;
     CommitGroupCoordinator writer(f.root, kScope, f.lock, false);
@@ -812,21 +961,77 @@ void RecoveryInputCrashBoundaries(const Path& executable) {
         }
     }
 }
+
+enum class NativeProofCrashPoint : unsigned { kTornGroupedFrame, kTornVolatilePrefix, kShortCertifiedPrefix };
+
+[[noreturn]] void CrashNativeProof(const Path& root, NativeProofCrashPoint point) {
+    ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+    const NativeProofFiles files(root / "tables" / "alpha");
+    const std::array ends{static_cast<std::uint64_t>(files.wal.size()), files.member.wal_before_bytes,
+        files.member.certified_prefix.bytes};
+    const auto end = ends.at(static_cast<std::size_t>(point));
+    Save(files.wal_path, std::span(files.wal).first(static_cast<std::size_t>(end) - 1U));
+    ExitAbruptly(86);
+}
+
+void NativeProofCrashBoundaries(const Path& executable) {
+    for (const auto point : {NativeProofCrashPoint::kTornGroupedFrame, NativeProofCrashPoint::kTornVolatilePrefix,
+            NativeProofCrashPoint::kShortCertifiedPrefix}) {
+        test::ScopedTempDir temporary("chunkdb-group-native-proof-crash");
+        const auto root = std::filesystem::canonical(temporary.path());
+        const NativeProofFiles files(root / "tables" / "alpha");
+        Path journal;
+        {
+            ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+            CommitGroupCoordinator owner(root, kScope, lock, false);
+            const auto selected = PrepareRecoveryFixture(root, owner);
+            Save(root / kRoot, SerializeCommitOwnerRoot(selected));
+            files.SaveImage();
+            const RecoveryRecords records(root);
+            records.SaveWal(1U);
+            journal = Leaf(root, selected.reference_context);
+            auto decision = ParseCommitGroupDecision(records.decision, kScope.directory_id);
+            decision.members.front() = files.member;
+            Append(journal, SerializeCommitGroupDecision(decision));
+        }
+        assert(CrashChild(executable, root, static_cast<unsigned>(point), "--native-proof-crash") == 86);
+        const auto previous = LoadFile(files.wal_path);
+        const auto previous_journal = LoadFile(journal);
+        const auto previous_owner = LoadFile(root / kRoot);
+        ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+        CommitGroupCoordinator owner(root, kScope, lock, false);
+        const auto facts = DiscoverMembership(owner);
+        assert(facts.members.size() == 2U && !facts.members.front().live_frame && facts.members.back().live_frame);
+        const auto& member = facts.members.front().expected;
+        if (point != NativeProofCrashPoint::kShortCertifiedPrefix) {
+            const auto proofs = owner.VerifyRecoveryNativeProofs("alpha", member);
+            assert(proofs.image_anchor == member.rollback_base && proofs.wal_prefix == member.certified_prefix);
+        } else {
+            RejectWith("shorter than its certified pre-group prefix", [&] { (void)owner.VerifyRecoveryNativeProofs("alpha", member); });
+        }
+        assert(LoadFile(files.wal_path) == previous && LoadFile(files.image_path) == files.image);
+        assert(LoadFile(journal) == previous_journal && LoadFile(root / kRoot) == previous_owner);
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--crash") Crash(std::stoul(argv[3]), argv[2]);
     if (argc == 4 && std::string_view(argv[1]) == "--recovery-input-crash")
         CrashRecoveryInputs(argv[2], static_cast<RecoveryCrashPoint>(std::stoul(argv[3])));
+    if (argc == 4 && std::string_view(argv[1]) == "--native-proof-crash")
+        CrashNativeProof(argv[2], static_cast<NativeProofCrashPoint>(std::stoul(argv[3])));
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"absent", Absent}, Case{"bootstrap", Bootstrap}, Case{"inactive-generation", InactiveGeneration},
         Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection},
         Case{"recovery-input-binding", RecoveryInputBinding}, Case{"recovery-content-binding", RecoveryInputContentBinding},
-        Case{"recovery-membership", RecoveryMembership}};
+        Case{"recovery-membership", RecoveryMembership}, Case{"recovery-native-proofs", RecoveryNativeProofs},
+        Case{"standalone-recovery-native-proofs", StandaloneRecoveryNativeProofs}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
         if (std::string_view(argv[2]) == "crash") { CrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
         if (std::string_view(argv[2]) == "recovery-input-crash") { RecoveryInputCrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
+        if (std::string_view(argv[2]) == "native-proof-crash") { NativeProofCrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
         return 2;
     }
     if (argc != 1) return 2;
