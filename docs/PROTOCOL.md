@@ -75,8 +75,34 @@ Before authentication HELLO takes at most 12 parameters; a HELLO with more recei
 
 `default_tag` accepts text, bytes or a parameter of at most 256 bytes. It has no effect on writes and is reported in `not_applied` with `reason=implementation_pending`.
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
-The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, `replication_apply`, `messages`, `slot_partitions`, and `replication_watch`.
 Options become visible only after authentication succeeds.
+
+The HELLO reply advertises the following capabilities.
+
+- `area_paging`
+- `area_scale`
+- `block_selection`
+- `channel_binding`
+- `connection_controls`
+- `feed_progress`
+- `lineage`
+- `messages`
+- `ordered_versions`
+- `protocol_foundation`
+- `read_metadata`
+- `read_only_transactions`
+- `replication_apply`
+- `replication_watch`
+- `returning`
+- `scan_area`
+- `slot_areas`
+- `slot_filters`
+- `slot_partitions`
+- `slot_takeover`
+- `statement_timeout`
+- `watch_area_replace`
+- `watch_catalog`
+
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
 The `area_scale` feature permits GET AREA SCALE and its downsampled forms.
@@ -232,6 +258,8 @@ The fixed 36-byte header is `CKCF`, `form_version:u16`, `flags:u16`, `chunk_vers
 The form format tag is 1; flag 1 means projected block columns, and flag 2 means transaction-private state with zero producing version and time.
 Each of at most 64 directory entries is `kind:u16`, zero `flags:u16`, `offset:u32`, and `length:u32`.
 Kinds are strictly increasing, and section bodies are contiguous after the directory and fill the bulk value exactly.
+
+<!-- Next free chunk form section kind is 8. -->
 
 | Kind | Body |
 | --- | --- |

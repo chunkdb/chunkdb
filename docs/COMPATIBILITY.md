@@ -40,19 +40,21 @@ An uncertain activation publication returns OUTCOME_UNKNOWN and fences serving u
 `SHOW STATUS` reports recorded directory and table masks, known enabled names, and protected activation state.
 Later 2.x servers still open valid 2.0 data.
 
-| Feature | Scope and owned metadata | Rollback backup |
-|---|---|---|
-| `feed_slots` | Tables: slots, archive, writer identity and collection records. | Before bit `0x1` was enabled. |
-| `migrations` | Directory: migration ledger and redo decisions. | Before bit `0x2` was enabled. |
-| `table_lineage` | Tables: parent epoch and fork revision. | Before bit `0x4` was enabled. |
-| `slot_filters` | Tables: stable projection IDs and persisted filters. | Before bit `0x8` was enabled for a binary without `slot_filters`, or before any multi-area slots were created for a binary that lacks multi-area slot support. |
-| `feature_activation` | Directory: checked activation decisions. | Before bit `0x10` was enabled. |
-| `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | A reader must support bit `0x20` to open the current layout. |
-| `commit_groups` | Directory and tables: the commit owner scope and its canonical owner root, created INACTIVE. | Before bit `0x40` was enabled. |
-| `catalog_revision` | Directory: `chunkdb.catalog`, the catalog epoch and revision of WATCH CATALOG. | Before bit `0x80` was enabled. |
-| `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before bit `0x200` was enabled. |
-| `slot_partitions` | Tables: partitioned slot records and per-partition positions (slot header flag `0x4`). | Before bit `0x100` was enabled. |
-| `wal_archive` | Directory: continuous WAL archive chains. | Before bit `0x800` was enabled. |
+<!-- Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes). -->
+
+| Bit mask | Feature | Scope and owned metadata | Rollback backup |
+|---|---|---|---|
+| `0x1` | `feed_slots` | Tables: slots, archive, writer identity and collection records. | Before the feature was enabled. |
+| `0x2` | `migrations` | Directory: migration ledger and redo decisions. | Before the feature was enabled. |
+| `0x4` | `table_lineage` | Tables: parent epoch and fork revision. | Before the feature was enabled. |
+| `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before any multi-area slots were created for a binary that lacks multi-area slot support. |
+| `0x10` | `feature_activation` | Directory: checked activation decisions. | Before the feature was enabled. |
+| `0x20` | `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | A reader must support bit `0x20` to open the current layout. |
+| `0x40` | `commit_groups` | Directory and tables: the commit owner scope and its canonical owner root, created INACTIVE. | Before the feature was enabled. |
+| `0x80` | `catalog_revision` | Directory: `chunkdb.catalog`, the catalog epoch and revision of WATCH CATALOG. | Before the feature was enabled. |
+| `0x100` | `slot_partitions` | Tables: partitioned slot records and per-partition positions (slot header flag `0x4`). | Before the feature was enabled. |
+| `0x200` | `messages` | Directory and tables: MESSAGE WAL metadata of published messages. | Before the feature was enabled. |
+| `0x800` | `wal_archive` | Directory: continuous WAL archive chains. | Before the feature was enabled. |
 
 A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
 A binary with `slot_filters` also needs multi-area slot support to open tables whose [`chunkdb.slots`](STORAGE_FORMAT.md#feed-slots-and-archives) header carries flag `0x2`.

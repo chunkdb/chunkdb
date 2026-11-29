@@ -116,16 +116,26 @@ Read-only and multi-process startup refuse a pending swap. Windows, Linux and ma
 Manifests, images, and WAL headers carry three `u32` feature sets: `incompat`, `ro_compat`, and `compat`.
 Unknown `incompat` bits refuse opening; unknown `ro_compat` bits permit only read-only opening; unknown `compat` bits may be ignored.
 The server opens read-write and therefore refuses either of the first two unknown sets; with `--read-only` it refuses only unknown `incompat` bits.
-Table incompat bit 0 (`0x1`) enables durable feed slots, USER WAL metadata, and collection-frame flags; it remains set after slot removal.
-Directory and table incompat bit 5 (`0x20`), named `chunk_model`, owns dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions.
-Directory and table incompat bit 6 (`0x40`), named `commit_groups`, owns checked group decisions, grouped WAL metadata, durability receipts and retained result identities.
-It also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`; a missing claimed owner is damage.
-Directory incompat bit 7 (`0x80`), named `catalog_revision`, owns `chunkdb.catalog`; a build without it would change the catalog without recording a revision, so it must refuse the directory.
-Directory and table incompat bit 9 (`0x200`), named `messages`, owns MESSAGE WAL TLVs.
-Directory and table incompat bit 8 (`0x100`), named `slot_partitions`, owns the partition format of `chunkdb.slots`.
+
+<!-- Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes). -->
+
+| Bit mask | Feature | Scope and owned metadata |
+|---|---|---|
+| `0x1` | `feed_slots` | Tables use durable feed slots, USER WAL metadata, and collection-frame flags. The bit remains set after slot removal. |
+| `0x2` | `migrations` | Directory enables named migrations. |
+| `0x4` | `table_lineage` | Tables record the immediate restore parent epoch and completed fork revision. |
+| `0x8` | `slot_filters` | Tables record stable projection IDs and slot filters. |
+| `0x10` | `feature_activation` | Directory records checked feature activation decisions. |
+| `0x20` | `chunk_model` | Directory and tables own dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. |
+| `0x40` | `commit_groups` | Directory and tables own checked group decisions, grouped WAL metadata, durability receipts and retained result identities. |
+| `0x80` | `catalog_revision` | Directory owns `chunkdb.catalog`. A build without it would change the catalog without recording a revision, so it must refuse the directory. |
+| `0x100` | `slot_partitions` | Directory and tables own the partition format of `chunkdb.slots`. |
+| `0x200` | `messages` | Directory and tables own MESSAGE WAL TLVs. |
+| `0x800` | `wal_archive` | Directory owns continuous WAL archive chains. Archiving must be enabled explicitly. |
+
+`commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
 
-Data-directory incompat bit 1 (`0x2`) enables named migrations.
 New directories enable every registered baseline feature before serving requests.
 A directory adds bits through explicit `ENABLE FEATURE` or by starting a writer with WAL archiving enabled; slot creation and migrations never enable missing bits.
 An image's or WAL header's features must be a subset of its table manifest's features.
@@ -210,6 +220,8 @@ Incorrect magic/version, reserved fields, sizes, checksum, geometry, identity, o
 
 Options use the same TLV layout as the root manifest:
 
+<!-- Next free table manifest option is 18 (17 for index definitions, 7 retired). -->
+
 | Type | Value | Default |
 |---|---|---|
 | 1 | durability `u8`: 0 relaxed, 1 fsync-wal, 2 fsync-checkpoint | 0 |
@@ -222,11 +234,11 @@ Options use the same TLV layout as the root manifest:
 | 9 | retained byte limit per durable slot `u64`, positive | current catalog/server default (1073741824 unless configured) |
 | 10 | immediate restore parent epoch, 16 nonzero bytes | absent |
 | 11 | completed fork revision `u64`, including zero | absent |
-| 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
-| 14 | follower base revision `u64`, including zero | absent |
-| 13 | `expire_column`: block column ID `u32`, nonzero, of an unsigned 64-bit column | absent: no expiry |
-| 15 | name floor `u64`, positive | absent |
 | 12 | table file byte limit `u64`, positive | absent (no limit) |
+| 13 | `expire_column`: block column ID `u32`, nonzero, of an unsigned 64-bit column | absent: no expiry |
+| 14 | follower base revision `u64`, including zero | absent |
+| 15 | name floor `u64`, positive | absent |
+| 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
 
 Catalog tables repeat their directory's exact scope and require its admitted directory context when opened.
 A standalone table uses role 1 with its own `store_id` as the scope's directory identity; opening an isolated catalog table does not infer standalone ownership.
@@ -372,6 +384,8 @@ A directory entry is `type:u16, flags:u16, stored_size:u32, raw_size:u32, raw_cr
 Only flag bit 0 is defined: the body uses zrle; an uncompressed body has equal stored/raw sizes.
 Types are strictly ascending, with no duplicates:
 
+<!-- Next free image section type is 6. -->
+
 | Type | Section | Raw body |
 |---|---|---|
 | 1 | PAYLOAD, required | fixed payload of the stored schema |
@@ -425,6 +439,8 @@ One frame represents a block mutation, a whole-chunk mutation, or one written ch
 Flags are normally zero; bit 0 denotes an empty-collection maintenance frame and requires the feed-slots feature; other bits are invalid.
 TLVs fill their declared area exactly; each known type appears at most once:
 
+<!-- Next free WAL TLV type is 7 (6 for WRITE_TAG). -->
+
 | Type | TLV body |
 |---|---|
 | 1 TAG | nonempty opaque bytes |
@@ -441,6 +457,8 @@ Replay validates MESSAGE with the frame and does not apply it to chunk state.
 Collection frames have no TAG and zero spans for the full payload/presence.
 They have an empty VAR_REPLACE when the schema has variable columns.
 Archives apply them without an extra user change.
+
+<!-- Next free WAL record type is 6. -->
 
 | Type | Record body |
 |---|---|
@@ -648,6 +666,9 @@ The replication stream adds no on-disk records or flags, and slot archives conta
 4. CRC32 over all preceding bytes.
 
 Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10` CHUNKS, `0x20` lost by a dropped projected column, `0x40` owner, and `0x80` resync, set by a restore, SWAP TABLES, or quarantine and never with `0x1`; the projection count is nonzero exactly with `0x4`.
+
+<!-- Next free slot header flag is 0x10 (0x8 for watch_channel). -->
+
 Header flag `0x1` is the filter format; it permits the filter flags `0x2` through `0x20`, requires `slot_filters`, and stays set once written.
 Header flag `0x2` requires `0x1`; a writer sets it only when a slot has several areas.
 Header flag `0x4` is the partition format; it requires `slot_partitions` and stays set once written.
