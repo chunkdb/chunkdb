@@ -96,11 +96,11 @@ ENABLE FEATURE (name | 'name')
 - CQL table names match `[a-z][a-z0-9_]*` and are at most 64 bytes. See the reserved names below.
 - `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 - `NULL`: the column accepts a missing value, distinct from an absent block.
-- `REQUIRED` means a newly created block or chunk must supply that domain's column unless it has a default. NULL and REQUIRED are mutually exclusive.
-- `DEFAULT`: the value used for an omitted column in a new block.
+- `REQUIRED`: SET BLOCK must supply a REQUIRED block column when creating a block, even if it has a default. The first write to a chunk must supply a REQUIRED chunk column only if it has no default. NULL and REQUIRED are mutually exclusive.
+- `DEFAULT`: the value used when a column may be omitted while creating a block or initializing a chunk.
 - `DEFAULT COMMIT_TIME`: a `u64` column that is not NULL takes, in Unix milliseconds, the time of each commit that creates the block or changes another of its values; see [Commit time](#commit-time).
 - `CHUNK`: blocks per chunk, default `16 x 16`; a third side selects a three-dimensional table, and geometry is fixed after creation.
-- `LARGE`: chunks per disk file group, default 8 on each active axis; its dimensions must match CHUNK.
+- `LARGE`: chunks per disk file group. The default is `8 x 8` for 2D and `8 x 8 x 1` for 3D. An explicit LARGE must have the same number of dimensions as CHUNK.
 - `CHUNK COLUMNS`: one metadata row per chunk, with an independent column namespace and stable IDs.
 - CREATE TABLE accepts CHUNK, LARGE, CHUNK COLUMNS and WITH in any order, once each, and can also take multiple table-level CHECK clauses. Column attributes NULL, REQUIRED and DEFAULT can appear in any order.
 - `IF NOT EXISTS` and `IF EXISTS`: skip an existing or absent object without comparing its definition; usual rights still apply.
@@ -217,12 +217,13 @@ At least one fixed-width column must remain.
 A text-only application can use `kind u1 DEFAULT 0` alongside its text column.
 DROP TABLE deletes its data, durable slots, and table-specific grants together: after a crash either the table and its grants remain or neither does, and a table created later under the name gets none of them.
 It waits for a running backup to pin its tables and save their grants, so a backup holds the table with its grants or neither.
+DROP TABLE, SWAP TABLES and RENAME TO wait for a COMMIT that holds a lease on an affected table. If they change a table before COMMIT acquires its leases, a transaction that used that table gets `CONFLICT reason=table_changed`. See [Transaction statements](TRANSACTION_STATEMENTS.md).
 Use [Migrations](MIGRATIONS.md) to record repeatable schema changes.
 
 SWAP TABLES exchanges two tables' names. Data, epochs, lineage and durable slots stay with their tables, and grants stay with the names.
 It waits for running statements and backups on both tables and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout can stop it before it commits to the exchange, and both tables then keep their names.
-Open transactions on either table answer CONFLICT, and watches of either table end with INTERNAL `watched table was swapped; watch it again`.
+Watches of either table end with INTERNAL `watched table was swapped; watch it again`.
 A consumer that watches the name again sees another epoch, so it resumes by [lineage](../CHANGE_FEED.md) or rebuilds.
 Each slot of either table is then reached by another name, so its next watch without AFTER starts with resync.
 On Windows, a writer restart finishes an interrupted swap recorded on disk before serving either name.
@@ -239,7 +240,8 @@ An IF VERSION write with a version read from an earlier table of the name is ref
 Revisions used as positions keep their stored values after SWAP TABLES, RENAME TO and RESTORE TABLE: SCAN CHUNKS SINCE, feed and slot positions, lineage fork revisions and the catalog revision.
 It waits for running statements and backups on the table and makes their acknowledged writes durable first.
 CANCEL, KILL CONNECTION or a statement timeout can stop it before the decision that publishes the grant journal and records the name floor.
-Open transactions on the table answer CONFLICT, and watches end with INTERNAL `watched table was renamed; watch it again`.
+A transaction that used the table reports `CONFLICT reason=table_changed` if RENAME wins admission before its COMMIT. An admitted COMMIT keeps its leases until it returns.
+Watches end with INTERNAL `watched table was renamed; watch it again`.
 A consumer watches the new name and resumes in the same epoch; slots keep their positions.
 GRANT and REVOKE wait for a running RENAME TO, so each applies before or after it.
 A crash during RENAME TO leaves the table under one of the two names, with the grants on that name only.
@@ -260,7 +262,9 @@ A failed feed cleanup fences its table, whose statements return INTERNAL `feed c
 A column narrowing whose last manifest change fails before it is written fences its table; a refused narrowing still returns its refusal.
 DESCRIBE of a fenced table shows the definition it served last; the change that fenced it may already be in its files.
 RECOVER TABLE does for one fenced table what a server start does for every table.
-It waits for the table's running statements and running backups, closes it, removes its interrupted creates and drops, drops an interrupted narrowing, DROP NULL or ADD CHECK, and opens it from its files; a RESTORE TABLE still copying into the name keeps its copy.
+It waits for the table's running statements and running backups, closes it, drops an interrupted narrowing, DROP NULL or ADD CHECK, and opens it from its files.
+It removes interrupted creates, restores and drops for that name only with the exclusive catalog writer lock. A RESTORE TABLE still copying into the name keeps its copy.
+A catalog opened with the multiple-process option can share the writer lock with other shared-mode catalogs. An exclusive catalog open is refused while any shared writer holds the lock, and shared-mode opens are refused while an exclusive writer holds it. This exclusion requires each shared writer to run a version that takes the shared lock.
 Watches of a table that leaves service end with INTERNAL; watch it again after RECOVER TABLE to resume.
 A table whose recovery fails stays fenced and out of service; a restart also recovers it.
 A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.
@@ -369,7 +373,7 @@ Its protected snapshot refuses unhealthy serving state instead of guessing wheth
 `ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
 
 New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, and `slot_partitions`.
-`commit_groups` installs the INACTIVE [commit owner](../STORAGE_FORMAT.md#commit-group-owner). COMMIT uses the [single-table transaction rules](TRANSACTION_STATEMENTS.md).
+`commit_groups` installs the INACTIVE [commit owner](../STORAGE_FORMAT.md#commit-group-owner). [Transactions](TRANSACTION_STATEMENTS.md) can read several tables and commit writes to one.
 `catalog_revision` keeps the [catalog revision](FEED.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.

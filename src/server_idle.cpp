@@ -8,9 +8,14 @@
 #include "source_address.hpp"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <limits>
 #include <unordered_map>
+
+#ifdef CHUNKDB_WITH_OPENSSL
+#include <openssl/err.h>
+#endif
 
 namespace chunkdb {
 using namespace server_detail;
@@ -39,6 +44,13 @@ bool ControlRequest(std::string_view line) {
         (Protocol::CommandEquals(verb, "SHOW") &&
          line.find_first_not_of(" \t", end) != std::string_view::npos &&
          Protocol::CommandEquals(line.substr(line.find_first_not_of(" \t", end), 11U), "CONNECTIONS"));
+}
+
+void LogTransportTimeout(const ServerConnection& connection, const ConnectionTermination& termination) {
+    LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
+        {"phase", termination.phase}, {"reason", termination.reason}, {"error", termination.error},
+        {"socket", std::to_string(connection.socket)}, {"peer", connection.peer_endpoint},
+    });
 }
 }
 
@@ -85,6 +97,7 @@ bool IdleIo::Add(std::shared_ptr<ServerConnection> connection) {
 void IdleIo::Reply(ServerConnection& connection, std::string response, bool listing) {
     connection.payload.parsed_block.reset();
     connection.response = std::move(response);
+    connection.worker_admission_refusal = false;
     // A listing reserves its encoded size once it is built; one the listing
     // reserve cannot hold is refused from the control reserve instead.
     if (listing) {
@@ -138,6 +151,14 @@ void IdleIo::RestartPieceDeadline(ServerConnection& connection, std::chrono::ste
     connection.input_deadline = now +
         std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
     connection.record_deadline = false;
+}
+
+void IdleIo::ExpireFrame(ServerConnection& connection) {
+    LogTransportTimeout(connection, MakePhaseDeadlineTermination("read", "payload deadline exceeded"));
+    connection.frames.reset();
+    connection.input_deadline.reset();
+    connection.session.close_after_reply = true;
+    Reply(connection, Protocol::Error("PROTOCOL", "incomplete parameter frame"));
 }
 
 bool IdleIo::RejectProtocol(ServerConnection& connection, const std::exception& error) {
@@ -266,6 +287,14 @@ bool IdleIo::Initialize(ServerConnection& connection) {
 }
 
 bool IdleIo::Read(ServerConnection& connection) {
+    auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire);
+    if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforeClientRead, connection.completed_replies);
+    const bool alive = ReadInput(connection, hook);
+    if (hook) hook->Run(FeedDeliveryTestHook::Point::kAfterClientRead, connection.completed_replies);
+    return alive;
+}
+
+bool IdleIo::ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook) {
     if (connection.waiting_credit) return true;
     // Credit taken for this read is returned if it brings nothing to buffer.
     // A connection that logged in with bytes still buffered reads on under
@@ -322,14 +351,16 @@ bool IdleIo::Read(ServerConnection& connection) {
         connection.input_deadline = *connection.received_at +
             std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
     }
-    connection.pending.append(buffer.data(), static_cast<std::size_t>(read));
+    auto received = static_cast<std::size_t>(read);
+    if (hook) received = std::min(hook->ClientReadChunk(connection.session.connection_id, buffer, received), buffer.size());
+    connection.pending.append(buffer.data(), received);
 #ifdef CHUNKDB_WITH_OPENSSL
     if (connection.tls && SSL_pending(connection.tls) != 0) connection.read_ready = true;
 #endif
     return true;
 }
 
-bool IdleIo::Parse(ServerConnection& connection, bool worker) {
+bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked) {
     // Parsing does not wait, so one clock reading serves every deadline this
     // call starts: that of the read that buffered the bytes, or one taken
     // when first needed.
@@ -428,6 +459,13 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
         }
     }
     if (connection.frames) {
+        // A readable socket or buffered bytes can be served after the frame's
+        // deadline. Check it before Consume can finish the frame or renew it.
+        if (!login && connection.input_deadline && (connection.read_ready || !connection.pending.empty()) &&
+            now() >= *connection.input_deadline) {
+            ExpireFrame(connection);
+            return true;
+        }
         const auto pieces = connection.frames->pieces();
         const auto charged = [&] { return login ? connection.payload_credit_bytes : std::numeric_limits<std::size_t>::max(); };
         bool complete = connection.frames->Consume(connection.pending, LineBytes(connection), charged());
@@ -458,6 +496,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
     connection.input_deadline.reset();
     if (auto refused = server_.engine_->AdmitUserStatement(connection.session, connection.request_line)) {
         Reply(connection, std::move(*refused));
+        connection.worker_admission_refusal = worker;
         return true;
     }
     connection.session.request_admitted = true;
@@ -504,7 +543,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker) {
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeBufferedStatementPublication, connection.session.connection_id);
         std::shared_ptr<StatementControl> killed_statement;
         {
-            std::lock_guard lock(connection.record->mutex);
+            std::unique_lock lock(connection.record->mutex, std::defer_lock);
+            if (!record_locked) lock.lock();
             connection.record->state = worker ? "running" : "queued";
             const auto first = connection.request_line.find_first_not_of(" \t\r\n");
             connection.record->verb = first == std::string::npos ? std::string{} :
@@ -613,13 +653,22 @@ bool IdleIo::WriteBuffer(ServerConnection& connection) {
     const auto remaining = connection.response.size() - connection.response_offset;
     if (remaining != 0U) {
         if (!connection.reply_credit) throw std::logic_error("reply write requires reserved output credit");
-        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-            hook->Run(FeedDeliveryTestHook::Point::kBeforeReplyBufferWrite, connection.response.size());
+        auto* write_hook = server_.delivery_test_hook_.load(std::memory_order_acquire);
+        if (write_hook) write_hook->Run(FeedDeliveryTestHook::Point::kBeforeReplyBufferWrite, connection.response.size());
+        const auto take = [&](std::size_t limit) {
+            auto offered = std::min(remaining, limit);
+            if (write_hook) {
+                offered = std::clamp(write_hook->ReplyWriteLimit(connection.session.connection_id, connection.response_offset, offered),
+                    std::size_t{1}, offered);
+            }
+            return static_cast<int>(offered);
+        };
         int written = 0;
-        const auto take = static_cast<int>(std::min<std::size_t>(remaining, 65536U));
 #ifdef CHUNKDB_WITH_OPENSSL
         if (connection.tls) {
-            if (connection.response_write_size == 0) connection.response_write_size = take;
+            // As for feed writes, account for progress at TLS record boundaries.
+            if (connection.response_write_size == 0)
+                connection.response_write_size = take(16384U);
             ERR_clear_error();
             written = SSL_write(connection.tls, connection.response.data() + connection.response_offset,
                 connection.response_write_size);
@@ -629,7 +678,7 @@ bool IdleIo::WriteBuffer(ServerConnection& connection) {
                 connection.io_wait = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
                 if (error == SSL_ERROR_WANT_WRITE)
                     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, 0U);
+                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, connection.response_offset);
                 return true;
             }
             connection.response_write_size = 0;
@@ -637,12 +686,12 @@ bool IdleIo::WriteBuffer(ServerConnection& connection) {
 #endif
         {
             written = static_cast<int>(send(connection.socket,
-                connection.response.data() + connection.response_offset, take, 0));
+                connection.response.data() + connection.response_offset, take(65536U), 0));
             if (written < 0) {
                 const auto error = CurrentSocketErrorCode();
                 if (WouldBlock(error)) {
                     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, 0U);
+                        hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, connection.response_offset);
                     return true;
                 }
                 if (IsSocketInterruptedError(error)) return true;
@@ -717,7 +766,7 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
     const auto interval = std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
     const auto check_deadline = [&] {
         if (std::chrono::steady_clock::now() >= *connection.output_deadline) {
-            LogConnectionTermination(MakePhaseDeadlineTermination("write", "reply progress deadline exceeded"));
+            LogConnectionTermination(MakeWriteDeadlineTermination(connection.response_offset, connection.response.size()));
             throw std::runtime_error("backup stream output deadline exceeded");
         }
     };
@@ -726,7 +775,6 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
         if (!registration.started) {
             connection.response.reserve(65536U);
             connection.response.assign("+BACKUP STREAM\r\n");
-            connection.output_deadline = std::chrono::steady_clock::now() + interval;
             std::lock_guard lock(connection.record->mutex);
             connection.record->state = "writing";
         } else connection.response.clear();
@@ -745,13 +793,17 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
             control->EnterDecision();
         }
         registration.started = true;
+        // Producing or admitting the next buffer is covered by the statement,
+        // and only a ready buffer can stall on the socket.
+        connection.output_deadline = std::chrono::steady_clock::now() + interval;
         while (connection.response_offset != connection.response.size()) {
             check();
             check_deadline();
             const auto offset = connection.response_offset;
             if (!WriteBuffer(connection)) throw std::runtime_error("backup stream write failed");
             if (connection.response_offset != offset) {
-                connection.output_deadline = std::chrono::steady_clock::now() + interval;
+                if (connection.response_offset != connection.response.size())
+                    connection.output_deadline = std::chrono::steady_clock::now() + interval;
                 continue;
             }
             wait.poller.DrainWake();
@@ -764,17 +816,28 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
             if ((interest.ready & (POLLERR | POLLHUP | POLLNVAL)) != 0)
                 throw std::runtime_error("backup stream connection closed");
         }
+        connection.output_deadline.reset();
     });
     registration.finished = true;
 }
 
 bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::chrono::steady_clock::time_point> now) {
     const auto clock = [&now] { return now ? *now : std::chrono::steady_clock::now(); };
+    const bool check_deadline = connection.response_replies > 1U || connection.worker_admission_refusal;
+    if (check_deadline) {
+        if (!keep)
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeTimedReplyResume, connection.session.connection_id);
+        if (std::chrono::steady_clock::now() >= *connection.output_deadline) {
+            LogTransportTimeout(connection, MakeWriteDeadlineTermination(connection.response_offset, connection.response.size()));
+            return false;
+        }
+    }
     // Only a held-back login reply has a time before which it is not written.
     if (connection.session.reply_not_before != std::chrono::steady_clock::time_point{} &&
         clock() < connection.session.reply_not_before) return true;
     if (connection.response_offset == connection.response.size() && connection.reply_continuation) {
-        connection.response = connection.reply_continuation->Next(65536U);
+        connection.reply_continuation->NextInto(connection.response, 65536U);
         connection.response_offset = 0U;
         if (connection.reply_continuation->done()) connection.reply_continuation.reset();
     }
@@ -786,7 +849,14 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
                 std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
         return true;
     }
-    ++connection.completed_replies;
+    if (const auto& slot = connection.session.slot_watch;
+        slot && !slot->member_generation().empty() && !connection.response.empty() && connection.response.front() == '%') {
+        slot->MemberReplySent();
+        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kAfterMemberWatchReply, connection.session.connection_id);
+    }
+    connection.completed_replies += std::exchange(connection.response_replies, 1U);
+    if (check_deadline) connection.worker_admission_refusal = false;
     std::string{}.swap(connection.response);
     // A kept connection returns what a larger reply reserved beyond the
     // ordinary reservation and keeps that reservation for its next request.
@@ -797,22 +867,11 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
         connection.reply_credit.reset();
         connection.reply_credit_bytes = 0U;
     }
-    if (keep) connection.request_line.clear();
-    else std::string{}.swap(connection.request_line);
-    connection.parameters.clear();
-    // Keep small frame lists for the next request without retaining a wide
-    // request's vector for the lifetime of the connection.
-    if (connection.parameters.capacity() > 8U)
-        std::vector<std::optional<std::string>>{}.swap(connection.parameters);
-    connection.frames.reset();
-    connection.payload_credit.reset();
+    ResetRequest(connection, keep);
     if (connection.pending.empty() && !(keep && data_line_credit_->Owns(connection.line_credit))) {
         std::string{}.swap(connection.pending.bytes);
         connection.line_credit.reset();
     }
-    connection.framing_started = false;
-    connection.payload_rejection.clear();
-    connection.payload = {};
     connection.output_deadline.reset();
     connection.session.reply_not_before = {};
     connection.session.request_admitted = false;
@@ -839,6 +898,21 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kBeforeClientIdleRead, connection.completed_replies);
     return true;
+}
+
+void IdleIo::ResetRequest(ServerConnection& connection, bool keep) {
+    if (keep) connection.request_line.clear();
+    else std::string{}.swap(connection.request_line);
+    connection.parameters.clear();
+    // Keep small frame lists for the next request without retaining a wide
+    // request's vector for the lifetime of the connection.
+    if (connection.parameters.capacity() > 8U)
+        std::vector<std::optional<std::string>>{}.swap(connection.parameters);
+    connection.frames.reset();
+    connection.payload_credit.reset();
+    connection.framing_started = false;
+    connection.payload_rejection.clear();
+    connection.payload = {};
 }
 
 void IdleIo::ReleaseKept(ServerConnection& connection) {
@@ -940,11 +1014,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
     if (!Parse(connection) || connection.phase != Phase::kInput) return true;
     if (!connection.read_ready) return true;
     connection.read_ready = false;
-    if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-        hook->Run(FeedDeliveryTestHook::Point::kBeforeClientRead, connection.completed_replies);
     const auto alive = Read(connection);
-    if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-        hook->Run(FeedDeliveryTestHook::Point::kAfterClientRead, connection.completed_replies);
     return alive && Parse(connection);
 }
 
@@ -999,21 +1069,19 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
         (connection->output_deadline && now >= *connection->output_deadline) ||
         (connection->phase == Phase::kInput && !connection->input_deadline &&
          now >= connection->idle_deadline))) {
-        LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
-            {"phase", connection->output_deadline ? "write" : "read"}, {"reason", "timeout"},
-            {"error", connection->output_deadline ? "reply progress deadline exceeded" :
-                connection->request_line.empty() ? "request line deadline exceeded" : "payload deadline exceeded"},
-            {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
-        });
         // A frame that stops arriving is told before the close;
         // a stalled line or reply is closed without one.
         if (connection->phase == Phase::kInput && !connection->output_deadline && connection->frames &&
             !connection->waiting_credit) {
-            connection->frames.reset();
-            connection->input_deadline.reset();
-            connection->session.close_after_reply = true;
-            Reply(*connection, Protocol::Error("PROTOCOL", "incomplete parameter frame"));
-        } else alive = false;
+            ExpireFrame(*connection);
+        } else {
+            const auto termination = connection->output_deadline
+                ? MakeWriteDeadlineTermination(connection->response_offset, connection->response.size())
+                : MakePhaseDeadlineTermination("read", connection->request_line.empty() ?
+                    "request line deadline exceeded" : "payload deadline exceeded");
+            LogTransportTimeout(*connection, termination);
+            alive = false;
+        }
     }
     if (!alive) {
         connection->waiting_credit = false;
@@ -1048,8 +1116,7 @@ void IdleIo::Run() {
     using Clock = std::chrono::steady_clock;
     using Phase = ServerConnection::Phase;
     struct Owned {
-        Owned(std::shared_ptr<ServerConnection> client, std::uint64_t token)
-            : connection(std::move(client)), deadline(token) {}
+        explicit Owned(std::uint64_t token) : deadline(token) {}
         std::shared_ptr<ServerConnection> connection;
         ConnectionDeadlines::Entry deadline;
     };
@@ -1084,10 +1151,16 @@ void IdleIo::Run() {
             "connection transport terminated", {{"error", error.what()}});
         server_.Stop();
     };
-    const auto own = [&](std::shared_ptr<ServerConnection> connection) {
+    const auto own = [&](std::shared_ptr<ServerConnection>& connection) {
         const auto token = ++next_token;
         connection->io_token = token;
-        clients.try_emplace(token, std::move(connection), token);
+        if (connection->session.slot_watch)
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeIdleWatchAdoption, 0U);
+        // Even a rehash failure must leave the socket where shutdown can
+        // close it and notify a takeover waiting for its closure.
+        auto& adopted = clients.try_emplace(token, token).first->second;
+        adopted.connection = std::move(connection);
         serve.push_back(token);
     };
     const auto mark = [&](const std::shared_ptr<ServerConnection>& connection, std::vector<std::uint64_t>& into) {
@@ -1143,12 +1216,12 @@ void IdleIo::Run() {
                 }
             }
             backup_arrived.clear();
-            for (auto& connection : arrived) own(std::move(connection));
+            for (auto& connection : arrived) own(connection);
             arrived.clear();
             for (const auto& weak : touched) if (const auto connection = weak.lock()) mark(connection, serve);
             touched.clear();
             CheckStatements();
-            for (auto& connection : clients_returned_) own(std::move(connection));
+            for (auto& connection : clients_returned_) own(connection);
             clients_returned_.clear();
             for (const auto& connection : touched_) mark(connection, serve);
             touched_.clear();
@@ -1220,6 +1293,8 @@ void IdleIo::Run() {
         }
     } catch (const std::exception& error) {
         // Only the poller, wake-ups and the scan itself fail here.
+        for (const auto& connection : arrived) if (connection) server_.CloseClient(*connection);
+        for (const auto& connection : clients_returned_) if (connection) server_.CloseClient(*connection);
         fail(error);
     }
     // The poller will not wait again. Workers can close their borrowed sockets,

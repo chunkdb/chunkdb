@@ -1,0 +1,2 @@
+- Rewrite the chunkdb 2.0 getting-started, CQL, transaction, and limitations guides, add a data model guide, and clarify the reference rules for required columns, geometry, and refused transaction writes. (#68)
+- Clarify existing-volume login and example versions, and correct the CQL statement list, slot clause order, and arithmetic rules. (#68)

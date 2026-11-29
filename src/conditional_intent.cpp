@@ -4,6 +4,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <random>
 #include <shared_mutex>
 #include <stdexcept>
@@ -69,18 +70,6 @@ constexpr std::string_view kRollbackIntentSuffix = ".rollback";
     return true;
 }
 
-void ReadConditionalIntent(
-    const std::filesystem::path& path, ConditionalIntentState* state, std::uint64_t* boundary) {
-    SharedFileInput input(path);
-    std::vector<std::uint8_t> bytes(kRollbackIntentRecordSize);
-    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (input.gcount() != static_cast<std::streamsize>(bytes.size()) ||
-        input.peek() != std::char_traits<char>::eof() || input.bad())
-        throw std::runtime_error("invalid conditional rollback intent length: " + path.string());
-    if (!TryParseIntent(bytes, state, boundary))
-        throw std::runtime_error("invalid conditional rollback intent: " + path.string());
-}
-
 }  // namespace
 
 std::filesystem::path ConditionalIntentDirectory(
@@ -88,75 +77,11 @@ std::filesystem::path ConditionalIntentDirectory(
     return data_dir / std::string(kConditionalIntentDirName);
 }
 
-std::filesystem::path ConditionalIntentPathForWal(
+std::filesystem::path ConditionalIntentPath(
     const std::filesystem::path& data_dir,
-    const std::filesystem::path& wal_path) {
-    auto relative = wal_path.lexically_relative(data_dir).generic_string();
-    if (relative.empty() || relative.rfind("..", 0) == 0) {
-        // A WAL outside the data directory cannot occur through the layout
-        // helpers; fail loudly rather than fabricate an ambiguous name.
-        throw std::invalid_argument(
-            "WAL path is not inside the data directory: " + wal_path.string());
-    }
-    std::string flat;
-    flat.reserve(relative.size());
-    for (const char c : relative) {
-        if (c == '/') {
-            flat += "__";
-        } else {
-            flat += c;
-        }
-    }
-    return ConditionalIntentDirectory(data_dir) /
-           (flat + std::string(kRollbackIntentSuffix));
-}
-
-std::filesystem::path WalPathForConditionalIntent(
-    const std::filesystem::path& data_dir,
-    const std::filesystem::path& intent_path) {
-    const std::string name = intent_path.filename().string();
-    if (name.size() <= kRollbackIntentSuffix.size() ||
-        name.substr(name.size() - kRollbackIntentSuffix.size()) !=
-            kRollbackIntentSuffix) {
-        throw std::invalid_argument(
-            "not a conditional intent file name: " + intent_path.string());
-    }
-    const std::string flat =
-        name.substr(0, name.size() - kRollbackIntentSuffix.size());
-    std::filesystem::path wal_path = data_dir;
-    std::size_t start = 0;
-    while (true) {
-        const std::size_t separator = flat.find("__", start);
-        const std::string component = separator == std::string::npos
-            ? flat.substr(start)
-            : flat.substr(start, separator - start);
-        // Components are always "L_<int>_<int>" or "C_<int>_<int>.wal" as produced
-        // by the layout helpers, so none can be empty, "..", or absolute. Reject
-        // anything else: the reconstructed path feeds resize_file() and remove()
-        // during startup recovery, and this is the one place where a path is built
-        // from a filename read off disk rather than from numeric coordinates.
-        if (component.empty() || component == "." || component == ".." ||
-            component.find('/') != std::string::npos ||
-            component.find('\\') != std::string::npos) {
-            throw std::invalid_argument(
-                "malformed conditional intent file name: " + intent_path.string());
-        }
-        wal_path /= component;
-        if (separator == std::string::npos) {
-            break;
-        }
-        start = separator + 2U;
-    }
-
-    // Belt and braces: the component grammar above already forbids traversal, but
-    // assert containment the same way ConditionalIntentPathForWal does before the
-    // caller acts on this path destructively.
-    const auto relative = wal_path.lexically_relative(data_dir).generic_string();
-    if (relative.empty() || relative == ".." || relative.rfind("../", 0) == 0) {
-        throw std::invalid_argument(
-            "conditional intent resolves outside the data directory: " + intent_path.string());
-    }
-    return wal_path;
+    const Geometry& geometry,
+    const ChunkCoord& coord) {
+    return ConditionalIntentDirectory(data_dir) / CanonicalConditionalIntentFileName(geometry, coord);
 }
 
 namespace {
@@ -182,6 +107,24 @@ bool TryParseConditionalIntent(
     ConditionalIntentState* out_state,
     std::uint64_t* out_committed_wal_size) {
     return TryParseIntent(bytes, out_state, out_committed_wal_size);
+}
+
+std::vector<std::uint8_t> ReadConditionalIntentBytes(const std::filesystem::path& path) {
+    SharedFileInput input(path);
+    std::vector<std::uint8_t> bytes(kRollbackIntentRecordSize);
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (input.gcount() != static_cast<std::streamsize>(bytes.size()) ||
+        input.peek() != std::char_traits<char>::eof() || input.bad())
+        throw std::runtime_error("invalid conditional rollback intent length: " + path.string());
+    return bytes;
+}
+
+ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path) {
+    const auto bytes = ReadConditionalIntentBytes(path);
+    ConditionalIntentRecord record;
+    if (!TryParseIntent(bytes, &record.state, &record.wal_boundary))
+        throw std::runtime_error("invalid conditional rollback intent: " + path.string());
+    return record;
 }
 
 void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
@@ -273,9 +216,7 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
         ChunkCoord coord;
         if (!regular || !ParseConditionalIntentFileName(intent_path.filename().string(), geometry_, &coord))
             throw std::runtime_error("invalid conditional intent name: " + intent_path.string());
-        std::uint64_t committed_size = 0;
-        ConditionalIntentState intent_state = ConditionalIntentState::kRollback;
-        ReadConditionalIntent(intent_path, &intent_state, &committed_size);
+        const auto [intent_state, committed_size] = ReadConditionalIntent(intent_path);
         if (intent_state == ConditionalIntentState::kRollback) {
             admit_cut(coord, committed_size);
             const auto retained = coordinate_index_->EmptyBoundary(coord);
@@ -284,6 +225,7 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
         }
         pending.push_back({intent_path, coord, intent_state, committed_size});
     }
+    ValidateRollbackArchiveAliases(data_dir_, geometry_, rollback_cuts);
     if (validate_only) return;
     for (const auto& action : pending) {
         const auto& intent_path = action.path;
@@ -319,13 +261,16 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
                             "failed to remove rejected WAL while recovering " +
                             intent_path.string() + ": " + remove_ec.message());
                     }
+                    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_RECOVERY_AFTER_WAL_UNLINK_ONCE");
                 } else {
-                    std::error_code resize_ec;
-                    std::filesystem::resize_file(wal_path, committed_size, resize_ec);
-                    if (resize_ec) {
-                        throw std::runtime_error(
-                            "failed to truncate rejected WAL while recovering " +
-                            intent_path.string() + ": " + resize_ec.message());
+                    if (actual_size != committed_size) {
+                        std::error_code resize_ec;
+                        std::filesystem::resize_file(wal_path, committed_size, resize_ec);
+                        if (resize_ec) {
+                            throw std::runtime_error(
+                                "failed to truncate rejected WAL while recovering " +
+                                intent_path.string() + ": " + resize_ec.message());
+                        }
                     }
                     SyncFilePath(wal_path);
                 }
@@ -334,6 +279,8 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
                     "WAL required by conditional rollback intent is missing: " +
                     intent_path.string());
             }
+            // A previous recovery may have unlinked the WAL without syncing
+            // its directory. Confirm the removal before clearing CKRB.
             if (committed_size == 0U) SyncRemovedWalDirectory(wal_path);
         }
 
@@ -353,15 +300,11 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
 
 std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
     const ChunkCoord& chunk_coord,
-    const std::shared_ptr<RegularChunk>& chunk,
+    RegularChunk& chunk,
     std::uint64_t committed_size) {
-    const auto wal_path =
-        chunk->wal_path.empty()
-            ? ChunkWalPath(data_dir_, geometry_, chunk_coord)
-            : chunk->wal_path;
-    const auto intent_path = ConditionalIntentPathForWal(data_dir_, wal_path);
+    const auto intent_path = ConditionalIntentPath(data_dir_, geometry_, chunk_coord);
     const auto fence_chunk = [&]() noexcept {
-        chunk->wal_repair_failed = true;
+        chunk.wal_repair_failed = true;
         durability_poisoned_.store(true, std::memory_order_release);
     };
     // Intent publication is durable in every mode, so its directory must be
@@ -374,34 +317,28 @@ std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
             intent_path.string());
     }
     std::error_code exists_ec;
-    const auto intent_status = std::filesystem::symlink_status(intent_path, exists_ec);
+    const auto status = std::filesystem::symlink_status(intent_path, exists_ec);
     if (exists_ec && exists_ec != std::errc::no_such_file_or_directory) {
         fence_chunk();
         throw std::runtime_error(
             "failed to inspect conditional intent " + intent_path.string() +
             ": " + exists_ec.message());
     }
-    if (std::filesystem::exists(intent_status)) {
-        ConditionalIntentState existing_state = ConditionalIntentState::kRollback;
-        std::uint64_t existing_boundary = 0;
+    if (std::filesystem::exists(status)) {
         try {
-            if (!std::filesystem::is_regular_file(intent_status)) {
+            if (!std::filesystem::is_regular_file(status))
                 throw std::runtime_error("conditional rollback intent is not a regular file: " + intent_path.string());
+            if (ReadConditionalIntent(intent_path).state == ConditionalIntentState::kRollback)
+                throw std::runtime_error(
+                    "unresolved rollback intent appeared while the store was live: " +
+                    intent_path.string());
+        } catch (const std::exception& error) {
+            fence_chunk();
+            try { PoisonDurability(error.what()); }
+            catch (const std::bad_alloc&) {
+                // The store is already fail-closed if saving the diagnostic fails.
             }
-            ReadConditionalIntent(intent_path, &existing_state, &existing_boundary);
-        } catch (const std::exception&) {
-            fence_chunk();
             throw;
-        }
-        (void)existing_boundary;
-        if (existing_state == ConditionalIntentState::kRollback) {
-            fence_chunk();
-            PoisonDurability(
-                "unresolved rollback intent appeared while the store was live: " +
-                intent_path.string());
-            throw std::runtime_error(
-                "unresolved rollback intent appeared while the store was live: " +
-                intent_path.string());
         }
         // A committed marker retained after a prior unlink failure is safe,
         // but it must be durably removed before publishing a new rollback

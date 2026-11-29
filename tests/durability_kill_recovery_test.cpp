@@ -22,8 +22,7 @@
 #include <unistd.h>
 #endif
 
-// Everything here serves the fork/SIGKILL scenario, which has no Windows
-// equivalent; main() returns early there.
+// Everything here serves the fork/SIGKILL scenario, which is skipped on Windows.
 #ifndef _WIN32
 namespace {
 
@@ -252,7 +251,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     (void)argc;
     (void)argv;
-    return 0;
+    return 77;
 #else
     if (argc == 5 && std::string(argv[1]) == "--child") {
         ChildLoop(argv[2], ParseModeArg(argv[3]), std::stoi(argv[4]));

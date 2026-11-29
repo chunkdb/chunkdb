@@ -207,7 +207,8 @@ bool FeedProducerRegistry::Completed(std::atomic<std::uint64_t>& clock, std::uin
     return true;
 }
 bool FeedProducerRegistry::WaitCompleted(std::atomic<std::uint64_t>& clock, std::uint64_t through,
-    std::chrono::steady_clock::time_point deadline, std::stop_token stopped) {
+    std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stopped,
+    const std::function<void()>& on_wait_for_tests) {
     // Counted before the first check: a producer that clears its bound after
     // that check then loads the count and wakes this wait (both SC).
     completion_waiters_.fetch_add(1U, std::memory_order_seq_cst);
@@ -216,7 +217,19 @@ bool FeedProducerRegistry::WaitCompleted(std::atomic<std::uint64_t>& clock, std:
         ~Leave() { waiters.fetch_sub(1U, std::memory_order_seq_cst); }
     } leave{completion_waiters_};
     std::unique_lock lock(completion_mutex_);
-    return completion_cv_.wait_until(lock, stopped, deadline, [&] { return Completed(clock, through); });
+    bool reported_wait = false;
+    const auto completed = [&] {
+        if (Completed(clock, through)) return true;
+        if (!reported_wait) {
+            reported_wait = true;
+            if (on_wait_for_tests) on_wait_for_tests();
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedTestHook::Point::kBeforeCompletionWait, through);
+        }
+        return false;
+    };
+    if (deadline) return completion_cv_.wait_until(lock, stopped, *deadline, completed);
+    return completion_cv_.wait(lock, stopped, completed);
 }
 void FeedProducerRegistry::NotifyCompletionWaiters() noexcept {
     if (completion_waiters_.load(std::memory_order_seq_cst) == 0U) return;

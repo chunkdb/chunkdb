@@ -22,7 +22,6 @@
 #endif
 
 #include "chunkdb/engine.hpp"
-#include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "change_feed.hpp"
 #include "chunk_store_internal.hpp"
@@ -417,8 +416,7 @@ void ConditionalWalRepairIsDefinite() {
     const auto intent = [&] {
         const auto lease = f.catalog->Require("t")->Acquire();
         const auto& store = lease->store();
-        const auto wal = ChunkWalPath(store.data_dir(), store.geometry(), store.geometry().BlockToChunk(0, 0));
-        return ConditionalIntentPathForWal(store.data_dir(), wal);
+        return ConditionalIntentPath(store.data_dir(), store.geometry(), store.geometry().BlockToChunk(0, 0));
     }();
     {
         constexpr const char* repair_failpoint = "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE";

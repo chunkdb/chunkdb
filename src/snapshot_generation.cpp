@@ -422,9 +422,9 @@ void CrashAtSnapshotFailpoint(const char* key) {
     }
 }
 
+template <typename Reader>
 [[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(
-    const std::filesystem::path& path,
-    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>* reader = nullptr) {
+    const std::filesystem::path& path, const Reader& reader) {
     std::error_code status_ec;
     const auto status = std::filesystem::symlink_status(path, status_ec);
     if (status_ec == std::errc::no_such_file_or_directory ||
@@ -444,7 +444,7 @@ void CrashAtSnapshotFailpoint(const char* key) {
     try {
         return {
             .present = true,
-            .bytes = reader == nullptr ? LoadFile(path) : (*reader)(path),
+            .bytes = reader(path),
         };
     } catch (const std::exception& load_error) {
         // An atomic replacement/removal between status and open is namespace
@@ -467,6 +467,10 @@ void CrashAtSnapshotFailpoint(const char* key) {
             "read-only snapshot cannot read artifact " + path.string() +
             ": " + load_error.what());
     }
+}
+
+[[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(const std::filesystem::path& path) {
+    return ReadArtifactForSnapshot(path, LoadFile);
 }
 
 // The table's pending transaction intents, in name order. They are rare
@@ -498,7 +502,7 @@ void CrashAtSnapshotFailpoint(const char* key) {
     std::sort(names.begin(), names.end());
     std::vector<ReadOnlyArtifactSnapshot> intents;
     for (const auto& name : names) {
-        auto intent = ReadArtifactForSnapshot(intent_dir / name, &read_intent);
+        auto intent = ReadArtifactForSnapshot(intent_dir / name, read_intent);
         if (intent.present) {
             intents.push_back(std::move(intent));
         }
@@ -518,11 +522,11 @@ void CrashAtSnapshotFailpoint(const char* key) {
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation) {
     ReadOnlyChunkDiskSnapshot snapshot;
-    snapshot.image = ReadArtifactForSnapshot(data_path, &image_reader);
+    snapshot.image = ReadArtifactForSnapshot(data_path, image_reader);
     observation(collection, ReadOnlySnapshotArtifact::kImage);
     snapshot.wal = ReadArtifactForSnapshot(wal_path);
     observation(collection, ReadOnlySnapshotArtifact::kWal);
-    snapshot.intent = ReadArtifactForSnapshot(intent_path);
+    snapshot.intent = ReadArtifactForSnapshot(intent_path, ReadConditionalIntentBytes);
     snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
     observation(collection, ReadOnlySnapshotArtifact::kIntent);
     return snapshot;
