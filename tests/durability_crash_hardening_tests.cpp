@@ -406,10 +406,14 @@ void TestCrashPointAfterRenameBeforeDirSync() {
     RemoveAllWithRetry(data_dir);
 }
 
-void TestReplaceBoundaryOldOrNewInvariantRepeated() {
-    const auto data_dir = TempDataDir("replace-old-or-new-repeated");
+void TestAcknowledgedWritesSurviveRepeatedCheckpointSyncFailures() {
+    const auto data_dir = TempDataDir("checkpoint-sync-failures-repeated");
     const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncCheckpoint);
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto coord = geometry.BlockToChunk(0, 0);
+    const auto image = chunkdb::ChunkDataPath(data_dir, geometry, coord);
     std::string expected = "00000000";
+    constexpr const char* failpoint = "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE";
 
     {
         chunkdb::ChunkStore seed(config);
@@ -418,22 +422,104 @@ void TestReplaceBoundaryOldOrNewInvariantRepeated() {
 
     for (int i = 0; i < 8; ++i) {
         const std::string next = (i % 2 == 0) ? "11110000" : "00001111";
+        const auto previous_image = ReadBytes(image);
         {
             chunkdb::ChunkStore store(config);
+            const auto wal = chunkdb::ChunkWalPath(store.data_dir(), geometry, coord);
             assert(store.GetBlockBits(0, 0) == expected);
-            ScopedEnv fp("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+            ScopedEnv fp(failpoint, "1");
             // Post-replace boundary failures are post-commit successes.
+            bool wal_synced = false;
+            chunkdb::SetFileSyncObserverForTests([&](const std::filesystem::path& path) {
+                if (path == wal) wal_synced = true;
+            });
             store.SetBlockBits(0, 0, next);
+            chunkdb::SetFileSyncObserverForTests({});
+            const char* remaining = std::getenv(failpoint);
+            assert(remaining == nullptr || remaining[0] == '\0');
+            assert(wal_synced);
+            assert(std::filesystem::file_size(wal) > chunkdb::ChunkWalHeaderBytes(geometry.dims()));
+        }
+        // Model loss of the image rename by restoring the prior durable image.
+        // Only the retained WAL can provide the newly acknowledged value.
+        {
+            std::ofstream out(image, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(previous_image.data()),
+                static_cast<std::streamsize>(previous_image.size()));
+            out.close();
+            assert(out.good());
         }
 
         {
             chunkdb::ChunkStore recovered(config);
-            const std::string persisted = recovered.GetBlockBits(0, 0);
-            assert(persisted == expected || persisted == next);
-            expected = persisted;
+            assert(recovered.GetBlockBits(0, 0) == next);
+            recovered.CheckpointForTests(coord.x, coord.y);
         }
+        expected = next;
     }
 
+    RemoveAllWithRetry(data_dir);
+}
+
+void TestConditionalRollbackSurvivesLossOfWalUnlink() {
+    const auto data_dir = TempDataDir("conditional-lost-wal-unlink");
+    const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncCheckpoint);
+    std::filesystem::path wal;
+    std::filesystem::path intent;
+    const auto saved_wal = data_dir / "rejected-wal.copy";
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "01010101");
+        const auto coord = store.geometry().BlockToChunk(0, 0);
+        wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), coord);
+        intent = chunkdb::ConditionalIntentPath(store.data_dir(), store.geometry(), coord);
+        assert(!std::filesystem::exists(wal));
+        auto next = store.ReadChunkState(coord);
+        const auto version = next.version;
+        next.payload[0] ^= 0xffU;
+        unsigned unlink_syncs = 0U;
+        chunkdb::SetFileSyncObserverForTests([&](const std::filesystem::path& path) {
+            if (path == wal) std::filesystem::copy_file(wal, saved_wal, std::filesystem::copy_options::overwrite_existing);
+        });
+        chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+            if (path == wal.parent_path() && std::filesystem::exists(saved_wal) && !std::filesystem::exists(wal)) {
+                ++unlink_syncs;
+                // Report a failed confirmation without a native sync error,
+                // so the conditional caller reaches the absent-WAL retry.
+                throw std::runtime_error("injected WAL unlink sync confirmation failure");
+            }
+        });
+        bool rejected = false;
+        {
+            ScopedEnv append("CHUNKDB_FAILPOINT_WAL_AFTER_FILE_SYNC_BEFORE_DIR_SYNC_ONCE", "1");
+            try { (void)store.WriteChunkState(coord, std::move(next), version); }
+            catch (const chunkdb::WriteOutcomeUnknownError&) { assert(false); }
+            catch (const std::runtime_error&) { rejected = true; }
+        }
+        chunkdb::SetDirectorySyncObserverForTests({});
+        chunkdb::SetFileSyncObserverForTests({});
+        assert(rejected && unlink_syncs == 2U && std::filesystem::exists(saved_wal));
+        assert(!std::filesystem::exists(wal) && std::filesystem::exists(intent));
+    }
+    // The WAL is absent at startup, but the unlink still needs a sync.
+    chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+        if (path == wal.parent_path()) throw std::runtime_error("injected startup WAL unlink sync failed");
+    });
+    bool startup_failed = false;
+    try { chunkdb::ChunkStore recovered(config); }
+    catch (const std::runtime_error& error) {
+        startup_failed = std::string_view(error.what()).find("startup WAL unlink sync failed") != std::string_view::npos;
+    }
+    chunkdb::SetDirectorySyncObserverForTests({});
+    assert(startup_failed && std::filesystem::exists(intent));
+
+    // Model power loss restoring the rejected WAL entry before the next start.
+    assert(std::filesystem::copy_file(saved_wal, wal));
+    {
+        chunkdb::ChunkStore recovered(config);
+        assert(recovered.GetBlockBits(0, 0) == "01010101");
+        assert(!std::filesystem::exists(wal) && !std::filesystem::exists(intent));
+    }
     RemoveAllWithRetry(data_dir);
 }
 
@@ -464,18 +550,18 @@ void TestWalFirstCreateAfterFileSyncBeforeDirSync() {
         ScopedEnv fp("CHUNKDB_FAILPOINT_WAL_AFTER_FILE_SYNC_BEFORE_DIR_SYNC_ONCE", "1");
         try {
             store.SetBlockBits(0, 0, "10101010");
-        } catch (const std::exception&) {
-            threw = true;
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()).find(
+                "injected WAL sync failure after file sync before directory sync") != std::string_view::npos;
         }
+        assert(store.GetBlockBits(0, 0) == "01010101");
+        assert(!std::filesystem::exists(wal_path));
     }
     assert(threw);
 
     {
         chunkdb::ChunkStore recovered(config);
-        const std::string bits = recovered.GetBlockBits(0, 0);
-        // On first WAL create boundary fault (file sync complete, dir sync missing),
-        // persisted state after restart must remain old-or-new only.
-        assert(bits == "01010101" || bits == "10101010");
+        assert(recovered.GetBlockBits(0, 0) == "01010101");
     }
 
     RemoveAllWithRetry(data_dir);
@@ -1339,7 +1425,8 @@ int main(int argc, char** argv) {
     }
     TestCrashPointAfterTempFlushBeforeRename();
     TestCrashPointAfterRenameBeforeDirSync();
-    TestReplaceBoundaryOldOrNewInvariantRepeated();
+    TestAcknowledgedWritesSurviveRepeatedCheckpointSyncFailures();
+    TestConditionalRollbackSurvivesLossOfWalUnlink();
     TestCheckpointFirstCreateAfterDirectoryCreateBeforeParentSync();
     TestCheckpointAfterFailedDirectoryPreparationSyncsParent();
     TestWalFirstCreateAfterFileSyncBeforeDirSync();

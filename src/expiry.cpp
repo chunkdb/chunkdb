@@ -10,6 +10,7 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 
 // Expiry by a table's expire_column (docs/reference/TABLES.md#expiry). The
 // catalog runs the passes on the shared maintenance pool; each deletion is
@@ -91,20 +92,22 @@ std::size_t ChunkStore::ExpireChunkBlocks(const ChunkCoord& coord, const ChunkLa
 #ifdef CHUNKDB_FAILPOINTS
     if (auto* hook = expiry_decide_hook_for_tests.load(std::memory_order_acquire)) hook();
 #endif
-    const auto chunk = GetOrLoadRegularChunk(coord);
-    auto lock = LockStatementChunk(chunk->mutex);
-    AwaitChunkBacklogLocked(lock, *chunk);
-    // Decided again under the lock: a write since the read may have moved
-    // the time or deleted the block.
-    const auto expired = ExpiredBlocks(column, chunk->payload, chunk->presence_bitmap, blocks, now_ms);
-    if (expired.empty()) return 0U;
-    auto presence = chunk->presence_bitmap;
-    for (const auto block : expired) SetBlockPresent(&presence, block, false);
-    auto payload = chunk->payload;
-    CanonicalizeAbsentBlocks(geometry_, presence, &payload);
-    auto var_update = VarUpdateForState(chunk->vars, presence);
-    (void)ApplyChunkStateLocked(coord, chunk, std::move(payload), std::move(presence), std::move(var_update));
-    return expired.size();
+    return WithSecondaryIndexMutation([&]<bool Indexed>() -> std::size_t {
+        const auto chunk = GetOrLoadRegularChunk(coord);
+        auto lock = LockStatementChunk(chunk->mutex);
+        AwaitChunkBacklogLocked(lock, *chunk);
+        // Decided again under the lock: a write since the read may have moved
+        // the time or deleted the block.
+        const auto expired = ExpiredBlocks(column, chunk->payload, chunk->presence_bitmap, blocks, now_ms);
+        if (expired.empty()) return 0U;
+        auto presence = chunk->presence_bitmap;
+        for (const auto block : expired) SetBlockPresent(&presence, block, false);
+        auto payload = chunk->payload;
+        CanonicalizeAbsentBlocks(geometry_, presence, &payload);
+        auto var_update = VarUpdateForState(chunk->vars, presence);
+        (void)ApplyChunkStateLocked<Indexed>(coord, chunk, std::move(payload), std::move(presence), std::move(var_update));
+        return expired.size();
+    });
 }
 
 }  // namespace chunkdb

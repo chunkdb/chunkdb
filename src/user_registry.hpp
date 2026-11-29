@@ -211,6 +211,7 @@ class ReadRightCheck {
     [[nodiscard]] bool catalog() const noexcept { return catalog_; }
     void RequireReplication() noexcept { replication_ = true; }
     [[nodiscard]] bool replication() const noexcept { return replication_; }
+    [[nodiscard]] std::string_view missing_catalog_right() const noexcept { return missing_catalog_right_; }
 
   private:
     State Recheck(std::uint64_t generation);
@@ -219,6 +220,7 @@ class ReadRightCheck {
     const std::string table_;
     const std::uint64_t incarnation_;
     std::uint64_t generation_;
+    std::string_view missing_catalog_right_{};
     State state_ = State::kHeld;
     bool every_table_admin_ = false;
     bool catalog_ = false;

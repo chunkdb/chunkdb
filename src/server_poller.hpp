@@ -36,7 +36,8 @@ class WakeChannel {
     WakeChannel& operator=(const WakeChannel&) = delete;
 
     void Wake() noexcept;
-    void DrainWake();
+    // Returns whether publishers signaled work since the previous drain.
+    bool DrainWake();
     [[nodiscard]] SocketHandle socket() const noexcept { return wake_.read; }
     // After a wait: whether it reported the channel.
     void Reported(bool readable) noexcept { wake_readable_ = wake_readable_ || readable; }
@@ -63,7 +64,7 @@ class SocketPoller {
     SocketPoller& operator=(const SocketPoller&) = delete;
 
     void Wake() noexcept { wake_.Wake(); }
-    void DrainWake() { wake_.DrainWake(); }
+    void DrainWake() { (void)wake_.DrainWake(); }
     // Negative one waits indefinitely; zero only inspects current readiness.
     // An interrupted wait returns to the owner to recompute absolute timers.
     // ready belongs to this invocation only, including on timeout/interruption.
@@ -91,12 +92,14 @@ class ReadinessPoller {
         short events = 0;
     };
     ReadinessPoller();
+    explicit ReadinessPoller(std::size_t max_sockets);
     ~ReadinessPoller();
     ReadinessPoller(const ReadinessPoller&) = delete;
     ReadinessPoller& operator=(const ReadinessPoller&) = delete;
 
     void Wake() noexcept { wake_.Wake(); }
-    void DrainWake() { wake_.DrainWake(); }
+    // True if work was published since the last drain.
+    bool DrainWake() { return wake_.DrainWake(); }
     // Waits for `events` (POLLIN, POLLOUT) on `socket`, reported as `token`;
     // zero events waits for nothing on it until a later Set.
     void Set(std::uint64_t token, SocketHandle socket, short events);
@@ -117,6 +120,7 @@ class ReadinessPoller {
         short events = 0;
     };
     void Apply(std::uint64_t token, Registration& current, short events);
+    const std::size_t max_sockets_;
     WakeChannel wake_;
     std::unordered_map<std::uint64_t, Registration> registered_;
 #if defined(CHUNKDB_POLLER_EPOLL) || defined(CHUNKDB_POLLER_KQUEUE)

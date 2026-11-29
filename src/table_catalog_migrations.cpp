@@ -271,7 +271,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 try { table->EndExclusive(std::move(store), previous); }
                 catch (const std::exception& error) {
                     migration_health_->failed.store(true, std::memory_order_release);
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     throw MigrationRecoveryRequiredError("cannot resume table '" + request.table + "' after migration retry: " + error.what());
                 }
             }
@@ -383,6 +383,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     manifest->schema = AddPendingCheck(manifest->schema);
                 } else request.alter(*manifest);
                 AlignManifestSchemaDomains(&*manifest, previous_schema, previous_chunk_schema);
+                RequireCompatibleIndexColumns(manifest->indexes, previous_schema, manifest->schema);
                 RequireCompatibleColumnAdditions(previous_schema, manifest->schema, *store);
                 for (const auto& column : manifest->chunk_schema->columns) {
                     if (!column.required || column.has_default ||
@@ -501,19 +502,14 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             tables_.emplace(request.table, std::move(created));
         } else if (table && table_admitted) {
             if (request.kind == MigrationRequest::Kind::kDrop) {
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kDropped);
                 RemoveDroppedTree(DroppedDir() / journal.operation_name);
             }
             else {
                 auto reopened = OpenStore(request.table, table->dir_, table->geometry().config(), 0U, next_options);
                 if (unsynced) reopened->AdoptUnsynced(*unsynced);
                 if (request.kind == MigrationRequest::Kind::kDropSlot) {
-                    const auto at = table->slot_claims_.find(request.slot);
-                    if (at != table->slot_claims_.end()) {
-                        for (const auto& held : at->second)
-                            if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
-                        table->slot_claims_.erase(at);
-                    }
+                    table->InvalidateFeedSlotClaims(request.slot);
                     table->slot_ack_state_->Erase(request.slot);
                 }
                 table->EndExclusive(std::move(reopened), next_options);
@@ -526,11 +522,11 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
         if (decided) {
             migration_health_->failed.store(true, std::memory_order_release);
             store.reset();
-            if (table && table_admitted && !serving_finished) RetireTable(*table, previous);
+            if (table && table_admitted && !serving_finished) RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
         } else {
             if (table && store && migration_health_->failed.load(std::memory_order_acquire)) {
                 store.reset();
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
             }
             if (table && store) {
                 try {
@@ -541,7 +537,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
                     store.reset();
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     std::string reason;
                     try { std::rethrow_exception(failure); }
                     catch (const std::exception& original) { reason = original.what(); }
@@ -731,6 +727,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 break;
             }
         }
+        RequireCompatibleIndexColumns(manifest.indexes, previous_schema, manifest.schema);
         if (const auto reason = UnsupportedSchemaReason(manifest.schema); !reason.empty()) throw std::invalid_argument(reason);
         manifest.geometry.block_bits = FixedBitsPerBlock(manifest.schema);
         (void)Geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
@@ -884,7 +881,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             try { table->EndExclusive(std::move(store), previous); }
             catch (const std::exception& error) {
                 migration_health_->failed.store(true, std::memory_order_release);
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                 throw MigrationRecoveryRequiredError("cannot resume table '" + request.table + "' after migration retry: " + error.what());
             }
             drop_recorded_narrowing();
@@ -1101,12 +1098,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             auto reopened = OpenStore(request.table, table->dir_, table->geometry().config(), 0U, next_options);
             if (unsynced) reopened->AdoptUnsynced(*unsynced);
             for (const auto& slot : dropped_slots) {
-                const auto at = table->slot_claims_.find(slot);
-                if (at != table->slot_claims_.end()) {
-                    for (const auto& held : at->second)
-                        if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
-                    table->slot_claims_.erase(at);
-                }
+                table->InvalidateFeedSlotClaims(slot);
                 table->slot_ack_state_->Erase(slot);
             }
             table->EndExclusive(std::move(reopened), next_options);
@@ -1120,11 +1112,11 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             migration_health_->failed.store(true, std::memory_order_release);
             forget_staging();
             store.reset();
-            if (table && table_admitted && !serving_finished) RetireTable(*table, previous);
+            if (table && table_admitted && !serving_finished) RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
         } else {
             if (table && store && migration_health_->failed.load(std::memory_order_acquire)) {
                 store.reset();
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
             }
             if (table && store) {
                 try {
@@ -1135,7 +1127,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
                     store.reset();
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     std::string reason;
                     try { std::rethrow_exception(failure); }
                     catch (const std::exception& original) { reason = original.what(); }

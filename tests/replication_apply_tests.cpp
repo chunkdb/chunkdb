@@ -29,6 +29,7 @@
 #include "replication_push.hpp"
 #include "store_manifest.hpp"
 #include "table_expiry.hpp"
+#include "table_indexes.hpp"
 #include "test_utils.hpp"
 #include "wal_replay.hpp"
 
@@ -358,6 +359,8 @@ void TestDuplicateEpochRefusesStartup() {
 
 void TestApplyForms() {
     Pair pair;
+    assert(pair.follower.Run("ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    assert(pair.follower.Run("CREATE INDEX by_n ON f (n)") == "+OK\r\n");
     assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1, s = 'a'").front() == ':');
     assert(pair.ApplyForms({{0, 0}}) == "+applied\r\n");
     pair.ExpectSameChunk(0, 0);
@@ -387,6 +390,35 @@ void TestApplyForms() {
         {FormChunk(1, 0, FormVersion(empty), std::nullopt)})) == "+applied\r\n");
     pair.ExpectSameChunk(1, 0);
     pair.ExpectSameRevision();
+    auto lease = pair.follower.catalog->Require("f")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    store.CheckpointForTests(0, 0);
+    const auto root = pair.follower.dir.path() / "tables" / "f";
+    const auto manifest = ReadStoreManifest(root);
+    assert(manifest && manifest->indexes.size() == 1U);
+    const auto& definition = manifest->indexes.front();
+    SecondaryIndex layers(TableIndexDirectory(root, manifest->store_id, definition.id), store.geometry().layout(), 0U,
+        TableIndexIdentity(*manifest, definition), true);
+    const IndexChunkSource source{
+        .for_each = [&](const auto& visit) {
+            visit({0, 0}, store.ReadChunkState({0, 0}).version, true);
+            visit({1, 0}, store.ReadChunkState({1, 0}).version, false);
+        },
+        .read = [&](const auto& coord) { return store.ReadChunkState(coord); },
+        .retain_empty_revisions = true,
+    };
+    const auto report = layers.Open(source);
+    assert(report.rebuilt.empty() && report.recomputed == 0U);
+    assert(layers.Verify(source).empty());
+    std::vector<std::uint8_t> keys;
+    layers.ForEach([&](const IndexEntry& entry) {
+        assert(entry.key.size() == 1U);
+        keys.push_back(entry.key.front());
+        return true;
+    });
+    assert((keys == std::vector<std::uint8_t>{1U, 2U}));
+
 }
 
 void TestApplyTxnTables() {
@@ -811,19 +843,41 @@ void TestApplyRollbackCanRetry() {
     ExpectWholeOrNothing(pair, push, false);
 }
 
-// A commit record that cannot be made durable answers OUTCOME_UNKNOWN; after
-// a restart the push is skipped, since the commit stands.
+// Refuse a resend until recovery resolves the uncertain commit record.
 void TestOutcomeUnknownResend() {
     Pair pair;
     const auto push = TwoChunkCommit(pair);
     {
         ScopedEnv rename("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        ScopedEnv sync("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE", "1");
-        ExpectError(pair.follower.Apply(push), "OUTCOME_UNKNOWN ");
+        ExpectError(pair.follower.Apply(push), "OUTCOME_UNKNOWN stage=transaction_commit_sync ");
     }
+    assert(pair.follower.catalog->Fence("f").has_value());
+    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
+    ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision)), "INTERNAL ");
     pair.follower.Restart();
     ExpectWholeOrNothing(pair, push, true);
     ExpectReplayedCommit(pair, push, true);
+}
+
+void TestApplyResendOnSnapshotFence() {
+    Pair pair;
+    const auto push = TwoChunkCommit(pair);
+    const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
+    {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_SNAPSHOT_GENERATION_END_FAIL_ONCE", "1");
+        assert(pair.follower.Apply(push) == "+applied\r\n");
+    }
+    const auto fence = pair.follower.catalog->Fence("f");
+    assert(fence && fence->reason.find("snapshot") != std::string::npos);
+    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision + 1U)), "INTERNAL ");
+    {
+        const auto lease = pair.follower.catalog->Require("f")->Acquire();
+        assert(lease && lease->store().CompletedRevision() == revision);
+    }
+    pair.follower.Restart();
+    ExpectWholeOrNothing(pair, push, true);
 }
 
 constexpr int kCrashExit = 86;
@@ -993,6 +1047,7 @@ int main(int argc, char** argv) {
     TestApplyRollbackCanRetry();
     TestAppliedAuthorSurvivesReopen();
     TestOutcomeUnknownResend();
+    TestApplyResendOnSnapshotFence();
     TestRestoreFollowerWritable();
     TestFollowerAfterNameMoves();
     return 0;

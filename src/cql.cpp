@@ -1,4 +1,5 @@
 #include "cql.hpp"
+#include "chunkdb/chunk_store.hpp"
 #include "cql_lexer.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "expr.hpp"
@@ -790,6 +791,65 @@ class Parser {
         return 2;
     }
 
+    template <typename Read>
+    void BlockReadOptions(Read& get) {
+        bool columns = false;
+        while (true) {
+            const auto option = Peek().column;
+            if (IsKeyword(Peek(), "columns")) {
+                if (columns) Fail(option, "COLUMNS is given twice");
+                columns = true;
+                get.columns = Columns();
+            } else if (Accept("with")) {
+                const auto column = Peek().column;
+                if (Accept("version")) {
+                    if (get.with_version) Fail(column, "WITH VERSION is given twice");
+                    get.with_version = true;
+                } else if (Accept("schema")) {
+                    if (get.with_schema) Fail(column, "WITH SCHEMA is given twice");
+                    get.with_schema = true;
+                } else Fail(column, "expected VERSION or SCHEMA");
+            } else break;
+        }
+    }
+
+    [[nodiscard]] GetBlockPoints BlockPoints() {
+        GetBlockPoints get;
+        do {
+            const auto column = Peek().column;
+            if (get.points.size() == kMaxBlockBatchPoints)
+                Fail(column, "GET BLOCKS takes at most " + std::to_string(kMaxBlockBatchPoints) + " points");
+            ExpectToken(TokenKind::kOpen, "(");
+            ChunkCoord point;
+            const auto dims = Point(point.x, point.y, point.z);
+            if (get.points.empty()) get.dims = dims;
+            else if (dims != get.dims) Fail(column, "BLOCKS points have different dimensions");
+            ExpectToken(TokenKind::kClose, ")");
+            get.points.push_back(point);
+        } while (AcceptToken(TokenKind::kComma));
+        Expect("from");
+        get.table = Name("a table name");
+        BlockReadOptions(get);
+        return get;
+    }
+
+    void ChunkBlockEdits(SetChunk& set) {
+        do {
+            const auto column = Peek().column;
+            if (set.blocks.size() == kMaxChunkBatchOps)
+                Fail(column, "SET CHUNK BLOCKS takes at most " + std::to_string(kMaxChunkBatchOps) + " edits");
+            ExpectToken(TokenKind::kOpen, "(");
+            const bool remove = Accept("delete");
+            if (!remove) Expect("set");
+            ChunkBlockEdit edit;
+            if (Point(edit.point.x, edit.point.y, edit.point.z) != set.dims)
+                Fail(column, "block edits must have the chunk's dimensions");
+            if (!remove) edit.values = Assignments();
+            ExpectToken(TokenKind::kClose, ")");
+            set.blocks.push_back(std::move(edit));
+        } while (AcceptToken(TokenKind::kComma));
+    }
+
     // After WHERE: the condition (expr.hpp), up to the first token that
     // cannot continue it. Its parameters join the statement's.
     [[nodiscard]] std::shared_ptr<const expr::Expression> Where() {
@@ -1169,24 +1229,7 @@ class Parser {
                 get.dims = Point(get.x, get.y, get.z);
                 Expect("from");
                 get.table = Name("a table name");
-                bool columns = false;
-                while (true) {
-                    const auto option = Peek().column;
-                    if (IsKeyword(Peek(), "columns")) {
-                        if (columns) Fail(option, "COLUMNS is given twice");
-                        columns = true;
-                        get.columns = Columns();
-                    } else if (Accept("with")) {
-                        const auto column = Peek().column;
-                        if (Accept("version")) {
-                            if (get.with_version) Fail(column, "WITH VERSION is given twice");
-                            get.with_version = true;
-                        } else if (Accept("schema")) {
-                            if (get.with_schema) Fail(column, "WITH SCHEMA is given twice");
-                            get.with_schema = true;
-                        } else Fail(column, "expected VERSION or SCHEMA");
-                    } else break;
-                }
+                BlockReadOptions(get);
                 return get;
             }
             if (Accept("chunk")) {
@@ -1199,6 +1242,7 @@ class Parser {
             }
             const bool area = Accept("area");
             if (area || Accept("blocks")) {
+                if (!area && Peek().kind == TokenKind::kOpen) return BlockPoints();
                 GetArea get;
                 SelectionBody(get, !area);
                 Expect("from");
@@ -1269,6 +1313,8 @@ class Parser {
                 set.table = Name("a table name");
                 if (Accept("meta")) {
                     set.metadata = Assignments();
+                } else if (Accept("blocks")) {
+                    ChunkBlockEdits(set);
                 } else {
                     set.columns = Columns();
                     const std::size_t column = Peek().column;
@@ -1343,6 +1389,17 @@ class Parser {
                         create.requires_channel_binding = true;
                     } else break;
                 }
+                return create;
+            }
+            if (Accept("index")) {
+                CreateIndex create;
+                create.if_not_exists = IfNotExists();
+                create.name = Name("an index name");
+                Expect("on");
+                create.table = Name("a table name");
+                ExpectToken(TokenKind::kOpen, "(");
+                create.column = Name("a block column name");
+                ExpectToken(TokenKind::kClose, ")");
                 return create;
             }
             Expect("table");
@@ -1531,6 +1588,14 @@ class Parser {
                 const bool conditional = IfExists();
                 return DropUser{.user = Name("a user name"), .if_exists = conditional};
             }
+            if (Accept("index")) {
+                DropIndex drop;
+                drop.if_exists = IfExists();
+                drop.name = Name("an index name");
+                Expect("on");
+                drop.table = Name("a table name");
+                return drop;
+            }
             Expect("table");
             const bool conditional = IfExists();
             return DropTable{.table = Name("a table name"), .if_exists = conditional};
@@ -1655,7 +1720,16 @@ class Parser {
             return Rollback{};
         }
         if (Accept("unwatch")) return Unwatch{};
-        if (Accept("ack")) return Ack{.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max())};
+        if (Accept("ack")) {
+            Ack ack{.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max())};
+            if (Accept("generation")) {
+                const auto& token = Peek();
+                if (token.kind != TokenKind::kText || token.text.empty())
+                    Fail(token.column, "expected a nonempty quoted ACK generation");
+                ack.generation = Take().text;
+            }
+            return ack;
+        }
         if (Accept("watch")) {
             Watch watch;
             // CATALOG is a keyword here: a table named catalog cannot be watched.
@@ -1683,6 +1757,9 @@ class Parser {
                 } else if (Accept("takeover")) {
                     if (watch.takeover) Fail(column, "TAKEOVER is given twice");
                     watch.takeover = true;
+                } else if (Accept("member")) {
+                    if (watch.member) Fail(column, "MEMBER is given twice");
+                    watch.member = SlotName();
                 } else if (Accept("partition")) {
                     if (!watch.partitions.empty()) Fail(column, "PARTITION is given twice");
                     do {
@@ -1703,11 +1780,16 @@ class Parser {
                 } else break;
             }
             if (watch.replication && (watch.slot || !watch.areas.empty() || watch.columns || watch.no_before ||
-                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty() || !watch.channels.empty()))
+                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty() ||
+                    !watch.channels.empty() || watch.member))
                 Fail(1, "WATCH REPLICATION takes only AFTER");
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
             if (watch.takeover && !watch.slot) Fail(1, "TAKEOVER requires SLOT");
             if (!watch.partitions.empty() && !watch.slot) Fail(1, "PARTITION requires SLOT");
+            if (watch.member && (!watch.slot || !watch.ack_timeout_ms))
+                Fail(1, "MEMBER requires SLOT and ACK TIMEOUT");
+            if (watch.member && (watch.takeover || watch.after || !watch.partitions.empty()))
+                Fail(1, "MEMBER cannot be combined with TAKEOVER, AFTER or PARTITION");
             return watch;
         }
         if (Accept("scan")) {

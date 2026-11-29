@@ -19,7 +19,7 @@ Schema, progress and resync pushes go to every watch of the slot.
 
 ## Watches
 
-`WATCH t SLOT 's' PARTITION p[, p ...]` holds those partitions; a watch without PARTITION holds every partition (with box 2, the slot's group share below, which is every partition while it is the only member).
+`WATCH t SLOT 's' PARTITION p[, p ...]` holds those partitions. A manual watch without PARTITION holds every partition. WATCH SLOT MEMBER requests an assignment from the group.
 A watch whose partitions overlap another watch's gets SLOT_BUSY; TAKEOVER replaces the one watch holding them, after publishing its accepted ACK, and refuses when they are held by several watches.
 The watch starts at the lowest position of its partitions; for each partition it skips the changes at or below that partition's position.
 `ACK r` raises every partition of the watch to at least r: the watch was sent every change of its partitions through r.
@@ -28,13 +28,16 @@ A restore or SWAP TABLES marks every partition to resync; a watch starts with re
 
 ## Groups
 
-This section is #156 box 2 and is not built yet: until then a watch without PARTITION holds every partition, and a second one gets SLOT_BUSY.
-The partitions that no PARTITION watch holds are the group's; watches without PARTITION on the slot are its members.
-A member that joins takes partitions from the members holding the most, and the partitions of a member that leaves go to the members holding the fewest, so each member holds `floor(n/m)` or `ceil(n/m)` of the group's partitions and as few as possible move.
-A member whose partitions change writes its accepted ACKs, receives `[rebalance, epoch, revision]`, and its connection returns to statements; its next WATCH replies with its new `partitions`.
-A joining WATCH waits until the members that give it partitions have written their ACKs and ended, as a TAKEOVER waits.
-A member leaves when its watch ends: UNWATCH, a closed connection (TCP keepalive finds a dead peer), or its `ACK TIMEOUT`, which ends a member that holds changes it does not acknowledge in time.
-The group's assignment lives in memory: after a restart the members join again.
+`WATCH t SLOT 's' MEMBER 'worker' ACK TIMEOUT ms` opts into a group. Manual watches and groups use a slot at different times, so an existing manual watch retains its statement, reply and ownership semantics.
+
+For `n` available partitions and `m` members, each member gets `floor(n/m)` partitions, with `n % m` members getting one extra. Give extras to members with the largest previous shares, breaking ties by member name. Keep each member's lowest-numbered partitions up to its quota, then fill deficits in member-name order from the free partitions in number order. Disconnect reservations pin their partitions outside this calculation.
+With a fixed quota each member can keep at most the smaller of its current share and its quota. An extra place increases that bound by one exactly when the old share exceeds the base quota. The algorithm grants those places first and keeps that many partitions, which minimizes the number of partitions that change owners from the preceding assignment.
+
+Assignments and position floors are immutable for a WATCH generation. A membership change fences ACKs for each affected generation before a worker flushes its accepted positions. The old transport discards unsent frames and sends `[rebalance, epoch, revision]` before returning to statements, or closes if output is partial, pinned or blocked. A new watch cannot claim its assignment until the old transport has retired. Bytes already sent may arrive late, but their ACK cannot move a new generation's position.
+Prepare the join's assignment before entering its statement decision, then publish it under the group lock. The same lock serializes the choice between clean UNWATCH and a rebalance fence and supplies a single snapshot of ready holders to SHOW SLOTS.
+The affected member uses the same name and timeout to rejoin, getting new `generation` and `partitions` fields. The generation token includes the table writer's incarnation. Each stream sends changes in revision order per partition, replaying the suffix above that partition's saved position.
+
+UNWATCH leaves after the final ACK flush and transport retirement. An ACK timeout removes a member once the transport closes. An unexpected disconnect, including stalled queued output, preserves the share until ACK TIMEOUT has elapsed from detection unless rebalance or ACK expiry had already fenced the watch. A member that has stopped for rebalance has one timeout interval to rejoin. All these deadlines use the server's steady clock, and groups are rebuilt after restart from the existing saved positions.
 
 ## Format
 

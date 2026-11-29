@@ -1,0 +1,1 @@
+- Exercise DROP TABLE recovery in the catalog revision crash test through a symlinked path on POSIX, with an interruption between the two directory syncs (#130)
