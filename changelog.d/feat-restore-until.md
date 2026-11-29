@@ -1,0 +1,5 @@
+- Restore one table from a directory backup and its WAL archive through an inclusive revision with `chunkdb_restore --until-revision`. (#149)
+- Restore existing format-3 archives by exact seal. Revision restore verifies published seal coverage and replay bases from a format-4 or newer backup anchor. (#149)
+- Restore a catalog or one table through an inclusive WAL commit-time cut with `chunkdb_restore --until-time`. Enable `wal_archive_time`, restart the archive writer and take a fresh directory backup after a format-5 seal. (#149)
+- Resume publishing an installed revision or time restore with the original request even after archive retention prunes its seals. (#149)
+- Harden restore retries and offline admin admission, prevent older archive writers from resuming covered chains, and verify required schemas and pinned replay images. (#149)

@@ -69,7 +69,8 @@ struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
         kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
-        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply };
+        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck,
+        kBeforePromotionReply };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -77,7 +78,14 @@ struct CommandEngineTestHook {
 // A statement the logged-in user has no right to run: PERMISSION_DENIED.
 class PermissionDeniedError : public std::runtime_error {
   public:
-    using std::runtime_error::runtime_error;
+    explicit PermissionDeniedError(std::string_view right, std::string_view table = {});
+    PermissionDeniedError(std::string_view right, std::string_view table, const std::string& message);
+    [[nodiscard]] const std::string& right() const noexcept { return right_; }
+    [[nodiscard]] const std::string& table() const noexcept { return table_; }
+
+  private:
+    std::string right_;
+    std::string table_;
 };
 
 // The user a connection logged in as was dropped, perhaps created again:
@@ -416,7 +424,7 @@ class CommandEngine {
     // The error that ends a catalog watch whose user lost MONITOR and ADMIN on
     // `*`, or MANAGES USERS when the watch shows users: PERMISSION_DENIED, or
     // AUTH_REQUIRED once the user was dropped.
-    [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped);
+    [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped, std::string_view missing_right);
     // WATCH AREA changes the areas of an ordinary watch without SLOT.
     // The reply is `{epoch, revision}`, the last position read with the old areas.
     [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);
@@ -621,11 +629,12 @@ class CommandEngine {
     // TxnLease inside a transaction, which COMMIT checks; otherwise
     // AcquireNamedTable for a data write, refused with DISK_FULL while
     // TableCatalog::RequireDiskRoom refuses the table.
-    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
+    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table, std::string_view verb);
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
     // Adds chunks to the transaction's read set, or throws past its limit
-    // leaving it as it was.
-    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, std::span<const ChunkCoord> coords);
+    // leaving it as it was. Point batches arbitrate cancellation just before publication.
+    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
+        std::span<const ChunkCoord> coords, bool decide = false);
     [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store);
     [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         TxnOverlayCharge& charge);
@@ -639,6 +648,9 @@ class CommandEngine {
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,
         const ChunkCoord& coord, std::size_t after);
+    void ReserveTxnGrowth(const SessionTxnTable& table, std::size_t growth);
+    void StageTxnChunkBatch(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, const ChunkCoord& coord,
+        const std::function<void(ChunkState&)>& edit, std::optional<FeedMessage> message);
     // Applies `change` to the transaction's private copy of the chunk, made
     // from the snapshot when it has none. The copy is unchanged when
     // `change` or a limit throws.

@@ -110,6 +110,10 @@ inline constexpr std::size_t kMaxWriteTagBytes = 256U;
 // Whether `channel` is a valid channel name.
 [[nodiscard]] bool IsValidFeedChannel(std::string_view channel) noexcept;
 
+enum class FeedEndCause : std::uint8_t {
+    kStopped, kDropped, kFenced, kRecovered, kSwapped, kRenamed, kMigrationRecovery, kPromoted
+};
+
 struct FeedEntry {
     enum class Kind : std::uint8_t { kChange, kChunks, kSchema, kResync, kProgress, kEnd, kReplication, kCollect, kCompact };
     Kind kind = Kind::kChange;

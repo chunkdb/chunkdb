@@ -599,7 +599,9 @@ void ToggleUnderLoad() {
         auto first = Next(*subscription);
         assert(first->kind == FeedEntry::Kind::kChange && first->position.revision > start.revision);
         table->StopFeed();
-        assert(Next(*subscription)->kind == FeedEntry::Kind::kEnd);
+        const auto ended = Next(*subscription);
+        assert(ended->kind == FeedEntry::Kind::kEnd && ended->protocol_frame &&
+            *ended->protocol_frame == "-ERR INTERNAL reason=watch_feed_failed watched feed was stopped; watch it again\r\n");
     }
     stop.store(true);
     for (auto& thread : writers) thread.join();

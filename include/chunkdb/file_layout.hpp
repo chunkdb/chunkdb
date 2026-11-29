@@ -21,6 +21,9 @@ namespace chunkdb {
 // Canonical coordinate names only; failure never changes the output coordinate.
 [[nodiscard]] bool ParseChunkFileStem(std::string_view name, std::uint8_t dims, ChunkCoord* out);
 [[nodiscard]] bool ParseLargeChunkName(std::string_view name, std::uint8_t dims, LargeChunkCoord* out);
+// Entries that must pass large-chunk path admission. Foreign regular notes
+// are ignored, while directories, links and numeric-looking names are checked.
+[[nodiscard]] bool IsLargeChunkStorageEntry(std::string_view name, bool regular_file) noexcept;
 // No filesystem access: require exact relative placement, dimension and suffix.
 [[nodiscard]] bool ParseChunkFilePath(
     const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* out);

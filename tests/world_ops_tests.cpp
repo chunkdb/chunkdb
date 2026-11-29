@@ -1357,6 +1357,15 @@ void TestMetricsTableStates() {
 void TestMetricNamesFixed() {
     std::vector<chunkdb::TableRuntimeStats> tables(1);
     tables[0].table = "t";
+    tables[0].present_blocks = 0U;
+    tables[0].image_bytes = 0U;
+    tables[0].wal_bytes = 0U;
+    tables[0].archive_bytes = 0U;
+    tables[0].index_bytes = 0U;
+    tables[0].wal_archive_bytes = 0U;
+    tables[0].cache_bytes = 0U;
+    tables[0].feed_bytes = 0U;
+    tables[0].open_transactions = 0U;
     const std::vector<chunkdb::MetricsRegistry::TableState> states = {
         {.table = "t", .fenced = false, .slot_frontier_frozen = false}};
     // The expiry metrics appear for a table with an expire_column.
@@ -1426,6 +1435,15 @@ void TestMetricNamesFixed() {
         {"chunkdb_empty_chunk_gcs_total", {"counter", {"table"}}},
         {"chunkdb_unique_loaded_chunks_total", {"counter", {"table"}}},
         {"chunkdb_txn_history_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_present_blocks", {"gauge", {"table"}}},
+        {"chunkdb_table_image_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_index_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_cache_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_feed_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_open_transactions", {"gauge", {"table"}}},
         {"chunkdb_txn_history_copies_total", {"counter", {"table"}}},
         {"chunkdb_txn_history_copied_bytes_total", {"counter", {"table"}}},
         {"chunkdb_table_fenced", {"gauge", {"table"}}},
@@ -1528,7 +1546,7 @@ void TestEngineAreaReadsMatchChunkGet() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     // Full, sparse and dense chunks; (1, 1) stays absent and is omitted.
     (void)VersionOf(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'10101'\n"));
@@ -1584,7 +1602,7 @@ void TestEngineChunkPutIfRequiresZeroPadding() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     assert(engine.Execute(session, "GET CHUNK 0 0 FROM default\n") == "_\r\n");
     // NULL has no CAS token. Populate one block to read the initial version.
@@ -1669,7 +1687,7 @@ void TestEngineAreaStaysWithinResponseCap() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
     const auto reply = engine.Execute(session, "GET AREA 0 0 TO 15 14 FROM default\n");
     assert(reply.rfind("*227\r\n", 0) == 0);
     assert(reply.size() <= chunkdb::kMaxChunkRangeResponseBytes);
@@ -1686,7 +1704,7 @@ void TestEngineCommands() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     const auto first = VersionOf(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'10101'\n"));
     const auto second = VersionOf(engine.Execute(session, "SET BLOCK -1 -1 IN default bits = b'11111'\n"));

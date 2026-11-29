@@ -4,6 +4,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 
 #include "change_feed.hpp"
@@ -85,6 +87,17 @@ class Pause : public FeedTestHook {
         assert(cv_.wait_for(lock, 10s, [&] { return entered_; }));
         return revision_;
     }
+    std::optional<std::uint64_t> WaitForEntryOrWriterFinish(std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mutex_);
+        if (!cv_.wait_for(lock, timeout, [&] { return entered_ || writer_finished_; }))
+            throw std::runtime_error("writer did not reach the feed hook or finish");
+        return entered_ ? std::optional{revision_} : std::nullopt;
+    }
+    void WriterFinished() {
+        std::lock_guard lock(mutex_);
+        writer_finished_ = true;
+        cv_.notify_all();
+    }
     void Release() {
         std::lock_guard lock(mutex_);
         released_ = true;
@@ -97,6 +110,7 @@ class Pause : public FeedTestHook {
     std::condition_variable cv_;
     bool entered_ = false;
     bool released_ = false;
+    bool writer_finished_ = false;
     std::uint64_t revision_ = 0;
 };
 }  // namespace chunkdb::feed_test

@@ -11,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <source_location>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -72,11 +73,53 @@ struct Reply {
     std::vector<Reply> items;
     bool operator==(const Reply&) const = default;
 };
-// A reply of another type, such as an error from a failed write (a full
-// disk), fails the named group with the reply instead of aborting the suite.
-inline void ExpectType(const Reply& reply, char type) {
+inline std::string DescribeReply(const Reply& reply, const Reply* enclosing = nullptr) {
+    std::string result;
+    const auto append_quoted = [&](std::string_view value) {
+        constexpr char hex[] = "0123456789abcdef";
+        result += '"';
+        for (const char ch : value) {
+            const auto byte = static_cast<unsigned char>(ch);
+            if (ch == '"' || ch == '\\') result += '\\';
+            if (byte >= 0x20U && byte <= 0x7eU) {
+                result += ch;
+            } else {
+                result += "\\x";
+                result += hex[byte >> 4U];
+                result += hex[byte & 0x0fU];
+            }
+        }
+        result += '"';
+    };
+    const auto append = [&](const auto& self, const Reply& part) -> void {
+        append_quoted(std::string_view(&part.type, 1U));
+        result += ' ';
+        append_quoted(part.value);
+        if (part.items.empty()) return;
+        result += " [";
+        for (std::size_t i = 0; i < part.items.size(); ++i) {
+            if (i != 0U) result += ", ";
+            self(self, part.items[i]);
+        }
+        result += ']';
+    };
+    append(append, reply);
+    if (enclosing != nullptr) {
+        result += " in reply ";
+        append(append, *enclosing);
+    }
+    return result;
+}
+
+inline void ExpectType(const Reply& reply, char type, const Reply* enclosing = nullptr,
+    const std::source_location& where = std::source_location::current()) {
     if (reply.type != type)
-        throw std::runtime_error(std::string("expected a '") + type + "' reply, got '" + reply.type + "' " + reply.value);
+        throw std::runtime_error(std::string(where.file_name()) + ":" + std::to_string(where.line()) +
+            ": expected a '" + type + "' reply, got " + DescribeReply(reply, enclosing));
+}
+inline void ExpectSameReply(const Reply& actual, const Reply& expected, const Reply* enclosing = nullptr) {
+    if (actual != expected)
+        throw std::runtime_error("expected reply " + DescribeReply(expected) + ", got " + DescribeReply(actual, enclosing));
 }
 inline const Reply& Field(const Reply& map, std::string_view name) {
     ExpectType(map, '%');
@@ -84,8 +127,9 @@ inline const Reply& Field(const Reply& map, std::string_view name) {
         if (map.items[i].value == name) return map.items[i + 1U];
     throw std::runtime_error("missing map field: " + std::string(name));
 }
-inline std::uint64_t Number(const Reply& reply) {
-    ExpectType(reply, ':');
+inline std::uint64_t Number(const Reply& reply, const Reply* enclosing = nullptr,
+    const std::source_location& where = std::source_location::current()) {
+    ExpectType(reply, ':', enclosing, where);
     return std::stoull(reply.value);
 }
 inline bool Boolean(const Reply& reply) {
@@ -254,14 +298,21 @@ class Client {
     Reply Command(std::string_view line) { Line(line); return Read(); }
     void Ok(std::string_view line) {
         const auto reply = Command(line);
-        if (reply.type != '+' || reply.value != "OK") throw std::runtime_error("expected OK for " + std::string(line) + ": " + reply.value);
+        if (reply.type != '+' || reply.value != "OK")
+            throw std::runtime_error("expected OK for " + std::string(line) + ", got " + DescribeReply(reply));
     }
     bool Ready(std::chrono::milliseconds timeout) {
         if (!pending_.empty()) return true;
         return Fetch(Clock::now() + timeout);
     }
-    void Hello() { const auto reply = Command("HELLO 3"); assert(reply.type == '%' && reply.items.size() >= 16U && reply.items.size() % 2U == 0U);
-        assert(Field(reply, "protocol").type == ':' && Field(reply, "protocol").value == "3"); }
+    void Hello() {
+        const auto reply = Command("HELLO 3");
+        ExpectType(reply, '%');
+        assert(reply.items.size() >= 16U && reply.items.size() % 2U == 0U);
+        const auto& protocol = Field(reply, "protocol");
+        ExpectType(protocol, ':', &reply);
+        assert(protocol.value == "3");
+    }
     // HELLO 3 USER and AUTH, bound to `binding_data` when `binding_type` names
     // a type: the reply that ends the login, the HELLO map or the error.
     Reply LoginReply(std::string_view user, std::string_view password, std::string_view binding_type = {},
@@ -283,7 +334,8 @@ class Client {
         const auto login = scram::StartClientLogin(user, scram::NewNonce());
         last_request_ = "HELLO USER " + std::string(user);
         Send(test::HelloUserBytes(login, user));
-        const auto first = Read(); assert(first.type == '+');
+        const auto first = Read();
+        ExpectType(first, '+');
         test::FeedPhaseWatchdog::Phase("client: derive AUTH response");
         const auto auth = test::AuthBytes(login, password, "+" + first.value);
         test::FeedPhaseWatchdog::Phase("client: AUTH");
@@ -412,10 +464,16 @@ class Harness {
         config.feed_buffer_bytes = feed_bytes;
         config.slot_sync_interval = sync;
         config.default_options.wal_group_commit_updates = 1000;
+        // Disk and expiry ticks probe the table mutex during transaction
+        // snapshot capture. Keep those periodic checks outside these fixtures.
+        config.disk_check_interval = 1h;
+        config.expiry_interval = 0ms;
         catalog = std::make_shared<TableCatalog>(config);
         (void)feed_test::CreateDefault(*catalog);
         auto& engine_config = engine_config_;
         engine_config.require_auth = auth;
+        // The protocol fixtures bound individual socket and hook waits separately.
+        engine_config.txn_max_duration = txn_test::kTxnDuration;
         engine_config.backup_dir = std::move(backup_dir);
         engine_config.audit = std::move(audit);
         if (auth) engine_config.users = test::MakeUsers(directory.path(), "admin", "secret");
@@ -511,56 +569,68 @@ class Harness {
     std::exception_ptr error_;
 };
 inline std::pair<std::string, std::uint64_t> Start(const Reply& reply) {
-    // Name the reply, so a refused WATCH explains itself in a CI log.
-    if (reply.type != '%')
-        throw std::runtime_error(std::string("WATCH did not start: reply type '") + reply.type + "': " + reply.value);
+    ExpectType(reply, '%');
     const auto& epoch = Field(reply, "epoch");
-    assert(epoch.type == '$' && epoch.value.size() == 32U);
-    return {epoch.value, Number(Field(reply, "revision"))};
+    ExpectType(epoch, '$', &reply);
+    assert(epoch.value.size() == 32U);
+    return {epoch.value, Number(Field(reply, "revision"), &reply)};
 }
 
 inline void CheckTag(const Reply& reply, std::optional<std::string_view> tag) {
-    assert(reply.items[8].type == '_');
-    if (tag) assert(reply.items[7].type == '$' && reply.items[7].value == *tag);
-    else assert(reply.items[7].type == '_');
+    ExpectType(reply.items[7], tag ? '$' : '_', &reply);
+    ExpectType(reply.items[8], '_', &reply);
+    if (tag) assert(reply.items[7].value == *tag);
 }
 
 inline std::uint64_t Change(const Reply& reply, std::size_t blocks = 1U,
     std::optional<std::string_view> tag = std::nullopt) {
-    if (reply.type != '>' || reply.items.size() != 10U || reply.items[0].value != "change")
-        throw std::runtime_error(std::string("expected change, got type=") + reply.type + " value=" + reply.value +
-                                 " items=" + std::to_string(reply.items.size()) +
-                                 " kind=" + (reply.items.empty() ? "" : reply.items[0].value));
-    assert(reply.items[6].type == '*' && reply.items[6].items.size() == blocks);
+    ExpectType(reply, '>');
+    if (reply.items.size() != 10U || reply.items[0].value != "change")
+        throw std::runtime_error("expected change, got " + DescribeReply(reply));
+    ExpectType(reply.items[6], '*', &reply);
+    assert(reply.items[6].items.size() == blocks);
     CheckTag(reply, tag);
-    assert(reply.items[9].type == '*' && reply.items[9].items.empty());
-    return Number(reply.items[2]);
+    ExpectType(reply.items[9], '*', &reply);
+    assert(reply.items[9].items.empty());
+    return Number(reply.items[2], &reply);
 }
-inline Reply ChangeFrom(Client& client, Reply reply, std::optional<std::string_view> tag = std::nullopt) {
+inline Reply ChangeFrom(Client& client, Reply reply, const Reply* expected = nullptr,
+    std::optional<std::string_view> tag = std::nullopt) {
+    std::optional<std::uint64_t> schema_version;
     if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") {
-        assert(reply.items.size() == 2U && reply.items[1].type == '%');
+        assert(reply.items.size() == 2U);
         const auto& metadata = reply.items[1];
+        ExpectType(metadata, '%', &reply);
         assert(Field(metadata, "epoch").value.size() == 32U);
-        assert(Field(metadata, "columns").type == '*' && !Field(metadata, "columns").items.empty());
-        assert(Number(Field(metadata, "dims")) == 2U && Field(metadata, "chunk_columns").items.empty());
-        const auto version = Number(Field(metadata, "schema_version"));
+        const auto& columns = Field(metadata, "columns");
+        ExpectType(columns, '*', &reply);
+        assert(!columns.items.empty());
+        assert(Number(Field(metadata, "dims"), &reply) == 2U && Field(metadata, "chunk_columns").items.empty());
+        schema_version = Number(Field(metadata, "schema_version"), &reply);
         reply = client.Read();
-        assert(reply.type == '>' && reply.items.size() == 10U && Number(reply.items[5]) == version);
+    }
+    if (expected != nullptr) ExpectSameReply(reply, *expected);
+    if (schema_version) {
+        ExpectType(reply, '>');
+        assert(reply.items.size() == 10U && Number(reply.items[5], &reply) == *schema_version);
     }
     (void)Change(reply, reply.items.size() == 10U ? reply.items[6].items.size() : 0U, tag);
     return reply;
 }
 inline Reply NextChange(Client& client, std::optional<std::string_view> tag = std::nullopt) {
-    return ChangeFrom(client, client.Read(), tag);
+    return ChangeFrom(client, client.Read(), nullptr, tag);
 }
 inline Reply NextMessageChange(Client& client) {
     auto reply = client.Read();
     if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
-    if (reply.type != '>' || reply.items.size() != 11U || reply.items[0].value != "change")
-        throw std::runtime_error("expected a change carrying a message, got " +
-            (reply.items.empty() ? reply.value : reply.items[0].value));
-    assert(reply.items[10].type == '*' && reply.items[10].items.size() == 1U);
-    assert(reply.items[10].items[0].type == '*' && reply.items[10].items[0].items.size() == 2U);
+    ExpectType(reply, '>');
+    if (reply.items.size() != 11U || reply.items[0].value != "change")
+        throw std::runtime_error("expected a change carrying a message, got " + DescribeReply(reply));
+    const auto& messages = reply.items[10];
+    ExpectType(messages, '*', &reply);
+    assert(messages.items.size() == 1U);
+    ExpectType(messages.items[0], '*', &reply);
+    assert(messages.items[0].items.size() == 2U);
     return reply;
 }
 // A watch that idles for its progress interval receives a progress push, so a
@@ -570,8 +640,11 @@ inline Reply NextChangeAfterProgress(Client& client) {
     while (reply.type == '>' && reply.items.size() == 3U && reply.items[0].value == "progress") reply = client.Read();
     return ChangeFrom(client, std::move(reply));
 }
-inline void Error(const Reply& reply, std::string_view code) {
-    assert(reply.type == '-' && reply.value.rfind("ERR " + std::string(code), 0) == 0);
+inline void Error(const Reply& reply, std::string_view code,
+    const std::source_location& where = std::source_location::current()) {
+    ExpectType(reply, '-', nullptr, where);
+    if (!reply.value.starts_with("ERR " + std::string(code)))
+        throw std::runtime_error("expected " + std::string(code) + ", got " + DescribeReply(reply));
 }
 inline void Closed(Client& client) {
     try { (void)client.Read(1s); }
@@ -586,13 +659,15 @@ inline void Unwatch(Client& client) {
     for (;;) {
         const auto reply = client.Read();
         if (reply.type == '+') { assert(reply.value == "OK"); return; }
-        assert(reply.type == '>');
+        ExpectType(reply, '>');
     }
 }
 inline const Reply& Slot(const Reply& slots, std::string_view table, std::string_view name) {
-    assert(slots.type == '*');
-    for (const auto& slot : slots.items)
+    ExpectType(slots, '*');
+    for (const auto& slot : slots.items) {
+        ExpectType(slot, '%', &slots);
         if (Field(slot, "table").value == table && Field(slot, "name").value == name) return slot;
+    }
     throw std::runtime_error("slot not shown");
 }
 inline void WaitAck(Client& observer, std::string_view table, std::string_view slot, std::uint64_t revision,

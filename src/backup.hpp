@@ -60,6 +60,9 @@ struct BackupRecord {
     struct ArchiveAnchor {
         StoreId chain{};
         std::uint64_t seal = 0U;
+        // Clock sampled after all cuts and catalog metadata were pinned.
+        // Older backups have no time capture bound.
+        std::uint64_t captured_through_ms = 0U;
     };
     std::optional<ArchiveAnchor> archive_anchor{};
 };
@@ -82,10 +85,16 @@ using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::u
 struct BackupTestHook {
     // kWaitingForCompletion runs under the producer wait mutex. A producer
     // clearing its bound may need that mutex to exit its write scope.
-    enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen };
+    enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen,
+        kBeforeRestoreManifestRead, kAfterRestoreGuardRemoval, kAfterStartupGuardCheck, kBeforeRestoreCleanupMove,
+        kAfterArchiveTableList };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
 };
+#ifdef CHUNKDB_FAILPOINTS
+void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept;
+void RunCatalogStartupBackupHookForTests();
+#endif
 using BackupCancel = std::stop_token;
 struct BackupOptions {
     BackupCancel cancelled{};
@@ -106,6 +115,10 @@ struct BackupStreamRequest {
 class BackupBusyError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
+};
+class BackupStreamPipelineError : public std::invalid_argument {
+  public:
+    BackupStreamPipelineError() : std::invalid_argument("BACKUP STREAM requires a connection without pipelined input") {}
 };
 class BackupPublicationUnknownError : public std::runtime_error {
   public:
@@ -139,6 +152,7 @@ void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const St
 void RemoveBackupSourceFiles(const std::filesystem::path& directory, const std::vector<std::filesystem::path>& names);
 [[nodiscard]] std::filesystem::path ResolveBackupTarget(const std::filesystem::path& backup_directory,
     const std::filesystem::path& requested, BackupTestHook* hook = nullptr);
+void RequireDisjointBackupPaths(const std::filesystem::path& source, const std::filesystem::path& target);
 void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target);
 // With `backup_directory`, resolved as ResolveBackupTarget resolves it, the
 // target must lie under it. On Linux and macOS, it and every existing directory
@@ -175,14 +189,17 @@ inline constexpr std::size_t kBackupStreamBlockBytes = 65536U - 128U;
 // Internal check while the publisher still owns its incomplete guard.
 void ValidateBackupContents(const std::filesystem::path& root, const BackupRecord& record,
     const BackupCancel& cancelled = {});
-void ValidateBackupInventory(const std::filesystem::path& root, const BackupRecord& record);
+void ValidateBackupInventory(const std::filesystem::path& root, const BackupRecord& record,
+    std::uint64_t* max_wal_time_ms = nullptr);
 // Syncs the contents/marker and removes the guard last. A failed completion
 // sync durably restores the guard, or reports an unknown publication outcome.
 void CompleteBackup(const std::filesystem::path& root, const BackupRecord& record,
     const BackupCancel& cancelled = {});
 // Internal publication helpers shared by backup creation and restore.
 void SyncBackupTree(const std::filesystem::path& root, const BackupCancel& cancelled = {});
-void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase);
+enum class BackupGuardSyncFailure { kReinstate, kPreserve };
+void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase,
+    BackupGuardSyncFailure failure_policy = BackupGuardSyncFailure::kReinstate, BackupTestHook* hook = nullptr);
 // A directory is a BACKUP TO result; a regular file is a BACKUP STREAM container.
 void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::path& target);
 // Offline extraction helper; the caller already checked the destination.
@@ -197,6 +214,15 @@ struct TableRestoreResult;
 // Restores the sealed tables and returns diagnostics for the unavailable ones.
 [[nodiscard]] std::vector<std::string> RestoreArchiveSeal(const std::filesystem::path& backup,
     const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t captured_ms);
+// Restores one backed-up table through this inclusive revision into a new catalog.
+// An empty table name selects the sole table in the backup.
+[[nodiscard]] BackupTableCut RestoreArchiveRevision(const std::filesystem::path& backup,
+    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t revision,
+    std::string_view table = {}, BackupTestHook* hook = nullptr);
+// Restores the archived catalog and each selected table's inclusive WAL-time prefix.
+[[nodiscard]] std::vector<BackupTableCut> RestoreArchiveTime(const std::filesystem::path& backup,
+    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t until_ms,
+    std::string_view table = {});
 
 // The completed backup a RESTORE TABLE statement names, resolved under the
 // configured --backup-dir with the BACKUP TO path rules.
@@ -240,7 +266,7 @@ struct RestoredArea {
 // crash tails are normalized, every image, WAL, coordinate log and slot is
 // rebound, the clock restarts at the cut's successor, and the manifest is
 // written last with the destination directory's owner scope `owner`.
-// Online restore may enable write tags at that final manifest write.
+// A destination that enables write tags may add the bit at that final manifest write.
 // `files` are the table's inventory files relative to it. Returns the new epoch.
 [[nodiscard]] StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,

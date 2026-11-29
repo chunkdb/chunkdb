@@ -1,7 +1,9 @@
 # Related data
 
 chunkdb has no query planner and does not join tables.
-Each statement addresses one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
+Each statement addresses one table. A transaction can read several tables at one snapshot and write one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
+
+For lookups by value, keep a derived table keyed by that value. See [Known limitations](KNOWN_LIMITATIONS.md).
 
 ## Keep data read together in one table
 

@@ -43,6 +43,8 @@ std::string EncodeReplicationSchema(const FeedEntry& entry, const TableSchema& b
 std::string EncodeReplicationCollect(const FeedEntry& entry, ChunkCoord coord, std::uint64_t version,
     std::uint64_t commit_time_ms);
 std::string EncodeReplicationCompact(FeedPosition position, std::uint64_t before);
+std::string_view FeedEndMessage(FeedEndCause cause);
+std::string EncodeFeedEnd(FeedEndCause cause);
 std::size_t FeedEntryRetainedBytes(const FeedEntry& entry);
 std::size_t FeedRowRetainedBytes(const std::optional<std::vector<ColumnValue>>& row);
 // Lower bounds of the bytes EncodeFeedEntry writes for one row, for one block or chunk change, and for one chunk

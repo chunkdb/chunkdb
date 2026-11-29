@@ -128,24 +128,10 @@ void LinkStaged(const std::filesystem::path& source, const std::filesystem::path
 }
 }  // namespace
 
-std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive() {
+std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive(std::optional<ArchiveSeal> sampled) {
     if (access_mode_ != AccessMode::kReadWrite || !feed_slots_) throw std::logic_error("only a writer archives its WAL");
     ThrowIfDurabilityPoisoned();
-    // The bound is issued from the counter writes take their commit times
-    // from, before the cut is sampled: a write that reserves its revision
-    // after the sample and then takes its time takes one at or above it.
-    // APPLY supplies the primary's commit time, so a follower has no local bound.
-    std::uint64_t time_bound = 0U;
-    if (!follower()) {
-        time_bound = UnixMillisNow();
-        std::uint64_t last = last_commit_time_ms_.load(std::memory_order_relaxed);
-        while (!last_commit_time_ms_.compare_exchange_weak(
-            last, std::max(time_bound, last), std::memory_order_seq_cst, std::memory_order_relaxed)) {
-        }
-        time_bound = std::max(time_bound, last);
-    }
-    // The cut as backup samples it: every revision at or below it is complete.
-    const auto cut = version_clock_.load(std::memory_order_seq_cst) - 1U;
+    const auto cut = sampled ? sampled->revision : version_clock_.load(std::memory_order_seq_cst) - 1U;
     while (!write_producers_->Completed(version_clock_, cut)) std::this_thread::yield();
     // Staged batches reach their WALs, and the WALs reach the disk.
     feed_slots_->Sync(cut);
@@ -164,7 +150,7 @@ std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive() {
         // A backup linking this table's files defers the checkpoint.
         if (!CheckpointChunk(prefix.coord, chunk)) return std::nullopt;
     }
-    return ArchiveSeal{cut, time_bound};
+    return ArchiveSeal{cut, sampled ? sampled->time_bound_ms : 0U};
 }
 
 std::size_t ChunkStore::StageForArchive(const std::filesystem::path& directory) {
@@ -847,6 +833,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     };
     store_.barrier_syncing_.store(true, std::memory_order_release);
     const SyncPhase sync_phase{store_.barrier_syncing_};
+    std::unique_lock<std::shared_mutex> boundary_syncs;
     try {
         if (timing.first_pass) {
             std::vector<std::filesystem::path> dirs{store_.data_dir_};
@@ -868,6 +855,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
 #endif
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterDrain, completed);
         timing.files += store_.SyncUnsynced(drained);
+        boundary_syncs = store_.LockWalBoundarySyncCompletion();
     } catch (const std::exception&) {
         if (!store_.durability_poisoned_.load(std::memory_order_acquire))
             store_.RestoreUnsynced(std::move(drained));
@@ -876,7 +864,6 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     synced_ = true;
     const auto synced = now();
     timing.sync = synced - flushed;
-    store_.ThrowIfDurabilityPoisoned();
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforePersist, completed);
     std::lock_guard lock(mutex_);
     const bool advanced = completed > records_.durable_watermark;
@@ -949,25 +936,40 @@ void FeedSlots::Retain() {
 }
 std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
     store_.ThrowIfDurabilityPoisoned();
-    std::vector<std::string> names;
+    std::vector<Segment> pending;
     {
         std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
         std::lock_guard lock(mutex_);
-        for (const auto& segment : Segments(store_.data_dir_, store_.geometry_.dims())) {
-            auto name = segment.wal.filename().string();
-            if (staged_.contains(name)) continue;
-            if (names.empty()) (void)EnsureDirectoryPathExists(directory, true);
-            if (std::filesystem::exists(segment.descriptor))
-                LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
-            LinkStaged(segment.wal, directory / name);
-            names.push_back(std::move(name));
-        }
+        pending = Segments(store_.data_dir_, store_.geometry_.dims());
+        std::erase_if(pending, [&](const auto& segment) { return staged_.contains(segment.wal.filename().string()); });
     }
-    if (names.empty()) return 0U;
+    if (pending.empty()) return 0U;
+    // The archiver serializes passes and holds a table lease. Retention
+    // cannot remove these immutable files until their names enter staged_.
+    std::vector<std::string> names;
+    for (const auto& segment : pending) {
+        auto name = segment.wal.filename().string();
+        const auto descriptor = ReadFeedArchiveBaseDescriptor(segment.descriptor, store_.geometry_, store_.store_id_,
+            segment.coord, segment.first);
+        if (!descriptor) throw std::runtime_error("sealed WAL has no replay descriptor: " + name);
+        const bool image_backed = descriptor->kind == ArchiveBaseKind::kImage;
+        if (image_backed)
+            (void)ReadPinnedFeedArchiveBase(segment.base, store_.geometry_, store_.store_id_, segment.coord,
+                store_.features_, *descriptor);
+        if (names.empty()) (void)EnsureDirectoryPathExists(directory, false);
+        if (image_backed)
+            LinkStaged(segment.base, directory / segment.base.filename());
+        LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
+        LinkStaged(segment.wal, directory / name);
+        names.push_back(std::move(name));
+    }
     // Retention removes only names in staged_, so a staged segment keeps its
     // archive name until its staged name is durable. The sync runs without
     // the publish lock, so checkpoints do not wait for it.
     SyncDirectoryPath(directory);
+    // The name may have survived an earlier failed parent sync. Retention
+    // can unlink the feed's only durable copy only after both syncs succeed.
+    SyncParentDirectory(directory);
     std::lock_guard lock(mutex_);
     staged_.insert(names.begin(), names.end());
     return names.size();

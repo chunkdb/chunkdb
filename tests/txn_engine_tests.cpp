@@ -23,6 +23,7 @@
 #include "login_helpers.hpp"
 #include "txn_test_utils.hpp"
 #include "../src/sectioned_chunk_form.hpp"
+#include "../src/statement_control.hpp"
 
 namespace {
 
@@ -104,7 +105,7 @@ struct Fixture {
         config.server_version = "test";
         engine = std::make_unique<CommandEngine>(config, catalog);
         for (auto* session : {&a, &b}) {
-            assert(engine->Execute(*session, "HELLO 3\r\n").rfind("%14\r\n", 0) == 0);
+            assert(engine->Execute(*session, "HELLO 3\r\n").rfind("%15\r\n", 0) == 0);
         }
         ExpectReply(Run(a, "CREATE TABLE t (n u16 REQUIRED) CHUNK 4 x 4"), "+OK\r\n");
         ExpectReply(Run(a, "CREATE TABLE other (n u16 REQUIRED) CHUNK 4 x 4"), "+OK\r\n");
@@ -523,7 +524,7 @@ void TestRollbackAndStatements() {
     // A closed connection rolls its transaction back.
     {
         chunkdb::SessionState c;
-        assert(f.engine->Execute(c, "HELLO 3\r\n").rfind("%14\r\n", 0) == 0);
+        assert(f.engine->Execute(c, "HELLO 3\r\n").rfind("%15\r\n", 0) == 0);
         ExpectReply(f.Run(c, "BEGIN"), "+OK\r\n");
         ExpectReply(f.Run(c, "SET BLOCK 0 0 IN t n = 9"), "_\r\n");
         assert(f.RegisteredSnapshots() == 1 && f.RegisteredSnapshots("other") == 1);
@@ -749,7 +750,7 @@ void TestExpiredTransactionEndsDuringSessionClose() {
     for (const Holder mode : {Holder::kClosesFirst, Holder::kClosesConcurrently, Holder::kPingsConcurrently}) {
         Fixture f(OneCopyBudget());
         std::optional<chunkdb::SessionState> holder(std::in_place);
-        assert(f.engine->Execute(*holder, "HELLO 3\r\n").rfind("%14\r\n", 0) == 0);
+        assert(f.engine->Execute(*holder, "HELLO 3\r\n").rfind("%15\r\n", 0) == 0);
         ExpectReply(f.Run(*holder, "BEGIN"), "+OK\r\n");
         ExpectReply(f.Run(*holder, "GET CHUNK 0 0 FROM t"), "_\r\n");
         ExpectReply(f.Run(*holder, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
@@ -835,6 +836,75 @@ void TestByteAndChunkLimits() {
     (void)VersionOf(g.Run(g.a, "COMMIT"));
     ExpectReply(g.Run(g.b, "GET BLOCK 1 1 FROM t"), Value(2));
     std::puts("txn engine TSan limit cases passed");
+}
+
+void TestBlockBatchPreflightsChunkBytes() {
+    Fixture f(chunkdb::EngineConfig{.txn_max_bytes = 1048576U});
+    ExpectReply(f.Run(f.a, "CREATE TABLE wide (n u64) CHUNK 1024 x 1024"), "+OK\r\n");
+    const auto loaded = [&] {
+        const auto lease = f.catalog->Require("wide")->Acquire();
+        return lease->store().ApproxLoadedChunkCount();
+    };
+    assert(loaded() == 0U);
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
+    const auto snapshot_bytes = f.a.transaction->bytes;
+    ExpectError(f.Run(f.a, "SET CHUNK 0 0 IN wide BLOCKS (SET 0 0 n=1)"), "INVALID_ARGUMENT --txn-max-bytes");
+    assert(loaded() == 0U && f.a.transaction->tables.at("wide").writes.empty() &&
+           f.a.transaction->bytes == snapshot_bytes);
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+}
+
+void TestBlockBatchDecidesAfterValidation() {
+    using namespace chunkdb;
+    Fixture f(OneCopyBudget(std::chrono::seconds(30)));
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
+    const auto snapshot_bytes = f.a.transaction->bytes;
+    const auto& writes = f.a.transaction->tables.at("t").writes;
+    {
+        StatementControl control(StatementControl::Clock::now(), 0U);
+        assert(control.Start());
+        const ScopedStatementControl active(&control);
+        ExpectError(f.Run(f.a, "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=1), (SET 1 0 n=2,n=3)"), "INVALID_ARGUMENT given twice");
+        // The valid first edit was applied to a working copy. The error in
+        // the second edit occurred while the statement was still cancellable.
+        assert(control.phase() == StatementControl::Phase::kRunning && writes.empty());
+        assert(!control.Complete());
+    }
+    {
+        StatementControl control(StatementControl::Clock::now(), 0U);
+        assert(control.Start());
+        const ScopedStatementControl active(&control);
+        bool decided = false;
+        const ScopedDecisionHook stop([&] {
+            assert(writes.empty() && !f.a.transaction->message);
+            assert(control.RequestStop(StatementStopReason::kCancelled));
+        }, decided);
+        ExpectError(f.Run(f.a, "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=1), (SET 1 0 n=2) PUBLISH 'audit' 'staged'"),
+            "CANCELLED applied=false");
+        assert(!decided && control.Complete() == StatementStopReason::kCancelled);
+    }
+    assert(writes.empty() && f.a.transaction->bytes == snapshot_bytes && !f.a.transaction->message);
+    ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=3)"), "_\r\n");
+    ExpectReply(f.Run(f.b, "ROLLBACK"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
+}
+
+void TestBlockBatchUsesStagedBlockRows() {
+    Fixture f;
+    ExpectReply(f.Run(f.a, "CREATE TABLE p (n u8, note text(8) NULL) CHUNK 2 x 2"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN p n=1, note='keep'"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 2 0 IN p n=2, note='read'"), "_\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCKS (2 0) FROM p WITH VERSION"), "*1\r\n*2\r\n_\r\n*2\r\n:2\r\n$4\r\nread\r\n");
+    ExpectReply(f.Run(f.a, "SET CHUNK 0 0 IN p BLOCKS (SET 1 0 n=3)"), "_\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCKS (0 0), (1 0) FROM p"), "*2\r\n*2\r\n:1\r\n$4\r\nkeep\r\n*2\r\n:3\r\n_\r\n");
+    ExpectReply(f.Run(f.a, "GET BLOCKS (0 0) FROM other"), "*1\r\n_\r\n");
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+    ExpectReply(f.Run(f.b, "GET BLOCKS (0 0), (1 0), (2 0) FROM p COLUMNS n"),
+        "*3\r\n*1\r\n:1\r\n*1\r\n:3\r\n*1\r\n:2\r\n");
 }
 
 // ALTER TABLE or DROP TABLE during a transaction ends it with CONFLICT.
@@ -1216,6 +1286,9 @@ int main() {
     TestNewTableWritesUseDirectoryVersionFloor();
     TestReadRelatedChunksAtOneCut();
     TestCaptureRefusesImpossibleChunkPair();
+    TestBlockBatchPreflightsChunkBytes();
+    TestBlockBatchDecidesAfterValidation();
+    TestBlockBatchUsesStagedBlockRows();
     std::puts("txn engine tests passed");
     return 0;
 }

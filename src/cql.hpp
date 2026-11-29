@@ -72,6 +72,7 @@ struct Bits {
 };
 // The most parameters one statement takes.
 inline constexpr std::size_t kMaxParameters = 65535;
+inline constexpr std::size_t kMaxBlockBatchPoints = 1024;
 
 // `$n`: the n-th value sent after the statement, 1-based.
 struct Parameter {
@@ -95,6 +96,14 @@ struct GetBlock {
     bool with_version = false;
     bool with_schema = false;
     std::int64_t z = 0;
+    std::uint8_t dims = 2;
+};
+struct GetBlockPoints {
+    std::vector<ChunkCoord> points{};
+    std::string table{};
+    std::vector<std::string> columns{};
+    bool with_version = false;
+    bool with_schema = false;
     std::uint8_t dims = 2;
 };
 // RETURNING [OLD | NEW] (* | column, ...) of a block write (docs/DESIGN-2.0.md
@@ -151,6 +160,11 @@ struct GetChunk {
     std::int64_t chunk_z = 0;
     std::uint8_t dims = 2;
 };
+struct ChunkBlockEdit {
+    ChunkCoord point{};
+    // Empty for DELETE. SET always names at least one column.
+    std::vector<Assignment> values{};
+};
 struct SetChunk {
     std::int64_t chunk_x = 0;
     std::int64_t chunk_y = 0;
@@ -164,6 +178,7 @@ struct SetChunk {
     bool if_absent = false;
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
+    std::vector<ChunkBlockEdit> blocks{};
     Parameter tag{};
 };
 // A chunk range or ball, or with `blocks` a range of block coordinates
@@ -310,6 +325,18 @@ struct AlterTable {
         AddCheck, DropCheck>
         change;
 };
+struct CreateIndex {
+    std::string table{};
+    std::string name{};
+    std::string column{};
+    bool if_not_exists = false;
+};
+struct DropIndex {
+    std::string table{};
+    std::string name{};
+    bool if_exists = false;
+};
+
 struct DropTable {
     std::string table;
     bool if_exists = false;
@@ -475,6 +502,10 @@ struct ScanChunks {
     std::optional<ScanBlockRange> blocks{};
 };
 
+struct PromoteTable {
+    std::string table;
+};
+
 using MigrationStatement = std::variant<CreateTable, AlterTable, DropTable, GrantRight, CreateSlot, DropSlot>;
 // A migration of several steps is one unit (docs/reference/MIGRATIONS.md):
 // `statement` is its first step and `then` the steps after it, in order.
@@ -541,7 +572,11 @@ using Statement = std::variant<
     CompactTombstones,
     ShowTableStats,
     Apply,
-    CheckTable>;
+    CheckTable,
+    GetBlockPoints,
+    CreateIndex,
+    DropIndex,
+    PromoteTable>;
 
 struct Parsed {
     Statement statement;
