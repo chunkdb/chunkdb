@@ -699,8 +699,8 @@ class Parser {
         return at_;
     }
 
-    // SET BLOCK's values: single values followed by IF, RETURNING or the
-    // end, as before expressions; otherwise every value is an expression
+    // SET BLOCK's values: single values followed by a write clause or the
+    // end; otherwise every value is an expression
     // (docs/design/EXPRESSIONS_DESIGN.md), parsed into `*expressions`.
     void BlockValues(std::vector<Assignment>* values, std::shared_ptr<expr::WriteExpressions>* expressions) {
         const std::size_t start = Rewind();
@@ -709,7 +709,7 @@ class Parser {
         try {
             *values = Assignments();
             if (Peek().kind == TokenKind::kEnd || IsKeyword(Peek(), "if") || IsKeyword(Peek(), "returning") ||
-                IsKeyword(Peek(), "publish")) return;
+                IsKeyword(Peek(), "publish") || IsKeyword(Peek(), "tag")) return;
         } catch (const ParseError&) {
             // Not single values: read again as expressions below.
         }
@@ -778,6 +778,12 @@ class Parser {
         if ((text != nullptr ? text->value.size() : bytes != nullptr ? bytes->value.size() : 0U) > kMaxFeedMessageBytes)
             Fail(column, "a message has at most " + std::to_string(kMaxFeedMessageBytes) + " bytes");
         return publish;
+    }
+
+    [[nodiscard]] Parameter TagClause() {
+        if (!Accept("tag")) return {};
+        if (Peek().kind != TokenKind::kParameter) Fail(Peek().column, "TAG takes a parameter ($n)");
+        return std::get<Parameter>(Value(true));
     }
 
     [[nodiscard]] std::uint8_t Point(std::int64_t& x, std::int64_t& y, std::int64_t& z, bool chunk = false) {
@@ -1304,6 +1310,7 @@ class Parser {
                 set.expressions = std::move(expressions);
                 set.returning = ReturningClause(false);
                 set.publish = PublishClause();
+                set.tag = TagClause();
                 return set;
             }
             if (Accept("chunk")) {
@@ -1332,6 +1339,7 @@ class Parser {
                     }
                 }
                 set.publish = PublishClause();
+                set.tag = TagClause();
                 return set;
             }
             Fail(Peek().column, "expected BLOCK or CHUNK, got " + Quote(Peek()));
@@ -1347,6 +1355,7 @@ class Parser {
             del.expressions = std::move(expressions);
             del.returning = ReturningClause(true);
             del.publish = PublishClause();
+            del.tag = TagClause();
             return del;
         }
         if (Accept("create")) {
@@ -1714,7 +1723,7 @@ class Parser {
             if (Accept("read")) {
                 Expect("only");
                 begin.read_only = true;
-            }
+            } else begin.tag = TagClause();
             return begin;
         }
         if (Accept("commit")) {

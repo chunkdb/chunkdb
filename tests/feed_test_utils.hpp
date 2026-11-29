@@ -36,9 +36,16 @@ inline std::string Bits(std::uint32_t value) {
     for (std::size_t i = 0; i < 32U; ++i) if ((value & (1U << i)) != 0U) result[i] = '1';
     return result;
 }
+inline bool MatchesBitsRow(const std::optional<std::vector<ColumnValue>>& row, std::uint32_t value) {
+    if (!row || row->size() != 1U) return false;
+    const auto* bits = std::get_if<BitsValue>(&row->front());
+    return bits != nullptr && bits->digits == Bits(value);
+}
 inline std::optional<std::vector<ColumnValue>> Block(const ChunkState& state, std::size_t b) {
     if ((state.presence_bitmap[b / 8U] & (1U << (b % 8U))) == 0U) return std::nullopt;
-    return std::vector<ColumnValue>{BitsValue{BitCodec::ExtractBits(state.payload, b * 32U, 32U)}};
+    std::optional<std::vector<ColumnValue>> row(std::in_place);
+    row->emplace_back(BitsValue{BitCodec::ExtractBits(state.payload, b * 32U, 32U)});
+    return row;
 }
 inline std::vector<FeedBlockChange> Diff(ChunkCoord coord, const ChunkState& before, const ChunkState& after) {
     std::vector<FeedBlockChange> changes;

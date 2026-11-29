@@ -130,6 +130,7 @@ inline constexpr std::uint16_t kWalTlvGroup = 4U;
 // then the payload; at most one per frame and one frame per commit, and only
 // in tables with the `messages` feature.
 inline constexpr std::uint16_t kWalTlvMessage = 5U;
+inline constexpr std::uint16_t kWalTlvWriteTag = 6U;
 inline constexpr std::uint64_t kWriterHeartbeatIntervalMs = 250;
 inline constexpr std::uint64_t kWriterStaleThresholdMs = 5000;
 inline constexpr std::uint64_t kAtomicTmpCurrentPidCleanupMinAgeMs = 500;

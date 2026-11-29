@@ -247,7 +247,7 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
 } // namespace
 StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
-    const BackupCancel& cancelled) {
+    const BackupCancel& cancelled, bool enable_write_tags) {
     const auto check_cancelled = [&] { if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled"); };
     const auto copied_manifest = ReadStoreManifest(directory);
     if (!copied_manifest) throw std::runtime_error("restore copy is missing its table manifest: " + directory.string());
@@ -326,6 +326,7 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     manifest.commit_owner = owner;
     if (owner) manifest.features.incompat |= kFeatureCommitGroups;
     else manifest.features.incompat &= ~kFeatureCommitGroups;
+    if (enable_write_tags) manifest.features.incompat |= kFeatureWriteTags;
     manifest.lineage = TableLineage{old_epoch, cut.revision};
     // A new epoch is no copy of a primary: the restored table takes writes.
     manifest.follower.reset();
@@ -1065,7 +1066,7 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
     const WalArchiveTableEntry& table, const std::map<std::string, WalArchiveFile>& inventory, std::uint64_t base_cut,
     bool revision_restore, bool covered_floor, const std::set<std::string>& legacy_segments,
     const WalArchiveTableEntry* scan_table, ArchiveReplayPhase phase) {
-    const auto [manifest, bytes] = ReadArchiveTableManifest(archive, table);
+    auto [manifest, bytes] = ReadArchiveTableManifest(archive, table);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
     if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
         throw std::runtime_error("archive restore requires table_lineage for '" + table.name + "'");
@@ -1077,6 +1078,10 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
         ? std::optional{ReadArchiveTableManifest(archive, *scan_table).first} : std::nullopt;
     const auto& scan_manifest = validation ? *validation : manifest;
     const Geometry scan_geometry(scan_manifest.geometry, scan_manifest.schema, *scan_manifest.chunk_schema);
+    const auto scan_tag_feature = scan_manifest.features.incompat & kFeatureWriteTags;
+    auto join_features = manifest.features;
+    join_features.incompat |= scan_tag_feature;
+    bool copied_write_tag = false;
     const bool verify = phase != ArchiveReplayPhase::kAppend;
     const bool verify_inventory = verify && (revision_restore || scan_table != nullptr);
     const bool new_table = !std::filesystem::exists(copy);
@@ -1165,7 +1170,10 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
                         throw std::runtime_error("archived base does not reach the backup chunk revision " + std::to_string(base.latest));
                     if (frame.revision > cut) return;
                     if (frame.revision <= latest) throw std::runtime_error("overlapping WAL archive revisions");
-                    if (sink) (*sink)(raw);
+                    if (sink) {
+                        (*sink)(raw);
+                        if (frame.tag) copied_write_tag = true;
+                    }
                     latest = frame.revision;
                 });
             if (join && legacy_segments.contains(segment.file->name)) {
@@ -1176,7 +1184,7 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
                 *join = ReplayArchiveJoin(*input, segment.file->size, descriptor, historical, std::move(*join));
             } else if (join) {
                 NormalizeArchiveState(*join, geometry);
-                const auto origin = ReadArchiveJoinBase(archive, descriptor, inventory, geometry, manifest.features);
+                const auto origin = ReadArchiveJoinBase(archive, descriptor, inventory, geometry, join_features);
                 const auto overlap = ReplayArchiveJoin(*input, overlap_end, descriptor, geometry, origin);
                 if (!SameArchiveState(*join, overlap))
                     throw std::runtime_error("archived chunk state differs at the replay boundary before " + segment.file->name);
@@ -1208,11 +1216,13 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
         const auto base = RecoverWal(wal, *backup_geometry, coord, table.epoch, manifest.features, retained, {}, /*allow_missing=*/true,
             join_state);
         bases.emplace(coord, base);
+        // A later time certificate can validate tagged frames beyond the
+        // catalog seal. Use its admission only for the archived side of the join.
+        if (join_state) join_state->features.incompat |= scan_tag_feature;
         if (verify) walk_segments(coord, segments, base, join_state, nullptr);
     }
     if (phase == ArchiveReplayPhase::kVerify) return manifest.features;
 
-    AtomicWrite(StoreManifestPath(copy), bytes, true, true);
     for (const auto& [coord, segments] : chunks) {
         const auto wal = ChunkWalPath(copy, geometry, coord);
         const auto& base = bases.at(coord);
@@ -1227,6 +1237,11 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
             walk_segments(coord, segments, base, nullptr, &sink);
         }, true, true);
     }
+    if (copied_write_tag && (manifest.features.incompat & kFeatureWriteTags) == 0U) {
+        manifest.features.incompat |= kFeatureWriteTags;
+        bytes = SerializeStoreManifest(manifest);
+    }
+    AtomicWrite(StoreManifestPath(copy), bytes, true, true);
     // Owner restore validates this staged inventory before rebinding epochs.
     // It needs a checked ceiling above the rolled-forward cut.
     const auto clock = copy / "chunkdb.version";
@@ -1660,8 +1675,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
             for (const auto& entry : seal.tables) {
                 if (entry.state != WalArchiveTableState::kSealed) continue;
                 const auto features = replay(entry, point.until_ms ? ArchiveReplayPhase::kAppend : ArchiveReplayPhase::kVerifyAndAppend);
-                // The sealed table can record index definitions enabled after the full backup.
-                archived_directory_features |= features.incompat & kFeatureSecondaryIndexes;
+                // The archived cut can require features enabled after the full backup.
+                archived_directory_features |= features.incompat & (kFeatureSecondaryIndexes | kFeatureWriteTags);
                 record.tables.push_back({entry.name, entry.epoch, *entry.revision});
             }
             if (seal.users.empty()) std::filesystem::remove(temporary / kUsersFileName);
@@ -1694,7 +1709,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
                 auto relative = file.relative_path.lexically_relative(prefix);
                 if (!relative.empty() && relative.begin()->string() != "..") files.push_back(std::move(relative));
             }
-            cut.epoch = RebindRestoredTable(temporary / prefix, cut, files, directory_manifest.commit_owner);
+            cut.epoch = RebindRestoredTable(temporary / prefix, cut, files, directory_manifest.commit_owner, {},
+                (archived_directory_features & kFeatureWriteTags) != 0U);
         }
         std::erase_if(record.files, [&](const auto& file) { return !std::filesystem::exists(temporary / file.relative_path); });
         for (auto& file : record.files) file = InspectBackupFile(temporary, file.relative_path);

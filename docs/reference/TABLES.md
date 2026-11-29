@@ -408,7 +408,7 @@ A `frozen` table is fenced and has a slot that is not lost: its store failed clo
 Its protected snapshot refuses unhealthy serving state instead of guessing whether activation completed.
 `ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
 
-New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, and `slot_partitions`.
+New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, `slot_partitions`, and `write_tags`.
 `commit_groups` installs the INACTIVE [commit owner](../STORAGE_FORMAT.md#commit-group-owner). [Transactions](TRANSACTION_STATEMENTS.md) can read several tables and commit writes to one.
 `catalog_revision` keeps the [catalog revision](FEED.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.

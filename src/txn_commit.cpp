@@ -431,8 +431,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     // revisions against this clock without advancing it.
     if (replicated != nullptr && replicated->revision < version_clock_.load(std::memory_order_seq_cst))
         throw std::invalid_argument("the push's revision is not above the follower's revision");
-    // Only a local COMMIT publishes the message from the write scope.
-    const FeedMessage* const message = replicated == nullptr ? WriteMessage() : nullptr;
+    // Only a local COMMIT uses metadata from the write scope.
+    const auto* write_metadata = replicated == nullptr ? WriteMetadataForWal() : nullptr;
+    const auto* message = write_metadata ? write_metadata->message : nullptr;
+    const auto* tag = write_metadata ? write_metadata->tag : nullptr;
     if (message != nullptr && writes.empty() && !sparse_writes)
         throw std::invalid_argument("a transaction's message needs a write");
 
@@ -873,9 +875,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         }
         feed->Before(change.target->coord, chunk.payload, chunk.presence_bitmap, chunk.vars, chunk.chunk_columns.get(), chunk.written);
         const auto user = replicated != nullptr ? std::optional{CurrentWriteUser()} : SlotWriteUser();
-        // The first frame carries the commit's message.
+        // The first frame carries the commit's message and tag.
+        const bool first_frame = &change == &changes.front();
         WalFrameBuilder frame(&change.bytes, geometry_.layout().schema().version, {}, user, false,
-            &change == &changes.front() ? message : nullptr);
+            first_frame ? message : nullptr, first_frame ? tag : nullptr);
         const auto* metadata = change.write ? change.write->state.chunk_columns.get() : block_stage->Metadata(change.target->coord);
         const auto& presence = change.write ? change.write->state.presence_bitmap : chunk.presence_bitmap;
         if (change.write) {

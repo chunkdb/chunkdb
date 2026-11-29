@@ -1031,6 +1031,54 @@ struct ArchiveTestClock {
     void Set(std::uint64_t time_ms) const { archive_test_time_ms.store(time_ms); }
 };
 
+void ArchiveRestoreAcrossWriteTagsActivation() {
+    const ArchiveTestClock clock(1000U);
+    test::ScopedTempDir temporary("chunkdb-wal-archive-write-tags");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive", backup = root / "backup";
+    const auto config = TimeArchiveConfig(data, archive);
+    auto legacy = *ReadDataDirManifest(data);
+    legacy.features.incompat &= ~kFeatureWriteTags;
+    AtomicWrite(DataDirManifestPath(data), SerializeDataDirManifest(legacy), true, true);
+
+    TableCatalog catalog(config);
+    WalArchiveTestAccess::Stop(catalog);
+    const auto table = CreateDefault(catalog);
+    Write(*table, 0, 0, 1U);
+    catalog.RunArchivePass();
+    clock.Set(1050U);
+    (void)catalog.BackupTo(backup, {});
+    assert((ReadDataDirManifest(backup)->features.incompat & kFeatureWriteTags) == 0U);
+
+    clock.Set(1100U);
+    assert(catalog.EnableFeature("write_tags"));
+    clock.Set(1150U);
+    {
+        const std::string tag("tag\0bytes", 9U);
+        const ScopedWriteMetadata metadata(WriteMetadata{.tag = &tag});
+        Write(*table, 0, 0, 2U);
+    }
+    const auto revision = Completed(*table);
+    clock.Set(1250U);
+    catalog.RunArchivePass();
+
+    const auto verify = [](const std::filesystem::path& target, bool tags, std::uint32_t value) {
+        TableCatalog restored(Config(target));
+        assert(restored.WriteTagsEnabled() == tags);
+        const auto lease = restored.Require("default")->Acquire();
+        assert(((lease->store().features().incompat & kFeatureWriteTags) != 0U) == tags);
+        assert(lease->store().GetBlockBits(0, 0) == Bits(value));
+    };
+    const auto before = root / "before", after = root / "after", by_revision = root / "revision";
+    assert(RestoreArchiveTime(backup, before, archive, 1149U).size() == 1U);
+    verify(before, false, 1U);
+    const auto included = RestoreArchiveTime(backup, after, archive, 1150U);
+    assert(included.size() == 1U && included.front().revision == revision);
+    verify(after, true, 2U);
+    assert(RestoreArchiveRevision(backup, by_revision, archive, revision).revision == revision);
+    verify(by_revision, true, 2U);
+}
+
 void RestoreTimeMatchesModel() {
     const ArchiveTestClock clock(1000U);
     RevisionArchiveFixture fixture(true);
@@ -2388,6 +2436,7 @@ int main() {
     RestoreRevisionMatchesModel();
 #ifdef CHUNKDB_FAILPOINTS
     RestoreTimeMatchesModel();
+    ArchiveRestoreAcrossWriteTagsActivation();
     RestoreTimeWithAppliedSchema(false);
     RestoreTimeWithAppliedSchema(true);
     RestoreTimeWaitsForAQuietCut();

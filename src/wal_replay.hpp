@@ -60,6 +60,7 @@ struct FeedFrameInfo {
     bool gc = false;
     // The frame's MESSAGE TLV.
     std::optional<FeedMessage> message{};
+    std::optional<std::string> tag{};
 };
 // Validates the whole frame's framing and records without applying state.
 // A GROUP frame is refused: no caller admits group members yet.

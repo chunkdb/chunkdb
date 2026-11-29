@@ -2045,20 +2045,108 @@ void ReplacementClaim(bool tls) {
     replacement->Line("ACK " + std::to_string(next)); Unwatch(*replacement);
     assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == next);
 }
-Reply NextChunks(Client& client) {
+Reply NextChunks(Client& client, std::optional<std::string_view> tag = std::nullopt) {
     for (;;) {
         const auto reply = client.Read();
         ExpectType(reply, '>');
         assert(!reply.items.empty());
         if (reply.items[0].value == "chunks") {
             assert(reply.items.size() == 9U);
-            ExpectType(reply.items[7], '_', &reply);
-            ExpectType(reply.items[8], '_', &reply);
+            CheckTag(reply, tag);
             return reply;
         }
         assert(reply.items[0].value == "schema" || reply.items[0].value == "progress");
     }
 }
+
+void WriteTags(bool tls) {
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto admin = harness.Connect();
+    Create(*admin);
+    Client writer(harness.port, tls);
+    const std::string binary("\0\r\n\xff", 4U);
+    const auto bulk = [](std::string_view value) {
+        return "$" + std::to_string(value.size()) + "\r\n" + std::string(value) + "\r\n";
+    };
+    const auto tagged = [&](std::string_view line, std::string_view tag) {
+        writer.Line(line);
+        writer.Send(bulk(tag));
+        return writer.Read();
+    };
+    const auto hello = tagged("HELLO 3 WITH default_tag=$1", binary);
+    const auto& selected = Field(Field(hello, "options"), "default_tag");
+    assert(selected.type == '$' && selected.value == binary && Field(hello, "not_applied").items.empty());
+
+    auto live = harness.Connect(), chunks = harness.Connect(), slot = harness.Connect();
+    (void)Start(live->Command("WATCH t"));
+    (void)Start(chunks->Command("WATCH t CHUNKS"));
+    const auto table = harness.catalog->Find("t");
+    std::vector<Reply> changes;
+    std::vector<std::optional<std::string_view>> tags;
+    const auto expect = [&](std::uint64_t revision, std::size_t blocks, std::optional<std::string_view> tag) {
+        const auto change = NextChange(*live, tag);
+        assert(Change(change, blocks, tag) == revision);
+        assert(Number(NextChunks(*chunks, tag).items[2]) == revision);
+        changes.push_back(change);
+        tags.push_back(tag);
+    };
+
+    const auto first = Set(writer, 1U);
+    expect(first, 1U, binary);
+    // A tag does not turn an unchanged write into a new commit.
+    assert(Number(tagged("SET BLOCK 0 0 IN t n=1 TAG $1", "unused")) == first);
+    expect(Number(tagged("DELETE BLOCK 0 0 FROM t TAG $1", "")), 1U, std::string_view{});
+    const std::string max_tag(kMaxWriteTagBytes, 'x');
+    expect(Number(tagged("SET BLOCK 0 0 IN t n=2 IF n IS NULL TAG $1", max_tag)), 1U, max_tag);
+    const auto form = writer.Command("GET CHUNK 0 0 FROM t");
+    ExpectType(form, '$');
+    writer.Line("SET CHUNK 2 0 IN t $1 IF ABSENT TAG $2");
+    writer.Send(bulk(form.value) + bulk(binary));
+    expect(Number(writer.Read()), 1U, binary);
+    writer.Line("SET CHUNK 3 0 IN t BLOCKS (SET 12 0 n=$1), (SET 13 0 n=7) TAG $2");
+    writer.Send(bulk(std::string_view("\x06\0\0\0\0\0\0\0", 8U)) + bulk(max_tag));
+    expect(Number(writer.Read()), 2U, max_tag);
+    writer.Line("SET BLOCK 0 0 IN t n=3 TAG $1");
+    writer.Send("$-1\r\n");
+    Error(writer.Read(), "INVALID_ARGUMENT");
+
+    // BEGIN fixes the tag. A refusal neither stages a row nor ends the transaction.
+    writer.Ok("BEGIN");
+    Error(tagged("SET BLOCK 1 0 IN t n=8 TAG $1", "different"), "INVALID_ARGUMENT");
+    assert(writer.Command("GET BLOCK 1 0 FROM t").type == '_');
+    assert(tagged("SET BLOCK 0 0 IN t n=3 TAG $1", binary).type == '_');
+    assert(writer.Command("SET BLOCK 4 0 IN t n=4").type == '_');
+    expect(Number(writer.Command("COMMIT")), 2U, binary);
+
+    // An explicit BEGIN tag takes precedence over the default, even empty.
+    assert(tagged("BEGIN TAG $1", "").value == "OK");
+    Error(tagged("DELETE BLOCK 0 0 FROM t TAG $1", binary), "INVALID_ARGUMENT");
+    assert(tagged("DELETE BLOCK 0 0 FROM t TAG $1", "").type == '_');
+    expect(Number(writer.Command("COMMIT")), 1U, std::string_view{});
+    admin->Ok("BEGIN");
+    admin->Line("SET BLOCK 0 0 IN t n=8 TAG $1");
+    admin->Send(bulk(""));
+    Error(admin->Read(), "INVALID_ARGUMENT");
+    admin->Ok("ROLLBACK");
+    expect(Set(*admin, 5U), 1U, std::nullopt);
+
+    FeedSlotTestAccess::Sync(*table);
+    (void)Start(slot->Command("WATCH t SLOT 'consumer'"));
+    for (std::size_t i = 0; i < changes.size(); ++i) (void)ChangeFrom(*slot, slot->Read(), &changes[i], tags[i]);
+    Unwatch(*slot);
+    Unwatch(*chunks);
+    Unwatch(*live);
+
+    // The decoder rejects an oversized tag from its header, without waiting
+    // for the body of the parameter.
+    auto oversized = harness.Connect();
+    oversized->Send("BEGIN TAG $1\r\n$257\r\n");
+    const auto refused = oversized->Read();
+    Error(refused, "PROTOCOL");
+    assert(refused.value.find("reason=parameter_frame_limit") != std::string::npos);
+    Closed(*oversized);
+}
+
 void ChunkForms(bool tls) {
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
     auto writer = harness.Connect();
@@ -2327,17 +2415,22 @@ void SlotPartitions(bool tls) {
     const auto attached = writer->Command("SHOW SLOTS ON t");
     for (const auto& partition : Field(Slot(attached, "t", "workers"), "partitions").items) assert(Boolean(Field(partition, "attached")));
     const auto first = Set(*writer, 7, 0);
-    writer->Ok("BEGIN");
+    constexpr std::string_view tag = "partitioned";
+    writer->Line("BEGIN TAG $1");
+    writer->Send("$11\r\npartitioned\r\n");
+    const auto begun = writer->Read();
+    ExpectType(begun, '+');
+    assert(begun.value == "OK");
     ExpectType(writer->Command("SET BLOCK 0 0 IN t n = 8"), '_');
     ExpectType(writer->Command("SET BLOCK 28 0 IN t n = 9"), '_');
     const auto both = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*table);
     assert(Change(NextChange(*one)) == first);
     // One commit reaches each watch with the blocks of its partition.
-    const auto left = NextChange(*one);
-    assert(Change(left) == both && left.items[6].items[0].items[0].value == "0");
-    const auto right = NextChange(*zero);
-    assert(Change(right) == both && right.items[6].items[0].items[0].value == "28");
+    const auto left = NextChange(*one, tag);
+    assert(Change(left, 1U, tag) == both && left.items[6].items[0].items[0].value == "0");
+    const auto right = NextChange(*zero, tag);
+    assert(Change(right, 1U, tag) == both && right.items[6].items[0].items[0].value == "28");
     assert(!zero->Ready(100ms));
     zero->Line("ACK " + std::to_string(both)); Unwatch(*zero);
     one->Line("ACK " + std::to_string(first)); Unwatch(*one);
@@ -2352,8 +2445,8 @@ void SlotPartitions(bool tls) {
     // A watch of every partition starts at the lowest position and skips what each partition acknowledged.
     auto all = harness.Connect();
     assert(Start(all->Command("WATCH t SLOT 'workers'")).second == first);
-    const auto replay = NextChange(*all);
-    assert(Change(replay) == both && replay.items[6].items[0].items[0].value == "0");
+    const auto replay = NextChange(*all, tag);
+    assert(Change(replay, 1U, tag) == both && replay.items[6].items[0].items[0].value == "0");
     const auto later = Set(*writer, 10, 28); FeedSlotTestAccess::Sync(*table);
     assert(Change(NextChange(*all)) == later);
     Error(other->Command("WATCH t SLOT 'workers' PARTITION 0"), "SLOT_BUSY");
@@ -5038,6 +5131,7 @@ int main(int argc, char** argv) {
         run("terminal-ACK", TerminalErrorBeforeAck);
         run("drop-user-during-slot-attach", DropUserDuringSlotAttach);
         run("chunk-forms", ChunkForms);
+        run("write-tags", WriteTags);
         run("persistent-filters", PersistentFilterDelivery);
         run("several-area-slot", SeveralAreaSlot);
         run("historical-schema", HistoricalSchemas); run("historical-schema-dimensional", HistoricalSchemasDimensional); run("held-lease", ArchiveWhileLeaseHeld);

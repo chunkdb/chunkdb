@@ -153,6 +153,7 @@ std::shared_ptr<const FeedEntry> PartitionFeedEntry(const std::shared_ptr<const 
     kept->chunk_columns = entry->chunk_columns;
     kept->messages = entry->messages;
     kept->message_chunk = entry->message_chunk;
+    kept->tag = entry->tag;
     std::copy_if(entry->blocks.begin(), entry->blocks.end(), std::back_inserter(kept->blocks), selected);
     std::copy_if(entry->chunk_changes.begin(), entry->chunk_changes.end(), std::back_inserter(kept->chunk_changes), selected);
     std::copy_if(entry->chunk_forms.begin(), entry->chunk_forms.end(), std::back_inserter(kept->chunk_forms), selected);

@@ -328,7 +328,8 @@ void ChunkStore::WriteBlockBitsLocked(
     const bool payload_changed = next_bytes != previous_bytes;
     const bool presence_changed = previous_presence_byte != next_presence_byte;
     // A write that publishes a message commits even when it changes nothing.
-    const FeedMessage* const message = WriteMessage();
+    const auto* metadata = WriteMetadataForWal();
+    const auto* message = metadata ? metadata->message : nullptr;
     if (!payload_changed && !presence_changed && message == nullptr) {
         return;
     }
@@ -372,7 +373,7 @@ void ChunkStore::WriteBlockBitsLocked(
         else commit_time_ms = (pinned_commit_time_ms, ...);
         // One mutation is one WAL frame, applied all-or-nothing on replay.
         WalFrameBuilder frame(&regular_chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, metadata ? metadata->tag : nullptr);
         if (payload_changed) {
             frame.AppendSpan(
                 static_cast<std::uint32_t>(begin_byte),
@@ -1266,7 +1267,8 @@ void ChunkStore::WriteBlockColumnsLocked(
         }
     }
     // A write that publishes a message commits even when it changes nothing.
-    const FeedMessage* const message = WriteMessage();
+    const auto* metadata = WriteMetadataForWal();
+    const auto* message = metadata ? metadata->message : nullptr;
     if (!presence_changed && var_update.empty() && std::none_of(ranges.begin(), ranges.end(), changed) &&
         message == nullptr) {
         return;
@@ -1318,7 +1320,7 @@ void ChunkStore::WriteBlockColumnsLocked(
         else commit_time_ms = (pinned_commit_time_ms, ...);
         // One mutation is one WAL frame, applied all-or-nothing on replay.
         WalFrameBuilder frame(&chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, metadata ? metadata->tag : nullptr);
         for (const auto& range : ranges) {
             if (changed(range)) {
                 frame.AppendSpan(
@@ -1708,7 +1710,8 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
     // a record.
     const bool first_write = force_write && !regular_chunk->written;
     // A write that publishes a message commits even an unchanged state.
-    const FeedMessage* const message = WriteMessage();
+    const auto* metadata = WriteMetadataForWal();
+    const auto* message = metadata ? metadata->message : nullptr;
     const bool unchanged = !payload_changed && !presence_changed && var_update.empty() && !metadata_changed && !first_write;
     if (unchanged && message == nullptr) {
         return regular_chunk->version;
@@ -1750,7 +1753,7 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
         // A full-chunk replace can span several records; the frame makes the
         // whole replace atomic across crash recovery.
         WalFrameBuilder frame(&regular_chunk->wal_batch, geometry_.layout().schema().version, {}, SlotWriteUser(),
-            false, message);
+            false, message, metadata ? metadata->tag : nullptr);
         const bool log_payload = payload_changed || first_write;
         // An unchanged state keeps its presence as the frame's record.
         const bool log_presence = presence_changed || first_write || unchanged;

@@ -78,6 +78,7 @@ Creation prepares a complete table under `.chunkdb.staging/`, publishes it by a 
 RESTORE TABLE builds its table the same way: it copies the backed-up table under `.chunkdb.staging/`, rebinds it to a new epoch and syncs it before that rename.
 `chunkdb_restore --table` does the same offline; with `--area` it first removes from the copy the images, WALs and coordinate-index records of chunks outside the area, rewriting each changed log and the inventory with synced atomic replacement.
 When the named backup path is missing at source resolution, RESTORE TABLE returns INVALID_ARGUMENT before creating a staged table.
+If the destination enables `write_tags`, RESTORE TABLE can add that bit to the staged table manifest after validating the backup and its WALs under their source feature masks.
 
 During `--until-revision` and `--until-time`, the destination's `.chunkdb.restore.incomplete` starts with the ASCII string `chunkdb archive revision restore` and a newline. It then contains a phase byte (0 for staging, 3 for installed), zero or more entries, and a little-endian CRC32 over the preceding bytes. Phase 3 inserts three 32-byte digests after the phase byte in order. They hold the selected catalog seal's coverage, the request SHA-256, and the installed catalog SHA-256. The request hash covers the serialized source backup marker, the seal coverage, a selector byte (0 for revision, 1 for time), the requested point as a little-endian `u64`, the canonical backup and archive paths (each a little-endian `u64` length followed by UTF-8 bytes), then the table selector bytes. The catalog hash covers the directory manifest's SHA-256 followed by each table in name order, with a name length `u8`, its name, and the table manifest's SHA-256. Phases 1 and 2 from earlier builds lack the new request or catalog identity and cannot complete publication automatically.
 
@@ -140,7 +141,7 @@ Manifests, images, and WAL headers carry three `u32` feature sets: `incompat`, `
 Unknown `incompat` bits refuse opening; unknown `ro_compat` bits permit only read-only opening; unknown `compat` bits may be ignored.
 The server opens read-write and therefore refuses either of the first two unknown sets; with `--read-only` it refuses only unknown `incompat` bits.
 
-<!-- Next free incompatibility bit is 0x2000 (0x400 for write_tags, 0x1000 for secondary_indexes). -->
+<!-- Next free incompatibility bit is 0x2000. -->
 
 | Bit mask | Feature | Scope and owned metadata |
 |---|---|---|
@@ -156,6 +157,8 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x200` | `messages` | Directory and tables own MESSAGE WAL TLVs. |
 | `0x800` | `wal_archive` | Directory owns continuous WAL archive chains. Archiving must be enabled explicitly. |
 | `0x1000` | `secondary_indexes` | Directory records explicit index activation. Tables with index definitions record option 17. |
+| `0x4000` | `wal_archive_time` | Directory owns the durable time floor for certified WAL archive bounds. |
+| `0x400` | `write_tags` | Directory and tables own WRITE_TAG WAL TLVs. |
 
 `commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.
 Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
@@ -474,12 +477,17 @@ TLVs fill their declared area exactly; each known type appears at most once:
 | 3 USER | nonempty writer-identity bytes, requiring the feed-slots feature; absent for anonymous writes |
 | 4 GROUP | reserved for commit groups: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal. Serving replay refuses GROUP frames, including in a table with `commit_groups`. |
 | 5 MESSAGE | channel length `u8` (1–63), the channel (`[a-z_][a-z0-9_.]*`), then 0–16384 message bytes, requiring the `messages` feature; never in a collection frame |
+| 6 WRITE_TAG | 0–256 opaque bytes, requiring the `write_tags` feature in the table manifest; forbidden in a collection frame |
 
 All TLVs including their four-byte headers must fit the 65535-byte area; TAG's usable size therefore depends on other metadata in the frame.
 GROUP is exactly 32 bytes, its count is positive and its ordinal is below that count.
 A commit's MESSAGE is on one frame only: a single-chunk write's frame, or a transaction's first frame in coordinate order; see [Messages](design/MESSAGES.md).
 An unchanged write that publishes a message still logs a record, its unchanged presence or state, which replay applies without effect.
 Replay validates MESSAGE with the frame and does not apply it to chunk state.
+WRITE_TAG carries the client tag for the whole commit, separate from type 1 TAG. A present zero-length WRITE_TAG is an empty tag. Untagged commits omit the field and their frame encoding stays the same.
+A tagged commit includes it on exactly one frame, the standalone write's frame or the transaction's first frame in coordinate order.
+A WAL created before feature activation keeps its file header and can carry WRITE_TAG once the table manifest enables it.
+Replay checks the TLV with the frame and leaves chunk state alone. Live feed and slot replay obtain the tag from the frame.
 Collection frames have no TAG and zero spans for the full payload/presence.
 They have an empty VAR_REPLACE when the schema has variable columns.
 Archives apply them without an extra user change.

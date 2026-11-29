@@ -54,7 +54,7 @@ retained_deletion_floor = 0
 ## Syntax
 
 ```text
-BEGIN [READ ONLY]
+BEGIN [READ ONLY | TAG $n]
 COMMIT
 ROLLBACK
 ```
@@ -62,6 +62,7 @@ ROLLBACK
 ## Arguments
 
 - `READ ONLY`: the transaction only reads, keeps no read set and may run SCAN CHUNKS.
+- `TAG $n` sets the transaction's [write tag](../PROTOCOL.md#write-tags) to a parameter of 0 to 256 bytes. Plain BEGIN uses the HELLO default if supplied.
 
 The first executable statement after BEGIN, including PING or DESCRIBE, captures a snapshot of the tables the session can read.
 Each table has its own revision in that snapshot. A later statement uses the revision captured for its table.
@@ -104,6 +105,7 @@ COMMIT checks the identities and snapshot registrations of the tables used by a 
 DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a COMMIT that has already admitted the affected tables. If the catalog change happens first, COMMIT reports `CONFLICT reason=table_changed` for an affected table the transaction used.
 DESCRIBE inside a transaction reports the snapshot revision for its table as metadata. COMMIT checks the table identity and snapshot registration. It validates data through the transaction's block and whole-chunk dependencies.
 Ordinary statement errors leave the transaction open without applying the failed statement.
+A write with an explicit tag must match the tag chosen by BEGIN. A mismatch, including supplying an empty tag when BEGIN chose no tag, receives INVALID_ARGUMENT.
 CANCEL and a statement timeout can stop a running statement before its decision. An ordinary statement stop leaves the transaction open. Once COMMIT takes ownership of the transaction, it closes the transaction even if it reports an error.
 An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING observe the block in the transaction's view. CONDITION_FAILED leaves the transaction open. [Expressions](EXPRESSIONS.md#in-writes)
 Block reads and writes depend on the block's original presence and exact stored values. Disjoint edits in one chunk can both commit.

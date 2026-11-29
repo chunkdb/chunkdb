@@ -107,6 +107,8 @@ For each selected table, choose the first such certifying seal, then stop immedi
 
 Transactions within a table have one revision and commit timestamp across their WAL frames and therefore stay whole. Followers lack a certified time bound because the archive does not receive a primary clock watermark. When cross-table groups are admitted to archive restore, their shared decision must lower the per-table cuts together if any participant lies beyond its cut.
 
+A table manifest at the selected seal can precede write-tag activation even when a later time certificate covers a tagged frame at or before the restored cut. Restore validates the frame under the certifier's feature mask and enables `write_tags` in the restored catalog and its table manifests if the installed prefix needs it.
+
 ## Backup scope
 
 BACKUP STREAM sends the full catalog in a single container, which ordinary offline restore accepts. Selecting tables with a TABLES clause is a proposal.

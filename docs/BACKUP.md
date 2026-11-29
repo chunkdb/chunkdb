@@ -92,6 +92,7 @@ chunkdb_restore /backups/snapshot /var/lib/chunkdb/restored --archive /backups/a
 Restore rolls each sealed table forward to the revision recorded for it and prints a diagnostic for every busy, fenced or otherwise unsealed table it omits.
 Archive restore refuses a backup that skipped damaged chunks of any table it would restore.
 If a restored table's archived manifest contains secondary index definitions, the restored catalog records the index feature and the writer rebuilds the derived index files on open.
+Archive restore enables `write_tags` in the restored catalog and tables when a selected table manifest enables it or the restored WAL prefix contains a tagged write.
 The diagnostic gives the table's last sealed revision when known and its fence reason when present.
 Point the tools at a complete local copy if you shipped the archive with `--archive-command`.
 The archive path you specify may be a symlink; restore and verification refuse symlinks and reparse points in the archive paths they open below that root.
@@ -187,8 +188,10 @@ RESTORE TABLE copies one table of a completed backup under `--backup-dir` into a
 The new table gets a new epoch with the backed-up epoch and cut as its lineage and appears when publication succeeds. An interruption before publication leaves the table name unused. A writer restart removes abandoned staging data.
 Server shutdown, CANCEL, KILL CONNECTION or a statement timeout can stop an online restore before its publication decision. A client disconnect alone leaves the restore running. Use SHOW CONNECTIONS to see the copy's progress.
 The backed-up table must have `table_lineage` and options the server's option flags allow.
-Its other table features must match the destination except for `commit_groups`, which follows the destination directory's owner.
+`commit_groups` follows the destination directory's owner.
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
+RESTORE TABLE can bring a table from a backup taken before `write_tags` was enabled into a directory that enables it. A backup that requires `write_tags` needs the feature enabled at the destination.
+All other table features must match the destination.
 SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE removes the replaced data now under the other name.
 A consumer of `world` then sees the restored epoch and resumes by its [lineage](CHANGE_FEED.md) or receives resync.
 After the swap, `world` reports each unchanged chunk at a version above every version it gave before, so an IF VERSION write with a version read before the swap is refused; read the chunk again first.

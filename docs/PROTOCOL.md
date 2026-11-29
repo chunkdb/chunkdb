@@ -76,7 +76,9 @@ Keys are case-insensitive. Duplicates and invalid known values receive INVALID_A
 Unknown keys are accepted and reported with `reason=unknown_option`.
 Before authentication HELLO takes at most 12 parameters; a HELLO with more receives PROTOCOL and closes without its frames being read.
 
-`default_tag` accepts text, bytes or a parameter of at most 256 bytes. It has no effect on writes and is reported in `not_applied` with `reason=implementation_pending`.
+When the data directory has `write_tags` enabled, the applied `default_tag` appears in `options` as bulk bytes, including a zero-length value when explicitly supplied.
+Before activation, HELLO reports a requested `default_tag` in `not_applied` with `reason=feature_disabled`. Reconnect after activation to apply it.
+HELLO takes it as a text literal, hex byte literal, or binary parameter of at most 256 bytes. NULL is invalid.
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 Options become visible only after authentication succeeds.
 
@@ -110,6 +112,7 @@ The HELLO reply advertises the following capabilities.
 - `block_batches`
 - `secondary_indexes`
 - `failover`
+- `write_tags`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -226,10 +229,12 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | Expression | The type of the column operand it meets ([Conditions](CQL.md#conditions)). |
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
+| TAG $n | The write tag as 0–256 binary bytes. |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK, DELETE BLOCK and SET CHUNK BLOCKS, it also bounds the sum of actual declared frame lengths at 67117056 bytes, plus `limits.max_message_bytes` for a PUBLISH parameter. Each header is checked before allocating or reading its payload; small values remain accepted when their columns allow larger maxima. NULL frames add no payload bytes. The binary form of SET CHUNK has a separate chunk-form bound.
-An oversized typed frame ordinarily closes the connection with PROTOCOL. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=invalid_argument`.
+For SET BLOCK, DELETE BLOCK and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
+The TAG allowance applies even to an empty tag frame. Each header is checked before its payload is read or allocated. NULL frames add no payload bytes. SET CHUNK with a chunk-form parameter has its own form bound. Small values remain accepted when their columns allow larger maxima.
+An oversized typed frame ordinarily closes the connection with `PROTOCOL reason=parameter_frame_limit`. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=statement_parameter_limit`.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
 Recoverable HELLO syntax and option errors drain their frames before replying, so a later handshake remains correctly framed.
@@ -314,9 +319,21 @@ The rows are read under the write's lock and the reply is written after that loc
 A connection that closes after the commit point and before the whole reply arrives leaves the outcome unknown to the client: the write may be applied.
 Read the block to inspect its state before deciding whether to resend the write after a lost reply.
 
+## Write tags
+
+`TAG $n` is the final clause of SET BLOCK, DELETE BLOCK, and every SET CHUNK form, after any IF, RETURNING, and PUBLISH clauses.
+The parameter is a bulk frame of 0 to 256 bytes. A NULL tag parameter receives INVALID_ARGUMENT. A declared frame length over 256 receives `PROTOCOL reason=parameter_frame_limit` and closes the connection before the body is read.
+An explicit tag overrides the HELLO `default_tag` on a standalone write, including when the explicit tag is empty.
+Inside a read-write transaction, `BEGIN TAG $n` takes precedence over the HELLO default, and plain BEGIN captures that default if supplied.
+All its writes use this one tag. An explicit statement tag must match byte for byte, including presence. A mismatch receives INVALID_ARGUMENT and leaves the transaction open without staging the statement.
+BEGIN READ ONLY takes no TAG clause and ignores the HELLO default.
+
+An effective tag on a write requires the table's `write_tags` feature. Before an administrator runs `ENABLE FEATURE 'write_tags'`, a write with an explicit tag receives `INVALID_ARGUMENT reason=feature_disabled`.
+Tags do not change write replies or cause a commit on their own. They accompany successful changes in live delivery and durable-slot catch-up.
+
 ## Messages
 
-`PUBLISH 'channel' message` at the end of SET BLOCK, DELETE BLOCK or SET CHUNK publishes a message in the write's commit; see [Blocks](reference/BLOCKS.md#publish).
+`PUBLISH 'channel' message` on SET BLOCK, DELETE BLOCK or SET CHUNK publishes a message in the write's commit; see [Blocks](reference/BLOCKS.md#publish).
 The reply is the write's usual reply; a write that publishes always commits, even when its data are unchanged.
 Inside a transaction the write stages the message and COMMIT publishes it; a transaction publishes at most one.
 The change of that commit carries the message, see [WATCH](#watch-and-durable-slots), and a slot replays it from retained history.
@@ -414,7 +431,8 @@ The following list notation describes push elements, rather than literal wire by
 
 When no catalog change is pending for a watch, `progress` can advance it past one or more invisible revisions, as described in [WATCH CATALOG](reference/FEED.md#watch-catalog).
 
-Change and chunks frames encode `tag` and `txn` as null. A schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
+The `tag` in a change or chunks push is bulk bytes (possibly empty) for a tagged commit, or null for an untagged commit. `txn` is null.
+A schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
 The trailing `messages` element is specific to change and chunks pushes. Replication commits carry ten elements.
 Resync lineage fields are null when no parent lineage is recorded.
 
@@ -457,6 +475,7 @@ Every nonnull form retains that chunk's producing version and time, which can pr
 Each `chunk_changes` row contains the active chunk coordinates followed by complete before and after metadata rows.
 A null metadata before row means no prior written identity, or NO BEFORE was requested. NO BEFORE encodes both block and metadata before positions as null.
 Block projections preserve all metadata columns; empty metadata domains emit no metadata-change rows.
+CHUNKS pushes that carry a tag are delivered individually, including when the watch is lagging.
 
 A slot permits one watch per partition; a slot created without PARTITIONS has one, and `WATCH ... SLOT 's' PARTITION p, ...` holds some partitions of a partitioned slot, see [partitions](reference/FEED.md#partitions).
 A watch asking for a partition another watch holds receives SLOT_BUSY, and a lost slot receives SLOT_LOST.

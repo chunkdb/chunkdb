@@ -25,6 +25,10 @@ Without IF it has the ordinary write guarantees in the table above. With IF it u
 The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
 In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
 
+A [write tag](PROTOCOL.md#write-tags) is covered by the WAL frame's header checksum and has the durability of the write or COMMIT it accompanies.
+For a transaction, the first frame carries the tag and the transaction intent governs recovery of every frame. Recovery keeps the tag with the commit or removes it with the rolled-back frames.
+Durable slots replay tags from their retained live and archived WALs across restart. Chunk images omit tags, and a backup preserves tags only in the WAL frames included in its state cut.
+
 ## Transaction inputs and writes
 
 A transaction may read several tables and write one. COMMIT validates recorded reads from other tables under shared chunk locks held through publication of the write table. DESCRIBE's snapshot revision adds no chunk read dependency. A validation conflict occurs before the writer publishes the intent covering its changed chunks.

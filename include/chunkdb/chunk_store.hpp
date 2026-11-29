@@ -45,7 +45,7 @@ namespace chunkdb {
 class ChangeFeed;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
-struct FeedMessage;
+struct WriteMetadata;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
@@ -1433,7 +1433,7 @@ class ChunkStore {
     // The message the current write scope publishes (ScopedWriteMessage), or
     // null. Throws before anything is staged when the table lacks the
     // `messages` feature.
-    [[nodiscard]] const FeedMessage* WriteMessage() const;
+    [[nodiscard]] const WriteMetadata* WriteMetadataForWal() const;
 
   private:
     friend class StoreResources;
