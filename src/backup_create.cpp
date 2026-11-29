@@ -1,15 +1,19 @@
 #include "backup.hpp"
+#include "wal_archive.hpp"
 #include "backup_directory.hpp"
 #include "backup_windows_path.hpp"
 
-#include <chrono>
+#include <algorithm>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 
 #include "checkpoint.hpp"
+#include "chunk_check.hpp"
 #include "statement_control.hpp"
 #include "file_permissions.hpp"
 #include "change_feed.hpp"
@@ -18,6 +22,7 @@
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slots.hpp"
 #include "migrations_records.hpp"
 #include "snapshot_generation.hpp"
@@ -69,8 +74,6 @@ void TableCatalog::BackupStream(const BackupStreamRequest& request) {
 BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
     const BackupStreamRequest* stream) {
     RequireWritable("backup");
-    if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
-    std::shared_lock feature_metadata(feature_metadata_gate_, std::adopt_lock);
     migration_health_->Check();
     if (config_.allow_multiple_processes)
         throw std::invalid_argument("backup requires a single-process catalog");
@@ -87,20 +90,22 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         hook(BackupTestHook::Point::kAfterTargetGuard);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_TARGET_GUARD_ONCE");
     }
-    const auto source_manifest = ReadDataDirManifest(config_.data_dir);
-    if (!source_manifest) throw std::runtime_error("backup source catalog manifest disappeared");
-    if (!source_manifest->commit_owner && std::filesystem::symlink_status(config_.data_dir / "chunkdb.groups.owner").type() !=
-            std::filesystem::file_type::not_found) throw std::runtime_error("unclaimed canonical commit owner exists");
-    const auto owner_bytes = source_manifest->commit_owner ?
-        CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *source_manifest->commit_owner) : std::vector<std::uint8_t>{};
+    const auto source_id = [&] {
+        if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
+        std::shared_lock feature_metadata(feature_metadata_gate_, std::adopt_lock);
+        migration_health_->Check();
+        const auto source = ReadDataDirManifest(config_.data_dir);
+        if (!source) throw std::runtime_error("backup source catalog manifest disappeared");
+        return source->data_dir_id;
+    }();
     // The writer lock and backup guard exclude every other backup of this
     // catalog, so staging left by earlier ones is removed before this one stages.
-    RemoveOrphanedBackupStaging(config_.data_dir, source_manifest->data_dir_id);
+    RemoveOrphanedBackupStaging(config_.data_dir, source_id);
     const auto stage_alias = config_.data_dir / kBackupStagingName;
     // Staging roots intentionally allow a configured directory alias.
     const auto stage_parent = CanonicalBackupPath(stage_alias);
     EnsureDirectoryPathExists(stage_parent, false);
-    const auto stage_path = stage_parent / (StoreIdHex(source_manifest->data_dir_id) + "." + StoreIdHex(NewStoreId()));
+    const auto stage_path = stage_parent / (StoreIdHex(source_id) + "." + StoreIdHex(NewStoreId()));
     hook(BackupTestHook::Point::kBeforeStagingCreate, stage_path.filename().string());
     if (!CreateOwnerOnlyDirectory(stage_path))
         throw std::runtime_error("backup staging directory already exists");
@@ -108,7 +113,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     StagingCleanup staging{stage_path};
     SyncDirectoryPath(stage_parent);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_CREATE_ONCE");
-    WriteBackupStagingOwner(staging.path, source_manifest->data_dir_id);
+    WriteBackupStagingOwner(staging.path, source_id);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_OWNER_ONCE");
     const auto capture = stream ? staging.path / "capture" : staging.path;
     std::vector<PinnedFile> files;
@@ -126,28 +131,99 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         std::filesystem::create_hard_link(source, capture / relative);
         files.push_back({relative, required, observed});
     };
+    std::optional<CommitOwnerScope> commit_owner;
+    std::vector<std::uint8_t> owner_bytes;
     {
+        if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
+        std::shared_lock feature_metadata(feature_metadata_gate_, std::adopt_lock);
+        // Releases after metadata on failures during the common-cut phase.
+        std::unique_lock<BackupMaintenanceGate> cut_admission;
         auto metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
-        migration_health_->Check();
-        if (ReadMigrationJournal(config_.data_dir)) throw MigrationRecoveryRequiredError("backup requires completed migrations");
-        std::vector<std::shared_ptr<Table>> tables;
-        std::string fenced;
-        {
-            std::shared_lock lock(tables_mutex_);
-            for (const auto& [_, table] : tables_) tables.push_back(table);
-            if (!fenced_.empty()) fenced = fenced_.begin()->first;
+        struct CaptureTable {
+            std::shared_ptr<Table> table{};
+            std::optional<Table::BackupPin> pin{};
+            std::unique_lock<BackupMaintenanceGate> maintenance{};
+            std::uint64_t cut = 0U;
+        };
+        const auto inventory = [&] {
+            migration_health_->Check();
+            if (ReadMigrationJournal(config_.data_dir)) throw MigrationRecoveryRequiredError("backup requires completed migrations");
+            std::vector<CaptureTable> tables;
+            std::string fenced;
+            {
+                std::shared_lock lock(tables_mutex_);
+                tables.reserve(tables_.size());
+                for (const auto& [_, table] : tables_) tables.push_back({.table = table});
+                if (!fenced_.empty()) fenced = fenced_.begin()->first;
+            }
+            // A fenced table is out of service, not absent: the copy would lack it.
+            if (!fenced.empty()) ThrowIfFenced(fenced);
+            return tables;
+        };
+        auto tables = inventory();
+        if (tables.size() > 1U) {
+            // Drop both holds before taking exclusive feature admission in
+            // the normal lock order. Refresh the inventory because metadata
+            // or a lease cohort could have been admitted in between.
+            metadata.unlock();
+            feature_metadata.unlock();
+            cut_admission = CancellableLock(feature_metadata_gate_, options.cancelled);
+            metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
+            tables = inventory();
         }
-        // A fenced table is out of service, not absent: the copy would lack it.
-        if (!fenced.empty()) ThrowIfFenced(fenced);
-        for (const auto& table : tables) {
+        // Record the last published archive seal before sampling table revisions.
+        if (!stream && archiver_) {
+            const auto seal = archiver_->BackupSeal();
+            if (seal != 0U) record.archive_anchor = BackupRecord::ArchiveAnchor{archiver_->ChainId(), seal};
+        }
+        const auto current = ReadDataDirManifest(config_.data_dir);
+        if (!current || current->data_dir_id != source_id)
+            throw std::runtime_error("backup source catalog identity changed");
+        commit_owner = current->commit_owner;
+        if (commit_owner)
+            owner_bytes = CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *commit_owner);
+        else if (std::filesystem::symlink_status(config_.data_dir / "chunkdb.groups.owner").type() !=
+                std::filesystem::file_type::not_found) throw std::runtime_error("unclaimed canonical commit owner exists");
+        const auto pin_table = [&](CaptureTable& entry) {
             CheckCancelled(options.cancelled);
-            hook(BackupTestHook::Point::kBeforeTablePin, table->name());
-            std::optional<Table::BackupPin> pin;
-            try { pin.emplace(table->PinForBackup(options.cancelled)); }
-            catch (const TableNotFoundError&) { ThrowIfFenced(table->name()); continue; }
-            auto& store = pin->store();
-            hook(BackupTestHook::Point::kBeforeMaintenanceWait, table->name());
-            auto maintenance = CancellableLock(store.backup_maintenance_mutex_, options.cancelled);
+            hook(BackupTestHook::Point::kBeforeTablePin, entry.table->name());
+            try { entry.pin.emplace(entry.table->PinForBackup(options.cancelled)); }
+            catch (const TableNotFoundError&) { ThrowIfFenced(entry.table->name()); throw; }
+            hook(BackupTestHook::Point::kBeforeMaintenanceWait, entry.table->name());
+            entry.maintenance = CancellableLock(entry.pin->store().backup_maintenance_mutex_, options.cancelled);
+        };
+        const bool common_cut = tables.size() > 1U;
+        for (auto& entry : tables) pin_table(entry);
+        if (common_cut) {
+            // Establish every maintenance hold before any revision is read.
+            // After the cut, checkpoints must not replace files with newer images.
+            std::vector<Table*> ordered;
+            ordered.reserve(tables.size());
+            for (const auto& entry : tables) ordered.push_back(entry.table.get());
+            std::sort(ordered.begin(), ordered.end(), [](const Table* first, const Table* second) {
+                return first->store_id() < second->store_id();
+            });
+            std::vector<Table::AdmissionPause> paused;
+            paused.reserve(tables.size());
+            for (auto* table : ordered) paused.push_back(table->PauseAdmission(options.cancelled));
+            for (auto& entry : tables)
+                entry.cut = entry.pin->store().version_clock_.load(std::memory_order_seq_cst) - 1U;
+            CheckCancelled(options.cancelled);
+            // Release admission before linking, flushing, replaying or copying files.
+        } else if (!tables.empty()) {
+            auto& entry = tables.front();
+            entry.cut = entry.pin->store().version_clock_.load(std::memory_order_seq_cst) - 1U;
+        }
+        // Freeze the root manifest while feature admission is still held.
+        // The table pins preserve the stores while their own files are linked.
+        const auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize);
+        if (cut_admission.owns_lock()) cut_admission.unlock();
+        else feature_metadata.unlock();
+        for (auto& entry : tables) {
+            const auto& table = entry.table;
+            auto pin = std::move(*entry.pin);
+            auto maintenance = std::move(entry.maintenance);
+            auto& store = pin.store();
             const auto require_healthy = [&] {
                 store.ThrowIfDurabilityPoisoned();
                 if (store.coordinate_index_->failed())
@@ -156,13 +232,13 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                     throw std::runtime_error("backup refuses a failed snapshot generation");
             };
             require_healthy();
-            const auto cut = store.version_clock_.load(std::memory_order_seq_cst) - 1U;
+            const auto cut = entry.cut;
             hook(BackupTestHook::Point::kAfterCut, table->name(), cut);
-            while (!store.write_producers_->Completed(store.version_clock_, cut)) {
-                hook(BackupTestHook::Point::kWaitingForCompletion, table->name(), cut);
-                // Waiting work stays on this side: mutations only publish and
-                // clear their own cache-line bound, without locks or wakeups.
-                std::this_thread::yield();
+            if (!store.write_producers_->Completed(store.version_clock_, cut)) {
+                const auto waiting = [&] { hook(BackupTestHook::Point::kWaitingForCompletion, table->name(), cut); };
+                (void)store.write_producers_->WaitCompleted(store.version_clock_, cut, std::nullopt,
+                    options.cancelled, std::ref(waiting));
+                CheckCancelled(options.cancelled);
             }
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_CUT_ONCE");
             require_healthy();
@@ -206,7 +282,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 std::unique_lock registry_lock(store.large_chunks_mutex_);
                 const auto registered = store.large_chunks_.find(lc);
                 std::shared_ptr<ChunkStore::LargeChunk> large;
-                std::unique_lock<std::mutex> large_lock;
+                std::unique_lock<ChunkStore::CacheMutex> large_lock;
                 if (registered != store.large_chunks_.end()) {
                     large = registered->second;
                     large_lock = std::unique_lock(large->mutex);
@@ -275,7 +351,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             save(table_root / ".chunkdb.initialized", initialized);
             if (auto slots = ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims())) {
                 slots->durable_watermark = std::min(slots->durable_watermark, cut);
-                for (auto& slot : slots->slots) slot.written = std::min(slot.written, slots->durable_watermark);
+                for (auto& slot : slots->slots) LowerFeedSlotRecordPositions(slot, slots->durable_watermark);
                 save(table_root / kFeedSlotsFileName, SerializeFeedSlotRecords(*slots));
             }
             record.tables.push_back({table->name(), store.store_id_, cut});
@@ -283,9 +359,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_PIN_ONCE");
         }
         migration_health_->Check();
-        save("chunkdb.manifest", LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize));
-        if (!owner_bytes.empty()) {
-            if (CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *source_manifest->commit_owner) != owner_bytes)
+        save("chunkdb.manifest", catalog_manifest);
+        if (commit_owner) {
+            if (CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *commit_owner) != owner_bytes)
                 throw std::runtime_error("backup owner changed during table capture");
             save("chunkdb.groups.owner", owner_bytes);
         }
@@ -299,6 +375,53 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     const auto copy_target = stream ? staging.path / "copy" : target;
     if (stream) EnsureBackupDirectory(copy_target / "tables");
     std::map<std::string, std::unique_ptr<RetainedBackupIndex>> retained_indexes;
+    if (options.skip_damaged) {
+        // A chunk whose staged image or WAL fails the chunkdb_verify checks
+        // is left out whole, before any file is copied.
+        std::map<std::string, StoreManifest> manifests;
+        std::set<std::pair<std::string, ChunkCoord>> chunks, damaged;
+        // The pinned WAL prefix: the live file may grow while it is checked.
+        std::map<std::pair<std::string, ChunkCoord>, std::uint64_t> wal_prefixes;
+        for (const auto& file : files) {
+            if (file.relative.extension() != ".chk" && file.relative.extension() != ".wal") continue;
+            const auto table_name = std::next(file.relative.begin())->string();
+            const auto table_dir = capture / "tables" / table_name;
+            auto manifest = manifests.find(table_name);
+            if (manifest == manifests.end()) manifest = manifests.emplace(table_name, *ReadStoreManifest(table_dir)).first;
+            auto& retained = retained_indexes[table_name];
+            if (!retained) retained = std::make_unique<RetainedBackupIndex>(table_dir, manifest->second);
+            ChunkCoord coord;
+            if (!ParseChunkFilePath(file.relative.lexically_relative(std::filesystem::path("tables") / table_name), retained->geometry, &coord))
+                throw std::logic_error("invalid staged chunk name");
+            chunks.emplace(table_name, coord);
+            if (file.relative.extension() == ".wal") wal_prefixes[{table_name, coord}] = file.observed;
+        }
+        for (const auto& [table_name, coord] : chunks) {
+            CheckCancelled(options.cancelled);
+            const auto table_dir = capture / "tables" / table_name;
+            const auto& manifest = manifests.at(table_name);
+            const auto& retained = *retained_indexes.at(table_name);
+            const auto prefix = wal_prefixes.find({table_name, coord});
+            const auto check = CheckChunkFiles(table_dir, retained.geometry, manifest.store_id, manifest.features, coord,
+                retained.index.EmptyBoundary(coord), std::nullopt, true,
+                prefix == wal_prefixes.end() ? std::nullopt : std::optional{prefix->second});
+            const auto* damage = check.damage();
+            if (damage == nullptr) continue;
+            const auto file = damage->path.lexically_relative(table_dir);
+            LogMessage(LogLevel::kWarn, LogComponent::kStore, "backup skips a damaged chunk",
+                {{"table", table_name}, {"file", file.generic_string()}, {"code", damage->code}, {"detail", damage->detail}});
+            record.skipped.push_back({table_name, retained.geometry.dims(), coord, damage->code, file, damage->detail});
+            damaged.emplace(table_name, coord);
+        }
+        std::erase_if(files, [&](const PinnedFile& file) {
+            if (file.relative.extension() != ".chk" && file.relative.extension() != ".wal") return false;
+            const auto table_name = std::next(file.relative.begin())->string();
+            ChunkCoord coord;
+            return ParseChunkFilePath(file.relative.lexically_relative(std::filesystem::path("tables") / table_name),
+                       retained_indexes.at(table_name)->geometry, &coord) && damaged.contains({table_name, coord});
+        });
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_SKIP_DAMAGED_ONCE");
+    }
     for (auto& file : files) {
         CheckCancelled(options.cancelled);
         if (file.relative.extension() == ".wal") {
@@ -361,17 +484,20 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         RemoveBackupStaging(staging.path);
         staging.path.clear();
     }
-    BackupResult result{record.tables, record.files.size(), 0U};
+    BackupResult result{record.tables, record.files.size(), 0U, record.skipped};
     for (const auto& file : record.files) {
         if (file.size > std::numeric_limits<std::uint64_t>::max() - result.bytes)
             throw std::overflow_error("backup byte count overflows");
         result.bytes += file.size;
     }
     hook(BackupTestHook::Point::kBeforePublish);
-    if (!owner_bytes.empty() && CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *source_manifest->commit_owner) != owner_bytes)
-        throw std::runtime_error("backup owner changed before completion");
+    if (commit_owner) {
+        if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
+        std::shared_lock owner_check(feature_metadata_gate_, std::adopt_lock);
+        if (CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *commit_owner) != owner_bytes)
+            throw std::runtime_error("backup owner changed before completion");
+    }
     if (stream) {
-        feature_metadata.unlock();
         RemoveBackupStaging(capture);
         ValidateBackupContents(copy_target, record, options.cancelled);
         WriteBackupStream(copy_target, record, options.cancelled, stream->write, stream->progress);

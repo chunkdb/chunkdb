@@ -59,6 +59,12 @@ void FeedWalPrefixIndex::SeedReplay(ChunkCoord coord, const std::vector<WalFrame
         const auto found = entries_.find(coord);
         if (!token->entry || found == entries_.end() || found->second != token->entry ||
             found->second->generation != token->generation) return;
+        // An empty seed can be dropped when the map and the seed are its
+        // only owners. A prepared append also holds the entry until commit.
+        if (ends.empty() && error.empty() && found->second.use_count() == 2) {
+            entries_.erase(found);
+            return;
+        }
     }
     const auto key = coord;
     auto found = entries_.find(key);

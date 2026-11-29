@@ -17,6 +17,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "shared_file_input.hpp"
 #include "change_feed.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -348,8 +349,10 @@ std::uint64_t ChunkStore::FeedStartClock(std::uint64_t clock) const noexcept {
 std::uint64_t ChunkStore::VersionClockCeilingForNameMove() {
     std::unique_lock lock(version_clock_mutex_);
     version_clock_extended_.wait(lock, [this] { return !version_clock_extension_in_flight_; });
-    // A failed directory sync can leave a higher record visible than the
-    // ceiling published to writers. Reopening after the move would use it.
+    ThrowIfDurabilityPoisoned();
+    // A publication interrupted before its directory sync can leave a
+    // higher record visible than the ceiling published to writers.
+    // Reopening after the move would use it.
     std::uint64_t recorded = 0U;
     if (std::filesystem::file_size(version_clock_path_) != kVersionClockRecordSize ||
         !TryParseVersionClockRecord(LoadFile(version_clock_path_, kVersionClockRecordSize), &recorded)) {
@@ -368,7 +371,9 @@ void ChunkStore::WriteVersionClockCeiling(std::uint64_t ceiling) {
     // Persists the new ceiling before any token at or above the old one is
     // issued, so a crash can never leave issued tokens above the durable
     // ceiling.
+    ThrowIfDurabilityPoisoned();
     if (version_clock_pause_armed_.load(std::memory_order_acquire)) PauseVersionClockExtensionIfArmed();
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     AtomicWrite(
         version_clock_path_,
         SerializeVersionClockRecord(ceiling),
@@ -410,7 +415,8 @@ void ChunkStore::AdvanceVersionClockCeilingLocked(std::unique_lock<std::mutex>& 
     }
     const std::uint64_t ceiling = minimum + kVersionClockReservationBatch;
     version_clock_extension_in_flight_ = true;
-    // A failed write leaves the ceiling in place and lets the next waiter try.
+    // A failed write leaves the ceiling in place. Waiters can try a fresh
+    // publication if the store is still writable.
     struct FinishExtension {
         ChunkStore& store;
         std::unique_lock<std::mutex>& lock;
@@ -439,6 +445,7 @@ void ChunkStore::StartVersionClockExtension(std::uint64_t ceiling) {
 
 void ChunkStore::StartVersionClockExtensionLocked(std::uint64_t ceiling) {
     if (!version_clock_early_extensions_ || version_clock_extension_in_flight_ ||
+        durability_poisoned_.load(std::memory_order_acquire) ||
         version_clock_ceiling_.load(std::memory_order_acquire) != ceiling ||
         ceiling > kLastVersionReservationStart) {
         return;
@@ -466,12 +473,14 @@ void ChunkStore::RunVersionClockExtension(std::uint64_t ceiling) noexcept {
         WriteVersionClockCeiling(next);
         written = true;
     } catch (const std::exception& error) {
-        // Nothing was issued from the next range. The writer that reaches
-        // the ceiling writes the record itself and gets its own error.
-        // Failure to format or emit the warning cannot prevent that retry.
+        // Nothing was issued from the next range. A writer at the ceiling
+        // retries a failed preparation, or gets the error from the fence.
+        const bool fenced = durability_poisoned_.load(std::memory_order_acquire);
         try {
             LogMessage(
-                LogLevel::kWarn, LogComponent::kStore, "version clock extension failed; writers at the ceiling retry it",
+                LogLevel::kWarn, LogComponent::kStore,
+                fenced ? "version clock extension failed; the store is fail-closed"
+                       : "version clock extension failed; writers at the ceiling retry it",
                 {{"data_dir", data_dir_.string()}, {"error", error.what()}});
         } catch (const std::bad_alloc&) {
         } catch (const std::length_error&) {
@@ -542,12 +551,15 @@ void ChunkStore::StopVersionClockExtension() noexcept {
 void ChunkStore::ReserveReplicatedRevision(std::uint64_t revision) {
     // Like an ordinary reservation, the issued revision must be below the
     // durable ceiling. Its successor can equal the ceiling but cannot wrap.
+    ThrowIfDurabilityPoisoned();
     if (revision == std::numeric_limits<std::uint64_t>::max())
         throw std::invalid_argument("the push's revision is out of range");
     if (revision < version_clock_ceiling_.load(std::memory_order_acquire)) return;
     std::unique_lock lock(version_clock_mutex_);
-    while (revision >= version_clock_ceiling_.load(std::memory_order_acquire))
+    while (revision >= version_clock_ceiling_.load(std::memory_order_acquire)) {
         AdvanceVersionClockCeilingLocked(lock, revision);
+        ThrowIfDurabilityPoisoned();
+    }
 }
 
 std::uint64_t ChunkStore::NextChunkVersion() {
@@ -581,9 +593,11 @@ std::uint64_t ChunkStore::NextChunkVersion() {
                 ~RecordWait() { total.fetch_add(MicrosecondsSince(started), std::memory_order_relaxed); }
             } waiting{stats_version_clock_wait_us_};
             std::unique_lock lock(version_clock_mutex_);
+            ThrowIfDurabilityPoisoned();
             candidate = version_clock_.load(std::memory_order_seq_cst);
             if (candidate >= version_clock_ceiling_.load(std::memory_order_acquire)) {
                 AdvanceVersionClockCeilingLocked(lock, candidate);
+                ThrowIfDurabilityPoisoned();
                 candidate = version_clock_.load(std::memory_order_seq_cst);
             }
             continue;
@@ -629,13 +643,16 @@ void ChunkStore::RaiseVersionClockAbove(std::uint64_t revision) {
     if (version_clock_.load(std::memory_order_relaxed) > revision) {
         return;
     }
+    if (durability_poisoned_.load(std::memory_order_acquire)) return;
     std::unique_lock lock(version_clock_mutex_);
     const std::uint64_t next = revision + 1;
     while (version_clock_.load(std::memory_order_relaxed) <= revision &&
            next >= version_clock_ceiling_.load(std::memory_order_acquire)) {
+        if (durability_poisoned_.load(std::memory_order_acquire)) return;
         AdvanceVersionClockCeilingLocked(lock, next);
     }
-    if (version_clock_.load(std::memory_order_relaxed) > revision) {
+    if (durability_poisoned_.load(std::memory_order_acquire) ||
+        version_clock_.load(std::memory_order_relaxed) > revision) {
         return;
     }
     // NextChunkVersion takes tokens without this mutex, so the clock may have

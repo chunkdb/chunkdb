@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -17,11 +16,13 @@
 #include "chunkdb/file_layout.hpp"
 #include "feed_protocol.hpp"
 #include "feed_prefix.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "feature_flags.hpp"
 #include "shared_file_input.hpp"
 #include "snapshot_generation.hpp"
 #include "txn_history.hpp"
+#include "txn_intent_format.hpp"
 #include "wal_replay.hpp"
 #include "typed_chunk_form.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -47,33 +48,6 @@ std::vector<std::uint8_t> ReadFeedBaseImage(SharedFileHandle& file, const std::f
         throw std::runtime_error(error.what());
     }
     return ReadMeasuredFile(file, size, path);
-}
-
-template <typename T>
-bool Number(std::string_view text, T* value) {
-    if (text.empty()) return false;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), *value);
-    return ec == std::errc{} && end == text.data() + text.size();
-}
-
-struct ArchiveName {
-    ChunkCoord coord;
-    std::uint64_t first = 0;
-    std::uint64_t last = 0;
-};
-
-std::optional<ArchiveName> ParseArchiveName(std::string_view name, std::uint8_t dims) {
-    if (!name.ends_with(".wal")) return std::nullopt;
-    name.remove_suffix(4U);
-    const auto dot = name.find('.');
-    if (dot == std::string_view::npos) return std::nullopt;
-    const auto dash = name.find('-', dot + 1U);
-    ArchiveName result;
-    if (dash == std::string_view::npos || !ParseChunkFileStem(name.substr(0U, dot), dims, &result.coord) ||
-        !Number(name.substr(dot + 1U, dash - dot - 1U), &result.first) ||
-        !Number(name.substr(dash + 1U), &result.last) || result.first == 0U || result.last < result.first)
-        throw std::runtime_error("invalid feed archive name " + std::string(name));
-    return result;
 }
 
 std::optional<std::int64_t> Absolute(std::int64_t chunk, std::uint32_t width, std::size_t local) {
@@ -201,6 +175,7 @@ struct FeedArchiveReader::Impl {
     // A slot watch's filters: each change keeps only what the watch sends
     // (FilterFeedEntry, ChunkFeedEntry), and frames carry what it sends.
     std::optional<FeedSlotFilters> filter;
+    std::vector<std::uint64_t> partition_floors{};
     // A slot watch refuses a change whose frame would exceed its table
     // budget; other readers keep every change.
     std::size_t entry_budget = std::numeric_limits<std::size_t>::max();
@@ -222,33 +197,46 @@ struct FeedArchiveReader::Impl {
         if ((generation.second & 1U) != 0U) throw std::runtime_error("feed archive snapshot is being modified");
         ChunkCoordinateIndex retained_index(root, geometry, epoch, true);
 
-        std::vector<std::vector<std::uint8_t>> transactions;
         const auto intent_dir = ConditionalIntentDirectory(root);
+        std::map<ChunkCoord, std::uint64_t> rollback_cuts;
+        const auto admit_cut = [&](const ChunkCoord& coord, std::uint64_t boundary) {
+            const auto [at, inserted] = rollback_cuts.emplace(coord, boundary);
+            if (!inserted && at->second != boundary)
+                throw std::runtime_error("conflicting pending rollback boundaries for one chunk");
+        };
         if (std::filesystem::exists(intent_dir)) for (const auto& item : std::filesystem::directory_iterator(intent_dir)) {
             const auto name = item.path().filename().string();
-            if (IsTxnIntentFileName(name)) {
-                auto bytes = LoadRecoveryTxnIntent(item.path(), geometry.dims(), epoch);
+            if (IsTxnIntentArtifactName(name)) {
+                if (name.find(".tmp.") != std::string::npos) continue;
                 TxnIntent intent;
-                if (!TryParseTxnIntent(bytes, &intent, geometry.dims(), epoch)) throw std::runtime_error("malformed feed transaction intent");
-                if (intent.state == TxnIntentState::kRollback) through = std::min(through, intent.version - 1U);
-                transactions.push_back(std::move(bytes));
+                if (!IsTxnIntentFileName(name) ||
+                    !TryParseTxnIntent(LoadRecoveryTxnIntent(item.path(), geometry.dims(), epoch), &intent, geometry.dims(), epoch) ||
+                    TxnIntentPath(root, intent.version).filename() != item.path().filename())
+                    throw std::runtime_error("invalid feed transaction intent: " + item.path().string());
+                if (intent.state != TxnIntentState::kRollback) continue;
+                through = std::min(through, intent.version - 1U);
+                for (const auto& member : intent.entries) admit_cut(member.coord, member.wal_boundary);
             } else if (name.ends_with(".rollback")) {
-                ConditionalIntentState state;
-                std::uint64_t size = 0U;
-                if (!TryParseConditionalIntent(LoadFile(item.path(), kRollbackIntentRecordSize), &state, &size))
-                    throw std::runtime_error("feed archive contains a malformed conditional intent");
-                if (state == ConditionalIntentState::kRollback && size != 0U &&
-                    !std::filesystem::exists(WalPathForConditionalIntent(root, item.path())))
-                    throw std::runtime_error("feed archive is missing a conditional WAL");
+                ChunkCoord coord;
+                if (!ParseConditionalIntentFileName(name, geometry, &coord))
+                    throw std::runtime_error("invalid conditional intent name: " + item.path().string());
+                const auto [state, boundary] = ReadConditionalIntent(item.path());
+                if (state == ConditionalIntentState::kRollback) admit_cut(coord, boundary);
             }
         }
-        // Validate even an intent whose chunk has no WAL in the listing.
-        (void)TxnRollbackBoundaryForChunk(transactions, {}, geometry, epoch);
+        // Every committed prefix is checked before any revision can be sent,
+        // including cuts beyond the requested frontier or without a live cursor.
+        for (const auto& [coord, boundary] : rollback_cuts) {
+            const auto retained = retained_index.EmptyBoundary(coord);
+            ValidateRollbackWalBoundary(root, geometry, epoch, features, coord, boundary,
+                retained ? &*retained : nullptr);
+        }
 
+        ValidateRollbackArchiveAliases(root, geometry, rollback_cuts);
         const auto archives = root / kFeedArchiveDirName;
         if (std::filesystem::exists(archives)) for (const auto& item : std::filesystem::directory_iterator(archives)) {
             if (!item.is_regular_file()) continue;
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (!name || name->last <= from.revision || name->first > through) continue;
             Cursor cursor;
             cursor.coord = name->coord;
@@ -278,18 +266,13 @@ struct FeedArchiveReader::Impl {
                 if (!ParseChunkFileStem(std::string_view(filename).substr(0U, filename.size() - 4U), geometry.dims(), &cursor.coord)) continue;
                 cursor.path = item.path();
                 cursor.limit = std::filesystem::file_size(cursor.path);
-                auto boundary = TxnRollbackBoundaryForChunk(transactions, cursor.coord, geometry, epoch);
-                const auto intent_path = ConditionalIntentPathForWal(root, cursor.path);
-                if (std::filesystem::exists(intent_path)) {
-                    ConditionalIntentState state;
-                    std::uint64_t size = 0;
-                    if (!TryParseConditionalIntent(LoadFile(intent_path, kRollbackIntentRecordSize), &state, &size))
-                        throw std::runtime_error("feed archive contains a malformed conditional intent");
-                    if (state == ConditionalIntentState::kRollback) boundary = std::min(boundary.value_or(size), size);
-                }
-                if (boundary) {
-                    if (cursor.limit < *boundary) throw std::runtime_error("feed archive WAL is shorter than its intent boundary");
-                    cursor.limit = *boundary;
+                if (const auto cut = rollback_cuts.find(cursor.coord); cut != rollback_cuts.end()) {
+                    LargeChunkCoord large_coord;
+                    if (!ParseLargeChunkName(large_name, geometry.dims(), &large_coord) ||
+                        large_coord != geometry.ChunkToLarge(cursor.coord))
+                        throw std::runtime_error("feed archive rollback WAL is in the wrong directory");
+                    if (cursor.limit < cut->second) throw std::runtime_error("feed archive WAL is shorter than its intent boundary");
+                    cursor.limit = cut->second;
                 }
                 Initialize(cursor);
                 if (cursor.done || cursor.next > through) continue;
@@ -307,15 +290,6 @@ struct FeedArchiveReader::Impl {
                 }
             }
         }
-        // Missing WALs named by nonzero rollback boundaries are damage.
-        for (const auto& bytes : transactions) {
-            TxnIntent intent;
-            if (!TryParseTxnIntent(bytes, &intent, geometry.dims(), epoch)) throw std::runtime_error("malformed feed transaction intent");
-            if (intent.state != TxnIntentState::kRollback) continue;
-            for (const auto& entry : intent.entries) if (entry.wal_boundary != 0U &&
-                !std::filesystem::exists(ChunkWalPath(root, geometry, entry.coord)))
-                throw std::runtime_error("feed archive is missing a transaction WAL");
-        }
         if (ReadSnapshotGenerationForScan(generation_path, generation_required) != generation)
             throw std::runtime_error("feed archive snapshot changed while it was captured");
     }
@@ -324,7 +298,7 @@ struct FeedArchiveReader::Impl {
         const auto directory = root / kFeedArchiveDirName;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
             if (!item.is_regular_file()) continue;
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (!name || name->last <= position.revision || name->first > through) continue;
             Cursor cursor;
             cursor.coord = name->coord;
@@ -377,7 +351,7 @@ struct FeedArchiveReader::Impl {
         if (cursor.last != 0U && !cursor.movable) return cursor.path;
         const auto directory = root / kFeedArchiveDirName;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (name && name->coord == cursor.coord && name->first == cursor.first) return item.path();
         }
         return cursor.path;
@@ -569,6 +543,10 @@ struct FeedArchiveReader::Impl {
         use_empty(first_schema, 0U, 0U);
     }
 
+    bool MatchesChannel(const std::optional<FeedMessage>& message) const {
+        return !filter || filter->channels.empty() || (message && FeedChannelHolds(filter->channels, message->channel));
+    }
+
     bool Apply(Cursor& cursor, FeedEntry* entry, std::size_t* frame_bytes, std::optional<FeedMessage>& message) {
         if (!cursor.initialized) {
             Initialize(cursor);
@@ -593,7 +571,8 @@ struct FeedArchiveReader::Impl {
             throw std::runtime_error("feed archive collection frame would delete present blocks");
         (void)ReplayFeedFrame(bytes, geometry, &cursor.state, features);
         if (entry && !info.gc) {
-            if (entry->schema_version != 0U && (entry->schema_version != info.schema_version ||
+            const bool first = entry->schema_version == 0U;
+            if (!first && (entry->schema_version != info.schema_version ||
                 entry->commit_time_ms != info.commit_time_ms || entry->user != info.user))
                 throw std::runtime_error("frames of an archived feed change disagree");
             entry->schema_version = info.schema_version;
@@ -603,8 +582,15 @@ struct FeedArchiveReader::Impl {
             if (info.message) {
                 // One frame of a commit carries its message.
                 if (message) throw std::runtime_error("an archived feed change carries more than one message");
+                if (filter && !filter->channels.empty() && !first)
+                    throw std::runtime_error("an archived feed message is not on the first frame");
                 message = std::move(info.message);
+                entry->message_chunk = cursor.coord;
             }
+        }
+        // Slot cursors are in coordinate order and the first frame carries
+        // the message. Decide before collecting or budgeting any output.
+        if (entry && !info.gc && MatchesChannel(message)) {
             const auto& layout = geometry.LayoutAt(info.schema_version);
             std::optional<Geometry> historical_geometry;
             if (info.schema_version != geometry.layout().schema().version) {
@@ -615,9 +601,9 @@ struct FeedArchiveReader::Impl {
             const auto& frame_geometry = historical_geometry ? *historical_geometry : geometry;
             const auto& chunk_schema = frame_geometry.chunk_schema();
             const auto dims = geometry.dims();
-            // A filtered watch receives nothing of a chunk outside its area,
-            // and only the projected columns of its blocks.
-            const bool kept = !filter || FeedAreaHolds(filter->areas, dims, cursor.coord);
+            // Only items this watch can send count toward its frame budget.
+            const bool kept = (!filter || FeedAreaHolds(filter->areas, dims, cursor.coord)) &&
+                FeedSlotPartitionIncludes(partition_floors, cursor.coord, info.revision);
             const bool no_before = filter && filter->no_before;
             std::vector<std::size_t> selected;
             if (filter && filter->column_ids) selected = FeedProjectionIndexes(layout.schema().columns, *filter->column_ids);
@@ -710,7 +696,10 @@ struct FeedArchiveReader::Impl {
             }
             if (filter && chunk_forms) entry->kind = FeedEntry::Kind::kChunks;
             // A filtered watch sends nothing of a change that keeps nothing.
-            const bool sent = !filter || FeedEntryKept(*entry, !filter->areas.empty(), message.has_value());
+            const bool owns_message = entry->message_chunk &&
+                FeedSlotPartitionIncludes(partition_floors, *entry->message_chunk, revision);
+            const bool sent = MatchesChannel(message) &&
+                (!filter || FeedEntryKept(*entry, !filter->areas.empty(), owns_message));
             if (sent && message) {
                 // AREA applies to the whole revision: a different chunk can
                 // keep a change whose MESSAGE was on an excluded chunk.
@@ -749,9 +738,10 @@ void FeedArchiveReader::EnableChunkForms(std::size_t budget) {
     impl_->chunk_forms = true;
     impl_->entry_budget = budget;
 }
-void FeedArchiveReader::Filter(const FeedSlotFilters& filters) {
+void FeedArchiveReader::Filter(const FeedSlotFilters& filters, const std::vector<std::uint64_t>& partition_floors) {
     if (!impl_ || impl_->started) throw std::logic_error("feed filters must be set before archive reading");
     impl_->filter = filters;
+    impl_->partition_floors = partition_floors;
     if (filters.chunks) impl_->chunk_forms = true;
 }
 void FeedArchiveReader::SetEntryBudget(std::size_t budget) {

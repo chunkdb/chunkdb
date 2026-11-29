@@ -25,9 +25,9 @@ std::string Backup(const std::filesystem::path& path) {
 }
 class CopyPause : public BackupTestHook {
   public:
-    explicit CopyPause(Point point = Point::kBeforeCopy) : point_(point) {}
-    void Run(Point point, std::string_view, std::uint64_t) override {
-        if (point != point_) return;
+    explicit CopyPause(Point point = Point::kBeforeCopy, std::string_view table = {}) : point_(point), table_(table) {}
+    void Run(Point point, std::string_view table, std::uint64_t) override {
+        if (point != point_ || (!table_.empty() && table != table_)) return;
         std::unique_lock lock(mutex_);
         if (entered_) return;
         entered_ = true; cv_.notify_all();
@@ -41,6 +41,7 @@ class CopyPause : public BackupTestHook {
     void Release() { std::lock_guard lock(mutex_); released_ = true; cv_.notify_all(); }
   private:
     Point point_;
+    std::string_view table_;
     std::mutex mutex_; std::condition_variable cv_;
     bool entered_ = false, released_ = false;
 };
@@ -105,7 +106,7 @@ void SaveStream(const std::filesystem::path& file, const std::vector<std::string
 }
 
 void StreamRoundTrip(bool tls) {
-    CopyPause pause;
+    CopyPause pause(BackupTestHook::Point::kAfterCut, "other");
     Harness harness(tls, false);
     auto writer = harness.Connect();
     writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2");
@@ -113,14 +114,16 @@ void StreamRoundTrip(bool tls) {
     writer->Send("SET BLOCK 0 0 IN t n = 7, data = $1\r\n$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
     const auto cut = Number(writer->Read());
     writer->Ok("CREATE TABLE other (n u8) CHUNK 2 x 2");
-    (void)writer->Command("SET BLOCK -1 2 IN other n = 42");
+    const auto other_cut = Number(writer->Command("SET BLOCK -1 2 IN other n = 42"));
     auto reader = harness.Connect();
     harness.catalog->SetBackupHookForTests(&pause);
     reader->Line("BACKUP STREAM");
     pause.Wait();
     Error(writer->Command("BACKUP STREAM"), "BUSY");
+    // Both writes follow the cut, although t's files have yet to be linked.
+    const auto other_after = Number(writer->Command("SET BLOCK -1 2 IN other n = 43"));
     const auto after = Number(writer->Command("SET BLOCK 0 0 IN t n = 8"));
-    assert(after > cut);
+    assert(after > cut && other_after > other_cut);
     pause.Release();
     const auto fragments = ReadBackupStream(*reader);
     assert(reader->Command("PING").value == "PONG");
@@ -151,7 +154,10 @@ void StreamRoundTrip(bool tls) {
         expected.emplace_back(std::uint64_t{7U});
         expected.emplace_back(BytesValue{std::vector<std::uint8_t>(payload.begin(), payload.end())});
         assert(lease->store().GetBlock(0, 0) == expected);
-        auto other = catalog.Find("other")->Acquire();
+        auto other_table = catalog.Find("other");
+        assert(other_table->lineage() && other_table->lineage()->fork_revision >= other_cut &&
+            other_table->lineage()->fork_revision < other_after);
+        auto other = other_table->Acquire();
         std::vector<ColumnValue> expected_other;
         expected_other.emplace_back(std::uint64_t{42U});
         assert(other->store().GetBlock(-1, 2) == expected_other);
@@ -263,17 +269,65 @@ void StreamStopped(bool tls, StopStream stop) {
     (void)ReadBackupStream(*admin);
 }
 
+void SlowStreamProducerDoesNotSpendWriteDeadline() {
+    constexpr auto io_timeout = 1000ms;
+    struct Pause : CommandEngineTestHook {
+        explicit Pause(std::chrono::milliseconds timeout) : delay(timeout + 100ms) {}
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kAfterBackupStreamProgress || ++reports != 2U) return;
+            // The previous data buffer has been sent. Hold the producer here
+            // longer than the socket interval while the client keeps reading.
+            std::mutex mutex;
+            std::condition_variable_any changed;
+            std::unique_lock lock(mutex);
+            (void)changed.wait_for(lock, StatementStopToken(), delay, [] { return false; });
+            paused.store(true);
+        }
+        const std::chrono::milliseconds delay;
+        std::size_t reports = 0U;
+        std::atomic<bool> paused{false};
+    } pause(io_timeout);
+    Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, io_timeout);
+    auto reader = harness.Connect();
+    reader->Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    (void)reader->Command("SET BLOCK 0 0 IN t n = 1");
+    harness.engine().SetHookForTests(&pause);
+    reader->Line("BACKUP STREAM");
+    (void)ReadBackupStream(*reader);
+    harness.engine().SetHookForTests(nullptr);
+    assert(pause.paused.load());
+    assert(reader->Command("PING").value == "PONG");
+}
+
 void StreamOutputDeadline() {
-    struct DeadlineLog {
+    struct DeadlineLog : FeedDeliveryTestHook {
         DeadlineLog() {
             SetLogLevel(LogLevel::kWarn);
             SetLogSinkForTests([this](const std::string& line) {
-                if (line.find("reply progress deadline exceeded") != std::string::npos) seen.store(true);
+                if (line.find("phase=write reason=timeout") == std::string::npos) return;
+                std::lock_guard lock(mutex);
+                const auto expected = "reply progress deadline exceeded after " + std::to_string(offset) +
+                    " of " + std::to_string(size) + " bytes in the current reply buffer";
+                if (blocked && size > offset && line.find(expected) != std::string::npos) seen.store(true);
             });
         }
         ~DeadlineLog() { ResetLogSinkForTests(); SetLogLevel(previous); }
+        void Run(Point point, std::size_t bytes) override {
+            if (point == Point::kBeforeReplyBufferWrite) {
+                std::lock_guard lock(mutex);
+                size = bytes;
+                blocked = false;
+            } else if (point == Point::kAfterBlockedReplyWrite) {
+                std::lock_guard lock(mutex);
+                offset = bytes;
+                blocked = true;
+            }
+        }
         const LogLevel previous = GetLogLevel();
         std::atomic<bool> seen{false};
+        std::mutex mutex;
+        std::size_t size = 0U, offset = 0U;
+        bool blocked = false;
     } log;
     AbortNotice notice;
     Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
@@ -288,12 +342,14 @@ void StreamOutputDeadline() {
     Client slow(harness.port, false);
     slow.SetReceiveBuffer(1024);
     slow.Hello();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &log);
     harness.engine().SetHookForTests(&notice);
     slow.Line("BACKUP STREAM");
     assert(slow.Read().value == "BACKUP STREAM");
     // Leave the peer open and do not drain its receive buffer.
     notice.Wait();
     harness.engine().SetHookForTests(nullptr);
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
     assert(log.seen.load() && std::filesystem::is_empty(harness.directory.path() / kBackupStagingName));
     assert(admin->Command("PING").value == "PONG");
 }
@@ -844,12 +900,12 @@ void RenameStatement() {
 } // namespace
 int main() {
     RestoreStatement();
-    DiskFullDuringBackupAndRestore();
     RestoreProgress();
     SwapStatement();
     RenameStatement();
     std::cout << "restore, swap and rename protocol groups passed\n";
     StreamStopped(false, StopStream::kTimeout);
+    SlowStreamProducerDoesNotSpendWriteDeadline();
     StreamOutputDeadline();
     for (const bool tls : {false, true}) {
 #ifndef CHUNKDB_WITH_OPENSSL
@@ -866,4 +922,5 @@ int main() {
 #endif
         std::cout << (tls ? "TLS" : "plain") << " backup protocol groups passed\n";
     }
+    DiskFullDuringBackupAndRestore();
 }

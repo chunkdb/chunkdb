@@ -417,10 +417,9 @@ class MappedSnapshotCounter {
 }
 
 
+template <typename Reader>
 [[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(
-    const std::filesystem::path& path,
-    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>* reader = nullptr,
-    std::uint64_t limit = std::numeric_limits<std::uint64_t>::max()) {
+    const std::filesystem::path& path, const Reader& reader) {
     std::error_code status_ec;
     const auto status = std::filesystem::symlink_status(path, status_ec);
     if (status_ec == std::errc::no_such_file_or_directory ||
@@ -440,7 +439,7 @@ class MappedSnapshotCounter {
     try {
         return {
             .present = true,
-            .bytes = reader == nullptr ? LoadFile(path, limit) : (*reader)(path),
+            .bytes = reader(path),
         };
     } catch (const FileSizeLimitError&) {
         // A present fixed record with an invalid extent is malformed.
@@ -466,6 +465,14 @@ class MappedSnapshotCounter {
             "read-only snapshot cannot read artifact " + path.string() +
             ": " + load_error.what());
     }
+}
+
+[[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(const std::filesystem::path& path) {
+    return ReadArtifactForSnapshot(path, [](const auto& artifact) { return LoadFile(artifact); });
+}
+
+[[nodiscard]] ReadOnlyArtifactSnapshot ReadSnapshotGenerationForSnapshot(const std::filesystem::path& path) {
+    return ReadArtifactForSnapshot(path, [](const auto& artifact) { return LoadFile(artifact, kSnapshotGenerationRecordSize); });
 }
 
 // The table's pending transaction intents, in name order. They are rare
@@ -497,7 +504,7 @@ class MappedSnapshotCounter {
     std::sort(names.begin(), names.end());
     std::vector<ReadOnlyArtifactSnapshot> intents;
     for (const auto& name : names) {
-        auto intent = ReadArtifactForSnapshot(intent_dir / name, &read_intent);
+        auto intent = ReadArtifactForSnapshot(intent_dir / name, read_intent);
         if (intent.present) {
             intents.push_back(std::move(intent));
         }
@@ -517,11 +524,11 @@ class MappedSnapshotCounter {
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation) {
     ReadOnlyChunkDiskSnapshot snapshot;
-    snapshot.image = ReadArtifactForSnapshot(data_path, &image_reader);
+    snapshot.image = ReadArtifactForSnapshot(data_path, image_reader);
     observation(collection, ReadOnlySnapshotArtifact::kImage);
     snapshot.wal = ReadArtifactForSnapshot(wal_path);
     observation(collection, ReadOnlySnapshotArtifact::kWal);
-    snapshot.intent = ReadArtifactForSnapshot(intent_path, nullptr, kRollbackIntentRecordSize);
+    snapshot.intent = ReadArtifactForSnapshot(intent_path, ReadConditionalIntentBytes);
     snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
     observation(collection, ReadOnlySnapshotArtifact::kIntent);
     return snapshot;
@@ -530,7 +537,7 @@ class MappedSnapshotCounter {
 [[nodiscard]] SnapshotGenerationObservation ReadSnapshotGeneration(
     const std::filesystem::path& path,
     bool record_required) {
-    const auto artifact = ReadArtifactForSnapshot(path, nullptr, kSnapshotGenerationRecordSize);
+    const auto artifact = ReadSnapshotGenerationForSnapshot(path);
     if (!artifact.present) {
         // Generation zero is the implicit stable epoch of a store no writer
         // has opened yet. A writer durably creates an odd record before it
@@ -814,7 +821,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     }
 
     const auto artifact =
-        ReadArtifactForSnapshot(snapshot_generation_path_, nullptr, kSnapshotGenerationRecordSize);
+        ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
     std::uint64_t persisted = 0;
     if (artifact.present &&
         !TryParseSnapshotGenerationRecord(
@@ -834,7 +841,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
         // not run, and only a writer runs it.
         if ((persisted & 1U) != 0U &&
             !SnapshotWriterLease(SnapshotLeasePath(data_dir_, false), SnapshotWriterLease::Role::kReader).WriterPresent()) {
-            const auto again = ReadArtifactForSnapshot(snapshot_generation_path_, nullptr, kSnapshotGenerationRecordSize);
+            const auto again = ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
             std::uint64_t current = 0;
             if (again.present && !TryParseSnapshotGenerationRecord(again.bytes, &current)) {
                 throw std::runtime_error(
@@ -993,6 +1000,10 @@ void ChunkStore::CloseSnapshotGeneration() noexcept {
     if (!snapshot_generation_mapping_ ||
         (snapshot_generation_mapping_->Load() & (kGenerationOdd | kGenerationFailed | kGenerationCountMask)) != 0U) return;
     try {
+        // A coherent session can still be closed after WAL durability
+        // failed. The close record only certifies read-only coherence.
+        const ScopedDurabilitySync sync_scope(
+            durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
         AtomicWrite(snapshot_generation_path_,
             SerializeSnapshotGenerationRecord(snapshot_generation_ + 1U),
             /*fsync_file=*/true, /*fsync_directory=*/true,

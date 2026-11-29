@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "checkpoint.hpp"
@@ -348,16 +349,17 @@ std::size_t WalFrameBuilder::Finish(std::uint64_t revision, std::uint64_t commit
         throw std::invalid_argument("WAL frame body too large");
     }
 
-    std::vector<std::uint8_t> header;
-    header.reserve(kWalFrameFixedHeaderSize);
-    header.insert(header.end(), kWalFrameMagic, kWalFrameMagic + kWalFrameMagicSize);
-    WriteLe64(header, revision);
-    WriteLe64(header, commit_time_ms);
-    WriteLe16(header, frame_flags_);
-    WriteLe16(header, tlv_size_);
-    WriteLe32(header, static_cast<std::uint32_t>(record_count_));
-    WriteLe32(header, static_cast<std::uint32_t>(body_size));
-    std::copy(header.begin(), header.end(), batch_->begin() + static_cast<std::ptrdiff_t>(header_index_));
+    auto* out = std::copy_n(kWalFrameMagic, kWalFrameMagicSize, batch_->data() + header_index_);
+    const auto write_le = [&out](auto value) {
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            *out++ = static_cast<std::uint8_t>(value >> (8U * i));
+    };
+    write_le(revision);
+    write_le(commit_time_ms);
+    write_le(frame_flags_);
+    write_le(tlv_size_);
+    write_le(static_cast<std::uint32_t>(record_count_));
+    write_le(static_cast<std::uint32_t>(body_size));
 
     // The header CRC covers everything after the magic up to the end of the
     // TLV area, so a tag is as protected as the revision.
@@ -365,9 +367,8 @@ std::size_t WalFrameBuilder::Finish(std::uint64_t revision, std::uint64_t commit
     const std::uint32_t header_crc = Crc32(
         batch_->data() + header_index_ + kWalFrameMagicSize,
         crc_at - header_index_ - kWalFrameMagicSize);
-    for (std::size_t i = 0; i < 4U; ++i) {
-        (*batch_)[crc_at + i] = static_cast<std::uint8_t>((header_crc >> (8U * i)) & 0xFFU);
-    }
+    out = batch_->data() + crc_at;
+    write_le(header_crc);
 
     WriteLe32(*batch_, Crc32(batch_->data() + records_begin_, body_size));
     finished_ = true;
@@ -468,11 +469,12 @@ void ChunkStore::TruncateWalTail(
         }
         chunk->wal_header_written = false;
         if (force_sync) {
-            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE")) {
-                throw std::runtime_error(
-                    "injected WAL rollback sync failure: " + chunk->wal_path.string());
-            }
+#ifdef CHUNKDB_FAILPOINTS
+            SyncDirectoryPath(chunk->wal_path.parent_path(),
+                ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE"));
+#else
             SyncDirectoryPath(chunk->wal_path.parent_path());
+#endif
         } else {
             NoteUnsyncedDir(chunk->wal_path.parent_path());
         }
@@ -500,11 +502,11 @@ void ChunkStore::TruncateWalTail(
     }
     chunk->wal_header_written = committed_size >= ChunkWalHeaderBytes(geometry_.dims());
     if (force_sync) {
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE")) {
-            throw std::runtime_error(
-                "injected WAL rollback sync failure: " + chunk->wal_path.string());
-        }
+#ifdef CHUNKDB_FAILPOINTS
+        SyncFilePath(chunk->wal_path, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE"));
+#else
         SyncFilePath(chunk->wal_path);
+#endif
     } else {
         NoteUnsyncedFile(chunk->wal_path);
     }
@@ -519,6 +521,7 @@ void ChunkStore::FlushWalBatch(
     if (chunk->wal_batch.empty()) {
         return;
     }
+    ThrowIfDurabilityPoisoned();
     if (chunk->checkpoint_io) {
         throw std::logic_error("chunk files are owned by a running background checkpoint");
     }
@@ -537,6 +540,7 @@ void ChunkStore::FlushWalBatch(
     bool first_create = false;
     bool stream_artifact_touched = false;
     bool batch_write_started = false;
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     try {
         EnsureWalAppendStream(
             chunk_coord,
@@ -582,6 +586,8 @@ void ChunkStore::FlushWalBatch(
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_BEFORE_SYNC_ONCE");
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE")) {
+            // This hook interrupts the append before its durability step.
+            // WAL_BATCH_FSYNC_EIO_ONCE exercises the native sync failure.
             throw std::runtime_error(
                 "injected WAL batch sync failure: " + chunk->wal_path.string());
         }
@@ -592,13 +598,11 @@ void ChunkStore::FlushWalBatch(
             chunk->wal_boundary_durable = false;
         }
         if (force_sync) {
-            if constexpr (kFailpointsCompiled) {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE")) {
-                    throw SyncFailedError(std::system_error(EIO, std::generic_category(),
-                        "injected WAL batch fsync failure"));
-                }
-            }
+#ifdef CHUNKDB_FAILPOINTS
+            SyncFilePath(chunk->wal_path, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE"));
+#else
             SyncFilePath(chunk->wal_path);
+#endif
             if (first_create) {
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_AFTER_FILE_SYNC_BEFORE_DIR_SYNC_ONCE")) {
                     throw std::runtime_error(
@@ -627,6 +631,11 @@ void ChunkStore::FlushWalBatch(
         // and no later retry can observe records that were never
         // acknowledged. The batch itself is retained for the caller.
         try {
+            // Undo the append even if its sync fenced the store. This sync
+            // only persists the removal of the rejected tail. It neither
+            // clears the fence nor credits any earlier bytes as durable.
+            const ScopedDurabilitySync rollback_sync(
+                durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
             TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync);
             snapshot_write.Finish();
         } catch (const std::exception& repair_error) {
@@ -719,11 +728,11 @@ ChunkStore::UnsyncedArtifacts ChunkStore::ForgetUnsynced(
     return forgotten;
 }
 
-void ChunkStore::FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool synced) {
+void ChunkStore::FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool restore) {
     std::lock_guard lock(unsynced_mutex_);
     // Tracked again before they leave the in-flight set, so a failure (out
     // of memory) leaves them covered by every drain.
-    if (!synced) {
+    if (restore) {
         InsertUnsyncedLocked(forgotten);
     }
     for (const auto& file : forgotten.files) {
@@ -742,6 +751,8 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     bool own_stream) {
+    ThrowIfDurabilityPoisoned();
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     // A boundary starts a commit that syncs what it writes: a transaction,
     // durable in every mode, or a conditional write, whose rollback relies
     // on the synced WAL. From here on a checkpoint must not replace a WAL
@@ -790,9 +801,9 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     const auto forgotten = ForgetUnsynced({image_path, wal_path}, {directory, data_dir_});
     try {
         PauseWalBoundarySyncForTests();
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BOUNDARY_SYNC_FAIL_ONCE")) {
-            throw std::runtime_error("injected rollback boundary sync failure: " + wal_path.string());
-        }
+#ifdef CHUNKDB_FAILPOINTS
+        bool inject_failure = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BOUNDARY_SYNC_FAIL_ONCE");
+#endif
         const auto exists = [](const std::filesystem::path& path) {
             std::error_code ec;
             const bool present = std::filesystem::exists(path, ec);
@@ -803,25 +814,39 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
             return present;
         };
         if (exists(image_path)) {
+#ifdef CHUNKDB_FAILPOINTS
+            SyncFilePath(image_path, std::exchange(inject_failure, false));
+#else
             SyncFilePath(image_path);
+#endif
         }
         if (exists(wal_path)) {
+#ifdef CHUNKDB_FAILPOINTS
+            SyncFilePath(wal_path, std::exchange(inject_failure, false));
+#else
             SyncFilePath(wal_path);
+#endif
         }
         if (exists(directory)) {
             SyncDirectoryPath(directory);
         }
+#ifdef CHUNKDB_FAILPOINTS
+        SyncDirectoryPath(data_dir_, inject_failure);
+#else
         SyncDirectoryPath(data_dir_);
-    } catch (...) {
+#endif
+        ThrowIfDurabilityPoisoned();
+    } catch (const std::exception&) {
         try {
-            FinishForgottenUnsynced(forgotten, /*synced=*/false);
+            // A failed store keeps no work for a later durability retry.
+            FinishForgottenUnsynced(forgotten, !durability_poisoned_.load(std::memory_order_acquire));
         } catch (const std::bad_alloc&) {
             // The entries stay in flight, where every drain still includes
             // them; the sync failure is the error to report.
         }
         throw;
     }
-    FinishForgottenUnsynced(forgotten, /*synced=*/true);
+    FinishForgottenUnsynced(forgotten, /*restore=*/false);
     chunk->wal_boundary_durable = true;
 }
 
@@ -832,6 +857,7 @@ void ChunkStore::FlushWalBatchForEviction(
     if (chunk->wal_batch.empty()) {
         return;
     }
+    ThrowIfDurabilityPoisoned();
     if (chunk->checkpoint_io) {
         throw std::logic_error("chunk files are owned by a running background checkpoint");
     }
@@ -852,6 +878,7 @@ void ChunkStore::FlushWalBatchForEviction(
             prefix.emplace(feed_slots_->prefix_index().Prepare(chunk_coord, pre_flush_size, chunk->wal_batch, geometry_.dims()));
         SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);
         bool file_write_started = false;
+        const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
         try {
             const auto wal_parent_path = chunk->wal_path.parent_path();
             EnsureWalParentDirectoryCached(
@@ -927,6 +954,8 @@ void ChunkStore::FlushWalBatchForEviction(
             // Same torn-append repair as FlushWalBatch: the retained batch
             // must never be re-appended behind partial bytes.
             try {
+                const ScopedDurabilitySync rollback_sync(
+                    durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
                 TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync);
                 snapshot_write.Finish();
             } catch (const std::exception& repair_error) {
@@ -1001,6 +1030,7 @@ void ChunkStore::FlushWalBatchesForReopen() {
 }
 
 void ChunkStore::FlushAllPendingWalBatches() noexcept {
+    if (durability_poisoned_.load(std::memory_order_acquire)) return;
     std::vector<std::shared_ptr<LargeChunk>> large_chunks;
     {
         std::lock_guard lock(large_chunks_mutex_);

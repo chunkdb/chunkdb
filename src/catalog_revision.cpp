@@ -12,6 +12,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/logging.hpp"
+#include "durability_io.hpp"
 #include "store_manifest.hpp"
 
 namespace chunkdb {
@@ -141,6 +142,9 @@ void CatalogClock::Write(std::uint64_t revision, bool in_progress, const Catalog
     recorded_.reset();
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CATALOG_REVISION_WRITE_FAIL_ONCE"))
         throw std::runtime_error("injected catalog revision write failure");
+    // The decision hook can run inside a table's sync scope. A failed
+    // catalog mark belongs to this clock, whose next attempt writes it anew.
+    const ScopedDurabilitySync sync_scope(nullptr);
     AtomicWrite(data_dir_ / std::string(kCatalogRevisionFileName),
         EncodeCatalogRevision(CatalogRevisionRecord{.epoch = epoch_, .revision = revision, .in_progress = in_progress, .digest = digest}),
         /*fsync_file=*/true, /*fsync_directory=*/true, /*out_replaced=*/nullptr, /*after_rename_failpoint=*/nullptr,

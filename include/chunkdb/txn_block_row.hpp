@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory_resource>
 #include <vector>
@@ -40,6 +41,9 @@ struct TxnBlockSnapshot {
     std::uint64_t version = 0U;
     std::uint64_t commit_time_ms = 0U;
     bool written = false;
+    std::size_t block_variable_bytes = 0U;
+    std::size_t chunk_variable_bytes = 0U;
+    std::size_t chunk_metadata_bytes = 0U;
 
     explicit TxnBlockSnapshot(std::pmr::memory_resource* resource = std::pmr::get_default_resource()) : row(resource) {}
     TxnBlockSnapshot(TxnBlockSnapshot&&) noexcept = default;

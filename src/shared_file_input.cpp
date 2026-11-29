@@ -244,6 +244,10 @@ std::vector<std::uint8_t> SharedFileHandle::ReadAt(std::uint64_t offset, std::si
 class SharedFileInput::Buffer final : public std::streambuf {
   public:
     explicit Buffer(const std::filesystem::path& path) : file_(path, /*sequential=*/true) { Empty(); }
+#ifndef _WIN32
+    Buffer(const std::filesystem::path& path, int parent_fd)
+        : file_(path, parent_fd, path.filename()) { Empty(); }
+#endif
     [[nodiscard]] bool IsOpen() const noexcept { return file_.IsOpen(); }
     [[nodiscard]] std::uint64_t Size() const { return file_.Size(); }
     void Close() noexcept { file_.Close(); Empty(); }
@@ -318,6 +322,10 @@ class SharedFileInput::Buffer final : public std::streambuf {
 
 SharedFileInput::SharedFileInput(const std::filesystem::path& path)
     : std::istream(nullptr), buffer_(std::make_unique<Buffer>(path)) { rdbuf(buffer_.get()); }
+#ifndef _WIN32
+SharedFileInput::SharedFileInput(const std::filesystem::path& path, int parent_fd)
+    : std::istream(nullptr), buffer_(std::make_unique<Buffer>(path, parent_fd)) { rdbuf(buffer_.get()); }
+#endif
 SharedFileInput::~SharedFileInput() = default;
 bool SharedFileInput::is_open() const noexcept { return buffer_->IsOpen(); }
 void SharedFileInput::close() noexcept { buffer_->Close(); }

@@ -25,6 +25,7 @@
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_history.hpp"
+#include "verify.hpp"
 
 namespace {
 
@@ -125,8 +126,8 @@ bool HasFileWithExtension(const std::filesystem::path& dir, const std::string& e
     return false;
 }
 
-// Rebuilds a deleted clock, a malformed clock and a deleted initialized
-// marker; the reopened tables then issue revisions above every old one.
+// Rebuilds a deleted clock and its missing marker along with a malformed
+// clock; the reopened tables then issue revisions above every old one.
 void TestRebuildAfterLostClock() {
     chunkdb::test::ScopedTempDir dir("chunkdb-admin-rebuild-clock");
     const auto world = dir.path() / "tables" / "world";
@@ -140,6 +141,7 @@ void TestRebuildAfterLostClock() {
     }
     assert(HasFileWithExtension(world, ".chk") && HasFileWithExtension(world, ".wal"));
     std::filesystem::remove(world / "chunkdb.version");
+    std::filesystem::remove(world / ".chunkdb.initialized");
     WriteBytes(other / "chunkdb.version", {'n', 'o', 't', ' ', 'a', ' ', 'c', 'l', 'o', 'c', 'k'});
     std::filesystem::remove(other / ".chunkdb.initialized");
     const auto refused = ErrorOf([&] {
@@ -156,7 +158,8 @@ void TestRebuildAfterLostClock() {
         assert(table.rewritten && !table.previous_ceiling.has_value());
         assert(table.ceiling == table.highest_revision + chunkdb::kRebuiltVersionClockMargin);
     }
-    assert(rebuilt[0].marker_rewritten && !rebuilt[1].marker_rewritten);
+    assert(Contains(findings.str(), "VERIFY error version_bookkeeping_missing"));
+    assert(rebuilt[0].marker_rewritten && rebuilt[1].marker_rewritten);
     assert(rebuilt[0].highest_revision == other_highest && rebuilt[1].highest_revision == world_highest);
     assert(Ceiling(world) == rebuilt[1].ceiling && Ceiling(other) == rebuilt[0].ceiling);
     assert(chunkdb::IsValidInitializedStoreMarker(ReadBytes(other / ".chunkdb.initialized")));
@@ -345,6 +348,65 @@ void TestReadOnlyFeatureRefused() {
     assert(!std::filesystem::exists(world / "chunkdb.version"));
 }
 
+void TestCappedInventoryStillAllowsClockRebuild() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-admin-rebuild-capped-inventory");
+    const auto table = dir.path() / "tables" / "world";
+    {
+        TableCatalog catalog(Config(dir.path()));
+        (void)catalog.Create("world", kGeometry, catalog.default_options());
+    }
+    assert(std::filesystem::remove(table / "chunkdb.version"));
+    assert(std::filesystem::remove(table / ".chunkdb.initialized"));
+    assert(!HasFileWithExtension(table, ".wal") && !HasFileWithExtension(table, ".chk"));
+
+    const auto cap = "CHUNKDB_FAILPOINT_STARTUP_INVENTORY_LOW_CAP_ONCE";
+    std::ostringstream findings;
+    SetEnvVar(cap, "1");
+    const auto scan = chunkdb::ScanStartupRecovery(table);
+    assert(scan.scan_capped && !scan.scan_error && scan.wal_files == 0U && scan.checkpoint_files == 0U);
+
+    SetEnvVar(cap, "1");
+    assert(chunkdb::VerifyDataDirectory(dir.path(), findings).errors == 1U);
+    assert(Contains(findings.str(), "VERIFY error version_bookkeeping_missing"));
+    assert(!std::filesystem::exists(table / "chunkdb.version"));
+
+    std::ostringstream rebuild_findings;
+    SetEnvVar(cap, "1");
+    const auto rebuilt = chunkdb::RebuildVersionClock(dir.path(), rebuild_findings);
+    assert(Contains(rebuild_findings.str(), "VERIFY error version_bookkeeping_missing"));
+    assert(rebuilt.size() == 1U && rebuilt.front().rewritten && rebuilt.front().marker_rewritten);
+    assert(Ceiling(table) == rebuilt.front().ceiling);
+}
+
+#ifndef _WIN32
+void TestUnavailableInventoryRefusesClockRebuild() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-admin-rebuild-unavailable-inventory");
+    const auto table = dir.path() / "tables" / "world";
+    {
+        TableCatalog catalog(Config(dir.path()));
+        (void)catalog.Create("world", kGeometry, catalog.default_options());
+    }
+    assert(std::filesystem::remove(table / "chunkdb.version"));
+    assert(std::filesystem::remove(table / ".chunkdb.initialized"));
+    // The bounded startup walk inspects owned entries by following their
+    // status. This cycle fails that lookup even when running as root.
+    const auto cycle = table / ".chunkdb.inventory-cycle";
+    std::filesystem::create_symlink(cycle.filename(), cycle);
+    const auto scan = chunkdb::ScanStartupRecovery(table);
+    assert(scan.scan_error == std::errc::too_many_symbolic_link_levels);
+
+    std::ostringstream findings;
+    assert(chunkdb::VerifyDataDirectory(dir.path(), findings).errors == 1U);
+    assert(Contains(findings.str(), "VERIFY error version_clock_uninspectable"));
+    std::ostringstream rebuild_findings;
+    const auto refused = ErrorOf([&] { (void)chunkdb::RebuildVersionClock(dir.path(), rebuild_findings); });
+    assert(Contains(refused, "errors other than a lost clock"));
+    assert(Contains(rebuild_findings.str(), "VERIFY error version_clock_uninspectable"));
+    assert(!std::filesystem::exists(table / "chunkdb.version"));
+    assert(!std::filesystem::exists(table / ".chunkdb.initialized"));
+}
+#endif
+
 // The server names the rebuild only for a clock the rebuild replaces, not
 // for one it cannot read.
 void TestServerAdvice() {
@@ -439,6 +501,10 @@ int main(int argc, char** argv) {
     TestSlotAndIntentRevisions();
     TestReadOnlyFeatureRefused();
     TestServerAdvice();
+    TestCappedInventoryStillAllowsClockRebuild();
+#ifndef _WIN32
+    TestUnavailableInventoryRefusesClockRebuild();
+#endif
     TestCommandLine(argv[1]);
     std::cout << "admin rebuild-version-clock tests passed\n";
     return 0;

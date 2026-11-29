@@ -4,6 +4,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <string_view>
 
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/crc32.hpp"
@@ -32,9 +33,12 @@ void Save(const std::filesystem::path& path, const std::vector<std::uint8_t>& by
     assert(file.good());
 }
 
-void Reject(const std::function<void()>& action) {
+void Reject(const std::function<void()>& action, std::string_view reason = {}) {
     bool rejected = false;
-    try { action(); } catch (const std::exception&) { rejected = true; }
+    try { action(); }
+    catch (const std::exception& error) {
+        rejected = reason.empty() || std::string_view(error.what()).find(reason) != std::string_view::npos;
+    }
     assert(rejected);
 }
 
@@ -194,6 +198,9 @@ void PartialAndBoundaries() {
     assert(rollback.Next()->position.revision == 2U && !rollback.Next());
     assert(LoadFile(live) == fixture.Wal(coord, {first, second}));
     Save(TxnIntentPath(fixture.directory.path(), 3U), SerializeTxnIntent(
+        {TxnIntentState::kRollback, 3U, {{coord, boundary + 1U}}}, fixture.geometry.dims(), fixture.epoch));
+    Reject([&] { (void)fixture.Reader(0U, 2U); }, "rollback WAL boundary ends inside a frame header");
+    Save(TxnIntentPath(fixture.directory.path(), 3U), SerializeTxnIntent(
         {TxnIntentState::kCommitted, 3U, {{coord, boundary}}}, fixture.geometry.dims(), fixture.epoch));
     auto committed = fixture.Reader(0U, 3U);
     assert(committed.Next()->position.revision == 2U && committed.Next()->position.revision == 3U && !committed.Next());
@@ -213,7 +220,7 @@ void ConditionalBoundaries() {
     const auto live = ChunkWalPath(fixture.directory.path(), fixture.geometry, coord);
     const auto a = fixture.Frame(2U, 8U), b = fixture.Frame(3U, 9U);
     Save(live, fixture.Wal(coord, {a, b}));
-    const auto intent = ConditionalIntentPathForWal(fixture.directory.path(), live);
+    const auto intent = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, coord);
     const auto save_intent = [&](bool committed, std::uint64_t boundary) {
         std::vector<std::uint8_t> bytes{'C', 'K', 'R', static_cast<std::uint8_t>(committed ? 'C' : 'B')};
         WriteLe64(bytes, boundary);
@@ -225,9 +232,15 @@ void ConditionalBoundaries() {
     assert(rollback.Next()->position.revision == 2U && !rollback.Next());
     Save(TxnIntentPath(fixture.directory.path(), 4U), SerializeTxnIntent(
         {TxnIntentState::kRollback, 4U, {{coord, 0U}}}, fixture.geometry.dims(), fixture.epoch));
-    auto smaller = fixture.Reader(0U, 3U);
-    assert(!smaller.Next());
+    Reject([&] { (void)fixture.Reader(0U, 3U); }, "conflicting pending rollback boundaries");
+    Save(TxnIntentPath(fixture.directory.path(), 4U), SerializeTxnIntent(
+        {TxnIntentState::kRollback, 4U, {{coord, kWalHeaderSize + a.size()}}}, fixture.geometry.dims(), fixture.epoch));
+    auto agrees = fixture.Reader(0U, 3U);
+    assert(agrees.Next()->position.revision == 2U && !agrees.Next());
     std::filesystem::remove(TxnIntentPath(fixture.directory.path(), 4U));
+    save_intent(false, kWalHeaderSize + a.size() + 1U);
+    Reject([&] { (void)fixture.Reader(0U, 2U); }, "rollback WAL boundary ends inside a frame header");
+    assert(LoadFile(live) == fixture.Wal(coord, {a, b}));
     save_intent(true, kWalHeaderSize + a.size());
     auto committed = fixture.Reader(0U, 3U);
     assert(committed.Next()->position.revision == 2U && committed.Next()->position.revision == 3U && !committed.Next());
@@ -237,6 +250,44 @@ void ConditionalBoundaries() {
     save_intent(false, 0U);
     auto missing_zero = fixture.Reader(0U, 3U);
     assert(!missing_zero.Next());
+}
+
+void OversizedConditionalIntentRefusesCatchUp() {
+    Fixture fixture;
+    const auto path = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, {});
+    std::vector<std::uint8_t> bytes{'C', 'K', 'R', 'C'};
+    WriteLe64(bytes, 0U);
+    WriteLe32(bytes, Crc32(bytes));
+    bytes.push_back(0U);
+    Save(path, bytes);
+    std::string failure;
+    try { (void)fixture.Reader(0U, 0U); }
+    catch (const std::runtime_error& error) { failure = error.what(); }
+    assert(failure.starts_with("invalid conditional rollback intent length"));
+    assert(LoadFile(path) == bytes);
+}
+
+void NoncanonicalConditionalIntentRefusesCatchUp() {
+    Fixture fixture;
+    const ChunkCoord coord{0, 0};
+    const auto live = ChunkWalPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto wal = fixture.Wal(coord, {fixture.Frame(2U, 8U)});
+    Save(live, wal);
+    fixture.NeverWritten();
+
+    const auto canonical = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto invalid = canonical.parent_path() / "L_0_0__C_00_0.wal.rollback";
+    for (const char state : {'B', 'C'}) {
+        std::vector<std::uint8_t> bytes{'C', 'K', 'R', static_cast<std::uint8_t>(state)};
+        WriteLe64(bytes, 0U);
+        WriteLe32(bytes, Crc32(bytes));
+        Save(invalid, bytes);
+        std::string failure;
+        try { (void)fixture.Reader(0U, 2U); }
+        catch (const std::runtime_error& error) { failure = error.what(); }
+        assert(failure.starts_with("invalid conditional intent name"));
+        assert(LoadFile(invalid) == bytes && LoadFile(live) == wal);
+    }
 }
 
 void UserCollectionAndCoordinates() {
@@ -411,6 +462,51 @@ void DuplicateSegments() {
     Reject([&] { (void)fixture.Reader(0U, 3U); });
 }
 
+void ArchivedAliasCannotCrossRollbackCut() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const ChunkCoord coord{0, 0};
+    const auto archive = fixture.Archive(coord, 2U, 3U);
+    const auto live = ChunkWalPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto first = fixture.Frame(2U, 8U), second = fixture.Frame(3U, 9U);
+    const auto wal = fixture.Wal(coord, {first, second});
+    Save(archive, wal);
+    std::filesystem::create_directories(live.parent_path());
+    std::filesystem::create_hard_link(archive, live);
+    const auto intent = ConditionalIntentPath(fixture.directory.path(), fixture.geometry, coord);
+    const auto cut = [&](std::uint64_t boundary) {
+        std::vector<std::uint8_t> bytes{'C', 'K', 'R', 'B'};
+        WriteLe64(bytes, boundary);
+        WriteLe32(bytes, Crc32(bytes));
+        Save(intent, bytes);
+    };
+    for (const auto boundary : {std::uint64_t{0U}, static_cast<std::uint64_t>(kWalHeaderSize + first.size())}) {
+        cut(boundary);
+        Reject([&] { (void)fixture.Reader(0U, 3U); }, "aliased archived WAL extends past its rollback cut");
+        // Admission also checks aliases outside the requested replay interval.
+        Reject([&] { (void)fixture.Reader(0U, 1U); }, "aliased archived WAL extends past its rollback cut");
+        assert(LoadFile(live) == wal && LoadFile(archive) == wal);
+    }
+    cut(wal.size());
+    auto reader = fixture.Reader(0U, 3U);
+    assert(reader.Next()->position.revision == 2U && reader.Next()->position.revision == 3U && !reader.Next());
+}
+
+void ArchiveNamesRequireCanonicalRevisions() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const ChunkCoord coord{0, 0};
+    const auto archive = fixture.Archive(coord, 2U, 2U);
+    const auto padded = archive.parent_path() / "C_0_0.02-02.wal";
+    const auto wal = fixture.Wal(coord, {fixture.Frame(2U, 8U)});
+    Save(padded, wal);
+    Reject([&] { (void)fixture.Reader(0U, 2U); }, "invalid feed archive WAL name");
+    std::filesystem::rename(padded, archive);
+    Save(archive.parent_path() / "notes.1-2.wal", {});
+    auto reader = fixture.Reader(0U, 2U);
+    assert(reader.Next()->position.revision == 2U && !reader.Next());
+}
+
 void ArchivesOpenOnlyWhenReached() {
     Fixture fixture;
     fixture.NeverWritten(); fixture.NeverWritten({1, 0}, 3U);
@@ -544,16 +640,20 @@ int main() {
     LinkedBaseAndRollover();
     PartialAndBoundaries();
     ConditionalBoundaries();
+    OversizedConditionalIntentRefusesCatchUp();
+    NoncanonicalConditionalIntentRefusesCatchUp();
     UserCollectionAndCoordinates();
     HistoricLayout();
     TypedValuesAndBitEquality();
     DamageAndEpoch();
     FailedTransactionCannotResumePartially();
     DuplicateSegments();
+    ArchivedAliasCannotCrossRollbackCut();
+    ArchiveNamesRequireCanonicalRevisions();
     ArchivesOpenOnlyWhenReached();
-    ArchiveReplayKeepsAdmittedGeneration();
     CapturedLiveCursorIgnoresFutureSchemaImage();
     LiveBaseClassificationValidatesHeader();
     GroupFrameRefusedAtArchiveAdmission();
+    ArchiveReplayKeepsAdmittedGeneration();
     WholeFileAdmission();
 }
