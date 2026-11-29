@@ -277,8 +277,7 @@ The watch requires REPLICATION on `*`, independent of table rights. Revoking REP
 HELLO advertises `replication_watch`. The only option is AFTER. Replication uses live history and the configured watch linger interval.
 
 The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER at revision 0 in the same epoch also works when capture started before the table's first commit or schema change, including tables created above revision 0.
-Start the watch before BACKUP to retain the live history around its cut. Resume the seeded mirror with that epoch and cut.
-A position outside retained replication history produces `resync`. Rebuild the mirror from a new copy.
+A position outside retained replication history produces `resync`. Stop applying and establish a new baseline. Replication history is lost on primary restart. Backup and WAL archive restore create a writable table in a new epoch. See [Resume or rebuild](../REPLICATION.md#resume-or-rebuild).
 Starting a new replication capture on a populated primary establishes a fresh cut, including when ordinary watches kept their own history. On a follower, capture starts at its current revision.
 
 | Push | Payload |
@@ -347,7 +346,7 @@ WATCH AREA receives INVALID_ARGUMENT and leaves the catalog stream open.
 `APPLY $1` writes one replication push into the follower table whose epoch the push names, keeping the supplied epoch, revision, chunk versions and commit time.
 The WAL frames and live WATCH event carry the user supplied in the push.
 APPLY needs REPLICATION and is refused inside a transaction and on a `--read-only` server.
-The application supplies `$1` as the RESP3 bytes of a `replication` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. An application can obtain these pushes from [WATCH REPLICATION](#watch-replication). Schema and maintenance pushes are handled separately.
+The application supplies `$1` as the RESP3 bytes of a `replication` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. An application can obtain these pushes from [WATCH REPLICATION](#watch-replication). APPLY rejects schema, maintenance and `resync` pushes. The application must stop at a gap before applying later pushes.
 A `replication` push is `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`, with `tag` and `txn` null.
 APPLY accepts the nine-field single-table form with `txn_tables` omitted.
 When present, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.

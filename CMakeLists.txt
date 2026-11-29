@@ -885,6 +885,16 @@ if(CHUNKDB_BUILD_TESTS)
         COMMAND chunkdb_server_process_test $<TARGET_FILE:chunkdb_server>
     )
     set_tests_properties(server_process PROPERTIES TIMEOUT 300)
+    if(NOT WIN32)
+        target_sources(chunkdb_server_process_test PRIVATE src/server_socket.cpp)
+        add_dependencies(chunkdb_server_process_test chunkdb_restore)
+        if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
+            target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
+            $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
+        set_tests_properties(replication_failures PROPERTIES TIMEOUT 180)
+    endif()
 
     add_executable(chunkdb_store_manifest_test tests/store_manifest_tests.cpp)
     target_link_libraries(chunkdb_store_manifest_test PRIVATE chunkdb_core)
