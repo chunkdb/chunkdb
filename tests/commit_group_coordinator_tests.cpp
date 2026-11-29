@@ -394,6 +394,79 @@ void RecoveryInputBinding() {
     f.Sentinel();
 }
 
+void RewritePreservingWriteTime(const Path& path, std::span<const std::uint8_t> bytes) {
+    assert(std::filesystem::file_size(path) == bytes.size());
+#ifdef _WIN32
+    const auto open = [&](DWORD access) {
+        const auto handle = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(handle != INVALID_HANDLE_VALUE);
+        return handle;
+    };
+    const auto writer = open(GENERIC_WRITE | FILE_READ_ATTRIBUTES);
+    BY_HANDLE_FILE_INFORMATION before{};
+    assert(GetFileInformationByHandle(writer, &before) != 0);
+    DWORD written = 0U;
+    assert(WriteFile(writer, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) != 0);
+    assert(written == bytes.size() && CloseHandle(writer) != 0);
+
+    // Close the data writer before restoring the exact native timestamp.
+    const auto metadata = open(FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES);
+    assert(SetFileTime(metadata, nullptr, nullptr, &before.ftLastWriteTime) != 0);
+    BY_HANDLE_FILE_INFORMATION after{};
+    assert(GetFileInformationByHandle(metadata, &after) != 0 && CloseHandle(metadata) != 0);
+    assert(after.dwVolumeSerialNumber == before.dwVolumeSerialNumber && after.nFileIndexHigh == before.nFileIndexHigh &&
+        after.nFileIndexLow == before.nFileIndexLow && CompareFileTime(&after.ftCreationTime, &before.ftCreationTime) == 0 &&
+        CompareFileTime(&after.ftLastWriteTime, &before.ftLastWriteTime) == 0);
+#else
+    const auto before = std::filesystem::last_write_time(path);
+    Save(path, bytes);
+    std::filesystem::last_write_time(path, before);
+    assert(std::filesystem::last_write_time(path) == before);
+#endif
+    assert(std::filesystem::file_size(path) == bytes.size());
+}
+
+void RecoveryInputContentBinding() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    const auto selected = PrepareRecoveryFixture(f.root, owner);
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(selected));
+    const RecoveryRecords records(f.root);
+    const auto journal_path = Leaf(f.root, selected.reference_context);
+    Append(journal_path, records.decision);
+    records.SaveWal(0U);
+    const auto discard = [](const auto&) {};
+    const auto discover = [&] { return owner.DiscoverRecoveryInputs([](const auto&, bool, const auto&) {}, discard, discard); };
+    const auto original = discover();
+    auto changed_wal = BuildWalHeader(kRecoveryCoords[0], kRecoveryEpoch, RecoveryTable().features);
+    AppendRecoveryFrame(changed_wal, {kRecoveryGroup, 2U, 0U}, 8U);
+    assert(changed_wal.size() == records.wals[0].size() && changed_wal != records.wals[0]);
+    RewritePreservingWriteTime(records.paths[0], changed_wal);
+    RejectWith("native bindings or extents changed", [&] { owner.ValidateRecoveryInputs(original); });
+    assert(LoadFile(records.paths[0]) == changed_wal);
+
+    const auto after_wal = discover();
+    const auto journal = LoadFile(journal_path);
+    auto changed_decision = ParseCommitGroupDecision(records.decision, kScope.directory_id);
+    ++changed_decision.created_ms;
+    auto changed_journal = Bytes(journal.begin(), journal.begin() + kCommitJournalHeaderBytes);
+    const auto encoded = SerializeCommitGroupDecision(changed_decision);
+    changed_journal.insert(changed_journal.end(), encoded.begin(), encoded.end());
+    assert(changed_journal.size() == journal.size() && changed_journal != journal);
+    RewritePreservingWriteTime(journal_path, changed_journal);
+    RejectWith("selected journal changed", [&] { owner.ValidateRecoveryInputs(after_wal); });
+    assert(LoadFile(journal_path) == changed_journal);
+
+    // A change after the frame visitor must not replace the scan's prefix in
+    // the binding, even if the new bytes would themselves form a valid WAL.
+    RejectWith("owner artifact bytes changed during scan", [&] {
+        (void)owner.DiscoverRecoveryInputs([](const auto&, bool, const auto&) {}, [&](const auto&) {
+            RewritePreservingWriteTime(records.paths[0], records.wals[0]);
+        }, discard);
+    });
+}
+
 struct MembershipFacts {
     std::vector<CommitGroupRecoveryGroup> groups{};
     std::vector<CommitGroupRecoveryMember> members{};
@@ -748,7 +821,8 @@ int main(int argc, char** argv) {
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"absent", Absent}, Case{"bootstrap", Bootstrap}, Case{"inactive-generation", InactiveGeneration},
         Case{"activation", Activation}, Case{"activation-binding", ActivationBinding}, Case{"admit-selection", AdmitSelection},
-        Case{"recovery-input-binding", RecoveryInputBinding}, Case{"recovery-membership", RecoveryMembership}};
+        Case{"recovery-input-binding", RecoveryInputBinding}, Case{"recovery-content-binding", RecoveryInputContentBinding},
+        Case{"recovery-membership", RecoveryMembership}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
         if (std::string_view(argv[2]) == "crash") { CrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }

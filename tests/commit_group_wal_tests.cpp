@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -207,6 +208,14 @@ void CutsAndDamage() {
     wal[prefix.size() + oversized_tlv.size() - 1U] ^= 1U;
     RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
 
+    // Neither length can establish the earlier extent. The complete later
+    // GROUP frame still makes the suffix ambiguous and prevents a crash cut.
+    wal = prefix;
+    for (std::size_t i = 28U; i < 32U; ++i) oversized_tlv[i] = 0xffU;
+    Append(wal, oversized_tlv);
+    Append(wal, following_group);
+    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
+
     wal = prefix;
     Append(wal, Frame(2U));
     RejectWith("frame_revision_order", [&] { (void)Scan(wal, geometry); });
@@ -305,21 +314,33 @@ void TornPublishContainingFrame() {
     const auto geometry = MakeGeometry();
     constexpr FeatureFlags features{.incompat = kGrouped.incompat | kFeatureMessages};
     const auto embedded = Frame(3U, WalGroupRef{kGroup, 1U, 0U});
-    const FeedMessage message{.channel = "updates", .payload = std::string(embedded.begin(), embedded.end())};
-    Bytes outer;
-    WalFrameBuilder writer(&outer, 1U, {}, {}, false, &message);
-    const std::uint8_t value = 8U;
-    writer.AppendSpan(0U, &value, 1U);
-    (void)writer.Finish(2U, 20U);
-    // Keep the whole MESSAGE and discard the outer header CRC and body.
-    outer.resize(FrameBodyOffset(outer) - kWalFrameHeaderCrcSize);
-    auto wal = BuildWalHeader(kCoord, kTable, features);
-    Append(wal, Frame(1U));
-    const auto cut = wal.size();
-    Append(wal, outer);
+    auto prefix = BuildWalHeader(kCoord, kTable, features);
+    Append(prefix, Frame(1U));
+    const auto cut = prefix.size();
+    const auto interrupted = [&](std::span<const std::uint8_t> payload) {
+        const FeedMessage message{.channel = "updates", .payload = std::string(payload.begin(), payload.end())};
+        Bytes outer;
+        WalFrameBuilder writer(&outer, 1U, {}, {}, false, &message);
+        const std::uint8_t value = 8U;
+        writer.AppendSpan(0U, &value, 1U);
+        (void)writer.Finish(2U, 20U);
+        // Keep the whole MESSAGE and discard the outer header CRC and body.
+        outer.resize(FrameBodyOffset(outer) - kWalFrameHeaderCrcSize);
+        auto wal = prefix;
+        Append(wal, outer);
+        return wal;
+    };
 
-    const auto found = Scan(wal, geometry, features);
-    assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail && found.scan.complete_bytes == cut);
+    const auto accepts_tail = [&](std::span<const std::uint8_t> payload) {
+        const auto found = Scan(interrupted(payload), geometry, features);
+        assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail && found.scan.complete_bytes == cut);
+    };
+    accepts_tail(std::span(embedded).first(FrameBodyOffset(embedded)));
+    auto damaged = embedded;
+    damaged.back() ^= 1U;
+    accepts_tail(damaged);
+    const auto wal = interrupted(embedded);
+    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry, features); });
     for (const bool stream : {false, true}) {
         ChunkState state;
         state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);

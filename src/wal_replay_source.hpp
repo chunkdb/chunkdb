@@ -22,6 +22,12 @@ class ReplaySource {
     virtual bool HasLaterFrameHeader(std::size_t position) = 0;
 };
 
+class GroupReplaySource : public ReplaySource {
+  public:
+    // A complete extent with independently checked header and body CRCs.
+    virtual bool HasLaterCompleteFrame(std::size_t position) = 0;
+};
+
 WalReplayResult ReplayFromSource(ReplaySource& source, const Geometry& geometry,
     const ChunkCoord& coord, const StoreId& table_id, const FeatureFlags& features,
     std::uint64_t base_revision, std::uint64_t base_schema_version,
@@ -30,7 +36,7 @@ WalReplayResult ReplayFromSource(ReplaySource& source, const Geometry& geometry,
     std::shared_ptr<const ChunkColumnState>* chunk_columns,
     std::optional<std::uint64_t> base_commit_time_ms = {}, std::optional<WalKnownIdentity> retained_identity = {});
 
-CommitGroupWalScan ScanCommitGroupWalFromSource(ReplaySource& source, CommitGroupWalSchema& schema,
+CommitGroupWalScan ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     const std::function<void(const CommitGroupWalFrame&)>& visit);
 

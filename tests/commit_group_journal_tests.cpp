@@ -197,13 +197,15 @@ void TailShapes() {
     RejectWith("framing continues at offset " + std::to_string(interior.ends[2]), [&] { (void)Scan(interior.bytes, inventory); });
     auto interior_header = base; interior_header.Add(b).Add(c); interior_header.bytes[cut + 60U] ^= 0x01U;
     RejectWith("framing continues", [&] { (void)Scan(interior_header.bytes, inventory); });
-    auto incomplete_body = base; incomplete_body.Add(b).Add(c);
-    const auto declared = incomplete_body.bytes.size() - cut + 1U;
-    Put(incomplete_body.bytes, cut + 8U, declared, 8U);
-    Put(incomplete_body.bytes, cut + 48U, declared - 68U, 8U);
-    Put(incomplete_body.bytes, cut + 60U, Crc32(incomplete_body.bytes.data() + cut, 60U), 4U);
-    RejectWith("framing continues at offset " + std::to_string(incomplete_body.ends[2]),
-        [&] { (void)Scan(incomplete_body.bytes, inventory); });
+    for (const auto past_end : {0U, 1U}) {
+        auto swallowed = base; swallowed.Add(b).Add(c);
+        const auto declared = swallowed.bytes.size() - cut + past_end;
+        Put(swallowed.bytes, cut + 8U, declared, 8U);
+        Put(swallowed.bytes, cut + 48U, declared - 68U, 8U);
+        Put(swallowed.bytes, cut + 60U, Crc32(swallowed.bytes.data() + cut, 60U), 4U);
+        RejectWith("framing continues at offset " + std::to_string(swallowed.ends[2]),
+            [&] { (void)Scan(swallowed.bytes, inventory); });
+    }
     // A zeroed seal header leaves its nested decision header valid, so the scan
     // reports later framing; no build writes seals into a live journal.
     auto seal = base; seal.Add(Seal(b)); std::fill_n(seal.bytes.begin() + static_cast<std::ptrdiff_t>(cut), 64U, 0U);
@@ -263,14 +265,19 @@ void RecoveryIndex() {
     const auto target = Decision(kA);
     journal.Add(target);
     const auto cut = Certify(journal.bytes, journal.ends.back(), kA, CommitRecordKind::kDecision);
+    constexpr std::size_t small_count = 8U;
+    Journal small = journal;
     for (std::size_t i = 0U; i < count; ++i) {
         CommitGroupId group{0x30U};
         group[1] = static_cast<std::uint8_t>(i);
         group.back() = static_cast<std::uint8_t>(i >> 8U);
-        journal.Add(Decision(group));
+        const auto record = Decision(group);
+        journal.Add(record);
+        if (i < small_count) small.Add(record);
     }
     const auto receipt = Receipt(kA, target);
     journal.Add(receipt);
+    small.Add(receipt);
 
     // Reserve the scratch outside the allocation guard, as the native scan
     // does on disk. Writes must append or update a complete existing node.
@@ -289,15 +296,21 @@ void RecoveryIndex() {
             used = std::max(used, static_cast<std::size_t>(at) + bytes.size());
         },
     };
-    std::size_t seen = 0U;
-    {
+    const auto peak_for = [&](const Journal& input, std::size_t expected) {
+        used = 0U;
+        std::size_t seen = 0U;
         const owner_artifact_allocation::Guard bounded(4096U);
-        const auto scan = Scan(journal.bytes, cut, {cut.certified.bytes},
+        const owner_artifact_allocation::PeakOutstanding measured;
+        const auto scan = Scan(input.bytes, cut, {cut.certified.bytes},
             [&](const auto&, bool certified, const auto&) { assert(certified == (seen == 0U)); ++seen; }, &scratch);
-        assert(scan.complete_bytes == journal.bytes.size() && scan.certified.cut == cut.certified);
+        assert(scan.complete_bytes == input.bytes.size() && scan.certified.cut == cut.certified);
         assert(scan.uncertified.empty() && scan.groups.empty());
-    }
-    assert(seen == count + 2U && used > 4096U);
+        assert(seen == expected + 2U);
+        return measured.bytes();
+    };
+    const auto small_peak = peak_for(small, small_count);
+    const auto large_peak = peak_for(journal, count);
+    assert(used > 4096U && small_peak > 0U && large_peak <= 4096U && large_peak <= small_peak + 256U);
 
     const auto checked = [&](const Journal& input) {
         used = 0U;

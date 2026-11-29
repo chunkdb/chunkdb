@@ -58,6 +58,7 @@ struct CommitJournalScan {
     std::vector<CommitJournalRecord> uncertified;    // complete records above the cut, unless using scratch
     std::uint64_t complete_bytes = kCommitJournalHeaderBytes;  // end of the last complete record
     std::uint64_t measured_bytes = kCommitJournalHeaderBytes;  // the tail is measured - complete
+    crypto::Sha256Digest complete_sha256{};        // raw bytes through complete_bytes
     CommitJournalGroups groups;                     // append state, unless using scratch
 };
 

@@ -114,9 +114,9 @@ struct CommitRecordHeader {
 
 using CommitJournalReader = std::function<void(std::uint64_t offset, std::span<std::uint8_t> bytes)>;
 
-// The caller supplies an admitted decision header declaring more than the
-// available bytes. The reader is relative to that record. A shorter boundary
-// needs both the payload's field extents and its original final checksum.
+// The caller supplies an admitted decision header with a missing or failed
+// trailer at its declared end. The reader is relative to that record. A
+// shorter boundary needs both the payload's field extents and its final checksum.
 [[nodiscard]] std::optional<std::uint64_t> RecoverCommitDecisionExtent(
     std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read);
 

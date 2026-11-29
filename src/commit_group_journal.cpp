@@ -217,24 +217,30 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
             break;
         }
         const auto declared = Inspect(header, directory, Where(false, offset));
-        if (declared.record_bytes > remaining) {
+        const auto check_later = [&](std::uint64_t next) {
             if (declared.kind == CommitRecordKind::kDecision) {
                 const auto extent = RecoverCommitDecisionExtent(header, remaining,
                     [&](std::uint64_t at, std::span<std::uint8_t> bytes) { read(offset + at, bytes); });
-                if (extent) RequireNoLaterFraming(read, offset, offset + *extent, measured);
+                if (extent) next = std::min(next, offset + *extent);
             }
+            RequireNoLaterFraming(read, offset, next, measured);
+        };
+        if (declared.record_bytes > remaining) {
+            check_later(measured);
             break;
         }
         const auto record = ReadRecord(read, offset, header, declared.record_bytes);
         if (!FinalChecksum(record)) {
-            RequireNoLaterFraming(read, offset, offset + record.size(), measured);
+            check_later(offset + record.size());
             break;
         }
         const auto admitted = admit(record, offset, false);
         if (!scratch) scan.uncertified.push_back(admitted);
+        prefix.Update(record);
         offset += record.size();
         scan.complete_bytes = offset;
     }
+    scan.complete_sha256 = prefix.Finish();
     return scan;
 }
 

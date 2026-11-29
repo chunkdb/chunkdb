@@ -474,7 +474,8 @@ Incomplete CRC bytes are allowed after the first `44 + 8 * dims` header bytes, e
 Other invalid headers are damage; interrupted creation contributes no frames and can be removed.
 A trailing incomplete or bad-checksum frame can be discarded if it has the shape of an interrupted append.
 Ordinary replay treats an incomplete TLV header at the end as a crash tail. Binary TLV values can themselves contain checksum-valid frame headers.
-For an incomplete TLV header, group discovery checks for a separate boundary by requiring a complete TLV prefix, the original header CRC under its corrected length, the body CRC and a checked header at the resulting frame end.
+For an incomplete TLV header, group discovery can establish a separate boundary from a complete TLV prefix and the original header CRC under the corrected length, followed by a checked header at the resulting frame end. This check uses the earlier header's extent even if its body CRC fails.
+If that check cannot establish a boundary, a later frame with a complete extent and both CRCs makes the suffix ambiguous and discovery refuses it. A checksum-valid header alone inside the unchecked suffix is insufficient for this independent check.
 A checksum-valid malformed frame or evidence of later framing is damage and is not repaired.
 Accepted frames are atomic even when their bodies are large; a discarded frame contributes no records.
 
@@ -618,13 +619,13 @@ An existing root, or one that arrives during that publication, is admitted only 
 `chunkdb.groups.journal/<32 hex journal id>-<16 hex generation>` is one journal generation: a 64-byte `CKGJ` header followed by `CKGR` records, named from the admitted journal context.
 Each temporary is synced before its no-replace publication, the published name is reopened and checked against the temporary's native object and exact bytes, and the file and then its directory are synced; a name is durable only after that directory sync.
 Every byte at or below an inventory's certified cut must match its digest and last record; any failure there is damage.
-Above the cut, a failed header checksum triggers a search for later checksum-valid record framing starting one byte after the candidate. A failed final checksum on a full declared extent starts that search at the declared end.
-A checked header whose extent runs past the file marks an interrupted append unless a shorter decision extent is established by its payload fields and final checksum and later framing follows that boundary. A header inside the decision payload alone does not establish a separate record.
+Above the cut, a failed header checksum triggers a search for later checksum-valid record framing starting one byte after the candidate.
+After a failed final checksum or a declaration past EOF, discovery checks whether the decision payload fields and final checksum establish a shorter extent. If they do, the search for later framing starts at that boundary. Otherwise it starts at the declared end when that end is inside the file. A header inside the decision payload alone does not establish a separate record.
 A failure with evidence of later framing is damage.
 A checksum-valid record with an invalid structure, a seal record, conflicting decisions and a receipt without its matching decision are damage.
 No path truncates a journal tail in this build.
 The internal coordinator can stage a generation-two ACTIVE root object that names an empty journal generation, but it never replaces the canonical INACTIVE root.
-Internal recovery discovery streams checked decisions, receipts and live GROUP frames under the same ACTIVE owner and exclusive writer. A private temporary index joins each live frame to its exact changed member and reports missing changed frames, observed members and surviving frames with no decision. It preserves the selected journal's certified cut and native binding checks. Serving replay refuses GROUP frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
+Internal recovery discovery streams checked decisions, receipts and live GROUP frames under the same ACTIVE owner and exclusive writer. A private temporary index joins each live frame to its exact changed member and reports missing changed frames, observed members and surviving frames with no decision. Revalidation checks native identities and SHA-256 of the full observed journal and WAL bytes, including any interrupted tails. Serving replay refuses GROUP frames. [Group recovery design](design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
 Details are in [artifact I/O](design/COMMIT_OWNER_ARTIFACT_IO.md).
 
 ## Feed slots and archives

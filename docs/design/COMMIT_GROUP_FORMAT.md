@@ -121,7 +121,7 @@ Journal-byte certification and a particular group's member-durability receipt re
 The pure API accepts already measured prefix facts so a filesystem caller need not materialize the complete journal.
 The journal scanner streams one journal generation through a reader, applies the [tail rule](COMMIT_GROUPS.md#recovery-and-checkpoints) above the cut and proves each requested cursor at a complete record boundary within the cut.
 Its recovery visitor receives decoded decisions and matching receipts from both sides of the cut, with exact record extents, raw digests and journal-byte certification. The caller keeps these facts private until the scan and its enclosing observation succeed.
-For a checked decision header that declares bytes past EOF, the scanner can infer a shorter extent from the payload counts and lengths. It restores the extent fields and header checksum for the final checksum comparison, then checks for later framing only from the independently checked boundary.
+When the declared decision's final checksum fails or its extent runs past EOF, the scanner can infer a shorter extent from the payload counts and lengths. It restores the extent fields and header checksum for the final checksum comparison, then starts the search for later framing at the independently checked boundary if one is found.
 
 ## Retained-ID inventory
 

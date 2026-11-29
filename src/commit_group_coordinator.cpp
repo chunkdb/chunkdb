@@ -66,7 +66,7 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
     const std::uint64_t cursors[] = {selection.ids.header.replay.bytes, root.reference_replay.bytes};
     selection.scan = binding ? journal.ScanForRecovery(selection.journal.value, cursors, visit)
                              : journal.Scan(selection.journal.value, cursors);
-    if (binding && journal.ReadBinding() != *binding) Fail("native journal changed during admission");
+    if (binding && journal.ReadBinding(&selection.scan) != *binding) Fail("native journal changed during admission");
     ValidateCommitOwnerSelections(root, {selection.journal.reference, selection.journal.value, selection.scan.certified,
         selection.ids.reference, selection.ids.header, selection.scan.cursors[0], selection.scan.cursors[1]});
     // Counter records have a codec, but no runtime counter admission yet.

@@ -52,6 +52,7 @@ enum class CommitGroupWalEnd { kComplete, kCrashTail, kInterruptedCreation };
 struct CommitGroupWalScan {
     CommitGroupWalEnd end = CommitGroupWalEnd::kComplete;
     std::uint64_t complete_bytes = 0U;
+    crypto::Sha256Digest complete_sha256{};  // raw bytes through complete_bytes
 };
 
 struct CommitGroupLiveWal {

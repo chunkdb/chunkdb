@@ -740,12 +740,13 @@ FeedFrameInfo InspectFeedFrame(
         FrameMessage(bytes, frame)};
 }
 
-CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source, CommitGroupWalSchema& schema,
+CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     const std::function<void(const CommitGroupWalFrame&)>& visit) {
     const auto& geometry = schema.geometry();
     const auto& header = source.Header();
     const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
+    crypto::Sha256 prefix;
     if (header.size() >= 10U && ReadLe16(header, 8U) == 1U)
         throw EarlierDevelopmentFormatError();
     try {
@@ -756,8 +757,9 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source
         const auto crc_at = header_bytes - 4U;
         if ((header.size() == header_bytes && Crc32(header.data(), crc_at) == ReadLe32(header, crc_at)) ||
             !IsInterruptedCreation(header, coord, table_id, geometry.dims()) || !source.AllZeroAfterHeader()) throw;
-        return {CommitGroupWalEnd::kInterruptedCreation, 0U};
+        return {CommitGroupWalEnd::kInterruptedCreation, 0U, prefix.Finish()};
     }
+    prefix.Update(std::span(header).first(header_bytes));
 
     const FeatureFlags file_features{
         .incompat = ReadLe32(header, 16U),
@@ -782,10 +784,14 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source
                 // With a checked header, scan after the declared frame, beginning
                 // with the byte immediately after the damaged body checksum.
                 const auto search_after = reason == "frame_crc_mismatch" ? offset + frame.size - 1U : offset;
-                const bool recovery_tail = reaches_end
-                    ? reason != "partial_frame_header" || !HasFrameAfterDamagedTlvLength(window.bytes, window.offset)
-                    : !source.HasLaterFrameHeader(search_after);
-                if (recovery_tail) return {CommitGroupWalEnd::kCrashTail, offset};
+                if (reason == "partial_frame_header") {
+                    // A tentative extent may be wrong in more than one field.
+                    // A complete later frame makes the unchecked suffix ambiguous.
+                    if (!HasFrameAfterDamagedTlvLength(window.bytes, window.offset) && !source.HasLaterCompleteFrame(offset))
+                        return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
+                } else if (reaches_end || !source.HasLaterFrameHeader(search_after)) {
+                    return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
+                }
             }
             throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": " + reason);
         }
@@ -795,15 +801,16 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source
             throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": frame_schema_version_order");
         previous_revision = frame.revision;
         previous_schema = frame.schema_version;
+        const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
+        prefix.Update(raw);
         if (frame.group) {
-            const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
             visit({.table_epoch = table_id, .coord = coord, .dims = geometry.dims(), .group = *frame.group,
                 .revision = frame.revision, .commit_time_ms = frame.commit_time_ms, .schema_version = frame.schema_version,
                 .offset = offset, .bytes = frame.size, .sha256 = crypto::Sha256Of(raw)});
         }
         offset += frame.size;
     }
-    return {CommitGroupWalEnd::kComplete, offset};
+    return {CommitGroupWalEnd::kComplete, offset, prefix.Finish()};
 }
 
 void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const CommitGroupWalFrame& frame) {

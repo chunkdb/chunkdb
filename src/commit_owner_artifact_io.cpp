@@ -703,6 +703,31 @@ class NativeArtifactBindings {
         return extent;
     }
 
+    void FileBytes(const Native& file, std::uint64_t extent, std::uint64_t complete = 0U,
+        const crypto::Sha256Digest* scanned = nullptr) {
+        crypto::Sha256 content;
+        std::array<std::uint8_t, 64U * 1024U> block;
+        std::uint64_t at = 0U;
+        const auto hash_through = [&](std::uint64_t end) {
+            while (at < end) {
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(block.size(), end - at));
+                const auto bytes = std::span(block).first(count);
+                ReadAt(file, at, bytes);
+                content.Update(bytes);
+                at += count;
+            }
+        };
+        if (scanned) {
+            if (complete > extent) Damage("scanned prefix exceeds owner artifact extent");
+            hash_through(complete);
+            auto prefix = content;
+            if (prefix.Finish() != *scanned) Damage("owner artifact bytes changed during scan");
+        }
+        hash_through(extent);
+        if (Extent(file) != extent) Damage("owner artifact extent changed during binding");
+        hash_.Update(content.Finish());
+    }
+
     [[nodiscard]] crypto::Sha256Digest Finish() { return hash_.Finish(); }
 
   private:
@@ -757,6 +782,7 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
             }
             RequireChildBinding(chunk_dir, file, wal, false, wal_label);
             if (Extent(file) != extent) Damage("live WAL extent changed during discovery");
+            bindings.FileBytes(file, extent, scan.complete_bytes, schema ? &scan.complete_sha256 : nullptr);
             if (schema) visit_wal({manifest.store_id, coord, geometry.dims(), extent, scan});
         });
         RequireChildBinding(table, chunk_dir, name, true, label);
@@ -783,10 +809,12 @@ CommitGroupJournalFile& CommitGroupJournalFile::operator=(CommitGroupJournalFile
 const CommitJournalContext& CommitGroupJournalFile::context() const noexcept { return impl_->context; }
 bool CommitGroupJournalFile::writable() const noexcept { return impl_->writable; }
 std::uint64_t CommitGroupJournalFile::MeasuredBytes() const { return Extent(impl_->file); }
-crypto::Sha256Digest CommitGroupJournalFile::ReadBinding() const {
+crypto::Sha256Digest CommitGroupJournalFile::ReadBinding(const CommitJournalScan* scan) const {
     NativeArtifactBindings bindings;
     bindings.Directory(kJournals, impl_->directory);
-    bindings.File("journal", CommitJournalLeafName(impl_->context), impl_->file);
+    const auto extent = bindings.File("journal", CommitJournalLeafName(impl_->context), impl_->file);
+    if (scan && scan->measured_bytes != extent) Damage("journal changed during admission");
+    bindings.FileBytes(impl_->file, extent, scan ? scan->complete_bytes : 0U, scan ? &scan->complete_sha256 : nullptr);
     return bindings.Finish();
 }
 CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& certified,
