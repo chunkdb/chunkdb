@@ -551,7 +551,7 @@ class CommandEngine {
     // TxnLease inside a transaction, which COMMIT checks; otherwise
     // AcquireNamedTable for a data write, refused with DISK_FULL while
     // TableCatalog::RequireDiskRoom refuses the table.
-    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
+    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table, std::string_view verb);
     // Adds chunks to the transaction's read set, or throws past its limit
     // leaving it as it was.
     void TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const;

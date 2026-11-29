@@ -59,6 +59,7 @@ A second HELLO receives PROTOCOL.
 | `server_signature` | Bulk SCRAM `v=<signature>`, or null without authentication. |
 | `connection_id` | Nonzero unsigned process-local connection identifier. |
 | `features` | Array of supported protocol capability names. |
+| `replication` | Map holding the local `role` and Boolean `read_only`. |
 | `options` | Map of applied options and effective values. |
 | `not_applied` | Map of requested option names to maps containing `reason`. |
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
@@ -74,7 +75,7 @@ Before authentication HELLO takes at most 12 parameters; a HELLO with more recei
 
 `client_name` and `statement_timeout_ms` apply; `default_tag` is stored with `reason=implementation_pending`.
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
-The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, `replication_apply`, and `messages`.
+The implemented capabilities are `protocol_foundation`, `ordered_versions`, `read_metadata`, `feed_progress`, `slot_filters`, `slot_takeover`, `lineage`, `connection_controls`, `statement_timeout`, `channel_binding`, `area_paging`, `area_scale`, `read_only_transactions`, `returning`, `watch_catalog`, `slot_areas`, `scan_area`, `watch_area_replace`, `block_selection`, `replication_apply`, `messages`, and `failover`.
 Options become visible only after authentication succeeds.
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -87,6 +88,8 @@ The `watch_area_replace` feature permits WATCH AREA on a streaming table watch w
 The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and SCAN CHUNKS and WHERE in GET AREA and GET BLOCKS.
 The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply).
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
+The `failover` feature adds `PROMOTE TABLE`, the HELLO `replication` map, and `role` and `epoch` to the entries in SHOW STATUS `tables`.
+The HELLO role is a bulk string. `primary` means only primary tables or an empty catalog, `follower` means only follower tables, and `mixed` means both. `unknown` means a table is out of service, including after feed cleanup fails, or the catalog requires migration or feature recovery. The `read_only` Boolean reports the server's access mode independently. HELLO reports local state at login. Check the target table's serving state before routing writes.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
@@ -129,6 +132,12 @@ The client must receive the terminator and validate the container before treatin
 
 The statement timeout includes preparation and transfer up to admission of the terminal frame. CANCEL and statement timeout after the start line close the connection without a terminator. KILL, peer close and unexpected input can also stop the stream. A stalled transfer closes at the output progress deadline even after the terminal frame is admitted.
 Use a separate connection for SHOW CONNECTIONS, CANCEL and KILL.
+
+## Manual promotion
+
+`PROMOTE TABLE t` returns a map with bulk strings `table`, `epoch` and `parent_epoch`, and an unsigned `fork_revision`. Epochs are 32 lowercase hexadecimal digits. The new epoch serves the table name after the durable decision.
+`SET BLOCK`, `DELETE BLOCK` and `SET CHUNK` on a follower return `INVALID_ARGUMENT reason=follower` before disk admission. Promotion of an already writable table returns `INVALID_ARGUMENT reason=not_follower`. An unconfirmed publication or failure opening the durable successor returns `OUTCOME_UNKNOWN stage=table_promotion table=...`. Recover the table and inspect its role and epoch before retrying.
+Clients should refresh version tokens when the epoch changes. Resume table watches using an epoch and revision together. Rediscovery after transport loss leaves the outcome of an unanswered mutation unresolved.
 
 ## Parameters
 

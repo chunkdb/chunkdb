@@ -144,7 +144,7 @@ struct Fixture {
             chunkdb::EngineConfig{.require_auth = false, .server_version = "test"},
             catalog);
         const std::string hello = engine->Execute(session, "HELLO 3\r\n");
-        assert(hello.rfind("%14\r\n", 0) == 0);
+        assert(hello.rfind("%15\r\n", 0) == 0);
     }
 
     std::string Run(const std::string& line, const Parameters& parameters = {}) {
@@ -308,17 +308,18 @@ void TestHello() {
 
     chunkdb::SessionState session;
     const std::string hello = chunkdb::test::LoginOnEngine(engine, session, "admin", "secret");
-    assert(hello.rfind("%14\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n", 0) == 0);
+    assert(hello.rfind("%15\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n", 0) == 0);
     assert(Contains(hello, "$14\r\nmax_parameters\r\n:65535\r\n"));
     assert(session.greeted);
     assert(Contains(hello, "$14\r\nmax_scan_limit\r\n:1024\r\n"));
     assert(Contains(hello, "$16\r\nserver_signature\r\n$"));
-    assert(Contains(hello, "$8\r\nfeatures\r\n*21\r\n$19\r\nprotocol_foundation\r\n"));
+    assert(Contains(hello, "$8\r\nfeatures\r\n*22\r\n$19\r\nprotocol_foundation\r\n"));
     assert(Contains(hello, "$12\r\nslot_filters\r\n$13\r\nslot_takeover\r\n$7\r\nlineage\r\n"));
     assert(Contains(hello, "$19\r\nconnection_controls\r\n$17\r\nstatement_timeout\r\n$15\r\nchannel_binding\r\n"
         "$11\r\narea_paging\r\n$10\r\narea_scale\r\n$22\r\nread_only_transactions\r\n$9\r\nreturning\r\n"
         "$13\r\nwatch_catalog\r\n$10\r\nslot_areas\r\n$9\r\nscan_area\r\n$18\r\nwatch_area_replace\r\n"
-        "$15\r\nblock_selection\r\n$17\r\nreplication_apply\r\n$8\r\nmessages\r\n"));
+        "$15\r\nblock_selection\r\n$17\r\nreplication_apply\r\n$8\r\nmessages\r\n$8\r\nfailover\r\n"));
+    assert(Contains(hello, "$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nprimary\r\n$9\r\nread_only\r\n#f\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
     assert(Contains(hello, "$17\r\nmax_message_bytes\r\n:16384\r\n"));
     ExpectError(engine.Execute(session, "HELLO 3\r\n"), "PROTOCOL HELLO was already sent");
@@ -664,7 +665,7 @@ void TestUnwrittenChunk() {
     ExpectReply(f.Run("BEGIN"), "+OK\r\n");
     ExpectReply(f.Run("GET CHUNK 9 9 FROM world"), "_\r\n");
     chunkdb::SessionState writer;
-    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%14\r\n");
+    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%15\r\n");
     assert(VersionOf(f.engine->Execute(writer, "SET BLOCK 36 36 IN world id = 7\r\n")) > 0);
     // The snapshot remembers absence even though the live chunk now exists.
     ExpectReply(f.Run("GET CHUNK 9 9 FROM world"), "_\r\n");
@@ -733,7 +734,7 @@ void TestPagedAreaInTransactionAfterEmptyingWrite() {
     assert(first.starts_with("%3\r\n$6\r\nchunks\r\n*1\r\n*3\r\n:0\r\n:0\r\n$"));
     assert(first.ends_with("$4\r\nmore\r\n#t\r\n$5\r\nafter\r\n*2\r\n:0\r\n:0\r\n"));
     chunkdb::SessionState writer;
-    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%14\r\n");
+    ExpectReply(f.engine->Execute(writer, "HELLO 3\r\n").substr(0, 5), "%15\r\n");
     assert(VersionOf(f.engine->Execute(writer, "DELETE BLOCK 4 0 FROM world\r\n")) > 0);
     ExpectReply(f.Run("GET AREA 0 0 TO 2 0 FROM world AFTER 0 0 LIMIT 2"),
         "%3\r\n$6\r\nchunks\r\n*1\r\n" + emptied_entry + "$4\r\nmore\r\n#f\r\n$5\r\nafter\r\n_\r\n");
@@ -1056,7 +1057,7 @@ void TestTableStats() {
     // A transaction counts once it reads the table, and a write keeps for its
     // snapshot the state it replaces.
     chunkdb::SessionState reader;
-    ExpectReply(f.engine->Execute(reader, "HELLO 3\r\n").substr(0, 5), "%14\r\n");
+    ExpectReply(f.engine->Execute(reader, "HELLO 3\r\n").substr(0, 5), "%15\r\n");
     ExpectReply(f.engine->Execute(reader, "BEGIN\r\n"), "+OK\r\n");
     (void)f.engine->Execute(reader, "GET BLOCK 0 0 FROM plain\r\n");
     assert(MapInteger(f.Run("SHOW TABLE STATS plain"), "open_transactions") == 1U);
@@ -1173,8 +1174,8 @@ void TestShowStatus() {
     const auto status = f.Run("SHOW STATUS");
     assert(status.starts_with("%7\r\n$7\r\nversion\r\n$4\r\ntest\r\n$9\r\nuptime_ms\r\n:"));
     assert(Contains(status, "\r\n$9\r\nread_only\r\n#f\r\n$9\r\ndirectory\r\n%4\r\n"));
-    assert(Contains(status, "$6\r\ntables\r\n*2\r\n%7\r\n$4\r\nname\r\n$5\r\nplain\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
-    assert(Contains(status, "%7\r\n$4\r\nname\r\n$5\r\nworld\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
+    assert(Contains(status, "$6\r\ntables\r\n*2\r\n%9\r\n$4\r\nname\r\n$5\r\nplain\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
+    assert(Contains(status, "%9\r\n$4\r\nname\r\n$5\r\nworld\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*"));
     assert(status.ends_with("$6\r\nfenced\r\n*0\r\n$18\r\nactivation_pending\r\n#f\r\n"));
 }
 

@@ -3,16 +3,20 @@
 #include <algorithm>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <vector>
 
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "durability_io.hpp"
+#include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "verify.hpp"
 
 namespace chunkdb {
 namespace {
@@ -27,6 +31,8 @@ struct SwapGuard {
     std::array<std::string, 2U> names{};
     std::array<StoreId, 2U> ids{};
     std::array<std::uint8_t, 8U> suffix{};
+
+    [[nodiscard]] bool promotion() const noexcept { return names[0] == names[1]; }
 };
 
 std::filesystem::file_type EntryType(const std::filesystem::path& path) {
@@ -42,7 +48,7 @@ std::filesystem::file_type EntryType(const std::filesystem::path& path) {
 }
 
 void Validate(const std::filesystem::path& path, const SwapGuard& guard) {
-    if (!IsValidTableName(guard.names[0]) || !IsValidTableName(guard.names[1]) || guard.names[0] >= guard.names[1])
+    if (!IsValidTableName(guard.names[0]) || !IsValidTableName(guard.names[1]) || guard.names[0] > guard.names[1])
         Bad(path, "table names or order");
     if (guard.directory == StoreId{} || guard.ids[0] == StoreId{} || guard.ids[1] == StoreId{} ||
         guard.ids[0] == guard.ids[1])
@@ -88,10 +94,10 @@ std::optional<SwapGuard> ReadGuard(const std::filesystem::path& path) {
     return guard;
 }
 
-std::string ParkedName(const SwapGuard& guard) {
+std::string SuffixHex(const std::array<std::uint8_t, 8U>& suffix) {
     constexpr std::string_view hex = "0123456789abcdef";
-    std::string name = ".chunkdb.swap.";
-    for (const auto byte : guard.suffix) {
+    std::string name;
+    for (const auto byte : suffix) {
         name += hex[byte >> 4U];
         name += hex[byte & 0x0fU];
     }
@@ -99,23 +105,29 @@ std::string ParkedName(const SwapGuard& guard) {
 }
 
 struct SwapPaths {
-    std::filesystem::path pending{}, tables{}, first{}, second{}, parked{};
+    std::filesystem::path pending{}, tables{}, first{}, second{}, parked{}, staging{};
 };
 
 SwapPaths Paths(const std::filesystem::path& root, const SwapGuard& guard) {
     const auto tables = root / "tables";
+    if (guard.promotion()) {
+        const auto staging = root / ".chunkdb.staging";
+        const auto leaf = guard.names[0] + "." + SuffixHex(guard.suffix);
+        return {root / kTableSwapPendingFileName, tables, tables / guard.names[0],
+            staging / leaf, staging / (leaf + ".old"), staging};
+    }
     return {root / kTableSwapPendingFileName, tables, tables / guard.names[0],
-        tables / guard.names[1], tables / ParkedName(guard)};
+        tables / guard.names[1], tables / (".chunkdb.swap." + SuffixHex(guard.suffix)), {}};
 }
 
-std::optional<StoreId> TableIdentity(const std::filesystem::path& path) {
+std::optional<StoreManifest> TableAt(const std::filesystem::path& path) {
     const auto type = EntryType(path);
     if (type == std::filesystem::file_type::not_found) return std::nullopt;
     if (type != std::filesystem::file_type::directory)
         throw std::runtime_error("not a table directory: " + path.string());
     const auto manifest = ReadStoreManifest(path);
     if (!manifest) throw std::runtime_error("missing table manifest: " + StoreManifestPath(path).string());
-    return manifest->store_id;
+    return manifest;
 }
 
 enum class SwapStep { kParkFirst, kMoveSecond, kMoveParked, kSync };
@@ -127,15 +139,29 @@ SwapStep NextStep(const std::filesystem::path& root, const SwapPaths& paths, con
             throw std::runtime_error("data directory identity changed");
         if (EntryType(paths.tables) != std::filesystem::file_type::directory)
             throw std::runtime_error("not a tables directory: " + paths.tables.string());
-        const auto first = TableIdentity(paths.first);
-        const auto second = TableIdentity(paths.second);
-        const auto parked = TableIdentity(paths.parked);
+        if (guard.promotion() && EntryType(paths.staging) != std::filesystem::file_type::directory)
+            throw std::runtime_error("not a staging directory: " + paths.staging.string());
+        const auto first = TableAt(paths.first);
+        const auto second = TableAt(paths.second);
+        const auto parked = TableAt(paths.parked);
+        if (guard.promotion()) {
+            for (const auto* table : {&first, &second, &parked})
+                if (*table && (*table)->commit_owner != directory->commit_owner)
+                    throw std::runtime_error("promotion table owner scope differs from the directory");
+        }
         const auto& a = guard.ids[0];
         const auto& b = guard.ids[1];
-        if (first == a && second == b && !parked) return SwapStep::kParkFirst;
-        if (!first && second == b && parked == a) return SwapStep::kMoveSecond;
-        if (first == b && !second && parked == a) return SwapStep::kMoveParked;
-        if (first == b && second == a && !parked) return SwapStep::kSync;
+        const auto old = [&](const auto& table) {
+            return table && table->store_id == a && (!guard.promotion() || table->follower.has_value());
+        };
+        const auto next = [&](const auto& table) {
+            return table && table->store_id == b && (!guard.promotion() ||
+                (!table->follower && table->lineage && table->lineage->parent_epoch == a));
+        };
+        if (old(first) && next(second) && !parked) return SwapStep::kParkFirst;
+        if (!first && next(second) && old(parked)) return SwapStep::kMoveSecond;
+        if (next(first) && !second && old(parked)) return guard.promotion() ? SwapStep::kSync : SwapStep::kMoveParked;
+        if (!guard.promotion() && next(first) && old(second) && !parked) return SwapStep::kSync;
         throw std::runtime_error("table identities do not match any swap step");
     } catch (const std::exception& error) {
         Bad(paths.pending, error.what());
@@ -202,6 +228,45 @@ void Complete(const std::filesystem::path& root, const SwapPaths& paths, SwapSte
     }
 }
 
+const std::filesystem::path& PromotionSuccessor(const SwapPaths& paths, SwapStep step) {
+    return step == SwapStep::kSync ? paths.first : paths.second;
+}
+
+// A returned error means the first move was refused and we durably withdrew
+// the guard while both tables were still at their original paths.
+std::error_code CompletePromotion(const std::filesystem::path& root, const SwapPaths& paths,
+    const SwapGuard& guard, SwapStep step) {
+    if (step == SwapStep::kParkFirst) {
+        const auto error = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_PROMOTE_PARK_FIRST_FAIL_ONCE")
+            ? std::make_error_code(std::errc::cross_device_link) : MoveDirectoryNoReplace(paths.first, paths.parked);
+        if (error) {
+            if (NextStep(root, paths, guard) != SwapStep::kParkFirst)
+                throw std::filesystem::filesystem_error("cannot confirm that the follower stayed in place",
+                    paths.first, paths.parked, error);
+            RemoveGuard(paths, root);
+            return error;
+        }
+        Crash("CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_PARK_ONCE");
+    }
+    if (step != SwapStep::kSync) {
+        // Settle both parents of the first move before reusing the table path.
+        SyncDirectoryPath(paths.staging);
+        SyncDirectoryPath(paths.tables);
+        if (const auto error = MoveDirectoryNoReplace(paths.second, paths.first))
+            throw std::filesystem::filesystem_error("cannot install the promoted table", paths.second, paths.first, error);
+        Crash("CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_MOVE_ONCE");
+    }
+#ifdef CHUNKDB_FAILPOINTS
+    SyncDirectoryPath(paths.tables, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_PROMOTE_SYNC_FAIL_ONCE"));
+#else
+    SyncDirectoryPath(paths.tables);
+#endif
+    SyncDirectoryPath(paths.staging);
+    Crash("CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_SYNC_ONCE");
+    RemoveGuard(paths, root);
+    return {};
+}
+
 Bytes Encode(const SwapGuard& guard) {
     Bytes bytes(kMagic.begin(), kMagic.end());
     WriteLe16(bytes, 1U);
@@ -221,11 +286,22 @@ Bytes Encode(const SwapGuard& guard) {
 void Recover(const std::filesystem::path& root, const SwapGuard& guard) {
     const auto paths = Paths(root, guard);
     const auto step = NextStep(root, paths, guard);
+    if (guard.promotion()) {
+        std::ostringstream findings;
+        if (VerifyTableDirectory(PromotionSuccessor(paths, step), findings).errors != 0U)
+            Bad(paths.pending, "promotion successor failed verification: " + findings.str());
+    }
     // The visible guard may have failed its publication sync. Write the
     // validated decision to a fresh file before depending on it for a move.
     AtomicWrite(paths.pending, Encode(guard), /*fsync_file=*/true, /*fsync_directory=*/true,
         nullptr, nullptr, /*enable_generic_failpoints=*/false);
-    Complete(root, paths, step);
+    if (guard.promotion()) {
+        if (const auto error = CompletePromotion(root, paths, guard, step))
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "promotion could not park follower; follower kept",
+                {{"table", guard.names[0]}, {"error", error.message()}});
+    } else {
+        Complete(root, paths, step);
+    }
 }
 
 }  // namespace
@@ -237,6 +313,42 @@ bool TableSwapPending(const std::filesystem::path& root) {
 void RequireNoPendingTableSwap(const std::filesystem::path& root) {
     if (TableSwapPending(root))
         throw std::runtime_error("pending swap needs recovery: " + (root / kTableSwapPendingFileName).string());
+}
+
+std::string PromotionStageName(std::string_view name, const StoreId& staging_id) {
+    return std::string(name) + "." + StoreIdHex(staging_id).substr(0U, 16U);
+}
+
+void PublishTablePromotion(const std::filesystem::path& root, const std::string& name,
+    const StoreId& old_epoch, const StoreId& new_epoch, const StoreId& staging_id, bool& recovery_required) {
+    const auto directory = ReadDataDirManifest(root);
+    if (!directory) throw std::runtime_error("data directory manifest disappeared");
+    const auto pending = root / kTableSwapPendingFileName;
+    SwapGuard guard{directory->data_dir_id, {name, name}, {old_epoch, new_epoch}, {}};
+    std::copy_n(staging_id.begin(), guard.suffix.size(), guard.suffix.begin());
+    Validate(pending, guard);
+    const auto paths = Paths(root, guard);
+    if (NextStep(root, paths, guard) != SwapStep::kParkFirst)
+        Bad(pending, "table identities changed before promotion");
+    RequireSameRenameFilesystem(paths.first, paths.staging);
+    RequireSameRenameFilesystem(paths.second, paths.tables);
+    const auto bytes = Encode(guard);
+    InjectFailure("CHUNKDB_FAILPOINT_PROMOTE_BEFORE_GUARD_FAIL_ONCE", "publishing table promotion", pending);
+    EnterStatementDecision();
+    recovery_required = true;
+    try {
+        if (!PublishNewFile(pending, bytes, "CHUNKDB_FAILPOINT_CRASH_PROMOTE_BEFORE_GUARD_ONCE",
+                "CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_GUARD_PUBLISH_ONCE"))
+            throw std::runtime_error("table directory guard already exists: " + pending.string());
+    } catch (const std::exception&) {
+        recovery_required = TableSwapPending(root);
+        throw;
+    }
+    Crash("CHUNKDB_FAILPOINT_CRASH_PROMOTE_AFTER_GUARD_SYNC_ONCE");
+    const auto refused = CompletePromotion(root, paths, guard, SwapStep::kParkFirst);
+    recovery_required = false;
+    if (refused)
+        throw std::filesystem::filesystem_error("cannot park the promotion follower", paths.first, paths.parked, refused);
 }
 
 void RecoverPendingTableSwap(const std::filesystem::path& root) {
@@ -263,14 +375,19 @@ void RecoverFencedTableSwap(const std::filesystem::path& root, std::string_view 
     }
 }
 
-bool ValidatePendingTableSwap(const std::filesystem::path& root, std::string* parked_table) {
+bool ValidatePendingTableSwap(const std::filesystem::path& root, std::string* parked_table,
+    std::filesystem::path* promotion_successor) {
     if (parked_table) parked_table->clear();
+    if (promotion_successor) promotion_successor->clear();
     const auto guard = ReadGuard(root / kTableSwapPendingFileName);
     if (!guard) return false;
     const auto paths = Paths(root, *guard);
     const auto step = NextStep(root, paths, *guard);
-    if (parked_table && (step == SwapStep::kMoveSecond || step == SwapStep::kMoveParked))
+    if (guard->promotion()) {
+        if (promotion_successor) *promotion_successor = PromotionSuccessor(paths, step);
+    } else if (parked_table && (step == SwapStep::kMoveSecond || step == SwapStep::kMoveParked)) {
         *parked_table = paths.parked.filename().string();
+    }
     return true;
 }
 

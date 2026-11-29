@@ -39,7 +39,7 @@ data_dir/
   .chunkdb.backups/                    temporary pinned backup files
   chunkdb.groups.objects/             commit group owner objects, not created by this build
   chunkdb.groups.journal/             commit group journal generations, not created by this build
-  chunkdb.swap.pending                interrupted guarded swap decision, when present
+  chunkdb.swap.pending                interrupted guarded table swap or promotion, when present
   tables/.chunkdb.swap.<16 hex>/      parked table during a guarded swap
   tables/<name>/
     table.manifest                    identity, geometry, options, schema history
@@ -72,19 +72,19 @@ Entries in `tables/` with invalid names are ignored; a table directory with a va
 Creation prepares a complete table under `.chunkdb.staging/`, publishes it by a rename that cannot replace an existing table, then syncs both parents.
 RESTORE TABLE builds its table the same way: it copies the backed-up table under `.chunkdb.staging/`, rebinds it to a new epoch and syncs it before that rename.
 SWAP TABLES syncs both tables' WALs, closes them, and marks their slots to resync.
-Linux and macOS exchange the directories atomically and sync `tables/`. Windows uses the [swap guard](#swap-guard).
+Linux and macOS exchange the directories atomically and sync `tables/`. Windows uses the [swap guard](#table-directory-guard).
 RENAME TO syncs the table's WAL, closes it, renames `tables/<a>/` to `tables/<b>/` without replacing an entry and syncs `tables/`; a crash leaves the table under one name, with its files unchanged.
 DROP raises and syncs the root version floor before moving the closed table into `.chunkdb.dropped/`.
 The rename commits the drop; deletion can finish at startup.
 Writer startup recovers decided migrations and then a pending swap before interrupted-table cleanup and table opening.
-RECOVER TABLE finishes a pending swap that names the table, removes that table's interrupted entries in `.chunkdb.staging/` and `.chunkdb.dropped/`, then opens `tables/<name>/` when it exists.
+RECOVER TABLE finishes a pending swap or promotion that names the table, removes that table's interrupted entries in `.chunkdb.staging/` and `.chunkdb.dropped/`, then opens `tables/<name>/` when it exists.
 It never completes a decided migration; a pending decision fences the catalog until writer startup.
 A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
 
 Chunks load lazily; opening the catalog does not load every chunk.
 
-### Swap guard
+### Table directory guard
 
 `data_dir/chunkdb.swap.pending` is an owner-only decision record with the following fields in order. Integers are little-endian.
 
@@ -97,16 +97,23 @@ Chunks load lazily; opening the catalog does not load every chunk.
 | Parked suffix | 8 bytes, rendered in byte order as 16 lowercase hex digits |
 | Checksum | CRC32 `u32` over all preceding bytes |
 
-Table names follow the directory name rules above and appear in strictly increasing order.
+Table names follow the directory name rules above. A swap has two names in strictly increasing order. A promotion repeats the same name with the old follower identity first and the staged primary identity second.
 All identities are nonzero, and the two table identities differ.
 Publication syncs the temporary file, moves it to the pending name without replacement, and syncs the data directory.
 Windows moves the first table to `tables/.chunkdb.swap.<suffix>/`, the second to the first name, and the parked table to the second name. Each move refuses an existing destination.
 After syncing `tables/`, it removes the guard and syncs the data directory again.
 Writer recovery validates the directory identity and both table manifests, determines the next move from the identities found at the three paths, writes a fresh copy of the guard, and finishes the remaining steps.
 The parked table is part of the catalog's owner scope and epoch checks before recovery.
-If the guard is absent on exclusive writer startup, recovery syncs the data directory before a later operation can reuse either name.
+
+For promotion, the successor starts at `.chunkdb.staging/<name>.<suffix>/`. Publication checks that each rename source and its destination parent share a device or volume. The guard checks that the successor is a primary of the recorded new epoch and that its lineage names the recorded follower epoch. Both manifests must belong to the directory's commit owner scope when one is present.
+Recovery accepts three layouts in order. The follower is under `tables/<name>/` and the successor is staged. The follower is parked at `.chunkdb.staging/<name>.<suffix>.old/` and the successor is staged. The follower is parked and the successor is under `tables/<name>/`.
+The verifier and writer recovery check the successor's artifacts at the path selected by the guard. A damaged successor keeps the guard pending and refuses writer recovery. If the first move is refused and both original paths are still confirmed, the writer removes the guard and syncs the data directory before keeping the follower.
+The move that parks the follower is synced in both parent directories before the path is reused. Both parents are synced again after the successor moves in. The guard is then removed and the data directory synced before the parked follower is eligible for staging cleanup.
+The successor uses the existing lineage and name-floor options, and omits follower option 14. Its staged clock record holds the fork revision plus one. Opening the primary raises the live clock above its name floor when needed.
+
+If the guard is absent on exclusive writer startup, recovery syncs the data directory before a later operation can reuse a name or discard staging.
 An invalid record or layout refuses writer startup and leaves the record in place.
-Read-only and multi-process startup refuse a pending swap. Windows, Linux and macOS builds recognize the record, which uses no feature bit.
+Read-only and multi-process startup refuse a pending guard. Windows, Linux and macOS builds recognize the record, which uses no feature bit. Builds that require strictly increasing names refuse a pending promotion.
 
 ## Feature flags and manifests
 

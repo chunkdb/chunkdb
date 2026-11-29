@@ -1,4 +1,4 @@
-# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE
+# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, SWAP TABLES, PROMOTE TABLE, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE
 
 You define a table's columns, inspect its schema, and change or remove it.
 A schema defines the names, types, defaults, and nullability of its columns.
@@ -84,6 +84,7 @@ SWAP TABLES table, table
 SHOW TABLES
 DESCRIBE table
 SHOW STATUS
+PROMOTE TABLE name
 ENABLE FEATURE 'name'
 ```
 
@@ -152,7 +153,8 @@ See [Server flags](../SERVER_FLAGS.md#persisted-table-options) for option defaul
 - SHOW TABLES: accessible table names, fenced tables included.
 - DESCRIBE: schema version, column definitions, geometry, options, table epoch, completed revision, dimensions, and chunk columns; a table with checks adds `checks`, a list of maps with `name` and `expression`; a fenced table adds `fenced` with its reason; a follower table adds `follower: true` to `options`.
   A column's `default` is `COMMIT_TIME` for DEFAULT COMMIT_TIME, and `options` has `expire_column` only while the table has one.
-- SHOW STATUS: `version`, the `server_version` HELLO reports, `uptime_ms` since the server started, `read_only`, `directory` features, `tables`, `fenced`, and `activation_pending`; each `tables` entry has `name`, `state`, `reason`, `enabled`, `compat`, `ro_compat`, and `incompat`, and each `fenced` entry has `name` and `reason`.
+- SHOW STATUS returns `version`, the `server_version` HELLO reports, `uptime_ms` since the server started, `read_only`, `directory` features, `tables`, `fenced`, and `activation_pending`. Each `tables` entry has `name`, `state`, `reason`, `enabled`, `compat`, `ro_compat`, `incompat`, `role` (`primary` or `follower`), and `epoch`. Each separate `fenced` entry has `name` and `reason`.
+- PROMOTE TABLE returns `table`, the new `epoch`, the previous `parent_epoch`, and the `fork_revision` through which the follower had applied.
 
 The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.
 The frontier can include terminal gaps from abandoned reservations and recovery.
@@ -186,6 +188,8 @@ The `chunk_columns` list uses the same column-description maps as `columns`.
 | INTERNAL | A Windows swap could not finish and both names are fenced. | Run RECOVER TABLE for both names, or restart the writer. |
 | CONFLICT | An active transaction sees a schema change. | Retry from BEGIN. |
 | INVALID_ARGUMENT `reason=follower` | A write, a column or check change, COMPACT TOMBSTONES, CREATE SLOT, or a migration that alters the follower or creates a slot on it. | Change the primary and apply its data changes through [APPLY](FEED.md#apply). |
+| INVALID_ARGUMENT `reason=not_follower` | PROMOTE TABLE names a writable table. | Check the role and epoch in SHOW STATUS. |
+| OUTCOME_UNKNOWN `stage=table_promotion` | Promotion publication requires recovery or the durable successor could not open. | Run RECOVER TABLE or restart the writer, then check the role and epoch. |
 | INVALID_ARGUMENT `reason=epoch_in_use` | CREATE TABLE ... WITH follower names the epoch of a table of this server. | Create the follower on another server. |
 | INVALID_ARGUMENT `reason=feature_disabled feature=feed_slots` | CREATE TABLE ... WITH follower requires the `feed_slots` table feature. | Run `ENABLE FEATURE 'feed_slots'`. |
 
@@ -252,6 +256,12 @@ It waits for the table's running statements and running backups, closes it, remo
 Watches of a table that leaves service end with INTERNAL; watch it again after RECOVER TABLE to resume.
 A table whose recovery fails stays fenced and out of service; a restart also recovers it.
 A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.
+
+## Manual promotion
+
+Fence the former primary from writes and stop incoming replication before running `PROMOTE TABLE name`. The command requires ADMIN on the table, the `table_lineage` feature, an exclusive writer and a session outside a transaction. It promotes one table at its applied cut and leaves its name and grants in place. Allow free space for a private copy of that table on the same filesystem. Statements on the table wait during promotion. Changes to unrelated names can proceed while the copy is prepared.
+
+The new primary has a new epoch. Refresh conditional-write tokens, recreate any slots needed for the new stream, and resume a watch at the parent epoch's exact fork only while the feed can prove continuity. Existing watches end and transactions using the old table conflict. A former primary can rejoin after it has been rebuilt from the current branch as a follower. See [failover](../design/FAILOVER.md) and [durability](../DURABILITY_CONTRACT.md#replication-and-loss-of-a-primary).
 
 ## Commit time
 
@@ -338,7 +348,7 @@ See [Server flags](../SERVER_FLAGS.md#table-geometry).
 
 ## Feature activation
 
-`SHOW STATUS` requires MONITOR or ADMIN on `*` and reports recorded directory and table features.
+`SHOW STATUS` requires MONITOR or ADMIN on `*` and reports recorded directory and table features, plus the roles and epochs of tables it can inspect.
 `tables` lists the tables whose features can be read; a table's `state` is `ok`, `fenced` with the fence reason, or `frozen`.
 A `frozen` table is fenced and has a slot that is not lost: its store failed closed after a durability failure, so its slots' durable `revision` stays until RECOVER TABLE or a restart; its `reason` says so and names the fence reason.
 `fenced` lists, with the fence reason, the fenced tables whose features cannot be read: those whose store is not open or whose feed cleanup failed.

@@ -140,6 +140,12 @@ void WhileFenced(Engine& e, const std::string& state) {
     assert(e.Run("SET BLOCK 1 1 IN other v=6").front() == ':');
     assert(e.Run("GET BLOCK 0 0 FROM other").find(":5\r\n") != std::string::npos);
     assert(e.Run("SHOW TABLES").find("realm") != std::string::npos);
+    if (state == "feed") {
+        assert(e.catalog->Find("realm"));
+        SessionState login;
+        const auto hello = test::LoginOnEngine(*e.engine, login, "admin", "admin-password");
+        assert(hello.find("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nunknown\r\n") != std::string::npos);
+    }
     // SHOW STATUS names it with its reason, while the other table serves.
     const auto status = e.Run("SHOW STATUS");
     assert(status.rfind("%7\r\n$7\r\nversion\r\n", 0U) == 0U && status.find("$7\r\nenabled\r\n_\r\n") == std::string::npos);
@@ -578,6 +584,9 @@ void RefusedRecovery() {
         txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
         Error(e.Run("MIGRATE 'pending' ALTER TABLE realm ADD COLUMN later u8 NULL"), "OUTCOME_UNKNOWN stage=migration_completion");
     }
+    SessionState login;
+    const auto hello = test::LoginOnEngine(*e.engine, login, "admin", "admin-password");
+    assert(hello.find("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nunknown\r\n") != std::string::npos);
     Reply(e.Run("RECOVER TABLE realm"), "-ERR INTERNAL reason=internal " + std::string(kMigrationRecoveryRequiredMessage) + "\r\n");
     bool refused = false;
     try { e.catalog->RecoverTable("realm"); } catch (const MigrationRecoveryRequiredError&) { refused = true; }

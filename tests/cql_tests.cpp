@@ -557,6 +557,8 @@ void TestAlterAndOtherStatements() {
     assert(Get<cql::Describe>("DESCRIBE world").table == "world");
     assert(Get<cql::RecoverTable>("recover table world").table == "world");
     ExpectError("RECOVER world", "expected TABLE");
+    assert(Get<cql::PromoteTable>("promote table world").table == "world");
+    ExpectError("PROMOTE world", "expected TABLE");
     (void)Get<cql::FlushWal>("  FLUSH\tWAL  ");
     (void)Get<cql::Ping>("ping");
     (void)Get<cql::Begin>("BEGIN");

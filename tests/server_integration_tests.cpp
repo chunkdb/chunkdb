@@ -307,9 +307,8 @@ class OccupiedPort {
 constexpr const char* kAdminUser = "admin";
 constexpr const char* kAdminPassword = "secret";
 
-// The HELLO 3 reply: a map of eight entries, each value an integer or, for
-// server_version and server_signature, a bulk string (server_signature is
-// null, read as "", without a user); none of them holds a line break.
+// Read the HELLO 3 map, consuming nested values in addition to the scalar
+// fields these tests use.
 template <typename Client>
 std::unordered_map<std::string, std::string> ReadHelloReply(Client& client) {
     const auto text = [&client]() {
@@ -320,7 +319,7 @@ std::unordered_map<std::string, std::string> ReadHelloReply(Client& client) {
         return line;
     };
     const std::string header = text();
-    if (header != "%14") {
+    if (header != "%15") {
         throw std::runtime_error("unexpected HELLO reply: " + header);
     }
     const auto read_value = [&](auto&& self) -> std::string {
@@ -331,12 +330,13 @@ std::unordered_map<std::string, std::string> ReadHelloReply(Client& client) {
             return value;
         }
         if (value.starts_with(':') || value.starts_with('(')) return value.substr(1);
+        if (value == "#t" || value == "#f") return value;
         if (value.starts_with('$')) return text();
         if (value == "_") return {};
         throw std::runtime_error("unexpected HELLO reply value: " + value);
     };
     std::unordered_map<std::string, std::string> fields;
-    for (int i = 0; i < 14; ++i) {
+    for (int i = 0; i < 15; ++i) {
         if (text().rfind('$', 0) != 0) {
             throw std::runtime_error("HELLO reply key is not a bulk string");
         }
@@ -367,7 +367,7 @@ std::string LoginReply(Client& client, const std::string& user, const std::strin
         throw std::runtime_error("unexpected HELLO reply after AUTH");
     }
     if (connection_id) *connection_id = std::stoull(fields.at("connection_id"));
-    return "%14\r\n";
+    return "%15\r\n";
 }
 
 // A login with a wrong password: the error line.
@@ -417,7 +417,7 @@ class RawClient {
     // HELLO 3 USER and AUTH: logs in as `user`.
     void Login(const std::string& user = kAdminUser, const std::string& password = kAdminPassword) {
         const std::string reply = LoginReply(*this, user, password);
-        if (reply != "%14\r\n") {
+        if (reply != "%15\r\n") {
             throw std::runtime_error("login failed: " + reply);
         }
     }
@@ -1148,7 +1148,7 @@ class TlsClient {
     // HELLO 3 USER and AUTH: logs in as `user`.
     void Login(const std::string& user = kAdminUser, const std::string& password = kAdminPassword) {
         const std::string reply = LoginReply(*this, user, password);
-        if (reply != "%14\r\n") {
+        if (reply != "%15\r\n") {
             throw std::runtime_error("login failed: " + reply);
         }
     }
@@ -2340,10 +2340,10 @@ void TestMonitorListsConnectionsWithoutControl() {
     assert(admin.ReadLine() == "+OK\r\n");
     RawClient bot("127.0.0.1", harness.port); bot.SetReadDeadline(std::chrono::seconds(15));
     std::uint64_t bot_id = 0U;
-    assert(LoginReply(bot, "bot", "pw", &bot_id) == "%14\r\n" && bot_id != 0U);
+    assert(LoginReply(bot, "bot", "pw", &bot_id) == "%15\r\n" && bot_id != 0U);
     RawClient mon("127.0.0.1", harness.port); mon.SetReadDeadline(std::chrono::seconds(15));
     std::uint64_t mon_id = 0U;
-    assert(LoginReply(mon, "mon", "pw", &mon_id) == "%14\r\n" && mon_id != 0U);
+    assert(LoginReply(mon, "mon", "pw", &mon_id) == "%15\r\n" && mon_id != 0U);
     const auto entry = [](std::uint64_t id) { return "$2\r\nid\r\n:" + std::to_string(id) + "\r\n"; };
 
     mon.SendLine("SHOW CONNECTIONS");
@@ -2411,7 +2411,7 @@ void TestQueuedCancellationConsumesUserRate() {
     RawClient worker("127.0.0.1", harness.port); worker.Login();
     RawClient target("127.0.0.1", harness.port); target.SetReadDeadline(std::chrono::seconds(10));
     std::uint64_t id = 0U;
-    assert(LoginReply(target, kAdminUser, kAdminPassword, &id) == "%14\r\n");
+    assert(LoginReply(target, kAdminUser, kAdminPassword, &id) == "%15\r\n");
     assert(id != 0U);
     RawClient controller("127.0.0.1", harness.port); controller.Login();
     hook.SetTarget(id);
@@ -4797,7 +4797,7 @@ void TestSlowClientTimeoutReleasesWorker() {
 
     std::string response;
     assert(fast.ReadLineWithin(std::chrono::milliseconds(1500), &response));
-    assert(response == "%14\r\n");
+    assert(response == "%15\r\n");
     assert(stalled.WaitForClose(std::chrono::milliseconds(1500)));
 }
 
@@ -5347,7 +5347,7 @@ void TestSlowRequestDribbleDeadlineReleasesWorker() {
 
     std::string response;
     assert(fast.ReadLineWithin(std::chrono::milliseconds(1500), &response));
-    assert(response == "%14\r\n");
+    assert(response == "%15\r\n");
     assert(stalled.WaitForClose(std::chrono::milliseconds(1500)));
     assert(logs.WaitContains("connection terminated", std::chrono::seconds(2)));
     assert(logs.Contains("phase=read"));
@@ -5497,7 +5497,7 @@ std::pair<std::string, std::uint64_t> HelloStatementTimeout(RawClient& client) {
     const auto reply = client.ReadReply();
     const std::string option = "$20\r\nstatement_timeout_ms\r\n:";
     const auto at = reply.find(option);
-    assert(reply.starts_with("%14\r\n") && at != std::string::npos && reply.find(option, at + 1U) == std::string::npos);
+    assert(reply.starts_with("%15\r\n") && at != std::string::npos && reply.find(option, at + 1U) == std::string::npos);
     const auto value = reply.substr(at + option.size(), reply.find("\r\n", at + option.size()) - at - option.size());
     const std::string id_key = "$13\r\nconnection_id\r\n:";
     const auto id_at = reply.find(id_key);
@@ -5677,7 +5677,7 @@ void TestSlowResponseDrainDeadlineReleasesWorker() {
     fast.SendLine("HELLO 3");
     std::string response;
     assert(fast.ReadLineWithin(std::chrono::milliseconds(2000), &response));
-    assert(response == "%14\r\n");
+    assert(response == "%15\r\n");
 }
 
 class PayloadCreditHook : public chunkdb::FeedDeliveryTestHook {

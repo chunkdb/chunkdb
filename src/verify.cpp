@@ -1164,6 +1164,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     }
 
     std::string parked_swap_table;
+    std::filesystem::path promotion_successor;
     if (check_tables) {
         ++counters->checked;
         try {
@@ -1183,7 +1184,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         }
         ++counters->checked;
         try {
-            if (chunkdb::ValidatePendingTableSwap(data_dir, &parked_swap_table))
+            if (chunkdb::ValidatePendingTableSwap(data_dir, &parked_swap_table, &promotion_successor) &&
+                promotion_successor.empty())
                 Report(counters, false, "swap_recovery_pending", data_dir / chunkdb::kTableSwapPendingFileName,
                     "table swap requires a read-write start to finish");
         } catch (const std::exception& error) {
@@ -1241,6 +1243,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             const bool staging = name == ".chunkdb.staging";
             const bool backup = name == chunkdb::kBackupStagingName;
             for (const auto& leftover : chunkdb::backup_detail::DirectoryEntries(entry.path())) {
+                if (staging && leftover.path() == promotion_successor) continue;
                 Report(
                     counters, false,
                     backup ? "interrupted_backup" : staging ? "interrupted_table_create" : "interrupted_table_drop",
@@ -1307,6 +1310,10 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         }
         ReportInfo(counters, "foreign_entry", entry.path(), "not a table; ignored");
     }
+    // A checked promotion successor still in staging is part of the verified
+    // catalog even when the live name is empty.
+    if (!promotion_successor.empty() && promotion_successor.parent_path() != tables_dir)
+        tables.push_back(promotion_successor);
     std::sort(tables.begin(), tables.end());
     // Every table's owner context is checked before any table's chunks.
     std::set<chunkdb::StoreId> epochs;
@@ -1347,6 +1354,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     if (!scopes_valid) return;
     for (std::size_t i = 0U; i < tables.size(); ++i) {
         const auto& table = tables[i];
+        const auto errors = counters->errors;
         VerifyTable(table, counters, table_scopes[i]);
         if (counters->tables != nullptr) counters->tables->push_back({table, counters->highest_revision});
         if (check_tables) {
@@ -1363,6 +1371,9 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 Report(counters, true, "feature_ownership_invalid", table, error.what());
             }
         }
+        if (table == promotion_successor && counters->errors == errors)
+            Report(counters, false, "swap_recovery_pending", data_dir / chunkdb::kTableSwapPendingFileName,
+                "table promotion requires a read-write start to finish");
     }
 }
 

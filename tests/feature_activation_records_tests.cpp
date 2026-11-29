@@ -108,12 +108,12 @@ void RuntimeActivation() {
         const auto status = catalog.FeatureStatus();
         assert(!status.activation_pending && status.tables.size() == 2U);
         assert((status.directory.incompat & kFeatureSlotFilters) != 0U);
-        for (const auto& [name, features, fence, frozen] : status.tables) {
-            assert(features && !fence && !frozen);
-            const auto& flags = *features;
+        for (const auto& entry : status.tables) {
+            assert(entry.features && !entry.fence && !entry.frontier_frozen);
+            const auto& flags = *entry.features;
             assert((flags.incompat & kFeatureSlotFilters) != 0U);
             assert((flags.compat & (1U << 29U)) != 0U);
-            auto table = catalog.Find(name);
+            auto table = catalog.Find(entry.name);
             FeedSlotFilters filters; filters.no_before = true;
             assert(table->CreateFeedSlot("filtered", false, filters).filters == filters);
         }

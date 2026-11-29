@@ -256,6 +256,7 @@ A follower's checkpoints do not collect its empty chunks.
 A follower is made with `CREATE TABLE f (...) WITH follower = 'epoch'`, the primary table's epoch, for a primary table without commits or schema changes.
 It requires the `feed_slots` table feature for WAL user metadata.
 It refuses SET BLOCK, DELETE BLOCK, SET CHUNK, ALTER TABLE column and check changes, COMPACT TOMBSTONES and CREATE SLOT with `INVALID_ARGUMENT reason=follower`.
+After [PROMOTE TABLE](TABLES.md#manual-promotion), pushes for the old epoch receive NO_TABLE when no other table of that epoch exists. Re-establish replication from the new primary's epoch.
 MIGRATE also refuses ALTER TABLE and CREATE SLOT steps on a follower.
 Reads, WATCH, DROP TABLE, RENAME TO and ALTER TABLE SET of options work.
 A data directory holds one table per epoch, so a follower and its primary are on different servers.

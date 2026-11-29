@@ -1227,6 +1227,8 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_replication_apply_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_apply COMMAND chunkdb_replication_apply_test)
     add_test(NAME replication_apply_crash COMMAND chunkdb_replication_apply_test --crash)
+    add_test(NAME table_promotion_crash COMMAND chunkdb_replication_apply_test --promote-crash)
+    set_tests_properties(table_promotion_crash PROPERTIES TIMEOUT 300)
 
     # Documentation checks (scripts/test/docker-quickstart.sh and the CI docs job).
     add_library(chunkdb_docs_check_lib STATIC tests/docs_check.cpp)
@@ -1599,6 +1601,7 @@ if(CHUNKDB_BUILD_TESTS)
         version_clock_crash
         restore_table_crash
         replication_apply_crash
+        table_promotion_crash
         catalog_revision_crash
         secondary_index_crash
     )

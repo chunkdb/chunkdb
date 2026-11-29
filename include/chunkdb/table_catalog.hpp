@@ -187,6 +187,8 @@ struct CatalogTableStatus {
     // Table::SlotFrontierFrozen: fenced, and its slots' durable frontier
     // stopped advancing.
     bool frontier_frozen = false;
+    std::optional<StoreId> epoch{};
+    bool follower = false;
 };
 
 struct CatalogFeatureStatus {
@@ -236,6 +238,12 @@ struct TableRestoreResult {
     std::uint64_t fork_revision = 0;
     std::uint64_t files = 0;
     std::uint64_t bytes = 0;
+};
+
+struct TablePromotionResult {
+    StoreId epoch{};
+    StoreId parent_epoch{};
+    std::uint64_t fork_revision = 0U;
 };
 
 // One table of a catalog. A connection keeps a shared_ptr<Table> for the
@@ -579,6 +587,8 @@ class TableCatalog {
     // Sorted by name.
     [[nodiscard]] std::vector<TableInfo> List() const;
     [[nodiscard]] std::size_t TableCount() const;
+    // Local role summary for HELLO, without inspecting individual stores.
+    [[nodiscard]] std::string_view ReplicationRole() const;
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -702,6 +712,8 @@ class TableCatalog {
     // table, features or options the catalog cannot serve, read-only catalog)
     // or std::runtime_error (damaged or changed backup, I/O, cancellation).
     TableRestoreResult RestoreTable(const TableRestoreRequest& request);
+    // Publishes a writable successor of a follower at its completed cut.
+    TablePromotionResult PromoteTable(std::string_view name, std::stop_token cancelled = {});
     // Exchanges the names of two served tables with one atomic directory
     // exchange (docs/design/RESTORE_TABLE.md). Waits for running commands and
     // backup pins on both, makes their acknowledged writes durable, closes
@@ -824,6 +836,8 @@ class TableCatalog {
         // The epoch on disk under this name, which can differ from table
         // after a swap. A rename can leave a fence with no directory.
         std::optional<StoreId> epoch{};
+        // A guarded promotion can still publish this successor.
+        std::optional<StoreId> pending_epoch{};
     };
     using FenceNode = std::map<std::string, Fenced, std::less<>>::node_type;
     // Made before the step that may fail, so that fencing does not allocate.

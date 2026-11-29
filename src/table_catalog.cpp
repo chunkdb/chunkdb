@@ -1644,7 +1644,7 @@ void TableCatalog::RequireUnusedEpoch(const StoreId& epoch, std::string_view exc
         return matches(entry, entry.second->store_id());
     });
     if (served || std::any_of(fenced_.begin(), fenced_.end(), [&](const auto& entry) {
-            return matches(entry, entry.second.epoch);
+            return matches(entry, entry.second.epoch) || matches(entry, entry.second.pending_epoch);
         }))
         throw TableArgumentError("epoch_in_use", "epoch " + StoreIdHex(epoch) +
             " is already the epoch of a table of this server; a follower and its primary are on different servers");
@@ -1670,6 +1670,21 @@ std::vector<TableInfo> TableCatalog::List() const {
 std::size_t TableCatalog::TableCount() const {
     std::shared_lock lock(tables_mutex_);
     return tables_.size();
+}
+
+std::string_view TableCatalog::ReplicationRole() const {
+    std::shared_lock lock(tables_mutex_);
+    if (!fenced_.empty() || migration_health_->failed.load(std::memory_order_acquire)) return "unknown";
+    bool follower = false, primary = false;
+    for (const auto& [_, table] : tables_) {
+        const auto state = table->state_.load(std::memory_order_seq_cst);
+        if (state == Table::State::kFailed || state == Table::State::kGone ||
+            table->feed_cleanup_failed_.load(std::memory_order_acquire))
+            return "unknown";
+        if (table->follower()) follower = true;
+        else primary = true;
+    }
+    return follower ? (primary ? "mixed" : "follower") : "primary";
 }
 
 std::shared_ptr<Table> TableCatalog::Require(std::string_view name) const {
@@ -1794,6 +1809,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     }
     const char* reason = nullptr;
     std::optional<StoreId> fenced_epoch;
+    std::optional<StoreId> pending_epoch;
     {
         std::shared_lock lock(tables_mutex_);
         const auto served = tables_.find(name);
@@ -1801,6 +1817,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         if (fenced != fenced_.end() && fenced->second.table == table) {
             reason = fenced->second.reason;
             fenced_epoch = fenced->second.epoch;
+            pending_epoch = fenced->second.pending_epoch;
         }
         // Another recovery finished first, or the name serves a new table.
         else if (served != tables_.end() && served->second != table) throw not_fenced();
@@ -1829,6 +1846,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     const auto recovery_reason = recovering_swap ? kFenceSwapPending : kFenceRecovery;
     auto fence = PrepareFence(table, table_name, recovery_reason);
     fence.mapped().epoch = fenced_epoch;
+    fence.mapped().pending_epoch = pending_epoch;
     auto entry = PrepareServed(table_name);
     EnterStatementDecision();
     serving.Dismiss();
@@ -1864,6 +1882,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
             if (recovering_swap) {
                 RequireUnusedEpoch(found.manifest.store_id, table_name);
                 fence.mapped().epoch = found.manifest.store_id;
+                fence.mapped().pending_epoch.reset();
             }
             PublishDroppedPending(found);
             recovered = OpenFoundTable(found);
@@ -2864,6 +2883,8 @@ CatalogFeatureStatus TableCatalog::FeatureStatus() {
             const auto lease = table->Acquire();
             if (!lease) throw TableNotFoundError("table disappeared while reading feature status");
             entry.features = lease->store().features();
+            entry.epoch = table->store_id();
+            entry.follower = table->follower();
             entry.frontier_frozen = table->SlotFrontierFrozen(*lease);
         } catch (const FeedRecoveryRequiredError&) {
             // Its feed cleanup failed, which fences it without a lease.

@@ -24,11 +24,21 @@ Committed revisions keep their values; missing chunks after a later crash do not
 | RESTORE TABLE | The restored table is durable and complete under its name, or nothing is published. |
 | SWAP TABLES | Writes acknowledged before it are durable, and both names are exchanged durably. |
 | ALTER TABLE ... RENAME TO | Writes acknowledged before it are durable, and the table is renamed durably; after a crash it has one of the two names. |
+| APPLY of a data commit, every mode | The supplied commit is durable on the receiving follower. Progress alone can be lost on restart before promotion. |
+| PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
 
 The **WAL**, or write-ahead log, records changes used during recovery.
 A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
+
+## Replication and loss of a primary
+
+An asynchronous primary acknowledges writes using its local durability mode. If the primary or its storage is lost, a promoted follower retains the commits it received through its promotion cut. A successfully acknowledged primary write beyond that cut can be absent from the new primary, including in either fsync mode and after FLUSH WAL or COMMIT.
+
+Manual promotion assumes the operator has fenced the former primary from writes. The directory guard selects the follower's applied cut under a new epoch. A crash before guard publication leaves the follower. Recovery verifies the successor before resuming a guarded promotion. A refused first move can leave the follower in place if the writer confirms both original paths and durably withdraws the guard. An unconfirmed publication or a failure opening the durable successor fences the table and returns `OUTCOME_UNKNOWN stage=table_promotion`. RECOVER TABLE or a writer restart settles the decision before the table serves again.
+
+Synchronous quorum replication is planned. Its write acknowledgement will require the data and commit decision to be durable on a write quorum. An elected successor must preserve that committed entry, so an acknowledged write survives loss of the leader within the group's replica failure tolerance. Loss of a write quorum prevents a success reply. See [the failover design](design/FAILOVER.md).
 
 ## Make earlier writes durable
 
@@ -94,7 +104,7 @@ The server finishes the other tables' barriers before returning. A failure befor
 | Named migration and feature activation records | A failed private preparation can be discarded. After a decision becomes visible, a sync failure fences the catalog until writer restart, which checks and completes any retained decision. Named migrations can then be retried by the same name and text. |
 | Data directory manifest | A sync failure during first publication refuses startup. A failed version-floor update stops DROP before it moves the table. A later attempt writes a fresh manifest and only a successful publication advances the in-memory floor. Feature activation follows the catalog fence above. |
 | Backup and restore staging | A failed sync aborts the copy or its publication. A fresh attempt writes fresh output files, and a copy that still has its incomplete guard is treated as interrupted. A failed destination sync leaves the source tables' admission unchanged. |
-| Table directory publication | CREATE and RESTORE TABLE attempt to retire a failed publication and fence the name if they cannot. An unconfirmed name-floor replacement fences that table before SWAP or RENAME moves it. A failed sync after DROP moves a table reserves the name until recovery. A failed sync after a swap or rename fences the affected names. Recovery of a guarded swap writes a fresh copy of any retained decision before continuing. |
+| Table directory publication | CREATE and RESTORE TABLE attempt to retire a failed publication and fence the name if they cannot. An unconfirmed name-floor replacement fences that table before SWAP or RENAME moves it. A failed sync after DROP moves a table reserves the name until recovery. A failed sync after a swap or rename fences the affected names. An unconfirmed promotion decision or move fences the affected name. Recovery of a guarded swap or promotion writes a fresh copy of any retained decision before continuing. |
 | Slot records and version clock | Startup initialization and recovery refuse table opening on a sync failure. A failure in a private restored copy aborts that copy. SWAP uses a fence for each closed participant while writing its slot marks. A live slot record or clock publication uses its open table's fence. A failed offline clock rebuild returns an error to the operator. |
 | Recovery and rollback | Failed startup repairs refuse writer opening. An already fenced table can still repair a rejected WAL tail or publish a fresh snapshot close record where read-only replay is coherent. Those operations leave the durability fence in force. |
 

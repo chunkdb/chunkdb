@@ -1103,7 +1103,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         Protocol::AppendBulk(reply, key);
         Protocol::AppendInteger(reply, value);
     };
-    Protocol::AppendMapHeader(reply, 14);
+    Protocol::AppendMapHeader(reply, 15);
     entry("protocol", kProtocolVersion);
     Protocol::AppendBulk(reply, "server_version");
     Protocol::AppendBulk(reply, config_.server_version);
@@ -1121,7 +1121,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     }
     entry("connection_id", session.connection_id);
     Protocol::AppendBulk(reply, "features");
-    Protocol::AppendArrayHeader(reply, 21);
+    Protocol::AppendArrayHeader(reply, 22);
     Protocol::AppendBulk(reply, "protocol_foundation");
     Protocol::AppendBulk(reply, "ordered_versions");
     Protocol::AppendBulk(reply, "read_metadata");
@@ -1143,6 +1143,13 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
     Protocol::AppendBulk(reply, "block_selection");
     Protocol::AppendBulk(reply, "replication_apply");
     Protocol::AppendBulk(reply, "messages");
+    Protocol::AppendBulk(reply, "failover");
+    Protocol::AppendBulk(reply, "replication");
+    Protocol::AppendMapHeader(reply, 2U);
+    Protocol::AppendBulk(reply, "role");
+    Protocol::AppendBulk(reply, catalog_->ReplicationRole());
+    Protocol::AppendBulk(reply, "read_only");
+    Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, session.hello_options.client_name ? 2U : 1U);
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));

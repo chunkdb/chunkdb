@@ -1,0 +1,2 @@
+- Add crash-safe manual follower promotion and report replication roles in HELLO and SHOW STATUS (#155)
+- Report unavailable catalogs during discovery and return the follower refusal before disk admission for local writes (#155)

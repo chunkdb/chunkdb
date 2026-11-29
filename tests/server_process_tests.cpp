@@ -103,7 +103,7 @@ void SendAll(int fd, const std::string& data) {
 
 // Consume one complete HELLO map, including future nested values.
 std::size_t HelloReplySize(const std::string& all) {
-    assert(all.rfind("%14\r\n", 0) == 0);
+    assert(all.rfind("%15\r\n", 0) == 0);
     std::size_t cursor = 0;
     const auto consume = [&](auto&& self) -> void {
         const auto line_end = all.find("\r\n", cursor);
@@ -118,7 +118,7 @@ std::size_t HelloReplySize(const std::string& all) {
         } else if (prefix == '*' || prefix == '%') {
             const auto count = std::stoull(all.substr(start + 1U, line_end - start - 1U)) * (prefix == '%' ? 2U : 1U);
             for (std::size_t i = 0; i < count; ++i) self(self);
-        } else assert(prefix == ':' || prefix == '(' || prefix == '_');
+        } else assert(prefix == ':' || prefix == '(' || prefix == '_' || prefix == '#');
     };
     consume(consume);
     return cursor;

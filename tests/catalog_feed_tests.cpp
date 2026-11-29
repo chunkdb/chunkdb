@@ -548,6 +548,26 @@ void TestRenameAndSwap() {
     assert(swapped.events.size() == 2U && HasEvent(swapped, "table", "alter", "b") && HasEvent(swapped, "table", "alter", "c"));
 }
 
+void TestPromotion() {
+    EngineFixture fixture;
+    auto session = fixture.Session();
+    const std::string parent(32U, 'a');
+    assert(fixture.Run(*session, "CREATE TABLE f (n u8) CHUNK 2 x 2 WITH follower = '" + parent + "'") == "+OK\r\n");
+    auto watcher = fixture.Watcher();
+    const auto before = CatalogPush(NextBytes(*watcher->catalog_watch));
+    const auto promotion = fixture.Run(*session, "PROMOTE TABLE f");
+    assert(promotion.starts_with("%4\r\n"));
+    const auto key = promotion.find("$5\r\nepoch\r\n$32\r\n");
+    assert(key != std::string::npos);
+    const auto epoch = promotion.substr(key + std::string_view("$5\r\nepoch\r\n$32\r\n").size(), 32U);
+    assert(epoch != parent);
+    const auto frame = NextPushBytes(*watcher->catalog_watch);
+    const auto after = CatalogPush(frame);
+    assert(after.revision > before.revision && after.epoch == before.epoch);
+    assert(after.events.size() == 1U && HasEvent(after, "table", "alter", "f"));
+    assert(frame.find("$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n") != std::string::npos);
+}
+
 void TestResyncWithSmallBudget() {
     EngineFixture fixture(2048U);
     auto session = fixture.Session();
@@ -979,6 +999,7 @@ int main() {
     TestTableNeedingRecoveryKeepsWatch();
     TestConcurrentStatements();
     TestRenameAndSwap();
+    TestPromotion();
     TestResyncWithSmallBudget();
     TestSecondWatchRefused();
     TestResumeAfter();
