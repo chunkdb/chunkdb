@@ -633,13 +633,16 @@ void TestVersionBookkeepingDamageFailsClosed() {
     }
     auto valid_record = ReadFileBytes(version_path);
     assert(valid_record.size() == 16);
+    const auto marker_path = dir.path() / ".chunkdb.initialized";
+    const auto valid_marker = ReadFileBytes(marker_path);
+    assert(std::filesystem::remove(marker_path));
 
-    // A healthy restart keeps the persisted revision, so the retained token
-    // still matches unchanged content; the next mutation moves past it and
-    // the old token is rejected from then on.
+    // The valid clock restores the missing marker and keeps the persisted
+    // revision. The retained token matches until the next mutation advances it.
     std::uint64_t advanced = 0;
     {
         chunkdb::ChunkStore store(config);
+        assert(ReadFileBytes(marker_path) == valid_marker);
         assert(store.GetChunkVersion(0, 0) == stale);
         const std::vector<chunkdb::ChunkBatchOp> ops = {
             {.set = true, .x = 0, .y = 0, .bits = "01010"}};

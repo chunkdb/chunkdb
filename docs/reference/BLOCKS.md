@@ -96,8 +96,7 @@ Other refusals, such as an unknown column or a value out of range, are errors as
 
 ## Notes
 
-A new block uses each omitted column's default, then NULL if allowed, then zero or empty.
-A REQUIRED column without a default must be supplied.
+SET BLOCK must supply every REQUIRED block column when creating a block, even if it has a default. Other omitted columns take their default, then NULL if allowed, then zero or empty.
 A REQUIRED chunk column without a default must be initialized by a complete chunk form or `SET CHUNK ... META` before the first block write.
 Absent blocks differ from present blocks whose values are zero or NULL.
 A rejected value changes nothing.

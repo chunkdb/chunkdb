@@ -324,7 +324,10 @@ void RetainedIdentityPermissionsAndAudit() {
 
 void ThreeDimensions() {
     Fixture f;
-    Reply(f.Run("CREATE TABLE t (a u8 DEFAULT 0) CHUNK 2 x 2 x 2 LARGE 2 x 2 x 2"), "+OK\r\n");
+    Reply(f.Run("CREATE TABLE defaults (a u8) CHUNK 2 x 2 x 2"), "+OK\r\n");
+    assert(f.Run("DESCRIBE defaults").find("$5\r\nlarge\r\n*3\r\n:8\r\n:8\r\n:1\r\n") != std::string::npos);
+    Reply(f.Run("CREATE TABLE t (a u8 DEFAULT 0) CHUNK 2 x 2 x 2 LARGE 8 x 8 x 8"), "+OK\r\n");
+    assert(f.Run("DESCRIBE t").find("$5\r\nlarge\r\n*3\r\n:8\r\n:8\r\n:8\r\n") != std::string::npos);
     Revision(f.Run("SET BLOCK -1 -1 -1 IN t a=7"));
     Reply(f.Run("GET BLOCK -1 -1 -1 FROM t WITH SCHEMA"), "*2\r\n:1\r\n*1\r\n:7\r\n");
     Reply(f.Run("GET BLOCK -1 -1 0 FROM t"), "_\r\n");

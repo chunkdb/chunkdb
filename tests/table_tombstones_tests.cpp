@@ -108,6 +108,46 @@ void CompactionReopensAndReportsHistoryFloor() {
     assert(lease->store().RetainedDeletionFloor() == deleted && lease->store().RetainedTombstoneCount() == 0U);
     assert(lease->store().GetBlockBits(2, 0) == "01000000");
 }
+
+void CompactionKeepsSlotDeletionHistory() {
+    test::ScopedTempDir directory("chunkdb-compaction-slot-history");
+    auto config = Config(directory.path());
+    config.slot_sync_interval = std::chrono::hours(1);
+    TableCatalog catalog(config);
+    GeometryConfig geometry;
+    geometry.block_bits = 8U;
+    const auto table = catalog.Create("t", geometry, catalog.default_options());
+    {
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, "10000000");
+    }
+    const auto slot = table->CreateFeedSlot("consumer");
+    std::uint64_t deleted = 0U;
+    {
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.UnsetBlock(0, 0);
+        deleted = store.GetChunkVersion(0, 0);
+        store.CheckpointForTests(0, 0);
+        assert(store.RetainedTombstoneCount() == 1U);
+    }
+    assert(slot.position.revision < deleted);
+    FeedSlotTestAccess::Sync(*table);
+    assert(catalog.CompactTombstones("t", deleted + 1U) == deleted);
+    {
+        auto lease = table->Acquire();
+        bool refused = false;
+        try { (void)lease->store().ScanChunkIdentities(false, {}, 10U, slot.position.revision); }
+        catch (const TombstoneHistoryLostError& error) { refused = error.retained_deletion_floor() == deleted; }
+        assert(refused);
+    }
+    auto archive = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", slot.position);
+    const auto entry = archive.Next();
+    assert(entry && entry->position.revision == deleted && entry->blocks.size() == 1U);
+    assert(entry->blocks.front().before && !entry->blocks.front().after);
+    assert(!archive.Next());
+}
+
 void CompactionFailureFencesUntilRecovery() {
     for (const auto fail_at : {1U, 2U}) {
         test::ScopedTempDir directory("chunkdb-table-tombstone-failure");
@@ -484,7 +524,11 @@ int main(int argc, char** argv) {
         CrashRequiredResurrection(argv[0]); CrashCollection(argv[0]); return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--required-replay") { RequiredResurrectionSurvivesCompaction(); return 0; }
-    if (argc == 1) { CompactionReopensAndReportsHistoryFloor(); CompactionFailureFencesUntilRecovery(); }
+    if (argc == 1) {
+        CompactionReopensAndReportsHistoryFloor();
+        CompactionKeepsSlotDeletionHistory();
+        CompactionFailureFencesUntilRecovery();
+    }
     ResumeAllocationFailureDoesNotEscapeCleanup();
     if (argc == 1) RequiredResurrectionSurvivesCompaction();
     if (argc == 1) RepeatedCompactionRetainsCurrentState();

@@ -92,11 +92,11 @@ ENABLE FEATURE 'name'
 - `table`: `[a-z][a-z0-9_]*`, at most 64 bytes; reserved device names are excluded below.
 - `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 - `NULL`: the column accepts a missing value, distinct from an absent block.
-- `REQUIRED`: new blocks must provide this column unless it has a default.
-- `DEFAULT`: the value used for an omitted column in a new block.
+- `REQUIRED`: SET BLOCK must supply a REQUIRED block column when creating a block, even if it has a default. The first write to a chunk must supply a REQUIRED chunk column only if it has no default. NULL and REQUIRED are mutually exclusive.
+- `DEFAULT`: the value used when a column may be omitted while creating a block or initializing a chunk.
 - `DEFAULT COMMIT_TIME`: a `u64` column that is not NULL takes, in Unix milliseconds, the time of each commit that creates the block or changes another of its values; see [Commit time](#commit-time).
 - `CHUNK`: blocks per chunk, default `16 x 16`; a third side selects a three-dimensional table, and geometry is fixed after creation.
-- `LARGE`: chunks per disk file group, default 8 on each active axis; its dimensions must match CHUNK.
+- `LARGE`: chunks per disk file group. The default is `8 x 8` for 2D and `8 x 8 x 1` for 3D. An explicit LARGE must have the same number of dimensions as CHUNK.
 - `CHUNK COLUMNS`: one metadata row per chunk, with an independent column namespace and stable IDs.
 - `IF NOT EXISTS` and `IF EXISTS`: skip an existing or absent object without comparing its definition; usual rights still apply.
 - `USING CLAMP`: narrow numeric values to the nearest supported value.

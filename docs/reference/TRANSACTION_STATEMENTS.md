@@ -96,6 +96,7 @@ Its reads are not checked again: COMMIT and ROLLBACK only end it, and `--txn-max
 Ordinary statement errors leave the transaction open without applying the failed statement.
 CANCEL and a statement timeout stop the running statement; the transaction stays open.
 An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING read the transaction's view and count as a read of the chunk; CONDITION_FAILED also leaves the transaction open ([Expressions](EXPRESSIONS.md#in-writes)).
+The read dependency can remain even if the write is refused, for example when admitting another written chunk would exceed the write limit. A later change to that chunk can make COMMIT conflict.
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](BLOCKS.md#publish) stages its message, and COMMIT publishes it in the transaction's change; a second PUBLISH is refused and leaves the transaction open, and a transaction that publishes commits even when it changes nothing.
 A conflict ends its work and writes nothing.
