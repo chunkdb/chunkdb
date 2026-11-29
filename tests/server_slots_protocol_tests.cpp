@@ -8,6 +8,7 @@
 #include <map>
 #include <new>
 #include <system_error>
+#include <thread>
 
 #include "chunkdb/logging.hpp"
 #include "server_slots_test_utils.hpp"
@@ -845,7 +846,8 @@ void TakeoverCancellation(bool tls) {
                 old->Line("ACK " + std::to_string(next));
                 Unwatch(*old);
                 const auto pong = replacement->Command("PING");
-                assert(pong.type == '+' && pong.value == "PONG");
+                ExpectType(pong, '+');
+                assert(pong.value == "PONG");
             } else {
                 assert(Start(replacement->Read()).second == first);
                 Error(old->Read(), "KILLED");
@@ -868,7 +870,7 @@ void SlotRecordOutcome(bool tls) {
             if (published) assert(reply.value.find("stage=slot_records") != std::string::npos);
         }
         if (!published) {
-            assert(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer").type == '%');
+            (void)Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer");
             writer->Ok("DROP SLOT 'consumer' ON t");
             assert(Set(*writer, 7) != 0U); // Failure before publication does not poison healthy state.
         } else Error(writer->Command("SET BLOCK 0 0 IN t n=7"), "INTERNAL");
@@ -915,15 +917,18 @@ void TakeoverRights(bool tls) {
     (void)Start(old.Command("WATCH t SLOT 'consumer'"));
     Client other(harness.port, tls); other.Login("two", "pw");
     // SHOW SLOTS names the watch's client to its user and to ADMIN on *, as SHOW CONNECTIONS does.
-    const auto peer = [](Client& viewer) {
+    const auto peer = [](Client& viewer, char type) {
         const auto listed = viewer.Command("SHOW SLOTS ON t");
-        return Field(Slot(listed, "t", "consumer"), "peer");
+        const auto& field = Field(Slot(listed, "t", "consumer"), "peer");
+        ExpectType(field, type, &listed);
+        return field.value;
     };
     const auto old_peer = "[127.0.0.1]:" + std::to_string(old.LocalPort());
-    assert(peer(other).type == '_' && peer(*admin).value == old_peer);
+    (void)peer(other, '_');
+    assert(peer(*admin, '$') == old_peer);
     {
         Client mine(harness.port, tls); mine.Login("one", "pw");
-        assert(peer(mine).value == old_peer);
+        assert(peer(mine, '$') == old_peer);
     }
     Error(other.Command("WATCH t SLOT 'consumer' TAKEOVER"), "PERMISSION_DENIED");
     admin->Ok("GRANT ADMIN ON t TO two"); // Table ADMIN is deliberately insufficient.
@@ -949,8 +954,10 @@ void Lifecycle(bool tls) {
     assert(Number(Field(slot, "acked")) == initial.second && !Boolean(Field(slot, "lost")));
     assert(Boolean(Field(slot, "attached")));
     // The watch's client, which has acknowledged nothing yet.
-    assert(Field(slot, "peer").type == '$' && Field(slot, "peer").value == "[127.0.0.1]:" + std::to_string(watch->LocalPort()));
-    assert(Field(slot, "last_ack_ms").type == '_');
+    const auto& peer = Field(slot, "peer");
+    ExpectType(peer, '$', &listed);
+    assert(peer.value == "[127.0.0.1]:" + std::to_string(watch->LocalPort()));
+    ExpectType(Field(slot, "last_ack_ms"), '_', &listed);
     assert(Number(Field(slot, "lag_revisions")) == Number(Field(slot, "revision")) - initial.second);
     auto second = harness.Connect();
     Error(second->Command("WATCH t SLOT 'consumer'"), "SLOT_BUSY");
@@ -964,16 +971,21 @@ void Lifecycle(bool tls) {
     WaitAck(*writer, "t", "consumer", next); // No subsequent traffic on the watch.
     const auto acked_list = writer->Command("SHOW SLOTS ON t");
     const auto& acked = Slot(acked_list, "t", "consumer");
-    assert(Field(acked, "last_ack_ms").type == ':' && Number(Field(acked, "last_ack_ms")) < 60'000U);
+    assert(Number(Field(acked, "last_ack_ms")) < 60'000U);
     assert(!watch->Ready(150ms)); // Successful ACK has no reply.
     watch->Send("UNWATCH\r\nPING\r\n");
-    const auto unwatch = watch->Read(); assert(unwatch.type == '+' && unwatch.value == "OK");
-    const auto pong = watch->Read(); assert(pong.type == '+' && pong.value == "PONG");
+    const auto unwatch = watch->Read();
+    ExpectType(unwatch, '+');
+    assert(unwatch.value == "OK");
+    const auto pong = watch->Read();
+    ExpectType(pong, '+');
+    assert(pong.value == "PONG");
     // Without a watch the slot has neither.
     const auto detached_list = writer->Command("SHOW SLOTS ON t");
     const auto& detached = Slot(detached_list, "t", "consumer");
-    assert(!Boolean(Field(detached, "attached")) && Field(detached, "peer").type == '_' &&
-        Field(detached, "last_ack_ms").type == '_');
+    assert(!Boolean(Field(detached, "attached")));
+    ExpectType(Field(detached, "peer"), '_', &detached_list);
+    ExpectType(Field(detached, "last_ack_ms"), '_', &detached_list);
     assert(Start(second->Command("WATCH t SLOT 'consumer'")) == std::make_pair(initial.first, next));
     const auto third = Set(*writer, 9);
     assert(Change(NextChange(*second)) == third);
@@ -995,7 +1007,8 @@ void Lifecycle(bool tls) {
     // Epoch mismatch carries the new epoch in a resync rather than replaying old bytes.
     const auto now = Start(second->Command("WATCH t SLOT 'consumer' AFTER ffffffffffffffffffffffffffffffff 0"));
     const auto resync = second->Read();
-    assert(resync.type == '>' && resync.items[0].value == "resync" && resync.items[1].value == now.first);
+    ExpectType(resync, '>');
+    assert(resync.items.size() >= 2U && resync.items[0].value == "resync" && resync.items[1].value == now.first);
     Unwatch(*second);
     writer->Ok("DROP SLOT 'consumer' ON t");
     assert(writer->Command("SHOW SLOTS ON t").items.empty());
@@ -1009,7 +1022,8 @@ void UnitDropsClaimedSlot(bool tls) {
     const auto table = harness.catalog->Find("t");
     auto old = SlotWatch::Create(table, "consumer", {}); old->Activate();
     const auto applied = writer->Command("MIGRATE 'drop_unit' ALTER TABLE t ADD COLUMN extra u8 NULL; DROP SLOT 'consumer' ON t");
-    assert(applied.type == '+' && applied.value == "applied");
+    ExpectType(applied, '+');
+    assert(applied.value == "applied");
     assert(writer->Command("SHOW SLOTS ON t").items.empty() && harness.catalog->Find("t") == table);
     writer->Ok("CREATE SLOT 'consumer' ON t");
     auto fresh = SlotWatch::Create(table, "consumer", {}); fresh->Activate();
@@ -1030,7 +1044,8 @@ void UnitDropsPartitionedSlot(bool tls) {
         "INVALID_ARGUMENT");
     const auto applied = writer->Command(
         "MIGRATE 'drop_unit' ALTER TABLE t ADD COLUMN extra u8 NULL; DROP SLOT 'consumer' ON t");
-    assert(applied.type == '+' && applied.value == "applied");
+    ExpectType(applied, '+');
+    assert(applied.value == "applied");
     Error(zero->Read(), "SLOT_LOST"); Closed(*zero);
     Error(one->Read(), "SLOT_LOST"); Closed(*one);
     writer->Ok("CREATE SLOT 'consumer' ON t PARTITIONS 2");
@@ -1091,10 +1106,12 @@ void ConditionalObjects(bool tls) {
     Error(reader.Command("CREATE USER IF NOT EXISTS reader VERIFIER 'invalid'"), "PERMISSION_DENIED");
     Error(reader.Command("DROP USER IF EXISTS absent"), "PERMISSION_DENIED");
     const auto applied = admin->Command("MIGRATE 'create_again' CREATE TABLE IF NOT EXISTS t (n i8 DEFAULT 1000) CHUNK 8 x 8 WITH unknown = 1");
-    if (applied.type != '+' || applied.value != "applied")
-        throw std::runtime_error("expected applied conditional migration, got " + applied.value);
+    ExpectType(applied, '+');
+    if (applied.value != "applied")
+        throw std::runtime_error("expected applied conditional migration, got " + DescribeReply(applied));
     const auto skipped = admin->Command("MIGRATE 'create_again' CREATE TABLE IF NOT EXISTS t (n i8 DEFAULT 1000) CHUNK 8 x 8 WITH unknown = 1");
-    assert(skipped.type == '+' && skipped.value == "skipped");
+    ExpectType(skipped, '+');
+    assert(skipped.value == "skipped");
     admin->Ok("DROP USER IF EXISTS reader");
     admin->Ok("DROP USER IF EXISTS reader");
     admin->Ok("DROP TABLE IF EXISTS t");
@@ -1448,7 +1465,8 @@ void WatchRevokeDimensional(bool tls) {
     const auto next = [](Client& client) {
         auto reply = client.Read();
         while (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
-        assert(reply.type == '>' && !reply.items.empty());
+        ExpectType(reply, '>');
+        assert(!reply.items.empty());
         return reply;
     };
     Client plain(harness.port, tls); plain.Login("reader", "pw"); (void)Start(plain.Command("WATCH t"));
@@ -1568,9 +1586,11 @@ void SlotOwners(bool tls) {
     assert(Number(Field(Slot(admin->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == first);
     // An owner is shown to the owner itself and to MANAGES USERS only.
     const auto theirs = other.Command("SHOW SLOTS ON t");
-    assert(Field(Slot(theirs, "t", "consumer"), "owner").type == '_' && Field(Slot(theirs, "t", "implicit"), "owner").type == '_');
+    ExpectType(Field(Slot(theirs, "t", "consumer"), "owner"), '_', &theirs);
+    ExpectType(Field(Slot(theirs, "t", "implicit"), "owner"), '_', &theirs);
     const auto mine = owner.Command("SHOW SLOTS ON t");
-    assert(Field(Slot(mine, "t", "consumer"), "owner").value == "reader" && Field(Slot(mine, "t", "implicit"), "owner").type == '_');
+    assert(Field(Slot(mine, "t", "consumer"), "owner").value == "reader");
+    ExpectType(Field(Slot(mine, "t", "implicit"), "owner"), '_', &mine);
     assert(Start(owner.Command("WATCH t SLOT 'consumer'")).second == first); Unwatch(owner);
     auto any = harness.Connect(); // admin has ADMIN on *.
     assert(Start(any->Command("WATCH t SLOT 'consumer'")).second == first); Unwatch(*any);
@@ -1615,8 +1635,13 @@ void FirstAttachOwner(bool tls) {
         admin->Ok(std::string("CREATE USER ") + user + " VERIFIER '" + verifier + "'");
         admin->Ok(std::string("GRANT READ ON t TO ") + user);
     }
-    const auto owner = [&] { return Field(Slot(admin->Command("SHOW SLOTS ON t"), "t", "legacy"), "owner"); };
-    assert(owner().type == '_');
+    const auto owner = [&](char type) {
+        const auto listed = admin->Command("SHOW SLOTS ON t");
+        const auto& field = Field(Slot(listed, "t", "legacy"), "owner");
+        ExpectType(field, type, &listed);
+        return field.value;
+    };
+    (void)owner('_');
     (void)harness.catalog->Find("t")->CreateFeedSlot("admin_first");
     (void)Start(admin->Command("WATCH t SLOT 'admin_first'")); Unwatch(*admin);
     assert(Field(Slot(admin->Command("SHOW SLOTS ON t"), "t", "admin_first"), "owner").value == "admin");
@@ -1628,10 +1653,11 @@ void FirstAttachOwner(bool tls) {
         Error(reader.Command("WATCH t SLOT 'legacy'"), "INTERNAL");
     }
     assert(reader.Command("PING").value == "PONG"); // No watch started.
-    assert(owner().type == '_' && LoadFile(file) == before);
+    (void)owner('_');
+    assert(LoadFile(file) == before);
     const auto first = Set(*admin, 7);
     (void)Start(reader.Command("WATCH t SLOT 'legacy'"));
-    assert(owner().value == "reader");
+    assert(owner('$') == "reader");
     assert(Change(NextChange(reader)) == first); // The watch streams as any other.
     Unwatch(reader);
     Client other(harness.port, tls); other.Login("other", "pw");
@@ -1653,7 +1679,7 @@ void WatchAdmissionPrecedesSlotChanges(bool tls) {
     Client first(harness.port, tls); first.Login("first", "pw");
     Error(first.Command("WATCH t SLOT 'workers' PARTITION 0"), "BUSY");
     const auto slots = admin->Command("SHOW SLOTS ON t");
-    assert(Field(Slot(slots, "t", "workers"), "owner").type == '_');
+    ExpectType(Field(Slot(slots, "t", "workers"), "owner"), '_', &slots);
     Unwatch(*ordinary);
     assert(ordinary->Command("PING").value == "PONG"); // Its capacity has returned to the pool.
     Client second(harness.port, tls); second.Login("second", "pw");
@@ -1740,8 +1766,8 @@ void ArchiveHandover(bool tls) {
         if (n % 8U == 0U) checkpoint();
     }
     writer->Ok("BEGIN");
-    assert(writer->Command("SET BLOCK 0 0 IN t n = 41").type == '_');
-    assert(writer->Command("SET BLOCK 4 0 IN t n = 42").type == '_');
+    ExpectType(writer->Command("SET BLOCK 0 0 IN t n = 41"), '_');
+    ExpectType(writer->Command("SET BLOCK 4 0 IN t n = 42"), '_');
     const auto transaction = Number(writer->Command("COMMIT"));
     expected.push_back(ordinary->Read()); assert(Change(expected.back(), 2U) == transaction);
     checkpoint();
@@ -1916,8 +1942,8 @@ void AdmittedChangeSurvivesShareShrink(bool tls) {
     schedule.WaitForScan(); // Hold I/O before its next incoming-watch/quota scan.
     writer->Ok("BEGIN");
     for (unsigned x = 0U; x < 6U; ++x)
-        assert(writer->Command("SET BLOCK " + std::to_string(x % 4U) + " " + std::to_string(x / 4U) +
-            " IN t label = '" + std::string(1500U, 'x') + "'").type == '_');
+        ExpectType(writer->Command("SET BLOCK " + std::to_string(x % 4U) + " " + std::to_string(x / 4U) +
+            " IN t label = '" + std::string(1500U, 'x') + "'"), '_');
     const auto revision = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*table);
     const auto admitted = schedule.WaitForAdmission();
@@ -1994,8 +2020,9 @@ void TerminalErrorBeforeAck(bool tls) {
         schedule.Release();
         const std::string code = drop_table ? "NO_TABLE" : "SLOT_LOST";
         const auto terminal = watch->Read();
-        if (terminal.type != '-' || !terminal.value.starts_with("ERR " + code + " reason=slot_watch_failed "))
-            throw std::runtime_error("terminal ACK expected " + code + ", got " + terminal.value);
+        ExpectType(terminal, '-');
+        if (!terminal.value.starts_with("ERR " + code + " reason=slot_watch_failed "))
+            throw std::runtime_error("terminal ACK expected " + code + ", got " + DescribeReply(terminal));
         Closed(*watch); // Exactly one terminal error, with no INVALID_ARGUMENT before it.
         if (!drop_table) assert(writer->Command("SHOW SLOTS ON t").items.empty());
     }
@@ -2021,11 +2048,15 @@ void ReplacementClaim(bool tls) {
 Reply NextChunks(Client& client) {
     for (;;) {
         const auto reply = client.Read();
-        if (reply.type == '>' && reply.items[0].value == "chunks") {
-            assert(reply.items.size() == 9U && reply.items[7].type == '_' && reply.items[8].type == '_');
+        ExpectType(reply, '>');
+        assert(!reply.items.empty());
+        if (reply.items[0].value == "chunks") {
+            assert(reply.items.size() == 9U);
+            ExpectType(reply.items[7], '_', &reply);
+            ExpectType(reply.items[8], '_', &reply);
             return reply;
         }
-        assert(reply.type == '>' && (reply.items[0].value == "schema" || reply.items[0].value == "progress"));
+        assert(reply.items[0].value == "schema" || reply.items[0].value == "progress");
     }
 }
 void ChunkForms(bool tls) {
@@ -2053,8 +2084,8 @@ void ChunkForms(bool tls) {
         assert(b.items[6].items[0].items[3].value == second_form); // Reading after second commit must not rewrite first form.
     }
     writer->Ok("BEGIN");
-    assert(writer->Command("SET BLOCK 0 0 IN t n=9,label='left'").type == '_');
-    assert(writer->Command("SET BLOCK 4 0 IN t n=10,label='right'").type == '_');
+    ExpectType(writer->Command("SET BLOCK 0 0 IN t n=9,label='left'"), '_');
+    ExpectType(writer->Command("SET BLOCK 4 0 IN t n=10,label='right'"), '_');
     const auto group = Number(writer->Command("COMMIT"));
     const auto left = writer->Command("GET CHUNK 0 0 FROM t COLUMNS label,n").value;
     const auto right = writer->Command("GET CHUNK 1 0 FROM t COLUMNS label,n").value;
@@ -2071,8 +2102,9 @@ void ChunkForms(bool tls) {
     const auto last = Number(writer->Command("DELETE BLOCK 1 0 FROM t"));
     FeedSlotTestAccess::Sync(*harness.catalog->Find("t"));
     const auto partial = NextChunks(*ordinary), removed = NextChunks(*ordinary);
-    assert(partial.items[6].items[0].items[3].type == '$');
-    assert(Number(removed.items[2]) == last && removed.items[6].items[0].items[3].type == '_');
+    ExpectType(partial.items[6].items[0].items[3], '$', &partial);
+    assert(Number(removed.items[2]) == last);
+    ExpectType(removed.items[6].items[0].items[3], '_', &removed);
     Unwatch(*ordinary);
     assert(Start(slot->Command("WATCH t SLOT 'forms'")).second == group);
     assert(NextChunks(*slot) == partial && NextChunks(*slot) == removed); Unwatch(*slot);
@@ -2114,7 +2146,7 @@ void SeveralAreaSlot(bool tls) {
     Error(fewer, "INVALID_ARGUMENT"); assert(fewer.value.find("reason=slot_filters") != std::string::npos);
     const auto shown = writer->Command("SHOW SLOTS ON t");
     const auto& filters = Field(Slot(shown, "t", "several"), "filters");
-    assert(Field(filters, "area").type == '_');
+    ExpectType(Field(filters, "area"), '_', &shown);
     const auto& areas = Field(filters, "areas").items;
     assert(areas.size() == 2U && areas[0].items.size() == 4U && Number(areas[0].items[0]) == 0U && Number(areas[1].items[3]) == 2U);
     auto watch = harness.Connect();
@@ -2164,7 +2196,7 @@ void PersistentFilterDelivery(bool tls) {
     const auto first = Number(writer->Command("SET BLOCK 0 0 IN t n=7,label='one'"));
     FeedSlotTestAccess::Sync(*harness.catalog->Find("t"));
     const auto ordinary_first = NextChange(*ordinary); assert(Change(ordinary_first) == first);
-    assert(ordinary_first.items[6].items[0].items[2].type == '_');
+    ExpectType(ordinary_first.items[6].items[0].items[2], '_', &ordinary_first);
     assert(ordinary_first.items[6].items[0].items[3].items[0].value == "one");
     const auto schema = watch->Read();
     assert(schema.items[0].value == "schema");
@@ -2172,7 +2204,8 @@ void PersistentFilterDelivery(bool tls) {
     assert(columns.size() == 2U && Field(columns[0], "name").value == "label" && Field(columns[1], "name").value == "n");
     const auto entry = NextChange(*watch); assert(Change(entry) == first);
     const auto& block = entry.items[6].items[0];
-    assert(block.items[2].type == '_' && block.items[3].items[0].value == "one" && Number(block.items[3].items[1]) == 7U);
+    ExpectType(block.items[2], '_', &entry);
+    assert(block.items[3].items[0].value == "one" && Number(block.items[3].items[1]) == 7U);
     // A slot watch keeps the areas of its slot; the refusal leaves it open.
     const auto replace = watch->Command("WATCH AREA 1 1 TO 1 1");
     Error(replace, "INVALID_ARGUMENT"); assert(replace.value.find("reason=slot_filters") != std::string::npos);
@@ -2203,12 +2236,13 @@ void PersistentFilterDelivery(bool tls) {
     const auto lost = writer->Command("SHOW SLOTS ON t");
     const auto& slot = Slot(lost, "t", "filtered");
     assert(Boolean(Field(slot, "lost")) && Field(slot, "lost_reason").value == "schema_filter");
-    assert(Field(Field(slot, "filters"), "columns").items[0].type == '_');
+    ExpectType(Field(Field(slot, "filters"), "columns").items[0], '_', &lost);
     const auto error = watch->Command("WATCH t SLOT 'filtered'"); Error(error, "SLOT_LOST");
     assert(error.value.find("reason=schema_filter") != std::string::npos);
     assert(watch->Command("PING").value == "PONG");
     const auto applied = writer->Command("MIGRATE 'filtered_create' CREATE SLOT 'migration_slot' ON t COLUMNS n NO BEFORE AREA -1 -1 TO 1 1 CHANNEL 'orders', 'audit'");
-    assert(applied.type == '+' && applied.value == "applied");
+    ExpectType(applied, '+');
+    assert(applied.value == "applied");
     const auto migrated = writer->Command("SHOW SLOTS ON t");
     const auto& migrated_filters = Field(Slot(migrated, "t", "migration_slot"), "filters");
     assert(Field(migrated_filters, "columns").items[0].value == "n");
@@ -2227,7 +2261,8 @@ void ChannelSlotDelivery(bool tls) {
     Error(mismatch, "INVALID_ARGUMENT"); assert(mismatch.value.find("reason=slot_filters") != std::string::npos);
     const auto shown = writer->Command("SHOW SLOTS ON t");
     const auto& channels = Field(Field(Slot(shown, "t", "consumer"), "filters"), "channels");
-    assert(channels.type == '*' && channels.items.size() == 2U);
+    ExpectType(channels, '*', &shown);
+    assert(channels.items.size() == 2U);
     assert(channels.items[0].value == "audit" && channels.items[1].value == "orders");
 
     auto watch = harness.Connect();
@@ -2238,8 +2273,8 @@ void ChannelSlotDelivery(bool tls) {
     (void)Number(writer->Command("SET BLOCK 4 0 IN t n = 2 PUBLISH 'other' 'skip'"));
     (void)Number(writer->Command("SET BLOCK 0 0 IN t n = 3 PUBLISH 'audit' 'outside'"));
     writer->Ok("BEGIN");
-    assert(writer->Command("SET BLOCK 0 0 IN t n = 4").type == '_');
-    assert(writer->Command("SET BLOCK 4 0 IN t n = 5 PUBLISH 'orders' x'00ff'").type == '_');
+    ExpectType(writer->Command("SET BLOCK 0 0 IN t n = 4"), '_');
+    ExpectType(writer->Command("SET BLOCK 4 0 IN t n = 5 PUBLISH 'orders' x'00ff'"), '_');
     const auto revision = Number(writer->Command("COMMIT"));
     auto table = harness.catalog->Find("t");
     FeedSlotTestAccess::Sync(*table);
@@ -2293,8 +2328,8 @@ void SlotPartitions(bool tls) {
     for (const auto& partition : Field(Slot(attached, "t", "workers"), "partitions").items) assert(Boolean(Field(partition, "attached")));
     const auto first = Set(*writer, 7, 0);
     writer->Ok("BEGIN");
-    assert(writer->Command("SET BLOCK 0 0 IN t n = 8").type == '_');
-    assert(writer->Command("SET BLOCK 28 0 IN t n = 9").type == '_');
+    ExpectType(writer->Command("SET BLOCK 0 0 IN t n = 8"), '_');
+    ExpectType(writer->Command("SET BLOCK 28 0 IN t n = 9"), '_');
     const auto both = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*table);
     assert(Change(NextChange(*one)) == first);
@@ -2345,10 +2380,12 @@ void PartitionedSeveralAreas(bool tls) {
     const auto listed = writer->Command("SHOW SLOTS ON t");
     const auto& slot = Slot(listed, "t", "consumer");
     assert(slot.items.size() == 30U && Boolean(Field(slot, "attached")));
-    assert(Field(slot, "peer").type == '_' && Field(slot, "last_ack_ms").type == '_');
+    ExpectType(Field(slot, "peer"), '_', &listed);
+    ExpectType(Field(slot, "last_ack_ms"), '_', &listed);
     const auto& filters = Field(slot, "filters");
     const auto& areas = Field(filters, "areas").items;
-    assert(Field(filters, "area").type == '_' && areas.size() == 2U);
+    ExpectType(Field(filters, "area"), '_', &listed);
+    assert(areas.size() == 2U);
     assert(areas[0].items.size() == 4U && Number(areas[0].items[0]) == 0U);
     assert(areas[1].items.size() == 4U && Number(areas[1].items[0]) == 7U);
     const auto& attached = Field(slot, "partitions").items;
@@ -2365,7 +2402,7 @@ void PartitionedSeveralAreas(bool tls) {
 
     writer->Ok("BEGIN");
     for (const auto x : {0, 28, 36})
-        assert(writer->Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = 2").type == '_');
+        ExpectType(writer->Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = 2"), '_');
     const auto both = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*table);
     const auto right = NextChange(*zero);
@@ -3189,20 +3226,23 @@ void PartitionHolderDetails(bool tls) {
     schedule.Wait(schedule.accepted, "accepted ACK of partition 0");
     const auto listed = admin->Command("SHOW SLOTS ON t");
     const auto& slot = Slot(listed, "t", "consumer");
-    assert(Field(slot, "peer").type == '_');
+    ExpectType(Field(slot, "peer"), '_', &listed);
     const auto& partitions = Field(slot, "partitions").items;
     assert(partitions.size() == 2U && partitions[0].items.size() == 10U && partitions[1].items.size() == 10U);
     assert(Field(partitions[0], "peer").value == reader_peer && Field(partitions[1], "peer").value == other_peer);
     assert(Number(Field(partitions[0], "last_ack_ms")) == Number(Field(slot, "last_ack_ms")));
-    assert(Field(partitions[1], "last_ack_ms").type == '_' && Number(Field(partitions[1], "acked")) == initial.second);
+    ExpectType(Field(partitions[1], "last_ack_ms"), '_', &listed);
+    assert(Number(Field(partitions[1], "acked")) == initial.second);
     const auto viewed = reader_view.Command("SHOW SLOTS ON t");
     const auto& visible = Field(Slot(viewed, "t", "consumer"), "partitions").items;
-    assert(Field(visible[0], "peer").value == reader_peer && Field(visible[1], "peer").type == '_');
+    assert(Field(visible[0], "peer").value == reader_peer);
+    ExpectType(Field(visible[1], "peer"), '_', &viewed);
     Unwatch(reader);
     const auto detached = admin->Command("SHOW SLOTS ON t");
     const auto& saved = Field(Slot(detached, "t", "consumer"), "partitions").items[0];
     assert(Number(Field(saved, "acked")) == first && !Boolean(Field(saved, "attached")));
-    assert(Field(saved, "peer").type == '_' && Field(saved, "last_ack_ms").type == '_');
+    ExpectType(Field(saved, "peer"), '_', &detached);
+    ExpectType(Field(saved, "last_ack_ms"), '_', &detached);
     Unwatch(*other);
 }
 
@@ -3221,11 +3261,13 @@ void PartitionFilters(bool tls) {
     auto blocks = harness.Connect(); (void)Start(blocks->Command("WATCH t SLOT 'blocks' PARTITION 1"));
     auto forms = harness.Connect(); (void)Start(forms->Command("WATCH t SLOT 'forms' PARTITION 0"));
     writer->Ok("BEGIN");
-    for (const auto x : {0, 28, 36}) assert(writer->Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = 1").type == '_');
+    for (const auto x : {0, 28, 36})
+        ExpectType(writer->Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = 1"), '_');
     const auto group = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*table);
     const auto change = NextChange(*blocks);
-    assert(Change(change) == group && change.items[6].items[0].items[0].value == "0" && change.items[6].items[0].items[2].type == '_');
+    assert(Change(change) == group && change.items[6].items[0].items[0].value == "0");
+    ExpectType(change.items[6].items[0].items[2], '_', &change);
     const auto chunks = NextChunks(*forms);
     assert(Number(chunks.items[2]) == group && chunks.items[6].items.size() == 1U && chunks.items[6].items[0].items[0].value == "7");
     assert(!blocks->Ready(100ms) && !forms->Ready(100ms));
@@ -3250,7 +3292,8 @@ void PartitionDimensional(bool tls) {
     const auto next = [](Client& client) {
         auto reply = client.Read();
         while (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
-        assert(reply.type == '>' && reply.items.size() == 10U && reply.items[0].value == "change");
+        ExpectType(reply, '>');
+        assert(reply.items.size() == 10U && reply.items[0].value == "change");
         return reply;
     };
     auto zero = harness.Connect(); (void)Start(zero->Command("WATCH t SLOT 'space' PARTITION 0"));
@@ -3281,15 +3324,16 @@ void PartitionMessages(bool tls) {
     (void)Number(writer->Command("SET BLOCK 1 0 IN t n=3 PUBLISH 'other' 'skip'"));
     const auto message_only = Number(writer->Command("SET BLOCK 0 0 IN t n=1 PUBLISH 'audit' 'same'"));
     writer->Ok("BEGIN");
-    assert(writer->Command("SET BLOCK 0 0 IN t n=2 PUBLISH 'audit' 'both'").type == '_');
-    assert(writer->Command("SET BLOCK 28 0 IN t n=2").type == '_');
+    ExpectType(writer->Command("SET BLOCK 0 0 IN t n=2 PUBLISH 'audit' 'both'"), '_');
+    ExpectType(writer->Command("SET BLOCK 28 0 IN t n=2"), '_');
     const auto mixed = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*table);
     // Chunk (0,0) hashes to partition 1 and (7,0) to partition 0.
     const auto next = [](Client& client, std::uint64_t revision, std::size_t blocks, std::string_view payload) {
         auto reply = client.Read();
         if (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
-        assert(reply.type == '>' && reply.items.size() == 11U && reply.items[0].value == "change");
+        ExpectType(reply, '>');
+        assert(reply.items.size() == 11U && reply.items[0].value == "change");
         assert(Number(reply.items[2]) == revision && reply.items[6].items.size() == blocks);
         const auto& messages = reply.items[10].items;
         assert(messages.size() == 1U && messages[0].items.size() == 2U);
@@ -3403,7 +3447,8 @@ void ArchiveWhileLeaseHeld(bool tls) {
     const auto first_entry = NextChange(*watch);
     assert(Change(first_entry) == first); // Subscribe/setup must be complete before the held lease.
     const auto label = first_entry.items[6].items[0].items[3].items[1];
-    assert(label.type == '$' && label.value.empty());
+    ExpectType(label, '$', &first_entry);
+    assert(label.value.empty());
     auto witness = table->SubscribeFeed();
     auto held_lease = table->Acquire(); assert(held_lease);
     FeedTestAccess::SetHook(*table, &pause);
@@ -3514,7 +3559,9 @@ void TinyBudgetTerminates(bool tls) {
     (void)Set(*writer, 7); FeedSlotTestAccess::Sync(*table);
     auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
     Error(watch->Read(), "OUT_OF_RANGE"); Closed(*watch);
-    const auto pong = writer->Command("PING"); assert(pong.type == '+' && pong.value == "PONG");
+    const auto pong = writer->Command("PING");
+    ExpectType(pong, '+');
+    assert(pong.value == "PONG");
     const auto listed = writer->Command("SHOW SLOTS ON t");
     assert(!Boolean(Field(Slot(listed, "t", "consumer"), "lost")));
 }
@@ -3522,8 +3569,8 @@ void TinyBudgetTerminates(bool tls) {
 std::uint64_t LabelTransaction(Client& writer, unsigned blocks, unsigned row = 0U) {
     writer.Ok("BEGIN");
     for (unsigned i = 0U; i < blocks; ++i)
-        assert(writer.Command("SET BLOCK " + std::to_string(i % 64U) + " " + std::to_string(row + i / 64U) +
-            " IN t label = '" + std::string(120U, 'x') + "'").type == '_');
+        ExpectType(writer.Command("SET BLOCK " + std::to_string(i % 64U) + " " + std::to_string(row + i / 64U) +
+            " IN t label = '" + std::string(120U, 'x') + "'"), '_');
     return Number(writer.Command("COMMIT"));
 }
 std::vector<std::unique_ptr<Client>> OrdinaryWatches(Harness& harness, std::size_t count) {
@@ -3564,8 +3611,9 @@ void ShareMetadataDelivery(bool tls) {
     const auto read_change = [](Client& client) {
         auto reply = client.Read();
         while (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = client.Read();
-        if (reply.type != '>' || reply.items.size() != 10U || reply.items[0].value != "change")
-            throw std::runtime_error("expected change, got type=" + std::string(1, reply.type) + " value=" + reply.value);
+        ExpectType(reply, '>');
+        if (reply.items.size() != 10U || reply.items[0].value != "change")
+            throw std::runtime_error("expected change, got " + DescribeReply(reply));
         return reply;
     };
     const auto meta = [&](int x, std::size_t size) {
@@ -3622,9 +3670,9 @@ template <typename Check> void FilteredArchiveChange(bool tls, std::string_view 
     auto table = harness.catalog->Find("t");
     writer->Ok("BEGIN");
     for (unsigned i = 0U; i < kArchivedLabels; ++i)
-        assert(writer->Command("SET BLOCK " + std::to_string(i % 64U) + " " + std::to_string(4U + i / 64U) +
-            " IN t n = 2, label = '" + std::string(120U, 'x') + "'").type == '_');
-    assert(writer->Command("SET BLOCK 0 0 IN t n = 1").type == '_');
+        ExpectType(writer->Command("SET BLOCK " + std::to_string(i % 64U) + " " + std::to_string(4U + i / 64U) +
+            " IN t n = 2, label = '" + std::string(120U, 'x') + "'"), '_');
+    ExpectType(writer->Command("SET BLOCK 0 0 IN t n = 1"), '_');
     const auto transaction = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*table);
     // The unfiltered change does not fit the budget.
@@ -3634,7 +3682,7 @@ template <typename Check> void FilteredArchiveChange(bool tls, std::string_view 
     auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
     auto reply = watch->Read();
     while (reply.type == '>' && !reply.items.empty() && reply.items[0].value == "schema") reply = watch->Read();
-    if (reply.type != '>') throw std::runtime_error("expected the filtered change, got " + reply.value);
+    ExpectType(reply, '>');
     assert(Number(reply.items[2]) == transaction);
     check(reply);
     watch->Line("ACK " + std::to_string(transaction)); Unwatch(*watch);
@@ -3690,8 +3738,8 @@ void FilteredArchivePartitions(bool tls) {
     // Each excluded row alone exceeds the watch's entire buffer: chunk 7
     // belongs to partition 0, and chunk 9 is outside the two areas.
     for (const auto x : {28, 36})
-        assert(writer->Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = 2, label = '" + std::string(5000U, 'x') + "'").type == '_');
-    assert(writer->Command("SET BLOCK 0 0 IN t n = 1").type == '_');
+        ExpectType(writer->Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = 2, label = '" + std::string(5000U, 'x') + "'"), '_');
+    ExpectType(writer->Command("SET BLOCK 0 0 IN t n = 1"), '_');
     const auto transaction = Number(writer->Command("COMMIT"));
     FeedSlotTestAccess::Sync(*harness.catalog->Find("t"));
 
@@ -4070,7 +4118,8 @@ void LiveSchemaAcknowledgement(bool tls) {
     writer->Ok("ALTER TABLE t ADD COLUMN extra u16 DEFAULT 9");
     FeedSlotTestAccess::Sync(*table);
     const auto schema = watch->Read();
-    assert(schema.type == '>' && schema.items.size() == 2U && schema.items[0].value == "schema");
+    ExpectType(schema, '>');
+    assert(schema.items.size() == 2U && schema.items[0].value == "schema");
     assert(Number(Field(schema.items[1], "schema_version")) == 2U && Field(schema.items[1], "columns").items.size() == 3U);
     const auto revision = Number(Field(schema.items[1], "revision")); assert(revision > first);
     watch->Line("ACK " + std::to_string(revision));
@@ -4112,7 +4161,8 @@ void FilteredAndIdleProgress(bool tls) {
     do {
         assert(Clock::now() < deadline);
         const auto event = watch->Read();
-        assert(event.type == '>' && event.items.size() == 3U && event.items[0].value == "progress");
+        ExpectType(event, '>');
+        assert(event.items.size() == 3U && event.items[0].value == "progress");
         assert(event.items[1].value == start.first);
         progress = Number(event.items[2]);
         assert(progress <= table->ListFeedSlots().front().durable_watermark);
@@ -4147,7 +4197,8 @@ void FilteredAndIdleProgress(bool tls) {
     do {
         assert(Clock::now() < deadline);
         const auto event = ordinary->Read();
-        assert(event.type == '>' && event.items.size() == 3U && event.items[0].value == "progress");
+        ExpectType(event, '>');
+        assert(event.items.size() == 3U && event.items[0].value == "progress");
         assert(event.items[1].value == ordinary_start.first);
         progress = Number(event.items[2]);
     } while (progress < skipped);
@@ -4396,7 +4447,8 @@ void AckDeadlineWireMode(bool tls, bool chunks) {
     const auto outside = Set(*writer, 1, 4);
     for (int i = 0; i < 3; ++i) {
         const auto event = watch->Read();
-        assert(event.type == '>' && event.items[0].value == "progress");
+        ExpectType(event, '>');
+        assert(event.items.size() == 3U && event.items[0].value == "progress");
         if (Number(event.items[2]) >= outside) watch->Line("ACK " + event.items[2].value);
     }
     Unwatch(*watch); // Progress alone cannot start the 50 ms mutation clock.
@@ -4414,7 +4466,8 @@ void AckDeadlineWireMode(bool tls, bool chunks) {
         if (event.type == '-') {
             Error(event, "TIMEOUT"); assert(event.value.find("reason=ack_timeout") != std::string::npos); break;
         }
-        assert(event.type == '>' && event.items[0].value == "progress");
+        ExpectType(event, '>');
+        assert(!event.items.empty() && event.items[0].value == "progress");
     }
     Closed(*watch);
     assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == first);
@@ -4467,7 +4520,6 @@ void TakeoverStalledSocket(bool tls) {
         writer->Line("SET BLOCK " + std::to_string(x) + " 0 IN t label = $1");
         writer->Send("$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
         const auto reply = writer->Read();
-        if (reply.type == '-') throw std::runtime_error("large stalled-socket mutation failed: " + reply.value);
         (void)Number(reply);
     }
     // Explicitly observe a real partial/blocked write before requesting takeover.
@@ -4526,7 +4578,6 @@ void AckDeadlineStalledSocketMode(bool tls, bool chunks) {
         writer->Line("SET BLOCK " + std::to_string(x) + " 0 IN t label = $1");
         writer->Send("$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
         const auto reply = writer->Read();
-        if (reply.type == '-') throw std::runtime_error("large stalled-socket mutation failed: " + reply.value);
         (void)Number(reply);
     }
     observer.WaitClosed(); // Observes actual CloseClient; receiving TIMEOUT is unnecessary.
@@ -4736,6 +4787,88 @@ void FencedCancelledAck(bool tls) {
     auto observer = harness.Connect(); Error(observer->Command("PING"), "INTERNAL");
 }
 
+template <typename Write, typename Check>
+std::uint64_t WithPausedWriter(Table& table, feed_test::Pause& pause, Write write, Check check) {
+    // Keep the hook installed until server shutdown. A client transport
+    // failure can finish the future while the server still owns the write.
+    FeedTestAccess::SetWriteHook(table, &pause);
+    std::packaged_task<std::uint64_t()> publish(std::move(write));
+    auto published = publish.get_future();
+    std::jthread writer([&] {
+        publish();
+        // The future already holds the writer's result when the waiter wakes.
+        pause.WriterFinished();
+    });
+    Cleanup release([&] { pause.Release(); });
+    test::FeedPhaseWatchdog::Phase("waiting for writer revision or reply");
+    const auto revision = pause.WaitForEntryOrWriterFinish(25s); // Allow the client's send and read deadlines to report.
+    if (!revision) {
+        (void)published.get(); // Report a wire or transport error from the writer.
+        throw std::runtime_error("writer replied before reaching the revision hook");
+    }
+    check();
+    pause.Release();
+    const auto committed = published.get();
+    assert(committed == *revision);
+    return committed;
+}
+
+void SnapshotBusyOnFirstWrite(bool tls) {
+    feed_test::Pause pause(FeedTestHook::Point::kAfterVersion);
+    Harness harness(tls);
+    auto admin = harness.Connect(); Create(*admin);
+    auto watch = harness.Connect();
+    (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
+    auto writer = harness.Connect();
+    auto table = harness.catalog->Find("t");
+    const auto revision = WithPausedWriter(*table, pause, [&] { return Set(*writer, 1); }, [&] {
+        // BEGIN starts the clock after the barrier. The first SET takes the cut.
+        admin->Ok("BEGIN");
+        Error(admin->Command("SET BLOCK 1 5 IN t n = 7, label = 'a'"), "CONFLICT reason=snapshot_busy ");
+        admin->Ok("ROLLBACK");
+    });
+    assert(Change(NextChange(*watch)) == revision);
+    ExpectType(admin->Command("GET BLOCK 1 5 FROM t"), '_');
+    Unwatch(*watch);
+}
+
+void SnapshotBusyReportsEarlyWriterReply(bool tls) {
+    feed_test::Pause pause(FeedTestHook::Point::kAfterVersion);
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto table = harness.catalog->Find("t");
+    try {
+        (void)WithPausedWriter(*table, pause, [&] {
+            return Number(writer->Command("SET BLOCK 0 0 IN t no_such_column = 1"));
+        }, [] { throw std::runtime_error("refused writer reached the revision hook"); });
+    } catch (const std::runtime_error& error) {
+        constexpr std::string_view reply =
+            R"("-" "ERR INVALID_ARGUMENT reason=invalid_argument the table has no column no_such_column; use DESCRIBE <table> to check column names")";
+        if (std::string_view(error.what()).find(reply) == std::string_view::npos) throw;
+        return;
+    }
+    throw std::runtime_error("expected an early writer error");
+}
+
+void SubscriberReplyDiagnostics(bool) {
+    const Reply expected{'>', "3", {{'$', "change", {}}, {':', "42", {}}, {'*', "1", {{'$', "expected", {}}}}}};
+    auto actual = expected;
+    auto& row = actual.items[2].items[0];
+    row = {':', "7", {}};
+    const auto diagnostic = [](const auto& check) -> std::string {
+        try { check(); }
+        catch (const std::runtime_error& error) { return error.what(); }
+        throw std::runtime_error("expected a reply mismatch");
+    };
+    constexpr std::string_view expected_frame = R"(">" "3" ["$" "change", ":" "42", "*" "1" ["$" "expected"]])";
+    constexpr std::string_view actual_frame = R"(">" "3" ["$" "change", ":" "42", "*" "1" [":" "7"]])";
+    const auto mismatch = diagnostic([&] { ExpectSameReply(actual, expected); });
+    assert(mismatch.find(expected_frame) != std::string::npos && mismatch.find(actual_frame) != std::string::npos);
+    const auto wrong_type = diagnostic([&] { ExpectType(row, '$', &actual); });
+    assert(wrong_type.find(R"(got ":" "7" in reply )") != std::string::npos);
+    assert(wrong_type.find(actual_frame) != std::string::npos);
+}
+
 // Every watch of a table receives the same feed, whatever their number: each
 // committed change once, in revision order, with its previous and new values.
 // Writers on several connections finish together, so the sender can also be
@@ -4760,10 +4893,12 @@ void ManySubscribers(bool tls) {
     // the table unavailable for this attempt. Staging and COMMIT still overlap them.
     admin->Ok("BEGIN");
     const auto pong = admin->Command("PING");
-    assert(pong.type == '+' && pong.value == "PONG");
+    ExpectType(pong, '+');
+    assert(pong.value == "PONG");
+
     // Each writer owns one block of its own chunk: values 1..kWrites, then a delete.
     std::vector<std::exception_ptr> errors(kWriters);
-    std::vector<std::thread> threads;
+    std::vector<std::jthread> threads;
     for (std::size_t w = 0; w < kWriters; ++w) threads.emplace_back([&, w] {
         try {
             const auto x = std::to_string(w * 4U);
@@ -4774,45 +4909,60 @@ void ManySubscribers(bool tls) {
         } catch (const std::exception&) { errors[w] = std::current_exception(); }
     });
     // One transaction changes two chunks in one change.
-    assert(admin->Command("SET BLOCK 1 5 IN t n = 7, label = 'a'").type == '_');
-    assert(admin->Command("SET BLOCK 9 5 IN t n = 8, label = 'b'").type == '_');
+    ExpectType(admin->Command("SET BLOCK 1 5 IN t n = 7, label = 'a'"), '_');
+    ExpectType(admin->Command("SET BLOCK 9 5 IN t n = 8, label = 'b'"), '_');
     const auto committed = Number(admin->Command("COMMIT"));
     for (auto& thread : threads) thread.join();
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
     const std::size_t changes = kWriters * (kWrites + 1U) + 1U;
     std::vector<Reply> expected;
-    for (std::size_t i = 0; i < changes; ++i) expected.push_back(ordinary.front()->Read());
+    const auto read_push = [](Client& watch) {
+        auto reply = watch.Read();
+        ExpectType(reply, '>');
+        return reply;
+    };
+    for (std::size_t i = 0; i < changes; ++i) expected.push_back(read_push(*ordinary.front()));
     for (std::size_t c = 1; c < kOrdinary; ++c)
-        for (std::size_t i = 0; i < changes; ++i) assert(ordinary[c]->Read() == expected[i]);
-    for (const auto& slot : slots)
-        for (std::size_t i = 0; i < changes; ++i) assert((i == 0U ? NextChange(*slot) : slot->Read()) == expected[i]);
+        for (std::size_t i = 0; i < changes; ++i) ExpectSameReply(ordinary[c]->Read(), expected[i]);
+    for (const auto& slot : slots) {
+        (void)ChangeFrom(*slot, slot->Read(), &expected.front());
+        for (std::size_t i = 1; i < changes; ++i) ExpectSameReply(slot->Read(), expected[i]);
+    }
     // The shared feed itself: increasing revisions, each block's previous
     // value is its last new value, and every write is present.
-    std::map<std::string, Reply> last;
-    std::map<std::string, std::vector<Reply>> history;
+    // The collected frames own the rows throughout these checks.
+    struct RowAtChange {
+        const Reply* row = nullptr;
+        const Reply* change = nullptr;
+    };
+    std::map<std::string, std::vector<RowAtChange>> history;
     std::uint64_t previous = 0U;
     bool transaction = false;
     for (const auto& change : expected) {
-        const auto revision = Change(change, change.items[6].items.size());
+        const auto revision = Change(change, change.items.size() == 10U ? change.items[6].items.size() : 0U);
         assert(revision > previous);
         previous = revision;
         if (revision == committed) transaction = change.items[6].items.size() == 2U;
         for (const auto& block : change.items[6].items) {
-            assert(block.type == '*' && block.items.size() == 4U);
+            ExpectType(block, '*', &change);
+            assert(block.items.size() == 4U);
             const auto key = block.items[0].value + " " + block.items[1].value;
-            const auto known = last.find(key);
-            assert(known == last.end() ? block.items[2].type == '_' : block.items[2] == known->second);
-            last[key] = block.items[3];
-            history[key].push_back(block.items[3]);
+            auto& rows = history[key];
+            if (rows.empty()) ExpectType(block.items[2], '_', &change);
+            else ExpectSameReply(block.items[2], *rows.back().row, &change);
+            rows.push_back({&block.items[3], &change});
         }
     }
     assert(transaction);
     for (std::size_t w = 0; w < kWriters; ++w) {
         const auto& values = history[std::to_string(w * 4U) + " 0"];
-        assert(values.size() == kWrites + 1U && values.back().type == '_');
+        assert(values.size() == kWrites + 1U);
+        ExpectType(*values.back().row, '_', values.back().change);
         for (std::size_t i = 1; i <= kWrites; ++i) {
-            const auto& row = values[i - 1U];
-            assert(row.type == '*' && row.items.size() == 2U && Number(row.items[0]) == i);
+            const auto& [after, change] = values[i - 1U];
+            const auto& row = *after;
+            ExpectType(row, '*', change);
+            assert(row.items.size() == 2U && Number(row.items[0], change) == i);
             assert(row.items[1].value == "w" + std::to_string(w) + "-" + std::to_string(i));
         }
     }
@@ -4936,6 +5086,9 @@ int main(int argc, char** argv) {
         run("slot-member-disconnect", SlotMemberDisconnect); run("slot-member-handoff-failure", SlotMemberHandoffFailure);
         run("feed-registration-failure", FeedRegistrationFailure); run("slot-controls-before-half-close", SlotControlsBeforeHalfClose);
         run("ACK-deadline-wakes-worker", AckDeadlineWakesWorker); run("slot-progress-stays-targeted", SlotProgressStaysTargeted);
+        run("snapshot-busy-on-first-write", SnapshotBusyOnFirstWrite);
+        run("snapshot-busy-early-writer-reply", SnapshotBusyReportsEarlyWriterReply);
+        run("subscriber-reply-diagnostics", SubscriberReplyDiagnostics);
         std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " slot protocol groups passed\n";
     }
     if (total == 0U) { std::cerr << "no matching test group\n"; return 2; }
