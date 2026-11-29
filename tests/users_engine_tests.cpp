@@ -263,7 +263,7 @@ void TestUserLimitStatementsAndAdmissionHook() {
     server.users->Create("bot", chunkdb::scram::MakeVerifier("secret", std::vector<std::uint8_t>(16U, 7U), chunkdb::scram::kMinIterations), false);
     server.users->Grant("bot", "default", chunkdb::Right::kAdmin);
     const auto stale = server.Run(bot, "GET BLOCK 0 0 FROM default");
-    assert(stale.starts_with("-ERR NO_TABLE ") || stale.starts_with("-ERR AUTH_REQUIRED "));
+    assert(stale.starts_with("-ERR AUTH_REQUIRED reason=user_dropped ") && bot.close_after_reply);
     auto replacement = server.LoggedIn("bot", "secret");
     assert(replacement.user_incarnation > old_incarnation);
     ExpectReply(server.Run(replacement, "GET BLOCK 0 0 FROM default"), "_\r\n");
@@ -1360,7 +1360,8 @@ void TestSessionControls() {
     ExpectReply(server.Run(admin, "KILL CONNECTION 71"), "%1\r\n$6\r\nkilled\r\n#f\r\n");
     assert(!admin.close_after_reply);
     callbacks->kill = [&](const auto&, std::uint64_t id) { assert(id == bot.connection_id); return true; };
-    ExpectReply(server.Run(bot, "KILL CONNECTION " + std::to_string(bot.connection_id)), "%1\r\n$6\r\nkilled\r\n#t\r\n");
+    ExpectReply(server.Run(bot, "KILL CONNECTION " + std::to_string(bot.connection_id)),
+        "%2\r\n$6\r\nkilled\r\n#t\r\n$6\r\nreason\r\n$9\r\nself_kill\r\n");
     assert(bot.close_after_reply);
     bot.close_after_reply = false;
     callbacks->enumerate = [&](const auto& access, const auto& visitor) {

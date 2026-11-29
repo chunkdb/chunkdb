@@ -836,7 +836,11 @@ bool SlotWatch::Work() {
     }
     if (!pending_) pending_ = live_->Next();
     if (!pending_) return Progress(slot.durable_watermark) || changed;
-    if (pending_->kind == FeedEntry::Kind::kEnd) throw TableNotFoundError("watched table was dropped");
+    if (pending_->kind == FeedEntry::Kind::kEnd) {
+        const auto cause = table_->watch_end_cause_.load(std::memory_order_acquire);
+        if (cause == FeedEndCause::kDropped) throw TableNotFoundError(std::string(FeedEndMessage(cause)));
+        throw std::runtime_error(std::string(FeedEndMessage(cause)));
+    }
     if (pending_->kind == FeedEntry::Kind::kResync) {
         join_ = pending_->position.revision;
         joined_ = false;
@@ -918,9 +922,11 @@ bool SlotWatch::WorkStep() {
         // A loss reason belongs to SLOT_LOST, not to a table that ended.
         const auto* lost = code == "SLOT_LOST" ? dynamic_cast<const FeedSlotLostError*>(&error) : nullptr;
         const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error);
-        const auto reply = outcome ? Protocol::Error("OUTCOME_UNKNOWN", message.substr(0U, 96U), {{"stage", outcome->stage()}})
-            : lost ? Protocol::Error(code, message.substr(0U, 96U), {{"reason", lost->reason()}})
-                                : Protocol::Error(code, message.substr(0U, 96U));
+        const auto detail = message.substr(0U, 96U);
+        const auto reply = outcome
+            ? Protocol::Error("OUTCOME_UNKNOWN", detail, {{"reason", "slot_watch_failed"}, {"stage", outcome->stage()}})
+            : lost ? Protocol::Error(code, detail, {{"reason", "slot_watch_failed"}, {"slot_reason", lost->reason()}})
+                   : Protocol::Error(code, detail, {{"reason", "slot_watch_failed"}});
         Finish(Output{std::make_shared<const std::string>(reply), {}, true, false});
     };
     const auto fail = [&](std::string_view code, const std::exception& error) {
@@ -929,8 +935,9 @@ bool SlotWatch::WorkStep() {
         // A table fenced or recovered is not dropped: say how to resume.
         try {
             if (!table_->Acquire()) {
-                if (const char* ended = table_->ended_.load(std::memory_order_acquire)) {
-                    finish_failure("INTERNAL", ended, error);
+                const auto cause = table_->watch_end_cause_.load(std::memory_order_acquire);
+                if (cause != FeedEndCause::kDropped) {
+                    finish_failure("INTERNAL", FeedEndMessage(cause), error);
                     return;
                 }
                 code = "NO_TABLE";

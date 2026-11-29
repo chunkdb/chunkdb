@@ -1,5 +1,6 @@
 #include "server_idle.hpp"
 
+#include "backup.hpp"
 #include "chunkdb/logging.hpp"
 #include "proxy_protocol.hpp"
 #include "server_deadlines.hpp"
@@ -20,6 +21,11 @@
 namespace chunkdb {
 using namespace server_detail;
 namespace {
+std::string HandshakeLimitReply() {
+    return Protocol::Error("BUSY", "too many connections before HELLO from this address",
+        {{"reason", "handshake_limit"}});
+}
+
 bool WouldBlock(int error) {
 #ifdef _WIN32
     return error == WSAEWOULDBLOCK;
@@ -103,7 +109,8 @@ void IdleIo::Reply(ServerConnection& connection, std::string response, bool list
     if (listing) {
         connection.response.shrink_to_fit();
         listing = ReserveReply(connection, connection.response.capacity(), *listing_output_credit_);
-        if (!listing) connection.response = Protocol::Error("BUSY", "control reply budget is full", {{"reason", "reply_budget"}});
+        if (!listing) connection.response = Protocol::Error("BUSY", "control reply budget is full",
+            {{"reason", connection.session.close_after_reply ? "closing_reply_budget" : "reply_budget"}});
     }
     if (!listing && !ReserveReply(connection, connection.response.capacity(), true)) {
         connection.session.close_after_reply = true;
@@ -125,6 +132,20 @@ void IdleIo::Reply(ServerConnection& connection, std::string response, bool list
         connection.record->user = connection.session.user;
         connection.record->incarnation = connection.session.user_incarnation;
     }
+}
+
+void IdleIo::ReplyStopped(ServerConnection& connection, StatementStopReason reason, bool keep_reply_credit) {
+    if (reason == StatementStopReason::kKilled) {
+        connection.killed_statement_reply = true;
+        connection.session.close_after_reply = true;
+        // A gathered prefix still needs the worker's output reservation.
+        // Otherwise return the abandoned reply's credit before admission.
+        if (!keep_reply_credit) {
+            connection.reply_credit.reset();
+            connection.reply_credit_bytes = 0U;
+        }
+    }
+    Reply(connection, StatementStoppedReply(reason));
 }
 
 bool IdleIo::ReserveReply(ServerConnection& connection, std::size_t bytes, bool control) {
@@ -158,7 +179,8 @@ void IdleIo::ExpireFrame(ServerConnection& connection) {
     connection.frames.reset();
     connection.input_deadline.reset();
     connection.session.close_after_reply = true;
-    Reply(connection, Protocol::Error("PROTOCOL", "incomplete parameter frame"));
+    Reply(connection, Protocol::Error("PROTOCOL", "incomplete parameter frame",
+        {{"reason", "parameter_timeout"}}));
 }
 
 bool IdleIo::RejectProtocol(ServerConnection& connection, const std::exception& error) {
@@ -172,7 +194,9 @@ bool IdleIo::RejectProtocol(ServerConnection& connection, const std::exception& 
     server_.engine_->metrics()->CountMalformedRequest();
     LogMessage(LogLevel::kWarn, LogComponent::kServer, "bad request disconnect", {{"reason", error.what()}});
     connection.session.close_after_reply = true;
-    Reply(connection, Protocol::Error("PROTOCOL", error.what()));
+    const auto reason = connection.request_line.empty() ? "request_line_limit"
+        : dynamic_cast<const ParameterFrameLimitError*>(&error) ? "parameter_frame_limit" : "parameter_framing";
+    Reply(connection, Protocol::Error("PROTOCOL", error.what(), {{"reason", reason}}));
     return true;
 }
 
@@ -204,7 +228,7 @@ bool IdleIo::Initialize(ServerConnection& connection) {
             server_.engine_->metrics()->CountConnectionRejected();
             if (server_.config_.tls_enabled) return false;
             session.close_after_reply = true;
-            Reply(connection, Protocol::Error("BUSY", "too many connections before HELLO from this address"));
+            Reply(connection, HandshakeLimitReply());
             return true;
         }
         connection.handshake_slot = true;
@@ -393,7 +417,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
             auto credit = data_line_credit_->TryAcquire(server_.config_.max_line_bytes + 4096U);
             if (!credit) {
                 connection.session.close_after_reply = true;
-                Reply(connection, Protocol::Error("BUSY", "aggregate request line byte bound reached"));
+                Reply(connection, Protocol::Error("BUSY", "aggregate request line byte bound reached",
+                    {{"reason", "request_line_budget"}}));
                 return true;
             }
             connection.line_credit = std::move(credit);
@@ -425,7 +450,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
                 const auto pool_limit = connection.control_request ? 16777216ULL : 2147483648ULL;
                 if (connection.payload_credit_bytes > pool_limit) {
                     connection.session.close_after_reply = true;
-                    Reply(connection, Protocol::Error("PROTOCOL", "request exceeds the aggregate input byte bound"));
+                    Reply(connection, Protocol::Error("PROTOCOL", "request exceeds the aggregate input byte bound",
+                        {{"reason", "aggregate_input_limit"}}));
                     return true;
                 }
                 if (worker) {
@@ -486,7 +512,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
             connection.session.close_after_reply = true;
             const auto total_limit = discard ? server_.config_.max_unparsed_parameter_bytes : plan.parameter_bytes_limit;
             Reply(connection, Protocol::Error(discard ? "PROTOCOL" : "INVALID_ARGUMENT",
-                "the parameters of one statement take at most " + std::to_string(total_limit) + " bytes together"));
+                "the parameters of one statement take at most " + std::to_string(total_limit) + " bytes together",
+                {{"reason", "statement_parameter_limit"}}));
             return true;
         }
         connection.parameters = connection.frames->TakeParameters();
@@ -521,7 +548,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
             timeout_ms != 0U ? now() : std::chrono::steady_clock::time_point{}, timeout_ms);
         if (worker) {
             if (!control->Start()) {
-                Reply(connection, StatementStoppedReply(*control->TakeQueuedStop()));
+                ReplyStopped(connection, *control->TakeQueuedStop());
                 return true;
             }
             if (control->deadline()) {
@@ -529,8 +556,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
                     std::lock_guard lock(mutex_);
                     if (!server_.running_.load()) {
                         (void)control->RequestStop(StatementStopReason::kKilled);
-                        connection.session.close_after_reply = true;
-                        Reply(connection, StatementStoppedReply(StatementStopReason::kKilled));
+                        ReplyStopped(connection, StatementStopReason::kKilled);
                         return true;
                     }
                     incoming_statements_.push_back({connection.shared_from_this(), control});
@@ -578,7 +604,7 @@ void IdleIo::CheckStatements() {
             tracked.statement.reset();
             const bool queued = std::exchange(connection->worker_queued, false);
             try {
-                Reply(*connection, StatementStoppedReply(*stopped));
+                ReplyStopped(*connection, *stopped);
                 if (connection->record->killed.load()) connection->session.close_after_reply = true;
                 if (queued) clients_returned_.push_back(connection);
                 else touched_.push_back(connection);
@@ -715,7 +741,7 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
 #endif
     if (has_input) {
         connection.session.close_after_reply = true;
-        throw std::invalid_argument("BACKUP STREAM requires a connection without pipelined input");
+        throw BackupStreamPipelineError();
     }
     if (connection.worker_blocking) {
         std::string error;
@@ -957,7 +983,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
                     server_.engine_->metrics()->CountConnectionRejected();
                     if (server_.config_.tls_enabled) return false;
                     connection.session.close_after_reply = true;
-                    Reply(connection, Protocol::Error("BUSY", "too many connections before HELLO from this address"));
+                    Reply(connection, HandshakeLimitReply());
                     return true;
                 }
                 connection.handshake_slot = true;
@@ -1019,10 +1045,15 @@ bool IdleIo::Progress(ServerConnection& connection) {
 }
 
 void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
+    using Phase = ServerConnection::Phase;
     bool alive = true;
-    if (connection->record->killed.load() &&
-        (connection->phase != ServerConnection::Phase::kReply ||
-         (!connection->irreversible_reply && !connection->record->self_kill_reply.load()))) alive = false;
+    if (connection->record->killed.load()) {
+        // The control request can arrive after this pass scanned queued
+        // stops. Leave an undispatched statement for the next scan.
+        if (connection->phase == Phase::kReady) return;
+        alive = connection->phase == Phase::kReply && (connection->irreversible_reply ||
+            connection->killed_statement_reply || connection->record->self_kill_reply.load());
+    }
     try { if (alive) alive = Progress(*connection); }
     catch (const std::invalid_argument& error) {
         alive = RejectProtocol(*connection, error);
@@ -1030,7 +1061,6 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
         alive = RejectProtocol(*connection, error);
     }
     const auto now = std::chrono::steady_clock::now();
-    using Phase = ServerConnection::Phase;
     if (alive && !connection->session.greeted && !DelayedLoginReply(*connection) &&
         now >= connection->handshake_deadline) {
         if (connection->phase == Phase::kTls || connection->phase == Phase::kProxy) {
@@ -1051,7 +1081,8 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
             connection->waiting_credit = false;
             connection->credit_deadline.reset();
             connection->session.close_after_reply = true;
-            Reply(*connection, Protocol::Error("PROTOCOL", "HELLO 3 was not completed within the I/O timeout"));
+            Reply(*connection, Protocol::Error("PROTOCOL", "HELLO 3 was not completed within the I/O timeout",
+                {{"reason", "hello_timeout"}}));
         }
     } else if (alive && connection->waiting_credit) {
         if (connection->credit_deadline && now >= *connection->credit_deadline) {

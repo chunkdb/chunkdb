@@ -109,6 +109,8 @@ inline constexpr std::size_t kMaxFeedMessageBytes = 16384U;
 // Whether `channel` is a valid channel name.
 [[nodiscard]] bool IsValidFeedChannel(std::string_view channel) noexcept;
 
+enum class FeedEndCause : std::uint8_t { kStopped, kDropped, kFenced, kRecovered, kSwapped, kRenamed, kMigrationRecovery };
+
 struct FeedEntry {
     enum class Kind { kChange, kChunks, kSchema, kResync, kProgress, kEnd, kReplication, kCollect, kCompact };
     Kind kind = Kind::kChange;

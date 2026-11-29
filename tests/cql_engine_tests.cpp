@@ -262,7 +262,7 @@ void TestHello() {
     chunkdb::SessionState before;
     const auto early_payload = engine.PlanPayload(before, "SET CHUNK 0 0 IN world $1\r\n");
     assert(early_payload.plan == CommandEngine::PayloadPlan::kDiscard && early_payload.frame_count == 0U);
-    assert(early_payload.reject_response == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+    assert(early_payload.reject_response == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
     const auto wrong_hello = engine.PlanPayload(before, "HELLO 4 USER admin $1\r\n");
     assert(wrong_hello.plan == CommandEngine::PayloadPlan::kDiscard && wrong_hello.frame_count == 0U);
     chunkdb::SessionState retrying;
@@ -283,10 +283,10 @@ void TestHello() {
     for (const auto& line : {twelve + ",o13=$13\r\n", twelve + ",o13=$13 BOGUS\r\n", twelve + ",o2=$13\r\n"}) {
         const auto too_many = engine.PlanPayload(retrying, line);
         assert(too_many.plan == CommandEngine::PayloadPlan::kDiscard && too_many.frame_count == 0U);
-        assert(too_many.reject_response == "-ERR PROTOCOL reason=protocol HELLO takes at most 12 parameters\r\n");
+        assert(too_many.reject_response == "-ERR PROTOCOL reason=hello_parameter_limit HELLO takes at most 12 parameters\r\n");
     }
     chunkdb::SessionState refused;
-    assert(engine.RejectPayload(refused, twelve, "-ERR PROTOCOL reason=protocol HELLO takes at most 12 parameters\r\n")
+    assert(engine.RejectPayload(refused, twelve, "-ERR PROTOCOL reason=hello_parameter_limit HELLO takes at most 12 parameters\r\n")
                .starts_with("-ERR PROTOCOL "));
     assert(refused.close_after_reply && refused.failed_auth_attempts == 0U);
     ExpectError(engine.Execute(before, "GET BLOCK 0 0 FROM world\r\n"), "PROTOCOL expected HELLO 3");

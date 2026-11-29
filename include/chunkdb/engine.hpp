@@ -69,7 +69,7 @@ struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
         kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
-        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply };
+        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -77,7 +77,14 @@ struct CommandEngineTestHook {
 // A statement the logged-in user has no right to run: PERMISSION_DENIED.
 class PermissionDeniedError : public std::runtime_error {
   public:
-    using std::runtime_error::runtime_error;
+    explicit PermissionDeniedError(std::string_view right, std::string_view table = {});
+    PermissionDeniedError(std::string_view right, std::string_view table, const std::string& message);
+    [[nodiscard]] const std::string& right() const noexcept { return right_; }
+    [[nodiscard]] const std::string& table() const noexcept { return table_; }
+
+  private:
+    std::string right_;
+    std::string table_;
 };
 
 // The user a connection logged in as was dropped, perhaps created again:
@@ -414,7 +421,7 @@ class CommandEngine {
     // The error that ends a catalog watch whose user lost MONITOR and ADMIN on
     // `*`, or MANAGES USERS when the watch shows users: PERMISSION_DENIED, or
     // AUTH_REQUIRED once the user was dropped.
-    [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped);
+    [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped, std::string_view missing_right);
     // WATCH AREA changes the areas of an ordinary watch without SLOT.
     // The reply is `{epoch, revision}`, the last position read with the old areas.
     [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);

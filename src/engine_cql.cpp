@@ -1543,7 +1543,7 @@ void CommandEngine::RequireRight(SessionState& session, const std::string& table
         throw TableNotFoundError("table '" + table + "' does not exist");
     }
     if (*right < needed) {
-        throw PermissionDeniedError(std::string(RightName(needed)) + " on " + table);
+        throw PermissionDeniedError(RightName(needed), table);
     }
 }
 
@@ -1554,7 +1554,7 @@ void CommandEngine::RequireRightOnEveryTable(SessionState& session, Right needed
     const User* user = CurrentUser(session);
     const auto found = user != nullptr ? user->grants.find(kEveryTable) : decltype(user->grants.end()){};
     if (user == nullptr || found == user->grants.end() || found->second < needed) {
-        throw PermissionDeniedError(std::string(RightName(needed)) + " on *");
+        throw PermissionDeniedError(RightName(needed), "*");
     }
 }
 
@@ -1588,14 +1588,14 @@ void CommandEngine::RequireReplication(SessionState& session) const {
 
 void CommandEngine::RequireMonitor(SessionState& session) const {
     if (!HasServerRight(session, ServerRight::kMonitor) && !HasAdminOnEveryTable(CurrentUser(session))) {
-        throw PermissionDeniedError("MONITOR or ADMIN on *");
+        throw PermissionDeniedError("MONITOR or ADMIN", "*");
     }
 }
 
 void CommandEngine::RequireCreateRight(SessionState& session, const std::string& table) const {
     // Checked before the name is looked up: the reply does not tell whether it exists.
     if (const auto right = RightOnTable(session, table); !right.has_value() || *right < Right::kAdmin) {
-        throw PermissionDeniedError("ADMIN on " + table);
+        throw PermissionDeniedError("ADMIN", table);
     }
 }
 
@@ -2238,7 +2238,8 @@ std::string CommandEngine::ExecuteStatement(
                     (void)CurrentUser(session);
                     request.require_recorded_access = [require_auth = config_.require_auth, user = session.user_rights](const MigrationRecord& record) {
                         if (!MayReplayMigration(require_auth, user.get(), record))
-                            throw PermissionDeniedError("migration name '" + record.name + "' is recorded for a change outside your rights");
+                            throw PermissionDeniedError("MIGRATION ACCESS", {},
+                                "migration name '" + record.name + "' is recorded for a change outside your rights");
                     };
                     catalog_->RequireDiskRoom();
                     return Protocol::SimpleString(catalog_->Migrate(request, config_.users.get()) ? "applied" : "skipped");
@@ -2332,7 +2333,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (watch.replication) {
                         if (!HasServerRight(session, ServerRight::kReplication))
-                            throw PermissionDeniedError("REPLICATION on *");
+                            throw PermissionDeniedError("REPLICATION", "*");
                     } else RequireRight(session, watch.table, Right::kRead);
                     // The feed ends the watch once the right or user is gone,
                     // checking from the generation the right was confirmed at. Set
@@ -2360,6 +2361,8 @@ std::string CommandEngine::ExecuteStatement(
                         .member = watch.member,
                     };
                     if (watch.slot) {
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchUserRecheck, watch.table);
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
                         // A user dropped since the right check must not become an owner.
                         if (config_.require_auth && !user) throw UserDroppedError();
@@ -2367,7 +2370,7 @@ std::string CommandEngine::ExecuteStatement(
                             user->grants.at(kEveryTable) >= Right::kAdmin);
                         const auto authorize_owner = [&](std::string_view owner) {
                             if (config_.require_auth && owner != session.user && !admin_all)
-                                throw PermissionDeniedError("ADMIN on *");
+                                throw PermissionDeniedError("ADMIN", "*");
                         };
                         auto reservation = session.reserve_slot_watch ? session.reserve_slot_watch() : nullptr;
                         if (session.reserve_slot_watch && !reservation)
@@ -3470,7 +3473,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kBarrier;
                     if (const User* user = CurrentUser(session); config_.require_auth &&
                         (user == nullptr || !HasAnyGrant(*user, Right::kWrite))) {
-                        throw PermissionDeniedError("WRITE on a table");
+                        throw PermissionDeniedError("WRITE", {}, "WRITE on a table");
                     }
                     // Every table: a connection may have written to several.
                     catalog_->WalBarrier();
@@ -3600,9 +3603,10 @@ std::string CommandEngine::ExecuteStatement(
                         hook->Run(CommandEngineTestHook::Point::kAfterRestoreUserRead, restore.name);
                     if (config_.require_auth && (user == nullptr || !user->manages_users) && !HasAdminOnEveryTable(user)) {
                         if (user == nullptr || !chunkdb::HasServerRight(*user, ServerRight::kBackup))
-                            throw PermissionDeniedError("BACKUP, MANAGES USERS or ADMIN on *");
+                            throw PermissionDeniedError("MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)", restore.name,
+                                "BACKUP, MANAGES USERS or ADMIN on *");
                         if (const auto right = RightOn(*user, restore.name); !right.has_value() || *right < Right::kAdmin)
-                            throw PermissionDeniedError("ADMIN on " + restore.name);
+                            throw PermissionDeniedError("ADMIN", restore.name);
                     }
                     if (config_.backup_dir.empty())
                         throw std::invalid_argument("RESTORE TABLE is disabled: set --backup-dir <path>");
@@ -3823,10 +3827,7 @@ std::string CommandEngine::ExecuteStatement(
                                 ? config_.users->SetOwnVerifier(alter.user, incarnation, verifier())
                                 : alter.added_verifier ? config_.users->AddOwnVerifier(alter.user, incarnation, verifier())
                                 : config_.users->DropOwnOldVerifier(alter.user, incarnation);
-                            if (!current) {
-                                session.close_after_reply = true;
-                                throw UserDroppedError();
-                            }
+                            if (!current) throw UserDroppedError();
                             return Protocol::SimpleString("OK");
                         }
                         RequireManagesUsers(session);
@@ -3975,6 +3976,9 @@ std::string CommandEngine::ExecuteStatement(
             session.transaction->Abort(reply);
         }
         return reply;
+    } catch (const UserDroppedError& e) {
+        session.close_after_reply = true;
+        return ErrorReply(e);
     } catch (const std::exception& e) {
         return ErrorReply(e);
     }

@@ -271,7 +271,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 try { table->EndExclusive(std::move(store), previous); }
                 catch (const std::exception& error) {
                     migration_health_->failed.store(true, std::memory_order_release);
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     throw MigrationRecoveryRequiredError("cannot resume table '" + request.table + "' after migration retry: " + error.what());
                 }
             }
@@ -501,7 +501,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             tables_.emplace(request.table, std::move(created));
         } else if (table && table_admitted) {
             if (request.kind == MigrationRequest::Kind::kDrop) {
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kDropped);
                 RemoveDroppedTree(DroppedDir() / journal.operation_name);
             }
             else {
@@ -521,11 +521,11 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
         if (decided) {
             migration_health_->failed.store(true, std::memory_order_release);
             store.reset();
-            if (table && table_admitted && !serving_finished) RetireTable(*table, previous);
+            if (table && table_admitted && !serving_finished) RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
         } else {
             if (table && store && migration_health_->failed.load(std::memory_order_acquire)) {
                 store.reset();
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
             }
             if (table && store) {
                 try {
@@ -536,7 +536,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
                     store.reset();
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     std::string reason;
                     try { std::rethrow_exception(failure); }
                     catch (const std::exception& original) { reason = original.what(); }
@@ -879,7 +879,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             try { table->EndExclusive(std::move(store), previous); }
             catch (const std::exception& error) {
                 migration_health_->failed.store(true, std::memory_order_release);
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                 throw MigrationRecoveryRequiredError("cannot resume table '" + request.table + "' after migration retry: " + error.what());
             }
             drop_recorded_narrowing();
@@ -1110,11 +1110,11 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             migration_health_->failed.store(true, std::memory_order_release);
             forget_staging();
             store.reset();
-            if (table && table_admitted && !serving_finished) RetireTable(*table, previous);
+            if (table && table_admitted && !serving_finished) RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
         } else {
             if (table && store && migration_health_->failed.load(std::memory_order_acquire)) {
                 store.reset();
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
             }
             if (table && store) {
                 try {
@@ -1125,7 +1125,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
                     store.reset();
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     std::string reason;
                     try { std::rethrow_exception(failure); }
                     catch (const std::exception& original) { reason = original.what(); }

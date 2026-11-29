@@ -153,10 +153,10 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 | Error | When | What to do |
 | --- | --- | --- |
 | PERMISSION_DENIED | A user with table access lacks ADMIN for slot creation or removal, or watching another user's slot or taking over another user's watch requires ADMIN on `*`. | Request access. |
-| PERMISSION_DENIED | WATCH CATALOG lacks MONITOR and ADMIN on `*`, or the watch lost them, or MANAGES USERS when it shows users (sent best-effort before the connection closes). | Request access. |
+| PERMISSION_DENIED | WATCH CATALOG lacks both MONITOR and ADMIN on `*`. Losing that access or losing MANAGES USERS on a catalog watch that shows users ends the watch with best-effort `reason=watch_access_lost` before the connection closes. | Check `right` and `table`, then request access. |
 | BUSY | The watch limit is reached. A slot catch-up worker refusal includes `reason=slot_worker_limit` and `table`. | Close another watcher or retry later. |
 | SLOT_BUSY | `reason=slot_attached` means a requested partition already has a watcher or several watches hold the requested partitions during TAKEOVER. `reason=takeover_pending` means a handoff is in progress. | Close the existing watcher, watch other partitions, or let the handoff finish. |
-| SLOT_LOST | `reason=retention_limit` means retained history is unavailable. `reason=schema_filter` means a projected column was dropped. `reason=slot_lost` can end a watch whose slot was dropped. | Rebuild state and recreate the slot. |
+| SLOT_LOST | `retention_limit` means retained history is unavailable, and `schema_filter` means a projected column was dropped. An open watch ends with `reason=slot_watch_failed` and reports the underlying loss in `slot_reason` when known. Dropping the slot can also end its watch. | Rebuild state and recreate the slot. |
 | INVALID_ARGUMENT reason=slot_filters | WATCH or conditional creation uses different slot filters, or conditional creation gives another OWNER or partition count. | Inherit its filters or create another slot. |
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
 | OUT_OF_RANGE | An older slot file has insufficient space to record the first authenticated watch's user name. | Free room in the table's slot records before attaching. |
@@ -268,7 +268,7 @@ Manual watches and group members use a slot at different times. The number of me
 ## WATCH REPLICATION
 
 `WATCH t REPLICATION [AFTER epoch revision]` streams one table in commit order with the bytes and identities needed by a mirror.
-The watch requires REPLICATION on `*`, independent of table rights. Revoking REPLICATION ends the watch.
+The watch requires REPLICATION on `*`, independent of table rights. Revoking REPLICATION ends the watch with a best-effort `PERMISSION_DENIED reason=watch_access_lost right=REPLICATION table=*`.
 HELLO advertises `replication_watch`. The only option is AFTER. Replication uses live history and the configured watch linger interval.
 
 The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER at revision 0 in the same epoch also works when capture started before the table's first commit or schema change, including tables created above revision 0.

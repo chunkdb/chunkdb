@@ -94,6 +94,8 @@ A stalled BACKUP STREAM can hit its output deadline even after the terminator is
 
 An ordinary rejected write is unapplied unless the server reports OUTCOME_UNKNOWN. An unknown outcome means the durable result could not be confirmed. A visible conditional or transaction commit marker whose directory sync fails is left for recovery. Cleanup failure after a durable commit preserves the committed reply. If a required intent-cleanup or live-data checkpoint sync fails at that point, later writes are fenced.
 
+A `CANCELLED applied=false reason=connection_killed` reply confirms that a queued or running statement stopped before its commit decision. When a connection closes without a complete reply after the decision, the client may have an unknown outcome. See [connection-closing replies](PROTOCOL.md#connection-closing-replies).
+
 If a visible transaction commit record cannot be made durable, COMMIT reports an unknown outcome and fences the table before releasing its chunk locks.
 Writers already waiting on any changed chunk are refused before they can append behind its rollback boundary.
 When a conditional rollback intent may survive failed publication and cleanup, the chunk rejects waiting writers before releasing its lock.

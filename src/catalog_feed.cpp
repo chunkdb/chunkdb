@@ -304,7 +304,8 @@ std::optional<CatalogSubscription::Frame> CatalogSubscription::Next() {
     if (failed_) {
         ended_ = true;
         return Frame{.bytes = std::make_shared<const std::string>(
-                         Protocol::Error("INTERNAL", "the catalog feed failed; watch the catalog again")),
+                         Protocol::Error("INTERNAL", "the catalog feed failed; watch the catalog again",
+                             {{"reason", "watch_feed_failed"}})),
             .close = true};
     }
     // The next change left the history, or AFTER named a position it does not

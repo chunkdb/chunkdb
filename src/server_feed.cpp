@@ -416,7 +416,8 @@ bool FeedIo::ReadyToEnd(Watch& watch) {
 }
 void FeedIo::Reject(Watch& watch, std::string message) {
     watch.close = true;
-    Queue(watch, std::make_shared<const std::string>(Protocol::Error("PROTOCOL", message)));
+    Queue(watch, std::make_shared<const std::string>(Protocol::Error("PROTOCOL", message,
+        {{"reason", "watch_protocol"}})));
 }
 bool FeedIo::Permitted(Watch& watch) {
     if (watch.right_lost) return false;
@@ -435,7 +436,7 @@ bool FeedIo::Permitted(Watch& watch) {
     watch.output.clear(); watch.bytes = 0U; watch.excess_frames = 0U;
     watch.write_progress.reset();
     Queue(watch, std::make_shared<const std::string>(
-        right->catalog() ? CommandEngine::LostCatalogWatchReply(state == ReadRightCheck::State::kNoUser)
+        right->catalog() ? CommandEngine::LostCatalogWatchReply(state == ReadRightCheck::State::kNoUser, right->missing_catalog_right())
             : right->replication() ? CommandEngine::LostReplicationWatchReply(state == ReadRightCheck::State::kNoUser)
             : CommandEngine::LostWatchReply(state == ReadRightCheck::State::kNoUser, right->table())));
     watch.close = true;
@@ -835,7 +836,8 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
         const auto feed_error = [&](const std::exception& error) {
             LogMessage(LogLevel::kError, LogComponent::kServer, "watch feed terminated", {{"error", error.what()}});
             watch.close = true;
-            Queue(watch, std::make_shared<const std::string>(Protocol::Error("INTERNAL", error.what())));
+            Queue(watch, std::make_shared<const std::string>(Protocol::Error("INTERNAL", error.what(),
+                {{"reason", "watch_feed_failed"}})));
         };
         watch.pull_again = false;
         try {

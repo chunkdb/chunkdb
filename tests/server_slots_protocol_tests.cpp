@@ -1994,7 +1994,7 @@ void TerminalErrorBeforeAck(bool tls) {
         schedule.Release();
         const std::string code = drop_table ? "NO_TABLE" : "SLOT_LOST";
         const auto terminal = watch->Read();
-        if (terminal.type != '-' || !terminal.value.starts_with("ERR " + code + " "))
+        if (terminal.type != '-' || !terminal.value.starts_with("ERR " + code + " reason=slot_watch_failed "))
             throw std::runtime_error("terminal ACK expected " + code + ", got " + terminal.value);
         Closed(*watch); // Exactly one terminal error, with no INVALID_ARGUMENT before it.
         if (!drop_table) assert(writer->Command("SHOW SLOTS ON t").items.empty());
@@ -2193,13 +2193,20 @@ void PersistentFilterDelivery(bool tls) {
     assert(new_schema.items[0].value == "schema" && Field(Field(new_schema.items[1], "columns").items[0], "name").value == "renamed");
     assert(Change(NextChange(*watch)) == second);
     watch->Line("ACK " + std::to_string(second)); Unwatch(*watch);
+    auto live = harness.Connect();
+    (void)Start(live->Command("WATCH t SLOT 'filtered'"));
     writer->Ok("ALTER TABLE t DROP COLUMN renamed");
+    auto terminal = live->Read();
+    while (terminal.type == '>') terminal = live->Read();
+    assert(terminal.type == '-' && terminal.value.starts_with("ERR SLOT_LOST reason=slot_watch_failed slot_reason=schema_filter "));
+    Closed(*live);
     const auto lost = writer->Command("SHOW SLOTS ON t");
     const auto& slot = Slot(lost, "t", "filtered");
     assert(Boolean(Field(slot, "lost")) && Field(slot, "lost_reason").value == "schema_filter");
     assert(Field(Field(slot, "filters"), "columns").items[0].type == '_');
     const auto error = watch->Command("WATCH t SLOT 'filtered'"); Error(error, "SLOT_LOST");
     assert(error.value.find("reason=schema_filter") != std::string::npos);
+    assert(watch->Command("PING").value == "PONG");
     const auto applied = writer->Command("MIGRATE 'filtered_create' CREATE SLOT 'migration_slot' ON t COLUMNS n NO BEFORE AREA -1 -1 TO 1 1 CHANNEL 'orders', 'audit'");
     assert(applied.type == '+' && applied.value == "applied");
     const auto migrated = writer->Command("SHOW SLOTS ON t");
@@ -4651,13 +4658,67 @@ void FencedWatch(bool tls) {
     const auto revision = Set(*writer, 7); assert(Change(NextChange(*watch)) == revision);
     Fence(*writer);
     const auto failure = watch->Read(); Error(failure, "INTERNAL");
-    assert(failure.value == "ERR INTERNAL reason=internal " + std::string(kMigrationRecoveryRequiredMessage));
+    assert(failure.value == "ERR INTERNAL reason=slot_watch_failed " + std::string(kMigrationRecoveryRequiredMessage));
+    Closed(*watch);
     // A live subscription was destroyed under the fence. The affected stream
     // ends, while the listener and statement workers still answer commands.
     auto observer = harness.Connect();
     const auto reply = observer->Command("PING"); Error(reply, "INTERNAL");
     assert(reply.value == "ERR INTERNAL reason=internal " + std::string(kMigrationRecoveryRequiredMessage));
 }
+void MigrationRecoveryEndsOrdinaryWatch(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer);
+    auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t"));
+    const auto revision = Set(*writer, 7); assert(Change(NextChange(*watch)) == revision);
+    txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
+    const auto migration = writer->Command("MIGRATE 'fence' ALTER TABLE t ADD COLUMN extra u8 NULL");
+    assert(migration.type == '-' && migration.value.starts_with("ERR OUTCOME_UNKNOWN stage=migration_completion "));
+    const auto terminal = watch->Read();
+    assert(terminal.type == '-' &&
+        terminal.value == "ERR INTERNAL reason=watch_feed_failed " + std::string(kMigrationRecoveryRequiredMessage));
+    Closed(*watch);
+}
+
+void DropUserDuringSlotAttach(bool tls) {
+    struct Pause final : CommandEngineTestHook {
+        void Run(Point point, std::string_view table) override {
+            if (point != Point::kBeforeSlotWatchUserRecheck || table != "t") return;
+            std::unique_lock lock(mutex);
+            reached = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
+        void Wait() {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, 10s, [&] { return reached; }));
+        }
+        void Release() {
+            { std::lock_guard lock(mutex); released = true; }
+            changed.notify_all();
+        }
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool reached = false, released = false;
+    } pause;
+    Harness harness(tls, true);
+    auto admin = harness.Connect(); Create(*admin, " OWNER reader");
+    const std::array<std::uint8_t, 16> salt{};
+    const auto verifier = scram::FormatVerifier(test::PrepareLoginVerifier("pw", salt, scram::kMinIterations));
+    admin->Ok("CREATE USER reader VERIFIER '" + verifier + "'");
+    admin->Ok("GRANT READ ON t TO reader");
+    Client reader(harness.port, tls); reader.Login("reader", "pw");
+    harness.engine().SetHookForTests(&pause);
+    Cleanup cleanup([&] { pause.Release(); harness.engine().SetHookForTests(nullptr); });
+    reader.Send("WATCH t SLOT 'consumer'\r\nPING\r\n");
+    pause.Wait();
+    admin->Ok("DROP USER reader");
+    pause.Release();
+    const auto reply = reader.Read();
+    assert(reply.type == '-' && reply.value == "ERR AUTH_REQUIRED reason=user_dropped the user of this connection was dropped; log in again");
+    Closed(reader);
+}
+
 void FencedCancelledAck(bool tls) {
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
     auto writer = harness.Connect(); Create(*writer);
@@ -4805,7 +4866,9 @@ int main(int argc, char** argv) {
             std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " feed share groups passed\n";
             continue;
         }
-        run("migration-fence-watch", FencedWatch); run("migration-fence-cancelled-ACK", FencedCancelledAck);
+        run("migration-fence-watch", FencedWatch);
+        run("migration-fence-cancelled-ACK", FencedCancelledAck);
+        run("migration-fence-ordinary-watch", MigrationRecoveryEndsOrdinaryWatch);
         if (fence_only) {
             std::cout << (tls ? "TLS" : "plain") << ": " << passed << "/" << executed << " migration fence groups passed\n";
             continue;
@@ -4819,6 +4882,7 @@ int main(int argc, char** argv) {
         run("reconnect-revoke", ReconnectAfterRevoke); run("reconnect-ACK-timeout", ReconnectAfterAckTimeout); run("reconnect-write-deadline", ReconnectAfterWriteDeadline);
         run("durable-gate", DurableGate); run("lost-and-drop", LostAndDrop); run("replacement", ReplacementClaim);
         run("terminal-ACK", TerminalErrorBeforeAck);
+        run("drop-user-during-slot-attach", DropUserDuringSlotAttach);
         run("chunk-forms", ChunkForms);
         run("persistent-filters", PersistentFilterDelivery);
         run("several-area-slot", SeveralAreaSlot);
