@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -55,12 +56,14 @@ std::unordered_map<std::string, std::string> ParseKv(const std::string& text) {
 
 bool IsProcessAlive(std::int64_t pid) {
 #ifdef _WIN32
+    if (pid <= 0 || pid > static_cast<std::int64_t>(std::numeric_limits<DWORD>::max())) return false;
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
     if (process == nullptr) {
-        return false;
+        return GetLastError() == ERROR_ACCESS_DENIED;
     }
-    DWORD exit_code = 0;
-    const bool alive = GetExitCodeProcess(process, &exit_code) != 0 && exit_code == STILL_ACTIVE;
+    // The process object is signaled only on exit. Waiting matches the
+    // SYNCHRONIZE access requested above and needs no process-query rights.
+    const bool alive = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
     CloseHandle(process);
     return alive;
 #else

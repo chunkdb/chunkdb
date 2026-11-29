@@ -1449,15 +1449,21 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     socklen_t length = sizeof(address);
     assert(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     const std::uint16_t port = ntohs(address.sin_port);
-    auto accept_peer = [&] {
+    auto accept_peer = [&](const char* role) {
         fd_set ready; FD_ZERO(&ready); FD_SET(listener.fd, &ready);
         timeval guard{3, 0};
 #ifdef _WIN32
         const auto status = select(0, &ready, nullptr, nullptr, &guard);
+        const auto error = status < 0 ? WSAGetLastError() : 0;
 #else
         const auto status = select(listener.fd + 1, &ready, nullptr, nullptr, &guard);
+        const auto error = status < 0 ? errno : 0;
 #endif
-        if (status != 1) throw std::runtime_error("TestScriptedWatch: waited for peer accept");
+        if (status != 1) {
+            throw std::runtime_error(std::string("waiting for ") + role +
+                " connection returned select status " + std::to_string(status) +
+                ", socket error " + std::to_string(error));
+        }
         const auto fd = accept(listener.fd, nullptr, nullptr);
         if (fd == kInvalidSocket) throw std::runtime_error("TestScriptedWatch: accept failed");
 #ifdef _WIN32
@@ -1549,12 +1555,12 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             throw std::runtime_error("TestScriptedWatch: watch reader did not record UNWATCH completion");
     };
     auto peer = std::async(std::launch::async, [&] {
-        { Owner metadata{accept_peer()}; read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
+        { Owner metadata{accept_peer("geometry")}; read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
           read(metadata.fd, "DESCRIBE default"); send_reply(metadata.fd,
             "%3\r\n$7\r\nversion\r\n:1\r\n$5\r\nchunk\r\n*2\r\n:1\r\n:1\r\n$7\r\ncolumns\r\n*1\r\n"
             "%3\r\n$2\r\nid\r\n:1\r\n$4\r\nname\r\n$4\r\nbits\r\n$4\r\ntype\r\n$7\r\nbits(8)\r\n"); }
         if (hold_ping_reply) {
-            Owner worker{accept_peer()};
+            Owner worker{accept_peer("timed PING worker")};
             read(worker.fd, "HELLO 3");
             send_reply(worker.fd, hello);
             read(worker.fd, "PING");
@@ -1565,15 +1571,15 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
         if (takeover) {
             const std::string epoch(32, 'a');
             const std::string initial = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
-            Owner admin{accept_peer()}; read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
+            Owner admin{accept_peer("takeover admin")}; read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
             const auto slot = read_created_slot(admin.fd);
             send_reply(admin.fd, "+OK\r\n");
-            Owner old{accept_peer()}; read(old.fd, "HELLO 3"); send_reply(old.fd, hello);
+            Owner old{accept_peer("old slot owner")}; read(old.fd, "HELLO 3"); send_reply(old.fd, hello);
             read(old.fd, "WATCH default SLOT '" + slot + "'"); send_reply(old.fd, initial);
             read(admin.fd, "SHOW SLOTS ON default"); send_reply(admin.fd,
                 "*1\r\n%3\r\n$4\r\nname\r\n$" + std::to_string(slot.size()) + "\r\n" + slot +
                 "\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$5\r\nacked\r\n:0\r\n");
-            Owner next{accept_peer()}; read(next.fd, "HELLO 3"); send_reply(next.fd, hello);
+            Owner next{accept_peer("new slot owner")}; read(next.fd, "HELLO 3"); send_reply(next.fd, hello);
             read(next.fd, "WATCH default SLOT '" + slot + "' TAKEOVER"); send_reply(next.fd, start);
             if (slow_phase == "old") slow_fragment(old.fd, epoch);
             else if (!terminal.empty()) send_reply(old.fd, terminal);
@@ -1587,13 +1593,13 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             return;
         }
         if (slot_case) {
-            Owner metadata{accept_peer()};
+            Owner metadata{accept_peer("slot metadata")};
             read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
             read(metadata.fd, "DESCRIBE default");
             send_reply(metadata.fd, "%1\r\n$5\r\nepoch\r\n$32\r\n" + slot_epoch + "\r\n");
         }
         const auto drop = [&](const std::string& first, const std::string& second) {
-            Owner admin{accept_peer()};
+            Owner admin{accept_peer("slot cleanup admin")};
             read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
             const auto drop_slot = [&](const std::string& slot) {
                 read(admin.fd, "DROP SLOT IF EXISTS '" + slot + "' ON default IF EPOCH '" + slot_epoch + "'");
@@ -1603,7 +1609,7 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             if (!second.empty()) drop_slot(second);
             expect_closed(admin.fd);
         };
-        Owner watch{accept_peer()}; read(watch.fd, "HELLO 3"); send_reply(watch.fd, hello);
+        Owner watch{accept_peer("first watcher")}; read(watch.fd, "HELLO 3"); send_reply(watch.fd, hello);
         std::string first_slot;
         if (slot_case) {
             first_slot = read_created_slot(watch.fd, true);
@@ -1618,7 +1624,7 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
         Owner second_watch;
         std::string second_slot;
         if (slot_case) {
-            second_watch.fd = accept_peer();
+            second_watch.fd = accept_peer("second watcher");
             read(second_watch.fd, "HELLO 3"); send_reply(second_watch.fd, hello);
             second_slot = read_created_slot(second_watch.fd, true);
             assert(second_slot != first_slot && second_slot != "bench_watch_1");
@@ -1641,7 +1647,7 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             send_reply(second_watch.fd, "+OK\r\n");
             read(second_watch.fd, "WATCH default SLOT '" + second_slot + "'"); send_reply(second_watch.fd, start);
         }
-        { Owner worker{accept_peer()}; read(worker.fd, "HELLO 3"); send_reply(worker.fd, hello);
+        { Owner worker{accept_peer("PING worker")}; read(worker.fd, "HELLO 3"); send_reply(worker.fd, hello);
           read(worker.fd, "PING"); send_reply(worker.fd, "+PONG\r\n"); }
         reply_unwatch(watch.fd, 0, "+OK\r\n");
         if (slot_case) {
@@ -1675,7 +1681,13 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
           result = report; if (takeover) assert(report.results.front().ownership_cycles == 1U && report.results.front().completed_requests == 2U);
           else assert(report.results.front().watch_bytes >= 5U); }
     catch (const std::runtime_error& error) { failed = true; failure = error.what(); }
-    peer.get();
+    try {
+        peer.get();
+    } catch (const std::runtime_error& error) {
+        const auto phase = slow_phase.empty() ? (takeover ? "takeover" : "watch") : slow_phase;
+        throw std::runtime_error("TestScriptedWatch (" + phase + ", expected error '" + expected_error +
+            "'): " + error.what() + ". Benchmark result: " + (failed ? failure : "success"));
+    }
     assert(failed == run_fails);
     assert(run_fails == !expected_error.empty());
     if (run_fails && failure.find(expected_error) == std::string::npos) {

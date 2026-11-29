@@ -1030,7 +1030,8 @@ class TableCatalog {
     std::jthread disk_sampler_;
     // The final pass runs after expiry has stopped and before stores close.
     std::unique_ptr<WalArchiver> archiver_;
-    std::once_flag table_stats_sampler_started_;
+    std::mutex table_stats_sampler_mutex_;
+    bool table_stats_sampler_started_ = false;
     std::jthread table_stats_sampler_;
 };
 

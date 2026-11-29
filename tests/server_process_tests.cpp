@@ -705,9 +705,17 @@ void TestAcceptRecoversFromDescriptorExhaustion(const std::string& binary) {
     }
     assert(exhausted.find("WAL stream and worker queue limits sized using RLIMIT_NOFILE") != std::string::npos);
     assert(exhausted.find(warning) != std::string::npos && exhausted.find(warning) == exhausted.rfind(warning));
-    // Recovery can include successful accepts between exhaustions, each
-    // starting a new episode that may log its own warning.
-    for (const auto fd : peers) close(fd);
+    // Signal EOF to all peers before waiting on any one of them. A local
+    // close alone leaves accepted and queued sockets competing with PING.
+    for (const auto fd : peers) assert(shutdown(fd, SHUT_WR) == 0);
+    for (const auto fd : peers) {
+        char byte;
+        ssize_t result;
+        do { result = recv(fd, &byte, 1U, 0); } while (result < 0 && errno == EINTR);
+        if (result != 0) std::fprintf(stderr, "%s", ReadFile(log).c_str());
+        assert(result == 0);
+        close(fd);
+    }
     assert(Command(server.port(), "PING") == "+PONG\r\n");
     const int status = server.Terminate();
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

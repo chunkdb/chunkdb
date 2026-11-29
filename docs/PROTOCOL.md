@@ -456,6 +456,7 @@ If the watch needs to resync while draining the old areas, the reply precedes th
 On a catalog, slot, or replication watch, WATCH AREA returns INVALID_ARGUMENT and leaves the stream open. A replication watch continues streaming the whole table.
 Lines sent after WATCH before its reply are read by the stream the same way.
 UNWATCH replies OK after the last push, then ordinary statements resume. An ordinary subscription is removed and its configured linger policy takes effect before OK.
+On a plain TCP connection, a client can end its write side after sending UNWATCH and keep reading the queued pushes and OK.
 ACK has no success reply and cannot exceed the last fully sent change, progress push or accepted start position.
 Schema and resync pushes never advance its bound.
 Slot progress cannot pass the durable frontier or changes not yet queued ahead of it.

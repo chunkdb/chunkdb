@@ -4471,14 +4471,14 @@ void TestPipelinedRequestsSplitAtEveryByte() {
     PipelineIoObserver observer;
     ServerHarness harness("pipeline-byte-splits", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
-
     const std::string batch = "PING\r\nSET BLOCK 0 0 IN default bits = $1\r\n$1\r\n\x01\r\nPING\r\nPING\r\n";
     for (std::size_t split = 1U; split < batch.size(); ++split) {
         RawClient client("127.0.0.1", harness.port);
         client.SetReadDeadline(std::chrono::seconds(10));
         client.SendLine("HELLO 3");
         const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+        if (split == 1U)
+            chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
         observer.SendChunk(client, id, batch.substr(0U, split));
         observer.WaitForOffset(split);
         observer.SendChunk(client, id, batch.substr(split));

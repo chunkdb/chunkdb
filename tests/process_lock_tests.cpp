@@ -391,6 +391,8 @@ void TestCleanShutdownReleasesWriterOwnership() {
         chunkdb::ChunkStore writer_again(BuildConfig(data_dir));
         const auto meta = WaitReadMeta(data_dir);
         assert(meta.at("session_id") != session_a);
+        // The previous session ended, but its process is still alive.
+        assert(CountStaleMeta(data_dir) == 0U);
     }
 
     std::filesystem::remove_all(data_dir);
