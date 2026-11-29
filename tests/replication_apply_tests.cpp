@@ -397,7 +397,7 @@ void TestApplyForms() {
     const auto manifest = ReadStoreManifest(root);
     assert(manifest && manifest->indexes.size() == 1U);
     const auto& definition = manifest->indexes.front();
-    SecondaryIndex layers(TableIndexDirectory(root, definition.id), store.geometry().layout(), 0U,
+    SecondaryIndex layers(TableIndexDirectory(root, manifest->store_id, definition.id), store.geometry().layout(), 0U,
         TableIndexIdentity(*manifest, definition), true);
     const IndexChunkSource source{
         .for_each = [&](const auto& visit) {

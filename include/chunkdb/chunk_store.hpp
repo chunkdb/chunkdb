@@ -2084,6 +2084,7 @@ class ChunkStore {
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
     [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord);
+    void DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept;
     void RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept;
     // Waits, releasing `lock`, while a background checkpoint owns the
     // chunk's files. Cleanup and background paths wait without a stop.

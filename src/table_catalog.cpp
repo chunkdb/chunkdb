@@ -1500,7 +1500,15 @@ void TableCatalog::OpenExistingTables() {
     if (!mismatches.empty()) throw std::runtime_error(OptionMismatchMessage(mismatches));
 
     for (const auto& table : tables) PublishDroppedPending(table);
-    for (auto& table : tables) tables_.emplace(table.name, OpenFoundTable(table));
+    for (auto& table : tables) {
+        try {
+            tables_.emplace(table.name, OpenFoundTable(table));
+        } catch (const IndexRecoveryError& error) {
+            fenced_.emplace(table.name, Fenced{nullptr, kFenceIndexLayers, table.manifest.store_id});
+            LogMessage(LogLevel::kError, LogComponent::kRecovery, "secondary index recovery failed; table fenced",
+                {{"table", table.name}, {"error", error.what()}});
+        }
+    }
 }
 
 TableCatalog::FoundTable TableCatalog::ReadTableToOpen(const std::string& name, const std::filesystem::path& dir) {

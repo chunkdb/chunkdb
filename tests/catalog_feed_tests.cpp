@@ -529,6 +529,32 @@ void TestUncertainIndexDropKeepsCatalogMarked() {
     assert(!std::filesystem::exists(dir));
 }
 
+void TestUncertainIndexRecoverySettlesWithoutWatchers() {
+    EngineFixture fixture;
+    auto ddl = fixture.Session();
+    assert(fixture.Run(*ddl, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
+    for (const std::string_view table : {"first_indexed", "second_indexed"}) {
+        assert(fixture.Run(*ddl, "CREATE TABLE " + std::string(table) + " (n u8)") == "+OK\r\n");
+        assert(fixture.Run(*ddl, "CREATE INDEX by_n ON " + std::string(table) + " (n)") == "+OK\r\n");
+        txn_test::ScopedEnv first("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv completion("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE", "1");
+        const auto reply = fixture.Run(*ddl, "DROP INDEX by_n ON " + std::string(table));
+        assert(reply.starts_with("-ERR OUTCOME_UNKNOWN ") && reply.find("stage=index_manifest") != std::string::npos);
+        assert(ReadCatalogRevision(fixture.dir.path())->in_progress);
+    }
+
+    assert(fixture.Run(*ddl, "RECOVER TABLE first_indexed") == "+OK\r\n");
+    assert(ReadCatalogRevision(fixture.dir.path())->in_progress);
+    assert(fixture.Run(*ddl, "RECOVER TABLE second_indexed") == "+OK\r\n");
+    const auto settled = *ReadCatalogRevision(fixture.dir.path());
+    assert(!settled.in_progress);
+    ddl.reset();
+    fixture.engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false}, fixture.catalog);
+    auto watcher = fixture.Watcher();
+    assert(CatalogPush(NextBytes(*watcher->catalog_watch)).revision == settled.revision);
+    assert(*ReadCatalogRevision(fixture.dir.path()) == settled);
+}
+
 void TestCancelAfterCatalogMark() {
     EngineFixture fixture;
     auto watcher = fixture.Watcher();
@@ -1086,6 +1112,7 @@ int main() {
     TestIndexChangesAreTableEvents();
     TestIndexEventsStayInDecisionOrder();
     TestUncertainIndexDropKeepsCatalogMarked();
+    TestUncertainIndexRecoverySettlesWithoutWatchers();
     TestCancelAfterCatalogMark();
     TestTableNeedingRecoveryKeepsWatch();
     TestConcurrentStatements();

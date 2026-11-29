@@ -66,9 +66,10 @@ class CatalogSubscription;
 // One per server process. Revisions come from its CatalogClock: each catalog
 // statement takes one when it ends, and a read of the whole catalog while a
 // statement runs takes one, so one revision names one catalog state; with
-// catalog_revision they keep their meaning across restarts. Without subscriptions the feed
-// keeps nothing and Refresh returns at once. Tables a read cannot read without
-// waiting keep their published records and are read again by the next Refresh.
+// catalog_revision they keep their meaning across restarts. Without subscriptions
+// the feed keeps no records or history, but still settles unresolved decisions.
+// Tables a read cannot read without waiting keep their published records and
+// are read again by the next Refresh.
 class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
   public:
     // Reads every user and the tables and slots of the scope.
@@ -134,6 +135,9 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     std::mutex refresh_mutex_;
     // Under refresh_mutex_: tables the last read could not read.
     std::set<std::string, std::less<>> retry_;
+    // Index decisions with an unresolved durability outcome. This hold
+    // survives the last unsubscribe and a failure rebuilding watch state.
+    std::set<std::string, std::less<>> unresolved_index_tables_;
     mutable std::mutex mutex_;
     std::set<CatalogSubscription*> subscriptions_;
     // The published records; valid while built_.

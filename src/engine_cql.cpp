@@ -592,9 +592,7 @@ struct FileUsage {
     const auto child = [&](Place parent, const fs::path& path) {
         const auto name = path.filename();
         if (parent == Place::kIndexRoot) {
-            std::uint64_t id = 0U;
-            if (ascii(name) && TryParseUint64(name.string(), &id) && id > 0U && id <= kMaxTableIndexes &&
-                name == std::to_string(id) && OwnsTableIndexDirectory(root, epoch, static_cast<std::uint32_t>(id)))
+            if (ascii(name) && OwnsTableIndexDirectory(path, epoch))
                 return Place::kOwnedIndex;
             return Place::kOther;
         }

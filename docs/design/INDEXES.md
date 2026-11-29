@@ -59,6 +59,7 @@ An indexed write uses the number of present blocks and each key's width to reser
 The writer flushes resident deltas when their estimated bytes plus a reservation reach 64 MiB per table. If one mutation's reservation reaches that limit on its own, it sorts keys in batches, merges temporary files two at a time and streams one unlisted run per index. Chunk rows and large block indexes also stream. After the WAL decision those runs form the newest layer in memory. By the next indexed mutation or a checkpoint, the writer lists the runs in their manifests and installs their coverage.
 The limit counts resident delta and staging storage. Existing coverage maps, checkpoint and merge workspace, and the chunk states being written are additional. Writer recovery and private fixed-width rebuilds apply the same estimate per index before encoding a chunk.
 Coverage records identify runs by stable generation. Ordinary flushes update coverage only for replaced chunks. A merge still scans existing coverage and effective entries and can hold the table's layer lock while it rewrites the whole index.
+Cache eviction on a request thread leaves replayable WAL for indexed victims. A bounded maintenance queue can reload and checkpoint the evicted chunk.
 
 ## Durability
 
@@ -77,6 +78,7 @@ FLUSH WAL does not flush indexes; the next open repairs what the runs miss.
 ## Recovery
 
 Opening the index component loads its manifest and run chunk tables, then compares them against the caller's recovered chunk source.
+A writer preserves a slot directory with an invalid owner and records a replacement location for its index id. If the replacement cannot be opened or rebuilt, the catalog fences that table.
 An uncovered populated chunk or one with a different revision has its entries recomputed into the delta.
 A previously populated chunk that is now empty or absent is marked as having no entries.
 The comparison walks the source once and reads only populated chunks that need recomputing.

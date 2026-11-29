@@ -88,6 +88,7 @@ The `block_selection` feature permits the BLOCKS selection in GET, AGGREGATE and
 The `replication_apply` feature permits follower tables and [APPLY](reference/FEED.md#apply).
 The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](reference/TABLES.md#secondary-indexes) for fixed-width block columns.
 An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
+RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
 Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).

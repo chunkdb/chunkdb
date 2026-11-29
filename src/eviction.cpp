@@ -268,6 +268,7 @@ bool ChunkStore::TryEvictCandidate(
         regular_chunk = it->second;
     }
 
+    bool defer_index_checkpoint = false;
     {
         std::unique_lock chunk_lock(regular_chunk->mutex);
         AwaitChunkFilesLocked(chunk_lock, *regular_chunk);
@@ -291,7 +292,17 @@ bool ChunkStore::TryEvictCandidate(
         // are still evicted, keeping their WAL for the next load.
         if (regular_chunk->deferred_wal_compaction && IsCheckpointDue(regular_chunk) &&
             !durability_poisoned_.load(std::memory_order_acquire)) {
-            CheckpointChunk(candidate.chunk_coord, regular_chunk);
+            if (!secondary_indexes_) {
+                CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr, &ChunkStore::SkipSecondaryIndexFlush);
+            } else if (!SecondaryIndexRecoveryRequired()) {
+                // A cache miss can evict a chunk from any table. Keep the
+                // replayable WAL when eviction runs on a request thread.
+                if (background) {
+                    CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr, &ChunkStore::FlushKnownSecondaryIndexes);
+                } else {
+                    defer_index_checkpoint = true;
+                }
+            }
         }
         if (had_pending_wal) {
             stats_eviction_forced_wal_flushes_with_data_.fetch_add(1, std::memory_order_relaxed);
@@ -302,7 +313,7 @@ bool ChunkStore::TryEvictCandidate(
     }
     PauseCacheForTests(CachePausePoint::kEvictionBeforeRemoval, candidate.chunk_coord);
 
-    std::lock_guard large_lock(large_chunk->mutex);
+    std::unique_lock large_lock(large_chunk->mutex);
     const auto it = large_chunk->chunks.find(candidate.chunk_coord);
     if (it == large_chunk->chunks.end() || it->second != regular_chunk) {
         throw std::logic_error(
@@ -340,6 +351,10 @@ bool ChunkStore::TryEvictCandidate(
     }
     if (maybe_empty_large_chunks != nullptr) {
         maybe_empty_large_chunks->push_back(candidate.large_coord);
+    }
+    if (defer_index_checkpoint) {
+        large_lock.unlock();
+        DeferEvictedIndexCheckpoint(candidate.chunk_coord);
     }
     return true;
 }

@@ -169,7 +169,7 @@ DROP INDEX [IF EXISTS] name ON table
 ```
 
 Both statements return `OK` and require ADMIN on the named table. They run on a read-write server with exclusive access to the data directory, outside transactions and migration units.
-Before the first CREATE INDEX, an administrator with ADMIN on `*` must run ENABLE FEATURE 'secondary_indexes'. The same activation is required before restoring an indexed table into a directory.
+Before the first CREATE INDEX, an administrator with ADMIN on `*` must run ENABLE FEATURE 'secondary_indexes'. Restoring an indexed table also requires this activation and a single-writer destination.
 Index names are lowercase identifiers of at most 63 bytes, unique within the table. A table can have up to 16 indexes, each on one fixed-width block column with a key at most 256 bytes.
 Drop an index before dropping, renaming or changing the type of its column.
 Followers can have local index definitions, and APPLY maintains their entries.
@@ -179,6 +179,7 @@ CREATE INDEX waits for the table's active work and holds the table while it buil
 CANCEL, KILL CONNECTION or a statement timeout before publication leaves the definition absent and removes the owned build files.
 If the server cannot confirm the manifest replacement is durable, it returns OUTCOME_UNKNOWN and fences the table. RECOVER TABLE or a restart settles the definition.
 If the definition is durable and reopening fails, the reply is INTERNAL with `reason=index_ddl_committed`. Run RECOVER TABLE to reopen with the committed definition.
+Writer startup preserves index directories with damaged ownership records and rebuilds their indexes in replacement directories. If index recovery fails, the affected table is fenced until RECOVER TABLE succeeds.
 IF NOT EXISTS succeeds when the index name exists, and IF EXISTS succeeds when the index name is absent. An unguarded conflict or missing name returns INVALID_ARGUMENT with `reason=index_exists` or `reason=index_not_found`.
 
 DESCRIBE adds an `indexes` array when the table has indexes.

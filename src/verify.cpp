@@ -442,13 +442,14 @@ void VerifySecondaryIndexes(const std::filesystem::path& root, const chunkdb::Ge
         return;
     }
     for (const auto& definition : manifest.indexes) {
-        const auto directory = chunkdb::TableIndexDirectory(root, definition.id);
-        const auto path = chunkdb::SecondaryIndex::ManifestPath(directory);
+        auto path = indexes / std::to_string(definition.id);
         ++counters->checked;
         try {
+            const auto directory = chunkdb::TableIndexDirectory(root, manifest.store_id, definition.id);
+            path = chunkdb::SecondaryIndex::ManifestPath(directory);
             if (Present(directory)) {
                 RequirePlain(directory, true);
-                if (!chunkdb::OwnsTableIndexDirectory(root, manifest.store_id, definition.id))
+                if (!chunkdb::OwnsTableIndexDirectory(directory, manifest.store_id, definition.id))
                     throw std::runtime_error("secondary index directory has no matching table owner");
             }
             if (!Present(path)) {

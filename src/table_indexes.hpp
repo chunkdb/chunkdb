@@ -5,6 +5,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 
 #include "chunk_store_internal.hpp"
 #include "chunkdb/statement_mutex.hpp"
@@ -16,10 +17,16 @@ namespace chunkdb {
 inline constexpr std::size_t kTableIndexStageBytes = 64U * 1024U * 1024U;
 
 struct StoreManifest;
+class IndexRecoveryError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
 [[nodiscard]] IndexIdentity TableIndexIdentity(const StoreManifest& manifest, const TableIndexDefinition& definition);
 [[nodiscard]] std::filesystem::path TableIndexDirectory(
-    const std::filesystem::path& root, std::uint32_t id);
-[[nodiscard]] bool OwnsTableIndexDirectory(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id);
+    const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id);
+[[nodiscard]] bool OwnsTableIndexDirectory(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id);
+[[nodiscard]] bool OwnsTableIndexDirectory(const std::filesystem::path& path, const StoreId& epoch);
 [[nodiscard]] bool TableIndexSlotAvailable(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id);
 void RemoveOwnedTableIndex(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id);
 // Invalidates the revision binding before an offline clock replacement.
