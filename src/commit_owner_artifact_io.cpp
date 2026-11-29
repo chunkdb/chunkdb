@@ -54,8 +54,10 @@ constexpr const char* kJournalTemporary = ".journal-stage-";
 constexpr const char* kJournals = "chunkdb.groups.journal";
 static_assert(std::string_view(kJournals) == kCommitJournalDirectoryName);
 
-[[noreturn]] void Damage(const char* reason) {
-    throw std::runtime_error(std::string("commit owner artifact: ") + reason);
+[[noreturn]] void Damage(std::string_view reason) {
+    std::string message("commit owner artifact: ");
+    message.append(reason);
+    throw std::runtime_error(message);
 }
 std::string Hex(std::span<const std::uint8_t> bytes) {
     constexpr char digits[] = "0123456789abcdef";
@@ -873,18 +875,23 @@ std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, 
     return boundary;
 }
 
-CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std::filesystem::path& label,
-    const CommitOwnerScope& scope, const CommitGroupMember& member) {
-    RequireNoPendingMetadataAt(table, label);
-    const auto manifest_bytes = ReadManifestAt(table, label, false);
-    if (!manifest_bytes) Damage("missing recovery proof table manifest");
-    const auto manifest = ParseStoreManifest(*manifest_bytes);
-    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
-    if (manifest.commit_owner != scope || manifest.store_id != member.table_epoch || manifest.geometry.dims != member.dims)
-        Damage("recovery proof table scope, epoch or dimensions differ");
-    if (manifest.schema.pending) Damage("pending table schema needs metadata recovery before proof admission");
-    const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+void CheckImageProof(const Native& image, const std::filesystem::path& path, const Geometry& geometry,
+    const CommitOwnerCoverageKey& key, FeatureFlags features, const CommitOwnerImageBase& expected, std::string_view purpose) {
+    if (!image) Damage("missing " + std::string(purpose));
+    const auto bytes = Extent(image);
+    if (bytes != expected.image.bytes) Damage(std::string(purpose) + " extent differs");
+    NativeFileInput buffer(image, bytes);
+    std::istream input(&buffer);
+    input.exceptions(std::ios_base::badbit);
+    const auto raw = ReadChunkImageStream(input, bytes, path, geometry, key.coord, key.table_epoch, features);
+    if (crypto::Sha256Of(raw) != expected.image.sha256) Damage(std::string(purpose) + " digest differs");
+    const auto checked = ParseChunkImage(raw, geometry, key.coord, key.table_epoch, features);
+    if (CommitOwnerIdentity{checked.revision, checked.commit_time_ms, checked.schema_version} != expected.identity)
+        Damage(std::string(purpose) + " producing identity differs");
+}
 
+CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const std::filesystem::path& label,
+    const StoreManifest& manifest, const Geometry& geometry, const CommitGroupMember& member) {
     const auto image_path = ChunkDataPath(label, geometry, member.coord);
     const auto large_path = image_path.parent_path();
     const auto large_name = large_path.filename().string();
@@ -899,18 +906,9 @@ CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std:
     Native image;
     if (large) image = OpenChild(large, image_name, false, false, false, true, image_path);
     if (base.kind == CommitRollbackBaseKind::kImage) {
-        if (!image) Damage("missing rollback image anchor");
-        const auto bytes = Extent(image);
-        if (bytes != base.image_bytes) Damage("rollback image anchor extent differs");
-        NativeFileInput buffer(image, bytes);
-        std::istream input(&buffer);
-        input.exceptions(std::ios_base::badbit);
-        const auto raw = ReadChunkImageStream(input, bytes, image_path, geometry, member.coord, member.table_epoch, manifest.features);
-        if (crypto::Sha256Of(raw) != base.image_sha256) Damage("rollback image anchor digest differs");
-        const auto checked = ParseChunkImage(raw, geometry, member.coord, member.table_epoch, manifest.features);
-        if (checked.revision != base.revision || checked.commit_time_ms != base.commit_time_ms ||
-            checked.schema_version != base.schema_version)
-            Damage("rollback image anchor producing identity differs");
+        CheckImageProof(image, image_path, geometry, {member.table_epoch, member.dims, member.coord}, manifest.features,
+            {{base.revision, base.commit_time_ms, base.schema_version},
+                {CommitOwnerNativeKind::kImage, base.image_bytes, base.image_sha256}}, "rollback image anchor");
     } else {
         if (image) Damage("empty rollback anchor conflicts with a canonical image");
         const auto boundary = ReadCommittedEmptyBoundary(table, label, large, large_path, geometry, member);
@@ -957,9 +955,43 @@ CommitGroupRecoveryNativeProofs CheckTableProofs(const Native& table, const std:
     if (large) RequireChildBinding(table, large, large_name, true, large_path);
     else if (OpenChild(table, large_name, true, false, false, true, large_path))
         Damage("large-chunk path appeared during empty rollback proof admission");
-    if (ReadManifestAt(table, label, false) != manifest_bytes) Damage("table manifest changed during proof admission");
-    RequireNoPendingMetadataAt(table, label);
     return proofs;
+}
+
+void CheckObservationSource(const Native& table, const std::filesystem::path& label, const StoreManifest& manifest,
+    const Geometry& geometry, const CommitOwnerObservation& capsule) {
+    const auto& member = capsule.member;
+    const auto& key = member.coverage;
+    const CommitOwnerIdentity expected{member.revision, member.commit_time_ms, member.schema_version};
+    if (const auto* source = std::get_if<CommitOwnerNativeRef>(&capsule.source)) {
+        const auto path = ChunkDataPath(label, geometry, key.coord);
+        const auto directory = path.parent_path();
+        const auto large_name = directory.filename().string();
+        const auto name = path.filename().string();
+        const auto large = OpenChild(table, large_name, true, false, false, true, directory);
+        if (!large) Damage("missing observation image");
+        const auto image = OpenChild(large, name, false, false, false, true, path);
+        CheckImageProof(image, path, geometry, key, manifest.features, {expected, *source}, "observation image");
+        RequireChildBinding(large, image, name, false, path);
+        RequireProofBytes(image, source->bytes, source->bytes, source->sha256);
+        RequireChildBinding(table, large, large_name, true, directory);
+        return;
+    }
+    const auto* source = std::get_if<CommitOwnerRetainedProof>(&capsule.source);
+    if (!source) Damage("observation WAL source needs group-aware replay");
+    // The capsule owns its historical copy. Decode it with the exact table's
+    // native geometry rather than borrowing a possibly superseded index.
+    const auto large = geometry.ChunkToLarge(key.coord);
+    const auto coord_bytes = 8U * geometry.dims();
+    (void)ParseChunkIndexHeader(std::span(source->log_header).first(28U + coord_bytes), geometry, key.table_epoch, large);
+    const auto record = ParseChunkIndexRecord(std::span(source->record).first(36U + coord_bytes), geometry, large);
+    if (record.kind != ChunkIndexKind::kDeleted || record.coord != key.coord ||
+        CommitOwnerIdentity{record.revision, record.commit_time_ms, record.schema_version} != expected)
+        Damage("observation retained record differs from the producing identity");
+    if (record.schema_version > geometry.layout().schema().version)
+        Damage("observation retained record schema is newer than the table");
+    (void)geometry.LayoutAt(record.schema_version);
+    if (geometry.has_chunk_column_history()) (void)geometry.ChunkColumnsLayoutAt(record.schema_version);
 }
 
 class ObservationTrees {
@@ -1151,6 +1183,55 @@ struct CommitOwnerArtifactIo::Impl {
     Impl(const std::filesystem::path& path, const CommitOwnerScope& expected, Native pin)
         : directory(path), scope(expected), root(std::move(pin)) {}
     explicit Impl(const std::filesystem::path& path) : directory(path), root(OpenRoot(path, false)) {}
+
+    template <typename Verify>
+    void WithRecoveryProofTable(std::string_view table, const CommitOwnerCoverageKey& key, const Verify& verify) const {
+        RequireNoPendingMetadataAt(root, directory);
+        const auto verify_table = [&](const Native& native_table, const std::filesystem::path& label) {
+            RequireNoPendingMetadataAt(native_table, label);
+            const auto bytes = ReadManifestAt(native_table, label, false);
+            if (!bytes) Damage("missing recovery proof table manifest");
+            const auto manifest = ParseStoreManifest(*bytes);
+            RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+            if (manifest.commit_owner != scope || manifest.store_id != key.table_epoch || manifest.geometry.dims != key.dims)
+                Damage("recovery proof table scope, epoch or dimensions differ");
+            if (manifest.schema.pending) Damage("pending table schema needs metadata recovery before proof admission");
+            const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+            verify(native_table, label, manifest, geometry);
+            if (ReadManifestAt(native_table, label, false) != bytes) Damage("table manifest changed during proof admission");
+            RequireNoPendingMetadataAt(native_table, label);
+        };
+        if (scope.role == CommitOwnerRole::kStandalone) {
+            if (!table.empty()) Damage("standalone recovery proof takes no managed table name");
+            verify_table(root, directory);
+            return;
+        }
+
+        if (!IsValidTableName(table)) Damage("invalid managed table name for recovery proof");
+        const auto catalog_bytes = ReadManifestAt(root, directory, true);
+        if (!catalog_bytes) Damage("missing catalog manifest during proof admission");
+        const auto catalog = ParseDataDirManifest(*catalog_bytes);
+        RequireOpenableFeatures(catalog.features, AccessMode::kReadWrite);
+        if (catalog.commit_owner != scope) Damage("catalog claims another commit owner scope");
+        const auto require_no_swap = [&] {
+            const auto name = std::string(kTableSwapPendingFileName);
+            if (OpenChild(root, name, false, false, false, true, directory / name))
+                Damage("pending swap needs metadata recovery before proof admission");
+        };
+        require_no_swap();
+
+        const auto label = directory / "tables";
+        const auto tables = OpenChild(root, "tables", true, false, false, false, label);
+        const auto name = std::string(table);
+        const auto native_table = OpenChild(tables, name, true, false, false, false, label / name);
+        verify_table(native_table, label / name);
+        RequireChildBinding(tables, native_table, name, true, label / name);
+        RequireChildBinding(root, tables, "tables", true, label);
+        require_no_swap();
+        RequireNoPendingMetadataAt(root, directory);
+        if (ReadManifestAt(root, directory, true) != catalog_bytes) Damage("catalog manifest changed during proof admission");
+    }
+
     Native ObjectDirectory() const {
         auto opened = OpenChild(root, kObjects, true, writable, false, false, directory / kObjects);
         auto marker = OpenChild(opened, kMarker, false, false, false, false, directory / kObjects / kMarker);
@@ -1587,7 +1668,6 @@ CommitGroupScratchIo CommitOwnerArtifactIo::NewRecoveryScratch() { return MakeRe
 
 CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     std::string_view table, const CommitGroupMember& member) const {
-    const auto& scope = impl_->scope;
     if (member.kind != CommitGroupMemberKind::kChanged ||
         (member.dims != 2U && member.dims != 3U) || (member.dims == 2U && member.coord.z != 0))
         Damage("native rollback proof requires a changed member with valid dimensions");
@@ -1596,37 +1676,19 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     if (member.certified_prefix.bytes > std::numeric_limits<std::uint64_t>::max() / 8U)
         Damage("certified pre-group WAL prefix exceeds SHA-256 message limit");
     ValidateCommitGroupMember(member);
-
-    RequireNoPendingMetadata();
-    if (scope.role == CommitOwnerRole::kStandalone) {
-        if (!table.empty()) Damage("standalone recovery proof takes no managed table name");
-        return CheckTableProofs(impl_->root, impl_->directory, scope, member);
-    }
-
-    if (!IsValidTableName(table)) Damage("invalid managed table name for recovery proof");
-    const auto catalog_bytes = ReadManifestBytes(true);
-    if (!catalog_bytes) Damage("missing catalog manifest during proof admission");
-    const auto catalog = ParseDataDirManifest(*catalog_bytes);
-    RequireOpenableFeatures(catalog.features, AccessMode::kReadWrite);
-    if (catalog.commit_owner != scope) Damage("catalog claims another commit owner scope");
-    const auto require_no_swap = [&] {
-        const auto name = std::string(kTableSwapPendingFileName);
-        if (OpenChild(impl_->root, name, false, false, false, true, impl_->directory / name))
-            Damage("pending swap needs metadata recovery before proof admission");
-    };
-    require_no_swap();
-
-    const auto label = impl_->directory / "tables";
-    const auto tables = OpenChild(impl_->root, "tables", true, false, false, false, label);
-    const auto name = std::string(table);
-    const auto native_table = OpenChild(tables, name, true, false, false, false, label / name);
-    const auto proofs = CheckTableProofs(native_table, label / name, scope, member);
-    RequireChildBinding(tables, native_table, name, true, label / name);
-    RequireChildBinding(impl_->root, tables, "tables", true, label);
-    require_no_swap();
-    RequireNoPendingMetadata();
-    if (ReadManifestBytes(true) != catalog_bytes) Damage("catalog manifest changed during proof admission");
+    CommitGroupRecoveryNativeProofs proofs;
+    impl_->WithRecoveryProofTable(table, {member.table_epoch, member.dims, member.coord},
+        [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
+            proofs = CheckRollbackProofs(native_table, label, manifest, geometry, member);
+        });
     return proofs;
+}
+
+void CommitOwnerArtifactIo::VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule) const {
+    impl_->WithRecoveryProofTable(table, capsule.member.coverage,
+        [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
+            CheckObservationSource(native_table, label, manifest, geometry, capsule);
+        });
 }
 
 std::optional<CommitOwnerSelectedObservation> CommitOwnerArtifactIo::ReadSelectedObservation(

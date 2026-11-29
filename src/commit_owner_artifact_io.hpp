@@ -139,6 +139,7 @@ class CommitOwnerArtifactIo {
         const CommitGroupLiveWalVisitor& visit_wal) const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
+    void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string_view>
 
@@ -11,6 +12,10 @@
 namespace chunkdb {
 
 class ProcessLock;
+
+#ifdef CHUNKDB_FAILPOINTS
+void SetRecoveryObservationJournalRecheckObserverForTests(std::function<void()> observer);
+#endif
 
 // A staged ACTIVE root object that names an empty journal generation; never canonical.
 struct CommitGroupActivation {
@@ -102,6 +107,11 @@ class CommitGroupCoordinator {
     // returns none. Native producing-state admission belongs to replay.
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
 
+    // Also admits the selected image or retained-empty source. A catalog
+    // caller supplies the managed table name for the capsule's epoch.
+    [[nodiscard]] std::optional<CommitOwnerObservation> VerifyRecoveryObservation(
+        std::string_view table, const CommitOwnerMemberKey& key) const;
+
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims
     // the feature; late initialization of an existing directory is forbidden.
@@ -117,6 +127,8 @@ class CommitGroupCoordinator {
     void ValidateActivation(const CommitGroupActivation& candidate) const;
 
   private:
+    [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(
+        const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
     [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,

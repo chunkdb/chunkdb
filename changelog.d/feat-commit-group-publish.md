@@ -6,3 +6,4 @@
 - Verify retained-empty and never-written commit-group rollback anchors against committed coordinate-index cuts. (#136)
 - Preserve embedded binary values and check disputed extents for intact later WAL frames and journal decisions. (#136)
 - Bind selected recovery observation capsules to checked owner trees and exact certified journal decisions. (#136)
+- Verify image and retained-empty observation sources and recheck the selected journal before returning recovery evidence. (#136)

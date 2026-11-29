@@ -11,6 +11,10 @@
 namespace chunkdb {
 namespace {
 
+#ifdef CHUNKDB_FAILPOINTS
+thread_local std::function<void()> observation_journal_recheck_observer;
+#endif
+
 [[noreturn]] void Fail(const std::string& reason) { throw std::runtime_error("commit group coordinator: " + reason); }
 
 CommitOwnerRoot Inactive(const CommitOwnerScope& scope) {
@@ -25,6 +29,12 @@ CommitOwnerPage EmptyPage(const CommitOwnerScope& scope, CommitOwnerTreeKind tre
 }
 
 }  // namespace
+
+#ifdef CHUNKDB_FAILPOINTS
+void SetRecoveryObservationJournalRecheckObserverForTests(std::function<void()> observer) {
+    observation_journal_recheck_observer = std::move(observer);
+}
+#endif
 
 CommitGroupCoordinator::CommitGroupCoordinator(const std::filesystem::path& directory, const CommitOwnerScope& scope)
     : scope_(scope), writable_(false), io_(directory, scope) {}
@@ -146,6 +156,16 @@ CommitGroupRecoveryNativeProofs CommitGroupCoordinator::VerifyRecoveryNativeProo
 }
 
 std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObservation(const CommitOwnerMemberKey& key) const {
+    return FindRecoveryObservation(key, std::nullopt);
+}
+
+std::optional<CommitOwnerObservation> CommitGroupCoordinator::VerifyRecoveryObservation(
+    std::string_view table, const CommitOwnerMemberKey& key) const {
+    return FindRecoveryObservation(key, table);
+}
+
+std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObservation(
+    const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const {
     if (!writable_) Fail("recovery observation requires the exclusive writer");
     const auto owner = ReadOwner();
     if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("recovery observation requires an ACTIVE owner");
@@ -156,7 +176,7 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
             Fail("observation requires a decision in the selected journal generation");
         bool found = false;
         crypto::Sha256Digest binding{};
-        (void)AdmitJournalSelection(owner->value, [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
+        const auto journal = AdmitJournalSelection(owner->value, [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
             if (record.offset != source->offset) return;
             const auto* decision = std::get_if<CommitGroupDecision>(&value);
             if (!certified || !decision || record.bytes != source->bytes || record.sha256 != source->sha256)
@@ -173,6 +193,12 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
             found = true;
         }, &binding);
         if (!found) Fail("observation source is absent from the certified journal");
+        if (proof_table && selected->capsule) io_.VerifyObservationSource(*proof_table, *selected->capsule);
+#ifdef CHUNKDB_FAILPOINTS
+        if (observation_journal_recheck_observer) observation_journal_recheck_observer();
+#endif
+        if (io_.OpenJournalReadOnly(journal.journal.value.context).ReadBinding() != binding)
+            Fail("selected journal changed during recovery observation");
     }
     const auto current = ReadOwner();
     if (!current || current->reference != owner->reference) Fail("canonical owner changed during recovery observation");

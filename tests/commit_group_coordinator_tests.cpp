@@ -849,7 +849,8 @@ struct RecoveryObservationFixture {
     std::array<CommitOwnerObjectRef, 2U> member_refs{};
     std::array<CommitOwnerObjectRef, 2U> capsule_refs{};
 
-    RecoveryObservationFixture(const Path& root, const CommitOwnerRoot& initial, CommitOwnerArtifactIo& io)
+    RecoveryObservationFixture(const Path& root, const CommitOwnerRoot& initial, CommitOwnerArtifactIo& io,
+        std::optional<CommitOwnerNativeRef> first_image = {})
         : root_path(root), empty(initial), selected(empty) {
         selected.generation = empty.generation + 1U;
         CommitGroupDecision decision;
@@ -890,6 +891,7 @@ struct RecoveryObservationFixture {
             members[i] = {kScope, selected.generation, kRecoveryGroup, group.decision_sha256, i, members.size(),
                 {kRecoveryEpoch, 2U, kRecoveryCoords[i]}, CommitGroupMemberKind::kObserved, 12U, 34U, 1U};
             capsules[i] = {kScope, selected.generation, members[i], CommitOwnerNativeRef{CommitOwnerNativeKind::kImage, 1024U, {9U}}};
+            if (i == 0U && first_image) capsules[i].source = *first_image;
             member_refs[i] = SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(members[i]));
             capsule_refs[i] = SaveObject(CommitOwnerObjectKind::kObservation, SerializeCommitOwnerObservation(capsules[i]));
         }
@@ -1042,6 +1044,140 @@ void RecoverySelectedObservations() {
     Save(path, capsule_bytes);
     assert(find() == files.capsules[0]);
     f.Sentinel();
+}
+
+void RecoveryObservationNativeSources() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    const auto table_path = f.root / "tables" / "alpha";
+    const auto table = RecoveryTable();
+    const Geometry geometry(table.geometry, table.schema);
+    const auto& member = files.members[0];
+    const auto coord = member.coverage.coord;
+    const auto key = CommitOwnerMemberKey{kRecoveryGroup, 0U};
+    const auto image_path = ChunkDataPath(table_path, geometry, coord);
+    const auto find = [&] { return owner.VerifyRecoveryObservation("alpha", key); };
+    const auto select_source = [&](const CommitOwnerObservationSource& source) {
+        auto capsule = files.capsules[0];
+        capsule.source = source;
+        auto refs = files.capsule_refs;
+        refs[0] = files.SaveObject(CommitOwnerObjectKind::kObservation, SerializeCommitOwnerObservation(capsule));
+        auto group = files.group;
+        group.observations = files.Set(io, CommitOwnerTreeKind::kObservations, refs);
+        auto root = files.selected;
+        root.group_tree = files.GroupPage(io, group);
+        Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+        return capsule;
+    };
+    const auto serialize_image = [&](std::uint64_t revision) {
+        return SerializeChunkImage(geometry, coord, Bytes(geometry.ChunkPayloadBytes(), 7U), FullPresenceBitmap(geometry),
+            CheckpointCompression::kNone, revision, member.commit_time_ms, kRecoveryEpoch);
+    };
+    const auto image_ref = [](const Bytes& image) {
+        return CommitOwnerNativeRef{CommitOwnerNativeKind::kImage, image.size(), crypto::Sha256Of(image)};
+    };
+    const auto image = serialize_image(member.revision);
+    const auto observed_image = select_source(image_ref(image));
+    RejectWith("missing observation image", [&] { (void)find(); });
+    std::filesystem::create_directories(image_path.parent_path());
+    Save(image_path, image);
+    assert(find() == observed_image);
+
+    auto other = table;
+    other.store_id[0] ^= 1U;
+    const auto other_path = table_path.parent_path() / "beta";
+    std::filesystem::create_directory(other_path);
+    Save(StoreManifestPath(other_path), SerializeStoreManifest(other));
+    RejectWith("scope, epoch or dimensions differ", [&] { (void)owner.VerifyRecoveryObservation("beta", key); });
+
+    const auto newer = serialize_image(member.revision + 1U);
+    assert(newer.size() == image.size());
+    Save(image_path, newer);
+    RejectWith("observation image digest differs", [&] { (void)find(); });
+    (void)select_source(image_ref(newer));
+    RejectWith("observation image producing identity differs", [&] { (void)find(); });
+    auto damaged = image;
+    damaged.back() ^= 1U;
+    Save(image_path, damaged);
+    (void)select_source(image_ref(damaged));
+    RejectWith("checksum mismatch", [&] { (void)find(); });
+    assert(LoadFile(image_path) == damaged);
+    std::filesystem::remove(image_path);
+
+    const auto large = geometry.ChunkToLarge(coord);
+    const auto copied_record = SerializeChunkIndexRecord({.kind = ChunkIndexKind::kDeleted, .coord = coord,
+        .revision = member.revision, .commit_time_ms = member.commit_time_ms, .schema_version = member.schema_version},
+        geometry, large);
+    const auto retain = [&](const LargeChunkCoord& shard) {
+        const auto header = SerializeChunkIndexHeader({kRecoveryEpoch, geometry.dims(), shard});
+        const std::array entries{IndexInventoryEntry{.coord = shard, .committed_bytes = header.size() + copied_record.size()}};
+        const auto inventory = RecoveryIndexInventory({.table_id = kRecoveryEpoch, .dims = geometry.dims()}, entries);
+        CommitOwnerRetainedProof proof;
+        proof.inventory_bytes = inventory.size();
+        proof.inventory_sha256 = crypto::Sha256Of(inventory);
+        proof.record_offset = header.size();
+        std::copy_n(inventory.begin(), 60U, proof.inventory_header.begin());
+        std::copy_n(inventory.begin() + 60, 48U + 8U * geometry.dims(), proof.inventory_entry.begin());
+        std::copy(header.begin(), header.end(), proof.log_header.begin());
+        std::copy(copied_record.begin(), copied_record.end(), proof.record.begin());
+        return std::pair{proof, inventory};
+    };
+    const auto [proof, original_inventory] = retain(large);
+    const auto inventory_path = table_path / "chunkdb.index";
+    const auto log_path = image_path.parent_path() / "chunkdb.index";
+    Save(inventory_path, original_inventory);
+    Save(log_path, std::span(proof.log_header).first(static_cast<std::size_t>(proof.record_offset)));
+    Append(log_path, copied_record);
+    const auto observed_empty = select_source(proof);
+    assert(find() == observed_empty);
+
+    // Replace the live cut and remove its retired shard. The copy survives.
+    const auto replacement = RecoveryIndexInventory({.table_id = kRecoveryEpoch, .dims = geometry.dims(), .generation = 2U});
+    Save(inventory_path, replacement);
+    std::filesystem::remove(log_path);
+    assert(find() == observed_empty);
+    assert(LoadFile(inventory_path) == replacement && !std::filesystem::exists(image_path) && !std::filesystem::exists(log_path));
+    auto wrong_shard = large;
+    ++wrong_shard.x;
+    (void)select_source(retain(wrong_shard).first);
+    RejectWith("index belongs to another large chunk", [&] { (void)find(); });
+
+    const auto observed_wal = select_source(CommitOwnerObservationWal{CommitOwnerNeverWrittenBase{},
+        {CommitOwnerNativeKind::kWalPrefix, ChunkWalHeaderBytes(geometry.dims()), {9U}}});
+    assert(owner.FindRecoveryObservation(key) == observed_wal);
+    RejectWith("observation WAL source needs group-aware replay", [&] { (void)find(); });
+    f.Sentinel();
+}
+
+void RecoveryObservationJournalReplacement() {
+#ifndef _WIN32
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    const auto owner_bytes = SerializeCommitOwnerRoot(files.selected);
+    Save(f.root / kRoot, owner_bytes);
+    const auto& context = files.selected.reference_context;
+    const auto journal = Leaf(f.root, context);
+    const auto original = LoadFile(journal);
+    const auto replacement = f.root / "replacement-journal";
+    const auto displaced = f.root / "displaced-journal";
+    Save(replacement, SerializeCommitJournalHeader(context));
+    struct ResetObserver {
+        ~ResetObserver() { SetRecoveryObservationJournalRecheckObserverForTests({}); }
+    } reset;
+    SetRecoveryObservationJournalRecheckObserverForTests([&] {
+        std::filesystem::rename(journal, displaced);
+        std::filesystem::rename(replacement, journal);
+    });
+    RejectWith("selected journal changed during recovery observation", [&] {
+        (void)owner.FindRecoveryObservation({kRecoveryGroup, 0U});
+    });
+    assert(LoadFile(displaced) == original && LoadFile(journal).size() == kCommitJournalHeaderBytes);
+    assert(LoadFile(f.root / kRoot) == Bytes(owner_bytes.begin(), owner_bytes.end()));
+#endif
 }
 
 void RecoveryMembership() {
@@ -1486,7 +1622,16 @@ void EmptyAnchorCrashBoundaries(const Path& executable) {
     };
     const auto empty = PrepareRecoveryFixture(root, owner);
     select(empty);
-    const RecoveryObservationFixture files(root, empty, io);
+    const auto table = RecoveryTable();
+    const Geometry geometry(table.geometry, table.schema);
+    const auto coord = kRecoveryCoords[0];
+    const auto path = ChunkDataPath(root / "tables" / "alpha", geometry, coord);
+    const auto image = SerializeChunkImage(geometry, coord, Bytes(geometry.ChunkPayloadBytes(), 7U), FullPresenceBitmap(geometry),
+        CheckpointCompression::kNone, 12U, 34U, kRecoveryEpoch);
+    EnsureDirectoryPathExists(path.parent_path(), true);
+    AtomicWrite(path, image, true, true);
+    const CommitOwnerNativeRef proof{CommitOwnerNativeKind::kImage, image.size(), crypto::Sha256Of(image)};
+    const RecoveryObservationFixture files(root, empty, io, proof);
     if (publish) select(files.selected);
     ExitAbruptly(86);
 }
@@ -1504,10 +1649,15 @@ void ObservationCrashBoundaries(const Path& executable) {
         const auto journal_path = Leaf(root, selected->value.reference_context);
         const auto journal = LoadFile(journal_path);
         assert(journal.size() > kCommitJournalHeaderBytes);
-        const auto capsule = owner.FindRecoveryObservation({kRecoveryGroup, 0U});
+        const auto table = RecoveryTable();
+        const Geometry geometry(table.geometry, table.schema);
+        const auto image_path = ChunkDataPath(root / "tables" / "alpha", geometry, kRecoveryCoords[0]);
+        const auto image = LoadFile(image_path);
+        const auto capsule = owner.VerifyRecoveryObservation("alpha", {kRecoveryGroup, 0U});
         assert(capsule.has_value() == publish);
         if (capsule) assert(capsule->member.coverage.coord == kRecoveryCoords[0] && capsule->member.revision == 12U);
         assert(LoadFile(root / kRoot) == canonical && LoadFile(journal_path) == journal);
+        assert(LoadFile(image_path) == image);
     }
 }
 }  // namespace
@@ -1530,6 +1680,8 @@ int main(int argc, char** argv) {
         Case{"recovery-membership", RecoveryMembership}, Case{"recovery-native-proofs", RecoveryNativeProofs},
         Case{"recovery-empty-anchors", RecoveryEmptyAnchors},
         Case{"recovery-selected-observations", RecoverySelectedObservations},
+        Case{"recovery-observation-native-sources", RecoveryObservationNativeSources},
+        Case{"recovery-observation-journal-replacement", RecoveryObservationJournalReplacement},
         Case{"standalone-recovery-native-proofs", StandaloneRecoveryNativeProofs}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
