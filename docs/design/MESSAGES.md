@@ -1,7 +1,7 @@
 # Application messages
 
 A write or transaction can publish an application message that the change feed delivers in the same commit as its data ([#156](https://github.com/chunkdb/chunkdb/issues/156)).
-The supported forms are in [Blocks](../reference/BLOCKS.md#publish), [Protocol](../PROTOCOL.md#messages) and [Storage format](../STORAGE_FORMAT.md#frames-and-records).
+The supported forms are in [Blocks](../reference/blocks/publish.md#publish), [Protocol](../protocol/messages.md#messages) and [Storage format](../storage-format/wal-tlvs.md).
 
 ## Statement
 
@@ -48,7 +48,7 @@ CHANNEL on WATCH or CREATE SLOT selects commits that publish on any of up to 64 
 AREA drops a change that keeps no data in its areas, with its message. The message belongs to the whole commit, so a transaction can keep its message when only a different chunk survives the AREA filter.
 COLUMNS, NO BEFORE and CHUNKS shape the data of qualifying commits. A watch without AREA can receive a matching message even when its change has no blocks.
 On a partitioned slot, each watch that keeps data from a commit receives its message. Without AREA, the watch holding the chunk of the WAL frame that carries the message can also receive it when it keeps no data. Live delivery and archive replay use the same rule.
-Channel sets are ordered and deduplicated before use as projection keys or slot filters. A slot persists its set in the [slot records](../STORAGE_FORMAT.md#feed-slots-and-archives) and applies it during live delivery and replay.
+Channel sets are ordered and deduplicated before use as projection keys or slot filters. A slot persists its set in the [slot records](../storage-format/feed-slots.md#feed-slots-and-archives) and applies it during live delivery and replay.
 The archive reader walks a revision's frames in coordinate order. It reads the first frame's channel before collecting output for a filtered slot, and still validates and applies skipped frames to its replay state.
 HELLO lists `messages` for publishing and `watch_channel` for filtering.
 

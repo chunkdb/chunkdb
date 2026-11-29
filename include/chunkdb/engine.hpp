@@ -286,7 +286,7 @@ struct SessionControlCallbacks {
     std::function<bool(const SessionControlAccess&, std::uint64_t)> kill;
 };
 
-// What a login can bind to on a connection (docs/PROTOCOL.md): the server
+// What a login can bind to on a connection (docs/protocol/transport-and-greeting.md): the server
 // fills it after the TLS handshake, and it stays empty without TLS.
 struct ChannelBindings {
     // The connection reaches this server over TLS.

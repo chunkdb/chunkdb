@@ -1,6 +1,6 @@
 # Operate a follower table
 
-Chunkdb replicates individual tables asynchronously. A relay reads `WATCH REPLICATION` on the primary and sends pushes to `APPLY` on a separate server. The follower serves reads and can be promoted manually. Primary write acknowledgements use the primary's local durability mode. See the [durability contract](DURABILITY_CONTRACT.md#replication-and-loss-of-a-primary).
+Chunkdb replicates individual tables asynchronously. A relay reads `WATCH REPLICATION` on the primary and sends pushes to `APPLY` on a separate server. The follower serves reads and can be promoted manually. Primary write acknowledgements use the primary's local durability mode. See the [durability contract](durability/primary-loss.md#replication-and-loss-of-a-primary).
 
 ## Set up a follower
 
@@ -73,7 +73,7 @@ For human inspection, use an ordinary watch on the primary. The CLI renders chan
 chunk-cli --uri "$PRIMARY_URI" watch world
 ```
 
-The relay must stop on `resync`, a schema or maintenance push it cannot apply, or an APPLY error. Forwarding later data or progress after a gap can advance the follower's position past missing changes. After `OUTCOME_UNKNOWN`, recover the table or restart the follower, then retry the same push. See [WATCH REPLICATION and APPLY](reference/FEED.md#watch-replication).
+The relay must stop on `resync`, a schema or maintenance push it cannot apply, or an APPLY error. Forwarding later data or progress after a gap can advance the follower's position past missing changes. After `OUTCOME_UNKNOWN`, recover the table or restart the follower, then retry the same push. See [WATCH REPLICATION](reference/feed/watch-replication.md#watch-replication) and [APPLY](reference/feed/apply.md#apply).
 
 ## Monitor lag
 

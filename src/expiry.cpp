@@ -12,7 +12,7 @@
 #include "statement_control.hpp"
 #include "table_indexes.hpp"
 
-// Expiry by a table's expire_column (docs/reference/TABLES.md#expiry). The
+// Expiry by a table's expire_column (docs/reference/tables/expiry.md). The
 // catalog runs the passes on the shared maintenance pool; each deletion is
 // an ordinary commit, so the WAL, the feed and the slots see it.
 namespace chunkdb {

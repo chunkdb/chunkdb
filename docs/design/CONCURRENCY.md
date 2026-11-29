@@ -24,7 +24,7 @@ RECOVER TABLE enters the backup metadata gate like named migrations, then takes 
 
 Mapped snapshot generations bracket persisted transitions; read-only processes never repair state and accept only unchanged writer sessions and even counters.
 Required sync errors propagate or fence the store; Windows capability failures do not silently weaken the durability contract.
-See [storage](../STORAGE_FORMAT.md) for rollback and commit records.
+See [storage](../storage-format/transaction-intents.md) for rollback and commit records.
 
 ## Producer order and feed
 

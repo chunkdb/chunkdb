@@ -14,7 +14,7 @@
 namespace chunkdb {
 
 // The partition of chunk `coord` in a slot of `count` partitions: SplitMix64
-// of its coordinates, fixed in the storage format (STORAGE_FORMAT.md).
+// of its coordinates, fixed in the storage format (docs/storage-format/feed-slots.md).
 [[nodiscard]] std::uint32_t FeedSlotPartitionOf(const ChunkCoord& coord, std::uint32_t count) noexcept;
 
 // 1 for a slot without partitions.

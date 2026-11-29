@@ -18,7 +18,7 @@
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/chunk_store.hpp"
 
-// WATCH CATALOG (docs/reference/FEED.md#watch-catalog): the tables, users and
+// WATCH CATALOG (docs/reference/feed/watch-catalog.md): the tables, users and
 // slots of the server as records, and every change to them as a catalog push.
 namespace chunkdb {
 

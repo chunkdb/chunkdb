@@ -59,9 +59,9 @@ An explicit TAG on a standalone write or BEGIN overrides `default_tag`, includin
 | `max_expression_nodes` | 256, the ceiling from E1 for the expressions of SET BLOCK and DELETE BLOCK and the WHERE of AGGREGATE and SCAN CHUNKS. |
 | `max_message_bytes` | 16384 bytes per published message. |
 
-HELLO advertises the names listed in the [protocol reference](../PROTOCOL.md#transport-and-greeting). The expression grammar and CHUNKS coalescing are implemented and have no `expressions` or `feed_coalescing` capability names.
+HELLO advertises the names listed in the [protocol reference](../protocol/hello-features.md). The expression grammar and CHUNKS coalescing are implemented and have no `expressions` or `feed_coalescing` capability names.
 The connection model reports the effective statement timeout in `options`. A supplied default tag appears in `options` if `write_tags` is enabled in the directory at HELLO. Before activation it appears in `not_applied` with `reason=feature_disabled`.
-The current write path stores tags in [WAL frame metadata](../STORAGE_FORMAT.md#frames-and-records).
+The current write path stores tags in [WAL frame metadata](../storage-format/wal-frames.md#frames-and-records).
 
 ## Grammar-independent framing (A3)
 
@@ -170,7 +170,7 @@ Chunk-change entries are `[cx,cy,before,after]` or `[cx,cy,cz,before,after]`; be
 Chunk push entries are `[cx,cy,version,form_or_null]` or `[cx,cy,cz,version,form_or_null]`; null form denotes deletion.
 Block axes retain the existing integer-or-`[chunk,local]` representation when an absolute position exceeds int64; chunk axes are signed int64.
 Catalog events are extensible maps with `kind`, `action`, `name`, `table`, and `data`; irrelevant keys are null and unknown keys are ignored.
-WATCH CATALOG emits this envelope; [the feed reference](../reference/FEED.md#watch-catalog) defines each event's data map and authorization.
+WATCH CATALOG emits this envelope; [the feed reference](../reference/feed/watch-catalog.md#watch-catalog) defines each event's data map and authorization.
 `txn` is a nullable unsigned u64 directory counter, encoded as an integer or big number under the boundary rule above.
 It has the same type in change, chunks, catalog, repeated-ID and SHOW COMMIT replies.
 Change and chunks pushes send the commit's bulk-byte tag or null in `tag`. Current pushes use null in `txn`.
@@ -217,9 +217,9 @@ SHOW SLOTS retains `table`, `name`, `epoch`, `acked`, `retained_bytes` and `lost
 Area arrays contain `2*d` values: `[x0,y0,x1,y1]` in 2D and `[x0,y0,z0,x1,y1,z1]` in 3D, and clients do not hard-code four entries.
 A rename changes only the display name; a dropped ID retains its position with a null display name.
 Persisted IDs determine WATCH and IF NOT EXISTS identity, rather than names that can change.
-Checked slot records use format 4, with table dimensionality and header flags for the filter format, counted areas and partitions. The partition format is owned by incompatibility bit `0x100`. See [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
+Checked slot records use format 4, with table dimensionality and header flags for the filter format, counted areas and partitions. The partition format is owned by incompatibility bit `0x100`. See [Storage format](../storage-format/feed-slots.md#feed-slots-and-archives).
 Their flags store loss, AREA, COLUMNS, NO BEFORE, CHUNKS, schema-filter loss and an owner; projection IDs retain declared order.
-Header flag `0x8` adds the channel list to each slot, as specified in [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
+Header flag `0x8` adds the channel list to each slot, as specified in [Storage format](../storage-format/feed-slots.md#feed-slots-and-archives).
 The filter-format flag never clears after filtering metadata was recorded.
 The owner needs no feature bit; earlier development formats 1 to 3 are refused.
 Schema replacement and startup compare every live projection ID before serving, persisting schema-filter loss for a missing ID.

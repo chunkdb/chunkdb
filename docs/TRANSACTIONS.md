@@ -56,7 +56,7 @@ A conflict leaves your writes unapplied. A conflicting COMMIT closes the transac
 
 Retry from BEGIN, reread the inputs, and recompute the writes. Bound automatic retries. Refresh the schema after `table_changed`, shorten the operation after `duration`, and close snapshots promptly to reduce `history_limit` conflicts. If COMMIT reports an unknown outcome, resolve it through recovery before repeating the operation. See [Durability](DURABILITY_CONTRACT.md).
 
-IF VERSION, IF ABSENT, and NOW() in writes are unavailable in transactions. A block's IF condition can use the pending view. A failed condition leaves the transaction open and can retain a read dependency. Check each reply before committing. See [Transaction statements](reference/TRANSACTION_STATEMENTS.md).
+IF VERSION, IF ABSENT, and NOW() in writes are unavailable in transactions. A block's IF condition can use the pending view. A failed condition leaves the transaction open and can retain a read dependency. Check each reply before committing. See [Transaction statements](reference/transactions/transaction-statements.md).
 
 ## Limits
 

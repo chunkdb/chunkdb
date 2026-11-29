@@ -23,4 +23,4 @@ Conditional writes persist CKRB before appending and commit with CKRC.
 Transactions persist all changed chunks' boundaries in a CKTI version 2 record. Its state byte is 0 for rollback and 1 for committed. CKTC identifies the commit-group transaction counter.
 Recovery rolls back only uncommitted boundaries and retains committed WAL frames.
 The snapshot-generation bracket prevents a read-only process from combining observations across a transition.
-See [durability](../DURABILITY_CONTRACT.md) for errors whose outcome is unknown.
+See [durability](../durability/failures.md) for errors whose outcome is unknown.

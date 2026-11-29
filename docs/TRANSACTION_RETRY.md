@@ -75,4 +75,4 @@ gold = 105
 - `snapshot_busy`: retry from BEGIN to capture the table at a new cut.
 
 Bound retries in your application and report persistent conflicts to its caller.
-See [Transaction statements](reference/TRANSACTION_STATEMENTS.md#errors) for the complete error behavior.
+See [Transaction statements](reference/transactions/errors.md#errors) for the complete error behavior.

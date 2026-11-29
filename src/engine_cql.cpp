@@ -1031,7 +1031,7 @@ struct BlockWritePlan {
 }
 
 // The reply of a single write with RETURNING before its rows:
-// {applied, version, rows} (docs/PROTOCOL.md).
+// {applied, version, rows} (docs/protocol/returning.md).
 [[nodiscard]] std::string ReturningPrefix(bool applied, bool has_version, std::uint64_t version) {
     std::string prefix;
     Protocol::AppendMapHeader(prefix, 3U);

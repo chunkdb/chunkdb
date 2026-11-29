@@ -885,7 +885,7 @@ void TestStaleLoginAfterBindingRequirementChange() {
     }
 }
 
-// Logins bound to their TLS connection (docs/PROTOCOL.md): both binding
+// Logins bound to their TLS connection (docs/protocol/transport-and-greeting.md): both binding
 // types, a login made on another connection, and what a connection cannot
 // give.
 void TestChannelBinding() {

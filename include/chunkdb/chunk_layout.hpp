@@ -16,7 +16,7 @@
 namespace chunkdb {
 
 // Where the fixed-width values of a schema live in a chunk's PAYLOAD
-// (docs/STORAGE_FORMAT.md Section 3): for each fixed-width column in schema
+// (docs/storage-format/packed-chunk-state.md): for each fixed-width column in schema
 // order, its values (block_count values of `width` bits, the lowest bit
 // first) padded to a byte, then, for a NULL column, its validity bits (one
 // per block, 1 = has a value) padded to a byte.
