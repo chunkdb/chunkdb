@@ -491,10 +491,14 @@ void RefusesFiltersAndSlots() {
     Fixture f("chunkdb-replication-options");
     f.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
     for (const auto* options : {"SLOT 'consumer'", "CHUNKS", "NO BEFORE", "COLUMNS n", "AREA 0 0 TO 1 1",
-            "TAKEOVER", "ACK TIMEOUT 1", "PARTITION 0", "REPLICATION"}) {
+            "TAKEOVER", "ACK TIMEOUT 1", "PARTITION 0", "REPLICATION", "CHANNEL 'audit'"}) {
         assert(f.Run("WATCH t REPLICATION " + std::string(options)).starts_with("-ERR SYNTAX"));
     }
-    const auto epoch = f.catalog->Require("t")->store_id();
+    const auto table = f.catalog->Require("t");
+    assert(txn_test::ThrowsAs<std::invalid_argument>([&] {
+        (void)table->SubscribeFeed({.replication = true, .channels = {"audit"}});
+    }));
+    const auto epoch = table->store_id();
     assert(f.Run("WATCH t REPLICATION AFTER " + StoreIdHex(epoch) + " 0").starts_with("%2\r\n") && f.session.watch);
 }
 

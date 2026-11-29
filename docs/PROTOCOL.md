@@ -102,6 +102,7 @@ The HELLO reply advertises the following capabilities.
 - `statement_timeout`
 - `watch_area_replace`
 - `watch_catalog`
+- `watch_channel`
 
 The `returning` feature permits [RETURNING](#returning) on SET BLOCK and DELETE BLOCK; `limits.max_returning_rows` bounds its rows and `limits.max_expression_nodes` each expression.
 The `area_paging` feature permits GET AREA LIMIT and AFTER and its `chunks`, `more`, `after` page map.
@@ -116,6 +117,7 @@ The `replication_apply` feature permits follower tables and [APPLY](reference/FE
 The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
 The `slot_partitions` feature advertises CREATE SLOT PARTITIONS, WATCH SLOT PARTITION, and the SHOW SLOTS `partitions` array.
 The `replication_watch` feature permits WATCH table REPLICATION and its single-table replication stream.
+The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
 A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
 The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
@@ -355,6 +357,9 @@ In ordinary changes, coordinates beyond int64 absolute range are represented as 
 One transaction forms one change. AREA keeps chunks inside any listed area, and a partitioned watch keeps chunks of the partitions it holds above their saved positions.
 AREA drops a change that keeps no matching data, along with its message. Without AREA, COLUMNS, NO BEFORE and CHUNKS preserve messages even when there are no blocks.
 Each partition watch that keeps data from a commit also receives its message. Without AREA, the watch that owns the chunk of the publishing WAL frame can receive the message even when it keeps no data.
+`CHANNEL 'name' [, 'name' ...]` selects mutations that carry a message on any listed channel. It accepts up to 64 names with the same quoted syntax as PUBLISH.
+A matching commit carries its message and the same data the watch would otherwise deliver with its other filters. AREA still drops a change with no data in its areas.
+Schema, progress, resync and terminal output follow the usual rules. WATCH AREA keeps the channel filter.
 Revisions have gaps and define order; timestamps do not.
 AFTER can resume at a progress revision within the retained prefix, including a gap without a change frame.
 
@@ -377,6 +382,7 @@ The `partitions` array follows `owner` and contains one `{partition, acked, atta
 Each partition's `peer` and `last_ack_ms` describe its current watch and are null while unattached. Peer visibility follows the top-level rule. ACK age is null before the watch's first accepted ACK.
 The slot's `acked` is the lowest partition position.
 See [SHOW SLOTS](reference/FEED.md#returns) and its [notes](reference/FEED.md#notes) for when `peer`, `last_ack_ms` and `filters.areas` are null.
+CREATE SLOT persists its channel filter. WATCH SLOT inherits an omitted CHANNEL clause and requires an explicitly supplied set to equal the stored set, ignoring order and repeats.
 CHUNKS pushes use `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`.
 A CHUNKS push of a commit that published a message appends `messages` after `txn`.
 Each chunk is `[cx,cy,version,form_or_null]` or `[cx,cy,cz,version,form_or_null]`; a null form represents deletion.
@@ -431,10 +437,11 @@ SLOT_BUSY identifies an attached requested partition or a takeover in progress. 
 A catalog change can report `reason=disk_full` after publication, such as when a rename completes but its directory sync fails, so inspect the catalog state before retrying.
 `reason=schema_filter` identifies a lost stable-ID projection; `reason=retention_limit` identifies retained-history overflow.
 SHOW SLOTS adds `lost_reason` (null while healthy), a `filters` map, and `owner` (shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner).
-The six keys in the `filters` map are `area`, `areas`, `column_ids`, `columns`, `no_before`, and `chunks`, in that order.
+The seven keys in the `filters` map are `area`, `areas`, `column_ids`, `columns`, `no_before`, `chunks`, and `channels`. The keys are in that order. Catalog slot records use the same map.
 
 `area` holds the bounds when there is exactly one area and is null otherwise.
 `areas` lists the distinct area bounds sorted by first coordinate and then by last coordinate, and is null when there is no area filter.
+`channels` lists the distinct names in lexical order, or is null when there is no channel filter.
 Projected names and IDs are aligned arrays in declared order.
 Both fields are null when there is no projection.
 A dropped column keeps its ID and has a null display name.

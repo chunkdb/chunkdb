@@ -12,6 +12,7 @@
 #include "durability_io.hpp"
 #include "feature_flags.hpp"
 #include "feed_slots.hpp"
+#include "feed_protocol.hpp"
 #include "slot_watch.hpp"
 #include "user_registry.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -45,6 +46,7 @@ FeedSlotFilters MigrationSlotFilters(const MigrationRequest& request, std::uint8
                                         std::to_string(area.dims) +
                                         "; give one coordinate per table dimension (DESCRIBE shows dims)");
     SortFeedAreas(filters.areas);
+    NormalizeFeedChannels(filters.channels);
     if (request.slot_columns) {
         filters.column_ids.emplace();
         for (const auto& name : *request.slot_columns) {

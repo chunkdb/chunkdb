@@ -328,6 +328,7 @@ struct CreateSlot {
     std::optional<std::string> owner{};
     // PARTITIONS n, 1 to 256.
     std::optional<std::uint32_t> partitions{};
+    std::vector<std::string> channels{};
 };
 struct DropSlot {
     std::string name;
@@ -389,6 +390,7 @@ struct Watch {
     // PARTITION p, ...: the partitions of a partitioned slot; empty for the slot's share.
     std::vector<std::uint16_t> partitions{};
     bool replication = false;
+    std::vector<std::string> channels{};
 };
 struct Unwatch {};
 struct Ack {

@@ -443,7 +443,8 @@ std::vector<std::size_t> ColumnsOf(const ChunkLayout& layout, const std::vector<
 template<class Statement>
 FeedSlotFilters SlotFilters(const std::shared_ptr<Table>& table, const Statement& statement) {
     for (const auto& area : statement.areas) RequireDimensions(table->geometry(), area.dims);
-    FeedSlotFilters filters{.areas = statement.areas, .no_before = statement.no_before, .chunks = statement.chunks};
+    FeedSlotFilters filters{.areas = statement.areas, .no_before = statement.no_before, .chunks = statement.chunks,
+                            .channels = statement.channels};
     SortFeedAreas(filters.areas);
     if (statement.columns) filters.column_ids = table->ResolveFeedColumns(*statement.columns);
     return filters;
@@ -793,7 +794,7 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
         if (area.dims == 3U) Protocol::AppendInteger(reply, area.last.z);
     };
     const auto& areas = slot.filters.areas;
-    Protocol::AppendBulk(reply, "filters"); Protocol::AppendMapHeader(reply, 6U);
+    Protocol::AppendBulk(reply, "filters"); Protocol::AppendMapHeader(reply, 7U);
     // `area` is the only area, null for none or several; `areas` lists them all, null for none.
     Protocol::AppendBulk(reply, "area");
     if (areas.size() == 1U) append_area(areas.front());
@@ -817,6 +818,11 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
     } else Protocol::AppendNull(reply);
     Protocol::AppendBulk(reply, "no_before"); reply += slot.filters.no_before ? "#t\r\n" : "#f\r\n";
     Protocol::AppendBulk(reply, "chunks"); reply += slot.filters.chunks ? "#t\r\n" : "#f\r\n";
+    Protocol::AppendBulk(reply, "channels");
+    if (!slot.filters.channels.empty()) {
+        Protocol::AppendArrayHeader(reply, slot.filters.channels.size());
+        for (const auto& channel : slot.filters.channels) Protocol::AppendBulk(reply, channel);
+    } else Protocol::AppendNull(reply);
 }
 
 // A catalog slot record: its filters and owner; the owner only with `owner`.
@@ -1570,6 +1576,8 @@ std::array<std::uint8_t, 16> CommandEngine::CatalogDigest() const {
     crypto::Sha256 hash;
     // A saved position from before slot filters gained `areas` must rebuild.
     hash.Update(std::string_view{"slot_areas"});
+    // Saved catalog positions with the old slot filter map must rebuild.
+    hash.Update(std::string_view{"watch_channel"});
     // These defaults appear in the records of tables with no explicit limit.
     const std::array limits{static_cast<std::uint64_t>(catalog_->feed_buffer_bytes()),
                            static_cast<std::uint64_t>(catalog_->slot_max_bytes())};
@@ -2058,7 +2066,8 @@ std::string CommandEngine::ExecuteStatement(
                                 // Migration slot requests have no partition count.
                                 if (slot.partitions) throw std::invalid_argument("MIGRATE does not take PARTITIONS; create a partitioned slot outside a migration");
                                 step.kind = MigrationRequest::Kind::kCreateSlot; step.table = slot.table; step.slot = slot.name; step.if_not_exists = slot.if_not_exists;
-                                step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks};
+                                step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks,
+                                                     .channels = slot.channels};
                                 step.slot_columns = slot.columns;
                                 step.slot_owner = SlotOwner(slot, config_.require_auth, session.user);
                                 step.slot_owner_given = slot.owner.has_value();
@@ -2180,6 +2189,7 @@ std::string CommandEngine::ExecuteStatement(
                         .notify = session.watch_options.notify,
                         .partitions = watch.partitions,
                         .replication = watch.replication,
+                        .channels = filters.channels,
                     };
                     if (watch.slot) {
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;

@@ -20,6 +20,7 @@ namespace chunkdb {
 class Table;
 class ChangeFeed;
 class FeedProjectionGroup;
+class FeedIo;
 inline constexpr std::string_view kFeedRecoveryRequiredMessage = "feed cleanup failed; run RECOVER TABLE or restart server before retrying";
 class FeedRecoveryRequiredError : public std::runtime_error {
   public:
@@ -28,6 +29,7 @@ class FeedRecoveryRequiredError : public std::runtime_error {
 inline constexpr std::size_t kDefaultFeedBufferBytes = 64ULL * 1024ULL * 1024ULL;
 // The most chunk-coordinate areas one watch can give.
 inline constexpr std::size_t kMaxFeedAreas = 64U;
+inline constexpr std::size_t kMaxFeedChannels = 64U;
 
 struct FeedPosition {
     StoreId epoch{};
@@ -61,6 +63,8 @@ struct FeedOptions {
     // A slot watch's partitions of a partitioned slot; empty for every partition.
     std::vector<std::uint16_t> partitions{};
     bool replication = false;
+    // Empty accepts every commit; otherwise at least one channel must match.
+    std::vector<std::string> channels{};
 };
 
 struct FeedBlockChange {
@@ -154,13 +158,18 @@ class FeedSubscription {
 
   private:
     friend class ChangeFeed;
-    FeedSubscription(std::shared_ptr<ChangeFeed> feed, std::weak_ptr<Table> table, const FeedOptions& options);
+    friend class FeedIo;
+    FeedSubscription(std::shared_ptr<ChangeFeed> feed, const FeedOptions& options, std::vector<std::string> channels);
+    // Nonblocking read for the shared I/O loop. Each ring entry inspected
+    // spends one unit of the budget, including entries rejected by filters.
+    [[nodiscard]] std::shared_ptr<const FeedEntry> NextAvailable(std::size_t& scan_budget);
     // Records a read through `revision` in the projection group.
     void Track(std::uint64_t revision);
     std::shared_ptr<ChangeFeed> feed_;
     std::weak_ptr<Table> table_;
     FeedPosition position_;
     std::vector<FeedArea> areas_;
+    std::vector<std::string> channels_;
     std::optional<std::vector<std::uint32_t>> column_ids_;
     bool no_before_ = false;
     bool chunks_ = false;

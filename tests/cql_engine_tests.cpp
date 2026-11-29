@@ -341,6 +341,7 @@ void TestHello() {
         "statement_timeout",
         "watch_area_replace",
         "watch_catalog",
+        "watch_channel",
     };
     constexpr std::string_view kWirePrefix[]{
         "protocol_foundation",
@@ -1272,7 +1273,7 @@ void TestSlotStatements() {
     expected += "\r\n$8\r\nrevision\r\n:" + std::to_string(world.durable_watermark);
     expected += "\r\n$13\r\nlag_revisions\r\n:" + std::to_string(world.durable_watermark - world.position.revision);
     expected += "\r\n$14\r\nretained_bytes\r\n:0\r\n$8\r\nattached\r\n#f\r\n$4\r\npeer\r\n_\r\n$11\r\nlast_ack_ms\r\n_\r\n$4\r\nlost\r\n#f\r\n";
-    expected += "$11\r\nlost_reason\r\n_\r\n$7\r\nfilters\r\n%6\r\n$4\r\narea\r\n_\r\n$5\r\nareas\r\n_\r\n$10\r\ncolumn_ids\r\n_\r\n$7\r\ncolumns\r\n_\r\n$9\r\nno_before\r\n#f\r\n$6\r\nchunks\r\n#f\r\n$5\r\nowner\r\n_\r\n";
+    expected += "$11\r\nlost_reason\r\n_\r\n$7\r\nfilters\r\n%7\r\n$4\r\narea\r\n_\r\n$5\r\nareas\r\n_\r\n$10\r\ncolumn_ids\r\n_\r\n$7\r\ncolumns\r\n_\r\n$9\r\nno_before\r\n#f\r\n$6\r\nchunks\r\n#f\r\n$8\r\nchannels\r\n_\r\n$5\r\nowner\r\n_\r\n";
     // A slot without partitions lists its one partition.
     expected += "$10\r\npartitions\r\n*1\r\n%5\r\n$9\r\npartition\r\n:0\r\n$5\r\nacked\r\n:" + std::to_string(world.position.revision);
     expected += "\r\n$8\r\nattached\r\n#f\r\n$4\r\npeer\r\n_\r\n$11\r\nlast_ack_ms\r\n_\r\n";

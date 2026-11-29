@@ -72,6 +72,7 @@ class FeedProjectionGroup {
         std::optional<std::vector<std::uint32_t>> column_ids;
         bool no_before = false;
         bool chunks = false;
+        std::vector<std::string> channels{};
         friend bool operator==(const Key&, const Key&) = default;
     };
     explicit FeedProjectionGroup(Key key) : key_(std::move(key)) {}
@@ -118,7 +119,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void NotifyDurableWatermark();
     // A slot watch's live reader (`slot`) receives ring entries unprojected and
     // joins no projection group: the watch projects each entry itself.
-    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options, bool slot = false);
+    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
+        std::vector<std::string> channels, bool slot);
     // Control only, with the table closed to writers and checkpoint publication locked.
     void EnableReplication(ChunkStore& store);
     void DisableReplication() noexcept { replication_capture_.store(false, std::memory_order_release); }
@@ -227,7 +229,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void DiscardBuffers(RawWrite& write) noexcept;
     void Recycle(Producer& producer, RawWrite* write) noexcept;
     void ClearRing();
-    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout);
+    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout,
+        std::size_t* scan_budget = nullptr);
     Decoded Decode(const RawWrite& write) const;
     void RunHook(FeedTestHook::Point point, std::uint64_t version) const;
 

@@ -181,7 +181,7 @@ Read-only opening never initializes the directory.
 | 1 | `CKCR` (4 bytes), format `1` (`u16`), flags (`u16`): bit 0 in progress, other bits zero |
 | 2 | nonzero catalog epoch (16 bytes) |
 | 3 | revision (`u64`) |
-| 4 | startup digest (16 bytes): the first 16 bytes of SHA-256 over the ASCII bytes `slot_areas` with no terminator, then `--feed-buffer-bytes` and `--slot-max-bytes` defaults in that order (each a little-endian `u64`), followed by the wire-encoded user record maps WATCH CATALOG shows, in name order |
+| 4 | startup digest (16 bytes), the first 16 bytes of SHA-256 over the ASCII bytes `slot_areas` followed immediately by `watch_channel`, both without terminators, then the defaults for `--feed-buffer-bytes` and `--slot-max-bytes` in that order (each a little-endian `u64`), then the wire-encoded user record maps WATCH CATALOG shows, in name order |
 | 5 | reserved zero (`u32`) |
 | 6 | CRC32 of all preceding bytes (`u32`) |
 
@@ -666,6 +666,7 @@ The replication stream adds no on-disk records or flags, and slot archives conta
    - Name length `u8` (1 to 63), slot flags `u8`, projection count `u16` (0 to 1024), written revision `u64`, and name bytes.
    - If the slot's area flag is set, area count `u8` (1 to 64) when header flag `0x2` is set, followed by the areas (one area when the count is omitted), with each coordinate an `i64`.
    - Projection IDs (`u32` each), using the count in the slot prefix.
+   - If header flag `0x8` is set, a channel list.
    - If the slot's owner flag is set, owner length `u8` (1 to 63) and owner bytes.
    - If header flag `0x4` is set, partition count `u16` (1 to 256), followed for counts of 2 or more by each partition's position `u64` and flags `u8`, in partition number order.
 4. CRC32 over all preceding bytes.
@@ -677,10 +678,14 @@ Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10`
 Header flag `0x1` is the filter format; it permits the filter flags `0x2` through `0x20`, requires `slot_filters`, and stays set once written.
 Header flag `0x2` requires `0x1`; a writer sets it only when a slot has several areas.
 Header flag `0x4` is the partition format; it requires `slot_partitions` and stays set once written.
-With both flags set, the area count stays with the area section and the partition section still follows the owner at the end of every slot.
+Header flag `0x8` adds a channel list to every slot and requires `0x1`. It is set when at least one slot has a channel filter.
+The list has a count `u8` (0 to 64, zero for a slot without CHANNEL) followed by that many entries, each a length `u8` (1 to 63) and a channel name matching `[a-z_][a-z0-9_.]*`. Names are distinct and in lexical order.
+With header flag `0x8` clear, every slot accepts all channels and no channel list bytes are stored.
+When these flags are combined, the partition section still follows the owner at the end of every slot.
 A partition count of 1 stores no positions in the partition section; partition flag `0x1` is resync and the other bits are zero.
 CREATE SLOT refuses, with OUT_OF_RANGE, a slot that would take the file past 1024 slots or 1 MiB.
 Slot creation counts 64 bytes of owner space for every ownerless record, including the new one. The reservation covers the owner length byte and a 63-byte user name and occupies no bytes in the file until binding.
+Admission also counts the channel lists, including the zero count for any slot without CHANNEL when the file uses header flag `0x8`.
 A first authenticated attach to an older file returns OUT_OF_RANGE if its owner would exceed 1 MiB. The slot remains unowned.
 A partitioned slot's written revision is the lowest partition position and its resync flag is set exactly when a partition's is; every position is at or below the watermark.
 Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.

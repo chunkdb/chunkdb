@@ -1182,6 +1182,7 @@ std::string CommandEngine::HelloReply(const SessionState& session, std::string_v
         {"statement_timeout", 8},
         {"watch_area_replace", 17},
         {"watch_catalog", 14},
+        {"watch_channel"},
     }));
     static_assert([] {
         for (std::size_t i = 0; i < kFeatures.size(); ++i) {

@@ -32,6 +32,8 @@ A **checkpoint** saves a chunk image so recovery can discard earlier log records
 A checkpoint publishing a changed coordinate-index count syncs the image and its directory even in relaxed mode, then replaces and syncs the chunk's count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A count-file publication failure, including a directory-sync failure after replacement, leaves any WAL in place and allows the table to keep serving. The next checkpoint retries publication or collects the empty chunk.
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
+A slot's CHANNEL filter is synced with its slot record and applies to live delivery and replay after restart. Filtered commits still count toward retained history, and progress can advance the consumer through them only up to the durable frontier.
+A slot can report progress through revisions it has processed while a later commit waits for that frontier. Any earlier merged CHUNKS frame goes out first.
 
 ## Make earlier writes durable
 

@@ -353,6 +353,53 @@ void Owners() {
     Reject([&] { (void)SerializeFeedSlotRecords(large); });
 }
 
+void Channels() {
+    StoreId epoch{}; epoch[0] = 6U;
+    FeedSlotRecords records{epoch, 9U, {{"all", 0U, false}, {"filtered", 9U, false}}, true};
+    const auto legacy = SerializeFeedSlotRecords(records);
+    auto& slot = records.slots[1];
+    slot.filters.channels = {"a", "b"};
+    const auto bytes = SerializeFeedSlotRecords(records);
+    assert(bytes[7U] == 0x9U && bytes.size() == legacy.size() + 6U);
+    const auto parsed = ParseFeedSlotRecords(bytes, epoch);
+    assert(parsed.slots[0].filters.empty() && parsed.slots[1].filters == slot.filters);
+    assert(SerializeFeedSlotRecords(parsed) == bytes);
+
+    // The first record has a zero count; the second carries two one-byte names.
+    const auto at = 36U + 12U + 3U + 1U + 12U + 8U;
+    assert(bytes[at] == 2U && bytes[at + 1U] == 1U && bytes[at + 3U] == 1U);
+    auto bad = bytes; bad[7U] = 0x8U; Checksum(bad);
+    Reject([&] { (void)ParseFeedSlotRecords(bad, epoch); });
+    bad = bytes; bad[at] = 65U; Checksum(bad);
+    Reject([&] { (void)ParseFeedSlotRecords(bad, epoch); });
+    for (const auto size : {0U, 2U, 64U}) {
+        bad = bytes; bad[at + 3U] = static_cast<std::uint8_t>(size); Checksum(bad);
+        Reject([&] { (void)ParseFeedSlotRecords(bad, epoch); });
+    }
+    for (const auto channel : {'A', 'a'}) {
+        bad = bytes; bad[at + 4U] = static_cast<std::uint8_t>(channel); Checksum(bad);
+        Reject([&] { (void)ParseFeedSlotRecords(bad, epoch); });
+    }
+    bad = bytes; std::swap(bad[at + 2U], bad[at + 4U]); Checksum(bad);
+    Reject([&] { (void)ParseFeedSlotRecords(bad, epoch); });
+    slot.filters.channels.clear();
+    assert(SerializeFeedSlotRecords(records) == legacy);
+
+    slot.filters.channels = {std::string(63U, 'a'), "events.1"};
+    slot.filters.areas = {FeedArea{{0, 0}, {1, 1}}, FeedArea{{2, 2}, {3, 3}}};
+    slot.filters.column_ids = std::vector<std::uint32_t>{1U};
+    slot.owner = "bot";
+    records.slots[0].partitions = {{0U, false}, {8U, true}};
+    records.slots[0].resync = true;
+    const auto combined = SerializeFeedSlotRecords(records);
+    assert(combined[7U] == 0xFU);
+    const auto copy = ParseFeedSlotRecords(combined, epoch);
+    assert(copy.partition_format && copy.slots[0].filters.empty() && copy.slots[1].partitions.empty());
+    assert(copy.slots[0].partitions == records.slots[0].partitions && copy.slots[0].resync);
+    assert(copy.slots[1].filters == slot.filters && copy.slots[1].owner == slot.owner);
+    assert(SerializeFeedSlotRecords(copy) == combined);
+}
+
 // Header flag 0x4 gives every slot its partition count; a partitioned slot's
 // position and resync are the lowest and any of its partitions'.
 void Partitions() {
@@ -542,4 +589,4 @@ void PartitionedAreaRecords() {
 
 }  // namespace
 
-int main() { Records(); Filters(); SeveralAreas(); Dimensions(); AdmissionBounds(); Owners(); Partitions(); PartitionedAreaRecords(); }
+int main() { Records(); Filters(); SeveralAreas(); Dimensions(); AdmissionBounds(); Owners(); Partitions(); PartitionedAreaRecords(); Channels(); }

@@ -626,6 +626,13 @@ class Parser {
         if (enclosed) ExpectToken(TokenKind::kClose, ")");
         return columns;
     }
+    [[nodiscard]] std::string FeedChannel() {
+        const Token& channel = Peek();
+        if (channel.kind != TokenKind::kText) Fail(channel.column, "expected a quoted channel name, got " + Quote(channel));
+        if (!IsValidFeedChannel(channel.text))
+            Fail(channel.column, "channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
+        return Take().text;
+    }
     template<class Filters>
     bool FeedFilter(Filters& filters) {
         const auto column = Peek().column;
@@ -648,6 +655,12 @@ class Parser {
         } else if (Accept("chunks")) {
             if (filters.chunks) Fail(column, "CHUNKS is given twice");
             filters.chunks = true;
+        } else if (Accept("channel")) {
+            if (!filters.channels.empty()) Fail(column, "CHANNEL is given twice");
+            do {
+                if (filters.channels.size() == kMaxFeedChannels) Fail(Peek().column, "a watch or slot takes at most 64 channels");
+                filters.channels.push_back(FeedChannel());
+            } while (AcceptToken(TokenKind::kComma));
         } else return false;
         return true;
     }
@@ -754,11 +767,7 @@ class Parser {
     [[nodiscard]] std::shared_ptr<const Publish> PublishClause() {
         if (!Accept("publish")) return nullptr;
         auto publish = std::make_shared<Publish>();
-        const Token& channel = Peek();
-        if (channel.kind != TokenKind::kText) Fail(channel.column, "expected a quoted channel name, got " + Quote(channel));
-        if (!IsValidFeedChannel(channel.text))
-            Fail(channel.column, "channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
-        publish->channel = Take().text;
+        publish->channel = FeedChannel();
         const std::size_t column = Peek().column;
         publish->payload = Value(true);
         const auto* text = std::get_if<Text>(&publish->payload);
@@ -1686,7 +1695,7 @@ class Parser {
                 } else break;
             }
             if (watch.replication && (watch.slot || !watch.areas.empty() || watch.columns || watch.no_before ||
-                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty()))
+                    watch.chunks || watch.takeover || watch.ack_timeout_ms || !watch.partitions.empty() || !watch.channels.empty()))
                 Fail(1, "WATCH REPLICATION takes only AFTER");
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
             if (watch.takeover && !watch.slot) Fail(1, "TAKEOVER requires SLOT");

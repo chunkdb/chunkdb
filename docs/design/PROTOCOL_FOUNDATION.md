@@ -184,28 +184,30 @@ ACK remains monotonic, in the watch epoch and no greater than the last eligible 
 
 A `chunks` push carries mutations exactly like `change`, so a fully written `chunks` frame delivered to the application is ACK-eligible and starts (or keeps) the deadline of the oldest unacknowledged mutation; progress stays ACK-eligible but never starts or extends the timeout; schema, resync and unknown pushes move nothing.
 
-CREATE SLOT persists normalized AREA, COLUMNS, NO BEFORE and CHUNKS filters with its ACK position.
+CREATE SLOT persists normalized AREA, COLUMNS, CHANNEL, NO BEFORE and CHUNKS filters with its ACK position.
 WATCH omitting filters inherits them; explicitly supplied filters must match exactly after canonicalization, or return INVALID_ARGUMENT reason=slot_filters.
 Column projections persist stable column ids in declared order; equivalent area bounds normalize identically, independent of spelling.
+Channel filters persist distinct names in lexical order.
 A dropped projected column makes the slot lost with reason=schema_filter; it never silently broadens or changes the projection.
 Changing filters requires creating a different slot; IF NOT EXISTS must compare filters rather than silently accept incompatible existing state.
 Task 51 implements these fixed filters, including CHUNKS forms for relevant committed chunks. Task 56 adds lagging-consumer coalescing for ordinary watches and unpartitioned slots. Watches and slots take several areas.
 The chunk push prefix is selected by dims and does not depend on the form format.
 
-CREATE SLOT accepts an AREA list, COLUMNS, NO BEFORE, CHUNKS, OWNER and PARTITIONS, each once in any order after `ON table`.
+CREATE SLOT accepts an AREA list, COLUMNS, CHANNEL, NO BEFORE, CHUNKS, OWNER and PARTITIONS, each once in any order after `ON table`.
 OWNER names the user the slot belongs to, by default the user running CREATE SLOT; IF NOT EXISTS with OWNER also requires an existing slot to have that owner, or returns INVALID_ARGUMENT reason=slot_filters.
 PARTITIONS fixes the count at creation. A WATCH SLOT can hold a subset, and ACK advances each partition it holds. See [Slot partitions](SLOT_PARTITIONS.md).
 SHOW SLOTS retains `table`, `name`, `epoch`, `acked`, `retained_bytes` and `lost`, adding the following keys.
 
 | Key | Shape |
 | --- | --- |
-| `filters` | Map `{area,areas,column_ids,columns,no_before,chunks}`. |
+| `filters` | Map `{area,areas,column_ids,columns,no_before,chunks,channels}`. |
 | `filters.area` | The sole area, or null for none or several. |
 | `filters.areas` | Null for the whole table. Otherwise, the list of areas, each with signed lower and upper coordinates and inclusive bounds. |
 | `filters.columns` | Null for all columns; otherwise `[bulk_name_or_null,…]`, aligned with `column_ids`. |
 | `filters.column_ids` | Null for all columns; otherwise `[unsigned_column_id,…]`, containing persisted stable IDs in projection order. |
 | `filters.no_before` | Boolean; false by default. |
 | `filters.chunks` | Boolean; false by default. |
+| `filters.channels` | Sorted array of distinct channel names, or null with no channel filter. |
 | `lost_reason` | Null for a live slot; `retention_limit` or `schema_filter` for a persisted loss. |
 | `owner` | Bulk user name, shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner. |
 | `partitions` | Array after `owner` containing one `{partition, acked, attached, peer, last_ack_ms}` map per partition. The slot's top-level `acked` is the lowest partition position. Each holder's peer address and ACK age come from live state. |
@@ -215,6 +217,7 @@ A rename changes only the display name; a dropped ID retains its position with a
 Persisted IDs determine WATCH and IF NOT EXISTS identity, rather than names that can change.
 Checked slot records use format 4, with table dimensionality and header flags for the filter format, counted areas and partitions. The partition format is owned by incompatibility bit `0x100`. See [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
 Their flags store loss, AREA, COLUMNS, NO BEFORE, CHUNKS, schema-filter loss and an owner; projection IDs retain declared order.
+Header flag `0x8` adds the channel list to each slot, as specified in [Storage format](../STORAGE_FORMAT.md#feed-slots-and-archives).
 The filter-format flag never clears after filtering metadata was recorded.
 The owner needs no feature bit; earlier development formats 1 to 3 are refused.
 Schema replacement and startup compare every live projection ID before serving, persisting schema-filter loss for a missing ID.

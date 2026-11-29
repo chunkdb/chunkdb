@@ -47,7 +47,7 @@ Later 2.x servers still open valid 2.0 data.
 | `0x1` | `feed_slots` | Tables: slots, archive, writer identity and collection records. | Before the feature was enabled. |
 | `0x2` | `migrations` | Directory: migration ledger and redo decisions. | Before the feature was enabled. |
 | `0x4` | `table_lineage` | Tables: parent epoch and fork revision. | Before the feature was enabled. |
-| `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before any multi-area slots were created for a binary that lacks multi-area slot support. |
+| `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before slots using multi-area or channel filters were created for a binary that lacks support for those filters. |
 | `0x10` | `feature_activation` | Directory: checked activation decisions. | Before the feature was enabled. |
 | `0x20` | `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | A reader must support bit `0x20` to open the current layout. |
 | `0x40` | `commit_groups` | Directory and tables: the commit owner scope and its canonical owner root, created INACTIVE. | Before the feature was enabled. |
@@ -59,6 +59,7 @@ Later 2.x servers still open valid 2.0 data.
 A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
 A binary with `slot_filters` also needs multi-area slot support to open tables whose [`chunkdb.slots`](STORAGE_FORMAT.md#feed-slots-and-archives) header carries flag `0x2`.
 A binary needs partitioned slot support to open a slot record file with header flag `0x4`, independently of the area-count flag. A reader that recognizes only one of these flags refuses files carrying the other flag.
+A slot record header carrying flag `0x8` requires channel filter support.
 To use a binary lacking a feature, restore the whole consistent backup identified above.
 Use a restore tool that supports that backup's recorded features; restore refuses backed-up tables without `table_lineage`, which every table a 2.0 build creates has.
 Dropping records or manually clearing masks does not establish a supported rollback.

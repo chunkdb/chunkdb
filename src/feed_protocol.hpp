@@ -60,6 +60,11 @@ inline bool FeedEntryKept(const FeedEntry& entry, bool area_filtered, bool has_m
 }
 // True when `areas` is empty or one of them holds chunk `coord`.
 bool FeedAreaHolds(std::span<const FeedArea> areas, std::uint8_t dims, ChunkCoord coord);
+// Validates the input list, then orders names and removes repeats.
+void NormalizeFeedChannels(std::vector<std::string>& channels);
+bool FeedChannelHolds(std::span<const std::string> channels, const std::string& channel);
+// Channel filters select entire mutation entries and leave control entries alone.
+bool FeedEntryMatchesChannels(const FeedEntry& entry, std::span<const std::string> channels);
 // The indexes in `columns` of the projected column `ids`, in their order, as FilterFeedEntry and ChunkFeedEntry
 // project them; throws when one was dropped or repeats.
 std::vector<std::size_t> FeedProjectionIndexes(const std::vector<Column>& columns, const std::vector<std::uint32_t>& ids);
