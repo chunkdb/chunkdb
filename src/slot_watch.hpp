@@ -46,6 +46,8 @@ struct FeedDeliveryTestHook {
         kBeforeListenerPublication, kAfterListenerPublication,
         kBeforeIoPoll, // Passes the number of watch sockets polled.
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
+        kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
+        kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;

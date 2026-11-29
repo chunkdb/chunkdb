@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -50,7 +51,10 @@ struct PipelineReply {
     std::condition_variable unregistered;
     bool armed = false; // Worker only. A deferred flush was published.
     bool writing = false; // A deferred attempt can pin the buffer in TLS.
-    bool registered = false;
+    std::uint64_t registered_token = 0U;
+    // Intrusive release queue. Its owner holds a reference until it consumes
+    // the release, even if the registration retired on a readiness event.
+    std::shared_ptr<PipelineReply> next_release{};
     bool released = false; // The worker reclaimed the socket or is closing it.
     bool failed = false;
 };
@@ -114,7 +118,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     void ArmPipelineReply(const std::shared_ptr<ServerConnection>& connection,
         const std::shared_ptr<PipelineReply>& reply, PipelineReply::Clock::time_point ready);
     // Reclaim socket ownership. Only removal of the readiness registration can wait.
-    void ReleasePipelineReply(PipelineReply& reply);
+    void ReleasePipelineReply(const std::shared_ptr<PipelineReply>& reply);
     void ResetRequest(ServerConnection& connection, bool keep);
     void StreamBackup(ServerConnection& connection, WorkerWait& wait,
         const std::shared_ptr<StatementControl>& control,
@@ -154,7 +158,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
         PipelineReply::Clock::time_point ready{};
     };
     std::vector<DeferredPipeline> incoming_pipelines_;
-    bool pipeline_released_ = false;
+    std::shared_ptr<PipelineReply> pipeline_releases_{};
     // Connections another thread changed, such as by KILL, for the next pass to serve.
     std::vector<std::weak_ptr<ServerConnection>> touched_incoming_;
     std::thread thread_;

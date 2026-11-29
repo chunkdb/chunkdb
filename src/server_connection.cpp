@@ -74,22 +74,20 @@ bool ChunkServer::HandleClient(
     struct ReleasePrefix {
         IdleIo& io;
         const std::shared_ptr<PipelineReply>& reply;
-        ~ReleasePrefix() { if (reply && reply->armed) io.ReleasePipelineReply(*reply); }
+        ~ReleasePrefix() { if (reply && reply->armed) io.ReleasePipelineReply(reply); }
     } release{*io, prefix};
     // Try the record mutex before staging output. Only a bare PING can keep
     // it through publication; point admission can wait while output drains.
     std::unique_lock record_lock(connection->record->mutex, std::defer_lock);
     const auto stage_reply = [&](std::chrono::steady_clock::time_point replied) {
-        if (!record_lock.try_lock()) return false;
         if (!prefix) {
             auto credit = io->pipeline_output_credit_->TryAcquire(PipelineReply::kMaxBytes);
-            if (!credit) { record_lock.unlock(); return false; }
+            if (!credit) return false;
             prefix = std::make_shared<PipelineReply>(std::move(credit), *connection->output_deadline);
         }
         std::unique_lock lock(prefix->mutex, std::defer_lock);
         if (prefix->armed) lock.lock();
-        if (prefix->writing || prefix->failed || replied >= prefix->deadline) {
-            record_lock.unlock();
+        if (prefix->writing || prefix->failed || replied >= prefix->deadline || !record_lock.try_lock()) {
             return false;
         }
         prefix->Append(connection->response);
@@ -97,7 +95,7 @@ bool ChunkServer::HandleClient(
     };
     const auto pack_replies = [&] {
         if (!prefix) return true;
-        if (prefix->armed) io->ReleasePipelineReply(*prefix);
+        if (prefix->armed) io->ReleasePipelineReply(prefix);
         if (prefix->failed) return false;
         if (prefix->offset == prefix->size) {
             connection->completed_replies += prefix->replies;
@@ -136,6 +134,7 @@ bool ChunkServer::HandleClient(
                 return park();
             }
             std::optional<StatementStopReason> stopped;
+            const bool in_transaction = !connection->pending.empty() && session.transaction != nullptr;
             {
                 ScopedStatementControl context(control.get());
                 bool close_on_stream_error = false;
@@ -152,6 +151,13 @@ bool ChunkServer::HandleClient(
                         throw ReplyAdmissionError("reply capture budget is full");
                 };
                 const auto& plan = connection->payload;
+                if (prefix && prefix->armed) {
+                    // Starting execution and failing the deferred transport
+                    // arbitrate here. Storage runs with neither mutex held.
+                    std::lock_guard lock(prefix->mutex);
+                    if (prefix->failed || (prefix->offset != prefix->size &&
+                        std::chrono::steady_clock::now() >= prefix->deadline)) return false;
+                }
                 connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
                     engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
                     !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
@@ -217,25 +223,23 @@ bool ChunkServer::HandleClient(
             if (!connection->pending.empty() && gather && (!prefix || prefix->replies < PipelineReply::kMaxReplies - 1U) &&
                 !connection->response.empty() && connection->response.size() < PipelineReply::kMaxBytes - (prefix ? prefix->size : 0U) &&
                 !connection->reply_continuation && !connection->irreversible_reply && !session.close_after_reply &&
-                !session.Watching() && !session.transaction &&
+                !session.Watching() && !in_transaction && !session.transaction &&
                 (next_request = LookAhead(connection->pending, config_.max_line_bytes)) != BufferedRequest::kNone &&
                 io->data_line_credit_->Owns(connection->line_credit) && stage_reply(replied)) {
                 std::string{}.swap(connection->response);
                 io->ResetRequest(*connection, true);
                 connection->phase = ServerConnection::Phase::kInput;
-                if (next_request == BufferedRequest::kPoint) {
-                    record_lock.unlock();
-                    if (!prefix->armed) {
-                        // Publish before parsing or registering the successor.
-                        // Session controls can take the record mutex even if
-                        // publication stalls, and IdleIo can send the prefix.
-                        const auto timeout = std::chrono::milliseconds(config_.client_io_timeout_ms);
-                        auto delay = std::chrono::milliseconds(2);
-                        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                            delay = hook->PipelineFlushDelay(delay);
-                        const auto ready = prefix->deadline - timeout + std::min(delay, timeout / 2);
-                        io->ArmPipelineReply(connection, prefix, ready);
-                    }
+                if (prefix->armed || next_request == BufferedRequest::kPoint) record_lock.unlock();
+                if (next_request == BufferedRequest::kPoint && !prefix->armed) {
+                    // Publish before parsing or registering the successor.
+                    // Session controls can take the record mutex even if
+                    // publication stalls, and IdleIo can send the prefix.
+                    const auto timeout = std::chrono::milliseconds(config_.client_io_timeout_ms);
+                    auto delay = std::chrono::milliseconds(2);
+                    if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+                        delay = hook->PipelineFlushDelay(delay);
+                    const auto ready = prefix->deadline - timeout + std::min(delay, timeout / 2);
+                    io->ArmPipelineReply(connection, prefix, ready);
                 }
             } else {
                 next_request = BufferedRequest::kNone;
