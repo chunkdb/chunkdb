@@ -48,6 +48,7 @@ class CommitOwnerDirectoryContext;
 class CommitOwnerContext;
 class SlotWatch;
 struct FeedSlotClaim;
+class FeedSlotGroup;
 struct FeedExcessPool;
 struct FeedSlotAckState;
 
@@ -365,12 +366,15 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
         bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
     [[nodiscard]] FeedSlot ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
+    // Under exclusive admission, after the slot has been dropped.
+    void InvalidateFeedSlotClaims(const std::string& name);
     [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(const Lease& lease, bool include_lost, std::string_view prefix = {},
         const std::function<void(std::size_t)>& reserve = {});
     // Binds an unowned slot or authorizes the claim against its recorded owner.
     [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
         const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
+    void PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
     [[nodiscard]] FeedArchiveReader ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after);
@@ -510,6 +514,11 @@ class Table : public std::enable_shared_from_this<Table> {
     std::size_t feed_subscriptions_ = 0;
     // Per slot, the claims of its watches: one, or one per set of partitions.
     std::map<std::string, std::vector<std::weak_ptr<FeedSlotClaim>>> slot_claims_;
+    std::map<std::string, std::shared_ptr<FeedSlotGroup>, std::less<>> slot_groups_;
+    // Created on the first group attach of this table writer. Generations
+    // from an earlier writer cannot qualify an ACK against this one.
+    std::optional<StoreId> slot_member_incarnation_{};
+    std::uint64_t next_slot_member_generation_ = 1U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;

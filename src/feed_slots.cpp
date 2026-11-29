@@ -540,28 +540,44 @@ void FeedSlots::Advance(std::string_view name, FeedPosition position) {
     if (!AdvanceFeedSlotRecord(*it, {}, position.revision, false)) return;
     Persist(std::move(next));
 }
-void FeedSlots::StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions) {
-    store_.ThrowIfDurabilityPoisoned();
-    std::lock_guard lock(mutex_);
+const FeedSlotRecord& FeedSlots::SlotForAck(std::string_view name, FeedPosition position) const {
     const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
         [&](const auto& record) { return record.name == name; });
     if (slot == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
     if (slot->lost) throw FeedSlotLostError(slot->schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
             slot->schema_filter_lost ? "schema_filter" : "retention_limit");
     if (position.epoch != records_.epoch) throw std::invalid_argument("ACK belongs to another epoch");
-    if (position.revision <= slot->written) return;
-    if (slot->partitions.empty()) {
+    return *slot;
+}
+void FeedSlots::StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions) {
+    store_.ThrowIfDurabilityPoisoned();
+    std::lock_guard lock(mutex_);
+    const auto& slot = SlotForAck(name, position);
+    if (position.revision <= slot.written) return;
+    if (slot.partitions.empty()) {
         auto& pending = acknowledgements_->pending[std::string(name)];
         pending = std::max(pending, position.revision);
         return;
     }
-    for (std::size_t i = 0U; i < slot->partitions.size(); ++i) {
+    for (std::size_t i = 0U; i < slot.partitions.size(); ++i) {
         const auto partition = static_cast<std::uint16_t>(i);
         if (!partitions.empty() && !std::binary_search(partitions.begin(), partitions.end(), partition)) continue;
-        if (position.revision <= slot->partitions[i].written) continue;
+        if (position.revision <= slot.partitions[i].written) continue;
         auto& pending = acknowledgements_->partition_pending[{std::string(name), partition}];
         pending = std::max(pending, position.revision);
     }
+}
+bool FeedSlots::PersistMemberAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions) {
+    store_.ThrowIfDurabilityPoisoned();
+    std::lock_guard lock(mutex_);
+    const auto& slot = SlotForAck(name, position);
+    if (position.revision > records_.durable_watermark || position.revision <= slot.written) return false;
+    const auto index = static_cast<std::size_t>(&slot - records_.slots.data());
+    auto next = records_;
+    if (!AdvanceFeedSlotRecord(next.slots[index], partitions, position.revision)) return false;
+    Persist(std::move(next));
+    if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterAckPersist, records_.durable_watermark);
+    return true;
 }
 bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now) {
     store_.ThrowIfDurabilityPoisoned();

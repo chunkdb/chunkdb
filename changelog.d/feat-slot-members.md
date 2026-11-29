@@ -1,0 +1,1 @@
+- Add partitioned slot member groups with deterministic reassignment, writer-scoped acknowledgements, and timeout takeover from saved partition positions. (#156)

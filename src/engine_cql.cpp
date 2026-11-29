@@ -2073,6 +2073,7 @@ std::string CommandEngine::ExecuteStatement(
                         .ack_timeout_ms = watch.ack_timeout_ms,
                         .notify = session.watch_options.notify,
                         .partitions = watch.partitions,
+                        .member = watch.member,
                     };
                     if (watch.slot) {
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
@@ -2099,12 +2100,22 @@ std::string CommandEngine::ExecuteStatement(
                     } else session.watch = table->SubscribeFeed(options);
                     session.table = std::move(table);
                     const auto position = session.slot_watch ? session.slot_watch->position() : session.watch->position();
+                    const std::string_view generation = session.slot_watch ? session.slot_watch->member_generation() : std::string_view{};
                     std::string reply;
-                    Protocol::AppendMapHeader(reply, 2U);
+                    Protocol::AppendMapHeader(reply, generation.empty() ? 2U : 4U);
                     Protocol::AppendBulk(reply, "epoch");
                     Protocol::AppendBulk(reply, StoreIdHex(position.epoch));
                     Protocol::AppendBulk(reply, "revision");
                     Protocol::AppendInteger(reply, position.revision);
+                    if (!generation.empty()) {
+                        Protocol::AppendBulk(reply, "generation");
+                        Protocol::AppendBulk(reply, generation);
+                        Protocol::AppendBulk(reply, "partitions");
+                        const auto& partitions = session.slot_watch->member_partitions();
+                        Protocol::AppendArrayHeader(reply, partitions.size());
+                        for (const auto partition : partitions)
+                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(partition));
+                    }
                     return reply;
                 },
                 [&](const cql::Unwatch&) { return Protocol::Error("INVALID_ARGUMENT", "no watch is open"); },

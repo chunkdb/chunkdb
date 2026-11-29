@@ -386,12 +386,14 @@ struct Watch {
     std::optional<FeedPosition> after{};
     std::optional<std::uint64_t> ack_timeout_ms{};
     bool takeover = false;
-    // PARTITION p, ...: the partitions of a partitioned slot; empty for the slot's share.
+    // PARTITION p, ...: manually claimed partitions; empty for the whole slot.
     std::vector<std::uint16_t> partitions{};
+    std::optional<std::string> member{};
 };
 struct Unwatch {};
 struct Ack {
     std::uint64_t revision = 0;
+    std::string generation{};
 };
 // User statements (docs/design/USERS_DESIGN.md). A verifier is a parameter or a
 // text literal; never a password.

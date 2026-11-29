@@ -95,10 +95,10 @@ OK
 CREATE SLOT [IF NOT EXISTS] 'name' ON table [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n]
 DROP SLOT [IF EXISTS] 'name' ON table
 SHOW SLOTS [ON table] [PREFIX 'name']
-WATCH table [SLOT 'name'] [PARTITION p [, p ...]] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
+WATCH table [SLOT 'name'] [PARTITION p [, p ...] | MEMBER 'worker'] [AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER]
 WATCH CATALOG [AFTER epoch revision]
 WATCH AREA cx0 cy0 TO cx1 cy1 [, AREA cx0 cy0 TO cx1 cy1 ...]
-ACK revision
+ACK revision [GENERATION 'token']
 UNWATCH
 APPLY $1
 ```
@@ -114,7 +114,8 @@ APPLY $1
 - `CHUNKS`: receive each relevant committed chunk's version and whole form instead of block changes; while an ordinary watch or a watch of an unpartitioned slot lags, repeated changes of a chunk merge (see [Notes](#notes)).
 - `OWNER`: the user the slot belongs to; it defaults to the user running CREATE SLOT, and the user need not exist yet.
 - `PARTITIONS`: split the slot into 1 through 256 partitions by chunk, fixed at creation; see [Partitions](#partitions). Without it a slot has one partition.
-- `PARTITION`: with SLOT, the partitions, numbered from 0, that this watch holds; without it the watch holds every partition of the slot.
+- `PARTITION`: with SLOT, the partitions, numbered from 0, that a manual watch holds. A manual watch without PARTITION holds every partition of the slot.
+- `MEMBER` joins a partitioned slot's group under a quoted worker name. It requires ACK TIMEOUT and disallows PARTITION, AFTER and TAKEOVER. See [Member groups](#member-groups).
 - `PREFIX`: list only slots whose names start with this quoted text, which follows the slot-name rule.
 - `epoch`: the table's identity; dropping and recreating a table changes it.
 - `revision`: a position increasing with committed changes; gaps are allowed.
@@ -133,6 +134,7 @@ APPLY $1
   `owner` is shown to that user and to MANAGES USERS, and is null otherwise. A table ADMIN can still test an owner name with CREATE SLOT IF NOT EXISTS ... OWNER, and SHOW MIGRATIONS shows statement text with its OWNER.
   `partitions` lists one `{partition, acked, attached, peer, last_ack_ms}` map per partition, including partition 0 for a slot created without PARTITIONS.
 - WATCH: start position, followed by change or chunks, schema, progress, or resync events.
+- WATCH SLOT MEMBER also returns `generation` and the assigned `partitions`, and may end with a rebalance event.
 - WATCH CATALOG: the catalog epoch and the revision it starts at, followed by catalog, progress and resync events; see [WATCH CATALOG](#watch-catalog).
 - WATCH AREA: `{epoch, revision}`, after the pushes sent with the old areas, including buffered CHUNKS pushes.
   Later pushes carry changes after that revision in the new areas.
@@ -148,12 +150,13 @@ APPLY $1
 | PERMISSION_DENIED | WATCH lacks READ, slot creation/removal lacks ADMIN, or watching another user's slot or takeover of another user lacks ADMIN on `*`. | Request access. |
 | PERMISSION_DENIED | WATCH CATALOG lacks MONITOR and ADMIN on `*`, or the watch lost them, or MANAGES USERS when it shows users (sent best-effort before the connection closes). | Request access. |
 | BUSY | A watcher or catch-up worker limit is reached. | Close another watcher or retry later. |
-| SLOT_BUSY | The slot, or a partition the watch asks for, already has a watcher. | Close its existing watcher, or watch other partitions. |
+| SLOT_BUSY | A manual claim overlaps another watch, the slot is using the other watch mode, the member name is reserved, or the group is full. | Release the conflicting watch or wait for its reservation to expire. |
 | SLOT_LOST | Retained history exceeds its limit, or a projected column was dropped. | Rebuild state and recreate the slot. |
 | INVALID_ARGUMENT reason=slot_filters | WATCH or conditional creation uses different slot filters, or conditional creation gives another OWNER or partition count. | Inherit its filters or create another slot. |
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
 | OUT_OF_RANGE | An older slot file has insufficient space to record the first authenticated watch's user name. | Free room in the table's slot records before attaching. |
 | INVALID_ARGUMENT | ACK exceeds the last fully delivered position. | Acknowledge only processed events. |
+| INVALID_ARGUMENT reason=slot_generation | The ACK generation is missing or mismatches the member's watch, or an ACK for a manual watch includes a generation. | Use the generation supplied by the current member watch. |
 | INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`) or a catalog watch, or with axes other than the table's; an open watch keeps its areas. | Watch the table without SLOT, or give the table's axes. |
 | INVALID_ARGUMENT | WATCH names a partition the slot does not have, or MIGRATE gives PARTITIONS. | Name partitions below the slot's count; create a partitioned slot outside MIGRATE. |
 | INVALID_ARGUMENT | You run WATCH, CREATE SLOT or DROP SLOT on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
@@ -179,7 +182,7 @@ SHOW SLOTS preserves its IDs and uses null for names that no longer exist.
 SHOW SLOTS `revision` is the durable revision recorded for the table's slots, which slot delivery never passes; it advances with each durable frontier pass (`--slot-sync-ms`).
 `lag_revisions` is how far `acked` is below `revision`, counted in revision numbers, gaps included.
 `retained_bytes` is the history the slot keeps after `acked`: how many bytes its consumer is behind.
-`attached` is true while any watch holds the slot or one of its partitions; a WATCH asking for a held partition answers SLOT_BUSY unless it uses TAKEOVER.
+`attached` is true while any watch holds the slot or one of its partitions. A manual watch asking for a held partition can use TAKEOVER on another manual watch.
 `peer` gives the sole attached watch's client as `[address]:port`, as SHOW CONNECTIONS names it. It is visible to that user, ADMIN on `*`, and MONITOR. It is null for other viewers, when the address is unknown, or when zero or several watches are attached.
 `last_ack_ms` is the elapsed time in milliseconds since the most recent accepted ACK among the attached watches, or null until one of them has acknowledged.
 Each partition reports the peer and ACK age of its holder. The same peer visibility rule applies. Both fields are null for an unattached partition, and the age is null until the holder accepts its first ACK.
@@ -198,7 +201,7 @@ After ordinary UNWATCH, the subscription is removed and its configured history l
 
 Slot delivery stops at the durable frontier, including in relaxed mode.
 ACK persistence is asynchronous; UNWATCH persists that watch's eligible ACK before returning.
-When a slot watch ends after losing access or exceeding an ACK or output deadline, its claim is released before the terminal reply or socket closure; reconnecting does not wait for background watch cleanup.
+When a manual slot watch ends after losing access or exceeding an ACK or output deadline, its claim is released before the terminal reply or socket closure. For member lifecycle rules, see [Member groups](#member-groups).
 After a crash, changes can repeat.
 Store the applied position atomically with your own output to prevent duplicate effects.
 
@@ -229,6 +232,25 @@ A partition is held by one watch at a time. TAKEOVER reserves all requested part
 A restore or SWAP TABLES marks every partition to resync; a watch starts with resync while any of its partitions has the mark.
 MIGRATE does not create partitioned slots.
 A table's slot records hold at most 1024 slots in 1 MiB, and a partition takes 9 bytes of them, so about 450 slots of 256 partitions fill them; CREATE SLOT beyond that answers OUT_OF_RANGE.
+
+### Member groups
+
+With a slot of two or more partitions, start one WATCH per worker connection using a unique member name.
+
+```cql
+WATCH feed_demo SLOT 'workers' MEMBER 'worker_a' ACK TIMEOUT 30000
+WATCH feed_demo SLOT 'workers' MEMBER 'worker_b' ACK TIMEOUT 30000
+```
+
+The server assigns the partitions. The WATCH reply contains `epoch`, `revision`, a bulk string `generation` and the sorted list `partitions`. Quote the generation from the latest WATCH reply in `ACK revision GENERATION 'token'`. Each writer incarnation uses fresh generations, so a buffered ACK from before a restart is rejected.
+UNWATCH leaves the group. A watch with an unacknowledged mutation times out after the configured interval from the oldest fully sent mutation. If the connection drops first, the server reserves its assignment for the configured interval from detection of the disconnect. A disconnect detected after the ACK deadline ends the watch without a second reservation interval. Both deadlines use the server's monotonic clock. ACK TIMEOUT accepts 1 through 2147483647 milliseconds for members.
+Pending member output also has a write-progress deadline of `--client-io-timeout-ms`, even before the first mutation is fully sent. The server treats a stalled transport as a disconnect.
+
+When a member's share changes, its old watch saves accepted ACKs and sends `[rebalance, epoch, revision]` before returning to ordinary statements. The revision is the lowest saved position of that watch's previous partitions. If the socket cannot send the push at a frame boundary immediately, it closes. Use the same member name and timeout to WATCH again within the timeout interval. Its next WATCH identifies its current assignment and generation.
+
+One watch owns a partition at a time. The new watch starts from the saved position of each partition and sees that partition's changes in increasing revision order. Unacknowledged changes can replay, including on partitions the member keeps. ACKs from the old watch cannot advance the new watch.
+The group keeps its assignments in memory. After restart, workers join again and resume from the persisted per-partition positions.
+Manual watches and group members use a slot at different times. The number of members is bounded by the partitions available to the group. A disconnected reservation can temporarily reduce that capacity. SHOW SLOTS reports saved positions and live holders, so a reserved partition can appear unattached.
 
 ## WATCH CATALOG
 

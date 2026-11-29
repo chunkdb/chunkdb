@@ -60,6 +60,8 @@ struct FeedOptions {
     std::function<void()> notify{};
     // A slot watch's partitions of a partitioned slot; empty for every partition.
     std::vector<std::uint16_t> partitions{};
+    // An explicitly named member of a partitioned slot's group.
+    std::optional<std::string> member{};
 };
 
 struct FeedBlockChange {

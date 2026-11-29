@@ -47,6 +47,7 @@ Use IF VERSION for equality checks against the containing chunk, including chang
 Use IF with a [condition](#conditions) to test the block's own values in the same step as the write.
 Add RETURNING to SET BLOCK or DELETE BLOCK to receive the block before or after the write in the same reply; see [Blocks](reference/BLOCKS.md#returns).
 Add PUBLISH to a write to deliver an application message in its commit's change; see [Blocks](reference/BLOCKS.md#publish).
+`WATCH table SLOT 'name' MEMBER 'worker' ACK TIMEOUT ms` joins a partitioned slot and returns the assigned partitions and the token to quote in `ACK revision GENERATION 'token'`. After a `rebalance` push, issue WATCH again with the same member name and timeout. See [Member groups](reference/FEED.md#member-groups).
 
 ## Conditions
 

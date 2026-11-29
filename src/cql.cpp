@@ -1628,7 +1628,16 @@ class Parser {
             return Rollback{};
         }
         if (Accept("unwatch")) return Unwatch{};
-        if (Accept("ack")) return Ack{.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max())};
+        if (Accept("ack")) {
+            Ack ack{.revision = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max())};
+            if (Accept("generation")) {
+                const auto& token = Peek();
+                if (token.kind != TokenKind::kText || token.text.empty())
+                    Fail(token.column, "expected a nonempty quoted ACK generation");
+                ack.generation = Take().text;
+            }
+            return ack;
+        }
         if (Accept("watch")) {
             Watch watch;
             // CATALOG is a keyword here: a table named catalog cannot be watched.
@@ -1653,6 +1662,9 @@ class Parser {
                 } else if (Accept("takeover")) {
                     if (watch.takeover) Fail(column, "TAKEOVER is given twice");
                     watch.takeover = true;
+                } else if (Accept("member")) {
+                    if (watch.member) Fail(column, "MEMBER is given twice");
+                    watch.member = SlotName();
                 } else if (Accept("partition")) {
                     if (!watch.partitions.empty()) Fail(column, "PARTITION is given twice");
                     do {
@@ -1675,6 +1687,10 @@ class Parser {
             if (watch.ack_timeout_ms && !watch.slot) Fail(1, "ACK TIMEOUT requires SLOT");
             if (watch.takeover && !watch.slot) Fail(1, "TAKEOVER requires SLOT");
             if (!watch.partitions.empty() && !watch.slot) Fail(1, "PARTITION requires SLOT");
+            if (watch.member && (!watch.slot || !watch.ack_timeout_ms))
+                Fail(1, "MEMBER requires SLOT and ACK TIMEOUT");
+            if (watch.member && (watch.takeover || watch.after || !watch.partitions.empty()))
+                Fail(1, "MEMBER cannot be combined with TAKEOVER, AFTER or PARTITION");
             return watch;
         }
         if (Accept("scan")) {

@@ -499,12 +499,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 auto reopened = OpenStore(request.table, table->dir_, table->geometry().config(), 0U, next_options);
                 if (unsynced) reopened->AdoptUnsynced(*unsynced);
                 if (request.kind == MigrationRequest::Kind::kDropSlot) {
-                    const auto at = table->slot_claims_.find(request.slot);
-                    if (at != table->slot_claims_.end()) {
-                        for (const auto& held : at->second)
-                            if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
-                        table->slot_claims_.erase(at);
-                    }
+                    table->InvalidateFeedSlotClaims(request.slot);
                     table->slot_ack_state_->Erase(request.slot);
                 }
                 table->EndExclusive(std::move(reopened), next_options);
@@ -1086,12 +1081,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             auto reopened = OpenStore(request.table, table->dir_, table->geometry().config(), 0U, next_options);
             if (unsynced) reopened->AdoptUnsynced(*unsynced);
             for (const auto& slot : dropped_slots) {
-                const auto at = table->slot_claims_.find(slot);
-                if (at != table->slot_claims_.end()) {
-                    for (const auto& held : at->second)
-                        if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
-                    table->slot_claims_.erase(at);
-                }
+                table->InvalidateFeedSlotClaims(slot);
                 table->slot_ack_state_->Erase(slot);
             }
             table->EndExclusive(std::move(reopened), next_options);

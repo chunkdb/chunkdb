@@ -203,6 +203,7 @@ class FeedIo::ReservedSlot final : public SlotWatchReservation {
             // If shutdown already drained the worker, the connection owns
             // cleanup. The worker never sees a watch whose bind is in flight.
             if (io->catchup_stop_) return;
+            state->member_transport_ = !state->member_generation().empty();
             state->hook_.store(io->hook_.load(std::memory_order_acquire), std::memory_order_release);
             io->slots_.push_back(std::move(state));
             io->slot_count_.store(io->slots_.size(), std::memory_order_release);
@@ -259,15 +260,15 @@ void FeedIo::CatchUp() {
 void FeedIo::Queue(Watch& watch, std::shared_ptr<const std::string> bytes, std::optional<std::uint64_t> revision, bool charged, bool excess) {
     watch.output.push_back({std::move(bytes), revision, charged, excess});
     watch.bytes += watch.output.back().bytes->size();
-    // While this queue holds frames from the shared excess pool, it must make
-    // write progress at least once per client I/O timeout, so a reader that
-    // stops cannot hold the pool. Earlier charged output was already sent.
-    if (excess && watch.excess_frames++ == 0U) watch.excess_progress = std::chrono::steady_clock::now();
+    // A reader that stops cannot hold the excess pool or a group assignment
+    // indefinitely, even before a complete mutation starts an ACK deadline.
+    if (excess) ++watch.excess_frames;
+    if (!watch.write_progress && (excess || watch.IsMember())) watch.write_progress = std::chrono::steady_clock::now();
 }
 bool FeedIo::ExpireStalledWrite(Watch& watch, std::chrono::steady_clock::time_point now) {
     const auto timeout = std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
     // A closing watch writes nothing until the worker releases its slot; that wait is not the client's.
-    if (watch.dead || watch.closing || watch.excess_frames == 0U || now < watch.excess_progress + timeout) return false;
+    if (watch.dead || watch.closing || !watch.write_progress || now < *watch.write_progress + timeout) return false;
     LogMessage(LogLevel::kWarn, LogComponent::kServer, "slot watch made no write progress",
         {{"unsent_bytes", std::to_string(watch.bytes)}, {"timeout_ms", std::to_string(timeout.count())}});
     watch.dead = true;
@@ -284,6 +285,7 @@ void FeedIo::ReleaseOutput(Watch& watch, const std::shared_ptr<SlotWatch>& slot)
         }
     }
     watch.output.clear(); watch.bytes = 0U; watch.offset = 0U; watch.excess_frames = 0U;
+    watch.write_progress.reset();
     if (released) Wake();
 }
 bool FeedIo::ReadyToEnd(Watch& watch) {
@@ -313,6 +315,7 @@ bool FeedIo::Permitted(Watch& watch) {
         for (const auto& output : watch.output)
             if (output.charged) slot->Consumed(output.bytes->size());
     watch.output.clear(); watch.bytes = 0U; watch.excess_frames = 0U;
+    watch.write_progress.reset();
     Queue(watch, std::make_shared<const std::string>(
         right->catalog() ? CommandEngine::LostCatalogWatchReply(state == ReadRightCheck::State::kNoUser)
             : CommandEngine::LostWatchReply(state == ReadRightCheck::State::kNoUser, right->table())));
@@ -323,18 +326,27 @@ bool FeedIo::Permitted(Watch& watch) {
 void FeedIo::Pull(Watch& watch, std::size_t share) {
     if (watch.close || watch.dead) return;
     if (const auto& slot = watch.connection->session.slot_watch) {
-        if (slot->TakingOver() && !slot->Finished()) return;
-        if (slot->AckTimedOut() || slot->TakingOver()) {
+        const bool takeover = slot->TakingOver();
+        const bool rebalance = slot->Rebalancing();
+        if ((takeover || rebalance) && !slot->Finished()) return;
+        if (slot->AckTimedOut() || takeover || rebalance) {
             // A dead consumer cannot be allowed to hold the connection while
             // buffered mutations drain. Never inject an error inside a partial
             // RESP frame or replace SSL_write's pinned retry buffer.
+            if (watch.return_ready) return;
             if (watch.offset != 0U || watch.write_size != 0) { watch.dead = true; return; }
             ReleaseOutput(watch, slot);
-            if (slot->TakingOver()) {
+            if (takeover) {
                 Queue(watch, std::make_shared<const std::string>(Protocol::Error("KILLED", "slot ownership was taken over",
                     {{"reason", "slot_takeover"}})), {}, false);
-            } else if (auto terminal = slot->Take(128U))
+            } else if (auto terminal = slot->Take(std::numeric_limits<std::size_t>::max(), true)) {
                 Queue(watch, std::move(terminal->bytes), terminal->revision, terminal->charged);
+                if (rebalance && terminal->resume) {
+                    watch.unwatch = true;
+                    watch.return_ready = true;
+                    return;
+                }
+            }
             watch.close = true;
             watch.close_immediate = true; // One best-effort nonblocking terminal write, then close.
             return;
@@ -457,8 +469,9 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
     Wake(); // Fair batches; entries still in the ring must not be stranded.
 }
 void FeedIo::Read(Watch& watch) {
+    const auto& slot = watch.connection->session.slot_watch;
     if (watch.unwatch || watch.close || watch.dead || watch.area_reply ||
-        (watch.connection->session.slot_watch && watch.connection->session.slot_watch->TakingOver())) return;
+        (slot && (slot->TakingOver() || slot->Rebalancing()))) return;
     auto& connection = *watch.connection;
     for (std::size_t i = 0; i < 64U; ++i) {
         // Reserve room for a bounded invalid-ACK reply before accepting more
@@ -493,8 +506,12 @@ void FeedIo::Read(Watch& watch) {
                         // The worker may have queued a terminal error after
                         // the last change was sent. Drain that cause before
                         // handling any more controls on the ended stream.
-                        if (connection.session.slot_watch->Ack(ack->revision) == SlotWatch::AckResult::kTerminal) return;
-                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                        const auto result = connection.session.slot_watch->Ack(ack->revision, ack->generation);
+                        if (result == SlotWatch::AckResult::kTerminal) return;
+                        if (result == SlotWatch::AckResult::kStaleGeneration)
+                            Queue(watch, std::make_shared<const std::string>(Protocol::Error("INVALID_ARGUMENT",
+                                "ACK generation does not match the watch", {{"reason", "slot_generation"}})));
+                        else if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(FeedDeliveryTestHook::Point::kAfterSlotAck, 0U);
                     }
                     catch (const std::invalid_argument& error) {
@@ -590,7 +607,6 @@ void FeedIo::Write(Watch& watch) {
 }
 void FeedIo::Advance(Watch& watch, std::size_t bytes) {
     watch.bytes -= bytes;
-    if (watch.excess_frames != 0U) watch.excess_progress = std::chrono::steady_clock::now();
     while (bytes != 0U) {
         const auto take = std::min(bytes, watch.output.front().bytes->size() - watch.offset);
         if (watch.output.front().charged && watch.connection->session.slot_watch) {
@@ -606,6 +622,11 @@ void FeedIo::Advance(Watch& watch, std::size_t bytes) {
             watch.output.pop_front();
             watch.offset = 0U;
         }
+    }
+    if (watch.write_progress) {
+        if (watch.excess_frames != 0U || (watch.IsMember() && !watch.output.empty()))
+            watch.write_progress = std::chrono::steady_clock::now();
+        else watch.write_progress.reset();
     }
     if (watch.offset != 0U)
         if (auto* hook = hook_.load(std::memory_order_acquire))
@@ -723,8 +744,14 @@ void FeedIo::Run() {
                     // A terminal reply is observable before EOF: release the
                     // slot before either can prompt a reconnect.
                     const bool close_wait = (watch.close || watch.dead) && !ReadyToEnd(watch);
-                    const bool takeover_wait = slot && slot->TakingOver() && !slot->Finished();
-                    if (!watch.dead && !close_wait && !takeover_wait && (!watch.connection->tls || watch.read_wait != POLLOUT)) Write(watch);
+                    const bool rebalance = slot && slot->Rebalancing();
+                    const bool handoff_wait = slot && ((slot->TakingOver() && !slot->Finished()) ||
+                        (rebalance && !watch.return_ready && !watch.close));
+                    if (!watch.dead && !close_wait && !handoff_wait &&
+                        (!watch.connection->tls || watch.read_wait != POLLOUT)) Write(watch);
+                    // The push is best effort. A stalled control must not
+                    // hold up a new owner or leave a partial RESP stream.
+                    if (rebalance && watch.return_ready && !watch.output.empty()) watch.dead = true;
                     if (watch.close_immediate && !close_wait) watch.dead = true;
                     (void)ExpireStalledWrite(watch, std::chrono::steady_clock::now());
                     if (watch.read_paused && watch.bytes <= std::max<std::size_t>(watch.share, 128U) - 128U)
@@ -767,9 +794,10 @@ void FeedIo::Run() {
                 if (watch.closing) continue;
                 short events = (watch.unwatch || watch.close || watch.read_paused || watch.area_reply) ? 0 : watch.read_wait;
                 if (!watch.output.empty()) events |= watch.write_wait;
-                if (watch.connection->session.slot_watch && watch.connection->session.slot_watch->TakingOver()) events = 0;
-                if (watch.connection->tls && watch.write_size != 0 &&
-                    !(watch.connection->session.slot_watch && watch.connection->session.slot_watch->TakingOver())) events = watch.write_wait;
+                const auto& slot = watch.connection->session.slot_watch;
+                const bool handoff = slot && (slot->TakingOver() || slot->Rebalancing());
+                if (handoff) events = 0;
+                if (watch.connection->tls && watch.write_size != 0 && !handoff) events = watch.write_wait;
                 descriptors.push_back({watch.connection->socket, events, 0});
                 polled_watches.push_back(index);
                 const auto wait_until = [&](std::chrono::steady_clock::time_point at) {
@@ -782,9 +810,10 @@ void FeedIo::Run() {
                     // Buffered pushes and a replacement reply can advance after earlier output drains.
                     if (watch.output.empty() && (!watch.merge.empty() || watch.held || watch.area_reply)) wait_until(now);
                 }
-                if (watch.excess_frames != 0U && !watch.dead) wait_until(watch.excess_progress + std::chrono::milliseconds(server_.config_.client_io_timeout_ms));
+                if (watch.write_progress && !watch.dead)
+                    wait_until(*watch.write_progress + std::chrono::milliseconds(server_.config_.client_io_timeout_ms));
 #ifdef CHUNKDB_WITH_OPENSSL
-                if (watch.write_size == 0 && !watch.unwatch && !watch.close && !watch.read_paused && !watch.area_reply && watch.connection->tls &&
+                if (!handoff && watch.write_size == 0 && !watch.unwatch && !watch.close && !watch.read_paused && !watch.area_reply && watch.connection->tls &&
                     SSL_pending(watch.connection->tls) > 0) buffered_tls = true;
 #endif
             }
