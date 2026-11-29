@@ -1,4 +1,4 @@
-# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE
+# CREATE TABLE, ALTER TABLE, DROP TABLE, CREATE INDEX, DROP INDEX, RECOVER TABLE, SWAP TABLES, SHOW TABLES, DESCRIBE, SHOW STATUS, ENABLE FEATURE
 
 You define a table's columns, inspect its schema, and change or remove it.
 A schema defines the names, types, defaults, and nullability of its columns.
@@ -160,6 +160,28 @@ Read-only servers return null for revision because they cannot establish the wri
 A fenced table also returns null for revision.
 The `dims` field is 2 or 3 and determines coordinate and geometry tuple lengths.
 The `chunk_columns` list uses the same column-description maps as `columns`.
+
+## Secondary indexes
+
+```cql
+CREATE INDEX [IF NOT EXISTS] name ON table (column)
+DROP INDEX [IF EXISTS] name ON table
+```
+
+Both statements return `OK` and require ADMIN on the named table. They run on a read-write server with exclusive access to the data directory, outside transactions and migration units.
+Index names are lowercase identifiers of at most 63 bytes, unique within the table. A table can have up to 16 indexes, each on one fixed-width block column with a key at most 256 bytes.
+Drop an index before dropping, renaming or changing the type of its column.
+Followers can have local index definitions, and APPLY maintains their entries.
+
+CREATE INDEX waits for the table's active work and holds the table while it builds the index from existing chunks. SHOW CONNECTIONS reports `chunks_done` and `chunks_total` while it builds.
+CANCEL, KILL CONNECTION or a statement timeout before publication leaves the definition absent and removes the owned build files.
+If the server cannot confirm the manifest replacement is durable, it returns OUTCOME_UNKNOWN and fences the table. RECOVER TABLE or a restart settles the definition.
+IF NOT EXISTS succeeds when the index name exists, and IF EXISTS succeeds when the index name is absent. An unguarded conflict or missing name returns INVALID_ARGUMENT with `reason=index_exists` or `reason=index_not_found`.
+
+DESCRIBE adds an `indexes` array when the table has indexes.
+Each entry has `name`, `column`, `prefix` (null), and `state` (`ready`).
+CREATE INDEX and DROP INDEX change that same array in [WATCH CATALOG](FEED.md#watch-catalog), which emits a table `alter`.
+GET BLOCKS and other read statements continue to use their existing read paths.
 
 ## Errors
 
@@ -337,6 +359,8 @@ Fixed chunk payload is at most 67108864 bytes, including nullable-column validit
 See [Server flags](../SERVER_FLAGS.md#table-geometry).
 
 ## Feature activation
+
+CREATE INDEX and DROP INDEX manage the table-local `secondary_indexes` feature. ENABLE FEATURE refuses it with `INVALID_ARGUMENT reason=table_local_feature`.
 
 `SHOW STATUS` requires MONITOR or ADMIN on `*` and reports recorded directory and table features.
 `tables` lists the tables whose features can be read; a table's `state` is `ok`, `fenced` with the fence reason, or `frozen`.

@@ -179,6 +179,7 @@ add_library(chunkdb_core STATIC
     src/world_read_3d.cpp
     src/zrle.cpp
     src/secondary_index.cpp
+    src/table_indexes.cpp
     src/table_disk_guard.cpp
 )
 
@@ -476,6 +477,8 @@ if(CHUNKDB_BUILD_TESTS)
     if(MINGW)
         target_link_options(chunkdb_typed_chunk_form_size_test PRIVATE -static-libstdc++ -static-libgcc)
     endif()
+
+    target_link_libraries(chunkdb_secondary_index_test PRIVATE chunkdb_tools)
 
     # Its crash children verify the recovered directory.
     target_link_libraries(chunkdb_table_tombstones_test PRIVATE chunkdb_tools)

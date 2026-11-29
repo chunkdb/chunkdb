@@ -3,7 +3,7 @@
 chunkdb has no query planner and does not join tables.
 Each statement reads or writes one table at the coordinates you name, and a transaction covers one table.
 This page shows what to do instead, in the [CLI shell](QUICK_START.md#2-connect-the-shell).
-Lookup by value needs secondary indexes, which chunkdb does not have yet; see [Known limitations](KNOWN_LIMITATIONS.md) and keep a derived table keyed by the value instead.
+For indexed lookups by value, use a derived table keyed by that value. See [Known limitations](KNOWN_LIMITATIONS.md).
 
 ## Keep data read together in one table
 

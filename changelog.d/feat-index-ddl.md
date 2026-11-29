@@ -1,0 +1,1 @@
+- Add fixed-width CREATE INDEX and DROP INDEX, with build progress, checkpointed indexes, recovery checks, and definitions in DESCRIBE and WATCH CATALOG (#147)

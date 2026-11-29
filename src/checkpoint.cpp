@@ -133,6 +133,7 @@ void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lo
 void ChunkStore::MaybeCheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
+    IndexCheckpoint flush_indexes,
     bool* out_image_committed) {
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
@@ -158,7 +159,7 @@ void ChunkStore::MaybeCheckpointChunk(
 
     // A failed background checkpoint is retried inline on the next eligible
     // write so the error reaches a caller instead of only the log.
-    if (CheckpointChunk(chunk_coord, chunk, out_image_committed))
+    if (CheckpointChunk(chunk_coord, chunk, out_image_committed, nullptr, flush_indexes))
         chunk->background_checkpoint_failed = false;
 }
 
@@ -189,7 +190,8 @@ bool ChunkStore::CheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     bool* out_image_committed,
-    std::unique_lock<RegularChunkMutex>* release) {
+    std::unique_lock<RegularChunkMutex>* release,
+    IndexCheckpoint flush_indexes) {
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
     }
@@ -218,6 +220,10 @@ bool ChunkStore::CheckpointChunk(
     // rollback intent still needs at the next start; replacing that WAL with
     // an image would make the store unopenable.
     ThrowIfDurabilityPoisoned();
+    // Runs can lead the image (or another chunk's WAL). Recovery compares
+    // revisions before it trusts them. Flush before replacing the replay
+    // base, so failure keeps the checkpoint eligible for retry.
+    flush_indexes(*this);
     // The image and the WAL change, in relaxed mode without a sync.
     chunk->wal_boundary_durable = false;
     if (!ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) {

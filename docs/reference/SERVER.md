@@ -103,7 +103,7 @@ Connection identifiers are exact unsigned integers scoped to the server process.
 A user may list and control connections of the same live user incarnation; ADMIN on `*` permits access to all connections, and MONITOR lists all connections without controlling them.
 Dropping and recreating a user does not grant the replacement user access to the previous user's connections.
 An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains only the statement verb.
-`progress` is null unless RESTORE TABLE is copying or awaiting publication, or BACKUP STREAM is sending its file inventory and contents.
+RESTORE TABLE and BACKUP STREAM report file and byte progress. CREATE INDEX adds `chunks_done` and `chunks_total` to the progress map, with the file and byte counters set to zero. Between statements that report progress, the field is null.
 A listing that exceeds the response limit returns OUT_OF_RANGE without a partial listing.
 Missing, idle, self-cancelled, and decision-entered statements return `cancelled: false`.
 Killing a connection preserves the real outcome of a statement that already entered its decision boundary.

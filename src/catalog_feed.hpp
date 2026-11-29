@@ -85,8 +85,10 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // Runs after a statement of `user` (empty: none) that Begin started, finished
     // or failed: takes its revision and publishes under it the records of
     // `scope` that differ from the published ones. Without a decision it only
-    // releases the mark. A write or read failure ends watches with INTERNAL.
-    void Refresh(const CatalogScope& scope, std::string_view user, bool decided = true) noexcept;
+    // releases the mark. An uncertain decision holds the mark and publishes
+    // nothing until a refresh can read the recovered table. A read or write
+    // failure ends watches with INTERNAL.
+    void Refresh(const CatalogScope& scope, std::string_view user, bool decided = true, bool uncertain = false) noexcept;
     // Starts at the current revision; the first push holds the whole catalog.
     // With `after` of this epoch at a revision the history still holds, or at
     // the current one, it starts there instead; with another `after` the first

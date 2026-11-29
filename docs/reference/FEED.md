@@ -201,7 +201,7 @@ For a slot, ACK of the merged revision acknowledges every merged change; after a
 
 ## WATCH CATALOG
 
-WATCH CATALOG streams changes to tables, columns, users, grants and slots.
+WATCH CATALOG streams changes to tables, columns, indexes, users, grants and slots.
 It needs MONITOR or ADMIN on `*`; users, grants and slot owners appear only with MANAGES USERS.
 The reply is `{epoch, revision}`: the catalog epoch, and the catalog revision the watch starts at; one revision of an epoch names one catalog state.
 Without `AFTER`, the first push holds the whole catalog as one `create` for each visible table, user and slot.
@@ -212,7 +212,7 @@ When no visible change is pending, `[progress, epoch, revision]` advances the wa
 A progress push or a later visible change can advance past several revisions that changed nothing the watch can see.
 An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn]`, with `txn` null; `user` names the user whose statement sent the event, and is null in the whole-catalog event and for watches without MANAGES USERS.
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
-A table's `data` is its DESCRIBE map without `revision`, so columns, CHECK constraints and options changes appear as `alter`.
+A table's `data` is its DESCRIBE map without `revision`, so changes to columns, CHECK constraints, indexes and options appear as `alter`. CREATE INDEX adds the index to the table record and DROP INDEX removes it.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
 A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including both `area` and `areas`.
 Changes to a slot's position, lag or loss state leave its catalog record as it was.

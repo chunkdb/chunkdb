@@ -115,7 +115,7 @@ std::vector<std::function<void()>> CatalogFeed::NotifiesLocked() const {
     return notifies;
 }
 
-void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool decided) noexcept {
+void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool decided, bool uncertain) noexcept {
     std::vector<std::function<void()>> notifies;
     {
         std::lock_guard refresh(refresh_mutex_);
@@ -123,6 +123,12 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
           // Returns leave only this step; the wakes below always run.
           const auto publish = [&] {
             // Under refresh_mutex_: revisions are published in the order they are taken.
+            if (uncertain) {
+                clock_->Hold(true);
+                (void)clock_->End(false);
+                retry_.insert(scope.tables.begin(), scope.tables.end());
+                return;
+            }
             const std::uint64_t revision = clock_->End(decided);
             if (!decided) return;
             {

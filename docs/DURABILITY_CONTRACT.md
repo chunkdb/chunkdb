@@ -30,6 +30,19 @@ A **checkpoint** saves a chunk image so recovery can discard earlier log records
 Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
 A message a write or transaction publishes is stored in its WAL frame, so it has exactly the durability of that write or COMMIT: a crash keeps both or loses both; see [Messages](design/MESSAGES.md).
 
+## Secondary indexes
+
+CREATE INDEX syncs the built index and then publishes the definition with a synced table manifest replacement. DROP INDEX syncs removal of the definition before its files are removed.
+A crash before definition publication can leave private build files with a checked owner. Writer startup syncs a visible index definition before serving it, and syncs visible removal before deleting an owned orphan directory.
+If the directory sync after manifest replacement fails, the server attempts to complete it before reopening. If that also fails, the table is fenced and the server returns OUTCOME_UNKNOWN without settling the catalog mark. RECOVER TABLE first syncs the table directory before reopening it.
+Both statements require a single writer.
+
+Chunk mutations stage index entries before their durability decision and publish them while the producing chunk locks are still held. Transaction COMMIT and APPLY publish all their changed chunks' index entries in that same commit.
+Index runs are derived state. A checkpoint flushes index deltas before replacing its chunk's replay base. FLUSH WAL makes chunk WAL durable and does not flush index deltas.
+A flushed index can cover a revision that relaxed durability later loses. A writer recovers the chunk state first, compares raw stored revisions, and recomputes stale entries or rebuilds a missing or damaged index.
+Backups carry the definitions and omit runs. Opening a restored table rebuilds its indexes for the restored epoch. An offline clock replacement removes index manifests before issuing a new revision ceiling.
+The verifier checks persisted coverage of checkpoint images before reconciling WAL-only changes, and checks the resulting entries against recovered chunk state. Missing index manifests are rebuildable warnings.
+
 ## Make earlier writes durable
 
 ```cql docs-check

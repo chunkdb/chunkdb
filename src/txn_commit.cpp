@@ -16,6 +16,7 @@
 
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
@@ -815,6 +816,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // Before the commit point: a failure goes back to the boundaries.
     bool commit_durable = true;
     std::string commit_sync_error;
+    IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes;
     try {
         for (std::size_t i = 0; i <= changes.size(); ++i) {
             if (ConsumeFailpointAt("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", i)) {
@@ -834,38 +836,46 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
         CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
-        // Replacing the intent with its commit form is the commit point.
-        bool replaced = false;
-        try {
-            AtomicWrite(
-                intent_path,
-                commit_record,
-                /*fsync_file=*/true,
-                /*fsync_directory=*/true,
-                &replaced,
-                "CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", true, EnterStatementDecision);
-        } catch (...) {
-            if (!replaced) {
-                throw;
+        flush_indexes = CommitWithSecondaryIndexes(version, [&](const auto& stage) {
+            for (const auto& change : changes) {
+                const auto& state = change.write->state;
+                stage(change.target->coord, state.presence_bitmap, state.payload, state.vars);
             }
-            // The commit form is visible: never go back from here. Complete
-            // the directory sync it is missing.
+        }, [&](const auto& publish) {
+            // Replacing the intent with its commit form is the commit point.
+            bool replaced = false;
             try {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE")) {
-                    throw std::runtime_error("injected transaction commit-intent completion sync failure");
-                }
-                SyncDirectoryPath(intent_dir);
+                AtomicWrite(
+                    intent_path,
+                    commit_record,
+                    /*fsync_file=*/true,
+                    /*fsync_directory=*/true,
+                    &replaced,
+                    "CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", true, EnterStatementDecision);
             } catch (...) {
-                // Nothing here may throw into the rollback below: the commit
-                // form is visible.
-                commit_durable = false;
+                if (!replaced) {
+                    throw;
+                }
+                // The commit form is visible: never go back from here. Complete
+                // the directory sync it is missing.
                 try {
-                    commit_sync_error = CurrentExceptionMessage();
+                    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE")) {
+                        throw std::runtime_error("injected transaction commit-intent completion sync failure");
+                    }
+                    SyncDirectoryPath(intent_dir);
                 } catch (...) {
-                    commit_sync_error.clear();
+                    // Nothing here may throw into the rollback below: the commit
+                    // form is visible.
+                    commit_durable = false;
+                    try {
+                        commit_sync_error = CurrentExceptionMessage();
+                    } catch (...) {
+                        commit_sync_error.clear();
+                    }
                 }
             }
-        }
+            publish();
+        });
     } catch (...) {
         const std::string error = CurrentExceptionMessage();
         // Nothing is committed: the WALs go back to their boundaries, then
@@ -1045,7 +1055,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 // Not a std::exception: whatever is thrown is contained.
                 throw 86;
             }
-            MaybeCheckpointChunk(change.target->coord, chunk);
+            MaybeCheckpointChunk(change.target->coord, chunk, flush_indexes);
         } catch (...) {
             log_contained("transaction committed in WAL but inline checkpoint failed; retaining WAL for retry", version);
         }

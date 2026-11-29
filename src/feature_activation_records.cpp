@@ -30,7 +30,8 @@ void Crash(const char* name) { if (ConsumeFailpointEnv(name)) ExitAbruptly(86); 
 void ValidateStructure(const FeatureActivationJournal& journal) {
     if (journal.data_dir_id == StoreId{}) Bad("zero data-directory identity");
     const auto known = std::find_if(kFeatureRegistry.begin(), kFeatureRegistry.end(),
-        [&](const auto& entry) { return entry.incompat == journal.feature && entry.incompat != kFeatureActivation; });
+        [&](const auto& entry) { return entry.incompat == journal.feature && entry.incompat != kFeatureActivation &&
+            entry.incompat != kFeatureSecondaryIndexes; });
     if (known == kFeatureRegistry.end()) Bad("unknown or directory-only feature");
     if (journal.feature == kFeatureCommitGroups) {
         if (!journal.commit_owner || journal.commit_owner->role != CommitOwnerRole::kCatalog ||

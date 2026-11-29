@@ -36,7 +36,7 @@ The next write of a rebuilt table gets a revision at or above its printed next r
 ## What the rebuild does
 
 - It takes the writer lock, so it refuses while a server has the directory open.
-- It runs the `chunkdb_verify` checks on every table and writes their findings to standard error.
+- It runs the `chunkdb_verify` checks on authoritative table records and writes their findings to standard error. Secondary index runs are derived from those records.
 - It reads the highest revision of chunk images, WALs, archived WALs and their bases, coordinate files, transaction intents, slot positions and the restore lineage.
 - Damage other than a missing or malformed clock or initialized marker refuses the whole directory, and no file changes.
 - A pending Windows swap must be finished by a writer start before rebuilding clocks.
@@ -46,7 +46,7 @@ The next write of a rebuilt table gets a revision at or above its printed next r
 - The margin covers revisions given out but never written, such as relaxed-durability writes lost in a crash.
 - A table whose marker is missing or invalid also gets a new one, and its line ends with `marker rewritten`.
 - A clock is never lowered.
-- It writes the clock and then the initialized marker, each synced and replaced atomically.
+- Before replacing a clock, it removes and syncs the affected secondary index manifests so the next writer rebuilds the runs. It writes the clock and then the initialized marker, each synced and replaced atomically.
 
 The tool refuses a backup directory; restore the backup with `chunkdb_restore` first.
 It exits with 0 after the rebuild, 1 when it refuses, and 2 for a wrong command line.

@@ -31,6 +31,10 @@ constexpr std::size_t kRunFooterBytes = 44U;
 // An entry block holds at most this many entries or about this many bytes.
 constexpr std::size_t kBlockEntries = 512U;
 constexpr std::size_t kBlockBytes = 64U * 1024U;
+// A variable key can escape every byte, then add the terminator.
+constexpr std::size_t kMaxEncodedKeyBytes = 2U * kMaxIndexKeyBytes + 2U;
+constexpr std::size_t kMaxEntryBytes = 2U + kMaxEncodedKeyBytes + 3U * 8U + 12U;
+constexpr std::size_t kMaxBlockBody = kBlockBytes - 1U + kMaxEntryBytes;
 constexpr std::string_view kManifestName = "manifest";
 constexpr std::string_view kManifestTemporaryName = "manifest.tmp";
 constexpr std::string_view kRunPrefix = "run-";
@@ -133,6 +137,7 @@ void PutEntry(std::vector<std::uint8_t>& out, const IndexEntry& entry, std::uint
 IndexEntry ReadEntry(Reader& reader, std::uint8_t dims) {
     IndexEntry entry;
     const auto length = reader.U16();
+    if (length > kMaxEncodedKeyBytes) throw std::runtime_error("index run entry key is too long");
     const auto key = reader.Bytes(length);
     entry.key.assign(key.begin(), key.end());
     entry.coord = reader.Coord(dims);
@@ -205,26 +210,35 @@ class RunReader {
             chunks_at_ > blocks_at_ || blocks_at_ > block_index_at_ || block_index_at_ > size - kRunFooterBytes)
             throw std::runtime_error("index run has inconsistent section offsets");
 
-        const std::size_t row = static_cast<std::size_t>(dims_) * 8U + 12U;
-        if (chunk_count_ > (blocks_at_ - chunks_at_) / row) throw std::runtime_error("index run chunk table is truncated");
-        const auto table = ReadRange(input_, chunks_at_, blocks_at_ - chunks_at_, "index run chunk table");
-        if (table.size() != chunk_count_ * row + 4U) throw std::runtime_error("index run chunk table has another size");
-        Reader rows(table, "index run chunk table");
-        chunks_.reserve(static_cast<std::size_t>(chunk_count_));
-        for (std::uint64_t i = 0U; i < chunk_count_; ++i) {
-            IndexRunChunk chunk;
-            chunk.coord = rows.Coord(dims_);
-            chunk.revision = rows.U64();
-            chunk.entries = rows.U32();
-            if (!chunks_.empty() && !(chunks_.back().coord < chunk.coord))
-                throw std::runtime_error("index run chunk table is out of order");
-            chunks_.push_back(chunk);
-        }
-        const auto table_crc_at = rows.offset();
-        RequireCrc(std::span(table).first(table_crc_at), rows.U32(), "index run chunk table");
+        const auto span = blocks_at_ - chunks_at_;
+        if (span < 4U || (span - 4U) % row_bytes() != 0U || (span - 4U) / row_bytes() != chunk_count_)
+            throw std::runtime_error("index run chunk table length disagrees with its row count");
+        block_index_end_ = size - kRunFooterBytes;
     }
 
-    [[nodiscard]] const std::vector<IndexRunChunk>& chunks() const noexcept { return chunks_; }
+    void ForEachChunk(const std::function<void(const IndexRunChunk&)>& visit) {
+        std::optional<ChunkCoord> previous;
+        std::uint32_t checksum = 0U;
+        std::uint64_t at = chunks_at_;
+        while (at < blocks_at_ - 4U) {
+            const auto count = std::min(blocks_at_ - 4U - at, kBlockBytes / row_bytes() * row_bytes());
+            const auto table = ReadRange(input_, at, count, "index run chunk table");
+            checksum = Crc32Extend(checksum, table.data(), table.size());
+            Reader rows(table, "index run chunk table");
+            while (!rows.done()) {
+                const IndexRunChunk chunk{.coord = rows.Coord(dims_), .revision = rows.U64(), .entries = rows.U32()};
+                if (previous && !(*previous < chunk.coord))
+                    throw std::runtime_error("index run chunk table is out of order");
+                previous = chunk.coord;
+                visit(chunk);
+            }
+            at += count;
+        }
+        const auto bytes = ReadRange(input_, at, 4U, "index run chunk table checksum");
+        Reader crc(bytes, "index run chunk table checksum");
+        if (checksum != crc.U32()) throw std::runtime_error("index run chunk table checksum mismatch");
+    }
+
     [[nodiscard]] std::uint64_t entry_count() const noexcept { return entry_count_; }
     [[nodiscard]] bool MatchesDigest(const IndexRunRef& ref) {
         std::uint64_t bytes = 0U;
@@ -241,21 +255,17 @@ class RunReader {
                     throw std::runtime_error("index run holds another number of entries than its footer says");
                 return false;
             }
-            const auto head = ReadRange(input_, offset_, 8U, "index run block");
-            Reader sizes(head, "index run block");
-            const auto count = sizes.U32();
-            const auto body = sizes.U32();
-            if (block_index_at_ - offset_ < 12U || body > block_index_at_ - offset_ - 12U)
-                throw std::runtime_error("index run block is truncated");
-            auto block = ReadRange(input_, offset_, 8U + body + 4U, "index run block");
-            Reader crc{std::span<const std::uint8_t>(block).subspan(8U + body), "index run block"};
-            RequireCrc(std::span(block).first(8U + body), crc.U32(), "index run block");
+            const auto [count, body] = BlockSize(offset_);
+            const std::size_t payload_end = 8U + body;
+            const auto block = ReadRange(input_, offset_, payload_end + 4U, "index run block");
+            Reader crc{std::span<const std::uint8_t>(block).subspan(payload_end), "index run block"};
+            RequireCrc(std::span(block).first(payload_end), crc.U32(), "index run block");
             Reader reader{std::span<const std::uint8_t>(block).subspan(8U, body), "index run block"};
             pending_.clear();
             for (std::uint32_t i = 0U; i < count; ++i) pending_.push_back(ReadEntry(reader, dims_));
             if (!reader.done()) throw std::runtime_error("index run block has trailing bytes");
             next_ = 0U;
-            offset_ += 8U + body + 4U;
+            offset_ += payload_end + 4U;
             ++blocks_read_;
         }
         *entry = std::move(pending_[next_++]);
@@ -265,42 +275,60 @@ class RunReader {
 
     // Each block of the block index names an entry block and its first entry.
     void CheckBlockIndex() {
-        const auto bytes = ReadRange(input_, block_index_at_, input_size() - kRunFooterBytes - block_index_at_,
-            "index run block index");
-        Reader reader(bytes, "index run block index");
-        const auto count = reader.U32();
-        if (count != block_count_) throw std::runtime_error("index run block index has another number of blocks");
-        // Each listed block must start where the previous one ends and begin
-        // with the entry the index names.
+        std::uint64_t at = block_index_at_;
+        std::uint32_t checksum = 0U;
+        const auto take = [&](std::uint64_t size) {
+            if (size > block_index_end_ - at)
+                throw std::runtime_error("index run block index is truncated");
+            auto bytes = ReadRange(input_, at, size, "index run block index");
+            at += size;
+            checksum = Crc32Extend(checksum, bytes.data(), bytes.size());
+            return bytes;
+        };
+        const auto header = take(4U);
+        Reader index_header(header, "index run block index");
+        if (index_header.U32() != block_count_) throw std::runtime_error("index run block index has another number of blocks");
         std::uint64_t block_at = blocks_at_;
-        for (std::uint32_t i = 0U; i < count; ++i) {
-            const auto offset = reader.U64();
-            if (reader.U32() != 0U) throw std::runtime_error("index run block index has reserved bits set");
-            const auto first = ReadEntry(reader, dims_);
-            if (offset != block_at || block_index_at_ - block_at < 12U)
+        for (std::uint32_t i = 0U; i < block_count_; ++i) {
+            const auto head = take(14U);
+            Reader index(head, "index run block index");
+            if (index.U64() != block_at || index.U32() != 0U)
                 throw std::runtime_error("index run block index does not match its blocks");
-            const auto head = ReadRange(input_, block_at, 8U, "index run block");
-            Reader sizes(head, "index run block");
-            const auto entries = sizes.U32();
-            const auto body = sizes.U32();
-            if (entries == 0U || body > block_index_at_ - block_at - 12U)
-                throw std::runtime_error("index run block index does not match its blocks");
-            const auto block = ReadRange(input_, block_at + 8U, body, "index run block");
-            Reader entry_reader(block, "index run block");
-            const auto actual = ReadEntry(entry_reader, dims_);
-            if (actual.key != first.key || !(actual.coord == first.coord) || actual.block != first.block ||
-                actual.removed != first.removed)
+            const auto key = index.U16();
+            if (key > kMaxEncodedKeyBytes) throw std::runtime_error("index run block index key is too long");
+            const auto [entries, body] = BlockSize(block_at);
+            (void)entries;
+            const auto first = take(key + row_bytes());
+            const std::size_t first_bytes = 2U + first.size();
+            if (first_bytes > body) throw std::runtime_error("index run first entry is truncated");
+            const auto actual = ReadRange(input_, block_at + 8U, first_bytes, "index run first entry");
+            if (!std::equal(actual.begin(), actual.begin() + 2, head.end() - 2) ||
+                !std::equal(first.begin(), first.end(), actual.begin() + 2))
                 throw std::runtime_error("index run block index names another first entry");
             block_at += 8U + body + 4U;
         }
         if (block_at != block_index_at_) throw std::runtime_error("index run block index does not cover its blocks");
-        const auto crc_at = reader.offset();
-        RequireCrc(std::span(bytes).first(crc_at), reader.U32(), "index run block index");
-        if (!reader.done()) throw std::runtime_error("index run block index has trailing bytes");
+        if (block_index_end_ - at != 4U) throw std::runtime_error("index run block index has another size");
+        const auto bytes = ReadRange(input_, at, 4U, "index run block index checksum");
+        Reader crc(bytes, "index run block index checksum");
+        if (checksum != crc.U32()) throw std::runtime_error("index run block index checksum mismatch");
     }
 
   private:
-    [[nodiscard]] std::uint64_t input_size() { return FileBytes(input_); }
+    [[nodiscard]] std::uint64_t row_bytes() const noexcept { return dims_ * 8U + 12U; }
+
+    [[nodiscard]] std::pair<std::uint32_t, std::size_t> BlockSize(std::uint64_t at) {
+        if (at > block_index_at_ || block_index_at_ - at < 12U)
+            throw std::runtime_error("index run block is truncated");
+        const auto head = ReadRange(input_, at, 8U, "index run block");
+        Reader sizes(head, "index run block");
+        const auto entries = sizes.U32();
+        const auto body = sizes.U32();
+        if (entries == 0U || entries > kBlockEntries || body > kMaxBlockBody ||
+            body > block_index_at_ - at - 12U || body < entries * (2U + row_bytes()))
+            throw std::runtime_error("index run block size or entry count is invalid");
+        return {entries, body};
+    }
 
     std::optional<SharedFileInput> owned_input_{};
     SharedFileInput& input_;
@@ -311,7 +339,7 @@ class RunReader {
     std::uint64_t block_index_at_ = 0U;
     std::uint64_t entry_count_ = 0U;
     std::uint32_t block_count_ = 0U;
-    std::vector<IndexRunChunk> chunks_;
+    std::uint64_t block_index_end_ = 0U;
     std::uint64_t offset_ = 0U;
     std::vector<IndexEntry> pending_;
     std::size_t next_ = 0U;
@@ -541,9 +569,9 @@ IndexManifest ParseIndexManifest(std::span<const std::uint8_t> bytes) {
 }
 
 SecondaryIndex::SecondaryIndex(std::filesystem::path directory, const ChunkLayout& layout, std::size_t column_index,
-    IndexIdentity identity, bool read_only)
+    IndexIdentity identity, bool read_only, std::size_t rebuild_delta_bytes, std::function<void()> check_cancelled)
     : directory_(std::move(directory)), layout_(layout), column_index_(column_index), identity_(identity),
-      read_only_(read_only) {
+      read_only_(read_only), rebuild_delta_bytes_(rebuild_delta_bytes), check_cancelled_(std::move(check_cancelled)) {
     RequireIndexableColumn(layout_.schema().columns.at(column_index_), identity_.prefix);
     if (layout_.schema().columns.at(column_index_).id != identity_.column_id)
         throw std::invalid_argument("index column id does not match its layout");
@@ -574,8 +602,13 @@ std::uint64_t SecondaryIndex::NextGeneration() {
     return ++issued_;
 }
 
-void SecondaryIndex::Clear() noexcept {
+void SecondaryIndex::ResetDelta() noexcept {
     delta_.clear();
+    delta_bytes_ = 0U;
+}
+
+void SecondaryIndex::Clear() noexcept {
+    ResetDelta();
     covers_.clear();
     run_entries_.clear();
     run_inputs_.clear();
@@ -598,12 +631,16 @@ void SecondaryIndex::LoadOrThrow(bool load_runs) {
         const auto path = RunPath(directory_, run.generation);
         auto pinned = read_only_ ? std::make_unique<SharedFileInput>(path) : nullptr;
         RunReader reader(path, identity_, run.generation, run.bytes, pinned.get());
+        // Reject impossible block extents before hashing a potentially huge file.
+        reader.CheckBlockIndex();
         // A flipped byte anywhere in a run is found here, not by a later read.
         if (!reader.MatchesDigest(run))
             throw std::runtime_error("index run does not match the digest its manifest lists");
         if (read_only_) run_inputs_.push_back(std::move(pinned));
         // Runs are newest first, so the first layer to cover a chunk wins.
-        for (const auto& chunk : reader.chunks()) covers_.try_emplace(chunk.coord, Cover{layer, chunk.revision});
+        reader.ForEachChunk([&](const IndexRunChunk& chunk) {
+            covers_.try_emplace(chunk.coord, Cover{layer, chunk.revision});
+        });
         run_entries_.push_back(reader.entry_count());
     }
     manifest.identity.schema_version = identity_.schema_version;
@@ -621,7 +658,7 @@ void SecondaryIndex::RemoveUnlisted() {
     for (const auto& item : std::filesystem::directory_iterator(directory_)) {
         const auto name = item.path().filename().string();
         std::uint64_t generation = 0U;
-        if (name == kManifestName || RemovePublicationTemporary(item.path(), name)) continue;
+        if (name == kManifestName || name == kIndexOwnerFile || RemovePublicationTemporary(item.path(), name)) continue;
         if (RunGeneration(name, &generation)) {
             if (listed.contains(generation)) continue;
             generation_floor = std::max(generation_floor, generation);
@@ -688,8 +725,11 @@ void SecondaryIndex::RefreshCovers(const IndexChunkSource& source, OpenReport* r
             if (state.presence_bitmap.empty()) Forget(coord);
             else Replace(coord, state.version, EntriesOf(state, coord));
             ++report->recomputed;
-        } else if (has && covered != 0U) {
-            Forget(coord);
+        } else {
+            const auto empty_revision = source.retain_empty_revisions ? revision : 0U;
+            if (covered == empty_revision) return;
+            if (empty_revision == 0U) Forget(coord);
+            else Replace(coord, empty_revision, {});
             ++report->recomputed;
         }
     });
@@ -729,28 +769,78 @@ void SecondaryIndex::RebuildFromSource(const IndexChunkSource& source) {
     Clear();
     issued_ = std::max(issued_, generation);
     manifest_ = IndexManifest{.identity = identity_, .state = IndexState::kBuilding, .generation = issued_};
-    source.for_each([&](const ChunkCoord& coord, std::uint64_t, bool populated) {
-        if (!populated) return;
-        const auto state = source.read(coord);
-        if (!state.presence_bitmap.empty()) Replace(coord, state.version, EntriesOf(state, coord));
+    source.for_each([&](const ChunkCoord& coord, std::uint64_t revision, bool populated) {
+        CheckCancelled();
+        if (populated) {
+            const auto state = source.read(coord);
+            if (!state.presence_bitmap.empty()) Replace(coord, state.version, EntriesOf(state, coord));
+        } else if (source.retain_empty_revisions && revision != 0U) {
+            Replace(coord, revision, {});
+        }
+        if (rebuild_delta_bytes_ != 0U && delta_bytes_ >= rebuild_delta_bytes_) Flush();
     });
     Merge();
     Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE");
+    CheckCancelled();
     SetState(IndexState::kReady);
     RemoveUnlisted();
+}
+
+void SecondaryIndex::OpenForVerification(const IndexChunkSource& source) {
+    LoadOrThrow(true);
+    if (manifest_.state != IndexState::kReady) throw std::runtime_error("the index was still building");
+    if (source.checkpoints) source.checkpoints([&](const ChunkCoord& coord, std::uint64_t revision) {
+        std::uint64_t covered = 0U;
+        if (!Covered(coord, &covered) || covered < revision)
+            throw std::runtime_error("persisted index coverage is missing for checkpoint at (" +
+                std::to_string(coord.x) + "," + std::to_string(coord.y) + "," + std::to_string(coord.z) +
+                ") revision " + std::to_string(revision));
+    });
+    OpenReport report;
+    RefreshCovers(source, &report);
+}
+
+SecondaryIndex::DeltaChunk SecondaryIndex::MakeDeltaChunk(
+    std::uint64_t revision, std::vector<IndexEntry> entries) noexcept {
+    std::size_t bytes = sizeof(ChunkCoord) + sizeof(DeltaChunk) + 3U * sizeof(void*) +
+        entries.capacity() * sizeof(IndexEntry);
+    for (const auto& entry : entries) bytes += entry.key.capacity();
+    return {.revision = revision, .entries = std::move(entries), .bytes = bytes};
+}
+
+SecondaryIndex::PreparedChunk SecondaryIndex::PrepareChunk(
+    const ChunkCoord& coord, std::uint64_t revision, std::vector<IndexEntry> entries) {
+    Delta delta;
+    delta.emplace(coord, MakeDeltaChunk(revision, std::move(entries)));
+    Covers covers;
+    covers.emplace(coord, Cover{kDelta, revision});
+    PreparedChunk prepared;
+    prepared.index_ = this;
+    prepared.delta_ = delta.extract(delta.begin());
+    prepared.cover_ = covers.extract(covers.begin());
+    return prepared;
+}
+
+void SecondaryIndex::PreparedChunk::Publish() noexcept {
+    auto cover = index_->covers_.insert(std::move(cover_));
+    if (!cover.inserted) cover.position->second = cover.node.mapped();
+    index_->delta_bytes_ += delta_.mapped().bytes;
+    auto delta = index_->delta_.insert(std::move(delta_));
+    if (!delta.inserted) {
+        index_->delta_bytes_ -= delta.position->second.bytes;
+        delta.position->second = std::move(delta.node.mapped());
+    }
 }
 
 void SecondaryIndex::Replace(const ChunkCoord& coord, std::uint64_t revision, std::vector<IndexEntry> entries) {
     RequireUsable();
     if (revision == 0U) throw std::invalid_argument("an index chunk needs its producing revision");
-    delta_[coord] = DeltaChunk{revision, std::move(entries)};
-    covers_[coord] = Cover{kDelta, revision};
+    PrepareChunk(coord, revision, std::move(entries)).Publish();
 }
 
 void SecondaryIndex::Forget(const ChunkCoord& coord) {
     RequireUsable();
-    delta_[coord] = DeltaChunk{};
-    covers_[coord] = Cover{kDelta, 0U};
+    PrepareChunk(coord, 0U, {}).Publish();
 }
 
 bool SecondaryIndex::Covered(const ChunkCoord& coord, std::uint64_t* revision) const {
@@ -761,15 +851,6 @@ bool SecondaryIndex::Covered(const ChunkCoord& coord, std::uint64_t* revision) c
     return true;
 }
 
-std::uint64_t SecondaryIndex::DeltaEntries() const noexcept {
-    std::uint64_t count = 0U;
-    for (const auto& [coord, chunk] : delta_) {
-        (void)coord;
-        count += chunk.entries.size();
-    }
-    return count;
-}
-
 IndexRunRef SecondaryIndex::WriteRun(std::uint64_t generation, const std::vector<IndexRunChunk>& chunks,
     const std::function<void(const std::function<void(const IndexEntry&)>&)>& entries) const {
     const auto dims = identity_.dims;
@@ -778,6 +859,7 @@ IndexRunRef SecondaryIndex::WriteRun(std::uint64_t generation, const std::vector
     AtomicWriteStream(RunPath(directory_, generation), [&](const AtomicFileSink& sink) {
         std::uint64_t offset = 0U;
         const auto emit = [&](const std::vector<std::uint8_t>& bytes) {
+            CheckCancelled();
             sink(bytes);
             digest.Update(std::span<const std::uint8_t>(bytes));
             offset += bytes.size();
@@ -800,12 +882,20 @@ IndexRunRef SecondaryIndex::WriteRun(std::uint64_t generation, const std::vector
 
         const auto chunks_at = offset;
         std::vector<std::uint8_t> table;
+        std::uint32_t table_crc = 0U;
+        const auto emit_rows = [&] {
+            table_crc = Crc32Extend(table_crc, table.data(), table.size());
+            emit(table);
+            table.clear();
+        };
         for (const auto& chunk : chunks) {
             PutCoord(table, chunk.coord, dims);
             PutU64(table, chunk.revision);
             PutU32(table, chunk.entries);
+            if (table.size() >= kBlockBytes) emit_rows();
         }
-        PutU32(table, Crc32(table));
+        if (!table.empty()) emit_rows();
+        PutU32(table, table_crc);
         emit(table);
 
         const auto blocks_at = offset;
@@ -863,6 +953,7 @@ IndexRunRef SecondaryIndex::WriteRun(std::uint64_t generation, const std::vector
 }
 
 void SecondaryIndex::PublishManifest(IndexManifest next) {
+    CheckCancelled();
     RequireWriter();
     next.identity = identity_;
     EnsureDirectoryPathExists(directory_, true);
@@ -914,6 +1005,7 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
     chunks.reserve(delta_.size());
     std::vector<const IndexEntry*> ordered;
     for (const auto& [coord, chunk] : delta_) {
+        CheckCancelled();
         std::uint32_t kept = 0U;
         for (const auto& entry : chunk.entries) {
             if (!Kept(entry, oldest_snapshot)) continue;
@@ -922,7 +1014,10 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
         }
         chunks.push_back({coord, chunk.revision, kept});
     }
-    std::sort(ordered.begin(), ordered.end(), [](const IndexEntry* a, const IndexEntry* b) { return IndexEntryLess(*a, *b); });
+    std::sort(ordered.begin(), ordered.end(), [this](const IndexEntry* a, const IndexEntry* b) {
+        CheckCancelled();
+        return IndexEntryLess(*a, *b);
+    });
     const auto ref = WriteRun(generation, chunks, [&](const std::function<void(const IndexEntry&)>& emit) {
         for (const auto* entry : ordered) emit(*entry);
     });
@@ -936,7 +1031,7 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
         (void)coord;
         cover.layer = cover.layer == kDelta ? 0U : cover.layer + 1U;
     }
-    delta_.clear();
+    ResetDelta();
     failed_ = false;
     const bool large = run_entries_.size() > 1U && run_entries_.front() * 4U >= run_entries_.back();
     if (large) Merge(oldest_snapshot);
@@ -948,8 +1043,10 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     const auto previous = manifest_.runs;
     const auto generation = NextGeneration();
     std::map<ChunkCoord, std::uint32_t> counts;
-    for (const auto& [coord, cover] : covers_)
+    for (const auto& [coord, cover] : covers_) {
+        CheckCancelled();
         if (cover.revision != 0U) counts.emplace(coord, 0U);
+    }
     ForEach([&](const IndexEntry& entry) {
         if (Kept(entry, oldest_snapshot)) ++counts[entry.coord];
         return true;
@@ -958,6 +1055,7 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     chunks.reserve(counts.size());
     std::uint64_t total = 0U;
     for (const auto& [coord, count] : counts) {
+        CheckCancelled();
         chunks.push_back({coord, covers_.at(coord).revision, count});
         total += count;
     }
@@ -973,7 +1071,7 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     run_entries_.reserve(1U);
     PublishManifest(std::move(next));
     Crash("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE");
-    delta_.clear();
+    ResetDelta();
     for (auto at = covers_.begin(); at != covers_.end();) {
         if (at->second.revision == 0U) at = covers_.erase(at);
         else (at++)->second.layer = 0U;
@@ -1000,10 +1098,14 @@ void SecondaryIndex::ForEach(const std::function<bool(const IndexEntry&)>& visit
         Stream delta{.layer = kDelta};
         for (const auto& [coord, chunk] : delta_) {
             (void)coord;
+            CheckCancelled();
             for (const auto& entry : chunk.entries) delta.delta.push_back(&entry);
         }
         std::sort(delta.delta.begin(), delta.delta.end(),
-            [](const IndexEntry* a, const IndexEntry* b) { return IndexEntryLess(*a, *b); });
+            [this](const IndexEntry* a, const IndexEntry* b) {
+                CheckCancelled();
+                return IndexEntryLess(*a, *b);
+            });
         streams.push_back(std::move(delta));
     }
     for (std::size_t layer = 0U; layer < manifest_.runs.size(); ++layer) {
@@ -1017,6 +1119,7 @@ void SecondaryIndex::ForEach(const std::function<bool(const IndexEntry&)>& visit
     // Advances a stream to its next entry from the layer that covers it.
     const auto advance = [&](Stream& stream) {
         for (;;) {
+            CheckCancelled();
             if (stream.run) {
                 if (!stream.run->Next(&stream.head)) return false;
             } else {
@@ -1070,12 +1173,12 @@ std::vector<std::string> SecondaryIndex::Verify(const IndexChunkSource& source) 
                 previous = entry;
                 first = false;
             }
-            for (const auto& chunk : reader.chunks()) {
+            reader.ForEachChunk([&](const IndexRunChunk& chunk) {
                 const auto found = counts.find(chunk.coord);
                 if ((found == counts.end() ? 0U : found->second) != chunk.entries)
                     throw std::runtime_error("lists another entry count for a chunk than it holds");
                 if (found != counts.end()) counts.erase(found);
-            }
+            });
             if (!counts.empty()) throw std::runtime_error("holds entries of a chunk its chunk table does not list");
         } catch (const std::runtime_error& error) {
             problems.push_back("index run " + name + " " + error.what());

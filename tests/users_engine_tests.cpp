@@ -309,6 +309,11 @@ void TestRights() {
     assert(server.Run(bot, "SET BLOCK 0 0 IN world bits = b'1010'").rfind(":", 0) == 0);
     assert(server.Run(bot, "DELETE BLOCK 0 0 FROM world").rfind(":", 0) == 0);
     ExpectReply(server.Run(bot, "FLUSH WAL"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "PERMISSION_DENIED ADMIN on world");
+    ExpectError(server.Run(bot, "DROP INDEX IF EXISTS by_bits ON world"), "PERMISSION_DENIED ADMIN on world");
+    ExpectReply(server.Run(admin, "CREATE INDEX by_bits ON world (bits)"), "+OK\r\n");
+    assert(Contains(server.Run(bot, "DESCRIBE world"), "$7\r\nby_bits\r\n"));
+    ExpectReply(server.Run(admin, "DROP INDEX by_bits ON world"), "+OK\r\n");
     ExpectError(server.Run(bot, "ALTER TABLE world ADD COLUMN extra u8 NULL"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "DROP TABLE world"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "CREATE TABLE mine (bits bits(4)) CHUNK 4 x 4"), "PERMISSION_DENIED ADMIN on mine");

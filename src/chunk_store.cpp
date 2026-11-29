@@ -10,6 +10,7 @@
 #include "snapshot_generation.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "backup.hpp"
 #include "txn_history.hpp"
@@ -528,7 +529,9 @@ ChunkStore::ChunkStore(StoreConfig config)
                 std::make_unique<SnapshotGenerationMapping>(data_dir_);
         }
         // Initialize the checked inventory and manifest before chunk data.
-        InitializeStoreManifest(bootstrap_owner);
+        const auto manifest = InitializeStoreManifest(bootstrap_owner);
+        if (access_mode_ == AccessMode::kReadWrite && allow_multiple_processes_ && !manifest.indexes.empty())
+            throw std::invalid_argument("secondary indexes require a single writer");
         if (owner_admission_) {
             commit_owner_context_ = owner_admission_->owner();
         } else if ((features_.incompat & kFeatureCommitGroups) != 0U) {
@@ -574,6 +577,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         } else {
             RaiseVersionClockToFloor();
         }
+        InitializeSecondaryIndexes(manifest);
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval);
     } catch (...) {
@@ -632,7 +636,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
 }
 
-void ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
+StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
     const auto manifest_path = StoreManifestPath(data_dir_);
     const auto pending = CommitOwnerBootstrap::ReadPending(data_dir_);
     auto manifest = owner_admission_ ? std::optional<StoreManifest>(owner_admission_->ReadCurrentManifest()) :
@@ -676,6 +680,7 @@ void ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
     follower_base_ = manifest->follower;
     name_floor_ = follower() ? 0U : manifest->name_floor;
     features_ = manifest->features;
+    return std::move(*manifest);
 }
 
 void ChunkStore::SyncUnsyncedOnClose() noexcept {

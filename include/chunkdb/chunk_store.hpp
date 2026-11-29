@@ -251,6 +251,17 @@ inline constexpr std::uint32_t kAllGeometryFields =
 
 // Settings of a table, recorded in its manifest and changeable after
 // creation (docs/STORAGE_FORMAT.md).
+// A table's durable definition. Runs use id and column_id as their identity.
+struct TableIndexDefinition {
+    std::string name{};
+    std::uint32_t id = 0U;
+    std::uint32_t column_id = 0U;
+    friend bool operator==(const TableIndexDefinition&, const TableIndexDefinition&) = default;
+};
+inline constexpr std::size_t kMaxTableIndexes = 16U;
+class TableSecondaryIndexes;
+struct StoreManifest;
+
 struct TableOptions {
     DurabilityMode durability_mode = DurabilityMode::kRelaxed;
     std::size_t checkpoint_update_interval = 256;
@@ -619,7 +630,7 @@ class ConditionFailedError : public std::runtime_error {
 // unknown (any other write error means "not applied").
 class WriteOutcomeUnknownError : public std::runtime_error {
   public:
-    enum class Stage { kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync, kSlotRecords, kFeatureActivation, kBarrierSync };
+    enum class Stage { kPublication, kConditionalCommitSync, kWalAppendRepair, kTransactionCommitSync, kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest };
     explicit WriteOutcomeUnknownError(std::string message, Stage stage = Stage::kPublication)
         : std::runtime_error(std::move(message)), stage_(stage) {}
     WriteOutcomeUnknownError(const WriteOutcomeUnknownError& error, std::shared_ptr<const std::string> table) noexcept
@@ -633,6 +644,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
             case Stage::kSlotRecords: return "slot_records";
             case Stage::kFeatureActivation: return "feature_activation";
             case Stage::kBarrierSync: return "barrier_sync";
+            case Stage::kIndexManifest: return "index_manifest";
             case Stage::kPublication: return "write_publication";
         }
         return "write_publication";
@@ -1864,6 +1876,18 @@ class ChunkStore {
     bool AdmitCoordinateArtifact(const std::filesystem::path& path, const ChunkCoord& coord);
     void PrepareCoordinateIndex();
     void InitializeCoordinateIndex();
+    void InitializeSecondaryIndexes(const StoreManifest& manifest);
+    void BuildSecondaryIndex(const TableIndexDefinition& definition);
+    using IndexCheckpoint = void (*)(ChunkStore&);
+    static void SkipSecondaryIndexFlush(ChunkStore&) noexcept {}
+    static void FlushSecondaryIndexes(ChunkStore& store);
+    static void FlushKnownSecondaryIndexes(ChunkStore& store);
+    static void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner);
+    template <typename Visit, typename Commit>
+    IndexCheckpoint CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit);
+    std::unique_ptr<TableSecondaryIndexes> secondary_indexes_{};
+    std::shared_ptr<const std::vector<TableIndexDefinition>> index_definitions_{};
+
     [[nodiscard]] std::shared_ptr<ChunkCoordinateIndex> CoordinateIndexForScan();
     // ScanChunkIdentities, or ScanChunkIdentitiesAt with `snapshot`.
     [[nodiscard]] ChunkIdentityScanPage ScanChunkIdentitiesImpl(const TxnSnapshot* snapshot, bool has_cursor,
@@ -2000,7 +2024,7 @@ class ChunkStore {
     void RecoverConditionalRollbackIntents(bool validate_only = false);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
-    void InitializeStoreManifest(const ProcessLock* bootstrap_owner);
+    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner);
     void InitializeSnapshotGeneration(bool store_preexisting);
     void FinishSnapshotGenerationRecovery();
     void BeginSnapshotGenerationWrite();
@@ -2319,6 +2343,7 @@ class ChunkStore {
     void MaybeCheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
+        IndexCheckpoint flush_indexes,
         bool* out_image_committed = nullptr);
     // Writes/removes the on-disk image for the chunk and drops the WAL. When
     // `out_image_committed` is non-null it is set true once the on-disk image
@@ -2332,7 +2357,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool* out_image_committed = nullptr,
-        std::unique_lock<RegularChunkMutex>* release = nullptr);
+        std::unique_lock<RegularChunkMutex>* release = nullptr,
+        IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes);
 
     void AcquireProcessLock(bool allow_multiple_processes);
     void ReleaseProcessLock() noexcept;

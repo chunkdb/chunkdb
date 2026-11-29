@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,14 +19,25 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <sys/wait.h>
 #endif
 
+#include "backup.hpp"
 #include "checkpoint.hpp"
+#include "catalog_feed.hpp"
+#include "catalog_revision.hpp"
+#include "chunkdb/crc32.hpp"
+#include "chunkdb/engine.hpp"
+#include "chunkdb/table_catalog.hpp"
 #include "chunk_store_internal.hpp"
 #include "secondary_index.hpp"
+#include "store_manifest.hpp"
+#include "table_indexes.hpp"
+#include "verify.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -708,6 +720,364 @@ int CrashChildBody(const std::filesystem::path& root, const char* point) {
     return 1;
 }
 
+struct TableFixture {
+    std::shared_ptr<TableCatalog> catalog;
+    CommandEngine engine;
+    SessionState session;
+
+    static CatalogConfig Config(const std::filesystem::path& root) {
+        CatalogConfig config;
+        config.data_dir = root;
+        config.background_maintenance = false;
+        return config;
+    }
+
+    explicit TableFixture(const std::filesystem::path& root)
+        : catalog(std::make_shared<TableCatalog>(Config(root))),
+          engine(EngineConfig{.require_auth = false}, catalog) {
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    }
+
+    std::string Run(const std::string& line) { return engine.Execute(session, line + "\r\n"); }
+};
+
+constexpr std::string_view kIndexTable =
+    "CREATE TABLE t (n u16, expires u64) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal'";
+
+IndexManifest CheckTableRun(const std::filesystem::path& root, ChunkStore& store,
+    const std::vector<ChunkCoord>& coords, const std::vector<std::uint16_t>& keys) {
+    const auto manifest = ReadStoreManifest(root);
+    assert(manifest && manifest->indexes.size() == 1U);
+    const auto& definition = manifest->indexes.front();
+    const auto col = RequireFixedIndexColumn(manifest->schema, definition.column_id);
+    const auto path = TableIndexDirectory(root, definition.id);
+    SecondaryIndex index(path, store.geometry().layout(), col, TableIndexIdentity(*manifest, definition), true);
+    const IndexChunkSource source{
+        .for_each = [&](const auto& visit) {
+            for (const auto& coord : coords) {
+                const auto state = store.ReadChunkState(coord);
+                visit(coord, state.version, ChunkPopulated(store.geometry(), state.presence_bitmap, state.chunk_columns.get()));
+            }
+        },
+        .read = [&](const auto& coord) { return store.ReadChunkState(coord); },
+        .retain_empty_revisions = true,
+    };
+    const auto report = index.Open(source);
+    assert(report.rebuilt.empty() && report.recomputed == 0U);
+    std::vector<std::uint16_t> actual;
+    index.ForEach([&](const auto& entry) {
+        assert(entry.key.size() == 2U);
+        actual.push_back(static_cast<std::uint16_t>((entry.key[0] << 8U) | entry.key[1]));
+        return true;
+    });
+    assert(actual == keys && index.Verify(source).empty());
+    return ParseIndexManifest(LoadFile(SecondaryIndex::ManifestPath(path)));
+}
+
+void UpgradePreservesForeignIndexDirectories() {
+    test::ScopedTempDir directory("chunkdb-index-foreign");
+    const auto root = directory.path() / "tables" / "t";
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    }
+    const auto foreign = root / "indexes" / "1";
+    std::filesystem::create_directories(foreign);
+    std::ofstream(foreign / "notes.txt") << "table owner's notes";
+    TableFixture fixture(directory.path());
+    assert(std::filesystem::exists(foreign / "notes.txt"));
+    assert(fixture.Run("CREATE TABLE other (n u16) CHUNK 4 x 4") == "+OK\r\n");
+    assert(fixture.Run("CREATE INDEX by_n ON other (n)") == "+OK\r\n");
+    const auto other = directory.path() / "tables" / "other" / "indexes" / "1";
+    std::filesystem::copy_file(other / kIndexOwnerFile, foreign / kIndexOwnerFile);
+    assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    assert(ReadStoreManifest(root)->indexes.front().id == 2U);
+    assert(fixture.Run("DROP INDEX by_n ON t") == "+OK\r\n");
+    assert(!std::filesystem::exists(root / "indexes" / "2"));
+    const auto notes = LoadFile(foreign / "notes.txt");
+    assert(std::string(notes.begin(), notes.end()) == "table owner's notes");
+}
+
+void VerifyRejectsMissingCheckpointCoverage() {
+    test::ScopedTempDir directory("chunkdb-index-verify-checkpoint");
+    const auto root = directory.path() / "tables" / "t";
+    const auto path = SecondaryIndex::ManifestPath(root / "indexes" / "1");
+    Bytes empty;
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+        assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        empty = LoadFile(path);
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+        {
+            std::ostringstream findings;
+            assert(VerifyDataDirectory(directory.path(), findings).errors == 0U);
+        }
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        lease->store().CheckpointForTests(0, 0);
+    }
+    AtomicWrite(path, empty, true, true);
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(directory.path(), findings).errors != 0U);
+    assert(findings.str().find("persisted index coverage is missing for checkpoint") != std::string::npos);
+    {
+        TableFixture fixture(directory.path());
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        (void)CheckTableRun(root, lease->store(), {{0, 0}}, {7U});
+    }
+    std::ostringstream repaired;
+    assert(VerifyDataDirectory(directory.path(), repaired).errors == 0U);
+}
+
+void PrivateBuildChecksCancellationDuringMerge() {
+    test::ScopedTempDir directory("chunkdb-index-cancel-merge");
+    const ChunkLayout layout(Schema(), kBlocks, 1U << 20U);
+    Model model;
+    Populate(layout, model, 2U);
+    const auto base = model.Source();
+    auto source = base;
+    std::size_t merge_checks = 0U;
+    bool scan_done = false;
+    source.for_each = [&](const auto& visit) {
+        base.for_each(visit);
+        scan_done = true;
+    };
+    SecondaryIndex index(directory.path(), layout, ColumnIndex(layout, "u"), Identity(1U), false, 0U, [&] {
+        if (scan_done && ++merge_checks == 8U) throw std::runtime_error("cancelled while merging");
+    });
+    bool cancelled = false;
+    try { index.Rebuild(source); }
+    catch (const std::runtime_error& error) { cancelled = std::string_view(error.what()) == "cancelled while merging"; }
+    assert(cancelled && !std::filesystem::exists(SecondaryIndex::ManifestPath(directory.path())));
+}
+
+void PutTestField(Bytes& bytes, std::size_t at, std::uint64_t value, std::size_t width) {
+    for (std::size_t i = 0U; i < width; ++i) bytes.at(at + i) = static_cast<std::uint8_t>(value >> (i * 8U));
+}
+
+void MarkSparse(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0U, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(file != INVALID_HANDLE_VALUE);
+    DWORD returned = 0U;
+    assert(DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0U, nullptr, 0U, &returned, nullptr));
+    assert(CloseHandle(file));
+#else
+    (void)path;
+#endif
+}
+
+void RejectMalformedRunExtents() {
+    for (const bool chunk_table : {true, false}) {
+        test::ScopedTempDir directory("chunkdb-index-oversized");
+        const auto root = directory.path() / "tables" / "t";
+        const auto index_dir = root / "indexes" / "1";
+        {
+            TableFixture fixture(directory.path());
+            assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+            assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+            assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        }
+        const auto manifest_path = SecondaryIndex::ManifestPath(index_dir);
+        auto manifest = ParseIndexManifest(LoadFile(manifest_path));
+        auto& run = manifest.runs.front();
+        const auto run_path = SecondaryIndex::RunPath(index_dir, run.generation);
+        auto bytes = LoadFile(run_path);
+        constexpr std::size_t footer_bytes = 44U;
+        const auto old_footer = bytes.size() - footer_bytes;
+        const auto blocks_at = ReadLe64(bytes, old_footer + 8U);
+        const auto index_at = ReadLe64(bytes, old_footer + 16U);
+        Bytes tail(bytes.begin() + static_cast<std::ptrdiff_t>(index_at), bytes.end());
+        const auto footer = tail.size() - footer_bytes;
+        constexpr std::uint64_t huge = std::uint64_t{1} << 32U;
+        const auto target_index = chunk_table ? huge : blocks_at + 12U + huge - 4U;
+        if (chunk_table) PutTestField(tail, footer + 8U, target_index, 8U);
+        else PutTestField(bytes, static_cast<std::size_t>(blocks_at) + 4U, huge - 4U, 4U);
+        PutTestField(tail, footer + 16U, target_index, 8U);
+        PutTestField(tail, footer + 40U, Crc32(tail.data() + footer, 40U), 4U);
+
+        MarkSparse(run_path);
+        std::fstream file(run_path, std::ios::binary | std::ios::in | std::ios::out);
+        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        file.seekp(static_cast<std::streamoff>(target_index));
+        file.write(reinterpret_cast<const char*>(tail.data()), static_cast<std::streamsize>(tail.size()));
+        file.close();
+        assert(file && std::filesystem::file_size(run_path) == target_index + tail.size());
+        run.bytes = target_index + tail.size();
+        AtomicWrite(manifest_path, SerializeIndexManifest(manifest), true, true);
+
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(directory.path(), findings).errors != 0U);
+        assert(findings.str().find(chunk_table ? "chunk table length disagrees with its row count" :
+            "block size or entry count is invalid") != std::string::npos);
+        TableFixture fixture(directory.path());
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        (void)CheckTableRun(root, lease->store(), {{0, 0}}, {7U});
+    }
+}
+
+void TableWritesAndRecovery() {
+    test::ScopedTempDir directory("chunkdb-secondary-index-table");
+    const auto root = directory.path() / "tables" / "t";
+    const std::vector<ChunkCoord> coords{{0, 0}, {1, 0}};
+    std::filesystem::path run;
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, expires = 1").starts_with(":"));
+        assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        (void)CheckTableRun(root, store, coords, {7U});
+
+        assert(fixture.Run("SET BLOCK 1 0 IN t n = 8").starts_with(":"));
+        store.CheckpointForTests(0, 0);
+        (void)CheckTableRun(root, store, coords, {7U, 8U});
+        if (kFailpointsCompiled) {
+            {
+                txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+                assert(fixture.Run("SET BLOCK 1 0 IN t n = 99").starts_with("-ERR "));
+            }
+            store.CheckpointForTests(0, 0);
+            (void)CheckTableRun(root, store, coords, {7U, 8U});
+        }
+
+        auto state = store.ReadChunkState(0, 0);
+        store.SetBlockInState(state, 1, 0, {{"n", std::uint64_t{9U}}});
+        const auto changed = store.WriteChunkState(0, 0, state, state.version);
+        assert(changed.ok);
+        store.SetBlockInState(state, 1, 0, {{"n", std::uint64_t{99U}}});
+        assert(!store.WriteChunkState(0, 0, state, state.version).ok);
+        store.CheckpointForTests(0, 0);
+        (void)CheckTableRun(root, store, coords, {7U, 9U});
+
+        assert(fixture.Run("BEGIN") == "+OK\r\n");
+        assert(fixture.Run("DELETE BLOCK 1 0 FROM t") == "_\r\n");
+        assert(fixture.Run("SET BLOCK 4 0 IN t n = 10") == "_\r\n");
+        assert(!fixture.Run("COMMIT").starts_with("-ERR"));
+        store.CheckpointForTests(0, 0);
+        store.CheckpointForTests(1, 0);
+        (void)CheckTableRun(root, store, coords, {7U, 10U});
+
+        const auto pass = store.ExpireBlocks(2U, false, {}, 10U, 1U);
+        assert(pass.deleted == 1U);
+        store.CheckpointForTests(0, 0);
+        const auto persisted = CheckTableRun(root, store, coords, {10U});
+        run = SecondaryIndex::RunPath(root / "indexes" / "1", persisted.runs.front().generation);
+    }
+    {
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(directory.path(), findings).errors == 0U);
+    }
+    auto bytes = LoadFile(run);
+    bytes.back() ^= 1U;
+    std::ofstream output(run, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    output.close();
+    assert(output);
+    {
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(directory.path(), findings).errors > 0U);
+        assert(findings.str().find("secondary_index_invalid") != std::string::npos);
+    }
+    {
+        TableFixture fixture(directory.path());
+        auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        (void)CheckTableRun(root, lease->store(), coords, {10U});
+    }
+}
+
+void InlineCheckpointUsesMutationIndexSelection() {
+    test::ScopedTempDir directory("chunkdb-index-inline-checkpoint");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1") == "+OK\r\n");
+    const std::string first = "SET BLOCK 0 0 IN t n = 7";
+    const auto root = directory.path() / "tables" / "t";
+    assert(fixture.Run(first).starts_with(":"));
+    assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 9").starts_with(":"));
+    {
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        (void)CheckTableRun(root, lease->store(), {{0, 0}}, {9U});
+    }
+    assert(fixture.Run("DROP INDEX by_n ON t") == "+OK\r\n");
+    assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:9\r\n");
+    assert((ReadStoreManifest(root)->features.incompat & kFeatureSecondaryIndexes) == 0U);
+}
+
+void BackupKeepsDefinitionsAndRestoreRebuildsRuns() {
+    test::ScopedTempDir directory("chunkdb-secondary-index-backup");
+    const auto data_dir = directory.path() / "data";
+    const auto backup = directory.path() / "backup";
+    TableFixture fixture(data_dir);
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    const auto parent = fixture.catalog->Require("t")->store_id();
+    (void)fixture.catalog->BackupTo(backup, {});
+    const auto backed_up = backup / "tables" / "t";
+    assert(ReadStoreManifest(backed_up)->indexes.size() == 1U);
+    assert(!std::filesystem::exists(backed_up / "indexes"));
+
+    const auto restored = fixture.catalog->RestoreTable({.backup = backup, .table = "t", .name = "fork"});
+    assert(restored.parent_epoch == parent && restored.epoch != parent);
+    auto lease = fixture.catalog->Require("fork")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    // A restored table may report a higher name floor. Its index binds to the
+    // stored producing revision and the restored epoch.
+    const auto root = data_dir / "tables" / "fork";
+    const auto manifest = ReadStoreManifest(root);
+    assert(manifest && manifest->indexes.size() == 1U);
+    const auto path = TableIndexDirectory(root, manifest->indexes.front().id);
+    const auto layers = ParseIndexManifest(LoadFile(SecondaryIndex::ManifestPath(path)));
+    assert(layers.identity.epoch == restored.epoch && !layers.runs.empty());
+    assert(store.ReadChunkState(0, 0).written);
+}
+
+int TableCrashChildBody(const std::filesystem::path& root, bool build) {
+    TableFixture fixture(root);
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    if (!build) {
+        assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 9").starts_with(":"));
+    }
+    const auto* point = build ? "CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE" :
+        "CHUNKDB_FAILPOINT_CRASH_INDEX_MANIFEST_BEFORE_RENAME_ONCE";
+#ifdef _WIN32
+    _putenv_s(point, "1");
+#else
+    setenv(point, "1", 1);
+#endif
+    if (build) (void)fixture.Run("CREATE INDEX by_n ON t (n)");
+    else {
+        auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        lease->store().CheckpointForTests(0, 0);
+    }
+    return 1;
+}
+
+int TableManifestCrashChild(const std::filesystem::path& root, std::string_view point) {
+    TableFixture fixture(root);
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    const bool drop = point.ends_with("drop");
+    if (drop) assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    txn_test::ScopedEnv crash(point.starts_with("before") ?
+        "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE" :
+        "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE", "1");
+    (void)fixture.Run(drop ? "DROP INDEX by_n ON t" : "CREATE INDEX by_n ON t (n)");
+    return 1;
+}
+
 std::string Quote(const std::string& text) {
 #ifdef _WIN32
     return '"' + text + '"';
@@ -835,14 +1205,87 @@ void CrashBoundaries(const char* executable) {
     }
 }
 
+void TableCrashBoundaries(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    for (const bool build : {true, false}) {
+        test::ScopedTempDir directory("chunkdb-secondary-index-table-crash");
+        assert(CrashChild(executable, directory.path(), build ? "table-build" : "table-checkpoint") == 86);
+        const auto root = directory.path() / "tables" / "t";
+        TableFixture fixture(directory.path());
+        if (build) {
+            assert(fixture.catalog->Require("t")->Info().indexes.empty());
+            assert(!std::filesystem::exists(root / "indexes" / "1"));
+            assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        }
+        auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        lease->store().CheckpointForTests(0, 0);
+        (void)CheckTableRun(root, lease->store(), {{0, 0}}, {build ? std::uint16_t{7U} : std::uint16_t{9U}});
+    }
+}
+
+void TableManifestCrashBoundaries(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    for (const auto* point : {"before-sync-create", "after-sync-create", "before-sync-drop", "after-sync-drop"}) {
+        test::ScopedTempDir directory("chunkdb-index-ddl-crash");
+        assert(CrashChild(executable, directory.path(), point) == 86);
+        const auto marked = ReadCatalogRevision(directory.path());
+        assert(marked && marked->in_progress);
+        const auto root = directory.path() / "tables" / "t";
+        const auto index_dir = root / "indexes" / "1";
+        // Even the post-sync failpoint runs before DROP can remove runs.
+        assert(std::filesystem::exists(SecondaryIndex::ManifestPath(index_dir)));
+        const bool dropping = std::string_view(point).ends_with("drop");
+        bool synced_before_cleanup = false;
+        if (dropping) SetDirectorySyncObserverForTests([&](const auto& synced) {
+            if (synced == std::filesystem::weakly_canonical(root) &&
+                std::filesystem::exists(SecondaryIndex::ManifestPath(index_dir)))
+                synced_before_cleanup = true;
+        });
+        TableFixture fixture(directory.path());
+        SetDirectorySyncObserverForTests({});
+        const auto table = fixture.catalog->Require("t");
+        if (dropping) {
+            assert(synced_before_cleanup);
+            assert(table->Info().indexes.empty());
+            assert(!std::filesystem::exists(index_dir));
+        } else {
+            const auto lease = table->Acquire();
+            assert(lease);
+            (void)CheckTableRun(root, lease->store(), {{0, 0}}, {7U});
+        }
+        const auto after = StoreIdHex(marked->epoch) + " " + std::to_string(marked->revision);
+        assert(fixture.Run("WATCH CATALOG AFTER " + after).starts_with("%2\r\n"));
+        const auto resync = fixture.session.catalog_watch->Next();
+        assert(resync && resync->bytes->starts_with(">5\r\n$6\r\nresync\r\n"));
+        const auto snapshot = fixture.session.catalog_watch->Next();
+        assert(snapshot && (snapshot->bytes->find("$7\r\nindexes\r\n") != std::string::npos) == !dropping);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 4 && std::string_view(argv[1]) == "--crash") return CrashChildBody(argv[2], argv[3]);
+    if (argc == 4 && std::string_view(argv[1]) == "--crash") {
+        const std::string_view point(argv[3]);
+        if (point == "table-build" || point == "table-checkpoint") return TableCrashChildBody(argv[2], point == "table-build");
+        if (point.starts_with("before-sync-") || point.starts_with("after-sync-"))
+            return TableManifestCrashChild(argv[2], point);
+        return CrashChildBody(argv[2], argv[3]);
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--crash-boundaries") {
         CrashBoundaries(argv[0]);
+        TableCrashBoundaries(argv[0]);
+        TableManifestCrashBoundaries(argv[0]);
         return 0;
     }
+    UpgradePreservesForeignIndexDirectories();
+    VerifyRejectsMissingCheckpointCoverage();
+    PrivateBuildChecksCancellationDuringMerge();
+    RejectMalformedRunExtents();
+    TableWritesAndRecovery();
+    InlineCheckpointUsesMutationIndexSelection();
+    BackupKeepsDefinitionsAndRestoreRebuildsRuns();
     KeysKeepValueOrder();
     EntriesSkipNullNanAndAbsentBlocks();
     ManifestRoundTripAndDamage();

@@ -38,13 +38,16 @@ inline constexpr std::uint32_t kFeatureCatalogRevision = 128U;
 // would read the TLV as damage.
 inline constexpr std::uint32_t kFeatureMessages = 512U;
 
+// Table-local incompatibility, installed and removed with index definitions.
+inline constexpr std::uint32_t kFeatureSecondaryIndexes = 0x1000U;
+
 struct FeatureDefinition {
     std::string_view name;
     std::uint32_t incompat;
     bool table_scoped;
     std::string_view ownership;
 };
-inline constexpr std::array<FeatureDefinition, 9> kFeatureRegistry{{
+inline constexpr std::array<FeatureDefinition, 10> kFeatureRegistry{{
     {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
     {"migrations", kFeatureMigrations, false, "migration ledger and redo decisions"},
     {"table_lineage", kFeatureTableLineage, true, "table parent-epoch and fork-revision TLVs"},
@@ -54,14 +57,17 @@ inline constexpr std::array<FeatureDefinition, 9> kFeatureRegistry{{
     {"commit_groups", kFeatureCommitGroups, true, "directory commit decisions and grouped table artifacts"},
     {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
     {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
+    {"secondary_indexes", kFeatureSecondaryIndexes, true, "table index definitions and derived runs"},
 }};
 inline constexpr FeatureFlags kKnownFeatures{.incompat = kFeatureFeedSlots | kFeatureMigrations |
     kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel | kFeatureCommitGroups |
-    kFeatureCatalogRevision | kFeatureMessages};
+    kFeatureCatalogRevision | kFeatureMessages | kFeatureSecondaryIndexes};
+inline constexpr FeatureFlags kDirectoryBaselineFeatures{
+    .incompat = kKnownFeatures.incompat & ~kFeatureSecondaryIndexes};
 [[nodiscard]] constexpr FeatureFlags RegisteredTableFeatures() noexcept {
     FeatureFlags flags;
     for (const auto& feature : kFeatureRegistry) {
-        if (feature.table_scoped) flags.incompat |= feature.incompat;
+        if (feature.table_scoped && feature.incompat != kFeatureSecondaryIndexes) flags.incompat |= feature.incompat;
     }
     return flags;
 }
@@ -88,11 +94,12 @@ inline constexpr FeatureFlags kTableBaselineFeatures = RegisteredTableFeatures()
     };
 }
 
-[[nodiscard]] constexpr FeatureFlags UnknownFeatures(const FeatureFlags& flags) noexcept {
+[[nodiscard]] constexpr FeatureFlags UnknownFeatures(
+    const FeatureFlags& flags, const FeatureFlags& supported = kKnownFeatures) noexcept {
     return FeatureFlags{
-        .incompat = flags.incompat & ~kKnownFeatures.incompat,
-        .ro_compat = flags.ro_compat & ~kKnownFeatures.ro_compat,
-        .compat = flags.compat & ~kKnownFeatures.compat,
+        .incompat = flags.incompat & ~supported.incompat,
+        .ro_compat = flags.ro_compat & ~supported.ro_compat,
+        .compat = flags.compat & ~supported.compat,
     };
 }
 
@@ -136,6 +143,7 @@ inline void RequireFeature(const FeatureFlags& flags, const FeatureDefinition& f
 // Throws when a store with these flags may not be opened in `access_mode` by
 // this build: any unknown incompat bit, or an unknown ro_compat bit for a
 // read-write open. Unknown compat bits are allowed.
-void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode);
+void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode,
+    const FeatureFlags& supported = kKnownFeatures);
 
 }  // namespace chunkdb

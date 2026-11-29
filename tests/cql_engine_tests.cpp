@@ -25,6 +25,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
 #include "../src/chunk_store_internal.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/feed_slot_records.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/sectioned_chunk_form.hpp"
@@ -55,7 +56,7 @@ void ExpectError(const std::string& reply, const std::string& part) {
     const auto space = part.find(' ');
     const auto code = part.substr(0, space);
     constexpr std::string_view known_codes[] = {
-        "PROTOCOL", "AUTH_REQUIRED", "AUTH_FAILED", "SYNTAX", "UNKNOWN_COMMAND",
+        "PROTOCOL", "AUTH_REQUIRED", "AUTH_FAILED", "SYNTAX", "UNKNOWN_COMMAND", "CANCELLED",
         "INVALID_ARGUMENT", "OUT_OF_RANGE", "NO_TABLE", "PERMISSION_DENIED", "TABLE_EXISTS",
         "VERSION_MISMATCH", "SCHEMA_MISMATCH", "CONFLICT", "MIGRATION_MISMATCH", "SLOT_BUSY",
         "SLOT_LOST", "BUSY", "INTERNAL", "OUTCOME_UNKNOWN", "DISK_FULL", "RATE_LIMITED"};
@@ -313,12 +314,13 @@ void TestHello() {
     assert(session.greeted);
     assert(Contains(hello, "$14\r\nmax_scan_limit\r\n:1024\r\n"));
     assert(Contains(hello, "$16\r\nserver_signature\r\n$"));
-    assert(Contains(hello, "$8\r\nfeatures\r\n*21\r\n$19\r\nprotocol_foundation\r\n"));
+    assert(Contains(hello, "$8\r\nfeatures\r\n*22\r\n$19\r\nprotocol_foundation\r\n"));
     assert(Contains(hello, "$12\r\nslot_filters\r\n$13\r\nslot_takeover\r\n$7\r\nlineage\r\n"));
     assert(Contains(hello, "$19\r\nconnection_controls\r\n$17\r\nstatement_timeout\r\n$15\r\nchannel_binding\r\n"
         "$11\r\narea_paging\r\n$10\r\narea_scale\r\n$22\r\nread_only_transactions\r\n$9\r\nreturning\r\n"
         "$13\r\nwatch_catalog\r\n$10\r\nslot_areas\r\n$9\r\nscan_area\r\n$18\r\nwatch_area_replace\r\n"
         "$15\r\nblock_selection\r\n$17\r\nreplication_apply\r\n$8\r\nmessages\r\n"));
+    assert(Contains(hello, "$17\r\nsecondary_indexes\r\n"));
     assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
     assert(Contains(hello, "$17\r\nmax_message_bytes\r\n:16384\r\n"));
     ExpectError(engine.Execute(session, "HELLO 3\r\n"), "PROTOCOL HELLO was already sent");
@@ -851,6 +853,53 @@ void TestTableStatements() {
 
 // A column type is checked before its DEFAULT is read or encoded, in CREATE
 // TABLE, ADD COLUMN (also within MIGRATE) and ALTER COLUMN TYPE.
+void TestSecondaryIndexDDL() {
+    Fixture f;
+    ExpectError(f.Run("CREATE INDEX by_name ON world (name)"), "require a fixed-width block column");
+    ExpectError(f.Run("CREATE INDEX bad ON world (missing)"), "unknown block column");
+    ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
+    const auto describe = f.Run("DESCRIBE world");
+    assert(Contains(describe, "$7\r\nindexes\r\n*1\r\n%4\r\n"));
+    assert(Contains(describe, "$6\r\ncolumn\r\n$2\r\nid\r\n"));
+    ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "index_exists");
+    ExpectReply(f.Run("CREATE INDEX IF NOT EXISTS by_id ON world (name)"), "+OK\r\n");
+    ExpectError(f.Run("ALTER TABLE world RENAME COLUMN id TO renamed"), "drop index 'by_id'");
+    ExpectError(f.Run("ALTER TABLE world DROP COLUMN id"), "drop index 'by_id'");
+    ExpectError(f.Run("ALTER TABLE world ALTER COLUMN id TYPE u16"), "drop index 'by_id'");
+    ExpectReply(f.Run("ALTER TABLE world ADD COLUMN extra u8 NULL"), "+OK\r\n");
+    assert(Contains(f.Run("DESCRIBE world"), "$5\r\nby_id\r\n"));
+    ExpectReply(f.Run("DROP INDEX by_id ON world"), "+OK\r\n");
+    assert(!Contains(f.Run("DESCRIBE world"), "$7\r\nindexes\r\n"));
+    assert(!std::filesystem::exists(f.dir.path() / "tables" / "world" / "indexes" / "1"));
+    ExpectReply(f.Run("DROP INDEX IF EXISTS by_id ON world"), "+OK\r\n");
+    ExpectError(f.Run("DROP INDEX by_id ON world"), "index_not_found");
+    ExpectReply(f.Run("ALTER TABLE world RENAME COLUMN id TO renamed"), "+OK\r\n");
+}
+
+void TestCancelSecondaryIndexBuild() {
+    Fixture f;
+    assert(VersionOf(f.Run("SET BLOCK 0 0 IN world id = 7")) != 0U);
+    chunkdb::StatementControl control(chunkdb::StatementControl::Clock::time_point{}, 0U);
+    assert(control.Start());
+    bool stopped = false;
+    chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& directory) {
+        if (stopped || directory.parent_path().filename() != "indexes") return;
+        const auto progress = control.progress();
+        // Creating the directory may sync it before the first chunk is read.
+        if (!progress || progress->chunks_done != 1U) return;
+        assert(progress->chunks_total == 1U);
+        stopped = control.RequestStop(chunkdb::StatementStopReason::kCancelled);
+    });
+    {
+        const chunkdb::ScopedStatementControl statement(&control);
+        ExpectError(f.Run("CREATE INDEX by_id ON world (id)"), "CANCELLED");
+    }
+    chunkdb::SetDirectorySyncObserverForTests({});
+    assert(stopped && f.catalog->Require("world")->Info().indexes.empty());
+    assert(!std::filesystem::exists(f.dir.path() / "tables" / "world" / "indexes" / "1"));
+    ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
+}
+
 void TestColumnTypeBeforeDefault() {
     Fixture f;
     const std::string u = "INVALID_ARGUMENT column a: uN takes N from 1 to 64";
@@ -1337,6 +1386,8 @@ int main(int argc, char** argv) {
     TestPagedAreaInTransactionAfterEmptyingWrite();
     TestAreaFromFiles();
     TestTableStatements();
+    TestSecondaryIndexDDL();
+    TestCancelSecondaryIndexBuild();
     TestColumnTypeBeforeDefault();
     TestConditionalObjects();
     TestConcurrentConditionalCreate();

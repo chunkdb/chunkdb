@@ -3,6 +3,7 @@
 #include "block_checks.hpp"
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 #include "chunk_store_internal.hpp"
 #include "eviction.hpp"
 #include "process_lock.hpp"
@@ -179,20 +180,24 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     }
     // Group commit counts mutations, whatever number of records each one
     // appended (docs/STORAGE_FORMAT.md Section 5).
-    EnterStatementDecision();
-    chunk->pending_wal_flush_updates += 1;
-    chunk->pending_updates += 1;
-    chunk->wal_bytes += appended_bytes;
+    const auto flush_indexes = CommitWithSecondaryIndexes(reserved_version,
+        [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
+        [&](const auto& publish) {
+            EnterStatementDecision();
+            chunk->pending_wal_flush_updates += 1;
+            chunk->pending_updates += 1;
+            chunk->wal_bytes += appended_bytes;
 
-    const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
-    // While a background checkpoint replaces the chunk's files (relaxed mode
-    // only), the batch waits for it; that checkpoint flushes it when it ends.
-    if (sync_required ||
-        (chunk->pending_wal_flush_updates >= wal_group_commit_updates_ && !chunk->checkpoint_io)) {
-        // Throws with the WAL file already neutralized on failure; the
-        // caller rolls back memory, batch, and counters.
-        FlushWalBatch(chunk_coord, chunk, sync_required);
-    }
+            const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
+            // In relaxed mode a background checkpoint may own the files and
+            // will flush the batch when it ends.
+            if (sync_required ||
+                (chunk->pending_wal_flush_updates >= wal_group_commit_updates_ && !chunk->checkpoint_io)) {
+                // The caller rolls back memory, batch, and counters on failure.
+                FlushWalBatch(chunk_coord, chunk, sync_required);
+            }
+            publish();
+        });
 
     // Commit point passed: in synced modes the records are durable, in
     // relaxed mode they are accepted into the group-commit batch. From here
@@ -228,7 +233,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
         }
     }
     try {
-        MaybeCheckpointChunk(chunk_coord, chunk);
+        MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
     } catch (...) {
         try {
             LogMessage(

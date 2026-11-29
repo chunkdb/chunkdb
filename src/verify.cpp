@@ -32,6 +32,7 @@
 #include "migrations_records.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "txn_history.hpp"
 #include "wal_replay.hpp"
@@ -351,7 +352,7 @@ void ApplyBoundary(const chunkdb::Geometry& geometry, const chunkdb::ChunkIndexR
 
 void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geometry& geometry,
     const chunkdb::StoreManifest& manifest, const chunkdb::ChunkCoord& coord,
-    CheckedIndex* index, VerifyCounters* counters) {
+    CheckedIndex* index, VerifyCounters* counters, chunkdb::ChunkState* state, std::uint64_t* checkpoint = nullptr) {
     const auto image_path = chunkdb::ChunkDataPath(root, geometry, coord);
     const auto wal_path = chunkdb::ChunkWalPath(root, geometry, coord);
     std::vector<std::uint8_t> payload(geometry.ChunkPayloadBytes(), 0U);
@@ -368,6 +369,7 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
             payload = std::move(image.payload); presence = std::move(image.presence_bitmap);
             vars = std::move(image.vars); columns = std::move(image.chunk_columns);
             revision = image.revision; time = image.commit_time_ms; schema = image.schema_version;
+            if (checkpoint != nullptr) *checkpoint = revision;
             ObserveRevision(counters, revision);
         } catch (const std::exception& error) {
             Report(counters, true, "chunk_image_invalid", image_path, error.what());
@@ -418,8 +420,52 @@ void VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geom
         chunkdb::BringChunkColumnsToSchema(geometry, schema, geometry.chunk_schema().version, &columns);
         if (index->unpublished.contains(coord)) index->artifacts.emplace(coord, CheckedIndex::Artifact{
             revision, time, chunkdb::ChunkPopulated(geometry, presence, columns.get())});
+        if (state != nullptr) {
+            chunkdb::BringToCurrentSchema(geometry, schema, presence, &payload, &vars);
+            *state = chunkdb::ChunkState{.version = revision, .payload = std::move(payload),
+                .presence_bitmap = std::move(presence), .vars = std::move(vars),
+                .chunk_columns = std::move(columns)};
+        }
     } catch (const std::exception& error) {
         Report(counters, true, "chunk_state_invalid", wal_path, error.what());
+    }
+}
+
+void VerifySecondaryIndexes(const std::filesystem::path& root, const chunkdb::Geometry& geometry,
+    const chunkdb::StoreManifest& manifest, const chunkdb::IndexChunkSource& source, VerifyCounters* counters) {
+    if (manifest.indexes.empty()) return;
+    const auto indexes = root / chunkdb::kIndexesDirectoryName;
+    try {
+        if (Present(indexes)) RequirePlain(indexes, true);
+    } catch (const std::runtime_error& error) {
+        Report(counters, true, "secondary_index_invalid", indexes, error.what());
+        return;
+    }
+    for (const auto& definition : manifest.indexes) {
+        const auto directory = chunkdb::TableIndexDirectory(root, definition.id);
+        const auto path = chunkdb::SecondaryIndex::ManifestPath(directory);
+        ++counters->checked;
+        try {
+            if (Present(directory)) {
+                RequirePlain(directory, true);
+                if (!chunkdb::OwnsTableIndexDirectory(root, manifest.store_id, definition.id))
+                    throw std::runtime_error("secondary index directory has no matching table owner");
+            }
+            if (!Present(path)) {
+                // Backups omit runs. The table is usable after rebuilding
+                // this derived state, even if the files were removed.
+                Report(counters, false, "secondary_index_missing", path, "writer open will rebuild the index");
+                continue;
+            }
+            const auto column = chunkdb::RequireFixedIndexColumn(manifest.schema, definition.column_id);
+            chunkdb::SecondaryIndex index(directory, geometry.layout(), column,
+                chunkdb::TableIndexIdentity(manifest, definition), true);
+            index.OpenForVerification(source);
+            for (const auto& problem : index.Verify(source))
+                Report(counters, true, "secondary_index_invalid", path, problem);
+        } catch (const std::runtime_error& error) {
+            Report(counters, true, "secondary_index_invalid", path, error.what());
+        }
     }
 }
 
@@ -828,6 +874,9 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
     }
 
     std::set<chunkdb::ChunkCoord> checked_coords;
+    const bool verify_secondary = counters->damage == nullptr && index && !store_manifest->indexes.empty();
+    std::map<chunkdb::ChunkCoord, std::pair<std::uint64_t, bool>> secondary_chunks;
+    std::map<chunkdb::ChunkCoord, std::uint64_t> secondary_checkpoints;
     for (const auto& entry : chunkdb::backup_detail::DirectoryEntries(data_dir)) {
         const auto name = entry.path().filename().string();
 
@@ -835,6 +884,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         if (name.rfind(".chunkdb", 0) == 0 || name.rfind(".", 0) == 0) {
             continue;
         }
+        if (name == chunkdb::kIndexesDirectoryName) continue;
         if (name == kGroupOwnerName && standalone_owner) continue;
         if (IsGroupOwnerName(name)) {
             ReportUnclaimedGroupOwner(counters, entry.path());
@@ -918,8 +968,16 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                         "expected_dir=" + chunkdb::LargeChunkDirectory({}, expected, geometry.dims()).string());
                     continue;
                 }
-                if (checked_coords.insert(coord).second)
-                    VerifyChunkArtifacts(data_dir, geometry, *store_manifest, coord, index ? &*index : nullptr, counters);
+                if (checked_coords.insert(coord).second) {
+                    chunkdb::ChunkState state;
+                    std::uint64_t checkpoint = 0U;
+                    VerifyChunkArtifacts(data_dir, geometry, *store_manifest, coord, index ? &*index : nullptr, counters,
+                        verify_secondary ? &state : nullptr, verify_secondary ? &checkpoint : nullptr);
+                    if (verify_secondary && state.version != 0U)
+                        secondary_chunks.emplace(coord, std::pair{state.version,
+                            chunkdb::ChunkPopulated(geometry, state.presence_bitmap, state.chunk_columns.get())});
+                    if (checkpoint != 0U) secondary_checkpoints.emplace(coord, checkpoint);
+                }
             } else if (file_name == chunkdb::kChunkIndexFileName || file_name == std::string(chunkdb::kChunkIndexFileName) + ".compact") {
                 if (file_name.ends_with(".compact") && index && !index->inventory.compaction_pending)
                     Report(counters, false, "index_compaction_staging_unpublished", file.path(), "no pending inventory decision");
@@ -939,6 +997,25 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                 Report(counters, false, "unexpected_file", file.path(), "");
             }
         }
+    }
+    if (verify_secondary) {
+        const chunkdb::IndexChunkSource source{
+            .for_each = [&](const auto& visit) {
+                for (const auto& [coord, state] : secondary_chunks) visit(coord, state.first, state.second);
+            },
+            .read = [&](const chunkdb::ChunkCoord& coord) {
+                chunkdb::ChunkState state;
+                VerifyChunkArtifacts(data_dir, *store_geometry, *store_manifest, coord, &*index, counters, &state);
+                if (state.version != secondary_chunks.at(coord).first)
+                    throw std::runtime_error("chunk changed while verifying its secondary index");
+                return state;
+            },
+            .retain_empty_revisions = true,
+            .checkpoints = [&](const auto& visit) {
+                for (const auto& [coord, revision] : secondary_checkpoints) visit(coord, revision);
+            },
+        };
+        VerifySecondaryIndexes(data_dir, *store_geometry, *store_manifest, source, counters);
     }
     if (index && store_geometry) for (const auto& [coord, boundary] : index->unpublished) {
         const auto artifact = index->artifacts.find(coord);

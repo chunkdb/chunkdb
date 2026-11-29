@@ -25,6 +25,7 @@
 namespace chunkdb {
 
 inline constexpr std::string_view kIndexesDirectoryName = "indexes";
+inline constexpr std::string_view kIndexOwnerFile = "owner";
 // The most bytes of a value a key holds: a text or bytes column with a
 // larger max needs a PREFIX, a wider bits(N) column cannot be indexed.
 inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;
@@ -110,18 +111,52 @@ struct IndexRunChunk {
 struct IndexChunkSource {
     std::function<void(const std::function<void(const ChunkCoord&, std::uint64_t, bool)>&)> for_each{};
     std::function<ChunkState(const ChunkCoord&)> read{};
+    // A table retains the raw revisions of empty chunks so an index run
+    // ahead of a checkpoint can prove it covered that checkpoint.
+    bool retain_empty_revisions = false;
+    // Checkpoint revisions for offline verification, before WAL reconciliation.
+    std::function<void(const std::function<void(const ChunkCoord&, std::uint64_t)>&)> checkpoints{};
 };
 
 // The layers of one index: an in-memory delta and up to kMaxIndexRuns runs
 // on disk. A chunk's entries come from the newest layer that covers it.
 // Not thread-safe; its owner serializes calls.
 class SecondaryIndex {
+    struct DeltaChunk {
+        std::uint64_t revision = 0U;
+        std::vector<IndexEntry> entries{};
+        std::size_t bytes = 0U;
+    };
+    struct Cover {
+        // Index in manifest_.runs, or kDelta.
+        std::size_t layer = 0U;
+        std::uint64_t revision = 0U;
+    };
+    using Delta = std::map<ChunkCoord, DeltaChunk>;
+    using Covers = std::map<ChunkCoord, Cover>;
+
   public:
+    // Allocates both map nodes ahead of the chunk's durability decision.
+    class PreparedChunk {
+      public:
+        void Publish() noexcept;
+      private:
+        friend class SecondaryIndex;
+        SecondaryIndex* index_ = nullptr;
+        Delta::node_type delta_{};
+        Covers::node_type cover_{};
+    };
+    // Preparation only owns private nodes and can run alongside other index
+    // work. The owner serializes publication with every layer operation.
+    [[nodiscard]] PreparedChunk PrepareChunk(const ChunkCoord& coord, std::uint64_t revision,
+        std::vector<IndexEntry> entries);
+
     // `directory` is the index's own directory; `column_index` the place of
     // the indexed column in the layout. A read-only index never writes or
     // removes a file: what it cannot trust it recomputes in memory.
     SecondaryIndex(std::filesystem::path directory, const ChunkLayout& layout, std::size_t column_index,
-        IndexIdentity identity, bool read_only = false);
+        IndexIdentity identity, bool read_only = false, std::size_t rebuild_delta_bytes = 0U,
+        std::function<void()> check_cancelled = {});
 
     struct OpenReport {
         // Why the index was rebuilt from chunk state; empty when it was not.
@@ -137,6 +172,9 @@ class SecondaryIndex {
     OpenReport Open(const IndexChunkSource& source);
     // Recomputes every chunk of `source` and replaces the persisted layers.
     void Rebuild(const IndexChunkSource& source);
+    // Load and validate files without repairing them. WAL-only revisions may
+    // be newer than the runs, so refresh those revisions before comparison.
+    void OpenForVerification(const IndexChunkSource& source);
 
     // The delta covers `coord` at `revision` with `entries`, ordered.
     void Replace(const ChunkCoord& coord, std::uint64_t revision, std::vector<IndexEntry> entries);
@@ -171,21 +209,13 @@ class SecondaryIndex {
     [[nodiscard]] bool failed() const noexcept { return failed_; }
     [[nodiscard]] std::size_t runs() const noexcept { return manifest_.runs.size(); }
     [[nodiscard]] std::size_t delta_chunks() const noexcept { return delta_.size(); }
+    [[nodiscard]] std::size_t delta_bytes() const noexcept { return delta_bytes_; }
     [[nodiscard]] std::uint64_t manifest_generation() const noexcept { return manifest_.generation; }
     [[nodiscard]] const std::filesystem::path& directory() const noexcept { return directory_; }
     [[nodiscard]] static std::filesystem::path ManifestPath(const std::filesystem::path& directory);
     [[nodiscard]] static std::filesystem::path RunPath(const std::filesystem::path& directory, std::uint64_t generation);
 
   private:
-    struct DeltaChunk {
-        std::uint64_t revision = 0U;
-        std::vector<IndexEntry> entries;
-    };
-    struct Cover {
-        // Index in manifest_.runs, or kDelta.
-        std::size_t layer = 0U;
-        std::uint64_t revision = 0U;
-    };
     static constexpr std::size_t kDelta = static_cast<std::size_t>(-1);
 
     OpenReport OpenLayers(const IndexChunkSource& source, bool rebuild);
@@ -202,13 +232,17 @@ class SecondaryIndex {
         const std::function<void(const std::function<void(const IndexEntry&)>&)>& entries) const;
     void RefreshCovers(const IndexChunkSource& source, OpenReport* report);
     [[nodiscard]] std::vector<IndexEntry> EntriesOf(const ChunkState& state, const ChunkCoord& coord) const;
-    [[nodiscard]] std::uint64_t DeltaEntries() const noexcept;
+    [[nodiscard]] static DeltaChunk MakeDeltaChunk(std::uint64_t revision, std::vector<IndexEntry> entries) noexcept;
+    void ResetDelta() noexcept;
+    void CheckCancelled() const { if (check_cancelled_) check_cancelled_(); }
 
     std::filesystem::path directory_;
     const ChunkLayout& layout_;
     std::size_t column_index_;
     IndexIdentity identity_;
     bool read_only_;
+    std::size_t rebuild_delta_bytes_ = 0U;
+    std::function<void()> check_cancelled_{};
     // Set until the in-memory layers follow a manifest replacement, or when
     // opening or rebuilding the layers fails.
     bool failed_ = false;
@@ -218,8 +252,9 @@ class SecondaryIndex {
     std::vector<std::uint64_t> run_entries_;
     // A read-only open pins the files it validated, in manifest order.
     std::vector<std::unique_ptr<SharedFileInput>> run_inputs_{};
-    std::map<ChunkCoord, DeltaChunk> delta_;
-    std::map<ChunkCoord, Cover> covers_;
+    Delta delta_;
+    std::size_t delta_bytes_ = 0U;
+    Covers covers_;
 };
 
 }  // namespace chunkdb

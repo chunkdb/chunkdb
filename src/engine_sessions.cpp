@@ -89,12 +89,18 @@ std::string CommandEngine::ListConnections(SessionState& session) const {
                 check(3U);
                 Protocol::AppendNull(reply);
             } else {
-                check(4U);
-                Protocol::AppendMapHeader(reply, 4U);
-                number("files_done", item.progress->files_done);
-                number("files_total", item.progress->files_total);
-                number("bytes_done", item.progress->bytes_done);
-                number("bytes_total", item.progress->bytes_total);
+                const auto& progress = *item.progress;
+                const auto fields = progress.chunks_done ? 6U : 4U;
+                check(fields);
+                Protocol::AppendMapHeader(reply, fields);
+                number("files_done", progress.files_done);
+                number("files_total", progress.files_total);
+                number("bytes_done", progress.bytes_done);
+                number("bytes_total", progress.bytes_total);
+                if (progress.chunks_done) {
+                    number("chunks_done", *progress.chunks_done);
+                    number("chunks_total", progress.chunks_total);
+                }
             }
             ++count;
         });

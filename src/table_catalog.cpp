@@ -30,6 +30,7 @@
 #include "process_lock.hpp"
 #include "catalog_revision.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "table_swap_guard.hpp"
 #include "migrations_records.hpp"
@@ -49,6 +50,7 @@ constexpr std::array<std::string_view, 4> kWindowsDeviceNames = {"con", "prn", "
 // Why a table is fenced, as DESCRIBE reports it. The failure itself goes to
 // the server log.
 constexpr const char* kFenceReopen = "a change could not reopen it";
+constexpr const char* kFenceIndexManifest = "index definition publication could not be made durable";
 constexpr const char* kFenceDropReopen = "a failed drop could not reopen it";
 constexpr const char* kFenceDropUnknown = "a failed drop could not tell whether it moved";
 constexpr const char* kFenceCreate = "a failed create could not remove it";
@@ -282,6 +284,7 @@ Table::Table(
       geometry_(std::move(geometry)),
       store_(std::move(store)),
       options_(options),
+      indexes_(store_->index_definitions_),
       expiry_frontier_ms_(!follower_ && options.expire_column != 0U &&
           store_->access_mode_ == AccessMode::kReadWrite ? UnixMillisNow() : 0U) {
     slot_excess_ = std::make_shared<FeedExcessPool>();
@@ -964,6 +967,7 @@ TableInfo Table::Info() const {
         .slot_max_bytes = slot_max_bytes_,
         .chunk_schema = geometry_.chunk_schema(),
         .follower = follower_,
+        .indexes = indexes_ ? *indexes_ : std::vector<TableIndexDefinition>{},
     };
 }
 
@@ -1175,6 +1179,7 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
         if (store != nullptr) {
             // A reopened store may have other columns.
             geometry_ = store->geometry();
+            indexes_ = store->index_definitions_;
             slot_max_bytes_ = store->feed_slots_->max_bytes();
         }
         store_ = std::move(store);
@@ -1702,6 +1707,7 @@ std::vector<TableFence> TableCatalog::Fences(std::optional<std::uint64_t> expiry
             .info = fenced.table ? std::optional<TableInfo>(fenced.table->Info()) : std::nullopt,
             .expiry = expiry_now_ms && fenced.reason != nullptr && fenced.table
                 ? fenced.table->Expiry(*expiry_now_ms) : std::nullopt,
+            .catalog_uncertain = reason == kFenceIndexManifest,
         });
     }
     return fences;
@@ -1721,6 +1727,7 @@ std::optional<TableFence> TableCatalog::Fence(std::string_view name) const {
         .table = std::string(name),
         .reason = reason,
         .info = fenced.table ? std::optional<TableInfo>(fenced.table->Info()) : std::nullopt,
+        .catalog_uncertain = reason == kFenceIndexManifest,
     };
 }
 
@@ -1826,7 +1833,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         }
     }
     // Made now, so that neither fencing again nor publishing allocates.
-    const auto recovery_reason = recovering_swap ? kFenceSwapPending : kFenceRecovery;
+    const auto recovery_reason = recovering_swap || reason == kFenceIndexManifest ? reason : kFenceRecovery;
     auto fence = PrepareFence(table, table_name, recovery_reason);
     fence.mapped().epoch = fenced_epoch;
     auto entry = PrepareServed(table_name);
@@ -1843,6 +1850,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         // migration decision cannot be left at this point: it fences the
         // catalog until the restart that completes it.
         if (recovering_swap) RecoverFencedTableSwap(config_.data_dir, name);
+        if (reason == kFenceIndexManifest) SyncDirectoryPath(dir);
         RemoveInterruptedOperations(table_name);
         if (recovering_swap || IsDirectory(dir)) {
             auto found = ReadTableToOpen(table_name, dir);
@@ -2304,6 +2312,69 @@ void TableCatalog::SetOptions(std::string_view name, const TableOptionsUpdate& u
         });
 }
 
+void TableCatalog::CreateIndex(std::string_view table_name, std::string name, std::string_view column, bool if_not_exists,
+    const std::function<void(bool)>& refresh) {
+    RequireWritable("CREATE INDEX");
+    if (config_.allow_multiple_processes) throw std::invalid_argument("secondary indexes require a single writer");
+    if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
+    auto metadata = LockFeatureMetadataShared();
+    const auto table = Require(table_name);
+    std::lock_guard ddl(table->ddl_mutex_);
+    bool uncertain = false;
+    // Publish while this table's DDL is still serialized. The next table
+    // mutation cannot make this definition disappear before it is read.
+    ScopeExit publish([&] { if (refresh) refresh(uncertain); });
+    if (Find(table_name) != table) throw TableNotFoundError("table was dropped");
+    const auto info = table->Info();
+    if (std::any_of(info.indexes.begin(), info.indexes.end(), [&](const auto& index) { return index.name == name; })) {
+        if (if_not_exists) return;
+        throw TableArgumentError("index_exists", "index '" + name + "' already exists on table '" + info.name + "'");
+    }
+    if (info.indexes.size() == kMaxTableIndexes) throw std::invalid_argument("table has too many indexes");
+    const auto col = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
+        [column](const Column& candidate) { return candidate.name == column; });
+    if (col == info.schema.columns.end()) throw std::invalid_argument("unknown block column '" + std::string(column) + "'");
+    RequireDiskRoom(table.get());
+    (void)RequireFixedIndexColumn(info.schema, col->id);
+    if (info.schema.pending && info.schema.pending->column_id == col->id && info.schema.pending->type != col->type)
+        throw std::invalid_argument("cannot index a column with a pending type change");
+
+    std::uint32_t id = 1U;
+    for (; id <= kMaxTableIndexes; ++id) {
+        if (std::any_of(info.indexes.begin(), info.indexes.end(), [id](const auto& index) { return index.id == id; }))
+            continue;
+        if (TableIndexSlotAvailable(table->dir_, table->store_id_, id)) break;
+    }
+    if (id > kMaxTableIndexes) throw std::invalid_argument("no unoccupied index directory is available");
+    RewriteManifest(*table, info.options, [&](StoreManifest* manifest) {
+        manifest->indexes.push_back(TableIndexDefinition{.name = std::move(name), .id = id, .column_id = col->id});
+        manifest->features.incompat |= kFeatureSecondaryIndexes;
+    }, nullptr, std::nullopt, &uncertain);
+}
+
+void TableCatalog::DropIndex(std::string_view table_name, std::string_view name, bool if_exists,
+    const std::function<void(bool)>& refresh) {
+    RequireWritable("DROP INDEX");
+    if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
+    auto metadata = LockFeatureMetadataShared();
+    const auto table = Require(table_name);
+    std::lock_guard ddl(table->ddl_mutex_);
+    bool uncertain = false;
+    // Publish while this table's DDL is still serialized. The next table
+    // mutation cannot make this definition disappear before it is read.
+    ScopeExit publish([&] { if (refresh) refresh(uncertain); });
+    if (Find(table_name) != table) throw TableNotFoundError("table was dropped");
+    const auto info = table->Info();
+    if (std::none_of(info.indexes.begin(), info.indexes.end(), [&](const auto& index) { return index.name == name; })) {
+        if (if_exists) return;
+        throw TableArgumentError("index_not_found", "index '" + std::string(name) + "' does not exist on table '" + info.name + "'");
+    }
+    RewriteManifest(*table, info.options, [&](StoreManifest* manifest) {
+        std::erase_if(manifest->indexes, [name](const auto& index) { return index.name == name; });
+        if (manifest->indexes.empty()) manifest->features.incompat &= ~kFeatureSecondaryIndexes;
+    }, nullptr, std::nullopt, &uncertain);
+}
+
 void TableCatalog::ChangeColumns(
     std::string_view name,
     const std::function<TableSchema(const TableSchema&)>& change) {
@@ -2518,7 +2589,7 @@ void TableCatalog::RewriteManifest(
     const TableOptions& options,
     const std::function<void(StoreManifest*)>& change,
     const char* dir_sync_failpoint,
-    const std::optional<TableSchema>& chunk_schema) {
+    const std::optional<TableSchema>& chunk_schema, bool* index_uncertain) {
     const TableOptions previous = table.Info().options;
     auto store = table.BeginExclusive();
     if (!store) throw TableNotFoundError("table was dropped");
@@ -2526,7 +2597,7 @@ void TableCatalog::RewriteManifest(
     ScopeExit restore([&] { table.EndExclusive(std::move(store), previous); });
     if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
         hook->Run(MigrationTestHook::Point::kBeforeCatalogAdmission, table.name_);
-    std::lock_guard operations(operations_mutex_);
+    std::unique_lock operations(operations_mutex_);
 
     if (migration_health_->failed.load(std::memory_order_acquire)) {
         restore.Dismiss();
@@ -2545,6 +2616,11 @@ void TableCatalog::RewriteManifest(
     // Made now, while a failure still serves the old store: once the manifest
     // is replaced, nothing may fail before the table is fenced or served.
     auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceReopen);
+    const bool index_ddl = index_uncertain != nullptr;
+    std::optional<WriteOutcomeUnknownError> unknown;
+    if (index_ddl) unknown.emplace("cannot confirm the index definition is durable",
+        WriteOutcomeUnknownError::Stage::kIndexManifest);
+    std::optional<std::uint32_t> staged_index;
     bool replaced = false;
     std::exception_ptr write_failure;
     try {
@@ -2554,9 +2630,11 @@ void TableCatalog::RewriteManifest(
         }
         const auto previous_schema = manifest->schema;
         const auto previous_chunk_schema = *manifest->chunk_schema;
+        const auto previous_indexes = manifest->indexes;
         change(&*manifest);
         if (chunk_schema) manifest->chunk_schema = *chunk_schema;
         AlignManifestSchemaDomains(&*manifest, previous_schema, previous_chunk_schema);
+        RequireCompatibleIndexColumns(previous_indexes, previous_schema, manifest->schema);
         RequireCompatibleColumnAdditions(previous_schema, manifest->schema, *store);
         for (const auto& column : manifest->chunk_schema->columns) {
             if (!column.required || column.has_default ||
@@ -2567,22 +2645,55 @@ void TableCatalog::RewriteManifest(
                     ": a REQUIRED column added to a table needs a DEFAULT for its written chunk identities");
             break;
         }
+        for (const auto& index : manifest->indexes) {
+            if (std::find(previous_indexes.begin(), previous_indexes.end(), index) != previous_indexes.end()) continue;
+            // The table's exclusive gate still holds. Other tables may
+            // publish catalog changes while this one scans its chunks.
+            operations.unlock();
+            staged_index = index.id;
+            store->BuildSecondaryIndex(index);
+            operations.lock();
+            migration_health_->Check();
+        }
         AtomicWrite(
             StoreManifestPath(table.dir_),
             SerializeStoreManifest(*manifest),
             /*fsync_file=*/true,
             /*fsync_directory=*/true,
             &replaced,
-            dir_sync_failpoint,
-            /*enable_generic_failpoints=*/false, EnterStatementDecision);
-    } catch (...) {
+            index_ddl ? "CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE" : dir_sync_failpoint,
+            /*enable_generic_failpoints=*/false, EnterStatementDecision,
+            index_ddl ? "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE" : nullptr);
+    } catch (const std::exception&) {
         if (!replaced) {
+            if (staged_index) {
+                try { RemoveOwnedTableIndex(table.dir_, table.store_id_, *staged_index); }
+                catch (const std::exception& error) {
+                    LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "cannot remove an unpublished index",
+                        {{"table", table.name_}, {"error", error.what()}});
+                }
+            }
             throw;
         }
-        // The manifest holds the change; only its directory sync failed.
-        // Serve what the file says, then report the failure.
-        write_failure = std::current_exception();
+        if (index_ddl) {
+            try {
+                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE"))
+                    throw std::runtime_error("injected index manifest completion sync failure");
+                SyncDirectoryPath(table.dir_);
+            } catch (const std::exception&) {
+                *index_uncertain = true;
+                restore.Dismiss();
+                store.reset();
+                fence.mapped().reason = kFenceIndexManifest;
+                FenceTable(table, previous, std::move(fence));
+                throw WriteOutcomeUnknownError(*unknown, {table.shared_from_this(), &table.name_});
+            }
+        } else {
+            // Other metadata changes retain their existing reopen behavior.
+            write_failure = std::current_exception();
+        }
     }
+    if (index_ddl) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE");
     restore.Dismiss();
 
     // The old store closes; if the new one cannot open, the table is fenced.
@@ -2727,6 +2838,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         throw std::invalid_argument("ENABLE FEATURE requires a single-process catalog");
     const auto* feature = FindFeature(name);
     if (!feature) throw FeatureAdmissionError("unknown_feature", std::string(name), "unknown feature name");
+    if (feature->incompat == kFeatureSecondaryIndexes)
+        throw FeatureAdmissionError("table_local_feature", std::string(name), "use CREATE INDEX on the table");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);

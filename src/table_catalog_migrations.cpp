@@ -371,6 +371,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     manifest->schema = AddPendingCheck(manifest->schema);
                 } else request.alter(*manifest);
                 AlignManifestSchemaDomains(&*manifest, previous_schema, previous_chunk_schema);
+                RequireCompatibleIndexColumns(manifest->indexes, previous_schema, manifest->schema);
                 RequireCompatibleColumnAdditions(previous_schema, manifest->schema, *store);
                 for (const auto& column : manifest->chunk_schema->columns) {
                     if (!column.required || column.has_default ||
@@ -713,6 +714,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 break;
             }
         }
+        RequireCompatibleIndexColumns(manifest.indexes, previous_schema, manifest.schema);
         if (const auto reason = UnsupportedSchemaReason(manifest.schema); !reason.empty()) throw std::invalid_argument(reason);
         manifest.geometry.block_bits = FixedBitsPerBlock(manifest.schema);
         (void)Geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);

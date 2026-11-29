@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <system_error>
 #include <type_traits>
 #include <variant>
@@ -651,7 +652,8 @@ struct FileUsage {
         if (info.geometry.dims == 3U) Protocol::AppendInteger(reply, third);
     };
     const auto& checks = info.schema.checks;
-    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U));
+    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U) +
+        (info.indexes.empty() ? 0U : 1U));
     key("table");
     Protocol::AppendBulk(reply, info.name);
     key("version");
@@ -719,6 +721,23 @@ struct FileUsage {
             Protocol::AppendBulk(reply, check.name);
             key("expression");
             Protocol::AppendBulk(reply, check.expression);
+        }
+    }
+    if (!info.indexes.empty()) {
+        key("indexes");
+        Protocol::AppendArrayHeader(reply, info.indexes.size());
+        for (const auto& index : info.indexes) {
+            const auto column = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
+                [&](const Column& candidate) { return candidate.id == index.column_id; });
+            Protocol::AppendMapHeader(reply, 4U);
+            key("name");
+            Protocol::AppendBulk(reply, index.name);
+            key("column");
+            Protocol::AppendBulk(reply, column->name);
+            key("prefix");
+            Protocol::AppendNull(reply);
+            key("state");
+            Protocol::AppendBulk(reply, "ready");
         }
     }
     if (fenced != nullptr) {
@@ -833,6 +852,8 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
             if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change)) scope.tables.push_back(rename->new_name);
             return scope;
         },
+        [&](const cql::CreateIndex& create) -> std::optional<CatalogScope> { return tables({create.table}); },
+        [&](const cql::DropIndex& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
         [&](const cql::DropTable& drop) -> std::optional<CatalogScope> { return tables({drop.table}); },
         [&](const cql::RecoverTable& recover) -> std::optional<CatalogScope> { return tables({recover.table}); },
         [&](const cql::RestoreTable& restore) -> std::optional<CatalogScope> { return tables({restore.name}); },
@@ -1241,6 +1262,8 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
                 table_change(alter, "ALTER TABLE", "alter_table");
                 if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change)) info.table += "," + rename->new_name;
             },
+            [&](const cql::CreateIndex& create) { table_change(create, "CREATE INDEX", "create_index"); },
+            [&](const cql::DropIndex& drop) { table_change(drop, "DROP INDEX", "drop_index"); },
             [&](const cql::DropTable& drop) { table_change(drop, "DROP TABLE", "drop_table"); },
             [&](const cql::RecoverTable& recover) { table_change(recover, "RECOVER TABLE", "recover_table"); },
             [&](const cql::CompactTombstones& compact) { table_change(compact, "COMPACT TOMBSTONES", "compact_tombstones"); },
@@ -1503,8 +1526,10 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
         // A fenced table keeps the record of what it served last.
         std::shared_ptr<Table> table;
         std::optional<TableInfo> info;
-        if (auto fence = catalog_->Fence(name)) info = std::move(fence->info);
-        else if ((table = catalog_->Find(name))) info = table->Info();
+        if (auto fence = catalog_->Fence(name)) {
+            info = std::move(fence->info);
+            if (fence->catalog_uncertain) state.unknown_tables.insert(name);
+        } else if ((table = catalog_->Find(name))) info = table->Info();
         else continue;
         if (!info) {
             state.unknown_tables.insert(name);
@@ -1838,12 +1863,13 @@ std::string CommandEngine::ExecuteStatement(
             const std::atomic<CommandEngineTestHook*>& hook;
             bool marked = false;
             bool decided = false;
-            ~CatalogRefresh() {
-                if (!marked) return;
+            ~CatalogRefresh() { Publish(false); }
+            void Publish(bool uncertain) noexcept {
+                if (!std::exchange(marked, false)) return;
                 if (decided) {
                     if (auto* test = hook.load(std::memory_order_acquire)) test->Run(CommandEngineTestHook::Point::kBeforeCatalogRefresh, {});
                 }
-                feed.Refresh(*scope, user, decided);
+                feed.Refresh(*scope, user, decided, uncertain);
             }
         };
         CatalogRefresh catalog_refresh{*catalog_feed_, CatalogScopeOf(parsed.statement), session.user, hook_};
@@ -2811,6 +2837,20 @@ std::string CommandEngine::ExecuteStatement(
                             },
                         },
                         alter.change);
+                    return Protocol::SimpleString("OK");
+                },
+                [&](const cql::CreateIndex& create) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireRight(session, create.table, Right::kAdmin);
+                    catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
+                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
+                    return Protocol::SimpleString("OK");
+                },
+                [&](const cql::DropIndex& drop) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireRight(session, drop.table, Right::kAdmin);
+                    catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
+                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropTable& drop) {

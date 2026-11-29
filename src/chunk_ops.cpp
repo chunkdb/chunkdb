@@ -13,6 +13,7 @@
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/bit_codec.hpp"
 #include "chunkdb/chunk_store.hpp"
@@ -118,6 +119,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     auto previous_chunk_columns = std::exchange(chunk->chunk_columns, std::move(chunk_columns));
 
     bool commit_record_durable = false;
+    IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes;
     VarUndo var_undo;
     try {
         if (!var_update.empty()) {
@@ -171,8 +173,12 @@ bool ChunkStore::ApplyFullChunkStateLocked(
 
         // Publishing and syncing CKRC is the commit point. Recovery preserves
         // the WAL whether the committed marker or its later unlink survives.
-        commit_record_durable = PublishConditionalCommitIntent(
-            rollback_intent_path, committed_wal_size);
+        flush_indexes = CommitWithSecondaryIndexes(reserved_version,
+            [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
+            [&](const auto& publish) {
+                commit_record_durable = PublishConditionalCommitIntent(rollback_intent_path, committed_wal_size);
+                publish();
+            });
     } catch (...) {
         // CKRB still owns the prior boundary, so fully roll back memory and
         // the WAL tail. If local repair cannot finish, startup repeats the
@@ -305,7 +311,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     (void)commit_record_durable;
 
     try {
-        MaybeCheckpointChunk(chunk_coord, chunk);
+        MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
     } catch (...) {
         log_committed(
             "conditional mutation committed in WAL but inline checkpoint failed; "

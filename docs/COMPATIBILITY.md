@@ -30,9 +30,10 @@ Unknown read-only-compatible features permit only read-only opening.
 Compatible features may be ignored.
 
 An older binary is not required to open data that uses a newer feature it does not implement.
+Table manifests with secondary indexes require support for option 17 and the table-local incompatibility bit `0x1000`. DROP INDEX removes both when the last index is dropped.
 
 Upgrade the binary before enabling such a feature.
-Use `ENABLE FEATURE '<name>'` with ADMIN on `*`; activation never clears existing bits.
+Use `ENABLE FEATURE '<name>'` with ADMIN on `*` for directory-wide feature activation. CREATE INDEX and DROP INDEX manage the table-local index feature.
 ENABLE FEATURE refuses any other feature while the directory lacks `feature_activation`; every directory a 2.0 build creates has it.
 A durable activation decision finishes during writer startup; read-only opening refuses a pending decision.
 An uncertain activation publication returns OUTCOME_UNKNOWN and fences serving until recovery.

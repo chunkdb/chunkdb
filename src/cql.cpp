@@ -1283,6 +1283,17 @@ class Parser {
                 }
                 return create;
             }
+            if (Accept("index")) {
+                CreateIndex create;
+                create.if_not_exists = IfNotExists();
+                create.name = Name("an index name");
+                Expect("on");
+                create.table = Name("a table name");
+                ExpectToken(TokenKind::kOpen, "(");
+                create.column = Name("a block column name");
+                ExpectToken(TokenKind::kClose, ")");
+                return create;
+            }
             Expect("table");
             CreateTable create;
             create.if_not_exists = IfNotExists();
@@ -1468,6 +1479,14 @@ class Parser {
             if (Accept("user")) {
                 const bool conditional = IfExists();
                 return DropUser{.user = Name("a user name"), .if_exists = conditional};
+            }
+            if (Accept("index")) {
+                DropIndex drop;
+                drop.if_exists = IfExists();
+                drop.name = Name("an index name");
+                Expect("on");
+                drop.table = Name("a table name");
+                return drop;
             }
             Expect("table");
             const bool conditional = IfExists();
