@@ -90,10 +90,14 @@ An unknown outcome means the durable decision could not be confirmed.
 Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
 A failed rollback also requires that recovery before durability-changing operations resume.
 
-Named migrations use a durable decision containing their metadata change and completion record.
-After an unknown migration outcome, restart and retry the same name and text.
-DROP TABLE and RENAME TO journal their grant change before the directory move that commits them; writer recovery writes the grants when the move happened and drops the journal when it did not.
-When grants change, a failure after the move, or a failure to remove the journal after a refused move, refuses catalog commands until a restart completes or removes it.
+Named migrations use one durable decision containing the metadata changes and completion record for the whole unit.
+A crash before the decision leaves no applied steps or listing for that unit. Writer recovery finishes a surviving decision before serving commands.
+SHOW MIGRATIONS snapshots the caller's rights and reads the completed ledger under the same catalog lock. It fails if migration recovery is required. After an unknown migration outcome, restart the writer and retry the same name and text. The retry returns `skipped` if the unit was already recorded and preserves its `applied` history.
+
+Outside MIGRATE, DROP TABLE and RENAME TO journal any grant changes before the directory move that commits them.
+Writer recovery writes the grants when the move happened and removes the journal when the table stayed in place.
+When grants change, a failure after the move or a failure to remove the journal after a refused move causes the catalog to refuse commands until a writer restart resolves the journal.
+
 Checkpoint or collection failures do not silently weaken synced durability.
 
 A required sync can fail after the kernel has cleared dirty pages. A subsequent sync may succeed even though the failed writeback never reached storage.
@@ -158,6 +162,14 @@ SWAP TABLES stops at its first failed barrier before exchanging the names and re
 
 Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the table option `max_disk_bytes` to bound one table; see [Server flags](SERVER_FLAGS.md#disk-space).
 
+## Replication watch
+
+WATCH REPLICATION delivers commits at the live completed frontier, with the same durability as the producing operation.
+Collection and compaction pushes follow publication of their coordinate-index decisions and have separate live revisions for resuming with AFTER.
+If a published maintenance decision cannot be assigned a replication entry, replication history requires a resync. The durable decision and the ordinary feed and slot frontier keep their existing guarantees.
+Replication history is in memory. When the requested position has left the live ring or predates capture, the watch sends `resync` and the mirror must be rebuilt from a copy.
+Durable slot delivery applies to ordinary watches. Each server provides its own durability guarantees. APPLY acknowledges a commit after making it durable on the follower.
+
 ## Platforms and scope
 
 - Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
@@ -166,7 +178,6 @@ Set `--min-free-disk-bytes` to refuse writes before the disk fills, and the tabl
 - Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
 - On Linux and macOS, SWAP TABLES requires an atomic directory exchange and syncs `tables/` before acknowledging success.
 - On Windows, SWAP TABLES requires the exclusive writer lock. It syncs a guard record before moving either table, syncs the completed moves, then removes the record and syncs its removal before acknowledging success.
-- Replication and durability across machines are unavailable.
 
 On Windows, a crash before guard publication leaves both names as they were. A guard that survives a crash tells the next writer to finish the swap by table identity before it opens any tables.
 An error before publication or a failed first move whose guard was durably removed leaves the tables under their old names. A failure that leaves the outcome unresolved fences both names. RECOVER TABLE on either name finishes a retained guard and opens that name. Restarting opens both.

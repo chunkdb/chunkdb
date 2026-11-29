@@ -442,7 +442,7 @@ void TestServerRights() {
     ExpectError(server.Run(mon, "RESTORE TABLE world FROM 'b1' AS world_other"),
                 "PERMISSION_DENIED BACKUP, MANAGES USERS or ADMIN on *");
 
-    // REPLICATION: APPLY and follower tables, without table rights.
+    // REPLICATION: APPLY, follower tables, and replication watches, without table rights.
     ExpectError(server.Run(rep, "SHOW METRICS"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "BACKUP TO 'b2'"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "GET BLOCK 0 0 FROM world"), "NO_TABLE");
@@ -452,6 +452,11 @@ void TestServerRights() {
     const std::string follower = "CREATE TABLE copy (bits bits(4)) CHUNK 4 x 4 WITH follower = '" + std::string(32U, 'b') + "'";
     ExpectError(server.Run(admin, follower), "PERMISSION_DENIED REPLICATION");
     ExpectError(server.Run(rep, follower), "PERMISSION_DENIED ADMIN on copy");
+    assert(server.Run(rep, "WATCH world REPLICATION").starts_with("%2\r\n"));
+    assert(rep.watch_right && rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kHeld);
+    ExpectReply(server.Run(admin, "GRANT READ ON world TO rep"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE READ ON world FROM rep"), "+OK\r\n");
+    assert(rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kHeld);
     const auto users = server.Run(admin, "SHOW USERS");
     assert(Contains(users, "$13\r\nserver_rights\r\n*1\r\n$7\r\nMONITOR\r\n"));
     assert(Contains(users, "$13\r\nserver_rights\r\n*1\r\n$6\r\nBACKUP\r\n"));
@@ -467,6 +472,8 @@ void TestServerRights() {
     ExpectError(server.Run(mon, "SHOW TABLE STATS world"), "NO_TABLE");
     ExpectReply(server.Run(mon, "SHOW SLOTS"), "*0\r\n");
     assert(chunkdb::ReadUsersFile(server.dir.path())->users.at("mon").server_rights == 0U);
+    ExpectReply(server.Run(admin, "REVOKE REPLICATION ON * FROM rep"), "+OK\r\n");
+    assert(rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kNoRight);
 }
 
 // GRANT ... ON prefix*: every table whose name starts with the prefix, also

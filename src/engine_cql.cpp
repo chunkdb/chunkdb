@@ -1378,16 +1378,19 @@ bool HasColumn(const TableSchema& schema, std::string_view name) {
 // table it names, or MANAGES USERS for GRANT and REVOKE. Only a caller with
 // that right sees the record or learns whether its name skips or conflicts.
 // A recorded statement that no longer parses needs ADMIN on `*`.
-bool MayReplayMigration(bool require_auth, const User* user, const MigrationRecord& record) {
-    if (!require_auth) return true;
-    if (user == nullptr) return false;
+bool MayReplayMigration(bool require_auth, const User* user, const MigrationRecord& record,
+                        std::vector<std::string>* step_texts = nullptr) {
+    if (!require_auth && step_texts == nullptr) return true;
+    if (require_auth && user == nullptr) return false;
     std::vector<cql::Statement> steps;
     try {
-        steps = cql::ParseMigrationSteps(record.statement);
+        steps = cql::ParseMigrationSteps(record.statement, step_texts);
     } catch (const cql::ParseError&) {
+        if (!require_auth) return true;
         const auto right = RightOn(*user, std::string(kEveryTable));
         return right.has_value() && *right >= Right::kAdmin;
     }
+    if (!require_auth) return true;
     // A migration of several steps is within the rights of every step.
     return std::all_of(steps.begin(), steps.end(), [&](const cql::Statement& statement) {
         if (std::holds_alternative<cql::GrantRight>(statement)) return user->manages_users;
@@ -1496,27 +1499,24 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
     // neither stops this read nor ends the catalog watches.
     const ScopedStatementControl detached(nullptr);
     CatalogState state;
-    std::set<std::string, std::less<>> names(scope.tables.begin(), scope.tables.end());
+    auto names = scope.tables;
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    const auto tables = catalog_->CatalogTables(names, scope.all_tables);
     if (scope.all_tables) {
-        for (const auto& info : catalog_->List()) names.insert(info.name);
-        for (const auto& fence : catalog_->Fences()) names.insert(fence.table);
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(CommandEngineTestHook::Point::kAfterCatalogTablesCaptured, {});
     }
-    for (const auto& name : names) {
-        // A fenced table keeps the record of what it served last.
-        std::shared_ptr<Table> table;
-        std::optional<TableInfo> info;
-        if (auto fence = catalog_->Fence(name)) info = std::move(fence->info);
-        else if ((table = catalog_->Find(name))) info = table->Info();
-        else continue;
-        if (!info) {
+    for (const auto& [name, table, fenced] : tables) {
+        if (!table) {
             state.unknown_tables.insert(name);
             state.unknown_slots.insert(name);
             continue;
         }
-        auto record = DescribeReply(*info, nullptr, nullptr, false);
+        auto record = DescribeReply(table->Info(), nullptr, nullptr, false);
         state.records.emplace(CatalogKey{.kind = CatalogKind::kTable, .table = name, .name = {}},
             CatalogValue{.full = record, .limited = record});
-        if (!table) {
+        if (fenced) {
             state.unknown_slots.insert(name);
             continue;
         }
@@ -1995,29 +1995,43 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::ShowMigrations&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    const User* user = CurrentUser(session);
-                    // Without MANAGES USERS or an ADMIN grant no record is within the
-                    // caller's rights: the ledger is not read.
-                    if (config_.require_auth && (user == nullptr || (!user->manages_users && !HasAnyGrant(*user, Right::kAdmin)))) {
-                        std::string empty;
-                        Protocol::AppendArrayHeader(empty, 0U);
-                        return empty;
+                    auto ledger = catalog_->Migrations([&] {
+                        const User* user = CurrentUser(session);
+                        // Without MANAGES USERS or ADMIN there is no visible record.
+                        return !config_.require_auth ||
+                            (user != nullptr && (user->manages_users || HasAnyGrant(*user, Right::kAdmin)));
+                    });
+                    const User* user = session.user_rights.get();
+                    struct VisibleMigration {
+                        MigrationRecord record;
+                        std::vector<std::string> steps{};
+                    };
+                    std::vector<VisibleMigration> records;
+                    for (auto& record : ledger) {
+                        std::vector<std::string> steps;
+                        if (MayReplayMigration(config_.require_auth, user, record, &steps))
+                            records.push_back({std::move(record), std::move(steps)});
                     }
-                    std::vector<MigrationRecord> records;
-                    for (auto& record : catalog_->Migrations())
-                        if (MayReplayMigration(config_.require_auth, user, record)) records.push_back(std::move(record));
                     // Who applied a record is user information: MANAGES USERS shows it.
-                    const bool show_user = !config_.require_auth || user->manages_users;
+                    const bool show_user = !config_.require_auth || (user != nullptr && user->manages_users);
                     std::string reply;
                     Protocol::AppendArrayHeader(reply, records.size());
-                    for (const auto& record : records) {
-                        Protocol::AppendMapHeader(reply, 4);
+                    for (const auto& [record, steps] : records) {
+                        Protocol::AppendMapHeader(reply, 6U);
                         Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, record.name);
                         Protocol::AppendBulk(reply, "applied_ms"); Protocol::AppendInteger(reply, record.applied_ms);
                         Protocol::AppendBulk(reply, "user");
                         if (show_user) Protocol::AppendBulk(reply, record.user);
                         else Protocol::AppendNull(reply);
                         Protocol::AppendBulk(reply, "statement"); Protocol::AppendBulk(reply, record.statement);
+                        Protocol::AppendBulk(reply, "outcome"); Protocol::AppendBulk(reply, "applied");
+                        Protocol::AppendBulk(reply, "steps");
+                        if (steps.empty()) {
+                            Protocol::AppendNull(reply);
+                        } else {
+                            Protocol::AppendArrayHeader(reply, steps.size());
+                            for (const auto& step : steps) Protocol::AppendBulk(reply, step);
+                        }
                     }
                     return reply;
                 },
@@ -2052,12 +2066,16 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendInteger(reply, session.catalog_watch->revision());
                         return reply;
                     }
-                    RequireRight(session, watch.table, Right::kRead);
+                    if (watch.replication) {
+                        if (!HasServerRight(session, ServerRight::kReplication))
+                            throw PermissionDeniedError("REPLICATION on *");
+                    } else RequireRight(session, watch.table, Right::kRead);
                     // The feed ends the watch once the right or user is gone,
-                    // checking from the generation READ was confirmed at. Set
+                    // checking from the generation the right was confirmed at. Set
                     // before subscribing: no watch exists without its check.
                     session.watch_right = config_.require_auth ? std::make_shared<ReadRightCheck>(config_.users,
                         session.user, session.user_incarnation, watch.table, session.user_generation) : nullptr;
+                    if (session.watch_right && watch.replication) session.watch_right->RequireReplication();
                     auto table = catalog_->Require(watch.table);
                     const auto filters = SlotFilters(table, watch);
                     if (session.reserve_watch && !session.reserve_watch())
@@ -2073,6 +2091,7 @@ std::string CommandEngine::ExecuteStatement(
                         .ack_timeout_ms = watch.ack_timeout_ms,
                         .notify = session.watch_options.notify,
                         .partitions = watch.partitions,
+                        .replication = watch.replication,
                     };
                     if (watch.slot) {
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
