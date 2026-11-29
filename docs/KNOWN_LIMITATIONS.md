@@ -1,42 +1,34 @@
-# Limitations
+# Known limitations
 
-- **One writer:** one process owns a data directory; shared multi-writer use is unsupported.
-- **Local filesystem:** the writer lock relies on `flock`, so keep the data directory on a local filesystem; on network and shared volumes a process on another host does not start beside a writer whose heartbeat is under 5 seconds old by its own clock, but this cannot exclude two hosts that start together and needs distinct host names and agreeing clocks.
-- **One write table per transaction:** a transaction can read several tables at one snapshot and write up to 1024 chunks in one table by default. The default read limit is 8192 table and chunk pairs, and `BEGIN READ ONLY` has no read-chunk limit. See [Transactions](TRANSACTIONS.md#limits).
-- **Bounded transactions:** duration defaults to 5000 ms, with private-write and snapshot-history budgets; see [Transactions](TRANSACTIONS.md#limits).
-- **Ordinary reads take separate cuts:** area reads and scan pages can observe concurrent changes. Use a transaction for a shared snapshot or `BEGIN READ ONLY` for scan pages.
-- **Power loss in relaxed mode:** ordinary acknowledgements can be lost; use FLUSH WAL, a synced mode, or COMMIT; see [Durability](DURABILITY_CONTRACT.md).
-- **Required filesystem operations:** atomic publication and sync must succeed; unsupported operations return errors rather than weakening guarantees.
-- **Damaged logs:** malformed WAL headers or interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
-- **Keep bookkeeping files:** losing both revision records with chunk artifacts or a capped startup inventory refuses writer opening; restore a consistent [Backup](BACKUP.md).
-- **No automatic layout conversion:** unsupported data layouts are refused; see [Storage format](STORAGE_FORMAT.md).
-- **Bounded live history:** ordinary watches resync when history is unavailable; see [Change feed](CHANGE_FEED.md).
-- **Bounded slot history:** slots default to 1073741824 retained bytes; lost slots require rebuilding consumer state and recreating the slot.
-- **Restore scope:** a whole backup restores offline into a new directory. RESTORE TABLE restores one table online. See [Backup and restore](BACKUP.md).
-- **SWAP TABLES on Linux and macOS requires file system support for atomic directory exchange.**
-- **Fixed geometry:** chunk and large-chunk dimensions cannot change after table creation.
-- **Table-wide rights:** you cannot grant access to only part of an area; see [Users and rights](USERS.md).
-- **Read-only view at startup:** a `--read-only` server reads the tables, columns and users that exist when it starts, and its reads can fail while the writer changes a table without pause; see [Server flags](SERVER_FLAGS.md#read-only).
-- **Metadata waits:** ALTER waits for running statements; a failure leaving the table unavailable fences it until RECOVER TABLE or a restart.
-- **Chunk-count cache:** max-loaded-chunks counts chunks, not bytes, and is a soft limit: chunks in use are not evicted, so the cache can briefly exceed it; larger geometry and variable values consume more memory; measure the memory per chunk as described in [Server flags](SERVER_FLAGS.md#directory-and-shared-resources).
-- **No chunk-count limit:** chunkdb does not cap the chunks of a table; files, directories and the coordinate index grow with the world.
-- **Filesystem entries:** a chunk with data has a checkpoint image, a WAL, or both, in the directory of its large chunk, so a default 8x8 large chunk holds up to 128 files; a checkpoint removes the WAL, but with feed slots each checkpoint adds the archived WAL and, when one existed, a hard-linked base image to the flat `.chunkdb.feed/` directory of the table until every slot passes them, up to `slot_max_bytes` (default 1 GiB) per slot, and a large chunk with retained index decisions also holds `chunkdb.index`; each small file takes at least one filesystem block; see [Storage format](STORAGE_FORMAT.md#directory-layout).
-- **Open cost:** opening a table counts at most 100000 of its files and replays a chunk's WAL when that chunk is first loaded, apart from WALs named by [recovery intents](STORAGE_FORMAT.md#conditional-and-transaction-intents); with a feed slot, the first slot sync after opening syncs every image and WAL of the table; at the default log level each table logs `startup recovery summary` with `elapsed_ms`.
-- **Coordinate index memory:** opening a table discovers live artifacts and retains an ordered in-memory coordinate index; scan pages do not repeat a filesystem walk and seek from their cursor, and SINCE and READ ONLY pages skip runs of unchanged chunks.
-- **Deletion history:** tombstone compaction forgets empty identities and advances the deletion floor; consumers below it must rebuild their state.
-- **Background threads:** maintenance and FLUSH WAL share `--maintenance-workers` threads, but a table with watches or slots still runs its own feed sender and slot worker threads, and a timer thread while `--feed-linger-ms` keeps its feed after the last watch; see [Server flags](SERVER_FLAGS.md).
-- **Background checkpoint syncs:** at most `--maintenance-workers` background checkpoints sync at once per data directory; when writes make checkpoints due faster than those workers finish them, a write waits for or runs its chunk's checkpoint once the chunk holds four checkpoint intervals of deferred updates.
-- **Metrics over HTTP:** the server serves no HTTP; SHOW METRICS gives Prometheus text over an authenticated connection, and [chunkdb_exporter](EXPORTER.md) serves it to Prometheus.
-- **Audit log durability:** audit lines are flushed but not synced, so a power loss can drop the latest ones; a line that cannot be written does not fail its statement; on Windows a rotated audit log is reopened only by a restart; see [Server flags](SERVER_FLAGS.md#logs).
-- **Channel binding behind TLS termination:** a login can be bound only to TLS that ends at the server; behind a load balancer that ends TLS, clients turn channel binding off, and `--auth-channel-binding require` and REQUIRE CHANNEL BINDING cannot be used; `tls-server-end-point` is undefined for a certificate whose signature algorithm has no single hash, such as Ed25519, where clients need TLS 1.3 and `tls-exporter`.
-- **PROXY protocol version 2 only:** the text header of version 1 is not accepted.
-- **Windows toolchain:** native builds use MSYS2 UCRT64/OpenSSL on Windows 10 or later; see [Windows native](WINDOWS_NATIVE.md) for untested alternatives.
+## Queries and transactions
 
-## What chunkdb does not do
+- Queries address a table by coordinates. WHERE filters a coordinate selection. Value lookups have no secondary index, and CQL has no joins or query planner. See [Related data](RELATED_DATA.md) for ways to organize related values.
+- AGGREGATE can summarize a selection as a whole or group it by chunk. Area size and reply size are bounded by `--max-area-chunks` and `--max-area-response-bytes`. See [Aggregates](reference/AGGREGATE.md).
+- A transaction can read several tables at one snapshot and write to one table. By default it can write 1,024 chunks and read 8,192 distinct table and chunk-coordinate pairs. A read-only transaction has no chunk read-set limit. Duration, snapshot bookkeeping, private state, and retained history are bounded. Plain area reads and scan pages can observe concurrent changes. See [Transactions](TRANSACTIONS.md).
+- The table's dimensionality and its chunk and large-chunk shapes are fixed at creation. Permissions apply to tables, with no coordinate-level grants. See [Table definitions](reference/TABLES.md) and [Users and rights](USERS.md).
 
-- **No secondary indexes or lookup by value:** statements address blocks and chunks by coordinates; to find blocks by a value, keep your own index, such as a second table keyed by that value, updated from a change feed slot.
-- **No query planner or joins:** each statement reads or writes one table at the coordinates you name; see [Related data](RELATED_DATA.md) for keeping data together, reading related chunks of two tables, and derived tables.
-- **Aggregates by chunk only:** [AGGREGATE](reference/AGGREGATE.md) groups only BY CHUNK and covers at most `--max-area-chunks` chunks per statement; combine the results of several areas in your client, or keep running totals updated from a change feed slot.
-- **No replication:** durability across machines and distributed transactions are unavailable; keep copies with [Backup and restore](BACKUP.md), or copy changes to another system from a change feed slot.
+## Filesystem and durability
 
-Recorded measurements are in [Performance](PERFORMANCE.md).
+- One writer process owns a data directory. Keep it on a local filesystem. The writer uses `flock` on Linux and macOS and an exclusive file handle on Windows. The five-second writer heartbeat check depends on distinct host names and agreeing clocks and cannot exclude simultaneous starts on two hosts.
+- In relaxed mode, a crash or power loss can lose acknowledged ordinary writes. A successful FLUSH WAL makes earlier acknowledged writes durable, and a successful transaction COMMIT is durable in every mode. The filesystem and device must honor the required sync and atomic publication operations. See [Durability](DURABILITY_CONTRACT.md).
+- A `--read-only` server loads the tables, schemas, and users at startup. Its reads can fail while a writer is changing a table. Restart it to pick up metadata changes. See [Read-only mode](SERVER_FLAGS.md#read-only).
+- SWAP TABLES requires atomic directory exchange on Linux and macOS. On Windows it requires the exclusive writer lock, and a writer restart finishes an interrupted swap before serving either name. See [Tables](reference/TABLES.md).
+- A multi-table backup captures one cut across its tables. Full restore runs offline into a new directory. RESTORE TABLE restores one table online. See [Backup and restore](BACKUP.md).
+- Recovery can repair an incomplete WAL tail left by a crash. It rejects malformed headers and corrupt interior records. If both `chunkdb.version` and `.chunkdb.initialized` are missing, chunk artifacts or a capped or unavailable startup inventory prevent fresh initialization. A missing clock beside a valid marker also prevents writer startup. A valid clock can recreate a missing marker. See [Storage format](STORAGE_FORMAT.md) and [Rebuild a lost version clock](REBUILD_VERSION_CLOCK.md).
+- The server refuses unsupported storage layouts. See [Compatibility](COMPATIBILITY.md).
+- The chunk cache's count limit is soft. Chunks in use can temporarily keep the count above it, and memory per chunk depends on geometry and values. As a table grows, so do its filesystem entries and in-memory coordinate index. See [Directory and shared resources](SERVER_FLAGS.md#directory-and-shared-resources).
+- ALTER waits for active statements on its table. RECOVER TABLE can reopen a fenced table. A migration with an unknown outcome requires restarting the writer. See [Tables](reference/TABLES.md) and [Durability](DURABILITY_CONTRACT.md).
+
+## Change feed and replication
+
+- Live watches retain bounded history and can require a resync. Durable slots also have a retention limit, 1 GiB per slot by default. A lost slot requires rebuilding consumer state and recreating the slot. See [Change feed](CHANGE_FEED.md).
+- Compacting tombstones forgets retained empty chunk identities and raises the deletion floor. `SCAN CHUNKS SINCE` below that floor returns `RESYNC_REQUIRED`, and the scan consumer must rebuild its view. Resume from a durable slot depends on the slot's retained history, which compaction leaves intact. See [Tombstones](reference/CHUNKS.md#tombstones).
+- `WATCH table REPLICATION` streams one table from live history. Applications forward commit and progress pushes to a single follower table with APPLY and handle schema and maintenance events separately. Each server provides its own durability guarantees. See [WATCH REPLICATION](reference/FEED.md#watch-replication) and [APPLY](reference/FEED.md#apply).
+
+## Connections and logging
+
+- The server has no HTTP endpoint. SHOW METRICS returns Prometheus text over a chunkdb connection, and the exporter serves it over HTTP. See [Export metrics](EXPORTER.md).
+- Audit records are flushed without a sync, so power loss can lose recent entries. An audit write failure does not fail the statement. On Windows, restart to reopen a rotated audit log. See [Logs](SERVER_FLAGS.md#logs).
+- Channel binding needs TLS to reach the chunkdb server. If a load balancer terminates TLS, the server cannot require channel binding for those clients. A certificate whose signature has no single hash, such as Ed25519, needs TLS 1.3 and `tls-exporter` for channel binding. See [TLS](SERVER_FLAGS.md#tls).
+- The server accepts the binary PROXY protocol v2 header. See [PROXY protocol](SERVER_FLAGS.md#proxy-protocol).
+- Native Windows builds use MSYS2 UCRT64 on Windows 10 or later. See [Windows native](WINDOWS_NATIVE.md).

@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -21,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "chunkdb/byte_budget.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/protocol.hpp"
@@ -30,6 +32,7 @@
 #include "block_selection.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunk_vars_storage.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunk_form.hpp"
 #include "chunk_scale.hpp"
@@ -44,6 +47,7 @@
 #include "backup.hpp"
 #include "catalog_feed.hpp"
 #include "crypto.hpp"
+#include "chunk_check.hpp"
 #include "slot_watch.hpp"
 #include "feed_protocol.hpp"
 #include "feed_slot_records.hpp"
@@ -55,12 +59,82 @@
 #include "returning.hpp"
 #include "statement_control.hpp"
 #include "replication_push.hpp"
+#include "txn_block_deltas.hpp"
+#include "txn_block_memory.hpp"
+#include "txn_block_rows.hpp"
+#include "txn_retained_state.hpp"
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/table_catalog.hpp"
 
 namespace chunkdb {
 
+struct SessionTxnBlocks {
+    struct WrittenChunk {
+        std::size_t variable_bytes = 0U;
+        bool written = false;
+    };
+
+    SessionTxnBlocks(SessionTransaction& txn, const ChunkStore& store, const EngineConfig& config)
+        : layout(store.geometry().layout_),
+          memory(txn.bytes, txn.budget->bytes, config.txn_max_bytes, config.txn_total_bytes),
+          deltas(store.store_id(), *layout, &memory), reads(&memory), writes(&memory) {}
+
+    // Keep the journal layout alive across table replacement.
+    std::shared_ptr<const ChunkLayout> layout;
+    TxnBlockMemoryResource memory;
+    TxnBlockDeltas deltas;
+    std::pmr::set<ChunkCoord> reads;
+    std::pmr::map<ChunkCoord, WrittenChunk> writes;
+};
+
+SessionTxnTable::SessionTxnTable() = default;
+SessionTxnTable::~SessionTxnTable() { writes.clear(); }
+SessionTxnTable::SessionTxnTable(SessionTxnTable&&) noexcept = default;
+SessionTxnTable& SessionTxnTable::operator=(SessionTxnTable&&) noexcept = default;
+
+class TxnOverlayCharge {
+  public:
+    TxnOverlayCharge() = default;
+    TxnOverlayCharge(const TxnOverlayCharge&) = delete;
+    TxnOverlayCharge& operator=(const TxnOverlayCharge&) = delete;
+    ~TxnOverlayCharge() { Reset(); }
+
+    void Reserve(TxnBlockMemoryResource& memory, std::size_t bytes) {
+        memory.Reserve(bytes);
+        memory_ = &memory;
+        bytes_ = bytes;
+    }
+    void Resize(std::size_t bytes) {
+        if (bytes > bytes_) memory_->Reserve(bytes - bytes_);
+        else if (bytes < bytes_) memory_->Release(bytes_ - bytes);
+        bytes_ = bytes;
+    }
+    void Reset() noexcept {
+        policy_ = {};
+        if (memory_) memory_->Release(bytes_);
+        memory_ = nullptr;
+        bytes_ = 0U;
+    }
+    void Transfer() noexcept {
+        if (memory_) memory_->Transfer(bytes_);
+        memory_ = nullptr;
+        bytes_ = 0U;
+    }
+    [[nodiscard]] const detail::ChunkStoragePolicyPtr& policy() const noexcept { return policy_; }
+    void SetPolicy(detail::ChunkStoragePolicyPtr policy) noexcept { policy_ = std::move(policy); }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+
+  private:
+    detail::ChunkStoragePolicyPtr policy_{};
+    TxnBlockMemoryResource* memory_ = nullptr;
+    std::size_t bytes_ = 0U;
+};
+
 namespace {
+
+[[nodiscard]] std::size_t TxnWrittenChunkCount(const SessionTxnTable& table) noexcept {
+    return table.writes.size() + (table.blocks ? table.blocks->writes.size() : 0U);
+}
 
 template <typename... Fn>
 struct Overloaded : Fn... {
@@ -316,10 +390,6 @@ constexpr std::size_t kMaxStatementParameterBytes =
         literal);
 }
 
-void AppendValue(std::string& out, const Column&, const ColumnValue& value) {
-    Protocol::AppendValue(out, value);
-}
-
 std::size_t ValueReplyBytes(const ColumnValue& value) {
     std::optional<std::size_t> bulk;
     if (const auto* text = std::get_if<std::string>(&value)) bulk = text->size();
@@ -351,6 +421,16 @@ void RequireDimensions(const Geometry& geometry, std::uint8_t dims) {
 
 ChunkCoord BlockCoord(const Geometry& geometry, std::int64_t x, std::int64_t y, std::int64_t z) {
     return geometry.dims() == 3U ? geometry.BlockToChunk(x, y, z) : geometry.BlockToChunk(x, y);
+}
+
+[[nodiscard]] TxnBlockKey BlockKey(const Geometry& geometry, std::int64_t x, std::int64_t y, std::int64_t z) {
+    const auto coord = BlockCoord(geometry, x, y, z);
+    if (geometry.dims() == 3U) {
+        const auto local = geometry.BlockToLocal(x, y, z);
+        return {coord, geometry.LocalBlockIndex(local[0], local[1], local[2])};
+    }
+    const auto [local_x, local_y] = geometry.BlockToLocal(x, y);
+    return {coord, geometry.LocalBlockIndex(local_x, local_y)};
 }
 
 void AppendChunkState(ReplyParts& reply, const Geometry& geometry, const ChunkState& state,
@@ -446,7 +526,8 @@ std::vector<std::size_t> ColumnsOf(const ChunkLayout& layout, const std::vector<
 template<class Statement>
 FeedSlotFilters SlotFilters(const std::shared_ptr<Table>& table, const Statement& statement) {
     for (const auto& area : statement.areas) RequireDimensions(table->geometry(), area.dims);
-    FeedSlotFilters filters{.areas = statement.areas, .no_before = statement.no_before, .chunks = statement.chunks};
+    FeedSlotFilters filters{.areas = statement.areas, .no_before = statement.no_before, .chunks = statement.chunks,
+                            .channels = statement.channels};
     SortFeedAreas(filters.areas);
     if (statement.columns) filters.column_ids = table->ResolveFeedColumns(*statement.columns);
     return filters;
@@ -608,6 +689,12 @@ struct FileUsage {
             usage.index_bytes += size;
         else if (place == Place::kLarge) {
             const auto extension = file.extension();
+            if (extension == kChunkCountExtension) {
+                ChunkCoord coord;
+                if (ascii(file.stem()) && ParseChunkCountPath(file.lexically_relative(root), geometry, &coord))
+                    usage.index_bytes += size;
+                return;
+            }
             if (extension != ".chk" && extension != ".wal") return;
             ChunkCoord coord;
             if (!ascii(file.stem()) || !ParseChunkFilePath(file.lexically_relative(root), geometry, &coord)) return;
@@ -793,7 +880,7 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
         if (area.dims == 3U) Protocol::AppendInteger(reply, area.last.z);
     };
     const auto& areas = slot.filters.areas;
-    Protocol::AppendBulk(reply, "filters"); Protocol::AppendMapHeader(reply, 6U);
+    Protocol::AppendBulk(reply, "filters"); Protocol::AppendMapHeader(reply, 7U);
     // `area` is the only area, null for none or several; `areas` lists them all, null for none.
     Protocol::AppendBulk(reply, "area");
     if (areas.size() == 1U) append_area(areas.front());
@@ -817,6 +904,11 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
     } else Protocol::AppendNull(reply);
     Protocol::AppendBulk(reply, "no_before"); reply += slot.filters.no_before ? "#t\r\n" : "#f\r\n";
     Protocol::AppendBulk(reply, "chunks"); reply += slot.filters.chunks ? "#t\r\n" : "#f\r\n";
+    Protocol::AppendBulk(reply, "channels");
+    if (!slot.filters.channels.empty()) {
+        Protocol::AppendArrayHeader(reply, slot.filters.channels.size());
+        for (const auto& channel : slot.filters.channels) Protocol::AppendBulk(reply, channel);
+    } else Protocol::AppendNull(reply);
 }
 
 // A catalog slot record: its filters and owner; the owner only with `owner`.
@@ -899,12 +991,11 @@ std::string NullReply() {
     return reply;
 }
 
-// IF VERSION is refused inside a transaction: COMMIT checks every chunk the
-// transaction touched.
+// IF VERSION is refused inside a transaction.
 void RequireNoVersionInTxn(const SessionState& session, const std::optional<std::uint64_t>& if_version) {
     if (session.transaction != nullptr && if_version.has_value()) {
         throw std::invalid_argument(
-            "IF VERSION is not used inside a transaction: COMMIT checks every chunk the transaction touched");
+            "IF VERSION is not used inside a transaction");
     }
 }
 
@@ -1033,6 +1124,10 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 [[nodiscard]] std::size_t StateBytes(const ChunkState& state) {
     return state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() +
         (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
+}
+
+[[nodiscard]] std::size_t NonVariableStateBytes(const ChunkState& state) {
+    return state.payload.size() + state.presence_bitmap.size() + (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
 }
 
 // The fewest StateBytes of the state `form` decodes to: the chunk's payload
@@ -1196,11 +1291,13 @@ const User* CommandEngine::CurrentUser(SessionState& session) const {
         auto found = config_.users->FindForConnection(session.user, session.user_ticket);
         session.user_rights = found.has_value() ? std::make_shared<const User>(std::move(*found)) : nullptr;
         session.user_generation = generation;
+        session.read_right_table_size = 0U;
     }
     return session.user_rights.get();
 }
 
-std::optional<Right> CommandEngine::RightOnTable(SessionState& session, const std::string& table) const {
+std::optional<Right> CommandEngine::RightOnTable(
+    SessionState& session, const std::string& table, bool cache_read) const {
     if (!config_.require_auth) {
         return Right::kAdmin;
     }
@@ -1208,7 +1305,14 @@ std::optional<Right> CommandEngine::RightOnTable(SessionState& session, const st
     if (user == nullptr) {
         return std::nullopt;
     }
-    return RightOn(*user, table);
+    if (!cache_read || table.empty() || table.size() > session.read_right_table.size())
+        return RightOn(*user, table);
+    if (table == std::string_view(session.read_right_table.data(), session.read_right_table_size))
+        return session.read_right;
+    session.read_right = RightOn(*user, table);
+    std::copy(table.begin(), table.end(), session.read_right_table.begin());
+    session.read_right_table_size = table.size();
+    return session.read_right;
 }
 
 namespace {
@@ -1253,6 +1357,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::RecoverTable& recover) { table_change(recover, "RECOVER TABLE", "recover_table"); },
             [&](const cql::CompactTombstones& compact) { table_change(compact, "COMPACT TOMBSTONES", "compact_tombstones"); },
             [&](const cql::ShowTableStats& stats) { info.verb = "SHOW TABLE STATS"; info.table = stats.table; },
+            [&](const cql::CheckTable& check) { info.verb = "CHECK TABLE"; info.table = check.table; },
             [&](const cql::ShowTables&) { info.verb = "SHOW TABLES"; },
             [&](const cql::Describe& describe) { info.verb = "DESCRIBE"; info.table = describe.table; },
             [&](const cql::FlushWal&) { info.verb = "FLUSH WAL"; },
@@ -1384,16 +1489,19 @@ bool HasColumn(const TableSchema& schema, std::string_view name) {
 // table it names, or MANAGES USERS for GRANT and REVOKE. Only a caller with
 // that right sees the record or learns whether its name skips or conflicts.
 // A recorded statement that no longer parses needs ADMIN on `*`.
-bool MayReplayMigration(bool require_auth, const User* user, const MigrationRecord& record) {
-    if (!require_auth) return true;
-    if (user == nullptr) return false;
+bool MayReplayMigration(bool require_auth, const User* user, const MigrationRecord& record,
+                        std::vector<std::string>* step_texts = nullptr) {
+    if (!require_auth && step_texts == nullptr) return true;
+    if (require_auth && user == nullptr) return false;
     std::vector<cql::Statement> steps;
     try {
-        steps = cql::ParseMigrationSteps(record.statement);
+        steps = cql::ParseMigrationSteps(record.statement, step_texts);
     } catch (const cql::ParseError&) {
+        if (!require_auth) return true;
         const auto right = RightOn(*user, std::string(kEveryTable));
         return right.has_value() && *right >= Right::kAdmin;
     }
+    if (!require_auth) return true;
     // A migration of several steps is within the rights of every step.
     return std::all_of(steps.begin(), steps.end(), [&](const cql::Statement& statement) {
         if (std::holds_alternative<cql::GrantRight>(statement)) return user->manages_users;
@@ -1422,7 +1530,7 @@ void CommandEngine::DescribeLine(std::string_view line, StatementLogInfo& info) 
 }
 
 void CommandEngine::RequireRight(SessionState& session, const std::string& table, Right needed) const {
-    const auto right = RightOnTable(session, table);
+    const auto right = RightOnTable(session, table, needed == Right::kRead);
     if (!right.has_value()) {
         // As for a table that does not exist: names do not leak.
         throw TableNotFoundError("table '" + table + "' does not exist");
@@ -1502,27 +1610,24 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
     // neither stops this read nor ends the catalog watches.
     const ScopedStatementControl detached(nullptr);
     CatalogState state;
-    std::set<std::string, std::less<>> names(scope.tables.begin(), scope.tables.end());
+    auto names = scope.tables;
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    const auto tables = catalog_->CatalogTables(names, scope.all_tables);
     if (scope.all_tables) {
-        for (const auto& info : catalog_->List()) names.insert(info.name);
-        for (const auto& fence : catalog_->Fences()) names.insert(fence.table);
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(CommandEngineTestHook::Point::kAfterCatalogTablesCaptured, {});
     }
-    for (const auto& name : names) {
-        // A fenced table keeps the record of what it served last.
-        std::shared_ptr<Table> table;
-        std::optional<TableInfo> info;
-        if (auto fence = catalog_->Fence(name)) info = std::move(fence->info);
-        else if ((table = catalog_->Find(name))) info = table->Info();
-        else continue;
-        if (!info) {
+    for (const auto& [name, table, fenced] : tables) {
+        if (!table) {
             state.unknown_tables.insert(name);
             state.unknown_slots.insert(name);
             continue;
         }
-        auto record = DescribeReply(*info, nullptr, nullptr, false);
+        auto record = DescribeReply(table->Info(), nullptr, nullptr, false);
         state.records.emplace(CatalogKey{.kind = CatalogKind::kTable, .table = name, .name = {}},
             CatalogValue{.full = record, .limited = record});
-        if (!table) {
+        if (fenced) {
             state.unknown_slots.insert(name);
             continue;
         }
@@ -1568,6 +1673,8 @@ std::array<std::uint8_t, 16> CommandEngine::CatalogDigest() const {
     crypto::Sha256 hash;
     // A saved position from before slot filters gained `areas` must rebuild.
     hash.Update(std::string_view{"slot_areas"});
+    // Saved catalog positions with the old slot filter map must rebuild.
+    hash.Update(std::string_view{"watch_channel"});
     // These defaults appear in the records of tables with no explicit limit.
     const std::array limits{static_cast<std::uint64_t>(catalog_->feed_buffer_bytes()),
                            static_cast<std::uint64_t>(catalog_->slot_max_bytes())};
@@ -1612,7 +1719,61 @@ Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, std::string
     return std::move(*lease);
 }
 
-CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& session, std::string_view line) const {
+namespace {
+
+struct BlockSyntaxCredit {
+    BlockSyntaxCredit(const std::shared_ptr<ServerByteBudget>& pool, std::size_t bytes) noexcept
+        : pool(pool), bytes(bytes) {}
+    BlockSyntaxCredit(const BlockSyntaxCredit&) = delete;
+    BlockSyntaxCredit& operator=(const BlockSyntaxCredit&) = delete;
+    BlockSyntaxCredit(BlockSyntaxCredit&&) noexcept = default;
+    ~BlockSyntaxCredit() { if (pool) pool->Release(bytes); }
+
+    std::shared_ptr<ServerByteBudget> pool{};
+    std::size_t bytes = 0U;
+};
+
+struct CachedBlockSyntax {
+    CachedBlockSyntax(BlockSyntaxCredit&& credit, cql::Parsed&& parsed)
+        : credit(std::move(credit)), parsed(std::move(parsed)) {}
+
+    // The parse is destroyed before its reservation is returned.
+    BlockSyntaxCredit credit;
+    cql::Parsed parsed{};
+};
+
+std::size_t LiteralCapacity(const cql::Literal& literal) {
+    if (const auto* text = std::get_if<cql::Text>(&literal)) return text->value.capacity() + 1U;
+    if (const auto* bits = std::get_if<cql::Bits>(&literal)) return bits->digits.capacity() + 1U;
+    if (const auto* bytes = std::get_if<cql::Bytes>(&literal)) return bytes->value.capacity();
+    return 0U;
+}
+
+std::optional<std::size_t> BlockSyntaxBytes(const cql::SetBlock& set, std::size_t limit) {
+    // Charge allocated capacities, including space for string terminators.
+    // Counting short strings this way also covers the inline storage.
+    constexpr std::size_t shared_owner_bytes = 4U * sizeof(void*); // Control block allowance.
+    std::size_t bytes = sizeof(CachedBlockSyntax) + shared_owner_bytes;
+    const auto add = [&](std::size_t size) {
+        if (size > limit - bytes) return false;
+        bytes += size;
+        return true;
+    };
+    if (bytes > limit || !add(set.table.capacity() + 1U) ||
+        !add(set.values.capacity() * sizeof(cql::Assignment))) return std::nullopt;
+    for (const auto& assignment : set.values)
+        if (!add(assignment.column.capacity() + 1U) || !add(LiteralCapacity(assignment.value)))
+            return std::nullopt;
+    if (set.publish && (!add(sizeof(cql::Publish) + shared_owner_bytes) ||
+        !add(set.publish->channel.capacity() + 1U) || !add(LiteralCapacity(set.publish->payload))))
+        return std::nullopt;
+    return bytes;
+}
+
+}  // namespace
+
+CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& session, std::string_view line,
+    const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const {
     PayloadRequest request;
     request.frame_count = cql::CountParameterTokens(line);
     if (request.frame_count == 0U) {
@@ -1773,6 +1934,23 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     request.parameter_bytes_limit = kMaxStatementParameterBytes;
     AllowMessageParameter(request, set != nullptr ? set->publish.get() : del->publish.get());
     request.plan = PayloadPlan::kParameters;
+    if (block_syntax_budget && set != nullptr && !set->expressions && !set->returning) {
+        const auto bytes = BlockSyntaxBytes(*set, block_syntax_budget->limit());
+        if (bytes && block_syntax_budget->TryReserve(*bytes)) {
+            try {
+                BlockSyntaxCredit credit{block_syntax_budget, *bytes};
+#ifdef CHUNKDB_FAILPOINTS
+                if (auto* hook = hook_.load(std::memory_order_acquire))
+                    hook->Run(CommandEngineTestHook::Point::kBeforeBlockSyntaxCacheAllocation, set->table);
+#endif
+                auto cached = std::make_shared<CachedBlockSyntax>(std::move(credit), std::move(parsed));
+                const auto* statement = &cached->parsed;
+                request.parsed_block = std::shared_ptr<const cql::Parsed>(std::move(cached), statement);
+            } catch (const std::bad_alloc&) {
+                // The frame plan is complete. Execution can reparse the line.
+            }
+        }
+    }
     return request;
 }
 
@@ -1785,19 +1963,28 @@ std::string CommandEngine::ExecuteStatement(
     std::unique_ptr<ReplyContinuation>* continuation,
     const std::function<void(std::size_t)>* reserve_reply,
     BackupStreamTransport* backup_stream,
+    const cql::Parsed* planned,
     std::string* payload_rejection) {
     try {
         CheckStatementCancellation();
-        cql::Parsed parsed;
-        try {
-            parsed = cql::Parse(StatementOf(line));
-        } catch (const cql::UnknownCommandError& e) {
-            if (payload_rejection != nullptr) return std::move(*payload_rejection);
-            return Protocol::Error("UNKNOWN_COMMAND", e.what());
-        } catch (const cql::ParseError& e) {
-            if (payload_rejection != nullptr) return std::move(*payload_rejection);
-            return Protocol::Error("SYNTAX", e.what());
+        std::optional<cql::Parsed> parsed_line;
+        if (planned == nullptr) {
+            try {
+                parsed_line.emplace(cql::Parse(StatementOf(line)));
+            } catch (const cql::UnknownCommandError& e) {
+                if (payload_rejection != nullptr) return std::move(*payload_rejection);
+                return Protocol::Error("UNKNOWN_COMMAND", e.what());
+            } catch (const cql::ParseError& e) {
+                if (payload_rejection != nullptr) return std::move(*payload_rejection);
+                return Protocol::Error("SYNTAX", e.what());
+            }
+            planned = &*parsed_line;
+#ifdef CHUNKDB_FAILPOINTS
+        } else if (auto* hook = hook_.load(std::memory_order_acquire)) {
+            hook->Run(CommandEngineTestHook::Point::kReuseBlockSyntax, {});
+#endif
         }
+        const auto& parsed = *planned;
         // Described before the health check, so a statement refused because
         // migrations need recovery is still audited.
         if (info != nullptr) {
@@ -1867,17 +2054,7 @@ std::string CommandEngine::ExecuteStatement(
         if (auto* txn = session.transaction.get(); txn != nullptr && !txn->captured &&
             !SessionControl(parsed.statement) && !std::holds_alternative<cql::Begin>(parsed.statement) &&
             !std::holds_alternative<cql::Commit>(parsed.statement) && !std::holds_alternative<cql::Rollback>(parsed.statement)) {
-            SessionTransaction::Tables tables;
-            for (auto& captured : catalog_->CaptureTxnSnapshots(TxnRemaining(*txn), StatementStopToken())) {
-                auto& entry = tables[captured.name];
-                entry.table = std::move(captured.table);
-                entry.snapshot = std::move(captured.snapshot);
-                entry.unavailable = std::move(captured.unavailable);
-            }
-            CheckStatementCancellation();
-            (void)TxnRemaining(*txn);
-            txn->tables.swap(tables);
-            txn->captured = true;
+            CaptureTxnTables(session, *txn);
         }
         // After a statement that can change the catalog, finished or failed,
         // catalog watches receive what changed.
@@ -2015,8 +2192,11 @@ std::string CommandEngine::ExecuteStatement(
                             },
                             [&](const cql::CreateSlot& slot) {
                                 RequireRight(session, slot.table, Right::kAdmin);
+                                // Migration slot requests have no partition count.
+                                if (slot.partitions) throw std::invalid_argument("MIGRATE does not take PARTITIONS; create a partitioned slot outside a migration");
                                 step.kind = MigrationRequest::Kind::kCreateSlot; step.table = slot.table; step.slot = slot.name; step.if_not_exists = slot.if_not_exists;
-                                step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks};
+                                step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks,
+                                                     .channels = slot.channels};
                                 step.slot_columns = slot.columns;
                                 step.slot_owner = SlotOwner(slot, config_.require_auth, session.user);
                                 step.slot_owner_given = slot.owner.has_value();
@@ -2041,29 +2221,43 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::ShowMigrations&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    const User* user = CurrentUser(session);
-                    // Without MANAGES USERS or an ADMIN grant no record is within the
-                    // caller's rights: the ledger is not read.
-                    if (config_.require_auth && (user == nullptr || (!user->manages_users && !HasAnyGrant(*user, Right::kAdmin)))) {
-                        std::string empty;
-                        Protocol::AppendArrayHeader(empty, 0U);
-                        return empty;
+                    auto ledger = catalog_->Migrations([&] {
+                        const User* user = CurrentUser(session);
+                        // Without MANAGES USERS or ADMIN there is no visible record.
+                        return !config_.require_auth ||
+                            (user != nullptr && (user->manages_users || HasAnyGrant(*user, Right::kAdmin)));
+                    });
+                    const User* user = session.user_rights.get();
+                    struct VisibleMigration {
+                        MigrationRecord record;
+                        std::vector<std::string> steps{};
+                    };
+                    std::vector<VisibleMigration> records;
+                    for (auto& record : ledger) {
+                        std::vector<std::string> steps;
+                        if (MayReplayMigration(config_.require_auth, user, record, &steps))
+                            records.push_back({std::move(record), std::move(steps)});
                     }
-                    std::vector<MigrationRecord> records;
-                    for (auto& record : catalog_->Migrations())
-                        if (MayReplayMigration(config_.require_auth, user, record)) records.push_back(std::move(record));
                     // Who applied a record is user information: MANAGES USERS shows it.
-                    const bool show_user = !config_.require_auth || user->manages_users;
+                    const bool show_user = !config_.require_auth || (user != nullptr && user->manages_users);
                     std::string reply;
                     Protocol::AppendArrayHeader(reply, records.size());
-                    for (const auto& record : records) {
-                        Protocol::AppendMapHeader(reply, 4);
+                    for (const auto& [record, steps] : records) {
+                        Protocol::AppendMapHeader(reply, 6U);
                         Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, record.name);
                         Protocol::AppendBulk(reply, "applied_ms"); Protocol::AppendInteger(reply, record.applied_ms);
                         Protocol::AppendBulk(reply, "user");
                         if (show_user) Protocol::AppendBulk(reply, record.user);
                         else Protocol::AppendNull(reply);
                         Protocol::AppendBulk(reply, "statement"); Protocol::AppendBulk(reply, record.statement);
+                        Protocol::AppendBulk(reply, "outcome"); Protocol::AppendBulk(reply, "applied");
+                        Protocol::AppendBulk(reply, "steps");
+                        if (steps.empty()) {
+                            Protocol::AppendNull(reply);
+                        } else {
+                            Protocol::AppendArrayHeader(reply, steps.size());
+                            for (const auto& step : steps) Protocol::AppendBulk(reply, step);
+                        }
                     }
                     return reply;
                 },
@@ -2071,11 +2265,22 @@ std::string CommandEngine::ExecuteStatement(
                     if (!watch.catalog && watch.table.empty()) return ReplaceWatchAreas(session, watch.areas);
                     // The open watch, its rights check and its count stay as they are.
                     if (session.Watching()) return Protocol::Error("INVALID_ARGUMENT", "a watch is already open");
+                    const auto start_reply = [](const FeedPosition& position) {
+                        std::string reply;
+                        Protocol::AppendMapHeader(reply, 2U);
+                        Protocol::AppendBulk(reply, "epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(position.epoch));
+                        Protocol::AppendBulk(reply, "revision");
+                        Protocol::AppendInteger(reply, position.revision);
+                        return reply;
+                    };
                     if (watch.catalog) {
                         RequireMonitor(session);
                         // Another process could change the catalog without a push.
                         if (catalog_->allow_multiple_processes())
                             throw std::invalid_argument("WATCH CATALOG requires a server that is the only process of its data directory");
+                        if (session.reserve_watch && !session.reserve_watch())
+                            return Protocol::Error("BUSY", "maximum watches reached");
                         const User* user = CurrentUser(session);
                         const bool users = !config_.require_auth || (user != nullptr && user->manages_users);
                         // The feed ends the watch once these rights or the user are gone.
@@ -2085,25 +2290,27 @@ std::string CommandEngine::ExecuteStatement(
                                 session.user_incarnation, std::string{}, session.user_generation);
                             session.watch_right->RequireCatalog(users);
                         }
-                        session.catalog_watch = catalog_feed_->Subscribe(users, session.watch_options.notify, watch.after);
+                        auto state = catalog_feed_->Subscribe(users, session.watch_options.notify, watch.after);
+                        auto reply = start_reply({state->epoch(), state->revision()});
+                        session.catalog_watch = std::move(state);
                         // Catalog watches share one output budget, apart from every table's watches.
                         session.table.reset();
-                        std::string reply;
-                        Protocol::AppendMapHeader(reply, 2U);
-                        Protocol::AppendBulk(reply, "epoch");
-                        Protocol::AppendBulk(reply, StoreIdHex(session.catalog_watch->epoch()));
-                        Protocol::AppendBulk(reply, "revision");
-                        Protocol::AppendInteger(reply, session.catalog_watch->revision());
                         return reply;
                     }
-                    RequireRight(session, watch.table, Right::kRead);
+                    if (watch.replication) {
+                        if (!HasServerRight(session, ServerRight::kReplication))
+                            throw PermissionDeniedError("REPLICATION on *");
+                    } else RequireRight(session, watch.table, Right::kRead);
                     // The feed ends the watch once the right or user is gone,
-                    // checking from the generation READ was confirmed at. Set
+                    // checking from the generation the right was confirmed at. Set
                     // before subscribing: no watch exists without its check.
                     session.watch_right = config_.require_auth ? std::make_shared<ReadRightCheck>(config_.users,
                         session.user, session.user_incarnation, watch.table, session.user_generation) : nullptr;
+                    if (session.watch_right && watch.replication) session.watch_right->RequireReplication();
                     auto table = catalog_->Require(watch.table);
                     const auto filters = SlotFilters(table, watch);
+                    if (session.reserve_watch && !session.reserve_watch())
+                        return Protocol::Error("BUSY", "maximum watches reached");
                     FeedOptions options{
                         .after = watch.after,
                         .areas = watch.areas,
@@ -2114,6 +2321,9 @@ std::string CommandEngine::ExecuteStatement(
                         .progress_interval = session.watch_options.progress_interval,
                         .ack_timeout_ms = watch.ack_timeout_ms,
                         .notify = session.watch_options.notify,
+                        .partitions = watch.partitions,
+                        .replication = watch.replication,
+                        .channels = filters.channels,
                     };
                     if (watch.slot) {
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
@@ -2121,28 +2331,33 @@ std::string CommandEngine::ExecuteStatement(
                         if (config_.require_auth && !user) throw UserDroppedError();
                         const bool admin_all = !config_.require_auth || (user && user->grants.contains(kEveryTable) &&
                             user->grants.at(kEveryTable) >= Right::kAdmin);
-                        auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
-                            config_.require_auth ? session.user : std::string{}, [&](std::string_view old_user) {
-                                if (config_.require_auth && old_user != session.user && !admin_all)
-                                    throw PermissionDeniedError("ADMIN on *");
-                            }, session.remote_endpoint);
-                        if (session.register_slot_watch && !session.register_slot_watch(state))
+                        const auto authorize_owner = [&](std::string_view owner) {
+                            if (config_.require_auth && owner != session.user && !admin_all)
+                                throw PermissionDeniedError("ADMIN on *");
+                        };
+                        auto reservation = session.reserve_slot_watch ? session.reserve_slot_watch() : nullptr;
+                        if (session.reserve_slot_watch && !reservation)
                             return Protocol::Error("BUSY", "maximum slot catch-up workers reached", {{"reason", "slot_worker_limit"}, {"table", watch.table}});
-                        // A slot without an owner takes the user of its first
-                        // granted attach; one by ADMIN on * records nobody.
-                        if (config_.require_auth && !admin_all && !state->owner()) state->BindOwner(session.user);
-                        // A watch that ADMIN on * allows ends once that right is gone.
-                        if (session.watch_right && state->owner() != session.user) session.watch_right->RequireEveryTableAdmin();
+                        auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
+                            config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint);
+                        // A reply encoding failure must release the claim without publishing the watch.
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchReply, watch.table);
+                        auto reply = start_reply(state->position());
+                        // The catch-up worker can only release the claim after publication.
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforeSlotOwnerBind, watch.table);
+                        if (session.watch_right && state->BindOwner(authorize_owner) != session.user)
+                            session.watch_right->RequireEveryTableAdmin();
+                        if (reservation) reservation->Publish(state);
                         session.slot_watch = std::move(state);
-                    } else session.watch = table->SubscribeFeed(options);
+                        session.table = std::move(table);
+                        return reply;
+                    }
+                    auto state = table->SubscribeFeed(options);
+                    auto reply = start_reply(state->position());
+                    session.watch = std::move(state);
                     session.table = std::move(table);
-                    const auto position = session.slot_watch ? session.slot_watch->position() : session.watch->position();
-                    std::string reply;
-                    Protocol::AppendMapHeader(reply, 2U);
-                    Protocol::AppendBulk(reply, "epoch");
-                    Protocol::AppendBulk(reply, StoreIdHex(position.epoch));
-                    Protocol::AppendBulk(reply, "revision");
-                    Protocol::AppendInteger(reply, position.revision);
                     return reply;
                 },
                 [&](const cql::Unwatch&) { return Protocol::Error("INVALID_ARGUMENT", "no watch is open"); },
@@ -2152,7 +2367,7 @@ std::string CommandEngine::ExecuteStatement(
                     RequireRight(session, create.table, Right::kAdmin);
                     const auto table = catalog_->Require(create.table);
                     (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
-                        SlotOwner(create, config_.require_auth, session.user), create.owner.has_value());
+                        SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropSlot& drop) {
@@ -2165,12 +2380,21 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::ShowSlots& show) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     std::vector<std::pair<std::string, FeedSlot>> slots;
+                    std::size_t admitted = 64U; // RESP array header.
+                    const std::function<void(std::size_t)> reserve_slots = reserve_reply ?
+                        std::function<void(std::size_t)>{[&](std::size_t bytes) {
+                            if (bytes > std::numeric_limits<std::size_t>::max() - admitted)
+                                throw ReplyAdmissionError("slot listing bound overflows");
+                            admitted += bytes;
+                            (*reserve_reply)(admitted);
+                        }} : std::function<void(std::size_t)>{};
                     const auto append = [&](const std::string& name) {
                         const auto table = catalog_->Require(name);
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotTableList, name);
-                        for (auto& slot : table->ListFeedSlots(true))
-                            if (!show.prefix || slot.name.starts_with(*show.prefix)) slots.emplace_back(name, std::move(slot));
+                        CheckStatementCancellation();
+                        for (auto& slot : table->ListFeedSlots(true, show.prefix.value_or(""), reserve_slots))
+                            slots.emplace_back(name, std::move(slot));
                     };
                     // MONITOR lists the slots of every table; owners stay hidden.
                     const bool monitor = HasServerRight(session, ServerRight::kMonitor);
@@ -2200,8 +2424,19 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendArrayHeader(reply, slots.size());
                     const bool show_peers = ControlAccess(session).list_all;
                     const auto now = std::chrono::steady_clock::now();
+                    const auto append_holder = [&](std::string_view user, std::string_view peer,
+                        std::optional<std::chrono::steady_clock::time_point> last_ack) {
+                        Protocol::AppendBulk(reply, "peer");
+                        if (!peer.empty() && (show_peers || user == session.user)) Protocol::AppendBulk(reply, peer);
+                        else Protocol::AppendNull(reply);
+                        Protocol::AppendBulk(reply, "last_ack_ms");
+                        if (last_ack) {
+                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+                                std::chrono::duration_cast<std::chrono::milliseconds>(now - *last_ack).count())));
+                        } else Protocol::AppendNull(reply);
+                    };
                     for (const auto& [name, slot] : slots) {
-                        Protocol::AppendMapHeader(reply, 14);
+                        Protocol::AppendMapHeader(reply, 15);
                         Protocol::AppendBulk(reply, "table");
                         Protocol::AppendBulk(reply, name);
                         Protocol::AppendBulk(reply, "name");
@@ -2219,16 +2454,8 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendInteger(reply, slot.retained_bytes);
                         Protocol::AppendBulk(reply, "attached");
                         Protocol::AppendBoolean(reply, slot.attached);
-                        // The watch holding the slot: its client, listed as SHOW CONNECTIONS
-                        // lists it, and the time since its last accepted ACK.
-                        Protocol::AppendBulk(reply, "peer");
-                        if (!slot.peer.empty() && (show_peers || slot.watch_user == session.user)) Protocol::AppendBulk(reply, slot.peer);
-                        else Protocol::AppendNull(reply);
-                        Protocol::AppendBulk(reply, "last_ack_ms");
-                        if (slot.last_ack) {
-                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(std::max<std::int64_t>(0,
-                                std::chrono::duration_cast<std::chrono::milliseconds>(now - *slot.last_ack).count())));
-                        } else Protocol::AppendNull(reply);
+                        // A sole watch's client and the time since the latest ACK of any attached watch.
+                        append_holder(slot.watch_user, slot.peer, slot.last_ack);
                         Protocol::AppendBulk(reply, "lost");
                         reply += slot.lost ? "#t\r\n" : "#f\r\n";
                         Protocol::AppendBulk(reply, "lost_reason");
@@ -2238,6 +2465,21 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, "owner");
                         if (slot.owner && (show_owners || (viewer != nullptr && *slot.owner == session.user))) Protocol::AppendBulk(reply, *slot.owner);
                         else Protocol::AppendNull(reply);
+                        // One entry per partition; a slot without partitions has one.
+                        Protocol::AppendBulk(reply, "partitions");
+                        Protocol::AppendArrayHeader(reply, slot.partition_holders.size());
+                        for (std::size_t i = 0U; i < slot.partition_holders.size(); ++i) {
+                            const auto& holder = slot.partition_holders[i];
+                            Protocol::AppendMapHeader(reply, 5U);
+                            Protocol::AppendBulk(reply, "partition");
+                            Protocol::AppendInteger(reply, static_cast<std::uint64_t>(i));
+                            Protocol::AppendBulk(reply, "acked");
+                            Protocol::AppendInteger(reply, slot.partitions.empty() ? slot.position.revision : slot.partitions[i].written);
+                            Protocol::AppendBulk(reply, "attached");
+                            Protocol::AppendBoolean(reply, static_cast<bool>(holder));
+                            if (holder) append_holder(holder->user, holder->peer, holder->last_ack);
+                            else append_holder({}, {}, std::nullopt);
+                        }
                     }
                     return reply;
                 },
@@ -2249,33 +2491,17 @@ std::string CommandEngine::ExecuteStatement(
                     ChunkStore& store = lease.store();
                     RequireDimensions(store.geometry(), get.dims);
                     const auto& layout = store.geometry().layout();
-                    std::vector<std::size_t> columns = ColumnsOf(layout, get.columns);
-                    if (columns.empty()) {
-                        columns.resize(layout.schema().columns.size());
-                        for (std::size_t i = 0; i < columns.size(); ++i) {
-                            columns[i] = i;
-                        }
-                    }
+                    const auto columns = ColumnsOf(layout, get.columns);
+                    const auto count = columns.empty() ? layout.schema().columns.size() : columns.size();
+                    const auto column_at = [&](std::size_t slot) { return columns.empty() ? slot : columns[slot]; };
                     std::optional<std::vector<ColumnValue>> values;
-                    if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, columns));
+                    if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, columns, columns.empty()));
                     std::optional<std::uint64_t> version;
                     if (session.transaction != nullptr) {
                         auto& txn = *session.transaction;
-                        auto& table = TxnTable(txn, get.table);
-                        const ChunkCoord coord = BlockCoord(store.geometry(), get.x, get.y, get.z);
-                        const auto own = table.writes.find(coord);
-                        if (own != table.writes.end()) values = get.dims == 3U
-                            ? store.BlockInState3D(own->second, get.x, get.y, get.z)
-                            : store.BlockInState(own->second, get.x, get.y);
-                        else if (get.with_version) {
-                            auto read = get.dims == 3U
-                                ? store.GetBlockWithVersion3DAt(*table.snapshot, get.x, get.y, get.z)
-                                : store.GetBlockWithVersionAt(*table.snapshot, get.x, get.y);
-                            values = std::move(read.values);
-                            version = read.version;
-                        } else values = get.dims == 3U ? store.GetBlock3DAt(*table.snapshot, get.x, get.y, get.z)
-                                                      : store.GetBlockAt(*table.snapshot, get.x, get.y);
-                        TxnRead(txn, table, std::span<const ChunkCoord>(&coord, 1));
+                        auto read = TxnGetBlock(txn, TxnTable(txn, get.table), store, get.x, get.y, get.z);
+                        values = std::move(read.values);
+                        version = read.version;
                     } else if (get.with_version) {
                         auto read = get.dims == 3U ? store.GetBlockWithVersion3D(get.x, get.y, get.z)
                                                   : store.GetBlockWithVersion(get.x, get.y);
@@ -2293,18 +2519,18 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     if (!values) Protocol::AppendNull(reply);
                     else {
-                        Protocol::AppendArrayHeader(reply, columns.size());
+                        Protocol::AppendArrayHeader(reply, count);
                         auto response_bytes = reply.size();
-                        for (const auto index : columns) {
+                        for (std::size_t slot = 0U; slot < count; ++slot) {
                             CheckStatementCancellation();
-                            const auto bytes = ValueReplyBytes((*values)[index]);
+                            const auto bytes = ValueReplyBytes((*values)[column_at(slot)]);
                             if (bytes > kMaxChunkRangeResponseBytes - response_bytes)
                                 throw std::out_of_range("GET BLOCK response exceeds the response byte limit; request fewer columns");
                             response_bytes += bytes;
                         }
                         reply.reserve(response_bytes);
-                        for (const std::size_t index : columns)
-                            AppendValue(reply, layout.schema().columns[index], (*values)[index]);
+                        for (std::size_t slot = 0U; slot < count; ++slot)
+                            Protocol::AppendValue(reply, (*values)[column_at(slot)]);
                     }
                     return reply;
                 },
@@ -2320,13 +2546,14 @@ std::string CommandEngine::ExecuteStatement(
                     RequireLocalWrites(store, set.table, "SET BLOCK");
                     RequireDimensions(store.geometry(), set.dims);
                     const auto& layout = store.geometry().layout();
-                    std::vector<ColumnAssignment> values;
+                    std::vector<ChunkStore::BlockColumnValue> values;
                     values.reserve(set.values.size());
                     for (const auto& assignment : set.values) {
-                        const Column& column = layout.schema().columns[RequireColumn(layout, assignment.column)];
+                        const auto index = RequireColumn(layout, assignment.column);
+                        const Column& column = layout.schema().columns[index];
                         const auto* parameter = std::get_if<cql::Parameter>(&assignment.value);
-                        values.push_back(ColumnAssignment{
-                            .column = assignment.column,
+                        values.push_back(ChunkStore::BlockColumnValue{
+                            .index = index,
                             .value = parameter != nullptr
                                          ? ParameterValue(column, parameter->index, parameters[parameter->index - 1U])
                                          : LiteralValue(column, assignment.value),
@@ -2335,20 +2562,19 @@ std::string CommandEngine::ExecuteStatement(
                     auto message = PublishedMessage(set.publish.get(), store, parameters);
                     if (session.transaction != nullptr) {
                         RequireTxnMessageRoom(*session.transaction, message);
-                        TxnWrite(
-                            *session.transaction, TxnTable(*session.transaction, set.table), store,
-                            BlockCoord(store.geometry(), set.x, set.y, set.z),
-                            [&](ChunkState& state) {
-                                if (set.dims == 3U) store.SetBlockInState3D(state, set.x, set.y, set.z, values);
-                                else store.SetBlockInState(state, set.x, set.y, values);
-                            });
+                        auto& txn = *session.transaction;
+                        std::vector<ColumnAssignment> assignments;
+                        assignments.reserve(values.size());
+                        for (auto& value : values)
+                            assignments.push_back({layout.schema().columns[value.index].name, std::move(value.value)});
+                        TxnEditBlock(txn, TxnTable(txn, set.table), store,
+                            BlockKey(store.geometry(), set.x, set.y, set.z), TxnBlockAction::kReplace, &assignments);
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
                     std::optional<ScopedWriteMessage> publishing;
                     if (message) publishing.emplace(&*message);
-                    return VersionReply(set.dims == 3U ? store.SetBlock3D(set.x, set.y, set.z, values, set.if_version)
-                                                       : store.SetBlock(set.x, set.y, values, set.if_version));
+                    return VersionReply(store.SetBlockByIndex(set.x, set.y, set.z, values, set.if_version));
                 },
                 [&](const cql::DeleteBlock& del) {
                     if (del.expressions || del.returning)
@@ -2364,13 +2590,9 @@ std::string CommandEngine::ExecuteStatement(
                         RequireDimensions(store.geometry(), del.dims);
                         auto message = PublishedMessage(del.publish.get(), store, parameters);
                         RequireTxnMessageRoom(*session.transaction, message);
-                        TxnWrite(
-                            *session.transaction, TxnTable(*session.transaction, del.table), store,
-                            BlockCoord(store.geometry(), del.x, del.y, del.z),
-                            [&](ChunkState& state) {
-                                if (del.dims == 3U) store.UnsetBlockInState3D(state, del.x, del.y, del.z);
-                                else store.UnsetBlockInState(state, del.x, del.y);
-                            });
+                        auto& txn = *session.transaction;
+                        TxnEditBlock(txn, TxnTable(txn, del.table), store, BlockKey(store.geometry(), del.x, del.y, del.z),
+                            TxnBlockAction::kDelete);
                         if (message) session.transaction->message = std::move(message);
                         return NullReply();
                     }
@@ -2394,6 +2616,7 @@ std::string CommandEngine::ExecuteStatement(
                     const auto& layout = store.geometry().layout();
                     const auto columns = ColumnsOf(layout, get.columns);
                     ChunkState state;
+                    const ChunkState* result = &state;
                     bool private_state = false;
                     const ChunkCoord coord{get.chunk_x, get.chunk_y, get.chunk_z};
                     if (reserve_reply)
@@ -2401,18 +2624,21 @@ std::string CommandEngine::ExecuteStatement(
                     if (session.transaction != nullptr) {
                         auto& txn = *session.transaction;
                         auto& table = TxnTable(txn, get.table);
+                        RequireTxnPointReadRoom(txn, table, coord);
+                        if (!table.writes.contains(coord) && (!table.blocks || !table.blocks->writes.contains(coord))) {
+                            state = store.ReadChunkStateAt(*table.snapshot, coord);
+                            state.version = store.ReportedVersion(state.version);
+                        }
+                        TxnRead(txn, table, store, std::span<const ChunkCoord>(&coord, 1));
                         const auto own = table.writes.find(coord);
                         private_state = own != table.writes.end();
-                        state = own != table.writes.end() ? own->second
-                                                        : store.ReadChunkStateAt(*table.snapshot, coord);
-                        state.version = store.ReportedVersion(state.version);
-                        TxnRead(txn, table, std::span<const ChunkCoord>(&coord, 1));
+                        if (private_state) result = &own->second;
                     } else {
                         state = store.ReadChunkState(coord);
                     }
-                    if (!state.written) return NullReply();
+                    if (!result->written) return NullReply();
                     ReplyParts reply;
-                    AppendChunkState(reply, store.geometry(), state, columns, private_state);
+                    AppendChunkState(reply, store.geometry(), *result, columns, private_state);
                     return FinishReply(std::move(reply), continuation);
                 },
                 [&](const cql::SetChunk& set) {
@@ -2421,7 +2647,7 @@ std::string CommandEngine::ExecuteStatement(
                     RequireRight(session, set.table, Right::kWrite);
                     RequireNoVersionInTxn(session, set.if_version);
                     if (session.transaction != nullptr && set.if_absent)
-                        throw std::invalid_argument("IF ABSENT is not used inside a transaction: COMMIT checks every chunk the transaction touched");
+                        throw std::invalid_argument("IF ABSENT is not used inside a transaction");
                     const auto lease = WriteLease(session, set.table);
                     ChunkStore& store = lease.store();
                     RequireLocalWrites(store, set.table, "SET CHUNK");
@@ -2437,7 +2663,8 @@ std::string CommandEngine::ExecuteStatement(
                         if (session.transaction == nullptr)
                             return VersionReply(store.TransformChunkState(coord, set.if_version, set.if_absent, transform));
                         TxnWrite(*session.transaction, TxnTable(*session.transaction, set.table), store, coord, [&](ChunkState& state) {
-                            const auto current_vars = state.vars;
+                            const auto policy = detail::ChunkVarsStorageAccess::Policy(state.vars);
+                            const auto current_vars = policy.get() ? detail::ChunkVarsStorageAccess::Clone(state.vars, policy) : state.vars;
                             const auto current_metadata = !state.written && geometry.chunk_columns_require_initialization()
                                 ? nullptr : state.chunk_columns;
                             if (!state.written && geometry.chunk_columns_require_initialization()) state.chunk_columns.reset();
@@ -2576,15 +2803,15 @@ std::string CommandEngine::ExecuteStatement(
                     std::vector<ChunkCoord> covered;
                     TxnAreaRead read;
                     auto* table = session.transaction != nullptr ? &TxnTable(*session.transaction, get.table) : nullptr;
+                    TxnOverlayCharge overlay_charge;
+                    std::optional<ChunkState> overlay;
                     if (table != nullptr) {
-                        read.overlay = [table](const ChunkCoord& coord) -> const ChunkState* {
-                            const auto own = table->writes.find(coord);
-                            return own == table->writes.end() ? nullptr : &own->second;
+                        read.overlay = [&](const ChunkCoord& coord) {
+                            return TxnAreaOverlay(*table, store, coord, overlay, overlay_charge);
                         };
                         read.covered = &covered;
                     }
-                    // Admitted rows: framing text before each encoded form.
-                    std::vector<ReplyParts::Piece> rows;
+                    ReplyParts reply;
                     std::size_t count = 0U;
                     std::size_t body_bytes = 0U;
                     // The framing around the rows is measured at every cell and
@@ -2593,7 +2820,9 @@ std::string CommandEngine::ExecuteStatement(
                     const auto prefix_bytes = [&](std::size_t cells) {
                         return AreaReplyPrefixBytes(get.with_schema, schema_version, paged, cells);
                     };
-                    std::size_t prefix_size = prefix_bytes(count);
+                    // Zero and one row have the same array-header width.
+                    const auto single_prefix = prefix_bytes(0U);
+                    std::size_t prefix_size = single_prefix;
                     std::size_t suffix_size = AreaReplySuffixBytes(paged, false, {}, get.dims);
                     ChunkCoord last_coord{};
                     bool last_more = false;
@@ -2608,42 +2837,49 @@ std::string CommandEngine::ExecuteStatement(
                             const auto next_count = count + static_cast<std::size_t>(entry.has_value());
                             const auto next_prefix = prefix_bytes(next_count);
                             const auto next_suffix = AreaReplySuffixBytes(paged, more, coord, get.dims);
-                            const auto single_prefix = prefix_bytes(static_cast<std::size_t>(entry.has_value()));
                             if (single_prefix > budget || next_suffix > budget - single_prefix) throw too_large();
                             const auto row_budget = budget - single_prefix - next_suffix;
-                            ReplyParts::Piece row;
+                            const auto framing_begin = reply.text().size();
+                            const auto reject_row = [&] {
+                                reply.text().resize(framing_begin);
+                                return false;
+                            };
+                            const auto fits_page = [&](std::size_t row_bytes) {
+                                return next_prefix <= budget && next_suffix <= budget - next_prefix &&
+                                    body_bytes <= budget - next_prefix - next_suffix &&
+                                    row_bytes <= budget - next_prefix - next_suffix - body_bytes;
+                            };
+                            const auto page_full = [&] {
+                                if (!paged) throw too_large();
+                                return reject_row();
+                            };
                             std::size_t row_bytes = 0U;
                             if (entry) {
-                                Protocol::AppendArrayHeader(row.text, static_cast<std::size_t>(get.dims) + 1U);
-                                Protocol::AppendInteger(row.text, coord.x);
-                                Protocol::AppendInteger(row.text, coord.y);
-                                if (get.dims == 3U) Protocol::AppendInteger(row.text, coord.z);
-                                const bool private_state = table != nullptr && table->writes.contains(coord);
+                                Protocol::AppendArrayHeader(reply.text(), static_cast<std::size_t>(get.dims) + 1U);
+                                Protocol::AppendInteger(reply.text(), coord.x);
+                                Protocol::AppendInteger(reply.text(), coord.y);
+                                if (get.dims == 3U) Protocol::AppendInteger(reply.text(), coord.z);
+                                const auto row_framing = reply.text().size() - framing_begin;
+                                const bool private_state = table != nullptr &&
+                                    (table->writes.contains(coord) ||
+                                        (table->blocks && table->blocks->writes.contains(coord)));
                                 ChunkState state{.version = store.ReportedVersion(entry->version), .payload = std::move(entry->payload),
                                     .presence_bitmap = std::move(entry->presence_bitmap), .vars = std::move(entry->vars), .written = true,
                                     .commit_time_ms = entry->commit_time_ms, .chunk_columns = std::move(entry->chunk_columns)};
                                 if (scaled) state = ScaleChunkState(store.geometry(), *scaled, *scale, columns, state);
-                                const auto form_size = SectionedChunkStateBytes(form_geometry, state, kVarMaxChunkBytesLimit, columns, scale);
+                                const SectionedChunkStateEncoding encoding(form_geometry, state, kVarMaxChunkBytesLimit, columns, scale);
+                                const auto form_size = encoding.size();
                                 const auto bulk_overhead = RespUnsignedBytes(form_size) + 2U;
-                                if (row.text.size() + bulk_overhead > row_budget ||
-                                    form_size > row_budget - row.text.size() - bulk_overhead) {
-                                    if (paged && !first_cell) return false;
+                                if (row_framing + bulk_overhead > row_budget ||
+                                    form_size > row_budget - row_framing - bulk_overhead) {
+                                    if (paged && !first_cell) return reject_row();
                                     throw AreaEntryTooLargeError(coord, get.dims, budget,
-                                        single_prefix + next_suffix + row.text.size() + bulk_overhead + form_size);
+                                        single_prefix + next_suffix + row_framing + bulk_overhead + form_size);
                                 }
-                                const auto form_bound = row_budget - row.text.size();
-                                row.body = EncodeSectionedChunkState(form_geometry, state, kVarMaxChunkBytesLimit,
-                                    columns, private_state, form_bound, scale);
-                                row_bytes = row.text.size() + RespUnsignedBytes(row.body.size()) + 2U + row.body.size();
-                                if (row_bytes > row_budget) throw too_large();
-                            }
-                            if (next_prefix > budget || next_suffix > budget - next_prefix ||
-                                body_bytes > budget - next_prefix - next_suffix ||
-                                row_bytes > budget - next_prefix - next_suffix - body_bytes) {
-                                if (!paged) throw too_large();
-                                return false;
-                            }
-                            if (entry) rows.push_back(std::move(row));
+                                row_bytes = row_framing + bulk_overhead + form_size;
+                                if (!fits_page(row_bytes)) return page_full();
+                                reply.AppendBulk(encoding.Encode(private_state, row_budget - row_framing));
+                            } else if (!fits_page(0U)) return page_full();
                             body_bytes += row_bytes;
                             first_cell = false;
                             count = next_count;
@@ -2653,19 +2889,16 @@ std::string CommandEngine::ExecuteStatement(
                             last_more = more;
                             return true;
                         }, true, table != nullptr ? table->snapshot.get() : nullptr, read);
-                    if (table != nullptr) TxnRead(*session.transaction, *table, covered);
+                    overlay.reset();
+                    overlay_charge.Reset();
+                    if (table != nullptr) TxnRead(*session.transaction, *table, store, covered);
                     if (info != nullptr) info->chunks = count;
-                    auto prefix = AreaReplyPrefix(get.with_schema, schema_version, paged, count);
+                    const auto prefix = AreaReplyPrefix(get.with_schema, schema_version, paged, count);
                     const auto suffix = AreaReplySuffix(paged, last_more, last_coord, get.dims);
                     // The page was admitted by these sizes.
                     if (prefix.size() != prefix_size || suffix.size() != suffix_size)
                         throw std::logic_error("area reply framing differs from its measured size");
-                    ReplyParts reply;
-                    reply.text() = std::move(prefix);
-                    for (auto& row : rows) {
-                        reply.text() += row.text;
-                        reply.AppendBulk(std::move(row.body));
-                    }
+                    reply.Prepend(prefix);
                     reply.text() += suffix;
                     return FinishReply(std::move(reply), continuation);
                 },
@@ -2707,10 +2940,11 @@ std::string CommandEngine::ExecuteStatement(
                     std::vector<ChunkCoord> covered;
                     TxnAreaRead read;
                     auto* table = session.transaction != nullptr ? &TxnTable(*session.transaction, aggregate.table) : nullptr;
+                    TxnOverlayCharge overlay_charge;
+                    std::optional<ChunkState> overlay;
                     if (table != nullptr) {
-                        read.overlay = [table](const ChunkCoord& coord) -> const ChunkState* {
-                            const auto own = table->writes.find(coord);
-                            return own == table->writes.end() ? nullptr : &own->second;
+                        read.overlay = [&](const ChunkCoord& coord) {
+                            return TxnAreaOverlay(*table, store, coord, overlay, overlay_charge);
                         };
                         read.covered = &covered;
                     }
@@ -2751,7 +2985,9 @@ std::string CommandEngine::ExecuteStatement(
                         }
                     }
                     if (reply.size() > budget) throw too_large();
-                    if (table != nullptr) TxnRead(*session.transaction, *table, covered);
+                    overlay.reset();
+                    overlay_charge.Reset();
+                    if (table != nullptr) TxnRead(*session.transaction, *table, store, covered);
                     return reply;
                 },
                 [&](const cql::CreateTable& create) {
@@ -2909,20 +3145,24 @@ std::string CommandEngine::ExecuteStatement(
                         feeds = session.table->CountFeeds(lease);
                         dir = store.data_dir();
                         geometry.emplace(store.geometry());
-                        Protocol::AppendMapHeader(reply, 19U);
+                        const auto revision = store.CompletedRevision();
+                        const auto coordinates = store.CoordinateStats();
+                        Protocol::AppendMapHeader(reply, 20U);
                         Protocol::AppendBulk(reply, "epoch");
                         Protocol::AppendBulk(reply, StoreIdHex(store.store_id()));
                         Protocol::AppendBulk(reply, "revision");
-                        if (const auto revision = store.CompletedRevision()) Protocol::AppendInteger(reply, *revision);
+                        if (revision) Protocol::AppendInteger(reply, *revision);
                         else Protocol::AppendNull(reply);
                         Protocol::AppendBulk(reply, "dims");
                         Protocol::AppendInteger(reply, static_cast<std::uint64_t>(store.geometry().dims()));
                         Protocol::AppendBulk(reply, "chunks");
-                        Protocol::AppendInteger(reply, store.PopulatedChunkCount());
+                        Protocol::AppendInteger(reply, coordinates.chunks);
+                        Protocol::AppendBulk(reply, "present_blocks");
+                        Protocol::AppendInteger(reply, coordinates.present_blocks);
                         Protocol::AppendBulk(reply, "tombstones");
-                        Protocol::AppendInteger(reply, store.RetainedTombstoneCount());
+                        Protocol::AppendInteger(reply, coordinates.tombstones);
                         Protocol::AppendBulk(reply, "retained_deletion_floor");
-                        Protocol::AppendInteger(reply, store.RetainedDeletionFloor());
+                        Protocol::AppendInteger(reply, coordinates.retained_deletion_floor);
                         Protocol::AppendBulk(reply, "loaded_chunks");
                         Protocol::AppendInteger(reply, static_cast<std::uint64_t>(store.ApproxLoadedChunkCount()));
                         Protocol::AppendBulk(reply, "cache_bytes");
@@ -2953,6 +3193,77 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendInteger(reply, static_cast<std::uint64_t>(feeds.watches));
                     Protocol::AppendBulk(reply, "feed_bytes");
                     Protocol::AppendInteger(reply, static_cast<std::uint64_t>(feeds.feed_bytes));
+                    return reply;
+                },
+                [&](const cql::CheckTable& check) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!HasServerRight(session, ServerRight::kMonitor)) RequireRight(session, check.table, Right::kAdmin);
+                    // Before any listing: a read-only server leaves file checks to chunkdb_verify.
+                    if (catalog_->access_mode() == AccessMode::kReadOnly)
+                        throw std::invalid_argument("CHECK TABLE needs a server started without --read-only; use chunkdb_verify");
+                    const auto stop = [&] {
+                        if (session.backup_cancelled.stop_requested()) throw CheckTableShutdownError();
+                        CheckStatementCancellation();
+                    };
+                    const std::function<void()> checkpoint = std::cref(stop);
+                    StoreId epoch{};
+                    std::filesystem::path dir;
+                    std::optional<Geometry> geometry;
+                    std::optional<detail::AreaCursor> area;
+                    {
+                        const auto lease = AcquireNamedTable(session, check.table);
+                        auto& store = lease.store();
+                        if (check.area) {
+                            RequireDimensions(store.geometry(), check.area->dims);
+                            area.emplace(*check.area);
+                        }
+                        epoch = store.store_id();
+                        dir = store.data_dir();
+                        geometry.emplace(store.geometry());
+                    }
+                    // Listed and checked one chunk per lease: a lease held for the
+                    // whole table would make DDL, and every statement queued
+                    // behind it, wait for the check.
+                    auto coordinates = ChunkFileCoordinates(dir, *geometry, checkpoint);
+                    if (area) std::erase_if(coordinates, [&](const ChunkCoord& coord) {
+                        stop();
+                        return !area->Contains(coord);
+                    });
+                    std::vector<std::pair<ChunkCoord, ChunkStore::ChunkFileDamage>> damaged;
+                    std::uint64_t checked = 0U;
+                    for (const auto& coord : coordinates) {
+                        stop();
+                        ReportStatementProgress({.files_done = checked, .files_total = coordinates.size()});
+                        const auto lease = AcquireNamedTable(session, check.table);
+                        if (lease.store().store_id() != epoch)
+                            throw std::runtime_error("table '" + check.table + "' was replaced during CHECK TABLE; run it again");
+                        if (auto damage = lease.store().CheckChunkFiles(coord, checkpoint))
+                            damaged.emplace_back(coord, std::move(*damage));
+                        ++checked;
+                    }
+                    const auto dims = geometry->dims();
+                    std::string reply;
+                    Protocol::AppendMapHeader(reply, 2U);
+                    Protocol::AppendBulk(reply, "chunks");
+                    Protocol::AppendInteger(reply, checked);
+                    Protocol::AppendBulk(reply, "damaged");
+                    Protocol::AppendArrayHeader(reply, damaged.size());
+                    for (const auto& [coord, damage] : damaged) {
+                        stop();
+                        Protocol::AppendMapHeader(reply, 4U);
+                        Protocol::AppendBulk(reply, "chunk");
+                        Protocol::AppendArrayHeader(reply, dims);
+                        Protocol::AppendInteger(reply, coord.x);
+                        Protocol::AppendInteger(reply, coord.y);
+                        if (dims == 3U) Protocol::AppendInteger(reply, coord.z);
+                        Protocol::AppendBulk(reply, "file");
+                        Protocol::AppendBulk(reply, damage.path.generic_string());
+                        Protocol::AppendBulk(reply, "code");
+                        Protocol::AppendBulk(reply, damage.code);
+                        Protocol::AppendBulk(reply, "detail");
+                        Protocol::AppendBulk(reply, damage.detail);
+                    }
+                    stop();
                     return reply;
                 },
                 [&](const cql::ShowTables&) {
@@ -3051,14 +3362,28 @@ std::string CommandEngine::ExecuteStatement(
                             throw std::invalid_argument("BACKUP is disabled: set --backup-dir <path>");
                         const auto target = ResolveBackupTarget(config_.backup_dir, *backup.path);
                         options.backup_directory = config_.backup_dir;
+                        options.skip_damaged = backup.skip_damaged;
                         std::string reply;
                         options.before_publish = [&](const BackupResult& result) {
                             if (reserve_reply) {
                                 if (result.tables.size() > (std::numeric_limits<std::size_t>::max() - 1024U) / 512U)
                                     throw ReplyAdmissionError("backup reply bound overflows");
-                                (*reserve_reply)(1024U + 512U * result.tables.size());
+                                std::size_t reply_bound = 1024U + 512U * result.tables.size();
+                                for (const auto& chunk : result.skipped) {
+                                    const auto add = [&](std::size_t size) {
+                                        if (size > std::numeric_limits<std::size_t>::max() - reply_bound)
+                                            throw ReplyAdmissionError("backup reply bound overflows");
+                                        reply_bound += size;
+                                    };
+                                    add(256U);
+                                    add(chunk.table.size());
+                                    add(chunk.file.generic_string().size());
+                                    add(chunk.code.size());
+                                    add(chunk.detail.size());
+                                }
+                                (*reserve_reply)(reply_bound);
                             }
-                            Protocol::AppendMapHeader(reply, 4);
+                            Protocol::AppendMapHeader(reply, backup.skip_damaged ? 5U : 4U);
                             Protocol::AppendBulk(reply, "tables");
                             Protocol::AppendInteger(reply, static_cast<std::uint64_t>(result.tables.size()));
                             Protocol::AppendBulk(reply, "files");
@@ -3075,6 +3400,25 @@ std::string CommandEngine::ExecuteStatement(
                                 Protocol::AppendBulk(reply, StoreIdHex(cut.epoch));
                                 Protocol::AppendBulk(reply, "revision");
                                 Protocol::AppendInteger(reply, cut.revision);
+                            }
+                            if (!backup.skip_damaged) return;
+                            Protocol::AppendBulk(reply, "skipped");
+                            Protocol::AppendArrayHeader(reply, result.skipped.size());
+                            for (const auto& chunk : result.skipped) {
+                                Protocol::AppendMapHeader(reply, 5U);
+                                Protocol::AppendBulk(reply, "table");
+                                Protocol::AppendBulk(reply, chunk.table);
+                                Protocol::AppendBulk(reply, "chunk");
+                                Protocol::AppendArrayHeader(reply, chunk.dims);
+                                Protocol::AppendInteger(reply, chunk.coord.x);
+                                Protocol::AppendInteger(reply, chunk.coord.y);
+                                if (chunk.dims == 3U) Protocol::AppendInteger(reply, chunk.coord.z);
+                                Protocol::AppendBulk(reply, "file");
+                                Protocol::AppendBulk(reply, chunk.file.generic_string());
+                                Protocol::AppendBulk(reply, "code");
+                                Protocol::AppendBulk(reply, chunk.code);
+                                Protocol::AppendBulk(reply, "detail");
+                                Protocol::AppendBulk(reply, chunk.detail);
                             }
                         };
                         (void)catalog_->BackupTo(target, options);
@@ -3155,7 +3499,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::Commit&) {
                     command_class = MetricsRegistry::CommandClass::kConditional;
                     if (info != nullptr && session.transaction != nullptr && session.transaction->writer != nullptr) {
-                        info->chunks = session.transaction->writer->writes.size();
+                        info->chunks = TxnWrittenChunkCount(*session.transaction->writer);
                         info->table = session.transaction->writer->table->name();
                     }
                     return TxnCommit(session);
@@ -3398,7 +3742,9 @@ std::string CommandEngine::ExecuteStatement(
                     };
                     const auto readable = static_cast<std::size_t>(std::count_if(status.tables.begin(), status.tables.end(),
                         [](const auto& table) { return table.features.has_value(); }));
-                    Protocol::AppendMapHeader(reply, 7U);
+                    // The archive key is there only while WAL archiving is on.
+                    const auto archive = catalog_->ArchiveStatus();
+                    Protocol::AppendMapHeader(reply, archive ? 8U : 7U);
                     Protocol::AppendBulk(reply, "version"); Protocol::AppendBulk(reply, config_.server_version);
                     Protocol::AppendBulk(reply, "uptime_ms"); Protocol::AppendInteger(reply, static_cast<std::uint64_t>(uptime.count()));
                     Protocol::AppendBulk(reply, "read_only"); Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
@@ -3428,6 +3774,21 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, "reason"); Protocol::AppendBulk(reply, *table.fence);
                     }
                     Protocol::AppendBulk(reply, "activation_pending"); Protocol::AppendBoolean(reply, status.activation_pending);
+                    if (archive) {
+                        Protocol::AppendBulk(reply, "archive");
+                        Protocol::AppendMapHeader(reply, 5U);
+                        Protocol::AppendBulk(reply, "mode"); Protocol::AppendBulk(reply, archive->mode);
+                        Protocol::AppendBulk(reply, "last_seal_ms"); Protocol::AppendInteger(reply, archive->last_seal_ms);
+                        Protocol::AppendBulk(reply, "error");
+                        if (archive->error) Protocol::AppendBulk(reply, *archive->error); else Protocol::AppendNull(reply);
+                        Protocol::AppendBulk(reply, "staged_bytes"); Protocol::AppendInteger(reply, archive->staged_bytes);
+                        Protocol::AppendBulk(reply, "tables"); Protocol::AppendArrayHeader(reply, archive->tables.size());
+                        for (const auto& table : archive->tables) {
+                            Protocol::AppendMapHeader(reply, 2U);
+                            Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
+                            Protocol::AppendBulk(reply, "revision"); Protocol::AppendInteger(reply, table.revision);
+                        }
+                    }
                     return reply;
                 },
                 [&](const cql::ShowMetrics&) {
@@ -3470,8 +3831,30 @@ SessionTransaction::SessionTransaction(TxnBudget* budget, std::chrono::steady_cl
 
 SessionTransaction::~SessionTransaction() {
     std::lock_guard lock(budget->mutex);
+    for (auto& [_, table] : tables) {
+        table.writes.clear();
+        table.blocks.reset();
+    }
     budget->open.erase(entry);
     budget->bytes.fetch_sub(bytes);
+}
+
+SessionTransaction::Released SessionTransaction::Detach(std::string reply) {
+    // Charged storage must be destroyed while its transaction account lives.
+    for (auto& [_, table] : tables) {
+        if (!table.blocks) continue;
+        std::erase_if(table.writes, [](const auto& entry) {
+            return detail::ChunkVarsStorageAccess::Policy(entry.second.vars).get() != nullptr;
+        });
+        table.blocks.reset();
+    }
+    writer = nullptr;
+    read_chunks = 0;
+    Released released{std::exchange(tables, {}), std::exchange(message, std::nullopt)};
+    budget->bytes.fetch_sub(bytes);
+    bytes = 0U;
+    aborted = std::move(reply);
+    return released;
 }
 
 TransactionConflictError CommandEngine::TxnDurationConflict() const {
@@ -3604,26 +3987,104 @@ Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string&
     return lease;
 }
 
-void CommandEngine::TxnRead(SessionTransaction& txn, SessionTxnTable& table, std::span<const ChunkCoord> coords) const {
+namespace {
+[[nodiscard]] std::invalid_argument TxnReadChunksError(std::size_t limit) {
+    return std::invalid_argument("a transaction reads at most " + std::to_string(limit) + " chunks");
+}
+}
+
+void CommandEngine::RequireTxnPointReadRoom(
+    const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const {
+    const auto limit = catalog_->query_limits().txn_max_read_chunks;
+    if (!txn.read_only && txn.read_chunks >= limit && !table.read_set.contains(coord) &&
+        (!table.blocks || !table.blocks->reads.contains(coord)))
+        throw TxnReadChunksError(limit);
+}
+
+std::optional<ChunkState> CommandEngine::TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
+    TxnOverlayCharge& charge) {
+    if (!table.blocks) return std::nullopt;
+    const auto write = table.blocks->writes.find(coord);
+    if (write == table.blocks->writes.end()) return std::nullopt;
+    const auto& geometry = store.geometry();
+    const auto& rows = table.blocks->deltas.rows();
+    const auto first = rows.lower_bound({coord, 0U});
+    const auto& before = first->second.before;
+    const auto& defaults = geometry.default_chunk_columns();
+    const auto metadata = write->second.written && before.chunk_metadata_bytes == 0U && defaults
+        ? defaults->bytes.size() : before.chunk_metadata_bytes;
+    charge.Reserve(table.blocks->memory, geometry.ChunkPayloadBytes() + ChunkPresenceBitmapBytes(geometry) + metadata);
+    charge.SetPolicy(detail::ChunkStoragePolicy::Create(MakeTxnBlockStorageAccount(table.blocks->memory)));
+    auto state = store.ReadChunkStateAt(*table.snapshot, coord, charge.policy());
+    for (auto it = first; it != rows.end() && it->first.chunk == coord; ++it) {
+        if (it->second.action != TxnBlockAction::kObserve)
+            OverlayTxnBlockRow(geometry.layout(), state, it->first.index, it->second.after);
+    }
+    state.written = write->second.written;
+    if (state.written && !state.chunk_columns) state.chunk_columns = defaults;
+    return state;
+}
+
+const ChunkState* CommandEngine::TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
+    std::optional<ChunkState>& scratch, TxnOverlayCharge& charge) {
+    scratch.reset();
+    charge.Reset();
+    const auto own = table.writes.find(coord);
+    if (own != table.writes.end()) return &own->second;
+    scratch = TxnBlockOverlay(table, store, coord, charge);
+    return scratch ? &*scratch : nullptr;
+}
+
+void CommandEngine::TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, std::span<const ChunkCoord> coords) {
+    // COMMIT of a READ ONLY transaction checks no chunk: no read set, no
+    // read limit.
     if (txn.read_only) {
         table.touched = true;
         return;
     }
     const auto limit = catalog_->query_limits().txn_max_read_chunks;
-    const auto too_many = [&] {
-        throw std::invalid_argument(
-            "a transaction reads at most " + std::to_string(limit) + " chunks");
-    };
-    if (txn.read_chunks > limit) too_many();
+    auto count = txn.read_chunks;
     std::set<ChunkCoord, ChunkCoordLess> additions;
     for (const auto& coord : coords) {
         if (table.read_set.contains(coord) || additions.contains(coord)) continue;
-        if (additions.size() >= limit - txn.read_chunks) too_many();
+        if (!table.blocks || !table.blocks->reads.contains(coord)) {
+            if (count >= limit) throw TxnReadChunksError(limit);
+            ++count;
+        }
         additions.insert(coord);
     }
-    txn.read_chunks += additions.size();
+    // Build the entire promotion before publishing any part of an area read.
+    std::size_t charged = 0U;
+    struct ReleaseOnFailure {
+        SessionTransaction& txn;
+        std::size_t& charged;
+        ~ReleaseOnFailure() {
+            if (charged == 0U) return;
+            txn.bytes -= charged;
+            txn.budget->bytes.fetch_sub(charged);
+        }
+    } release{txn, charged};
+    std::map<ChunkCoord, ChunkState, ChunkCoordLess> promoted;
+    if (table.blocks) {
+        for (const auto& coord : additions) {
+            TxnOverlayCharge charge;
+            if (auto state = TxnBlockOverlay(table, store, coord, charge)) {
+                promoted.emplace(coord, std::move(*state));
+                charged += charge.bytes();
+                charge.Transfer();
+            }
+        }
+        for (const auto& coord : additions) {
+            table.blocks->reads.erase(coord);
+            table.blocks->writes.erase(coord);
+            table.blocks->deltas.ForgetRows(coord);
+        }
+    }
+    table.writes.merge(promoted);
     table.read_set.merge(additions);
+    txn.read_chunks = count;
     table.touched = true;
+    charged = 0U;
 }
 
 namespace {
@@ -3634,17 +4095,198 @@ namespace {
 
 [[nodiscard]] std::invalid_argument TxnMaxBytesError(std::size_t bytes, std::size_t limit) {
     return std::invalid_argument(
-        "the transaction's changes would take " + std::to_string(bytes) + " bytes, more than --txn-max-bytes (" +
+        "the transaction would take " + std::to_string(bytes) + " bytes, more than --txn-max-bytes (" +
         std::to_string(limit) + ")");
 }
 
 [[nodiscard]] std::invalid_argument TxnTotalBytesError(std::size_t limit) {
     return std::invalid_argument(
         "open transactions hold more than --txn-total-bytes (" + std::to_string(limit) +
-        ") of changes; try again later");
+        ") for snapshots and changes; try again later");
 }
 
+struct SnapshotBudgetFull final : std::invalid_argument {
+    explicit SnapshotBudgetFull(std::size_t limit) : std::invalid_argument(TxnTotalBytesError(limit)) {}
+};
+
 }  // namespace
+
+void CommandEngine::CaptureTxnTables(SessionState& session, SessionTransaction& txn) {
+    const User* user = CurrentUser(session);
+    struct Reservation {
+        TxnBudget& budget;
+        std::size_t bytes = 0U;
+        ~Reservation() { budget.bytes.fetch_sub(bytes); }
+    };
+    const auto capture = [&] {
+        Reservation reserved{txn_budget_};
+        const auto reserve_entry = [&](const std::string& name) {
+            if (config_.require_auth && (!user || !RightOn(*user, name))) return false;
+            const auto amount = SessionTransaction::SnapshotTableBytes(name);
+            if (amount > config_.txn_max_bytes || reserved.bytes > config_.txn_max_bytes - amount)
+                throw std::invalid_argument("the transaction's snapshot would exceed --txn-max-bytes (" +
+                    std::to_string(config_.txn_max_bytes) + ")");
+            if (!txn_budget_.TryReserve(amount, config_.txn_total_bytes))
+                throw SnapshotBudgetFull(config_.txn_total_bytes);
+            reserved.bytes += amount;
+            return true;
+        };
+        SessionTransaction::Tables tables;
+        for (auto& captured : catalog_->CaptureTxnSnapshots(TxnRemaining(txn), StatementStopToken(), reserve_entry)) {
+            auto& entry = tables[std::move(captured.name)];
+            entry.table = std::move(captured.table);
+            entry.snapshot = std::move(captured.snapshot);
+            entry.unavailable = std::move(captured.unavailable);
+        }
+        CheckStatementCancellation();
+        (void)TxnRemaining(txn);
+        txn.tables.swap(tables);
+        txn.bytes += std::exchange(reserved.bytes, 0U);
+        txn.captured = true;
+    };
+    try { capture(); }
+    catch (const SnapshotBudgetFull&) {
+        // Expired attempts can release history and large private copies.
+        // Do that outside the directory lock before trying the reservation again.
+        EndExpiredTransactions();
+        capture();
+    }
+}
+
+SessionTxnBlocks& CommandEngine::TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store) {
+    if (!table.blocks) table.blocks = std::make_unique<SessionTxnBlocks>(txn, store, config_);
+    return *table.blocks;
+}
+
+BlockReadMetadata CommandEngine::TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
+    std::int64_t x, std::int64_t y, std::int64_t z, bool observe) {
+    const auto& geometry = store.geometry();
+    const auto key = BlockKey(geometry, x, y, z);
+    if (observe) RequireTxnPointReadRoom(txn, table, key.chunk);
+    const auto read_snapshot = [&] {
+        return geometry.dims() == 3U ? store.GetBlockWithVersion3DAt(*table.snapshot, x, y, z)
+                                     : store.GetBlockWithVersionAt(*table.snapshot, x, y);
+    };
+    if (txn.read_only || table.read_set.contains(key.chunk) || table.writes.contains(key.chunk)) {
+        if (observe && !txn.read_only && !table.read_set.contains(key.chunk))
+            TxnRead(txn, table, store, std::span<const ChunkCoord>(&key.chunk, 1U));
+        if (const auto own = table.writes.find(key.chunk); own != table.writes.end()) {
+            store.RequireRegisteredTxnSnapshot(*table.snapshot);
+            return {.version = std::nullopt, .values = geometry.dims() == 3U
+                ? store.BlockInState3D(own->second, x, y, z) : store.BlockInState(own->second, x, y)};
+        }
+        auto read = read_snapshot();
+        if (observe) table.touched = true;
+        return read;
+    }
+    if (!observe) {
+        if (table.blocks) {
+            const auto* row = table.blocks->deltas.Read(key);
+            if (row) {
+                store.RequireRegisteredTxnSnapshot(*table.snapshot);
+                const auto& before = table.blocks->deltas.rows().find(key)->second.before;
+                return {.version = before.written && !table.blocks->writes.contains(key.chunk)
+                            ? std::optional{store.ReportedVersion(before.version)} : std::nullopt,
+                    .values = DecodeTxnBlockRow(geometry.layout(), *row)};
+            }
+        }
+        auto read = read_snapshot();
+        if (table.blocks && table.blocks->writes.contains(key.chunk)) read.version.reset();
+        return read;
+    }
+    TxnEditBlock(txn, table, store, key, TxnBlockAction::kObserve);
+    const auto& blocks = *table.blocks;
+    const auto& entry = blocks.deltas.rows().find(key)->second;
+    return {
+        .version = entry.before.written && !blocks.writes.contains(key.chunk)
+            ? std::optional{store.ReportedVersion(entry.before.version)} : std::nullopt,
+        .values = DecodeTxnBlockRow(geometry.layout(), *blocks.deltas.Read(key)),
+    };
+}
+
+void CommandEngine::TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key,
+    TxnBlockAction action, const std::vector<ColumnAssignment>* assignments, bool count_read) {
+    const bool observe = action == TxnBlockAction::kObserve;
+    count_read = count_read || observe;
+    const auto& geometry = store.geometry();
+    const auto& layout = geometry.layout();
+    if (table.read_set.contains(key.chunk) || table.writes.contains(key.chunk)) {
+        store.RequireRegisteredTxnSnapshot(*table.snapshot);
+        if (count_read) TxnRead(txn, table, store, std::span<const ChunkCoord>(&key.chunk, 1U));
+        if (observe) return;
+        TxnWrite(txn, table, store, key.chunk, [&](ChunkState& state) {
+            if (assignments) store.SetTxnBlockInState(state, key.chunk, key.index, *assignments);
+            else store.UnsetBlockInStateAtIndex(state, key.index);
+        });
+        return;
+    }
+    auto& blocks = TxnBlocks(txn, table, store);
+    const auto& limits = store.query_limits();
+    if (count_read) RequireTxnPointReadRoom(txn, table, key.chunk);
+    if (!observe && !blocks.writes.contains(key.chunk) &&
+        TxnWrittenChunkCount(table) >= limits.txn_max_written_chunks)
+        throw TxnWrittenChunksError(limits.txn_max_written_chunks);
+
+    const auto prepare_and_publish = [&] {
+        std::pmr::set<ChunkCoord> read_admission(&blocks.memory);
+        if (count_read && !blocks.reads.contains(key.chunk)) read_admission.insert(key.chunk);
+        std::pmr::map<ChunkCoord, SessionTxnBlocks::WrittenChunk> write_admission(&blocks.memory);
+        auto written_chunk = blocks.writes.find(key.chunk);
+        const bool new_write = !observe && written_chunk == blocks.writes.end();
+        if (new_write) written_chunk = write_admission.try_emplace(key.chunk).first;
+        const auto& rows = blocks.deltas.rows();
+        const auto found = rows.find(key);
+        std::optional<TxnBlockSnapshot> snapshot;
+        if (found == rows.end()) snapshot.emplace(store.ReadBlockAtSnapshot(*table.snapshot, key.chunk, key.index, &blocks.memory));
+        else store.RequireRegisteredTxnSnapshot(*table.snapshot);
+        const auto& before = snapshot ? *snapshot : found->second.before;
+        const auto& current = snapshot ? snapshot->row : *blocks.deltas.Read(key);
+        std::optional<TxnBlockRow> replacement;
+        SessionTxnBlocks::WrittenChunk next;
+        if (!observe) {
+            next = new_write ? SessionTxnBlocks::WrittenChunk{
+                .variable_bytes = before.block_variable_bytes + before.chunk_variable_bytes, .written = before.written}
+                : written_chunk->second;
+            next.variable_bytes -= TxnBlockVariableBytes(layout, current);
+        }
+        if (!observe && assignments) {
+            replacement.emplace(AssignTxnBlockRow(layout, current, *assignments, &blocks.memory));
+            if (!before.written && geometry.chunk_columns_require_initialization())
+                throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
+            if (const auto* checks = geometry.checks())
+                checks->RequireTxnBlock(key.chunk, key.index, *replacement, nullptr, /*defer_commit_time=*/true);
+            // Validate the private view against the same growth rule as SET BLOCK.
+            const auto previous = next.variable_bytes + TxnBlockVariableBytes(layout, current);
+            const auto& defaults = geometry.default_chunk_columns();
+            next.variable_bytes += TxnBlockVariableBytes(layout, *replacement);
+            if (!next.written && defaults) next.variable_bytes += defaults->variable_bytes;
+            next.written = true;
+            if (next.variable_bytes > kVarMaxChunkBytesLimit ||
+                (next.variable_bytes > previous && next.variable_bytes > store.var_max_chunk_bytes()))
+                throw std::invalid_argument("the text and bytes values of the chunk would take " + std::to_string(next.variable_bytes) +
+                    " bytes, more than var_max_chunk_bytes (" + std::to_string(store.var_max_chunk_bytes()) + ")");
+        }
+        auto edit = blocks.deltas.Prepare(key, before, action, replacement ? &*replacement : nullptr);
+        if (!observe) EnterStatementDecision();
+        blocks.deltas.Publish(std::move(edit));
+        txn.read_chunks += read_admission.size();
+        blocks.reads.merge(read_admission);
+        table.touched = true;
+        if (!observe) {
+            txn.writer = &table;
+            written_chunk->second = next;
+            if (new_write) blocks.writes.merge(write_admission);
+        }
+    };
+    try {
+        prepare_and_publish();
+    } catch (const TxnBlockGlobalLimit&) {
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(CommandEngineTestHook::Point::kBeforeTxnBudgetReclaim, table.table->name());
+        EndExpiredTransactions();
+        prepare_and_publish();
+    }
+}
 
 void CommandEngine::RequireTxnRoom(
     const SessionTransaction& txn,
@@ -3653,7 +4295,8 @@ void CommandEngine::RequireTxnRoom(
     std::size_t after) {
     const auto own = table.writes.find(coord);
     const auto limit = catalog_->query_limits().txn_max_written_chunks;
-    if (own == table.writes.end() && table.writes.size() >= limit) {
+    if (own == table.writes.end() && (!table.blocks || !table.blocks->writes.contains(coord)) &&
+        TxnWrittenChunkCount(table) >= limit) {
         throw TxnWrittenChunksError(limit);
     }
     const std::size_t before = own == table.writes.end() ? 0U : StateBytes(own->second);
@@ -3663,7 +4306,10 @@ void CommandEngine::RequireTxnRoom(
     // TxnWrite reserves the growth; this only refuses one that cannot fit
     // now, after ending expired transactions as TxnWrite does.
     if (after > before) {
-        const auto fits = [&] { return txn_budget_.bytes.load() + (after - before) <= config_.txn_total_bytes; };
+        const auto fits = [&] {
+            const auto used = txn_budget_.bytes.load();
+            return used <= config_.txn_total_bytes && after - before <= config_.txn_total_bytes - used;
+        };
         if (!fits()) {
             EndExpiredTransactions();
             if (!fits()) {
@@ -3683,11 +4329,43 @@ void CommandEngine::TxnWrite(
     const bool created = own == table.writes.end();
     if (created) {
         const auto limit = catalog_->query_limits().txn_max_written_chunks;
-        if (table.writes.size() >= limit) {
+        if ((!table.blocks || !table.blocks->writes.contains(coord)) && TxnWrittenChunkCount(table) >= limit) {
             throw TxnWrittenChunksError(limit);
         }
-        own = table.writes.emplace(coord, store.ReadChunkStateAt(*table.snapshot, coord)).first;
     }
+    const auto policy = created ? detail::ChunkStoragePolicyPtr{} : detail::ChunkVarsStorageAccess::Policy(own->second.vars);
+    if (policy.get() || (created && table.blocks && table.blocks->writes.contains(coord))) {
+        TxnOverlayCharge charge;
+        auto next = TxnBlockOverlay(table, store, coord, charge);
+        const auto before = created ? 0U : NonVariableStateBytes(own->second);
+        if (!next) {
+            charge.Reserve(table.blocks->memory, before);
+            charge.SetPolicy(policy);
+            next.emplace(ViewTxnState(own->second).CopyState(policy));
+        }
+        const bool was_written = next->written;
+        EnterStatementDecision();
+        change(*next);
+        next->written = next->written || was_written ||
+            ChunkPopulated(store.geometry(), next->presence_bitmap, next->chunk_columns.get());
+        charge.Resize(NonVariableStateBytes(*next));
+        // Whole forms may replace the variable section with a decoded value.
+        // Admit its retained buffers through the same policy before publishing it.
+        if (detail::ChunkVarsStorageAccess::Policy(next->vars).get() != charge.policy().get())
+            next->vars = detail::ChunkVarsStorageAccess::Clone(next->vars, charge.policy());
+        if (created) table.writes.emplace(coord, std::move(*next));
+        else own->second = std::move(*next);
+        charge.Transfer();
+        txn.bytes -= before;
+        txn_budget_.bytes.fetch_sub(before);
+        table.blocks->writes.erase(coord);
+        table.blocks->deltas.ForgetRows(coord);
+        txn.writer = &table;
+        table.touched = true;
+        return;
+    }
+
+    if (created) own = table.writes.emplace(coord, store.ReadChunkStateAt(*table.snapshot, coord)).first;
     ChunkState& state = own->second;
     const bool was_written = state.written;
     const std::size_t before = created ? 0U : StateBytes(state);
@@ -3715,11 +4393,7 @@ void CommandEngine::TxnWrite(
         if (after > before) {
             const std::size_t grown = after - before;
             const auto charge = [&] {
-                if (txn_budget_.bytes.fetch_add(grown) + grown <= config_.txn_total_bytes) {
-                    return true;
-                }
-                txn_budget_.bytes.fetch_sub(grown);
-                return false;
+                return txn_budget_.TryReserve(grown, config_.txn_total_bytes);
             };
             // Transactions past their duration hold their bytes until their
             // session's next statement; ending them may make room.
@@ -3735,6 +4409,10 @@ void CommandEngine::TxnWrite(
             txn_budget_.bytes.fetch_sub(before - after);
         }
         txn.bytes = txn.bytes - before + after;
+        if (table.blocks) {
+            table.blocks->writes.erase(coord);
+            table.blocks->deltas.ForgetRows(coord);
+        }
         txn.writer = &table;
         table.touched = true;
     } catch (...) {
@@ -3912,51 +4590,40 @@ std::string CommandEngine::BlockWriteWithExpressions(
     auto& entry = TxnTable(txn, table);
     const ChunkCoord coord = BlockCoord(geometry, x, y, z);
     RequireTxnMessageRoom(txn, message);
-    // Decided against the transaction's own copy of the chunk, or the block
-    // at the snapshot, before the chunk joins the transaction's writes: a
-    // refused statement takes no write room and copies nothing.
-    std::optional<std::vector<ColumnValue>> block;
+    if (plan.reads_chunk) RequireTxnPointReadRoom(txn, entry, coord);
+    // Capture the view before admitting any read dependency. RETURNING can
+    // still refuse the row on its byte bound while evaluating the write.
+    auto read = plan.reads_chunk ? TxnGetBlock(txn, entry, store, x, y, z, /*observe=*/false) : BlockReadMetadata{};
+    auto& block = read.values;
     std::vector<ColumnValue> chunk_columns;
-    std::uint64_t version = 0;
-    // The version a read of the view shows: none for the transaction's own copy.
-    std::optional<std::uint64_t> visible_version;
+    auto version = read.version.value_or(0U);
+    const auto visible_version = read.version;
     if (const auto own = entry.writes.find(coord); own != entry.writes.end()) {
         const ChunkState& state = own->second;
-        block = geometry.dims() == 3U ? store.BlockInState3D(state, x, y, z) : store.BlockInState(state, x, y);
         if (plan.reads_chunk_columns) chunk_columns = store.ChunkColumnValues(state.chunk_columns.get());
         version = store.ReportedVersion(state.version);
     } else {
-        auto read = geometry.dims() == 3U ? store.GetBlockWithVersion3DAt(*entry.snapshot, x, y, z)
-                                          : store.GetBlockWithVersionAt(*entry.snapshot, x, y);
-        block = std::move(read.values);
-        version = read.version.value_or(0U);
-        visible_version = read.version;
-        if (plan.reads_chunk_columns) {
+        if (plan.reads_chunk_columns)
             chunk_columns = store.ChunkColumnValues(store.ReadChunkStateAt(*entry.snapshot, coord).chunk_columns.get());
-        }
+        if (plan.reads_chunk && entry.blocks && entry.blocks->writes.contains(coord))
+            version = store.ReportedVersion(entry.blocks->deltas.rows().lower_bound({coord, 0U})->second.before.version);
     }
     std::vector<ColumnAssignment> assignments;
     const BlockWriteView view{.values = block ? &*block : nullptr, .chunk_columns = chunk_columns, .version = version,
         .written = visible_version.has_value()};
-    // A condition still observes the chunk when it evaluates to false.
-    if (plan.reads_chunk) TxnRead(txn, entry, std::span<const ChunkCoord>(&coord, 1));
-    if (!decide(view, assignments)) {
+    const bool applied = decide(view, assignments);
+    const auto key = BlockKey(geometry, x, y, z);
+    if (plan.reads_chunk_columns) TxnRead(txn, entry, store, std::span<const ChunkCoord>(&coord, 1U));
+    if (!applied) {
+        if (plan.reads_chunk && !plan.reads_chunk_columns) TxnEditBlock(txn, entry, store, key, TxnBlockAction::kObserve);
         if (rows) {
             session.refused_write = refused();
             return std::move(*rows).Reply(ReturningPrefix(false, visible_version.has_value(), visible_version.value_or(0U)), {}, continuation);
         }
         return ErrorReply(ConditionFailedError(version));
     }
-    TxnWrite(txn, entry, store, coord, [&](ChunkState& state) {
-        if (del != nullptr) {
-            if (geometry.dims() == 3U) store.UnsetBlockInState3D(state, x, y, z);
-            else store.UnsetBlockInState(state, x, y);
-        } else if (geometry.dims() == 3U) {
-            store.SetBlockInState3D(state, x, y, z, assignments);
-        } else {
-            store.SetBlockInState(state, x, y, assignments);
-        }
-    });
+    TxnEditBlock(txn, entry, store, key, del == nullptr ? TxnBlockAction::kReplace : TxnBlockAction::kDelete,
+        del == nullptr ? &assignments : nullptr, plan.reads_chunk && !plan.reads_chunk_columns);
     if (message) txn.message = std::move(message);
     // The chunk is the transaction's own until COMMIT: no version yet.
     if (rows) return std::move(*rows).Reply(ReturningPrefix(true, false, 0U), {}, continuation);
@@ -3990,7 +4657,8 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         auto& table = TxnTable(*txn, held.table->name());
         if (&table == &writer) store = &held.lease.store();
         else other_reads.push_back({.store = &held.lease.store(), .snapshot = table.snapshot.get(),
-            .coords = {table.read_set.begin(), table.read_set.end()}});
+            .coords = {table.read_set.begin(), table.read_set.end()},
+            .deltas = table.blocks ? &table.blocks->deltas : nullptr});
     }
     if (store == nullptr) throw std::logic_error("transaction writer has no table lease");
     const std::vector<ChunkCoord> read_set(writer.read_set.begin(), writer.read_set.end());
@@ -4002,8 +4670,9 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     // The commit publishes the transaction's message.
     std::optional<ScopedWriteMessage> publishing;
     if (txn->message) publishing.emplace(&*txn->message);
-    const std::uint64_t version = store->CommitTransactionWithReads(
-        *writer.snapshot, read_set, std::move(writes), std::move(other_reads));
+    const std::uint64_t version = store->CommitTransactionImpl(*writer.snapshot, read_set, std::move(writes), nullptr,
+        std::move(other_reads), writer.blocks ? &writer.blocks->deltas : nullptr,
+        writer.blocks ? &writer.blocks->memory : nullptr);
     if (version == 0) {
         return NullReply();
     }

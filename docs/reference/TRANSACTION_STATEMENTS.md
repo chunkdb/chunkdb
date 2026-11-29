@@ -63,8 +63,9 @@ ROLLBACK
 
 - `READ ONLY`: the transaction only reads, keeps no read set and may run SCAN CHUNKS.
 
-The first executable statement after BEGIN, including PING or DESCRIBE, captures a snapshot of the directory.
+The first executable statement after BEGIN, including PING or DESCRIBE, captures a snapshot of the tables the session can read.
 Each table has its own revision in that snapshot. A later statement uses the revision captured for its table.
+DESCRIBE can inspect schema without choosing the write table or adding a chunk read dependency.
 A table unavailable at that cut keeps its capture error. The server reports the error when an authorized statement uses that table.
 SHOW CONNECTIONS, CANCEL and KILL CONNECTION can run without capturing a snapshot.
 The first staged write selects the only table the transaction can write.
@@ -72,36 +73,42 @@ The first staged write selects the only table the transaction can write.
 ## Returns
 
 - BEGIN and ROLLBACK: `OK`.
-- Writes before COMMIT: `(applies at COMMIT)` in the CLI shell.
+- Writes before COMMIT encode null unless they use RETURNING. The CLI prints the null as `(applies at COMMIT)`.
 - COMMIT with writes: one version shared by every changed chunk.
-- COMMIT without writes and COMMIT of a READ ONLY transaction: `(nothing written)` in the CLI shell.
+- A successful COMMIT that publishes no changes encodes null, printed as `(nothing written)` in the CLI shell. A READ ONLY COMMIT also encodes null.
 
 ## Errors
 
 | Error | When | What to do |
 | --- | --- | --- |
-| CONFLICT reason=chunk_changed | A COMMIT with writes finds an intervening change in a chunk you read or wrote on any participating table. | ROLLBACK, then retry from BEGIN. |
+| CONFLICT reason=chunk_changed | A COMMIT with writes finds a block that differs from its snapshot or a newer revision for a whole-chunk dependency on a participating table. | ROLLBACK, then retry from BEGIN. |
 | CONFLICT reason=table_changed | A statement tries to use a table absent from the snapshot or a table that has since been replaced or reopened. COMMIT also checks the tables you used. | ROLLBACK, refresh schema, and retry. |
-| CONFLICT reason=snapshot_busy | The table was busy or its revision advanced during capture. | ROLLBACK, then retry from BEGIN. |
-| CONFLICT reason=duration | Duration from BEGIN exceeds the configured limit. SHOW CONNECTIONS, CANCEL and KILL CONNECTION return their own reply even if they end an expired transaction. | ROLLBACK and shorten the transaction. |
+| CONFLICT reason=duration | Duration from BEGIN exceeds the configured limit. After capture, the next executable statement past the limit reports it, including PING and DESCRIBE. HELLO does not run the transaction. SHOW CONNECTIONS, CANCEL and KILL CONNECTION return their own reply even if they end an expired transaction. The statement after them reports the conflict. | ROLLBACK and shorten the transaction. |
 | CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | ROLLBACK and retry promptly. |
-| INVALID_ARGUMENT | You try to write to a second table. | Stage writes in one table per transaction. |
-| INVALID_ARGUMENT | You use a prohibited statement, IF VERSION, NOW() in a write, or exceed write/read limits. | Correct the statement or reduce the transaction. |
+| INVALID_ARGUMENT | You use a prohibited statement, IF VERSION, IF ABSENT, NOW() in a write, or exceed write/read limits. | Correct the statement or reduce the transaction. |
 | INVALID_ARGUMENT | You write inside a READ ONLY transaction, or run SCAN CHUNKS SINCE inside a transaction. | COMMIT or ROLLBACK first. |
 | INVALID_ARGUMENT | You run BEGIN on a server started with `--read-only`. | Run the transaction on a server started without `--read-only`. |
 | PERMISSION_DENIED | You lose a required right; COMMIT checks WRITE again. | Request access or ROLLBACK. |
+| CONFLICT reason=snapshot_busy | The table was busy or its revision advanced during capture. | ROLLBACK, then retry from BEGIN. |
+| INVALID_ARGUMENT | You try to write to a second table. | Stage writes in one table per transaction. |
+| INVALID_ARGUMENT | Snapshot bookkeeping exceeds the per-transaction or server-wide byte limit. | Check the configured limits or try again when there is capacity. |
 
 ## Notes
 
-Allowed statements are GET BLOCK, GET CHUNK, GET AREA, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION.
+Allowed statements are GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION, plus COMMIT and ROLLBACK.
 A READ ONLY transaction refuses SET BLOCK, DELETE BLOCK and SET CHUNK and also allows SCAN CHUNKS without SINCE.
 Its SCAN CHUNKS pages, with or without WHERE and WITH DATA, list the chunks populated at the snapshot, also those emptied since, and report the snapshot's revision as `position`.
 COMMIT checks the identities and snapshot registrations of the tables used by a READ ONLY transaction. It keeps no chunk read set, and `--txn-max-read-chunks` does not apply.
 DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a COMMIT that has already admitted the affected tables. If the catalog change happens first, COMMIT reports `CONFLICT reason=table_changed` for an affected table the transaction used.
-DESCRIBE inside a transaction reports the snapshot revision for its table.
+DESCRIBE inside a transaction reports the snapshot revision for its table as metadata. COMMIT checks the table identity and snapshot registration. It validates data through the transaction's block and whole-chunk dependencies.
 Ordinary statement errors leave the transaction open without applying the failed statement.
-CANCEL and a statement timeout stop the running statement; the transaction stays open.
-An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING read the transaction's view and count as a read of the chunk; CONDITION_FAILED also leaves the transaction open ([Expressions](EXPRESSIONS.md#in-writes)).
+CANCEL and a statement timeout can stop a running statement before its decision. An ordinary statement stop leaves the transaction open. Once COMMIT takes ownership of the transaction, it closes the transaction even if it reports an error.
+An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING observe the block in the transaction's view. CONDITION_FAILED leaves the transaction open. [Expressions](EXPRESSIONS.md#in-writes)
+Block reads and writes depend on the block's original presence and exact stored values. Disjoint edits in one chunk can both commit.
+Changing a block and restoring its original presence and values, including floating-point bit patterns, passes that check.
+GET CHUNK, SET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, and expressions that read chunk columns make the affected chunks depend on their snapshot producing revisions. Pending block edits in those chunks remain visible to the transaction.
+Adding a block to a never-written chunk and deleting it before COMMIT can still produce an empty chunk at the commit revision.
+A failed block condition can retain an observation of the block. A condition or expression that reads chunk columns can register a whole-chunk dependency before a write limit refuses the write. Changes to those dependencies can make COMMIT with staged writes conflict.
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](BLOCKS.md#publish) stages its message, and COMMIT publishes it in the transaction's change; a second PUBLISH is refused and leaves the transaction open, and a transaction that publishes commits even when it changes nothing.
 A conflict ends its work and writes nothing.

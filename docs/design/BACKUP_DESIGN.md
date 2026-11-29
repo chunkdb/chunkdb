@@ -26,14 +26,15 @@ Pinning never loads regular chunks, so it cannot trigger inline eviction or recu
 Backup prepares its destination and staging before taking feature admission for the cut. It reads the staging directory's source identity under a short initial hold. For a multi-table inventory, it reacquires feature admission exclusively, then reacquires backup metadata admission and refreshes the inventory. It verifies the source identity and reads the admitted owner under that hold.
 With the inventory stable, backup acquires the table pins and maintenance holds for every table. It then pauses table admission and drains existing leases in epoch order.
 Once all admissions are paused, it samples each table's next revision minus one. This gives one data cut before any admission resumes.
-The pauses release before WAL flushing and file linking. Backup freezes the root manifest and releases feature admission before linking, and each table releases its pin and maintenance hold after linking its own files. Transactions can admit cohorts during linking and copying. DDL can proceed on a released table subject to backup metadata admission.
+The pauses release before WAL flushing and file linking. Backup freezes the root manifest and releases feature admission before linking, and each table releases its pin and maintenance hold after linking its own files. Transactions acquire cohorts through table admission, so DDL queued on backup metadata or a backup pin leaves unrelated transactions free to commit. DDL can proceed on a released table subject to backup metadata admission.
 The current backup supports the commit paths that write at most one table. Active commit groups will also require capturing their journal boundary and associated artifacts.
 
 The store owns the feed's stable per-thread Producer registry even without subscriptions.
 Before reserving a version, a write stores its lower bound on its own aligned producer; the bound remains through postcommit durability work and is cleared at scope completion.
 Clock loads, bound publication and version reservation use the watermark's sequentially consistent Dekker pairing.
-For a single table, backup samples S = next revision minus one, then reads the clock and producer bounds until every in-flight bound <=S clears.
-Waiting may poll/yield; writers take no completion mutex and perform no completion notification or syscall.
+For a single table, backup samples S = next revision minus one, then checks the clock and producer bounds for writes in flight through S. A multi-table backup samples its revisions after the leases drain.
+The backup sleeps on the registry's completion condition variable until the cut completes or CANCEL or shutdown requests stop.
+A writer clearing its bound checks the waiter count. If it sees a waiter, it takes the completion mutex and notifies the waiters.
 Feed End clears its capture buffers and detaches its registry reference; ended subscriptions cannot later clear another feed's buffers.
 The store keeps producer nodes alive through feed recreation and until its own close.
 

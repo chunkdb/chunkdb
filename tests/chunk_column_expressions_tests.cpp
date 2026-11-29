@@ -103,8 +103,7 @@ StoreConfig Config(const std::filesystem::path& directory, std::uint8_t dims) {
     return config;
 }
 
-// Expressions are not wired into CQL statements yet. Exercise their existing
-// input contract with real stored rows, without adding statement semantics.
+// Exercise the expression evaluator directly with stored block and chunk rows.
 void CheckRow(ChunkStore& store, const ChunkState& state, const BlockPoint& point,
     const std::vector<ColumnValue>& expected, bool present) {
     const auto& geometry = store.geometry();
@@ -114,10 +113,8 @@ void CheckRow(ChunkStore& store, const ChunkState& state, const BlockPoint& poin
         ? store.BlockInState3D(state, point.x, point.y, point.z)
         : store.BlockInState(state, point.x, point.y);
     assert(block.has_value() == present);
-    // The evaluator takes a complete row; an empty span is a malformed input.
-    // How CQL resolves chunk.<column> for a chunk without metadata is not
-    // decided yet; until expressions are wired into CQL, this test chooses
-    // the defaults that a first write would start from.
+    // Supply the table's default chunk row when the chunk has no stored
+    // metadata. The evaluator itself receives the resolved row.
     const auto& stored = state.chunk_columns ? state.chunk_columns : geometry.default_chunk_columns();
     const auto metadata = DecodeChunkColumns(chunks, stored->bytes);
     assert(metadata == expected);

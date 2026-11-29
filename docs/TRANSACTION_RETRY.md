@@ -39,12 +39,16 @@ COMMIT
 
 ```output
 (applies at COMMIT)
-error: CONFLICT reason=chunk_changed a chunk the transaction read or wrote changed after its snapshot (the transaction ended and wrote nothing; run it again from BEGIN)
+error: CONFLICT reason=chunk_changed a block the transaction read or wrote differs from its snapshot (the transaction ended and wrote nothing; run it again from BEGIN)
 ```
 
 The conflicting commit writes nothing.
-The CLI closes this transaction automatically.
-With a direct client, send ROLLBACK after a statement conflict before retrying.
+In this example COMMIT closes the transaction even though it reports CONFLICT. When an earlier statement reports CONFLICT, direct clients need ROLLBACK or COMMIT to clear the aborted transaction. The CLI rolls it back automatically.
+
+Two transactions can commit changes to different blocks in the same chunk.
+For block statements, COMMIT compares presence and stored values with the original snapshot, including the exact bits of floating-point values.
+A block changed and then restored to that same state can still pass the check.
+GET CHUNK, SET CHUNK, GET AREA and AGGREGATE require the original chunk revision for the chunks they cover, even if the values were restored.
 
 ## 4. Reread and recompute
 

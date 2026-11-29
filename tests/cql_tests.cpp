@@ -168,6 +168,17 @@ void TestChunkModelScan() {
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");
     ExpectError("MIGRATE 'apply' APPLY $1", "one schema statement");
+    const auto check = Get<cql::CheckTable>("CHECK TABLE t");
+    assert(check.table == "t" && !check.area);
+    const auto chunk = Get<cql::CheckTable>("check table t chunk -1 2").area;
+    assert(chunk && chunk->dims == 2U && chunk->first.x == -1 && chunk->last.y == 2 && !chunk->around);
+    const auto range = Get<cql::CheckTable>("CHECK TABLE t AREA 0 0 1 TO 3 4 5").area;
+    assert(range && range->dims == 3U && range->last.x == 3 && range->last.z == 5);
+    const auto check_around = Get<cql::CheckTable>("CHECK TABLE t AREA AROUND 1 1 RADIUS 2").area;
+    assert(check_around && check_around->around && check_around->radius == 2 && check_around->first.y == 1);
+    ExpectError("CHECK TABLE t AREA 0 0 TO 1 1 1", "AREA endpoints have different dimensions");
+    ExpectError("CHECK TABLE t BLOCKS", "expected the end of the statement, got 'BLOCKS'");
+    ExpectError("CHECK t", "expected TABLE");
     ExpectError("COMPACT TOMBSTONES t BEFORE -1", "a revision must be between 0");
     ExpectError("MIGRATE 'compact' COMPACT TOMBSTONES t BEFORE 1", "one schema statement");
 }
@@ -205,6 +216,7 @@ void TestConditionalObjects() {
     }
     ExpectError("CREATE TABLE IF NOT UNKNOWN t (a u8) CHUNK 4 x 4", "expected EXISTS");
     ExpectError("DROP TABLE IF NOT EXISTS t", "expected EXISTS");
+    ExpectError("CREATE SLOT 's' ON t IF NOT EXISTS", "expected the end of the statement");
     const auto migration = Get<cql::Migrate>("MIGRATE 'init' CREATE TABLE IF NOT EXISTS t (a u8) CHUNK 4 x 4");
     assert(std::get<cql::CreateTable>(migration.statement).if_not_exists);
     ExpectError("CREATE TABLE IF EXISTS t (a u8) CHUNK 4 x 4", "expected NOT, got 'EXISTS'");
@@ -637,6 +649,20 @@ void TestWatch() {
     assert(std::get<cql::CreateSlot>(std::get<cql::Migrate>(migrate.statement).statement).owner == "bot");
     const auto filters = Get<cql::Watch>("WATCH t COLUMNS b,a NO BEFORE AREA 0 0 TO 1 1 SLOT 's' CHUNKS ACK TIMEOUT 9");
     assert(filters.columns->size() == 2U && filters.no_before && filters.chunks && filters.ack_timeout_ms == 9U);
+    const auto channels = Get<cql::Watch>("WATCH t CHANNEL 'orders.paid', 'audit' AREA 0 0 TO 1 1 COLUMNS a");
+    assert((channels.channels == std::vector<std::string>{"orders.paid", "audit"}));
+    assert(channels.areas.size() == 1U && channels.columns->size() == 1U);
+    assert(Get<cql::CreateSlot>("CREATE SLOT 's' ON t CHANNEL 'audit', 'orders' OWNER bot").channels.size() == 2U);
+    ExpectError("WATCH t CHANNEL audit", "expected a quoted channel name");
+    ExpectError("WATCH t CHANNEL 'audit',", "expected a quoted channel name");
+    ExpectError("WATCH t CHANNEL 'audit' CHANNEL 'orders'", "CHANNEL is given twice");
+    ExpectError("CREATE SLOT 's' ON t CHANNEL ''", "channel names must match");
+    ExpectError("CREATE SLOT 's' ON t CHANNEL 'Audit'", "channel names must match");
+    ExpectError("WATCH CATALOG CHANNEL 'audit'", "expected the end of the statement");
+    std::string channel_list = "WATCH t CHANNEL 'audit'";
+    for (std::size_t i = 1U; i < chunkdb::kMaxFeedChannels; ++i) channel_list += ", 'audit'";
+    assert(Get<cql::Watch>(channel_list).channels.size() == chunkdb::kMaxFeedChannels);
+    ExpectError(channel_list + ", 'audit'", "at most 64 channels");
     for (const auto suffix : {"AREA 0 0 TO 1 1 AREA 0 0 TO 1 1", "COLUMNS a COLUMNS b", "NO BEFORE NO BEFORE", "CHUNKS CHUNKS", "COLUMNS ()", "AREA 1 0 TO 0 1", "OWNER bot OWNER bot", "OWNER", "OWNER Bot", "OWNER 'bot'"}) {
         const auto statement = std::string("CREATE SLOT 's' ON t ") + suffix;
         bool rejected = false; try { (void)cql::Parse(statement); } catch (const cql::ParseError&) { rejected = true; }
@@ -666,6 +692,20 @@ void TestWatch() {
     ExpectError("WATCH world SLOT 's' ACK TIMEOUT 0", "must be positive");
     ExpectError("WATCH world SLOT 's' ACK TIMEOUT -1", "between 0");
     ExpectError("WATCH world SLOT 's' ACK TIMEOUT 10 ACK TIMEOUT 20", "given twice");
+    const auto partitioned = Get<cql::CreateSlot>("CREATE SLOT 's' ON t PARTITIONS 256 OWNER bot");
+    assert(partitioned.partitions == 256U && partitioned.owner == "bot" && !Get<cql::CreateSlot>("CREATE SLOT 's' ON t").partitions);
+    assert(Get<cql::CreateSlot>("create slot 's' on t chunks partitions 1").partitions == 1U);
+    ExpectError("CREATE SLOT 's' ON t PARTITIONS 0", "between 1 and 256");
+    ExpectError("CREATE SLOT 's' ON t PARTITIONS 257", "between 0 and 256");
+    ExpectError("CREATE SLOT 's' ON t PARTITIONS 2 PARTITIONS 2", "PARTITIONS is given twice");
+    const auto members = Get<cql::Watch>("WATCH world SLOT 's' PARTITION 3, 0,255 TAKEOVER");
+    assert(members.partitions == (std::vector<std::uint16_t>{3U, 0U, 255U}) && members.takeover);
+    assert(Get<cql::Watch>("WATCH world PARTITION 1 SLOT 's'").partitions.size() == 1U && Get<cql::Watch>("WATCH world SLOT 's'").partitions.empty());
+    ExpectError("WATCH world PARTITION 1", "PARTITION requires SLOT");
+    ExpectError("WATCH world SLOT 's' PARTITION 1, 1", "partition 1 is given twice");
+    ExpectError("WATCH world SLOT 's' PARTITION 256", "between 0 and 255");
+    ExpectError("WATCH world SLOT 's' PARTITION 1 PARTITION 2", "PARTITION is given twice");
+    ExpectError("WATCH world SLOT 's' PARTITION", "expected a partition");
     (void)Get<cql::Unwatch>("UNWATCH");
     ExpectError("WATCH world AREA 2 0 TO 1 0", "bounds are reversed");
     ExpectError("WATCH world AFTER abc 0", "32 hex digits");
@@ -756,6 +796,12 @@ void TestChecks() {
 void TestBackup() {
     assert(Get<cql::Backup>("BACKUP TO '/backups/snapshot'").path == "/backups/snapshot");
     assert(Get<cql::Backup>("backup to '/backups/it''s'").path == "/backups/it's");
+    const auto stream = Get<cql::Backup>("BACKUP STREAM");
+    assert(!stream.path && !stream.skip_damaged);
+    ExpectError("BACKUP STREAM SKIP DAMAGED", "expected the end of the statement");
+    assert(!Get<cql::Backup>("BACKUP TO 'b'").skip_damaged);
+    assert(Get<cql::Backup>("backup to 'b' skip damaged").skip_damaged);
+    ExpectError("BACKUP TO 'b' SKIP", "expected DAMAGED");
     ExpectError("BACKUP '/path'", "expected TO");
     ExpectError("BACKUP TO path", "expected a quoted backup path");
     ExpectError("BACKUP TO $1", "expected a quoted backup path");

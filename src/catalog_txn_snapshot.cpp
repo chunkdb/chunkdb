@@ -88,34 +88,43 @@ Table::AdmissionPause Table::PauseAdmission(std::stop_token cancelled) {
     return pause;
 }
 
+std::optional<Table::Lease> Table::TryAcquireForTransaction() {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || state_.load(std::memory_order_seq_cst) != State::kOpen ||
+        feed_cleanup_failed_.load(std::memory_order_acquire)) return std::nullopt;
+    active_leases_.fetch_add(1, std::memory_order_seq_cst);
+    return Lease(this, store_.get());
+}
+
 std::vector<CatalogTxnSnapshot> TableCatalog::CaptureTxnSnapshots(
-    std::chrono::milliseconds max_duration, std::stop_token cancelled) {
+    std::chrono::milliseconds max_duration, std::stop_token cancelled,
+    const std::function<bool(const std::string&)>& reserve_entry) {
     if (max_duration.count() <= 0) throw std::invalid_argument("transaction duration must be positive");
     constexpr auto duration_cap = std::chrono::hours(24 * 365);
     const auto deadline = std::chrono::steady_clock::now() +
         std::min(max_duration, std::chrono::duration_cast<std::chrono::milliseconds>(duration_cap));
-    // Keep directory membership and owners stable through both passes.
-    // Ordinary mutations need no feature metadata admission.
-    if (!feature_metadata_gate_.lock_until(deadline, cancelled)) SnapshotWaitEnded(cancelled);
-    std::unique_lock metadata(feature_metadata_gate_, std::adopt_lock);
-    migration_health_->Check();
-    if (std::chrono::steady_clock::now() >= deadline) SnapshotWaitEnded(cancelled);
     std::vector<std::shared_ptr<Table>> tables;
-    std::vector<std::string> fenced;
-    {
-        std::shared_lock lock(tables_mutex_);
-        tables.reserve(tables_.size());
-        for (const auto& [_, table] : tables_) tables.push_back(table);
-        fenced.reserve(fenced_.size());
-        for (const auto& [name, _] : fenced_) fenced.push_back(name);
-    }
+    std::vector<std::optional<Table::Lease>> leases;
+    std::vector<CatalogTxnSnapshot> snapshots;
+    // Protect directory membership, without taking feature admission from
+    // DDL that may wait for backup metadata or a table pin.
+    std::shared_lock directory(tables_mutex_);
+    migration_health_->Check();
+    const auto admit = [&](const std::string& name) {
+        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) SnapshotWaitEnded(cancelled);
+        return !reserve_entry || reserve_entry(name);
+    };
+    for (const auto& [name, table] : tables_)
+        if (admit(name)) tables.push_back(table);
+    for (const auto& [name, fence] : fenced_)
+        if (!tables_.contains(name) && admit(name)) snapshots.push_back({.name = name,
+            .unavailable = std::make_exception_ptr(TableFencedError(FencedMessage(name, fence.reason)))});
+    const auto first_serving = snapshots.size();
     std::sort(tables.begin(), tables.end(), [](const auto& first, const auto& second) {
         return first->store_id() < second->store_id();
     });
-    std::vector<std::optional<Table::Lease>> leases;
     leases.reserve(tables.size());
-    std::vector<CatalogTxnSnapshot> snapshots;
-    snapshots.reserve(tables.size() + fenced.size());
+    snapshots.reserve(first_serving + tables.size());
     const auto busy = [](const std::string& name) {
         return std::make_exception_ptr(TransactionConflictError(TxnConflictReason::kSnapshotBusy,
             "table '" + name + "' could not join the completed snapshot cut"));
@@ -123,7 +132,7 @@ std::vector<CatalogTxnSnapshot> TableCatalog::CaptureTxnSnapshots(
     for (const auto& table : tables) {
         if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) SnapshotWaitEnded(cancelled);
         auto& entry = snapshots.emplace_back(CatalogTxnSnapshot{.name = table->name(), .table = table});
-        auto& lease = leases.emplace_back(table->TryAcquire());
+        auto& lease = leases.emplace_back(table->TryAcquireForTransaction());
         if (table->feed_cleanup_failed_.load(std::memory_order_acquire) ||
             table->state_.load(std::memory_order_seq_cst) == Table::State::kFailed) {
             entry.unavailable = std::make_exception_ptr(FeedRecoveryRequiredError());
@@ -144,19 +153,14 @@ std::vector<CatalogTxnSnapshot> TableCatalog::CaptureTxnSnapshots(
     // completed its sampled revision. Its monotonic clock had not advanced
     // since registration. Keep only entries that certify that same instant.
     for (std::size_t i = 0U; i < tables.size(); ++i) {
-        auto& entry = snapshots[i];
+        auto& entry = snapshots[first_serving + i];
         if (!entry.snapshot) continue;
         const auto next = leases[i]->store().version_clock_.load(std::memory_order_seq_cst);
         if (next - 1U == entry.snapshot->version()) continue;
         entry.snapshot.reset();
         entry.unavailable = busy(entry.name);
     }
-    for (const auto& name : fenced) {
-        try { (void)Require(name); }
-        catch (const TableFencedError&) {
-            snapshots.push_back({.name = name, .unavailable = std::current_exception()});
-        }
-    }
+    migration_health_->Check();
     if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) SnapshotWaitEnded(cancelled);
     return snapshots;
 }
@@ -168,10 +172,11 @@ std::optional<Table::Lease> Table::AcquireUntil(
         migration_health_->Check();
         active_leases_.fetch_add(1, std::memory_order_seq_cst);
         const auto state = state_.load(std::memory_order_seq_cst);
-        if (state == State::kOpen) return Lease(this, store_.get());
+        const bool feed_failed = feed_cleanup_failed_.load(std::memory_order_acquire);
+        if (state == State::kOpen && !feed_failed) return Lease(this, store_.get());
         ReleaseLease();
         if (state == State::kGone) return std::nullopt;
-        if (state == State::kFailed || feed_cleanup_failed_.load(std::memory_order_acquire))
+        if (state == State::kFailed || feed_failed)
             throw FeedRecoveryRequiredError();
         if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
             hook->Run(MigrationTestHook::Point::kBeforeTxnLeaseWait, name_);
@@ -210,21 +215,42 @@ std::vector<CatalogTxnLease> TableCatalog::AcquireTxnTables(
     for (std::size_t i = 1U; i < ordered.size(); ++i)
         if (ordered[i - 1U].table->store_id() == ordered[i].table->store_id())
             throw std::invalid_argument("transaction table cohort contains a duplicate epoch");
-    if (!feature_metadata_gate_.lock_until(deadline, cancelled)) LeaseWaitEnded(cancelled);
-    std::unique_lock metadata(feature_metadata_gate_, std::adopt_lock);
-    migration_health_->Check();
-    for (const auto& participant : ordered)
-        if (Find(participant.table->name()) != participant.table) TxnTableChanged(*participant.table);
-    // Declared after metadata so every partial cohort releases its leases
-    // before another metadata owner can obtain admission.
     std::vector<CatalogTxnLease> leases;
     leases.reserve(ordered.size());
-    for (const auto& participant : ordered) {
-        auto lease = RequireTxnSnapshotOwner(participant, participant.table->AcquireUntil(deadline, cancelled));
-        leases.push_back({participant.table, std::move(lease)});
+    const CatalogTxnParticipant* waited_for = nullptr;
+    std::optional<Table::Lease> ready_lease;
+    for (;;) {
+        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) LeaseWaitEnded(cancelled);
+        migration_health_->Check();
+        const CatalogTxnParticipant* blocked = nullptr;
+        {
+            std::shared_lock directory(tables_mutex_);
+            for (const auto& participant : ordered) {
+                const auto found = tables_.find(participant.table->name());
+                if (found == tables_.end() || found->second != participant.table) TxnTableChanged(*participant.table);
+                auto lease = &participant == waited_for ? std::exchange(ready_lease, std::nullopt)
+                                                        : participant.table->TryAcquireForTransaction();
+                if (!lease) {
+                    blocked = &participant;
+                    break;
+                }
+                leases.push_back({participant.table, std::move(*lease)});
+            }
+        }
+        if (!blocked) break;
+        // A DDL operation or backup can drain tables in a different order.
+        // Wait for the blocked table without holding any other lease.
+        leases.clear();
+        ready_lease.reset();
+        ready_lease.emplace(RequireTxnSnapshotOwner(*blocked, blocked->table->AcquireUntil(deadline, cancelled)));
+        waited_for = blocked;
     }
+    for (std::size_t i = 0; i < ordered.size(); ++i)
+        if (ordered[i].snapshot && !leases[i].lease.store().OwnsTxnSnapshot(*ordered[i].snapshot))
+            TxnTableChanged(*ordered[i].table);
     if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
         hook->Run(MigrationTestHook::Point::kBeforeTxnCohortPublication, {});
+    migration_health_->Check();
     if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) LeaseWaitEnded(cancelled);
     return leases;
 }

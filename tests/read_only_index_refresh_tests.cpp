@@ -69,6 +69,7 @@ void Equal(ChunkStore& reader, ChunkStore& writer, std::uint64_t after = 0U) {
             if (a.data) assert(a.data->payload == b.data->payload && a.data->presence_bitmap == b.data->presence_bitmap);
         }
     }
+    assert(reader.CoordinateStats().present_blocks == writer.CoordinateStats().present_blocks);
 }
 void ChangedArtifactsOnly(std::uint8_t dims) {
     test::ScopedTempDir directory("chunkdb-read-only-index-delta");
@@ -111,6 +112,35 @@ void ChangedArtifactsOnly(std::uint8_t dims) {
             .presence_bitmap = area[0].presence_bitmap}) == 37U);
     }
 }
+
+void CountCheckpointsKeepRetainedInventory() {
+    test::ScopedTempDir directory("chunkdb-count-checkpoint-retained-inventory");
+    const auto config = Config(directory.path());
+    ChunkStore writer(config);
+    Write(writer, {0, 0}, 1U);
+    Empty(writer, {0, 0});
+    writer.CheckpointForTests(0, 0);
+    const auto retained_revision = writer.GetChunkVersion(0, 0);
+    const auto inventory = writer.data_dir() / kChunkIndexFileName;
+    const auto before = LoadFile(inventory);
+
+    auto readonly = config;
+    readonly.access_mode = AccessMode::kReadOnly;
+    ChunkStore reader(readonly);
+    assert(reader.GetChunkVersion(0, 0) == retained_revision);
+    for (const std::int64_t x : {64, 128, 192}) {
+        const ChunkCoord coord{x, 0};
+        Write(writer, coord, 2U);
+        writer.CheckpointForTests(x, 0);
+        const auto count_path = ChunkCountPath(writer.data_dir(), writer.geometry(), coord);
+        assert(ReadChunkCountRecord(count_path, writer.geometry(), writer.store_id(), coord).present_blocks == 1U);
+        assert(!std::filesystem::exists(count_path.parent_path() / kChunkIndexFileName));
+        assert(LoadFile(inventory) == before);
+        assert(reader.GetChunkVersion(0, 0) == retained_revision);
+    }
+    assert(reader.CoordinateStats().present_blocks == 3U);
+}
+
 void RacedRefreshPublishesNothing() {
     test::ScopedTempDir directory("chunkdb-read-only-index-race");
     const auto config = Config(directory.path());
@@ -210,8 +240,9 @@ int main(int argc, char** argv) {
     }
     ChangedArtifactsOnly(2U);
     ChangedArtifactsOnly(3U);
+    CountCheckpointsKeepRetainedInventory();
     RacedRefreshPublishesNothing();
     RestartAndLostHistoryRebuild();
     WriterCrashDuringPublication(argv[0]);
-    std::cout << "read-only index refresh: 5 cases passed\n";
+    std::cout << "read-only index refresh: 6 cases passed\n";
 }

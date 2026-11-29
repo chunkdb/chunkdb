@@ -526,8 +526,8 @@ struct CrossTableCommits {
     explicit CrossTableCommits(std::chrono::milliseconds duration)
         : engine(EngineConfig{.require_auth = false, .txn_max_duration = duration}, catalog) {
         assert(Run(first, "HELLO 3").starts_with("%") && Run(second, "HELLO 3").starts_with("%"));
-        assert(Run(first, "CREATE TABLE a (n u8) CHUNK 2 x 2") == "+OK\r\n");
-        assert(Run(first, "CREATE TABLE b (n u8) CHUNK 2 x 2") == "+OK\r\n");
+        assert(Run(first, "CREATE TABLE a (n u8) CHUNK 2 x 2 LARGE 2 x 2") == "+OK\r\n");
+        assert(Run(first, "CREATE TABLE b (n u8) CHUNK 2 x 2 LARGE 2 x 2") == "+OK\r\n");
         earlier = catalog->Require("a");
         later = catalog->Require("b");
         if (later->store_id() < earlier->store_id()) std::swap(earlier, later);
@@ -576,6 +576,33 @@ void CrossTableCommitDeadlineReleasesEarlierLock() {
     assert(std::unique_lock(writer->mutex, std::try_to_lock).owns_lock());
     blocked.unlock();
     assert(f.first.transaction == nullptr && f.Run(f.first, "GET BLOCK 0 0 FROM " + f.earlier->name()) == "_\r\n");
+}
+
+void CrossTableCommitDeadlineReleasesLeasesDuringColdLoad() {
+    CrossTableCommits f(5s);
+    f.Stage(f.first, *f.later, *f.earlier);
+    auto held = f.later->Acquire();
+    auto& dependency = held->store();
+    const ChunkCoord cold{1, 0};
+    assert(dependency.geometry().ChunkToLarge(cold) == dependency.geometry().ChunkToLarge({0, 0}));
+    assert(!dependency.IsChunkLoadedForTests(cold.x, cold.y));
+    constexpr auto point = CachePausePoint::kColdChunkBeforeLoad;
+    dependency.ArmCachePauseForTests(point, cold);
+    auto load = std::async(std::launch::async, [&] { return dependency.ReadChunkState(cold); });
+    assert(dependency.WaitForCachePauseForTests(point));
+    auto commit = std::async(std::launch::async, [&] { return f.Run(f.first, "COMMIT"); });
+    const bool expired = commit.wait_for(10s) == std::future_status::ready;
+    if (expired) {
+        const auto reply = commit.get();
+        assert(reply.starts_with("-ERR CONFLICT reason=duration") && reply.find("cache admission") != std::string::npos);
+        assert(f.first.transaction == nullptr);
+        assert(f.Run(f.second, "GET BLOCK 0 0 FROM " + f.earlier->name()) == "_\r\n");
+    }
+    auto ddl = std::async(std::launch::async, [&] { return f.Run(f.second, "DROP TABLE " + f.earlier->name()); });
+    const bool dropped = ddl.wait_for(5s) == std::future_status::ready;
+    dependency.ResumeCachePauseForTests(point);
+    (void)load.get();
+    assert(expired && dropped && ddl.get() == "+OK\r\n");
 }
 // Ordinary writes past the deferred-checkpoint hard bound wait for the mark:
 // a statement's stop ends its wait without the write, and the checkpoint's
@@ -793,6 +820,7 @@ int main(int argc, char** argv) {
     CheckpointFilesWaitHonorsTxnDuration();
     CrossTableCommitHoldsReadLockThroughDecision();
     CrossTableCommitDeadlineReleasesEarlierLock();
+    CrossTableCommitDeadlineReleasesLeasesDuringColdLoad();
     CheckpointBacklogWaitStopsOrResumes();
     LoadedChunkBytesCountsRetainedBuffers();
     ChunkModelStatementsStop();

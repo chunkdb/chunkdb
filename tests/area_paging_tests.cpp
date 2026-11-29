@@ -203,8 +203,8 @@ void TransactionRefusalsAreAtomic() {
     Fixture f(limits); f.Create();
     assert(f.Run("BEGIN") == "+OK\r\n");
     assert(f.Run("SET BLOCK 0 0 IN t v=5") == "_\r\n");
-    const auto bytes = f.session.transaction->bytes;
     const auto private_form = f.Run("GET CHUNK 0 0 FROM t");
+    const auto bytes = f.session.transaction->bytes;
     Error(f.Run("SET BLOCK 1 0 IN t v=6"), "INVALID_ARGUMENT");
     assert(f.session.transaction->bytes == bytes && f.session.transaction->tables.at("t").writes.size() == 1U);
     assert(f.Run("GET CHUNK 0 0 FROM t") == private_form);
@@ -254,7 +254,7 @@ void SetChunkMeetsConfiguredWrittenLimitBeforeDecoding() {
     const auto over = set();
     Error(over, "INVALID_ARGUMENT");
     assert(over.find("a transaction writes at most 1 chunks") != std::string::npos);
-    assert(f.session.transaction->bytes == bytes && f.session.transaction->tables.at("t").writes.size() == 1U);
+    assert(f.session.transaction->bytes == bytes && f.session.transaction->tables.at("t").writes.empty());
     assert(f.Run("COMMIT").starts_with(":"));
     assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:5\r\n");
     assert(f.Run("GET BLOCK 2 0 FROM t") == "*1\r\n:6\r\n");
