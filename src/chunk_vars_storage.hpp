@@ -29,6 +29,10 @@ struct ChunkVarsStorageAccess {
     [[nodiscard]] static std::array<ChunkStoragePolicy*, 2U> Policies(const ChunkVars& vars) noexcept {
         return {vars.data_.get_allocator().policy(), vars.offsets_.get_allocator().policy()};
     }
+    // Explicit transaction copies share the source policy while staging.
+    [[nodiscard]] static ChunkStoragePolicyPtr Policy(const ChunkVars& vars) noexcept {
+        return vars.data_.get_allocator().TakePolicy();
+    }
     // Merge sparse planned variables directly into charged physical storage.
     template <class Changes>
     [[nodiscard]] static ChunkVars Merge(const ChunkVars& base, const Changes& changes,

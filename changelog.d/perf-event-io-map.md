@@ -1,0 +1,2 @@
+- Coalesce small replies when complete PING requests are already buffered on servers with authentication disabled (#138)
+- Add a burst mode to the server benchmark to measure request pipelines sent together (#138)

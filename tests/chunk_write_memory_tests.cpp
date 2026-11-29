@@ -260,7 +260,7 @@ void TestTxnLimitRefusesBeforeDecoding() {
     const HeapWindow window;
     ExpectReplyStarts(
         f.Run(f.a, "SET CHUNK 0 0 IN big $1", parameters),
-        "-ERR INVALID_ARGUMENT reason=invalid_argument the transaction's changes would take");
+        "-ERR INVALID_ARGUMENT reason=invalid_argument the transaction would take");
     ExpectGrowthBelow("SET CHUNK past --txn-max-bytes", window.PeakGrowth(), f.StateBytes() / 4U);
     ExpectReplyStarts(f.Run(f.a, "ROLLBACK"), "+OK");
 }

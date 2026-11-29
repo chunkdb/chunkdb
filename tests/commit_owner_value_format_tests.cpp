@@ -111,10 +111,11 @@ void CoverageAndOwnedProofs() {
         invalid = value; ++invalid.producer->coverage.coord.x; Reject([&] { (void)SerializeCommitOwnerCoverage(invalid); });
         value.producer.reset(); value.image.reset(); value.state = CommitOwnerCoverageState::kRetainedEmpty; value.retained = Retained(key);
         raw = SerializeCommitOwnerCoverage(value); assert(raw.size() == 532U && parse(raw) == value);
-        const auto saved = raw;
-        // The copy has no borrowed pointer to a later-replaced inventory/log.
-        auto replacement = Retained(key, 100U); replacement.inventory_header.fill(0U);
-        assert(parse(saved) == value);
+        // Parsing keeps the proof after its input buffer is overwritten.
+        auto overwritten = raw;
+        const auto parsed = parse(overwritten);
+        std::fill(overwritten.begin(), overwritten.end(), 0U);
+        assert(parsed == value);
         invalid = value; ++invalid.identity.revision; Reject([&] { (void)SerializeCommitOwnerCoverage(invalid); });
         invalid = value; ++invalid.retained->record_offset; Reject([&] { (void)SerializeCommitOwnerCoverage(invalid); });
         invalid = value; invalid.retained->record[4U] = 1U;

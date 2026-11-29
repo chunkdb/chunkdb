@@ -137,21 +137,31 @@ void BatchUsesOneFrame(DurabilityMode mode) {
 void UnconditionalBatchKeepsRelaxedCheckpoints() {
     Fixture fixture(DurabilityMode::kRelaxed, 2U);
     const auto table = fixture.catalog->Require("t");
-    const auto image = ChunkDataPath(fixture.directory.path() / "tables" / "t", table->geometry(), {2, 0});
-    // An update threshold of two triggers the checkpoint on the third write.
+    std::filesystem::path wal;
     assert(fixture.Run("SET BLOCK 4 0 IN t n=1").starts_with(":"));
-    assert(fixture.Run("SET BLOCK 4 0 IN t n=2").starts_with(":"));
-    assert(!std::filesystem::exists(image));
+    {
+        // The checkpoint that first publishes the present-block count
+        // syncs its image. Establish that count before observing a checkpoint.
+        const auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.CheckpointForTests(2, 0);
+        wal = ChunkWalPath(store.data_dir(), store.geometry(), {2, 0});
+    }
+    assert(!std::filesystem::exists(wal));
     assert(fixture.Run("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=3), (SET 1 0 n=4)").starts_with(":"));
+    // An update threshold of two triggers the checkpoint on the third write.
+    assert(fixture.Run("SET BLOCK 4 0 IN t n=2").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 4 0 IN t n=3").starts_with(":"));
+    assert(std::filesystem::exists(wal));
     bool synced = false;
     {
         struct Reset { ~Reset() { SetDirectorySyncObserverForTests({}); } } reset;
         SetDirectorySyncObserverForTests([&](const auto& path) {
-            if (path == image.parent_path()) synced = true;
+            if (path == wal.parent_path()) synced = true;
         });
-        assert(fixture.Run("SET BLOCK 4 0 IN t n=3").starts_with(":"));
+        assert(fixture.Run("SET BLOCK 4 0 IN t n=4").starts_with(":"));
     }
-    assert(std::filesystem::exists(image) && !synced);
+    assert(!std::filesystem::exists(wal) && !synced);
 }
 }
 
