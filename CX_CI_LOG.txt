@@ -1,8 +1,0 @@
-Compile gate (GCC 15, -Werror, Release, all targets, Linux) failed on your last turn before it was pushed. Compiler output:
-
-BUILD FAILED (GCC 15, -Werror)
-collect2: error: ld returned 1 exit status
-slot_watch.cpp:(.text+0x132f): undefined reference to `chunkdb::FeedIo::WakeSlotWork(chunkdb::SlotWatch const&, chunkdb::SlotWatch::WorkSignal)'
-slot_watch.cpp:(.text+0x14bf): undefined reference to `chunkdb::server_detail::WakeChannel::Wake()'
-Call sites named by the diagnostics:
-build 281s
