@@ -2260,6 +2260,15 @@ std::string CommandEngine::ExecuteStatement(
                     if (!watch.catalog && watch.table.empty()) return ReplaceWatchAreas(session, watch.areas);
                     // The open watch, its rights check and its count stay as they are.
                     if (session.Watching()) return Protocol::Error("INVALID_ARGUMENT", "a watch is already open");
+                    const auto start_reply = [](const FeedPosition& position) {
+                        std::string reply;
+                        Protocol::AppendMapHeader(reply, 2U);
+                        Protocol::AppendBulk(reply, "epoch");
+                        Protocol::AppendBulk(reply, StoreIdHex(position.epoch));
+                        Protocol::AppendBulk(reply, "revision");
+                        Protocol::AppendInteger(reply, position.revision);
+                        return reply;
+                    };
                     if (watch.catalog) {
                         RequireMonitor(session);
                         // Another process could change the catalog without a push.
@@ -2276,15 +2285,11 @@ std::string CommandEngine::ExecuteStatement(
                                 session.user_incarnation, std::string{}, session.user_generation);
                             session.watch_right->RequireCatalog(users);
                         }
-                        session.catalog_watch = catalog_feed_->Subscribe(users, session.watch_options.notify, watch.after);
+                        auto state = catalog_feed_->Subscribe(users, session.watch_options.notify, watch.after);
+                        auto reply = start_reply({state->epoch(), state->revision()});
+                        session.catalog_watch = std::move(state);
                         // Catalog watches share one output budget, apart from every table's watches.
                         session.table.reset();
-                        std::string reply;
-                        Protocol::AppendMapHeader(reply, 2U);
-                        Protocol::AppendBulk(reply, "epoch");
-                        Protocol::AppendBulk(reply, StoreIdHex(session.catalog_watch->epoch()));
-                        Protocol::AppendBulk(reply, "revision");
-                        Protocol::AppendInteger(reply, session.catalog_watch->revision());
                         return reply;
                     }
                     if (watch.replication) {
@@ -2330,6 +2335,10 @@ std::string CommandEngine::ExecuteStatement(
                             return Protocol::Error("BUSY", "maximum slot catch-up workers reached", {{"reason", "slot_worker_limit"}, {"table", watch.table}});
                         auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
                             config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint);
+                        // A reply encoding failure must release the claim without publishing the watch.
+                        if (auto* hook = hook_.load(std::memory_order_acquire))
+                            hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchReply, watch.table);
+                        auto reply = start_reply(state->position());
                         // The catch-up worker can only release the claim after publication.
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotOwnerBind, watch.table);
@@ -2337,15 +2346,13 @@ std::string CommandEngine::ExecuteStatement(
                             session.watch_right->RequireEveryTableAdmin();
                         if (reservation) reservation->Publish(state);
                         session.slot_watch = std::move(state);
-                    } else session.watch = table->SubscribeFeed(options);
+                        session.table = std::move(table);
+                        return reply;
+                    }
+                    auto state = table->SubscribeFeed(options);
+                    auto reply = start_reply(state->position());
+                    session.watch = std::move(state);
                     session.table = std::move(table);
-                    const auto position = session.slot_watch ? session.slot_watch->position() : session.watch->position();
-                    std::string reply;
-                    Protocol::AppendMapHeader(reply, 2U);
-                    Protocol::AppendBulk(reply, "epoch");
-                    Protocol::AppendBulk(reply, StoreIdHex(position.epoch));
-                    Protocol::AppendBulk(reply, "revision");
-                    Protocol::AppendInteger(reply, position.revision);
                     return reply;
                 },
                 [&](const cql::Unwatch&) { return Protocol::Error("INVALID_ARGUMENT", "no watch is open"); },

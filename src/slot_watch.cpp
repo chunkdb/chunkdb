@@ -176,9 +176,11 @@ void SlotWatch::Cancel() noexcept {
         hook->Run(FeedDeliveryTestHook::Point::kAfterSlotCancel, 0U);
     if (options_.notify) options_.notify();
 }
+void SlotWatch::MarkTakeoverReady() noexcept {
+    takeover_ready_.store(true, std::memory_order_release);
+}
 bool SlotWatch::Activate() {
     std::lock_guard lock(mutex_);
-    io_ready_.store(true, std::memory_order_release);
     return !std::exchange(active_, true);
 }
 void SlotWatch::RequestTakeoverAndWait() {
@@ -198,8 +200,8 @@ bool SlotWatch::ReleaseConnectionForReturn() {
         // takeover. A pending handoff must close this socket, never return it.
         std::lock_guard lock(generation->owner_mutex);
         if (generation->takeover_pending.load(std::memory_order_acquire)) return false;
-        io_ready_.store(false, std::memory_order_release);
-    } else io_ready_.store(false, std::memory_order_release);
+        takeover_ready_.store(false, std::memory_order_release);
+    } else takeover_ready_.store(false, std::memory_order_release);
     return true;
 }
 bool SlotWatch::TakingOver() const { std::lock_guard lock(mutex_); return takeover_; }

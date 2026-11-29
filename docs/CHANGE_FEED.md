@@ -129,4 +129,5 @@ An ordinary CHUNKS resume requires resync if a commit that matches its channel f
 The server persists its last accepted ACK and closes it before attaching the replacement.
 Only the slot's owner replacing its own watch, or a user with ADMIN on `*`, can take over.
 Unacknowledged events remain replayable; queued or delivered events never become automatic ACKs.
+An authorized takeover can target a watch as soon as its WATCH success reply arrives.
 The old connection receives best-effort `KILLED reason=slot_takeover`, while competing handoffs receive `SLOT_BUSY reason=takeover_pending`.
