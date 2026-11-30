@@ -1336,10 +1336,10 @@ class ChunkStore {
     void ArmBarrierBeforeDrainPauseForTests();
     [[nodiscard]] bool WaitForBarrierBeforeDrainForTests();
     void ResumeBarrierBeforeDrainForTests();
-    // Pauses the next rollback boundary once it has taken its chunk's
-    // artifacts out of the unsynced set, before it syncs them. With
-    // after_failure, pause after a sync fails while still holding the lock.
-    void ArmWalBoundarySyncPauseForTests(bool after_failure = false);
+    // Pauses the given number of new rollback boundaries just before they
+    // take the shared lock to sync. With after_failure, pause after a sync
+    // fails while still holding the lock.
+    void ArmWalBoundarySyncPauseForTests(bool after_failure = false, std::size_t arrivals = 1U);
     [[nodiscard]] bool WaitForWalBoundarySyncPauseForTests();
     [[nodiscard]] bool WaitForWalBoundarySyncWaiterForTests();
     void ResumeWalBoundarySyncForTests();
@@ -1854,6 +1854,7 @@ class ChunkStore {
     bool barrier_before_drain_reached_ = false;
     bool barrier_before_drain_resumed_ = false;
     std::atomic<bool> wal_boundary_sync_pause_armed_{false};
+    std::size_t wal_boundary_sync_pause_remaining_ = 0;
     bool wal_boundary_sync_pause_on_failure_ = false;
     bool wal_boundary_sync_pause_reached_ = false;
     bool wal_boundary_sync_pause_resumed_ = false;

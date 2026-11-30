@@ -1,0 +1,1 @@
+- Use in-place Windows shared read-write locks under MinGW to avoid a first-acquisition race and allow unused locks to close without allocating. (#130)

@@ -457,8 +457,10 @@ void ChunkStore::ResumeBarrierBeforeDrainForTests() {
     durability_hook_cv_.notify_all();
 }
 
-void ChunkStore::ArmWalBoundarySyncPauseForTests(bool after_failure) {
+void ChunkStore::ArmWalBoundarySyncPauseForTests(bool after_failure, std::size_t arrivals) {
+    if (arrivals == 0U) throw std::invalid_argument("WAL boundary pause requires at least one arrival");
     std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_sync_pause_remaining_ = arrivals;
     wal_boundary_sync_pause_on_failure_ = after_failure;
     wal_boundary_sync_pause_reached_ = false;
     wal_boundary_sync_pause_resumed_ = false;
@@ -482,6 +484,7 @@ bool ChunkStore::WaitForWalBoundarySyncPauseForTests() {
 
 void ChunkStore::ResumeWalBoundarySyncForTests() {
     std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_sync_pause_armed_.store(false, std::memory_order_release);
     wal_boundary_sync_pause_resumed_ = true;
     durability_hook_cv_.notify_all();
 }
@@ -492,11 +495,14 @@ void ChunkStore::PauseWalBoundarySyncForTests(bool failed) {
     }
     std::unique_lock lock(durability_hook_mutex_);
     if (failed != wal_boundary_sync_pause_on_failure_ ||
-        !wal_boundary_sync_pause_armed_.exchange(false, std::memory_order_acq_rel)) {
+        !wal_boundary_sync_pause_armed_.load(std::memory_order_relaxed)) {
         return;
     }
-    wal_boundary_sync_pause_reached_ = true;
-    durability_hook_cv_.notify_all();
+    if (--wal_boundary_sync_pause_remaining_ == 0U) {
+        wal_boundary_sync_pause_armed_.store(false, std::memory_order_release);
+        wal_boundary_sync_pause_reached_ = true;
+        durability_hook_cv_.notify_all();
+    }
     durability_hook_cv_.wait(lock, [this] { return wal_boundary_sync_pause_resumed_; });
 }
 
