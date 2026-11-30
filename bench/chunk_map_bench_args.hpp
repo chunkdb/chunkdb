@@ -1,6 +1,7 @@
 // Options and data directories of chunkdb_chunk_map_bench.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "bench_args.hpp"
 
@@ -25,18 +27,20 @@ struct Args {
     bool lookup_breakdown = false;
     bool lookup_query_hash = false;
     std::optional<std::uint64_t> replica_hash_seed{};
+    std::vector<std::uint64_t> lookup_seeds{};
 };
 
 inline constexpr char kUsage[] =
     "Usage: chunkdb_chunk_map_bench [options]\n"
     "  --chunks N       loaded chunks the many side spreads over, at least 2 (default 16384)\n"
     "  --ops N          operations per timed window, a multiple of 1024 (default 204800)\n"
-    "  --runs N         runs, each on a fresh store (default 15)\n"
+    "  --runs N         runs per seed in lookup-only mode, or fresh stores otherwise (default 15)\n"
     "  --data-dir PATH  parent of a new benchmark workspace (default: temp dir)\n"
     "  --keep-data      keep the benchmark workspace\n"
     "  --lookup-breakdown     time the one-chunk map hits and coordinate hashers\n"
     "  --lookup-query-hash    time query hashes and bucket probes with --lookup-breakdown\n"
-    "  --replica-hash-seed N  replay a replica map seed with --lookup-breakdown\n";
+    "  --replica-hash-seed N  replay a replica map seed with --lookup-breakdown\n"
+    "  --lookup-seed N       run only replica lookups on this seed (repeat for a fixed list)\n";
 
 inline Args ParseArgs(int argc, const char* const* argv) {
     Args args;
@@ -75,11 +79,20 @@ inline Args ParseArgs(int argc, const char* const* argv) {
         } else if (arg == "--replica-hash-seed") {
             args.replica_hash_seed = bench::ParseSize<std::uint64_t>(
                 require_value("--replica-hash-seed"), "--replica-hash-seed", 0U);
+        } else if (arg == "--lookup-seed") {
+            const auto seed = bench::ParseSize<std::uint64_t>(require_value("--lookup-seed"), "--lookup-seed", 0U);
+            if (std::find(args.lookup_seeds.begin(), args.lookup_seeds.end(), seed) != args.lookup_seeds.end()) {
+                throw std::invalid_argument("--lookup-seed values must be distinct");
+            }
+            args.lookup_seeds.push_back(seed);
         } else if (arg == "--help" || arg == "-h") {
             args.help = true;
         } else {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
+    }
+    if (!args.lookup_seeds.empty() && (args.lookup_breakdown || args.lookup_query_hash || args.replica_hash_seed)) {
+        throw std::invalid_argument("--lookup-seed runs lookup windows separately from --lookup-breakdown");
     }
     if (args.replica_hash_seed && !args.lookup_breakdown) {
         throw std::invalid_argument("--replica-hash-seed requires --lookup-breakdown");

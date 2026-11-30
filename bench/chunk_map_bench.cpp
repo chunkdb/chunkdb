@@ -57,6 +57,7 @@
 #endif
 
 #include "bench_data_dir.hpp"
+#include "bench_statistics.hpp"
 #include "chunk_map_bench_args.hpp"
 #include "chunk_map_bench_query.hpp"
 #include "chunkdb/bench_build.hpp"
@@ -74,6 +75,7 @@ using chunkdb::chunk_map_bench::QueryTimingSamples;
 using chunkdb::bench::OwnedDataDir;
 
 constexpr std::uint64_t kSeed = 135;
+constexpr float kReferenceRegistryLoadFactor = 1.0F;
 // Chunks per world row: 16 large chunks of 8x8 chunks.
 constexpr std::int64_t kGridWidthChunks = 128;
 constexpr std::int64_t kChunkSide = 16;
@@ -95,15 +97,17 @@ constexpr std::uint32_t kBlockBits = 15;
 constexpr std::string_view kBits[2] = {"010101010101010", "101010101010101"};
 static_assert(kBits[0].size() == kBlockBits && kBits[1].size() == kBlockBits);
 
+constexpr chunkdb::GeometryConfig kBenchGeometry{
+    .large_chunk_width_chunks = 8,
+    .large_chunk_height_chunks = 8,
+    .chunk_width_blocks = static_cast<std::uint32_t>(kChunkSide),
+    .chunk_height_blocks = static_cast<std::uint32_t>(kChunkSide),
+    .block_bits = kBlockBits,
+};
+
 chunkdb::StoreConfig BuildStoreConfig(const std::filesystem::path& data_dir, std::size_t chunks) {
     return chunkdb::StoreConfig{
-        .geometry = {
-            .large_chunk_width_chunks = 8,
-            .large_chunk_height_chunks = 8,
-            .chunk_width_blocks = static_cast<std::uint32_t>(kChunkSide),
-            .chunk_height_blocks = static_cast<std::uint32_t>(kChunkSide),
-            .block_bits = kBlockBits,
-        },
+        .geometry = kBenchGeometry,
         .data_dir = data_dir,
         .durability_mode = chunkdb::DurabilityMode::kRelaxed,
         .checkpoint_update_interval = kNoThreshold,
@@ -318,8 +322,11 @@ class ReplicaMaps {
     using LargeChunk = ReplicaLargeChunk<RegularHash, KeyEqual>;
 
   public:
-    ReplicaMaps(const RegularHash& regular_hash, const LargeHash& large_hash)
-        : regular_hash_(regular_hash), large_chunks_(0U, large_hash) {}
+    ReplicaMaps(const RegularHash& regular_hash, const LargeHash& large_hash,
+        float registry_load_factor = kReferenceRegistryLoadFactor)
+        : regular_hash_(regular_hash), large_chunks_(0U, large_hash) {
+        large_chunks_.max_load_factor(registry_load_factor);
+    }
 
     void Insert(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord, std::uint64_t marker) {
         auto& large = large_chunks_[geometry.ChunkToLarge(coord)];
@@ -391,6 +398,8 @@ struct PreviousCoordHash {
         return static_cast<std::size_t>(mixed);
     }
 };
+
+using PreviousReplicaMaps = ReplicaMaps<PreviousCoordHash, PreviousCoordHash>;
 
 template <typename>
 using QueryEqual = std::equal_to<>;
@@ -534,15 +543,15 @@ void WriteWindow(World& world, const Sequence& sequence, bool timed, WindowTimin
     }
 }
 
-void LookupWindow(World& world, const Sequence& sequence, bool timed, WindowTiming* timing) {
-    const chunkdb::Geometry& geometry = world.store->geometry();
+template <typename Maps>
+void LookupWindow(Maps& replica, const chunkdb::Geometry& geometry, const Sequence& sequence, WindowTiming* timing) {
     std::uint64_t expected = 0;
     for (const auto chunk : sequence.chunk) {
         expected += chunk;
     }
     std::uint64_t markers = 0;
-    auto op = [&](std::size_t i) { markers += world.replica.Find(geometry, sequence.chunk_coord[i]); };
-    if (timed) {
+    auto op = [&](std::size_t i) { markers += replica.Find(geometry, sequence.chunk_coord[i]); };
+    if (timing != nullptr) {
         *timing = TimeWindow(sequence.chunk.size(), op);
     } else {
         for (std::size_t i = 0; i < sequence.chunk.size(); ++i) {
@@ -551,6 +560,16 @@ void LookupWindow(World& world, const Sequence& sequence, bool timed, WindowTimi
     }
     if (markers != expected) {
         throw std::runtime_error("replica lookups found other chunks than the ones asked for");
+    }
+}
+
+template <typename Maps>
+void TimeLookupWindows(Maps& replica, const chunkdb::Geometry& geometry, const Sequence (&sequences)[kSideCount],
+    std::size_t run, std::array<WindowTiming, kSideCount>& timings) {
+    const bool many_first = run % 2 == 0;
+    for (int order = 0; order < kSideCount; ++order) {
+        const int side = (order == 0) == many_first ? kMany : kOne;
+        LookupWindow(replica, geometry, sequences[side], &timings[side]);
     }
 }
 
@@ -610,7 +629,7 @@ LookupStageTimes MeasureBucketProbe(Maps& maps, const chunkdb::Geometry& geometr
 template <typename RegularHash, typename LargeHash>
 QueryHashMeasurement MeasureQueryHashes(const chunkdb::Geometry& geometry, const Sequence& one, std::size_t chunks,
     const std::vector<chunkdb::LargeChunkCoord>& large_coords, const RegularHash& regular_hash,
-    const LargeHash& large_hash, std::size_t run) {
+    const LargeHash& large_hash, float registry_load_factor, const MapBreakdown& head_counts, std::size_t run) {
     using LargeKey = chunkdb::LargeChunkCoord;
     using RegularKey = chunkdb::ChunkCoord;
     using Maps = ReplicaMaps<QueryHasher<RegularHash>, QueryHasher<LargeHash>, QueryEqual>;
@@ -622,8 +641,8 @@ QueryHashMeasurement MeasureQueryHashes(const chunkdb::Geometry& geometry, const
     const volatile std::size_t regular_code = regular_hash(regular_key);
     const QueryHasher<RegularHash> query_regular_hash(regular_hash);
     const QueryHasher<LargeHash> query_large_hash(large_hash);
-    Maps full(query_regular_hash, query_large_hash);
-    Maps head(query_regular_hash, query_large_hash);
+    Maps full(query_regular_hash, query_large_hash, registry_load_factor);
+    Maps head(query_regular_hash, query_large_hash, registry_load_factor);
     for (std::uint32_t index = 0; index < chunks; ++index) full.Insert(geometry, ChunkOf(index), index);
 
     QueryHashMeasurement result;
@@ -648,10 +667,9 @@ QueryHashMeasurement MeasureQueryHashes(const chunkdb::Geometry& geometry, const
             precomputed();
         }
     };
-    const auto& full_layout = result.layouts[kQueryFull];
     measure(full, result.layouts[kQueryFull]);
     head.Insert(geometry, regular_key, one.chunk.front());
-    head.SetBucketCounts(large_key, full_layout.large_bucket.count, full_layout.regular_bucket.count);
+    head.SetBucketCounts(large_key, head_counts.large_bucket.count, head_counts.regular_bucket.count);
     measure(head, result.layouts[kQueryHead]);
 
     const auto& head_layout = result.layouts[kQueryHead];
@@ -720,7 +738,7 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const 
     result.maps[kSeededFull] = MeasureMaps(world.replica, geometry, one, large_coords);
     result.maps[kLegacyFull] = MeasureMaps(legacy, geometry, one, large_coords);
 
-    SeededReplicaMaps seeded_head(seeded_hash, seeded_large_hash);
+    SeededReplicaMaps seeded_head(seeded_hash, seeded_large_hash, chunkdb::detail::kLargeChunkRegistryMaxLoadFactor);
     LegacyReplicaMaps legacy_head(legacy_hash, legacy_hash);
     const auto& full = result.maps[kSeededFull];
     const auto prepare_head = [&](auto& maps) {
@@ -740,8 +758,10 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const 
         const PreviousCoordHash previous_hash{replica_hash_seed};
         result.query_hash_order = kQueryHashOrders[run % kQueryHashOrders.size()];
         const auto measure = [&](QueryHash hash, const auto& regular_hash, const auto& large_hash) {
+            const auto load_factor = hash == kQuerySeeded ? chunkdb::detail::kLargeChunkRegistryMaxLoadFactor
+                                                        : kReferenceRegistryLoadFactor;
             result.query_hashes[hash] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
-                regular_hash, large_hash, run);
+                regular_hash, large_hash, load_factor, full, run);
         };
         for (const auto hash : result.query_hash_order) {
             switch (hash) {
@@ -771,7 +791,8 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
     World world{
         .store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(dir.path(), args.chunks)),
         .shadow = Shadow(args.chunks),
-        .replica = {chunkdb::ChunkCoordHash(replica_hash_seed), chunkdb::LargeChunkCoordHash(replica_hash_seed)},
+        .replica = {chunkdb::ChunkCoordHash(replica_hash_seed), chunkdb::LargeChunkCoordHash(replica_hash_seed),
+            chunkdb::detail::kLargeChunkRegistryMaxLoadFactor},
     };
     const chunkdb::Geometry& geometry = world.store->geometry();
 
@@ -794,7 +815,7 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
     world.store->WalBarrier();
     for (int side = 0; side < kSideCount; ++side) {
         ReadWindow(world, sequences[side], false, nullptr);
-        LookupWindow(world, sequences[side], false, nullptr);
+        LookupWindow(world.replica, geometry, sequences[side], nullptr);
     }
 
     const auto before = world.store->RuntimeStats();
@@ -809,10 +830,7 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
         const int side = (order == 0) == many_first ? kMany : kOne;
         WriteWindow(world, sequences[side], true, &timings[kWrite][side]);
     }
-    for (int order = 0; order < kSideCount; ++order) {
-        const int side = (order == 0) == many_first ? kMany : kOne;
-        LookupWindow(world, sequences[side], true, &timings[kLookup][side]);
-    }
+    TimeLookupWindows(world.replica, geometry, sequences, run, timings[kLookup]);
     RequireUnchanged(before, world.store->RuntimeStats());
 
     if (args.lookup_breakdown) {
@@ -947,6 +965,99 @@ void PrintQueryHashes(const QuerySamples& samples, std::size_t runs) {
     }
 }
 
+enum SeedSweepVariant { kSweepCurrent, kSweepPreviousLoad, kSweepPreviousMixer, kSweepVariantCount };
+constexpr const char* kSweepVariantNames[kSweepVariantCount] = {"current", "previous-load", "previous-mixer"};
+constexpr float kSweepLoadFactors[kSweepVariantCount] = {chunkdb::detail::kLargeChunkRegistryMaxLoadFactor,
+    kReferenceRegistryLoadFactor, kReferenceRegistryLoadFactor};
+
+struct SeedLookupSamples {
+    std::array<std::vector<double>, kSideCount> windows{};
+    BucketPosition large{};
+    BucketPosition regular{};
+};
+
+template <typename Maps>
+void SampleLookupSeed(Maps& replica, const chunkdb::Geometry& geometry, const Sequence (&sequences)[kSideCount],
+    const Args& args, std::size_t run, SeedLookupSamples& samples) {
+    for (std::uint32_t index = 0; index < args.chunks; ++index) replica.Insert(geometry, ChunkOf(index), index);
+    for (const auto& sequence : sequences) LookupWindow(replica, geometry, sequence, nullptr);
+    std::array<WindowTiming, kSideCount> timings{};
+    TimeLookupWindows(replica, geometry, sequences, run, timings);
+    for (int side = 0; side < kSideCount; ++side) samples.windows[side].push_back(timings[side].ns_per_op);
+    if (run == 0) {
+        const auto& key = sequences[kOne].chunk_coord.front();
+        const auto large_key = geometry.ChunkToLarge(key);
+        samples.large = replica.LargeBucket(large_key);
+        samples.regular = InspectBucket(replica.FindLarge(large_key)->chunks, key);
+    }
+}
+
+void PrintSeedDistribution(const char* variant, const char* side, const char* depth, std::vector<double>& medians) {
+    if (medians.empty()) return;
+    std::sort(medians.begin(), medians.end());
+    std::cout << "lookup_seed_distribution variant=" << variant << " side=" << side << " depth=" << depth
+              << " seeds=" << medians.size() << std::fixed << std::setprecision(1)
+              << " min_ns_per_op=" << medians.front()
+              << " median_ns_per_op=" << chunkdb::bench::PercentileFromSorted(medians, 50.0)
+              << " p90_ns_per_op=" << chunkdb::bench::PercentileFromSorted(medians, 90.0)
+              << " max_ns_per_op=" << medians.back() << '\n';
+}
+
+void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount]) {
+    const chunkdb::Geometry geometry(kBenchGeometry);
+    const auto seed_count = args.lookup_seeds.size();
+    std::vector<std::array<SeedLookupSamples, kSweepVariantCount>> samples(seed_count);
+    std::cout << "lookup_seed_sweep seeds=" << seed_count << " chunks=" << args.chunks << " ops=" << args.ops
+              << " segment_ops=" << kSegmentOps << " runs_per_seed=" << args.runs << " profile_seed=" << kSeed << '\n';
+    for (std::size_t run = 0; run < args.runs; ++run) {
+        for (std::size_t offset = 0; offset < seed_count; ++offset) {
+            const auto i = (run % seed_count + offset) % seed_count;
+            const auto seed = args.lookup_seeds[i];
+            for (std::size_t order = 0; order < kSweepVariantCount; ++order) {
+                const auto variant = (run % kSweepVariantCount + i % kSweepVariantCount + order) % kSweepVariantCount;
+                const auto load_factor = kSweepLoadFactors[variant];
+                auto& sample = samples[i][variant];
+                if (variant == kSweepPreviousMixer) {
+                    const PreviousCoordHash hash{seed};
+                    PreviousReplicaMaps replica(hash, hash, load_factor);
+                    SampleLookupSeed(replica, geometry, sequences, args, run, sample);
+                } else {
+                    SeededReplicaMaps replica{chunkdb::ChunkCoordHash{seed}, chunkdb::LargeChunkCoordHash{seed}, load_factor};
+                    SampleLookupSeed(replica, geometry, sequences, args, run, sample);
+                }
+            }
+        }
+    }
+    constexpr std::array kDepthNames{"0", "1", "2+"};
+    for (int variant = 0; variant < kSweepVariantCount; ++variant) {
+        const auto* name = kSweepVariantNames[variant];
+        std::array<std::vector<double>, kSideCount> medians{};
+        std::array<std::vector<double>, kDepthNames.size()> one_by_depth{};
+        for (std::size_t i = 0; i < seed_count; ++i) {
+            const auto& sample = samples[i][variant];
+            const auto predecessors = sample.large.predecessors.size() + sample.regular.predecessors.size();
+            const auto depth = std::min(predecessors, one_by_depth.size() - 1U);
+            for (int side = 0; side < kSideCount; ++side) {
+                const auto spread = SpreadOf(sample.windows[side]);
+                medians[side].push_back(spread.median);
+                if (side == kOne) one_by_depth[depth].push_back(spread.median);
+                std::cout << "lookup_seed seed=" << args.lookup_seeds[i] << " variant=" << name << " side=" << kSideNames[side]
+                          << std::fixed << std::setprecision(1) << " registry_max_load_factor=" << kSweepLoadFactors[variant]
+                          << " large_index=" << sample.large.index << " large_buckets=" << sample.large.count
+                          << " large_predecessors=" << sample.large.predecessors.size()
+                          << " regular_index=" << sample.regular.index << " regular_buckets=" << sample.regular.count
+                          << " regular_predecessors=" << sample.regular.predecessors.size()
+                          << " median_ns_per_op=" << spread.median << " min_ns_per_op=" << spread.min
+                          << " max_ns_per_op=" << spread.max << '\n';
+            }
+        }
+        for (int side = 0; side < kSideCount; ++side) PrintSeedDistribution(name, kSideNames[side], "all", medians[side]);
+        for (std::size_t depth = 0; depth < one_by_depth.size(); ++depth) {
+            PrintSeedDistribution(name, "one", kDepthNames[depth], one_by_depth[depth]);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -957,8 +1068,6 @@ int main(int argc, char** argv) {
             return 0;
         }
         chunkdb::SetLogLevel(chunkdb::LogLevel::kWarn);
-        const auto process_hash_seed = chunkdb::detail::CoordinateHashSeed();
-        const auto replica_hash_seed = args.replica_hash_seed.value_or(process_hash_seed);
 
         // One sequence of block positions for both sides; the many side
         // draws each operation's chunk from all chunks, the one side keeps
@@ -981,6 +1090,15 @@ int main(int argc, char** argv) {
                   << "source commit=" << CHUNKDB_BENCH_SOURCE_COMMIT << " state=" << CHUNKDB_BENCH_SOURCE_STATE
                   << '\n'
                   << std::flush;
+
+        if (!args.lookup_seeds.empty()) {
+            RunLookupSeedSweep(args, sequences);
+            return 0;
+        }
+        const auto process_hash_seed = chunkdb::detail::CoordinateHashSeed();
+        const auto replica_hash_seed = args.replica_hash_seed.value_or(process_hash_seed);
+        std::cout << "hash_seeds coordinate_hash_seed=" << process_hash_seed
+                  << " replica_hash_seed=" << replica_hash_seed << '\n';
 
         std::array<std::array<std::vector<double>, kSideCount + 1>, kMetricCount> values;
         std::array<std::array<std::vector<double>, kLookupStageCount>, kMapVariantCount> lookup_values;

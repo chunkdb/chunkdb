@@ -441,6 +441,7 @@ ChunkStore::ChunkStore(StoreConfig config)
       background_maintenance_(config.background_maintenance),
       background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit) {
     RequireValidQueryLimits(query_limits_);
+    large_chunks_.max_load_factor(detail::kLargeChunkRegistryMaxLoadFactor);
     if (access_mode_ == AccessMode::kReadWrite)
         durability_sync_state_ = std::make_unique<DurabilitySyncState>(durability_poisoned_);
     write_producers_ = std::make_shared<FeedProducerRegistry>();

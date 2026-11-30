@@ -7,13 +7,26 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <utility>
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "test_utils.hpp"
+
+namespace chunkdb {
+struct LargeChunkCacheTestAccess {
+    static void CheckRegistryLoad(const ChunkStore& store, std::size_t expected_size) {
+        std::lock_guard lock(store.large_chunks_mutex_);
+        const auto& registry = store.large_chunks_;
+        assert(registry.max_load_factor() == 0.5F);
+        assert(registry.size() == expected_size && registry.bucket_count() >= 2U * expected_size);
+    }
+};
+}  // namespace chunkdb
 
 namespace {
 using namespace chunkdb;
@@ -49,6 +62,16 @@ StoreConfig Config(const std::filesystem::path& root, const std::shared_ptr<Stor
     config.background_maintenance = false;
     config.durability_mode = DurabilityMode::kRelaxed;
     return config;
+}
+
+void RegistryUsesLowerLoadFactor() {
+    test::ScopedTempDir temporary("large-container-load-factor");
+    auto config = Config(temporary.path(), nullptr);
+    config.max_loaded_chunks = 64U;
+    ChunkStore store(std::move(config));
+    for (std::int64_t x = 0; x < 32; ++x) store.SetBlockBits(x, 0, "10100101");
+    LargeChunkCacheTestAccess::CheckRegistryLoad(store, 32U);
+    for (std::int64_t x = 0; x < 32; ++x) assert(store.GetBlockBits(x, 0) == "10100101");
 }
 
 void SharedConstructionAndReply() {
@@ -371,6 +394,7 @@ void DropReleasesOwnership() {
 }
 
 int main() {
+    RegistryUsesLowerLoadFactor();
     SharedConstructionAndReply();
     RetiredOwnerKeepsCredit();
     AllocationRollback();
