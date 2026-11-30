@@ -2,6 +2,7 @@
 
 This note covers the network side of the request path for #138: how connections are polled, read, dispatched and answered, what that costs, and the order of the changes that reduce it.
 The connection model itself (ownership, admission, cancellation, deadlines) is in [connections](CONNECTIONS.md); every change here keeps its rules.
+The [depth-one request latency trace](REQUEST_LATENCY.md) follows point requests over loopback and documents the sampled benchmark stages.
 
 ## Sparse block batches
 

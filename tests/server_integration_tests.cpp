@@ -37,6 +37,7 @@
 #include "../src/change_feed.hpp"
 #include "../src/proxy_protocol.hpp"
 #include "../src/server_feed.hpp"
+#include "../src/server_request_timing.hpp"
 #include "../src/slot_watch.hpp"
 #include "../src/server_socket.hpp"
 #include "../src/server_idle.hpp"
@@ -2711,6 +2712,55 @@ std::uint64_t HelloId(RawClient& client) {
     client.SetReadDeadline(std::chrono::seconds(10));
     client.SendLine("HELLO 3");
     return std::stoull(ReadHelloReply(client).at("connection_id"));
+}
+
+void TestRequestTimingInputOwners() {
+    WorkerHandoffHook hook;
+    auto config = OneWorkerConfig();
+    config.request_timing = std::make_shared<chunkdb::ServerRequestTiming>();
+    ServerHarness harness("request-timing-input-owners", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
+    RawClient client("127.0.0.1", harness.port);
+    const auto id = HelloId(client);
+#ifdef _WIN32
+    constexpr std::size_t requests = 2U;
+#else
+    constexpr std::size_t requests = 3U;
+    hook.HoldReceive(id);
+#endif
+    const auto timing = std::make_shared<chunkdb::RequestTimingConnection>(0U, requests, 1U);
+    config.request_timing->Register(id, timing);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    client.SendLine("PING");
+    assert(client.ReadLine() == "+PONG\r\n");
+#ifndef _WIN32
+    hook.WaitReceiveHeld();
+    client.SendLine("PING");
+    const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*harness.server, id);
+    assert(connection);
+    assert(chunkdb::server_detail::WaitForSocketReady(connection->socket, true, false, std::chrono::seconds(5), nullptr) ==
+        chunkdb::server_detail::SocketWaitResult::kReady);
+    hook.ReleaseReceive();
+    assert(client.ReadLine() == "+PONG\r\n");
+#endif
+    // Wait for the worker to park before issuing the last request.
+    hook.WaitHandoff(id);
+    client.SendLine("PING");
+    assert(client.ReadLine() == "+PONG\r\n");
+
+    const auto samples = timing->Take(std::chrono::seconds(5));
+    assert(samples.size() == requests);
+    assert(samples.front().polled && samples.back().polled);
+#ifndef _WIN32
+    assert(!samples[1].polled);
+#endif
+    assert(hook.Queued(id) == 2U);
+    for (const auto& sample : samples) {
+        assert(sample.input && sample.parsed && sample.executing && sample.built && sample.written);
+        assert(*sample.input <= *sample.parsed && *sample.parsed <= *sample.executing &&
+            *sample.executing <= *sample.built && *sample.built <= *sample.written);
+    }
 }
 
 // KILL closes a parked connection before its idle deadline.
@@ -10382,6 +10432,7 @@ int main(int argc, char** argv) {
         run("TestIdleDispatchFailureClosesItsConnection", TestIdleDispatchFailureClosesItsConnection);
         run("TestClientReadFailureClosesItsConnection", TestClientReadFailureClosesItsConnection);
         run("TestIdleDispatchRespectsQueueCredit", TestIdleDispatchRespectsQueueCredit);
+        run("TestRequestTimingInputOwners", TestRequestTimingInputOwners);
         run("TestKillClosesParkedConnection", TestKillClosesParkedConnection);
         run("TestIdleHandoffKeepsIdleDeadline", TestIdleHandoffKeepsIdleDeadline);
         run("TestRegisteredIdleDeadlineRejectsLateWrite", TestRegisteredIdleDeadlineRejectsLateWrite);

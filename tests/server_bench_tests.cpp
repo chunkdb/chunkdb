@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
 #include "server_bench_watch_clock.hpp"
+#include "slot_watch.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -288,6 +290,207 @@ void TestPipelineBurst() {
     }
     assert(RenderJsonReport(report).find("\"pipeline_burst\":true,") != std::string::npos);
     assert(RenderJsonReport(report).find("\"request_bursts\":2,") != std::string::npos);
+
+    auto sequential = args;
+    sequential.pipeline = 1U;
+    sequential.pipeline_burst = false;
+    const auto direct = Run(sequential);
+    assert(direct.results.size() == report.results.size());
+    for (std::size_t i = 0; i < direct.results.size(); ++i) {
+        const auto& result = direct.results[i];
+        assert(result.completed_requests == report.results[i].completed_requests);
+        assert(result.request_mix == report.results[i].request_mix);
+        assert(result.completed_blocks == report.results[i].completed_blocks);
+        assert(result.max_in_flight == 1U && result.request_bursts == 0U);
+    }
+}
+
+void TestRequestTiming() {
+    using namespace chunkdb::server_bench;
+    assert(ParseArgs({"bench"}).request_timing_every == 0U);
+    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "set,get,world",
+        "--clients", "2", "--server-workers", "2", "--requests", "11", "--keyspace", "16",
+        "--request-timing", "2", "--log-level", "warn"});
+    assert(args.request_timing_every == 2U);
+    const auto report = Run(args);
+    assert(report.request_timing_every == 2U && report.results.size() == 3U);
+    for (const auto& result : report.results) {
+        assert(result.completed_requests == 11U && result.max_in_flight == 1U);
+        assert(result.request_stages.size() == 15U);
+        const auto& poll = result.request_stages[0];
+        const auto& recv = result.request_stages[1];
+        assert(poll.name == "server_poll_ready_to_parsed" && recv.name == "server_recv_return_to_parsed");
+        // The first request of client zero is sampled and follows HELLO on IdleIo.
+        assert(poll.samples > 0U && poll.samples + recv.samples == 5U);
+        for (const auto& stage : result.request_stages) {
+            assert(std::isfinite(stage.p50_us) && std::isfinite(stage.p99_us) && stage.p99_us >= stage.p50_us);
+            if (stage.name != "server_write_return_to_client_first_byte") assert(stage.p50_us >= 0.0);
+            if (stage.name != poll.name && stage.name != recv.name &&
+                stage.name != "client_send_to_server_poll_ready" && stage.name != "client_send_to_server_recv_return")
+                assert(stage.samples == 5U); // floor(6 / 2) + floor(5 / 2) paired samples.
+        }
+        assert(result.request_stages[6].samples == poll.samples && result.request_stages[7].samples == recv.samples);
+        const auto& first_byte = result.request_stages[5];
+        const auto& validation = result.request_stages[9];
+        const auto& full = result.request_stages[10];
+        assert(validation.name == "client_first_byte_to_validation" && full.name == "client_send_to_validation");
+        assert(full.p50_us >= first_byte.p50_us && full.p50_us >= validation.p50_us);
+        assert(full.p99_us >= first_byte.p99_us && full.p99_us >= validation.p99_us);
+    }
+    assert(RenderJsonReport(report).find("\"client_send_to_first_byte\":{\"samples\":5,\"p50_us\":") != std::string::npos);
+    assert(RenderHumanReport(report).find("server_execution samples=5 p50_us=") != std::string::npos);
+
+    auto single = args;
+    single.clients = 1U;
+    single.requests = 1U;
+    single.request_timing_every = 1U;
+    single.tests = {Scenario::kPing};
+    const auto paired = Run(single);
+    const auto& result = paired.results.front();
+    const auto& stages = result.request_stages;
+    assert(stages[11].name == "client_send_syscalls" && stages[12].name == "client_send_return_to_validation");
+    assert(stages[13].name == "server_reply_built_to_first_send" && stages[14].name == "server_successful_send_syscall");
+    assert(std::abs(stages[12].p50_us - result.latency_p50_ms * 1000.0) < 1e-6);
+    assert(std::abs(stages[10].p50_us - stages[11].p50_us - stages[12].p50_us) < 1e-6);
+    assert(std::abs(stages[4].p50_us - stages[13].p50_us - stages[14].p50_us) < 1e-6);
+}
+
+void TestReceiveSpinOptions() {
+    using namespace chunkdb::server_bench;
+    const auto defaults = ParseArgs({"bench"});
+    assert(defaults.server_recv_spin_us == 0U && defaults.client_recv_spin_us == 0U);
+    for (const auto& flags : {
+        std::vector<std::string>{"bench", "--server-recv-spin-us", "80"},
+        std::vector<std::string>{"bench", "--client-recv-spin-us", "201"},
+        std::vector<std::string>{"bench", "--client-recv-spin-us", "80", "--pipeline", "2"},
+    }) {
+        bool rejected = false;
+        try { (void)ParseArgs(flags); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping", "--clients", "1",
+        "--requests", "4", "--server-workers", "1", "--client-recv-spin-us", "200", "--log-level", "error"});
+#ifndef _WIN32
+    args.server_recv_spin_us = 200U;
+#endif
+    const auto report = Run(args);
+    assert(report.report_cpu && report.results.front().completed_requests == 4U);
+    const auto& client = report.results.front().client_recv_spin;
+    assert(client && client->attempts <= 2U && client->ready + client->yielded <= client->attempts);
+    const auto json = RenderJsonReport(report);
+    assert(json.find("\"client_recv_spin_us\":200") != std::string::npos);
+    assert(json.find("\"client_recv_spin\":{\"attempts\":") != std::string::npos);
+#ifndef _WIN32
+    assert(report.server_recv_spin && report.server_recv_spin->ready + report.server_recv_spin->yielded <= report.server_recv_spin->attempts);
+    assert(json.find("\"server_recv_spin\":{\"attempts\":") != std::string::npos);
+#endif
+}
+
+void TestRequestTimingOnTimeout() {
+    using namespace chunkdb::server_bench;
+    struct StallSecondPong final : chunkdb::FeedDeliveryTestHook {
+        explicit StallSecondPong(bool send_prefix) : send_prefix(send_prefix) {}
+
+        void Run(Point, std::size_t) override {}
+
+        std::size_t ReplyWriteLimit(std::uint64_t id, std::size_t offset, std::size_t offered) override {
+            std::lock_guard lock(mutex);
+            if (offset == 0U && offered == std::string_view("+PONG\r\n").size() && ++pongs == 2U) {
+                stalled = id;
+                if (send_prefix) return 1U;
+            }
+            return offered;
+        }
+
+        std::optional<int> PlainReplySendError(std::uint64_t id, int) override {
+            std::unique_lock lock(mutex);
+            if (send_prefix || stalled != id) return std::nullopt;
+            WaitForClient(lock);
+#ifdef _WIN32
+            return WSAEWOULDBLOCK;
+#else
+            return EWOULDBLOCK;
+#endif
+        }
+
+        bool HoldReplyWrite(std::uint64_t id) override {
+            std::unique_lock lock(mutex);
+            if (!send_prefix || stalled != id) return false;
+            WaitForClient(lock);
+            return true;
+        }
+
+        void ClientFinished() {
+            {
+                std::lock_guard lock(mutex);
+                finished = true;
+            }
+            changed.notify_all();
+        }
+
+        void WaitForClient(std::unique_lock<std::mutex>& lock) {
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return finished; }));
+        }
+
+        const bool send_prefix;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::uint64_t stalled = 0U;
+        std::size_t pongs = 0U;
+        bool finished = false;
+    };
+
+    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping",
+        "--clients", "1", "--server-workers", "1", "--requests", "2", "--request-timing", "1", "--system-stats",
+        "--io-timeout-ms", "1000", "--log-level", "error"});
+    for (const bool send_prefix : {false, true}) {
+        StallSecondPong hook(send_prefix);
+        const detail::WorkerLauncher launcher = [&](detail::WorkerGroup, std::stop_token, std::function<void()> worker) {
+            return std::jthread([&hook, worker = std::move(worker)] {
+                worker();
+                hook.ClientFinished();
+            });
+        };
+        std::string message;
+        try {
+            (void)detail::RunWithWatchClock(args, [](std::size_t) { return std::chrono::steady_clock::now(); },
+                launcher, &hook);
+        } catch (const std::runtime_error& error) {
+            message = error.what();
+        }
+        assert(message.starts_with("scenario=ping failed: recv while reading line timed out\nSystem: window_s="));
+        assert(message.find("server_execution samples=2 p50_us=") != std::string::npos);
+        assert(message.find("client_send_to_validation samples=1 p50_us=") != std::string::npos);
+        assert(message.find("client_first_byte_to_validation samples=1 p50_us=") != std::string::npos);
+        assert(message.find(send_prefix ? "client_send_to_first_byte samples=2 p50_us="
+                                        : "client_send_to_first_byte samples=1 p50_us=") != std::string::npos);
+        const auto at = message.find("Incomplete request timing client=0 request=1 client_send_us=0");
+        assert(at != std::string::npos);
+        const auto incomplete = std::string_view(message).substr(at);
+        assert(incomplete.find("server_reply_built_us=") != std::string_view::npos);
+        assert((incomplete.find("server_write_return_us=") != std::string_view::npos) == send_prefix);
+        assert((incomplete.find("client_first_byte_us=") != std::string_view::npos) == send_prefix);
+    }
+}
+
+void TestRequestTimingArguments() {
+    using chunkdb::server_bench::ParseArgs;
+    for (const auto& argv : {
+        std::vector<std::string>{"bench", "--request-timing", "2"},
+        std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing", "0"},
+        std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing"},
+        std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing", "2", "--pipeline", "2"},
+        std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing", "2", "--pipeline-burst"},
+        std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing", "2", "--tests", "takeover", "--clients", "1"},
+    }) {
+        bool rejected = false;
+        try {
+            (void)ParseArgs(argv);
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string_view(error.what()).find("--request-timing") != std::string_view::npos;
+        }
+        assert(rejected);
+    }
 }
 
 void TestIoTimeoutValidation() {
@@ -615,6 +818,9 @@ void TestSpawnModeStartsAndStops() {
     assert(report.active_clients == 2);
     assert(report.results.size() == 1);
     assert(report.results.front().completed_requests == 80);
+    assert(report.results.front().request_stages.empty());
+    assert(RenderJsonReport(report).find("request_timing_every") == std::string::npos);
+    assert(RenderJsonReport(report).find("request_stages") == std::string::npos);
     assert(report.port != 0);  // The port the spawned server picked for --port 0.
 }
 
@@ -1983,6 +2189,10 @@ int main(int argc, char** argv) {
     TestSpawnGeometryFlagValidation();
     TestSpawnGeometryWithWideBlockWrites();
     TestPipelineBurst();
+    TestRequestTiming();
+    TestReceiveSpinOptions();
+    TestRequestTimingOnTimeout();
+    TestRequestTimingArguments();
     TestIoTimeoutValidation();
     TestBenchmarkReceiveTimeout();
     TestSystemStatsOnTimeout();
