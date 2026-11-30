@@ -1,7 +1,7 @@
 # Related data
 
 chunkdb does not join tables.
-Each statement addresses one table. A transaction can read several tables at one snapshot and write one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
+Each data query addresses one table. A transaction can read several tables at one snapshot and write one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
 
 For lookups within one table, index a block column and use GET BLOCKS WHERE. Text and bytes indexes use a declared PREFIX length.
 

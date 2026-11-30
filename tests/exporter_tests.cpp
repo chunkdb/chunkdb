@@ -274,12 +274,21 @@ struct Fixture {
     }
 };
 
-// Bad flags end the exporter before it listens.
+// Help and bad flags end the exporter before it listens.
 void TestFlags(const std::string& exporter) {
     chunkdb::test::ScopedTempDir dir("chunkdb-exporter-flags");
     const auto log = dir.path() / "exporter.log";
     const auto password = dir.path() / "monitor.password";
     WriteFile(password, "secret\n");
+    {
+        Process process(exporter, {"--help"}, log);
+        assert(process.Wait() == 0);
+        assert(ReadFile(log).find("--log-level <level>         info, warn or error (info).") != std::string::npos);
+    }
+    for (const char* level : {"info", "warn", "error"}) {
+        Process process(exporter, {"--log-level", level, "--help"}, log);
+        assert(process.Wait() == 0);
+    }
     const auto refused = [&](std::vector<std::string> arguments, int code, std::string_view message) {
         Process process(exporter, std::move(arguments), log);
         assert(process.Wait() == code);
@@ -298,6 +307,7 @@ void TestFlags(const std::string& exporter) {
              "0.0.0.0:0"},
             1, "--allow-remote");
     refused({"--bogus"}, 2, "unknown option --bogus");
+    refused({"--log-level", "debug", "--help"}, 2, "invalid log level: debug");
     const auto shared = dir.path() / "shared.password";
     WriteFile(shared, "secret\n");
     std::filesystem::permissions(shared, std::filesystem::perms::group_read, std::filesystem::perm_options::add);

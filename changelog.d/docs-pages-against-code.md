@@ -1,0 +1,2 @@
+- Align the guides and references with current server behavior, including online index builds, connection limits, feed projections, and restore rules. (#151)
+- Show the supported log levels in exporter help. (#151)

@@ -63,7 +63,7 @@ void PrintUsage() {
         << "  --tls-ca-file <path>        Certificates that verify the server; the system's otherwise.\n"
         << "  --no-channel-binding        Do not bind the login to its TLS connection.\n"
         << "  --timeout-ms <ms>           Limit of one scrape of the server (5000).\n"
-        << "  --log-level <level>         debug, info, warn or error (info).\n";
+        << "  --log-level <level>         info, warn or error (info).\n";
 }
 
 #ifdef _WIN32

@@ -219,10 +219,10 @@ Primary tables with `expire_column` start expiry sweeps when the writer server s
 
 `--area cx0 cy0 TO cx1 cy1` restores only the chunks in that range, with a third coordinate on each side for a three-dimensional table.
 The restored table has no data, tombstones or other chunk identities outside the area.
-A transaction commits all its chunks at one revision; an area that holds only some of them splits that commit, and restore refuses it and names the revisions.
+A transaction or a multi-chunk follower APPLY commits all its chunks at one revision. An area that holds only some of them splits that commit, and restore refuses it and names the revisions.
 `--allow-split` restores such an area anyway and prints the split revisions.
 Restore finds them in the revisions the backed-up images and WAL frames still hold, so a commit an image has since absorbed is not found.
-Only a transaction commits several chunks at one revision; other writes and MIGRATE give each chunk its own, so they split nothing.
+Standalone block and chunk writes affect one chunk per revision. MIGRATE changes metadata and creates no multi-chunk data commit.
 A tombstone keeps the revision of the commit that emptied its chunk and counts too.
 A commit changes one table, so restoring a whole table splits none.
 

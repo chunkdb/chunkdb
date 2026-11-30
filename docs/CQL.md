@@ -1,6 +1,7 @@
 # CQL
 
 CQL reads and changes chunkdb grids by coordinate. Keywords are case-insensitive. Block, chunk, and area reads, AGGREGATE, SCAN CHUNKS, and DELETE BLOCK use `FROM` before the table name. SET BLOCK and SET CHUNK use `IN`. Enter one statement per line without a trailing semicolon.
+Within a [MIGRATE unit](reference/migrations/migrate.md), separate its steps with semicolons on that same line.
 
 ## Contents
 

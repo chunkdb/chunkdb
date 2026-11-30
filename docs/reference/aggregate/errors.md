@@ -10,6 +10,6 @@
 | OUT_OF_RANGE | Integer arithmetic in WHERE leaves the 128-bit range. | Change the condition. |
 | OUT_OF_RANGE | The reply exceeds the response limit, or an integer SUM or AVG leaves the 128-bit range: `sum(v) is outside the 128-bit integer range`, with `avg(v)` for AVG. | Aggregate a smaller area or fewer functions. |
 | PERMISSION_DENIED | You lack READ. | Request access. |
-| SYNTAX | The statement repeats a function, WHERE or BY CHUNK, has `COUNT(column)`, or its condition does not parse or exceeds its limits. | Check the syntax and the [condition rules](../../cql/conditions.md#conditions). |
+| SYNTAX | The statement repeats a function with the same argument, repeats WHERE or BY CHUNK, has `COUNT(column)`, or its condition does not parse or exceeds its limits. | Check the syntax and the [condition rules](../../cql/conditions.md#conditions). |
 
 [Aggregate reference index](../AGGREGATE.md)

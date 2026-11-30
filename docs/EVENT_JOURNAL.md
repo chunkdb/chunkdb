@@ -61,7 +61,7 @@ chunk 0 0
     kind = 2
 ```
 
-A chunk version is the revision of the last change to that chunk, so this chunk already contains revision 2.
+In this example the chunk version is its producing revision, so the form already contains revision 2. A swap, rename, or restore can raise the version that clients see to the table's name floor. Use DESCRIBE or SCAN CHUNKS for a completed revision frontier.
 Read `version` and `revision` from DESCRIBE before the first read and after the last one, and take the snapshot again when `version` differs.
 Store each chunk with its version, and the snapshot with the epoch, the schema version, the first `revision` as its start, and the larger of the second `revision` and the highest chunk version as its position.
 Plain reads do not share one snapshot; the chunk versions make reading while writes continue safe, and reads inside `BEGIN READ ONLY` share one within `--txn-max-duration-ms`.
