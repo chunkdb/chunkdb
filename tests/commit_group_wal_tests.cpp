@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -326,6 +327,98 @@ void DamagedBodyContainingFrame() {
     RejectWith("frame_crc_mismatch", [&] { (void)Scan(wal, geometry); });
 }
 
+void TornSpanTrailer() {
+    auto config = MakeGeometry().config();
+    config.chunk_width_blocks = 256U;
+    const Geometry geometry(config);
+    const auto later = Frame(3U, WalGroupRef{kGroup, 1U, 0U});
+    Bytes payload(geometry.ChunkPayloadBytes());
+    assert(later.size() <= payload.size());
+    std::copy(later.begin(), later.end(), payload.begin());
+    Bytes outer;
+    WalFrameBuilder frame(&outer, 1U);
+    frame.AppendSpan(0U, payload.data(), payload.size());
+    (void)frame.Finish(2U, 20U);
+    auto prefix = BuildWalHeader(kCoord, kTable, kGrouped);
+    Append(prefix, Frame(1U));
+    const auto with_frame = [&](const Bytes& bytes) {
+        auto wal = prefix;
+        Append(wal, bytes);
+        return wal;
+    };
+    for (const auto missing : {1U, 2U, 3U}) {
+        auto wal = with_frame(outer);
+        wal.resize(wal.size() - missing);
+        const auto found = Scan(wal, geometry);
+        assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail);
+        assert(found.scan.complete_bytes == prefix.size());
+        wal.back() ^= 1U;
+        RejectWith("partial_frame_body", [&] { (void)Scan(wal, geometry); });
+    }
+
+    auto invalid_span = outer;
+    PutFrameU32(invalid_span, FrameBodyOffset(invalid_span) + kWalRecordHeaderSize,
+        static_cast<std::uint32_t>(geometry.ChunkPayloadBytes()));
+    RefreshFrameBodyCrc(invalid_span);
+    invalid_span.pop_back();
+    RejectWith("record_out_of_range", [&] { (void)Scan(with_frame(invalid_span), geometry); });
+
+    auto damaged = outer;
+    const auto span_data = FrameBodyOffset(damaged) + kWalRecordHeaderSize + kWalSpanOffsetSize;
+    std::fill_n(damaged.data() + span_data, later.size(), 0U);
+    RefreshFrameBodyCrc(damaged);
+    damaged.back() ^= 1U;
+    auto separate = with_frame(damaged);
+    assert(Scan(separate, geometry).scan.end == CommitGroupWalEnd::kCrashTail);
+    Append(separate, later);
+    RejectWith("frame_crc_mismatch", [&] { (void)Scan(separate, geometry); });
+}
+
+class CountingWalBuffer final : public std::stringbuf {
+  public:
+    explicit CountingWalBuffer(const Bytes& bytes) : std::stringbuf(std::string(bytes.begin(), bytes.end()), std::ios::in) {}
+
+    std::size_t bytes_read = 0U;
+
+  protected:
+    std::streamsize xsgetn(char* target, std::streamsize count) override {
+        const auto read = std::stringbuf::xsgetn(target, count);
+        bytes_read += static_cast<std::size_t>(read);
+        return read;
+    }
+};
+
+void DamagedTailReadBudget() {
+    constexpr std::size_t candidate_count = 8U;
+    constexpr std::uint32_t body_bytes = 16U * 1024U;
+    auto damaged = Frame(1U);
+    damaged.back() ^= 1U;
+    auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    const auto cut = wal.size();
+    Append(wal, damaged);
+
+    const auto first = wal.size();
+    auto header = Frame(2U);
+    header.resize(FrameBodyOffset(header));
+    SetFrameBodyBytes(header, body_bytes);
+    for (std::size_t i = 0U; i < candidate_count; ++i) Append(wal, header);
+    wal.resize(first + candidate_count * header.size() + body_bytes + kWalFrameTrailerSize);
+    for (std::size_t i = 0U; i < candidate_count; ++i) {
+        const auto body = first + (i + 1U) * header.size();
+        const auto checksum = Crc32(wal.data() + body, body_bytes);
+        PutFrameU32(wal, body + body_bytes, checksum ^ 1U);
+    }
+    SetFrameBodyBytes(damaged, static_cast<std::uint32_t>(wal.size() - cut - FrameBodyOffset(damaged) + 1U));
+    std::copy(damaged.begin(), damaged.end(), wal.begin() + static_cast<std::ptrdiff_t>(cut));
+
+    CountingWalBuffer buffer(wal);
+    std::istream input(&buffer);
+    RejectWith("candidate checks exceed byte budget", [&] {
+        (void)ScanCommitGroupWal(input, wal.size(), MakeGeometry(), kCoord, kTable, kGrouped, [](const auto&) {});
+    });
+    assert(buffer.bytes_read >= 2U * body_bytes && buffer.bytes_read <= 3U * wal.size());
+}
+
 void SchemaOrder() {
     const auto base = MakeGeometry();
     const auto blocks = AddColumn(base.layout().schema(), {.id = 0U, .name = "extra",
@@ -565,6 +658,8 @@ int main() {
     ExactMemberBinding();
     CutsAndDamage();
     DamagedBodyContainingFrame();
+    TornSpanTrailer();
+    DamagedTailReadBudget();
     SchemaOrder();
     TornPublishContainingFrame();
     LongSchemaHistoryUsesCompactShapes();

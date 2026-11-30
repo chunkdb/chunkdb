@@ -115,16 +115,10 @@ struct CommitRecordHeader {
 
 using CommitJournalReader = std::function<void(std::uint64_t offset, std::span<std::uint8_t> bytes)>;
 
-struct CommitDecisionExtent {
-    // Record-relative half-open range of available binary tag bytes.
-    std::optional<std::pair<std::uint64_t, std::uint64_t>> tag{};
-    std::optional<std::uint64_t> checked_record_end{};
-};
-
-// The caller supplies an admitted header with a missing or failed trailer.
-// Only the original final checksum establishes a corrected record boundary.
-// A bounded binary tag can contain a nested candidate even without a trailer.
-[[nodiscard]] CommitDecisionExtent RecoverCommitDecisionExtent(
+// Returns the record-relative start of the later-framing search, if proved.
+// A corrected extent requires the complete original trailer. A torn trailer
+// requires agreement with the checked outer extent and every surviving byte.
+[[nodiscard]] std::optional<std::uint64_t> RecoverCommitDecisionBoundary(
     std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read);
 
 struct CommitJournalContext {

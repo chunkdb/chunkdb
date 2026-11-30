@@ -28,6 +28,8 @@ class ReplaySource {
 
 class GroupReplaySource : public ReplaySource {
   public:
+    // Group tail searches refuse when candidate checks exhaust their byte budget.
+    virtual bool HasLaterGroupFrameHeader(std::size_t position) = 0;
     // A complete extent with independently checked header and body CRCs.
     // A candidate wholly enclosed by a known payload is part of that payload.
     using PayloadContains = std::function<bool(std::size_t position, std::size_t bytes)>;

@@ -64,14 +64,23 @@ class StreamSource final : public wal_detail::GroupReplaySource {
         return true;
     }
 
-    bool HasLaterFrameHeader(std::size_t cursor) override { return HasLaterFrame(cursor, false); }
+    bool HasLaterFrameHeader(std::size_t cursor) override { return HasLaterFrame<false>(cursor, false); }
+    bool HasLaterGroupFrameHeader(std::size_t cursor) override { return HasLaterFrame<true>(cursor, false); }
     bool HasLaterCompleteFrame(std::size_t cursor, const PayloadContains& contains) override {
         constexpr auto minimum = kWalFrameFixedHeaderSize + kWalFrameHeaderCrcSize + kWalFrameTrailerSize;
-        return size_ - cursor > minimum && HasLaterFrame(cursor, true, contains);
+        return size_ - cursor > minimum && HasLaterFrame<true>(cursor, true, contains);
     }
 
   private:
+    template <bool GroupDiscovery>
     bool HasLaterFrame(std::size_t cursor, bool require_body, const PayloadContains& contains = {}) {
+        [[maybe_unused]] auto budget = size_ > cursor ? size_ - cursor - 1U : 0U;
+        const auto charge = [&]([[maybe_unused]] std::size_t bytes) {
+            if constexpr (GroupDiscovery) {
+                if (bytes > budget) throw std::runtime_error("commit group WAL: damaged tail candidate checks exceed byte budget");
+                budget -= bytes;
+            }
+        };
         std::vector<std::uint8_t> block(kScanBytes + kWalFrameMagicSize - 1U);
         std::vector<std::uint8_t> candidate;
         for (auto position = cursor + 1U; position < size_;) {
@@ -82,10 +91,12 @@ class StreamSource final : public wal_detail::GroupReplaySource {
                 if (std::memcmp(block.data() + offset, kWalFrameMagic, kWalFrameMagicSize) != 0) continue;
                 const auto at = position + offset;
                 if (size_ - at < kWalFrameFixedHeaderSize) continue;
+                charge(kWalFrameFixedHeaderSize);
                 candidate.resize(kWalFrameFixedHeaderSize);
                 ReadAt(at, candidate.data(), candidate.size());
                 const auto header_size = kWalFrameFixedHeaderSize + ReadLe16(candidate, 22U) + kWalFrameHeaderCrcSize;
                 if (header_size > size_ - at) continue;
+                charge(header_size - kWalFrameFixedHeaderSize);
                 candidate.resize(header_size);
                 ReadAt(at + kWalFrameFixedHeaderSize, candidate.data() + kWalFrameFixedHeaderSize,
                     header_size - kWalFrameFixedHeaderSize);
@@ -96,6 +107,7 @@ class StreamSource final : public wal_detail::GroupReplaySource {
                 const auto total = static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
                 if (total > size_ - at || total > kMaxWalFrameBytes) continue;
                 if (contains && contains(at, static_cast<std::size_t>(total))) continue;
+                charge(static_cast<std::size_t>(body_size) + kWalFrameTrailerSize);
                 if (HasCheckedBody(at, header_size, body_size)) return true;
             }
             position += step;

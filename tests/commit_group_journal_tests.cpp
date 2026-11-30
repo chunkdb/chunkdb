@@ -37,6 +37,11 @@ void Recrc(Bytes& bytes, std::size_t record, std::size_t size) {
     Put(bytes, record + 60U, Crc32(bytes.data() + record, 60U), 4U);
     Put(bytes, record + size - 4U, Crc32(bytes.data() + record, size - 4U), 4U);
 }
+void SetDecisionExtent(Bytes& bytes, std::size_t record, std::size_t size) {
+    Put(bytes, record + 8U, size, 8U);
+    Put(bytes, record + 48U, size - 68U, 8U);
+    Put(bytes, record + 60U, Crc32(bytes.data() + record, 60U), 4U);
+}
 Bytes Decision(const CommitGroupId& id, std::uint64_t created = 1U, std::optional<Bytes> tag = {},
     const CommitGroupId& directory = kDirectory) {
     CommitGroupDecision decision;
@@ -199,10 +204,7 @@ void TailShapes() {
     RejectWith("framing continues", [&] { (void)Scan(interior_header.bytes, inventory); });
     for (const auto past_end : {0U, 1U}) {
         auto swallowed = base; swallowed.Add(b).Add(c);
-        const auto declared = swallowed.bytes.size() - cut + past_end;
-        Put(swallowed.bytes, cut + 8U, declared, 8U);
-        Put(swallowed.bytes, cut + 48U, declared - 68U, 8U);
-        Put(swallowed.bytes, cut + 60U, Crc32(swallowed.bytes.data() + cut, 60U), 4U);
+        SetDecisionExtent(swallowed.bytes, cut, swallowed.bytes.size() - cut + past_end);
         const auto reject_swallowed = [&] {
             RejectWith("framing continues at offset " + std::to_string(swallowed.ends[2]),
                 [&] { (void)Scan(swallowed.bytes, inventory); });
@@ -218,10 +220,7 @@ void TailShapes() {
     for (const bool has_request : {false, true}) {
         auto swallowed = base;
         swallowed.Add(has_request ? SerializeCommitGroupDecision(requesting) : b).Add(c);
-        const auto declared = swallowed.bytes.size() - cut + 1U;
-        Put(swallowed.bytes, cut + 8U, declared, 8U);
-        Put(swallowed.bytes, cut + 48U, declared - 68U, 8U);
-        Put(swallowed.bytes, cut + 60U, Crc32(swallowed.bytes.data() + cut, 60U), 4U);
+        SetDecisionExtent(swallowed.bytes, cut, swallowed.bytes.size() - cut + 1U);
         constexpr std::size_t payload_prefix = kCommitRecordHeaderBytes + 88U;
         const auto id_bytes = has_request ? 1U : 0U;
         Put(swallowed.bytes, cut + kCommitRecordHeaderBytes + 40U,
@@ -229,6 +228,14 @@ void TailShapes() {
         RejectWith("framing continues at offset " + std::to_string(swallowed.ends[2]),
             [&] { (void)Scan(swallowed.bytes, inventory); });
     }
+    // The damaged first decision claims the separate, complete decision C as
+    // tag bytes through EOF. The unchecked length cannot exclude C.
+    auto tag_swallowed = base;
+    tag_swallowed.Add(Decision(kB, 1U, Bytes{})).Add(c);
+    SetDecisionExtent(tag_swallowed.bytes, cut, tag_swallowed.bytes.size() - cut + 4U);
+    Put(tag_swallowed.bytes, cut + kCommitRecordHeaderBytes + 48U, c.size() + 4U, 4U);
+    RejectWith("framing continues at offset " + std::to_string(tag_swallowed.ends[2]),
+        [&] { (void)Scan(tag_swallowed.bytes, inventory); });
     // A zeroed seal header leaves its nested decision header valid, so the scan
     // reports later framing; no build writes seals into a live journal.
     auto seal = base; seal.Add(Seal(b)); std::fill_n(seal.bytes.begin() + static_cast<std::ptrdiff_t>(cut), 64U, 0U);
@@ -238,26 +245,62 @@ void TailShapes() {
     auto embedded = base; embedded.Add(Decision(kB, 1U, Bytes(header.begin(), header.begin() + 64)));
     std::fill_n(embedded.bytes.begin() + static_cast<std::ptrdiff_t>(cut), 64U, 0U);
     RejectWith("framing continues", [&] { (void)Scan(embedded.bytes, inventory); });
-    // A structurally delimited tag can contain a complete checked record.
+    // A corroborated torn trailer can enclose a checked record in its tag.
     auto embedded_crc = base; embedded_crc.Add(Decision(kB, 1U, Bytes(header.begin(), header.end())));
-    auto embedded_torn = embedded_crc;
-    embedded_torn.bytes.pop_back();
-    tail(embedded_torn.bytes, cut);
-    embedded_crc.bytes.back() ^= 0x01U; tail(embedded_crc.bytes, cut);
+    for (const auto missing : {1U, 2U, 3U}) {
+        auto embedded_torn = embedded_crc;
+        embedded_torn.bytes.resize(embedded_torn.bytes.size() - missing);
+        tail(embedded_torn.bytes, cut);
+        embedded_torn.bytes.back() ^= 1U;
+        RejectWith("framing continues", [&] { (void)Scan(embedded_torn.bytes, inventory); });
+    }
+    embedded_crc.bytes.back() ^= 0x01U;
+    RejectWith("framing continues", [&] { (void)Scan(embedded_crc.bytes, inventory); });
     auto tag = header;
     tag.push_back(0xA5U);
     auto torn_tag = base;
     torn_tag.Add(Decision(kB, 1U, tag));
     torn_tag.bytes.resize(torn_tag.bytes.size() - 5U);  // Lose one value byte and the trailer.
-    tail(torn_tag.bytes, cut);
-    const auto separate = torn_tag.bytes.size();
+    RejectWith("framing continues", [&] { (void)Scan(torn_tag.bytes, inventory); });
     torn_tag.Add(c);
-    RejectWith("framing continues at offset " + std::to_string(separate), [&] { (void)Scan(torn_tag.bytes, inventory); });
+    RejectWith("framing continues", [&] { (void)Scan(torn_tag.bytes, inventory); });
     // A seal is refused wherever its header is valid, even when its body is torn.
     auto whole_seal = base; whole_seal.Add(Seal(b));
     RejectWith("seal records are not admitted", [&] { (void)Scan(whole_seal.bytes, inventory); });
     auto torn_seal = whole_seal; torn_seal.bytes.resize(torn_seal.bytes.size() - 20U);
     RejectWith("seal records are not admitted", [&] { (void)Scan(torn_seal.bytes, inventory); });
+}
+
+void DamagedTailReadBudget() {
+    Journal journal;
+    const auto cut = journal.bytes.size();
+    const auto inventory = Certify(journal.bytes, cut);
+    journal.Add(Decision(kA));
+    journal.bytes.back() ^= 1U;
+
+    constexpr std::size_t candidate_count = 8U;
+    constexpr std::size_t candidate_bytes = 16U * 1024U;
+    const auto first = journal.bytes.size();
+    auto header = Decision(kB);
+    header.resize(kCommitRecordHeaderBytes);
+    SetDecisionExtent(header, 0U, candidate_bytes);
+    for (std::size_t i = 0U; i < candidate_count; ++i) journal.Add(header);
+    journal.bytes.resize(first + (candidate_count - 1U) * header.size() + candidate_bytes);
+    for (std::size_t i = 0U; i < candidate_count; ++i) {
+        const auto at = first + i * header.size();
+        const auto checksum = Crc32(journal.bytes.data() + at, candidate_bytes - 4U);
+        Put(journal.bytes, at + candidate_bytes - 4U, checksum ^ 1U, 4U);
+    }
+    SetDecisionExtent(journal.bytes, cut, journal.bytes.size() - cut + 1U);
+
+    std::size_t bytes_read = 0U;
+    const CommitJournalReader read = [&](std::uint64_t at, std::span<std::uint8_t> out) {
+        assert(at <= journal.bytes.size() && out.size() <= journal.bytes.size() - at);
+        bytes_read += out.size();
+        std::copy_n(journal.bytes.data() + at, out.size(), out.begin());
+    };
+    RejectWith("candidate checks exceed byte budget", [&] { (void)ScanCommitJournal(inventory, journal.bytes.size(), read); });
+    assert(bytes_read >= candidate_bytes && bytes_read <= 3U * journal.bytes.size());
 }
 void Malformed() {
     Journal foreign; foreign.Add(Decision(kA, 1U, {}, kOtherDirectory));
@@ -419,7 +462,8 @@ int main(int argc, char** argv) {
     using Case = std::pair<std::string_view, void (*)()>;
     const std::array cases{Case{"leaf-name", LeafName}, Case{"empty", Empty}, Case{"certified-suffix", CertifiedSuffix},
         Case{"recovery-records", RecoveryRecords}, Case{"truncation", Truncation}, Case{"certified-bytes", CertifiedBytes}, Case{"tail-shapes", TailShapes},
-        Case{"malformed", Malformed}, Case{"groups", Groups}, Case{"recovery-index", RecoveryIndex},
+        Case{"damaged-tail-read-budget", DamagedTailReadBudget}, Case{"malformed", Malformed}, Case{"groups", Groups},
+        Case{"recovery-index", RecoveryIndex},
         Case{"inventory-binding", InventoryBinding},
         Case{"oversized", Oversized}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {

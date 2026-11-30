@@ -191,8 +191,7 @@ template <bool KeepReplay = true>
     // The ordinary replay tail test trusts a short header window or a
     // checked frame extent that reaches the end of the file.
     *reaches_end = false;
-    // Set once the whole frame is present and both CRCs match: a frame a
-    // crash cannot have cut, so any later failure is damage.
+    // A failure after the frame's checksums corroborate its layout is damage.
     *intact = false;
     const std::size_t remaining = wal.size() - cursor;
     if (remaining < kWalFrameFixedHeaderSize) {
@@ -230,7 +229,18 @@ template <bool KeepReplay = true>
     // Ordinary replay uses the checked header's declared extent for its tail
     // rule. Group discovery checks that extent separately if the body fails.
     *reaches_end = total64 >= file_remaining.value_or(remaining);
-    if (total64 > remaining) {
+    bool torn_trailer = false;
+    if constexpr (!KeepReplay) {
+        if (total64 > remaining && total64 - remaining < kWalFrameTrailerSize &&
+            remaining == file_remaining.value_or(remaining)) {
+            const auto trailer = cursor + header_size + body_size;
+            auto checksum = Crc32(wal.data() + cursor + header_size, body_size);
+            auto at = trailer;
+            for (; at < wal.size() && wal[at] == static_cast<std::uint8_t>(checksum); ++at) checksum >>= 8U;
+            torn_trailer = at == wal.size();
+        }
+    }
+    if (total64 > remaining && !torn_trailer) {
         // A crash inside one mutation's append: the frame is torn and is
         // ignored as a whole, which is what makes mutations all-or-nothing.
         *stop_reason = "partial_frame_body";
@@ -239,7 +249,7 @@ template <bool KeepReplay = true>
     const auto total = static_cast<std::size_t>(total64);
     const std::size_t records_begin = cursor + header_size;
     const std::size_t records_end = records_begin + body_size;
-    if (Crc32(wal.data() + records_begin, body_size) != ReadLe32(wal, records_end)) {
+    if (!torn_trailer && Crc32(wal.data() + records_begin, body_size) != ReadLe32(wal, records_end)) {
         *stop_reason = "frame_crc_mismatch";
         return false;
     }
@@ -463,6 +473,12 @@ template <bool KeepReplay = true>
             return false;
         }
     }
+    if constexpr (!KeepReplay) {
+        if (torn_trailer) {
+            *stop_reason = "partial_frame_trailer";
+            return false;
+        }
+    }
     frame->revision = revision;
     frame->commit_time_ms = commit_time_ms;
     frame->size = total;
@@ -483,21 +499,30 @@ template <bool KeepReplay = true>
     if (body_size > remaining - fixed - kWalFrameHeaderCrcSize - kWalFrameTrailerSize) return false;
     const auto last = wal.size() - kWalFrameHeaderCrcSize - body_size - kWalFrameTrailerSize;
     const auto prefix_crc = Crc32(wal.data() + at + kWalFrameMagicSize, length_at - kWalFrameMagicSize);
+    auto budget = remaining;
+    const auto charge = [&](std::size_t bytes) {
+        if (bytes > budget) throw std::runtime_error("commit group WAL: damaged TLV candidate checks exceed byte budget");
+        budget -= bytes;
+    };
     for (auto end = at + fixed; end <= last;) {
         const auto body = end + kWalFrameHeaderCrcSize;
         const auto next = body + body_size + kWalFrameTrailerSize;
         if (wal.size() - next >= fixed + kWalFrameHeaderCrcSize &&
             std::memcmp(wal.data() + next, kWalFrameMagic, kWalFrameMagicSize) == 0) {
             const auto later_crc = next + fixed + ReadLe16(wal, next + length_at);
-            if (later_crc <= wal.size() - kWalFrameHeaderCrcSize &&
-                Crc32(wal.data() + next + kWalFrameMagicSize, later_crc - next - kWalFrameMagicSize) == ReadLe32(wal, later_crc)) {
+            if (later_crc <= wal.size() - kWalFrameHeaderCrcSize) {
                 const auto length = end - at - fixed;
                 if (length > std::numeric_limits<std::uint16_t>::max() || next - at > kMaxWalFrameBytes) return false;
-                const std::array corrected{static_cast<std::uint8_t>(length), static_cast<std::uint8_t>(length >> 8U)};
-                auto crc = Crc32Extend(prefix_crc, corrected.data(), corrected.size());
-                crc = Crc32Extend(crc, wal.data() + at + length_at + corrected.size(),
-                    end - at - length_at - corrected.size());
-                if (crc == ReadLe32(wal, end)) return true;
+                const auto later_bytes = later_crc - next - kWalFrameMagicSize;
+                charge(later_bytes);
+                if (Crc32(wal.data() + next + kWalFrameMagicSize, later_bytes) == ReadLe32(wal, later_crc)) {
+                    const std::array corrected{static_cast<std::uint8_t>(length), static_cast<std::uint8_t>(length >> 8U)};
+                    charge(end - at - length_at);
+                    auto crc = Crc32Extend(prefix_crc, corrected.data(), corrected.size());
+                    crc = Crc32Extend(crc, wal.data() + at + length_at + corrected.size(),
+                        end - at - length_at - corrected.size());
+                    if (crc == ReadLe32(wal, end)) return true;
+                }
             }
         }
         if (last - end < kWalTlvHeaderSize) break;
@@ -551,7 +576,7 @@ template <bool KeepReplay = true>
         Crc32(wal.data() + body, end - body) == ReadLe32(wal, end)) {
         // The original body CRC establishes this boundary independently of
         // the declared body length, which can point inside the later frame.
-        return source.HasLaterFrameHeader(offset + (end - start) + kWalFrameTrailerSize - 1U);
+        return source.HasLaterGroupFrameHeader(offset + (end - start) + kWalFrameTrailerSize - 1U);
     }
     // Unchecked record lengths cannot advance the search start. Only exempt
     // VAR_PUT values whose separate value length agrees with the record length
@@ -575,7 +600,7 @@ template <bool KeepReplay = true>
         }
         return false;
     };
-    return (declared_bytes < source.Size() - offset && source.HasLaterFrameHeader(offset + declared_bytes - 1U)) ||
+    return (declared_bytes < source.Size() - offset && source.HasLaterGroupFrameHeader(offset + declared_bytes - 1U)) ||
         source.HasLaterCompleteFrame(offset + (body - start) - 1U, contains);
 }
 
@@ -874,6 +899,8 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
                 (features.incompat & kFeatureMessages) != 0U, (features.incompat & kFeatureWriteTags) != 0U,
                 &frame, &reason, &reaches_end, &intact,
                 source.Size() - offset, &schema)) {
+            if (reason == "partial_frame_trailer")
+                return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
             if (!intact) {
                 if (reason == "frame_crc_mismatch" || reason == "partial_frame_body") {
                     if (!HasFramingAfterDamagedBody(source, window, offset))
@@ -884,14 +911,14 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
                     // A tentative extent may be wrong in more than one field.
                     // A complete later frame makes the unchecked suffix ambiguous.
                     const bool later = reason == "frame_header_crc_mismatch" && !payload
-                        ? source.HasLaterFrameHeader(offset)
+                        ? source.HasLaterGroupFrameHeader(offset)
                         : HasFrameAfterDamagedTlvLength(window.bytes, window.offset) ||
                             source.HasLaterCompleteFrame(offset, [&](std::size_t at, std::size_t bytes) {
                                 return payload && at >= payload->first && at < payload->second && bytes <= payload->second - at;
                             });
                     if (!later)
                         return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
-                } else if (reaches_end || !source.HasLaterFrameHeader(offset)) {
+                } else if (reaches_end || !source.HasLaterGroupFrameHeader(offset)) {
                     return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
                 }
             }

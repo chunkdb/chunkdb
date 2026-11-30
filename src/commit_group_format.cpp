@@ -295,7 +295,7 @@ CommitRecordHeader InspectCommitGroupRecordHeader(Bytes bytes, const CommitGroup
     return header;
 }
 
-CommitDecisionExtent RecoverCommitDecisionExtent(
+std::optional<std::uint64_t> RecoverCommitDecisionBoundary(
     std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read) {
     constexpr auto start = kCommitRecordHeaderBytes + kDecisionPrefixBytes;
     if (available < start) return {};
@@ -318,27 +318,25 @@ CommitDecisionExtent RecoverCommitDecisionExtent(
         (!request && (user != 0U || id != 0U || !Zero(fingerprint))) || id > 64U ||
         ((flags & 2U) == 0U && tag != 0U) || tag > 256U || ((request || results > 1U) != (txn != 0U))) return {};
 
-    const auto tag_begin = start + user + id;
-    auto end = tag_begin + tag;
     const auto declared_payload_end = Reader(Bytes(header).subspan(8U)).UInt(8U) - 4U;
-    CommitDecisionExtent extent;
-    if (tag != 0U && end <= declared_payload_end && tag_begin < available)
-        extent.tag.emplace(tag_begin, std::min(end, available));
-    if (end > payload_limit || members > (payload_limit - end) / kCommitGroupMemberBytes) return extent;
+    auto end = start + user + id + tag;
+    if (end > payload_limit || members > (payload_limit - end) / kCommitGroupMemberBytes) return {};
     end += members * kCommitGroupMemberBytes;
-    if (results > (payload_limit - end) / kResultPrefixBytes) return extent;
+    if (results > (payload_limit - end) / kResultPrefixBytes) return {};
     std::array<std::uint8_t, kResultPrefixBytes> result{};
     for (std::uint64_t i = 0U; i < results; ++i) {
-        if (payload_limit - end < result.size()) return extent;
+        if (payload_limit - end < result.size()) return {};
         read(end, result);
         const auto name = Reader(Bytes(result).subspan(24U)).UInt(4U);
-        if (name == 0U || name > payload_limit - end - result.size()) return extent;
+        if (name == 0U || name > payload_limit - end - result.size()) return {};
         end += result.size() + name;
     }
-    if (available - end < 4U) return extent;
+    std::array<std::uint8_t, 4U> trailer{};
+    const auto surviving = static_cast<std::size_t>(std::min<std::uint64_t>(trailer.size(), available - end));
+    if (surviving == 0U || (surviving < trailer.size() && end != declared_payload_end)) return {};
 
-    // Restoring the two lengths and the header CRC must reproduce the original
-    // final CRC at the independently measured trailer.
+    // A corrected length must reproduce the complete original final CRC. At
+    // EOF the original length already matches, so compare the surviving bytes.
     Writer(std::span(header).subspan(8U, 8U)).UInt(end + 4U, 8U);
     Writer(std::span(header).subspan(48U, 8U)).UInt(end - kCommitRecordHeaderBytes, 8U);
     PutCrc(header, 60U);
@@ -350,10 +348,11 @@ CommitDecisionExtent RecoverCommitDecisionExtent(
         crc = Crc32Extend(crc, block.data(), amount);
         at += amount;
     }
-    std::array<std::uint8_t, 4U> trailer{};
-    read(end, trailer);
-    if (Reader(trailer).UInt(4U) == crc) extent.checked_record_end = end + trailer.size();
-    return extent;
+    read(end, std::span(trailer).first(surviving));
+    std::array<std::uint8_t, 4U> expected{};
+    Writer(expected).UInt(crc, 4U);
+    if (!std::equal(trailer.data(), trailer.data() + surviving, expected.data())) return {};
+    return end + surviving;
 }
 
 std::vector<std::uint8_t> SerializeCommitGroupDecision(const CommitGroupDecision& decision) {

@@ -7,3 +7,4 @@
 - Preserve embedded binary values and check disputed extents for intact later WAL frames and journal decisions. (#136)
 - Bind selected recovery observation capsules to checked owner trees and exact certified journal decisions. (#136)
 - Verify image and retained-empty observation sources and recheck the selected journal before returning recovery evidence. (#136)
+- Require checksum evidence for torn commit-group candidates and bound later-record verification work in journal and WAL discovery. (#136)
