@@ -362,7 +362,7 @@ Home-bucket growth builds a replacement under the admission lock and publishes i
 | [Backup enumeration and pin](../../src/backup_create.cpp#L249), [backup regular scan and lookup](../../src/backup_create.cpp#L312), [feed baseline](../../src/table_catalog.cpp#L674) | Backup uses ordered sets for both levels and consumes its outer iterator before unlocking. The resident regular iterator is used under the container lock. Feed baseline also collects coordinates in a set. |
 | [WAL barrier](../../src/barrier.cpp#L886), [feed sync](../../src/feed_slots.cpp#L787), [WAL reopen and shutdown](../../src/wal_writer.cpp#L949), [WAL stream close](../../src/wal_stream_pool.cpp#L510), [coordinate-index refresh](../../src/coordinate_index_store.cpp#L275) | Full scans copy keys and owners under the appropriate locks before downstream processing. Each entry participates regardless of scan order. The WAL stream pool identifies a resident chunk by its [object address](../../src/wal_stream_pool.cpp#L502). |
 
-##### Comparison and targets
+##### Benchmark method
 
 The fixed-seed command includes `flat` alongside the historical `current` node control at the same seeds, entry counts, insertion order and query sequences. Flat depth is slot displacement from the home bucket. On a displaced lookup the bit mask can skip intervening slots. The distribution rows separate depths 0, 1, 2, 3 or more, and the tree-indexed tail (`overflow`). The ordinary six-window lookup replica uses both flat registries. The opt-in `--lookup-breakdown` and `--lookup-query-hash` retain their node-based controls.
 
@@ -370,4 +370,51 @@ For each seed, `lookup_registry` compares the full outer fixture and the target'
 
 Insert measures loading a fresh registry with prebuilt owners and includes growth. Erase measures a locked find and point erase in fixture order for both layouts. Iteration reports ns per locked pass when full, after eviction down to one entry, and after eviction of the last entry. The `entries` field is the starting size for all three. Bytes per entry accounts for allocated flat slot capacity or live allocator requests from a separate node replay, excluding map objects, chunk objects, control blocks and allocator overhead. The `lookup_registry_tail` stress row forces a common home for 32 locked overflow insertions at 16,384 home buckets. It reports the allocation before and after the burst, the relocation count, the time for the growth insertion, and the mean time per burst insertion, each timing summarized across runs.
 
-On the 64-bit layout, a flat slot with live links and displacement metadata is expected to occupy 72 bytes. With no overflow the 256-entry outer fixture uses 527 slots (148.2 bytes per entry) and the 64-entry inner fixture uses 143 slots (160.9 bytes per entry). A singly populated regular registry starts with two slots. The larger footprint can affect `many` and the lock-held growth cost. Compare the fixed list and the ordinary six-window command against node-based main over eight fresh processes. Closing the box requires measuring the lookup pair against the 51.5 ns/op one-chunk target and the 235.0–241.4 ns/op main many-chunk band.
+##### Measurements on main `0d37ebbf` and flat `ae9584f7`
+
+Linux x86-64, AMD Ryzen 5 4600H, GCC 15.2.0, Release, one pinned logical CPU. The six-window command ran in six alternating pairs of fresh processes, starting with main in odd-numbered pairs. Each process used its OS-selected seed for the store and replica. The fixed-seed command ran once on each build. All processes exited successfully. Both commands used 16,384 chunks and 204,800 operations per lookup window, timed in 1,024-operation segments. A process or seed timing summarizes 15 runs. The six-window store used relaxed durability, `shared-mutex`, failpoints on, and checkpoints off.
+
+```sh
+taskset -c "$CPU" chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
+taskset -c "$CPU" chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 15 \
+    --lookup-seed 5112720426223292363 --lookup-seed 6453775615100427814 --lookup-seed 9473890466481957045
+```
+
+Six-window process medians are in paired run order. Positive paired savings mean the flat build took less time.
+
+| Window | Main (ns/op) | Flat (ns/op) | Median paired saving (ns/op) |
+| --- | --- | --- | ---: |
+| Lookup one | 61.1, 64.2, 75.3, 64.2, 74.1, 66.5 | 53.5, 53.1, 53.9, 53.1, 53.1, 53.1 | 12.25 |
+| Lookup many | 228.8, 229.1, 230.3, 235.7, 227.1, 231.8 | 173.3, 175.2, 172.8, 178.6, 173.0, 173.4 | 56.30 |
+| Read one | 196.3, 196.7, 210.1, 197.1, 213.9, 196.2 | 172.5, 171.1, 170.9, 175.7, 172.3, 170.5 | 25.65 |
+| Read many | 653.5, 652.5, 655.0, 651.0, 652.5, 655.3 | 504.2, 491.7, 504.6, 512.6, 506.6, 499.5 | 149.85 |
+| Write one | 1940.1, 1949.0, 1960.2, 1930.3, 1980.4, 1939.6 | 1947.3, 1945.0, 1954.3, 1944.2, 1949.0, 1957.8 | −1.60 |
+| Write many | 2679.4, 2689.4, 2677.2, 2672.7, 2688.3, 2677.6 | 2534.3, 2534.6, 2533.6, 2536.4, 2525.6, 2532.8 | 144.95 |
+
+Both lookup windows, both read windows and write many improve in all six pairs. Write one moves in both directions with a median paired difference of 1.6 ns/op, about 0.08%. The spread of one-chunk lookup process medians narrows from 14.2 to 0.8 ns/op across the six process seeds.
+
+Fixed-seed cells give **one / many ns/op**. Node depth is the outer / inner predecessor count for `one` on both builds. The flat target is at its home slot in both registries on all three seeds.
+
+| Replay seed | Main `current` | Branch `current` | Branch `flat` | Node depth |
+| --- | ---: | ---: | ---: | ---: |
+| `5112720426223292363` | 58.4 / 133.0 | 57.8 / 134.3 | 39.1 / 99.9 | 0 / 0 |
+| `6453775615100427814` | 76.4 / 134.1 | 76.9 / 131.5 | 39.1 / 97.0 | 0 / 1 |
+| `9473890466481957045` | 70.7 / 134.1 | 70.3 / 134.5 | 39.5 / 99.2 | 1 / 0 |
+
+Registry measurements below are ranges of the three per-seed medians on the branch. Iteration uses ns per pass, and other timings use ns per operation. At the measured sizes the flat arrays use 527 and 143 slots, respectively, at 72 bytes per slot.
+
+| Metric | Outer node | Outer flat | Inner node | Inner flat |
+| --- | ---: | ---: | ---: | ---: |
+| Controlled lookup at depth 0 | 26.1–26.6 | 19.8–20.4 | 27.0–27.3 | 20.0–20.5 |
+| Controlled lookup at depth 1 | 40.4–44.6 | 22.2–22.4 | 40.6–45.1 | 22.3–22.4 |
+| Controlled lookup at depth 2 | 55.0–58.8 | 23.3–23.7 | 56.3–59.9 | 23.3–23.6 |
+| Insert | 125.2–135.6 | 90.8–108.3 | 233.5–239.0 | 163.7–170.2 |
+| Locked find and erase | 107.8–109.9 | 33.8–34.6 | 159.3–179.0 | 66.6–75.3 |
+| Full iteration | 856.5–883.6 | 1214.5–1237.7 | 97.5–99.3 | 194.0–195.4 |
+| Iteration with one survivor | 6.8–6.9 | 7.9 | 7.1–7.5 | 8.6–8.7 |
+| Empty iteration | 6.5 | 6.9–7.0 | 6.5 | 7.1–7.3 |
+| Allocated bytes per entry | 73.7 | 148.2 | 63.9 | 160.9 |
+
+The overflow stress burst reallocates once per seed. The array grows from 1,180,728 to 1,328,256 bytes and the growth insertion takes 81.6–92.1 µs across the three seed medians. Flat insertion and erase are faster in the natural fixture, with higher memory use and slower full scans.
+
+The ordinary flat lookup pair is 1.6–2.4 ns/op above the archived 51.5 ns/op target at the process-median level. Individual branch run medians reach 50.9 ns/op. The residual is in the timed two-map replica window. The ordinary logs report seeds but lack per-stage timings and probe depths, and the archived pre-seeding build was measured in a separate session. The fixed-seed sweep runs without store warm-up or the preceding read and write windows. Its 39.1–39.5 ns/op results establish the advantage over the node control in that harness. The record leaves the residual component unidentified and the 51.5 ns/op target open.
