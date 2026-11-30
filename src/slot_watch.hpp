@@ -44,7 +44,8 @@ struct FeedDeliveryTestHook {
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
         kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
         kAfterSlotCancel, kAfterSlotSocketClose,
-        kBeforeListenerPublication, kAfterListenerPublication, kAfterAcceptError,
+        kBeforeListenerPublication, kAfterListenerPublication, kAfterAcceptError, kBeforeListenerPoll,
+        kBeforeHandshakeDeadlineService,
         kBeforeIoPoll, // Passes the number of watch sockets polled.
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
@@ -58,6 +59,7 @@ struct FeedDeliveryTestHook {
     virtual bool HoldReplyWrite(std::uint64_t) { return false; }
     // Inject the socket error for this send attempt, or use the real syscall.
     virtual std::optional<int> PlainReplySendError(std::uint64_t, int) { return std::nullopt; }
+    virtual std::optional<int> ListenerPollError() { return std::nullopt; }
     virtual std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept { return delay; }
     virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.

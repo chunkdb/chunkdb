@@ -24,7 +24,7 @@ The counts exclude setup and transport overhead. A pipeline can already remove t
 
 ## Current path
 
-The listener thread waits on the nonblocking listening socket and a shutdown wake channel with `poll` or `WSAPoll`. If readiness goes stale, `accept` returns would-block and the listener waits again. Resource errors such as descriptor exhaustion suppress listener interest for the existing 250 ms backoff. Stop wakes either wait. The listener thread closes its own socket after removing its publication, then joins the connection owners. It configures each accepted socket before publishing it to `IdleIo` ([listener](../../src/server.cpp), [accept backoff](../../src/server_socket.cpp#L395), [handoff](../../src/server_idle.cpp#L95)).
+The listener thread waits on the nonblocking listening socket and a shutdown wake channel with `poll` or `WSAPoll`. If readiness goes stale, `accept` returns would-block and the listener waits again. Accept resource errors such as descriptor exhaustion suppress listener interest for 250 ms. A poll resource failure uses the same interval on a stop-aware condition because the poll of the wake channel itself may fail. A broken listener or wake channel ends the run. Stop wakes these waits as soon as it publishes the stop state, before collecting statements for cancellation. The listener thread closes its own socket after removing its publication, then joins the connection owners. It configures each accepted socket before publishing it to `IdleIo` ([listener](../../src/server.cpp), [accept backoff](../../src/server_socket.cpp#L395), [handoff](../../src/server_idle.cpp#L95)).
 
 `IdleIo` owns idle connections, partial requests, PROXY headers, TLS handshakes, HELLO and authentication, and unfinished ordinary replies. It waits using epoll on Linux, kqueue on macOS and FreeBSD, or a reused `WSAPoll` or `poll` array. TLS reads and handshakes track `SSL_ERROR_WANT_READ` or `SSL_ERROR_WANT_WRITE` on the nonblocking socket. A queued complete statement, a line credit refusal, and the FIFO for payload credit park with the I/O owner. The ordinary workers' pending queue condition variable is shared across connections ([initialization](../../src/server_idle.cpp#L209), [TLS handshake](../../src/server_idle.cpp#L1088), [framing](../../src/server_idle.cpp#L393), [worker queue](../../src/server.cpp#L661)).
 
@@ -43,7 +43,7 @@ Each ordinary request read still takes at most 4096 bytes. Line credit covers th
 
 | Phase | Readiness and bounds |
 | --- | --- |
-| TLS handshake and writes | `IdleIo` retries `SSL_accept` on the requested readiness within the handshake interval. An ordinary TLS reply attempts at most one 16 KiB record per write attempt. A retry keeps the exact buffer, offset and offered length. Remaining output stays reserved until completion or close, and a successful write renews the progress deadline for remaining bytes. [Handshake and writer](../../src/server_idle.cpp) |
+| TLS handshake and writes | `IdleIo` checks the handshake deadline before each `SSL_accept` attempt, including when the last record is readable. An ordinary TLS reply attempts at most one 16 KiB record per write attempt. A retry keeps the exact buffer, offset and offered length. Remaining output stays reserved until completion or close, and a successful write renews the progress deadline for remaining bytes. [Handshake and writer](../../src/server_idle.cpp) |
 | Requests larger than a receive buffer | The parameter decoder retains its cursor across reads while `IdleIo` owns the socket. After a worker consumes a buffered or briefly received fragment, it parks the incomplete request. The checked request reservation covers the whole retained payload. Each frame header and body has its own absolute interval after login. A wait for payload credit has a separate bounded interval in the FIFO. [Worker handoff](../../src/server_connection.cpp#L254), [framing and credit](../../src/server_idle.cpp#L393) |
 | Replication pushes | `FeedIo` owns `WATCH REPLICATION` after the WATCH reply and writes pushes on its shared poller using the ordinary feed's TLS or scatter-write path. When an ordinary watch exceeds its output share, the feed discards unsent pushes and queues `resync`, preserving a partial or pinned frame. Slot watches track write progress for excess frames or member output, with separate configured ACK deadlines where applicable. `APPLY` receives a complete frame through ordinary request admission, then runs storage work on a worker. [Feed transport](../../src/server_feed.cpp), [APPLY](../../src/engine_cql.cpp#L3882) |
 | Connection admission | The listener waits only for readiness, the 250 ms resource backoff or shutdown. `IdleIo` acquires the source handshake ticket and serves the greeting within its transport intervals. Complete ordinary statements that cannot enter the bounded worker queue stay on `IdleIo`; HELLO and session controls use reserved admission. [Listener](../../src/server.cpp), [handshake and statement dispatch](../../src/server_idle.cpp) |
@@ -79,7 +79,7 @@ The first gathering change (`9e841de7`) let a worker stage a small reply when it
 
 Portable poll backends still scan their arrays, and publication wakes and slot sweeps still visit subscriptions. Broader gathering across authenticated admission, configured statement deadlines and parameter frames is a separate optimization. Decision-entered, streaming and transaction boundaries constrain those extensions.
 
-Paired runs for registered readiness, gathering and the quiet handoff remain part of verification. Record absolute blocks/s and p50/p99 for world, canvas and simulation using the method below.
+The #138 closure change needs paired candidate runs for registered readiness, gathering and the quiet handoff. Record absolute blocks/s and p50/p99 for world, canvas and simulation using the method below.
 
 ### Feed delivery costs
 
@@ -124,7 +124,15 @@ For idle-slot scheduling, measure an additional interval with 64 slot watches an
 
 ## Measurements
 
-Each run is recorded here with its numbers, machine, build and run count before the change it measures merges.
-Paired results for registered readiness polling on `IdleIo` and `FeedIo` are pending.
-Paired depth-one and burst results for PING and point reply gathering are pending before merge, including blocks/s and p50/p99 for world, canvas and simulation.
-Paired quiet-handoff and depth-one TLS results for the handoff change are pending before merge.
+The `wsec59` depth-one budget window compared Release builds at `a3bcae2e` and `25c6fa28` on a Ryzen 5 4600H (6 cores, 12 threads, 30.22 GiB), Linux 7.0.0-43 x86-64. It used ten alternating runs per build, no watches, a 5000 ms I/O timeout, and 16 × 16 chunks. The relaxed profile used four clients and workers, 200,000 requests per run and a 2048-block keyspace per axis. The fsync-WAL profile used 16 clients and workers, 5,000 requests per run and a 256-block keyspace per axis. The table reports medians across runs.
+
+| Profile | Workload | Blocks/s before → after | p50 ms before → after | p99 ms before → after |
+| --- | --- | ---: | ---: | ---: |
+| relaxed | world | 3,839,333 → 3,785,127 | 0.049 → 0.049 | 0.139 → 0.138 |
+| relaxed | canvas | 9,691,589 → 9,829,223 | 0.052 → 0.052 | 0.192 → 0.190 |
+| relaxed | simulation | 12,997,803 → 13,026,413 | 0.053 → 0.052 | 0.157 → 0.159 |
+| fsync-WAL | world | 481,495 → 468,130 | 2.291 → 2.292 | 5.875 → 6.379 |
+| fsync-WAL | canvas | 1,321,115 → 1,307,592 | 2.431 → 2.431 | 4.987 → 5.047 |
+| fsync-WAL | simulation | 2,953,498 → 3,009,926 | 0.436 → 0.427 | 3.564 → 3.495 |
+
+This budget window spans multiple changes and ends before the listener patch. Candidate pairs for the listener and backup changes, and the isolated readiness, burst-gathering, paced handoff and TLS cases, remain pending.

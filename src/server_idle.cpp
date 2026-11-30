@@ -61,6 +61,14 @@ void LogTransportTimeout(SocketHandle socket, std::string_view peer, const Conne
 void LogTransportTimeout(const ServerConnection& connection, const ConnectionTermination& termination) {
     LogTransportTimeout(connection.socket, connection.peer_endpoint, termination);
 }
+void LogHandshakeTimeout(const ServerConnection& connection) {
+    LogTransportTimeout(connection, MakePhaseDeadlineTermination("handshake", "handshake deadline exceeded"));
+}
+bool HandshakeExpired(const ServerConnection& connection) {
+    if (std::chrono::steady_clock::now() < connection.handshake_deadline) return false;
+    LogHandshakeTimeout(connection);
+    return true;
+}
 }
 
 IdleIo::IdleIo(ChunkServer& server)
@@ -1035,6 +1043,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
     using Phase = ServerConnection::Phase;
     if (connection.phase == Phase::kStarting && !Initialize(connection)) return false;
     if (connection.phase == Phase::kProxy) {
+        if (HandshakeExpired(connection)) return false;
         std::array<char, proxy_protocol::kPrefixBytes + proxy_protocol::kMaxPayloadBytes> bytes{};
         const auto need = connection.proxy_size - connection.proxy_header.size();
         const auto count = static_cast<int>(recv(connection.socket, bytes.data(), static_cast<int>(need), 0));
@@ -1084,6 +1093,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
                 if (!connection.tls) return false;
                 SSL_set_fd(connection.tls, static_cast<int>(connection.socket));
             }
+            if (HandshakeExpired(connection)) return false;
             ERR_clear_error();
             const auto result = SSL_accept(connection.tls);
             if (result != 1) {
@@ -1152,10 +1162,7 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
     if (alive && !connection->session.greeted && !DelayedLoginReply(*connection) &&
         now >= connection->handshake_deadline) {
         if (connection->phase == Phase::kTls || connection->phase == Phase::kProxy) {
-            LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
-                {"phase", "handshake"}, {"reason", "timeout"}, {"error", "handshake deadline exceeded"},
-                {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
-            });
+            LogHandshakeTimeout(*connection);
             alive = false;
         } else if (connection->phase == Phase::kReply) alive = false;
         else {
@@ -1471,7 +1478,9 @@ void IdleIo::Run() {
                     const auto found = clients.find(*token);
                     if (found != clients.end()) {
                         const auto& connection = *found->second.connection;
-                        if (connection.phase == Phase::kInput && !connection.read_ready)
+                        if (connection.phase == Phase::kTls || connection.phase == Phase::kProxy)
+                            hook->Run(FeedDeliveryTestHook::Point::kBeforeHandshakeDeadlineService, connection.session.connection_id);
+                        else if (connection.phase == Phase::kInput && !connection.read_ready)
                             hook->Run(FeedDeliveryTestHook::Point::kBeforeInputDeadlineService, connection.session.connection_id);
                     }
                 }

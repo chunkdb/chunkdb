@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -4510,13 +4511,52 @@ void TestBytewiseRequestAfterIdleHandoff(bool tls) {
 
 template <typename Client>
 void TestLargePartialBodyReleasesWorker(bool tls) {
-    PipelineIoObserver observer;
-    std::atomic<std::size_t> queued{0U};
+    struct BodyObserver : chunkdb::FeedDeliveryTestHook {
+        PipelinePause before_read{"idle I/O before reading pipelined input"};
+        std::atomic<bool> pause_scan{true};
+        std::atomic<bool> observe_body{true};
+        std::atomic<std::size_t> queued{0U};
+        chunkdb::ChunkServer* server = nullptr;
+        std::uint64_t id = 0U;
+        std::string prefix;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::size_t received = 0U;
+        std::thread::id worker{};
+
+        void Run(Point point, std::size_t value) override {
+            if (point == Point::kBeforeQueuedStopScan && pause_scan.exchange(false)) before_read.Hold();
+            if (value != id) return;
+            if (point == Point::kAfterStatementQueued) ++queued;
+            if (point == Point::kBeforeStatementStart && queued.load() == 1U) {
+                const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*server, id);
+                assert(connection && std::string_view(connection->pending.bytes).substr(connection->pending.cursor) == prefix);
+                std::lock_guard lock(mutex);
+                worker = std::this_thread::get_id();
+            }
+        }
+        std::size_t ClientReadChunk(std::uint64_t connection, std::span<char>, std::size_t count) override {
+            if (connection != id || !observe_body.load()) return count;
+            {
+                std::lock_guard lock(mutex);
+                assert(std::this_thread::get_id() != worker);
+                received += count;
+            }
+            changed.notify_all();
+            return count;
+        }
+        void WaitForBytes(std::size_t offset) {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return received >= offset; }));
+            assert(received == offset);
+        }
+    } observer;
     auto config = OneWorkerConfig();
     config.tls_enabled = tls;
     config.client_io_timeout_ms = 30000U;
     ServerHarness harness(tls ? "large-partial-body-tls" : "large-partial-body-plain", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { PipelinePause& pause; ~Release() { pause.Release(); } } release{observer.before_read};
     Client other("127.0.0.1", harness.port);
     other.SetReadDeadline(std::chrono::seconds(10));
     other.Hello();
@@ -4526,28 +4566,33 @@ void TestLargePartialBodyReleasesWorker(bool tls) {
     Client writer("127.0.0.1", harness.port);
     writer.SetReadDeadline(std::chrono::seconds(10));
     writer.SendLine("HELLO 3");
-    const auto id = std::stoull(ReadHelloReply(writer).at("connection_id"));
-    observer.on_event = [&queued, id](auto point, std::size_t value) {
-        if (point == PipelineIoObserver::Point::kAfterStatementQueued && value == id) ++queued;
-    };
+    observer.id = std::stoull(ReadHelloReply(writer).at("connection_id"));
+    observer.server = harness.server.get();
+    observer.prefix = "SET BLOCK 0 0 IN payload v=$1\r\n$8193\r";
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
-    std::size_t received = 0U;
+    chunkdb::FeedDeliveryTestAccess::WakeTransport(*harness.server);
+    observer.before_read.Wait();
+    const auto first_send = "PING\r\n" + observer.prefix;
+    writer.SendBytes(first_send);
+    observer.before_read.Release();
+    assert(writer.ReadLine() == "+PONG\r\n");
+    std::size_t received = first_send.size();
     const auto send_part = [&](std::string_view part) {
-        observer.SendChunk(writer, id, std::string(part));
+        writer.SendBytes(std::string(part));
         received += part.size();
-        observer.WaitForOffset(received);
+        observer.WaitForBytes(received);
     };
     const auto ping_while_incomplete = [&] {
+        other.SetReadDeadline(std::chrono::seconds(10));
         other.SendLine("PING");
         assert(other.ReadLine() == "+PONG\r\n");
-        assert(queued.load() == 0U);
+        assert(observer.queued.load() == 1U);
     };
     std::string body(8193U, 'x');
     body[4095U] = '\r';
     body[4096U] = '\n';
     body.back() = '\0';
     const std::string_view bytes(body);
-    send_part("SET BLOCK 0 0 IN payload v=$1\r\n$8193\r");
     send_part("\n");
     send_part(bytes.substr(0U, 4095U));
     send_part(bytes.substr(4095U, 1U));
@@ -4557,6 +4602,7 @@ void TestLargePartialBodyReleasesWorker(bool tls) {
     send_part("\r");
     ping_while_incomplete();
     send_part("\nPING\r\n");
+    observer.observe_body.store(false);
     (void)ReadVersion(writer);
     assert(writer.ReadLine() == "+PONG\r\n");
     writer.SendLine("GET BLOCK 0 0 FROM payload COLUMNS v");
@@ -5631,6 +5677,81 @@ void TestListenerStaleReadiness(bool tls) {
     harness.JoinStopped();
 }
 
+void TestListenerWakesBeforeStatementCollection() {
+    struct StopObserver : chunkdb::FeedDeliveryTestHook {
+        PipelinePause listener{"listener about to poll"};
+        PipelinePause worker{"worker with an active statement"};
+        PipelinePause collection{"Stop before statement collection"};
+        std::promise<void> run_draining;
+        bool accepted_nudge = false;
+        bool listener_held = false;
+
+        void Run(Point point, std::size_t value) override {
+            if (point == Point::kBeforeAccept) accepted_nudge = true;
+            if (point == Point::kBeforeListenerPoll && accepted_nudge && !std::exchange(listener_held, true)) listener.Hold();
+            if (point == Point::kBeforeWorkerHandle) worker.Hold();
+            if (point == Point::kAfterRunningStopPublication && value != 0U) collection.Hold();
+            if (point == Point::kAfterRunPendingStop) run_draining.set_value();
+        }
+    } hook;
+    ServerHarness harness("listener-wake-before-collection", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release {
+        StopObserver& hook;
+        ~Release() { hook.listener.Release(); hook.worker.Release(); hook.collection.Release(); }
+    } release{hook};
+    RawClient client("127.0.0.1", harness.port);
+    const auto id = HelloId(client);
+    chunkdb::FeedDeliveryTestAccess::SetPendingObserverHook(*harness.server, &hook);
+    // Wake any poll already underway so the next poll is held at the hook.
+    RawClient nudge("127.0.0.1", harness.port);
+    hook.listener.Wait();
+    client.SendLine("PING");
+    hook.worker.Wait();
+    assert(chunkdb::FeedDeliveryTestAccess::CurrentStatement(*harness.server, id));
+    auto draining = hook.run_draining.get_future();
+    auto stopping = std::async(std::launch::async, [&] { harness.server->Stop(); });
+    hook.collection.Wait();
+    hook.listener.Release();
+    const bool woke = draining.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    hook.collection.Release();
+    hook.worker.Release();
+    stopping.get();
+    harness.JoinStopped();
+    assert(woke);
+}
+
+void TestListenerPollResourceErrorPreservesSessions() {
+    struct PollFailure : chunkdb::FeedDeliveryTestHook {
+        std::atomic<bool> fail{true};
+        void Run(Point, std::size_t) override {}
+        std::optional<int> ListenerPollError() override {
+            if (!fail.exchange(false)) return std::nullopt;
+#ifdef _WIN32
+            return WSAENOBUFS;
+#else
+            return ENOMEM;
+#endif
+        }
+    } hook;
+    ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
+    ServerHarness harness("listener-poll-resource-error", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    RawClient existing("127.0.0.1", harness.port);
+    (void)HelloId(existing);
+    chunkdb::FeedDeliveryTestAccess::SetPendingObserverHook(*harness.server, &hook);
+    RawClient newcomer("127.0.0.1", harness.port);
+    newcomer.SetReadDeadline(std::chrono::seconds(10));
+    // One further accept forces a fresh poll even if installing the hook
+    // raced the previous poll. Wait for the failure before using the session.
+    assert(logs.WaitContains("server listener cannot poll", std::chrono::seconds(5)));
+    existing.SendLine("PING");
+    assert(existing.ReadLine() == "+PONG\r\n");
+    newcomer.Hello();
+    newcomer.SendLine("PING");
+    assert(newcomer.ReadLine() == "+PONG\r\n");
+}
+
 // While ALTER TABLE waits for a lease to drain, SHOW METRICS answers at once
 // without that table's store samples, and the server stops without waiting
 // for either.
@@ -5782,6 +5903,78 @@ void TestSlowClientTimeoutReleasesWorker() {
 }
 
 #ifdef CHUNKDB_WITH_OPENSSL
+void TestTlsFinishedAtExpiredHandshakeDeadline() {
+    struct HandshakeObserver : chunkdb::FeedDeliveryTestHook {
+        PipelinePause expired{"TLS handshake deadline due"};
+        std::uint64_t id = 0U;
+        void Run(Point point, std::size_t value) override {
+            if (point != Point::kBeforeHandshakeDeadlineService) return;
+            id = value;
+            expired.Hold();
+        }
+    } hook;
+    ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
+    auto config = OneWorkerConfig();
+    config.tls_enabled = true;
+    config.client_io_timeout_ms = 3000U;
+    ServerHarness harness("late-tls-finished", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { PipelinePause& pause; ~Release() { pause.Release(); } } release{hook.expired};
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    RawClient peer("127.0.0.1", harness.port);
+    peer.SetReadDeadline(std::chrono::seconds(10));
+
+    // Drive the client with memory BIOs to hold back its valid TLS 1.3
+    // Finished flight while exchanging every earlier record over TCP.
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    assert(context && SSL_CTX_set_min_proto_version(context.get(), TLS1_3_VERSION) == 1);
+    SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
+    std::unique_ptr<SSL, decltype(&SSL_free)> tls(SSL_new(context.get()), SSL_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> input(BIO_new(BIO_s_mem()), BIO_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
+    assert(tls && input && output);
+    SSL_set_bio(tls.get(), input.release(), output.release());
+    const auto take_output = [&] {
+        auto* bio = SSL_get_wbio(tls.get());
+        std::string data(BIO_ctrl_pending(bio), '\0');
+        if (!data.empty()) assert(BIO_read(bio, data.data(), static_cast<int>(data.size())) == static_cast<int>(data.size()));
+        return data;
+    };
+    std::string finished;
+    for (;;) {
+        ERR_clear_error();
+        const int result = SSL_connect(tls.get());
+        const int error = result == 1 ? SSL_ERROR_NONE : SSL_get_error(tls.get(), result);
+        auto flight = take_output();
+        if (result == 1) {
+            finished = std::move(flight);
+            break;
+        }
+        assert(error == SSL_ERROR_WANT_READ);
+        if (!flight.empty()) peer.SendBytes(flight);
+        std::string header;
+        peer.ReadExactTo(5U, [&](std::string_view bytes) { header.append(bytes); });
+        const auto size = static_cast<std::size_t>(static_cast<unsigned char>(header[3])) * 256U +
+            static_cast<unsigned char>(header[4]);
+        const auto feed = [&](std::string_view bytes) {
+            assert(BIO_write(SSL_get_rbio(tls.get()), bytes.data(), static_cast<int>(bytes.size())) == static_cast<int>(bytes.size()));
+        };
+        feed(header);
+        peer.ReadExactTo(size, feed);
+    }
+    assert(!finished.empty());
+
+    hook.expired.Wait();
+    const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*harness.server, hook.id);
+    assert(connection && Clock::now() >= connection->handshake_deadline);
+    peer.SendBytes(finished);
+    assert(chunkdb::server_detail::WaitForSocketReady(connection->socket, true, false, std::chrono::seconds(5), nullptr) ==
+        chunkdb::server_detail::SocketWaitResult::kReady);
+    hook.expired.Release();
+    assert(peer.WaitForClose(std::chrono::seconds(5)));
+    assert(peer.Received().empty());
+    assert(logs.Contains("phase=handshake reason=timeout error=\"handshake deadline exceeded\""));
+}
+
 void TestTlsHandshakeDeadlineReleasesWorker() {
     ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
 
@@ -10545,12 +10738,15 @@ int main(int argc, char** argv) {
         run("TestDeliveryHookNeedsTransports", TestDeliveryHookNeedsTransports);
         run("TestPortZeroReportsPickedPort", TestPortZeroReportsPickedPort);
         run("TestListenerStaleReadiness", [] { TestListenerStaleReadiness<RawClient>(false); });
+        run("TestListenerWakesBeforeStatementCollection", TestListenerWakesBeforeStatementCollection);
+        run("TestListenerPollResourceErrorPreservesSessions", TestListenerPollResourceErrorPreservesSessions);
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestTlsListenerStaleReadiness", [] { TestListenerStaleReadiness<TlsClient>(true); });
 #endif
         run("TestSlowClientTimeoutReleasesWorker", TestSlowClientTimeoutReleasesWorker);
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestTlsHandshakeDeadlineReleasesWorker", TestTlsHandshakeDeadlineReleasesWorker);
+        run("TestTlsFinishedAtExpiredHandshakeDeadline", TestTlsFinishedAtExpiredHandshakeDeadline);
         run("TestTlsTrickledRecordIsBounded", TestTlsTrickledRecordIsBounded);
         run("TestTlsKeyUpdateIsNotARequest", TestTlsKeyUpdateIsNotARequest);
         run("TestLoginOverTls", TestLoginOverTls);
