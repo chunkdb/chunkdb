@@ -24,6 +24,7 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/change_feed.hpp"
+#include "chunkdb/checked_shared_mutex.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "chunkdb/migration_health.hpp"
 #include "chunkdb/geometry.hpp"
@@ -598,7 +599,7 @@ struct CatalogTxnLease {
     Table::Lease lease;
 };
 
-// The tables of one data directory (docs/STORAGE_FORMAT.md Section 1):
+// The tables of one data directory (docs/storage-format/directory-layout.md):
 // `chunkdb.manifest`, the writer lock, and one store per `tables/<name>/`.
 // Tables share one StoreResources, so the cache and WAL-stream budgets cover
 // all of them.
@@ -926,7 +927,7 @@ class TableCatalog {
     void MoveToDropped(const std::filesystem::path& dir, const std::string& name, const std::string& operation = {},
         bool remove_tree = true);
     // The grant change of a DROP TABLE or RENAME TO, journaled before the
-    // directory move that commits it (docs/STORAGE_FORMAT.md, pending
+    // directory move that commits it (docs/storage-format/named-migrations.md, pending
     // migration decision version 2).
     struct GrantJournal;
     // Under operations_mutex_: locks `users` when present and returns the journal
@@ -1000,7 +1001,7 @@ class TableCatalog {
     std::set<std::string, std::less<>> active_staging_;
     // Successor epochs reserved through promotion replay under operations_mutex_.
     std::set<StoreId> opening_promotion_epochs_;
-    mutable std::shared_mutex tables_mutex_;
+    mutable detail::CheckedSharedMutex tables_mutex_ = detail::MakeCheckedSharedMutex("TableCatalog::tables_mutex_");
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables_;
     // Out of service until RecoverTable; disjoint from tables_, which
     // tables_mutex_ guards with it.

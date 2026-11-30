@@ -17,7 +17,7 @@ Spawned-server reports include `chunk_lock_mode`, a boolean `failpoints` for com
 - `--tests takeover --clients 1 --pipeline 1` measures idle connect→HELLO→WATCH TAKEOVER→old-owner closure cycles and requires no watch or read metadata.
 - Takeover performs no mutations or ACKs; initial slot creation/ownership and final UNWATCH/DROP are excluded from its timing and request counts.
 - `--failed-logins N` requires `--user` and starts N clients once every measured client has logged in; each logs in as that user with a wrong password, one login after another, until the measured clients finish, and makes at least one attempt.
-- The server delays each failure and ban reply (see [protocol](../docs/PROTOCOL.md)), so the measured latencies show whether those held replies slow logged-in clients; the failures ban the bench's address, and the next scenario starts after the ban ends.
+- The server delays each failure and ban reply (see [protocol](../docs/protocol/transport-and-greeting.md)), so the measured latencies show whether those held replies slow logged-in clients; the failures ban the bench's address, and the next scenario starts after the ban ends.
 - Results add `failed_logins`, the failure and ban replies received, and the report adds `failed_login_clients`; takeover does not take the option.
 - `--idle-connections N` opens N more connections before each scenario, logs each in like a measured client, and keeps them silent until the scenario ends; spawn mode then raises the server's idle connection timeout to its maximum, and an external server's `--idle-connection-timeout-ms` must outlast the run.
 - The bench holds both ends of each idle connection against a spawned server, so its descriptor limit must exceed twice N plus the measured clients; the report adds `idle_connections`, and takeover does not take the option.
@@ -82,6 +82,12 @@ After a rebase, that growth updates the buffer policy's byte bookkeeping and tak
 Each store directory is checked and cleaned independently. The outer workspace is removed only when empty, so a replaced run directory is preserved. Pass `--keep-data` to retain the workspace at the reported path. `chunkdb_bench` places the raw and typed stores inside that workspace.
 
 Large-world repeats close their stores before cleanup, after the measured work. In `sparse-writes`, `--close-store` includes the close time in the report.
+
+For `chunkdb_large_world_bench --scenario sparse-writes`, `--system-stats` supports up to 1024 writers and prints one `sparse_system` line per repeat and phase to stderr. Match `phase=warmup` and `phase=write` by `run` to the same stdout row. The diagnostics use the process, host, sampler and engine counters described above, plus eviction probe, recency skip, candidate refill and no-progress deltas. Store open, close and workspace cleanup are outside both windows.
+
+On Linux, every writer samples itself at both boundaries of its write loop. `writer_cpu_s` sums thread CPU-clock time for the writers counted in `writers_measured`. When scheduler accounting is enabled and readable at both boundaries for all sampled writers, `writer_runqueue_s` and `writer_off_cpu_s` report runnable delay and the remaining elapsed sample time after subtracting CPU time and runnable delay. `writer_sampling_skew_ms` reports the longest boundary sample across those writers, including time spent reading counters. A long sample can affect the residual. `writer_blkio_s` is available with task delay accounting and can overlap off-CPU time. Unavailable writer counters are omitted. The inherited `threads_*` totals cover threads present at both process snapshots. On other platforms use the available process and engine counters.
+
+The sampler and writer boundary reads add overhead to an instrumented run. Keep uninstrumented repeats for the throughput record. See the [writer scaling investigation](../docs/releases/PERFORMANCE_HISTORY.md#writer-scaling-investigation-326) for commands and interpretation.
 
 In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams open at the warm-up boundary. Use `--max-open-wal-streams N` to change the pool cap for this scenario. Large-world CSV output sends diagnostics to stderr.
 

@@ -182,7 +182,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             ") is fail-closed: its WAL could not be repaired; reopen the store with RECOVER TABLE or a restart");
     }
     // Group commit counts mutations, whatever number of records each one
-    // appended (docs/STORAGE_FORMAT.md Section 5).
+    // appended (docs/storage-format/wal-frames.md).
     const auto flush_indexes = CommitWithSecondaryIndexes<Indexed>(reserved_version,
         [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
         [&](const auto& publish) {
@@ -1970,9 +1970,6 @@ std::vector<ColumnValue> ChunkStore::BlockAfterSet(const std::vector<ColumnValue
     return after;
 }
 
-namespace {
-// The block's values at `slots` (schema indexes), as DecodeBlockColumns
-// gives them; the other columns are NULL and are not decoded.
 std::vector<ColumnValue> DecodeBlockSlots(const ChunkLayout& layout, std::span<const std::uint8_t> payload,
     const ChunkVars& vars, std::size_t block_index, std::span<const std::size_t> slots) {
     const auto& columns = layout.schema().columns;
@@ -1997,7 +1994,6 @@ std::vector<ColumnValue> DecodeBlockSlots(const ChunkLayout& layout, std::span<c
     }
     return values;
 }
-}  // namespace
 
 ChunkMutationResult ChunkStore::WriteBlockDecided(std::int64_t x, std::int64_t y, std::int64_t z, bool remove,
     std::span<const std::size_t> block_slots, bool read_chunk_columns, BlockWriteDecision decide) {

@@ -1,0 +1,29 @@
+# Secondary indexes in the protocol
+
+The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](../reference/tables/secondary-indexes.md#secondary-indexes) for fixed-width block columns.
+The `block_value_lookup` feature advertises [block lookups by value](#block-lookups-by-value), ALLOW SCAN, and the corresponding HELLO option.
+An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
+RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
+Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
+
+An indexed table also returns `indexes`, an array of maps with bulk strings `name` and `column`, null `prefix`, and bulk string `state` equal to `ready`.
+In WATCH CATALOG both index statements produce a table event with `action=alter` and the updated DESCRIBE map without `revision`.
+When the server cannot confirm the table manifest replacement is durable, index DDL returns `OUTCOME_UNKNOWN stage=index_manifest`. The catalog revision remains unsettled and the table needs recovery.
+A durable definition followed by a reopen failure returns INTERNAL with `reason=index_ddl_committed`. Indexed mutations return INTERNAL with `reason=index_recovery_required` after an index layer fails closed. In both cases RECOVER TABLE reopens the table.
+
+## Block lookups by value
+
+`GET BLOCKS FROM table WHERE condition` always returns the map `rows`, `more`, `after`, in that order. Each row is `[x, y(, z), values...]`, with signed block coordinates and the same typed values as GET BLOCK. `more` is a Boolean. `after` is a bulk string with the opaque cursor when `more` is true, otherwise null. Send it back as a quoted CQL value following AFTER. A page can contain zero rows and still have a cursor. Indexed pages use key, chunk coordinate and local block order. Scanned pages use chunk coordinate and local block order. LIMIT defaults to 1024 and accepts 1 through 1024 rows.
+
+Table-wide lookups and opted-in rectangular GET BLOCKS WHERE over more than 16 chunks refuse an unapproved scan with INVALID_ARGUMENT and one of these keys.
+
+- `reason=no_index` means the condition has no usable indexed conjunct or the cursor requires a scan. `columns` carries a comma-separated list of the columns named by WHERE, sorted by name, with chunk columns prefixed by `chunk.`.
+- `reason=index_unavailable` means an eligible index is unavailable, for example in a transaction, on a read-only server or after run damage. It also covers a continuation whose index plan is no longer usable.
+- `reason=index_candidate_limit` means the rectangular index plan exceeded its seek, candidate or chunk-read budget for the requested page. A table-wide lookup returns a continuation at its candidate or chunk-read bound.
+- A malformed cursor or a cursor from another table epoch or block schema version returns INVALID_ARGUMENT. A table-wide page whose first row or framing exceeds `max_area_response_bytes` returns OUT_OF_RANGE with `reason=response_limit`.
+
+ALLOW SCAN grants permission to scan when a usable plan is unavailable. An indexed cursor can resume using a replacement index in the same slot on the same column, within the same table epoch and block schema version. A scan cursor keeps its scan order and requires ALLOW SCAN on every page.
+
+Without the HELLO opt-in or an explicit ALLOW SCAN, existing connections retain coordinate scans for rectangular GET BLOCKS WHERE. Rectangles covering at most 16 chunks use coordinate reads. The rectangular reply shape is unchanged in all modes.
+
+`BUSY reason=index_changed` means an indexed publication overlapped candidate recheck. `BUSY reason=index_resource` means the run could not be read because file or system resources were temporarily exhausted. Retry the same page in either case. `BUSY reason=reply_budget` can also occur before any rows are collected when lookup working memory cannot be admitted.

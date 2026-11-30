@@ -596,13 +596,19 @@ std::vector<std::uint8_t> LoadChunkImageFile(
     if (file_size < header_size) throw std::runtime_error("chunk image directory is truncated");
     bytes.resize(header_size);
     read_exact(bytes.data() + 12U, header_size - 12U);
+    std::size_t scratch = 0U;
     try {
-        (void)ParseChunkImageHeader(bytes, file_size,
+        const auto header = ParseChunkImageHeader(bytes, file_size,
             {.dims = geometry.dims(), .epoch = store_id, .coord = coord, .admitted_features = store_features},
             ImageHeaderLimits());
+        if (ScopedChunkReadCapture::Active()) {
+            scratch = static_cast<std::size_t>(file_size);
+            for (const auto& section : header.sections) scratch += section.raw_size;
+        }
     } catch (const std::invalid_argument& error) {
         throw std::runtime_error(error.what());
     }
+    if (scratch != 0U) ScopedChunkReadCapture::Grow(scratch);
     bytes.resize(static_cast<std::size_t>(file_size));
     read_exact(bytes.data() + header_size, bytes.size() - header_size);
     return bytes;

@@ -1,5 +1,5 @@
 # Authentication and rights
-The user-facing [users guide](../USERS.md) and [protocol reference](../PROTOCOL.md) define the supported surface.
+The user-facing [users guide](../USERS.md) and [protocol reference](../protocol/transport-and-greeting.md) define the supported surface.
 
 ## Exchange and storage
 
@@ -16,7 +16,7 @@ AUTH succeeds only while the user still has the verifier the proof matched.
 
 chunkdb.users is checksummed and atomically replaced with file/directory syncs.
 Its checked CKDU format stores users, verifier data, management capability, the channel binding requirement, grants,
-two unsigned limit fields and the unknown-user secret; see [storage format](../STORAGE_FORMAT.md#users).
+two unsigned limit fields and the unknown-user secret; see [storage format](../storage-format/users.md#users).
 Earlier development formats are refused before permission changes or bookkeeping,
 including in a standalone UserRegistry. There is no users feature bit or catalog ownership link.
 Existing sessions consult current rights on each statement, so changes take effect without reconnecting.
@@ -34,4 +34,4 @@ The last management user cannot be dropped or demoted.
 Offline password reset requires writer ownership and completes valid pending migration recovery before changing a verifier; invalid or inconsistent recovery is refused.
 Named grant/revoke/drop migrations capture users and ledger participants in their durable redo decision.
 Backup captures the durable users file with schema and ledger under metadata admission.
-See [durability](../DURABILITY_CONTRACT.md) for failure outcomes.
+See [durability](../durability/catalog-failures.md) for failure outcomes.

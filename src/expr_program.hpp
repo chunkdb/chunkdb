@@ -72,4 +72,14 @@ struct Program {
     std::vector<ParameterType> parameters;
 };
 
+// A representable fixed-width value near a planned literal or parameter.
+struct IndexBound {
+    ColumnValue value{};
+    // Order of the representable value relative to the predicate operand.
+    int order = 0;
+};
+// Null and NaN operands return no bound because their comparisons cannot be true.
+[[nodiscard]] std::optional<IndexBound> FixedIndexBound(const Program& program, std::uint32_t operand,
+    std::span<const ColumnValue> parameters, ColumnType type);
+
 }  // namespace chunkdb::expr::detail

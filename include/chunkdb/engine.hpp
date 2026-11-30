@@ -38,6 +38,7 @@ class ServerByteBudget;
 namespace cql {
 struct SetBlock;
 struct DeleteBlock;
+struct GetBlockValues;
 struct Parsed;
 }  // namespace cql
 
@@ -70,7 +71,7 @@ struct CommandEngineTestHook {
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
         kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
         kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck,
-        kBeforePromotionReply };
+        kBeforePromotionReply, kBeforeIndexedBlockRecheck };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -257,6 +258,7 @@ struct SessionHelloOptions {
     std::optional<std::uint64_t> statement_timeout_ms;
     std::optional<std::string> default_tag;
     std::vector<std::string> unknown_options;
+    std::optional<bool> block_value_lookup{};
 };
 
 // A connection id unique within the process, from one counter for the server
@@ -286,7 +288,7 @@ struct SessionControlCallbacks {
     std::function<bool(const SessionControlAccess&, std::uint64_t)> kill;
 };
 
-// What a login can bind to on a connection (docs/PROTOCOL.md): the server
+// What a login can bind to on a connection (docs/protocol/transport-and-greeting.md): the server
 // fills it after the TLS handshake, and it stays empty without TLS.
 struct ChannelBindings {
     // The connection reaches this server over TLS.
@@ -646,6 +648,9 @@ class CommandEngine {
         TxnOverlayCharge& charge);
     [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         std::optional<ChunkState>& scratch, TxnOverlayCharge& charge);
+    [[nodiscard]] std::string GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
+        std::span<const std::optional<std::string>> parameters,
+        const std::function<void(std::size_t)>* reserve_reply);
     [[nodiscard]] BlockReadMetadata TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
         std::int64_t x, std::int64_t y, std::int64_t z, bool observe = true);
     void TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key, TxnBlockAction action,

@@ -1,13 +1,13 @@
 # Related data
 
-chunkdb has no query planner and does not join tables.
+chunkdb does not join tables.
 Each statement addresses one table. A transaction can read several tables at one snapshot and write one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
 
-For lookups by value, keep a derived table keyed by that value. See [Known limitations](KNOWN_LIMITATIONS.md).
+For lookups within one table, index a fixed-width block column and use GET BLOCKS WHERE.
 
 ## Keep data read together in one table
 
-Put values that must change together in one table. One SET BLOCK changes `kind` and `height` together. Put values shared by the whole chunk, such as `biome`, in [chunk columns](reference/CHUNKS.md). GET CHUNK returns both kinds of columns from one chunk state.
+Put values that must change together in one table. One SET BLOCK changes `kind` and `height` together. Put values shared by the whole chunk, such as `biome`, in [chunk columns](reference/chunks/chunk-statements.md#arguments). GET CHUNK returns both kinds of columns from one chunk state.
 
 ```cql docs-check session=main
 CREATE TABLE terrain (kind u8, height i16) CHUNK 2 x 2 CHUNK COLUMNS (biome u8 DEFAULT 0)
@@ -69,14 +69,14 @@ block 0 0
 
 The first executable statement after BEGIN, including DESCRIBE, captures one cut. Both reads use that cut even if either table changes between them.
 Each table has its own revision. If two independent writes happen on either side of the cut, the reads can see the earlier write alone.
-For larger regions, use [GET AREA or GET BLOCKS](reference/CHUNKS.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and read-only SCAN CHUNKS pages also use the cut.
+For larger regions, use [GET AREA or GET BLOCKS](reference/chunks/chunk-statements.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and read-only SCAN CHUNKS pages also use the cut.
 READ ONLY skips the transaction's chunk-count limit. Per-statement limits and the transaction's duration and history budgets still apply. [Transaction limits](TRANSACTIONS.md#limits)
-Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction limits and errors](reference/TRANSACTION_STATEMENTS.md#errors).
+Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction limits and errors](reference/transactions/errors.md#errors).
 To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing writes to one table. CQL cannot atomically write both tables in one transaction.
 
 ## Keep a derived table up to date
 
-A derived table holds values your application computes, such as a summary or a lookup keyed by a value you map to coordinates. CQL provides neither a join operator nor an indexed lookup by column value.
+A derived table holds values your application computes, such as a summary or a lookup keyed by a value you map to coordinates.
 Here block `cx cy` of `terrain_top` holds the highest `height` in terrain chunk `cx cy` and its source version. Start a [change feed slot](CHANGE_FEED.md) and seed the summary:
 
 ```cql docs-check session=main
@@ -97,5 +97,18 @@ source_version = 2
 ```
 
 In a running application, use SCAN CHUNKS WITH DATA to seed the table. For later slot changes, skip revisions already applied to that chunk. Otherwise compute the summary from GET CHUNK, using a null height for an emptied chunk.
-Write the height and its source version in one SET BLOCK and ACK only after it succeeds. `fsync-wal` makes both values durable before success. With a relaxed destination, wait for a successful [FLUSH WAL](DURABILITY_CONTRACT.md) before ACK.
+Write the height and its source version in one SET BLOCK and ACK only after it succeeds. `fsync-wal` makes both values durable before success. With a relaxed destination, wait for a successful [FLUSH WAL](durability/flush-wal.md) before ACK.
 Readers see the last applied summary, which can lag behind `terrain`. The stored version lets a restarted consumer skip changes it already applied. If the slot is lost, follow [Resume a consumer](FEED_RESUME.md).
+
+
+## Look up blocks by value
+
+Use a secondary index when the lookup starts with a block value. In this example, `kind` finds the terrain blocks, and each row gives you their coordinates and `height`.
+
+```cql
+ENABLE FEATURE 'secondary_indexes'
+CREATE INDEX terrain_by_kind ON terrain (kind)
+GET BLOCKS FROM terrain WHERE kind = 1 COLUMNS height
+```
+
+The example returns the row `[0, 0, 12]` from the terrain written above. Enabling the directory feature requires ADMIN on `*`. Creating the index requires ADMIN on `terrain`. Readers use the same query with READ on `terrain`. Add AND terms for conditions on other columns. Use the returned block coordinates with GET BLOCK or group them into a point-list GET BLOCKS on a related table. [Lookup options and paging](reference/blocks/block-value-lookups.md)

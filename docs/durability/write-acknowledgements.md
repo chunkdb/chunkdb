@@ -1,0 +1,24 @@
+# What success means
+
+A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk image. In the synced modes, the server syncs the image and its directory entry before removing the WAL it replaces.
+
+| Operation | After a successful reply |
+| --- | --- |
+| Write in `relaxed` | The change is applied in memory. A process crash can lose changes still in a WAL batch. Power loss can also lose written but unsynced changes. |
+| Write in `fsync-wal` | The WAL and required directory entries are synced before success. |
+| Write in `fsync-checkpoint` | The same acknowledgement and checkpoint durability as `fsync-wal`. |
+| Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
+| Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
+| FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
+| PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
+
+A checkpoint that publishes a changed coordinate-index count syncs its image and directory even in relaxed mode, then syncs the replacement count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A failure specific to publishing or removing the derived count file leaves the WAL in place and the table serving. A later checkpoint retries the publication or collects the empty chunk.
+
+Conditional SET CHUNK makes its rollback boundary durable before attempting the change. In relaxed mode its new data can still be lost.
+
+Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk revision and one WAL frame for the complete edit list.
+Without IF it has the ordinary write guarantees in the table above. With IF it uses the same rollback boundary and decision as `SET CHUNK ... META`.
+The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
+In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
+
+In a [protocol pipeline](../protocol/reply-encoding.md#pipelined-replies), each executed statement follows its own durability rules. A reply from a statement that entered its irreversible decision can share a transport write with earlier replies. The server finishes sending it before starting another statement on that connection. Losing the connection before receiving the reply can leave the write outcome unknown.

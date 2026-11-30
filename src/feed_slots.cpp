@@ -830,7 +830,7 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     };
     store_.barrier_syncing_.store(true, std::memory_order_release);
     const SyncPhase sync_phase{store_.barrier_syncing_};
-    std::unique_lock<std::shared_mutex> boundary_syncs;
+    std::unique_lock<detail::CheckedSharedMutex> boundary_syncs;
     try {
         if (timing.first_pass) {
             std::vector<std::filesystem::path> dirs{store_.data_dir_};

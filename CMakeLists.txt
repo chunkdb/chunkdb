@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(CHUNKDB_BUILD_TESTS "Build chunkdb tests" ON)
 option(CHUNKDB_WITH_TLS "Enable TLS support (OpenSSL)" ON)
 option(CHUNKDB_WERROR "Treat compiler warnings as errors" OFF)
+option(CHUNKDB_TXN_CONCURRENCY_GDB "Run the txn_concurrency smoke test under GDB" OFF)
 option(CHUNKDB_FUZZ "Build local libFuzzer parser/decoder harnesses (Clang)" OFF)
 if(CHUNKDB_FUZZ)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -22,6 +23,9 @@ option(
     ON
 )
 option(CHUNKDB_ENABLE_PACKAGING "Enable CPack archive packaging configuration" ON)
+if(CHUNKDB_ENABLE_PACKAGING)
+    include(GNUInstallDirs)
+endif()
 # Benchmark builds only: every commit takes a fixed time per chunk instead of
 # the wall clock, so a paired budget run measures the commit-time bookkeeping.
 option(CHUNKDB_BENCH_CONSTANT_COMMIT_TIME "Benchmark only: fixed commit times, not for serving data" OFF)
@@ -193,6 +197,13 @@ target_include_directories(chunkdb_core
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+# Keep the mutex type consistent between the core and consumers, including
+# test targets that undefine NDEBUG even in release configurations.
+set(CHUNKDB_SHARED_MUTEX_CHECK_CONFIG "$<OR:$<CONFIG:Debug>,$<STREQUAL:$<CONFIG>,>>")
+target_compile_definitions(chunkdb_core
+    PUBLIC "$<${CHUNKDB_SHARED_MUTEX_CHECK_CONFIG}:CHUNKDB_CHECK_SHARED_MUTEX_OWNERS>"
+)
+
 if(WIN32)
     # Auth-failure source bucketing uses inet_pton/inet_ntop (ws2_32).
     target_link_libraries(chunkdb_core PUBLIC ws2_32 bcrypt advapi32)
@@ -237,6 +248,7 @@ target_link_libraries(chunkdb_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 
 add_executable(chunkdb_large_world_bench
     bench/large_world_bench.cpp
+    bench/server_bench_system.cpp
 )
 add_executable(chunkdb_maintenance_bench bench/maintenance_bench.cpp)
 target_link_libraries(chunkdb_maintenance_bench PRIVATE chunkdb_core)
@@ -885,6 +897,16 @@ if(CHUNKDB_BUILD_TESTS)
         COMMAND chunkdb_server_process_test $<TARGET_FILE:chunkdb_server>
     )
     set_tests_properties(server_process PROPERTIES TIMEOUT 300)
+    if(NOT WIN32)
+        target_sources(chunkdb_server_process_test PRIVATE src/server_socket.cpp)
+        add_dependencies(chunkdb_server_process_test chunkdb_restore)
+        if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
+            target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
+            $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
+        set_tests_properties(replication_failures PROPERTIES TIMEOUT 180)
+    endif()
 
     add_executable(chunkdb_store_manifest_test tests/store_manifest_tests.cpp)
     target_link_libraries(chunkdb_store_manifest_test PRIVATE chunkdb_core)
@@ -1177,13 +1199,20 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_chunk_map_bench_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     add_test(NAME chunk_map_bench_args COMMAND chunkdb_chunk_map_bench_test)
 
-    add_executable(chunkdb_large_world_bench_test tests/large_world_bench_tests.cpp)
+    add_executable(chunkdb_large_world_bench_test
+        tests/large_world_bench_tests.cpp
+        bench/server_bench_system.cpp
+    )
     target_link_libraries(chunkdb_large_world_bench_test PRIVATE chunkdb_core chunkdb_bench_data_dir)
     target_include_directories(chunkdb_large_world_bench_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     add_test(NAME large_world_bench_workers COMMAND chunkdb_large_world_bench_test)
     set_tests_properties(large_world_bench_workers PROPERTIES TIMEOUT 60)
 
     add_test(NAME chunk_map_bench_smoke COMMAND chunkdb_chunk_map_bench --chunks 256 --ops 2048 --runs 2)
+    add_test(NAME chunk_map_bench_lookup_breakdown
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCHUNK_MAP_BENCH=$<TARGET_FILE:chunkdb_chunk_map_bench>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/chunk_map_bench_lookup_breakdown.cmake")
     add_test(NAME local_bench_cli
         COMMAND "${CMAKE_COMMAND}"
             "-DSMALL_BENCH=$<TARGET_FILE:chunkdb_bench>"
@@ -1291,7 +1320,27 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_concurrency_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
-    add_test(NAME txn_concurrency COMMAND chunkdb_txn_concurrency_test)
+    set(txn_concurrency_gdb_probe_args)
+    if(CHUNKDB_TXN_CONCURRENCY_GDB)
+        find_program(CHUNKDB_TXN_GDB_EXECUTABLE NAMES gdb REQUIRED)
+        set(txn_concurrency_gdb_commands "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci/txn-concurrency.gdb")
+        add_test(NAME txn_concurrency
+            COMMAND "${CHUNKDB_TXN_GDB_EXECUTABLE}" --nx --batch --quiet -x "${txn_concurrency_gdb_commands}"
+                --args "$<TARGET_FILE:chunkdb_txn_concurrency_test>")
+        set(txn_concurrency_gdb_probe_args
+            "-DGDB_EXECUTABLE=${CHUNKDB_TXN_GDB_EXECUTABLE}"
+            "-DGDB_COMMANDS=${txn_concurrency_gdb_commands}")
+    else()
+        add_test(NAME txn_concurrency COMMAND chunkdb_txn_concurrency_test)
+    endif()
+    add_test(NAME txn_shared_mutex_reentry
+        COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:chunkdb_txn_concurrency_test>"
+            "-DCHECKED=${CHUNKDB_SHARED_MUTEX_CHECK_CONFIG}"
+            ${txn_concurrency_gdb_probe_args}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/txn_shared_mutex_reentry.cmake")
+    set_tests_properties(txn_shared_mutex_reentry PROPERTIES TIMEOUT 60
+        SKIP_REGULAR_EXPRESSION "Shared-mutex owner checks are disabled")
 
     add_executable(chunkdb_feed_order_test tests/feed_order_tests.cpp)
     target_link_libraries(chunkdb_feed_order_test PRIVATE chunkdb_core)
@@ -1377,6 +1426,11 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_docs_check_test tests/docs_check_tests.cpp)
     target_link_libraries(chunkdb_docs_check_test PRIVATE chunkdb_docs_check_lib)
     add_test(NAME docs_check COMMAND chunkdb_docs_check_test ${CMAKE_CURRENT_SOURCE_DIR})
+    if(CHUNKDB_ENABLE_PACKAGING AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_DOCDIR}")
+        add_test(NAME docs_check_release_docs
+            COMMAND "${CMAKE_COMMAND}" "-DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DDOC_DIR=${CMAKE_INSTALL_DOCDIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_release_docs.cmake")
+    endif()
 
     set(CHUNKDB_TEST_TARGETS
         chunkdb_admin_quarantine_test
@@ -1701,6 +1755,7 @@ if(CHUNKDB_BUILD_TESTS)
         server_integration
         server_bench
         chunk_map_bench_smoke
+        chunk_map_bench_lookup_breakdown
         chunk_map_bench_args
         budget_compare
         txn_history
@@ -1712,6 +1767,7 @@ if(CHUNKDB_BUILD_TESTS)
         txn_commit
         txn_kill
         txn_concurrency
+        txn_shared_mutex_reentry
         docs_check
         alter_column
         schema_check
@@ -1740,6 +1796,9 @@ if(CHUNKDB_BUILD_TESTS)
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_SMOKE_TESTS server_tls_error_queue)
+    endif()
+    if(TEST docs_check_release_docs)
+        list(APPEND CHUNKDB_SMOKE_TESTS docs_check_release_docs)
     endif()
     set_tests_properties(${CHUNKDB_SMOKE_TESTS} PROPERTIES LABELS "smoke")
     set_tests_properties(${CHUNKDB_STRESS_TESTS} PROPERTIES LABELS "stress")
@@ -1772,8 +1831,6 @@ if(CHUNKDB_BUILD_TESTS)
 endif()
 
 if(CHUNKDB_ENABLE_PACKAGING)
-    include(GNUInstallDirs)
-
     install(
         TARGETS
             chunkdb_server
@@ -1793,7 +1850,15 @@ if(CHUNKDB_ENABLE_PACKAGING)
             docs/DURABILITY_CONTRACT.md
             docs/KNOWN_LIMITATIONS.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}
+        COMPONENT release_docs
     )
+    install(
+        DIRECTORY docs
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}
+        COMPONENT release_docs
+    )
+    configure_file(cmake/package_doc_links.cmake.in package_doc_links.cmake @ONLY)
+    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/package_doc_links.cmake" COMPONENT release_docs)
 
     set(CPACK_PACKAGE_NAME "chunkdb")
     set(CPACK_PACKAGE_VENDOR "chunkdb")

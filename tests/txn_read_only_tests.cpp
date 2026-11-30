@@ -1,4 +1,4 @@
-// BEGIN READ ONLY through the engine (docs/reference/TRANSACTION_STATEMENTS.md):
+// BEGIN READ ONLY through the engine (docs/reference/transactions/transaction-statements.md):
 // reads, SCAN CHUNKS and AGGREGATE at one snapshot, refused writes, no read
 // set, the duration and history limits, the writers' copy-cost metrics, a
 // snapshot that waits for the writes it includes, and readers beside

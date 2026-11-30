@@ -13,6 +13,10 @@ Eviction flushes and checkpoints a victim under its chunk lock alone, so loads o
 While the table has feed slots, a load records the WAL prefix under the checkpoint publish lock, which a checkpoint holds across its syncs, so a load of a sibling still waits for that step.
 Eviction removes the victim under the large-chunk lock only if no one used it after the flush, bumping the removal counter the no-cache read checks just before; until then a load of the victim gets the same cached object.
 
+Debug and default unconfigured builds check exclusive ownership of the native shared mutexes for the catalog directory, store registry and WAL boundary sync completion.
+An acquisition by the exclusive owner names the mutex and operation before aborting at the ownership check.
+Release configurations use the native mutex type directly.
+
 ## Metadata and durability
 
 DDL and migrations share table-before-catalog admission and recheck catalog health after waiting; named migrations also enter the backup metadata gate.
@@ -24,7 +28,7 @@ RECOVER TABLE enters the backup metadata gate like named migrations, then takes 
 
 Mapped snapshot generations bracket persisted transitions; read-only processes never repair state and accept only unchanged writer sessions and even counters.
 Required sync errors propagate or fence the store; Windows capability failures do not silently weaken the durability contract.
-See [storage](../STORAGE_FORMAT.md) for rollback and commit records.
+See [storage](../storage-format/transaction-intents.md) for rollback and commit records.
 
 ## Producer order and feed
 

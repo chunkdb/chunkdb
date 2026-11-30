@@ -1,4 +1,4 @@
-// CHECK TABLE (docs/reference/TABLES.md): the chunkdb_verify checks of each
+// CHECK TABLE (docs/reference/tables/check-table.md): the chunkdb_verify checks of each
 // chunk's files while the table serves, with damaged images and WALs.
 
 #include <algorithm>

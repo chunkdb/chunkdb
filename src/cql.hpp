@@ -204,6 +204,17 @@ struct GetArea {
     bool blocks = false;
     // WHERE (expr.hpp): only the present blocks for which it is TRUE.
     std::shared_ptr<const expr::Expression> where;
+    bool allow_scan = false;
+};
+
+// Table-wide value lookup; the cursor is the one returned by the last page.
+struct GetBlockValues {
+    std::string table{};
+    std::vector<std::string> columns{};
+    std::shared_ptr<const expr::Expression> where{};
+    std::optional<std::uint64_t> limit{};
+    std::optional<std::string> after{};
+    bool allow_scan = false;
 };
 
 // One function of AGGREGATE; `column` is empty for COUNT(*).
@@ -472,7 +483,7 @@ struct GrantRight {
 };
 struct ShowUsers {};
 // Transactions (docs/design/TRANSACTIONS_DESIGN.md).
-// BEGIN READ ONLY: reads only, without a read set (docs/reference/TRANSACTION_STATEMENTS.md).
+// BEGIN READ ONLY: reads only, without a read set (docs/reference/transactions/transaction-statements.md).
 struct Begin {
     bool read_only = false;
     Parameter tag{};
@@ -509,7 +520,7 @@ struct PromoteTable {
 };
 
 using MigrationStatement = std::variant<CreateTable, AlterTable, DropTable, GrantRight, CreateSlot, DropSlot>;
-// A migration of several steps is one unit (docs/reference/MIGRATIONS.md):
+// A migration of several steps is one unit (docs/reference/migrations/migrate.md#steps):
 // `statement` is its first step and `then` the steps after it, in order.
 inline constexpr std::size_t kMaxMigrationSteps = 64U;
 struct Migrate { std::string name; std::string text; MigrationStatement statement; std::vector<MigrationStatement> then; };
@@ -576,6 +587,7 @@ using Statement = std::variant<
     Apply,
     CheckTable,
     GetBlockPoints,
+    GetBlockValues,
     CreateIndex,
     DropIndex,
     PromoteTable>;

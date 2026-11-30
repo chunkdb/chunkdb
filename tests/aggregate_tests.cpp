@@ -1,4 +1,4 @@
-// AGGREGATE (docs/reference/AGGREGATE.md): COUNT(*), SUM, MIN, MAX and AVG
+// AGGREGATE (docs/reference/aggregate/aggregate.md): COUNT(*), SUM, MIN, MAX and AVG
 // over the present blocks of a chunk, area or ball, with BY CHUNK, NULL and
 // float rules, exact integer sums, bounds and transaction snapshots.
 

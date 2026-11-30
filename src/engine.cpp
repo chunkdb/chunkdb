@@ -32,6 +32,7 @@
 #include "user_registry.hpp"
 #include "statement_control.hpp"
 #include "table_options_text.hpp"
+#include "table_indexes.hpp"
 #include "returning.hpp"
 
 #ifdef _WIN32
@@ -172,7 +173,8 @@ SessionHelloOptions ParseHelloOptions(
         const auto invalid = [&]() -> void {
             throw HelloOptionError(option.name, "option_value");
         };
-        if (option.name != "client_name" && option.name != "statement_timeout_ms" && option.name != "default_tag") {
+        if (option.name != "client_name" && option.name != "statement_timeout_ms" && option.name != "default_tag" &&
+            option.name != "block_value_lookup") {
             result.unknown_options.push_back(option.name);
             continue;
         }
@@ -182,6 +184,17 @@ SessionHelloOptions ParseHelloOptions(
             if (parameter->index == 0U || parameter->index > parameters.size()) invalid();
             frame = &parameters[parameter->index - 1U];
             if (!frame->has_value()) invalid();
+        }
+        if (option.name == "block_value_lookup") {
+            if (frame != nullptr) {
+                if ((*frame)->size() != 1U || static_cast<unsigned char>((**frame)[0]) > 1U) invalid();
+                result.block_value_lookup = (**frame)[0] != 0;
+            } else {
+                const auto* enabled = std::get_if<bool>(&option.value);
+                if (enabled == nullptr) invalid();
+                result.block_value_lookup = *enabled;
+            }
+            continue;
         }
         if (option.name == "statement_timeout_ms") {
             std::uint64_t value = 0;
@@ -868,6 +881,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
                 if (option.name == "client_name") limit = std::min(config_.max_line_bytes, kMaxLoginLineBytes);
                 else if (option.name == "default_tag") limit = kMaxWriteTagBytes;
                 else if (option.name == "statement_timeout_ms") limit = 8U;
+                else if (option.name == "block_value_lookup") limit = 1U;
                 else continue;
                 request.parameter_limits[parameter->index - 1U] = limit;
                 request.parameter_rejections[parameter->index - 1U] =
@@ -898,6 +912,8 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
 }
 
 std::string CommandEngine::ErrorReply(const std::exception& error) {
+    if (const auto* busy = dynamic_cast<const IndexLookupBusyError*>(&error))
+        return Protocol::Error("BUSY", error.what(), {{"reason", busy->reason()}});
     if (dynamic_cast<const ReplyAdmissionError*>(&error))
         return Protocol::Error("BUSY", error.what(), {{"reason", "reply_budget"}});
     if (const auto* stopped = dynamic_cast<const StatementStoppedError*>(&error))
@@ -1222,6 +1238,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"area_paging", 10},
         {"area_scale", 11},
         {"block_selection", 18},
+        {"block_value_lookup"},
         {"channel_binding", 9},
         {"connection_controls", 7},
         {"failover"},
@@ -1264,7 +1281,8 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
-        (session.hello_options.default_tag && !defer_tag ? 1U : 0U));
+        (session.hello_options.default_tag && !defer_tag ? 1U : 0U) +
+        (session.hello_options.block_value_lookup ? 1U : 0U));
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));
     if (session.hello_options.client_name) {
         Protocol::AppendBulk(reply, "client_name");
@@ -1273,6 +1291,10 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     if (session.hello_options.default_tag && !defer_tag) {
         Protocol::AppendBulk(reply, "default_tag");
         Protocol::AppendBulk(reply, *session.hello_options.default_tag);
+    }
+    if (session.hello_options.block_value_lookup) {
+        Protocol::AppendBulk(reply, "block_value_lookup");
+        Protocol::AppendBoolean(reply, *session.hello_options.block_value_lookup);
     }
     Protocol::AppendBulk(reply, "not_applied");
     Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size() + (defer_tag ? 1U : 0U));

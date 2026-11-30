@@ -28,7 +28,7 @@ class EarlierDevelopmentFormatError : public std::runtime_error {
 // flags, geometry, a random store id, options and columns. Direct creation
 // publishes its checked empty inventory first; both precede chunk data.
 // The manifest is replaced atomically for option or column changes.
-// Little-endian (docs/STORAGE_FORMAT.md Section 1.2):
+// Little-endian (docs/storage-format/table-manifest.md):
 //   [0, 4)    magic "CKMF"
 //   [4, 6)    u16 manifest version (5)
 //   [6, 8)    u16 reserved, zero
@@ -150,7 +150,7 @@ void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 
 // `chunkdb.manifest` records that a directory is a chunkdb data directory
 // holding tables under `tables/`, with feature flags for the directory
-// itself (docs/STORAGE_FORMAT.md Section 1.1). Little-endian:
+// itself (docs/storage-format/data-directory-manifest.md). Little-endian:
 //   [0, 4)    magic "CKDM"
 //   [4, 6)    u16 version (2)
 //   [6, 8)    u16 reserved, zero

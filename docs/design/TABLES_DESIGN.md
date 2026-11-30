@@ -1,5 +1,5 @@
 # Table catalog
-The [CQL reference](../CQL.md) defines commands and the [storage reference](../STORAGE_FORMAT.md) defines directory publication.
+The [CQL reference](../CQL.md) defines commands and the [storage reference](../storage-format/directory-layout.md) defines directory publication.
 
 ## Catalog and identity
 

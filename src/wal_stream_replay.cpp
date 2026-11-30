@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "chunkdb/crc32.hpp"
+#include "chunk_store_internal.hpp"
 #include "feature_flags.hpp"
 
 namespace chunkdb {
@@ -43,7 +44,9 @@ class StreamSource final : public wal_detail::ReplaySource {
         // The shared parser reports an oversized CRC-valid frame before it
         // accesses its body. Do not allocate an unadmitted declared extent.
         if (total > kMaxWalFrameBytes) return {frame_, 0U};
-        frame_.resize(static_cast<std::size_t>(std::min<std::uint64_t>(remaining, total)));
+        const auto extent = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, total));
+        if (extent > frame_.capacity()) ScopedChunkReadCapture::Grow(3U * extent);
+        frame_.resize(extent);
         ReadAt(position + header_size, frame_.data() + header_size, frame_.size() - header_size);
         return {frame_, 0U};
     }

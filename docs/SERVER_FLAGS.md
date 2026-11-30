@@ -58,7 +58,7 @@ A `chunks://` listener accepts TLS from `--tls-min-version` up and refuses reneg
 TLS 1.2 connections use ECDHE key exchange with AES-GCM or ChaCha20-Poly1305 only; a client offering no such cipher fails the handshake.
 TLS 1.3 uses the OpenSSL default cipher suites.
 The `--tls-cert` file holds the server certificate followed by any intermediate certificates, which are sent to clients; the `--tls-key` file holds an unencrypted private key.
-To renew the certificate, replace both files, then run [RELOAD TLS](reference/SERVER.md) or, on Linux and macOS, send the server SIGHUP.
+To renew the certificate, replace both files, then run [RELOAD TLS](reference/server/tls.md) or, on Linux and macOS, send the server SIGHUP.
 The server reads both files again and checks that the key matches the certificate.
 Connections that start afterwards use the new certificate; open connections keep their session.
 If the files are unreadable or do not match, the previous certificate stays in use, RELOAD TLS returns the error, and SIGHUP logs it.
@@ -149,7 +149,7 @@ The cache setting also bounds large-chunk containers shared by the tables, inclu
 A new cache miss that cannot fit returns `BUSY reason=large_chunk_cache_full` before applying a mutation; existing container hits remain usable.
 Raise `--max-loaded-chunks` to raise the associated container limit.
 
-`--cache-max-bytes` uses the same per-chunk memory estimate as [SHOW TABLE STATS](reference/CHUNKS.md#table-stats), including the chunk object and its retained value, presence, variable value and offset, chunk-column, WAL batch and write scratch storage.
+`--cache-max-bytes` uses the same per-chunk memory estimate as [SHOW TABLE STATS](reference/chunks/table-stats.md#table-stats), including the chunk object and its retained value, presence, variable value and offset, chunk-column, WAL batch and write scratch storage.
 A chunk is measured when it loads and at each of its checkpoints, so writes that grow variable values between checkpoints are counted late.
 A cache miss above the byte limit starts eviction of the coldest chunks across all tables, aiming to reduce measured use to roughly fifteen sixteenths of the limit.
 Checkpoint growth queues a bounded eviction pass on the maintenance pool even when background checkpoints are off, and overshoot has no fixed byte or time bound if eviction falls behind or a pass cannot free enough eligible chunks.
@@ -159,15 +159,15 @@ Chunks in use and chunks with an unrepaired WAL are skipped during eviction.
 
 `--min-free-disk-bytes` keeps the disk from filling: while the file system of `--data-dir` has fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower answer `DISK_FULL reason=min_free_disk` and change nothing.
 Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transaction before its COMMIT still run.
-The table option `max_disk_bytes` does the same for one table: once its files take at least that many bytes, its SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes and APPLY that advances the table answer `DISK_FULL reason=max_disk_bytes`; see [Tables](reference/TABLES.md#options).
+The table option `max_disk_bytes` does the same for one table: once its files take at least that many bytes, its SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes and APPLY that advances the table answer `DISK_FULL reason=max_disk_bytes`; see [Tables](reference/tables/options.md#options).
 Writes check the result of the last sample, taken at startup and every `--disk-check-ms` by one background thread, so writes between two samples can pass the floor or the limit.
 A sample lists the files of each table with `max_disk_bytes`, so it reads more with more files; raise `--disk-check-ms` for tables with many chunks.
 Refusals end when a successful sample shows sufficient free space or table use below its limit.
 ALTER TABLE ... SET max_disk_bytes requests a sample immediately.
 If free space cannot be queried, the last result stands and the server log reports it.
 An incomplete table scan keeps that table's last result.
-[Expiry sweeps](reference/TABLES.md#expiry) can still delete expired blocks while the configured disk limits refuse client writes.
-See [Durability](DURABILITY_CONTRACT.md#disk-full) for writes that meet a full disk.
+[Expiry sweeps](reference/tables/expiry.md#expiry) can still delete expired blocks while the configured disk limits refuse client writes.
+See [Durability](durability/disk-full.md#disk-full) for writes that meet a full disk.
 
 ## WAL archive
 
@@ -179,7 +179,7 @@ See [Durability](DURABILITY_CONTRACT.md#disk-full) for writes that meet a full d
 | `--archive-retention-ms` | `0` | With `--archive-dir`, how long seal records and the segments they reference are kept; a segment stays while any kept record lists it, and `0` keeps everything. |
 
 The two archive flags exclude each other, and `--read-only` refuses them.
-A pass also runs when the server starts and at clean shutdown; see [WAL archive](DURABILITY_CONTRACT.md#wal-archive) for what a seal record guarantees.
+A pass also runs when the server starts and at clean shutdown; see [WAL archive](durability/wal-archive.md#wal-archive) for what a seal record guarantees.
 Busy and fenced tables appear in the seal record with their last published positions when available; other tables continue to receive new seal points.
 `--archive-command` must succeed again for a file it already archived with the same bytes.
 Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
@@ -237,7 +237,7 @@ With `--auth scram` the directory must already have users, because `--read-only`
 | `--feed-linger-ms` | `30000` | Keep live history after the last watch closes, 0–2147483647 ms; 0 releases it immediately. Writes keep copying into the feed during this interval; slots retain history independently. |
 | `--max-watches` | `64` | Concurrent server watches; excess receives BUSY. |
 | `--slot-max-bytes` | `1073741824` | Default retained history per slot for tables without an explicit `slot_max_bytes` option; exceeding it marks that slot lost. |
-| `--slot-sync-ms` | `100` | Durable frontier pass interval in ms, 1–2147483647; see [Feed statements](reference/FEED.md#notes). |
+| `--slot-sync-ms` | `100` | Durable frontier pass interval in ms, 1–2147483647; see [Feed statements](reference/feed/watch-and-slot-statements.md#notes). |
 
 Watches release workers and have no idle timeout.
 The four area and chunk-count limits must be positive and are reported by HELLO.
@@ -263,11 +263,11 @@ An explicitly supplied option flag must also match every existing table's stored
 Omit flags to use different stored options, or change a table with `ALTER TABLE ... SET`.
 The var_max_chunk_bytes option has no flag; its default is 1048576 bytes.
 Set it through CQL, from 13 through 67108864 bytes.
-See [Operations](OPERATIONS.md) for setup and recovery and the [durability contract](DURABILITY_CONTRACT.md) for acknowledgement guarantees.
+See [Operations](OPERATIONS.md) for setup and recovery and the [durability contract](durability/write-acknowledgements.md) for acknowledgement guarantees.
 
 ## Table geometry
 
-Create tables with `CREATE TABLE`; see [Tables](reference/TABLES.md).
+Create tables with `CREATE TABLE`; see [Tables](reference/tables/table-statements.md).
 The default chunk is 16 × 16 blocks and the default large chunk is 8 × 8 chunks.
 Geometry belongs to the table definition and remains fixed for the table's lifetime.
 Column types are defined with `CREATE TABLE` and can be changed with `ALTER TABLE`.

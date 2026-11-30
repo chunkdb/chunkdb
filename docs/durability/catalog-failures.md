@@ -1,0 +1,7 @@
+# Catalog decision failures
+
+A failed sync of private staging can be retried with fresh files. A visible users-file replacement with uncertain durability reports `OUTCOME_UNKNOWN stage=users_record`. The next users change first persists the visible state in a fresh file. An unconfirmed migration or feature activation fences the catalog and requires writer restart. A named migration has one durable decision for all its steps and its completion record. A crash before the decision leaves the steps unapplied and the ledger unchanged. SHOW MIGRATIONS snapshots the caller's rights with the completed ledger and fails during pending recovery. After restart, retry the same name and text. It returns `skipped` if already recorded and keeps the original `applied` record.
+
+Named migration decisions cover schema, slots, and grants on one table, or rights changes for one grant target. The server rejects data writes and steps naming different tables or grant targets before any migration decision.
+
+With `catalog_revision`, the writer records an in-progress revision before a catalog change and persists the completed revision before publishing it to WATCH CATALOG. A crash with a surviving in-progress record advances the revision at startup. A failed revision record write must be repaired with a new write before the record can cover another change or publish a revision. Filesystem rollback and cold copies preserve the epoch, so reconnect without AFTER after either.

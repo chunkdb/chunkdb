@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,6 +69,25 @@ void AppendVarIndexKey(std::span<const std::uint8_t> value, std::uint32_t prefix
 [[nodiscard]] std::vector<IndexEntry> ChunkIndexEntries(const ChunkLayout& layout, std::size_t column_index,
     std::uint32_t prefix, const ChunkCoord& coord, std::span<const std::uint8_t> presence,
     std::span<const std::uint8_t> payload, const ChunkVars& vars, std::size_t reserve_entries = 0U);
+
+using IndexKey = std::vector<std::uint8_t>;
+[[nodiscard]] bool IndexKeyLess(const IndexKey& first, const IndexKey& second) noexcept;
+
+class IndexRunReadError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+struct IndexChunkWindow {
+    ChunkCoord first{};
+    ChunkCoord last{};
+};
+
+struct IndexKeyRange {
+    std::optional<IndexKey> low{};
+    std::optional<IndexKey> high{};
+    bool include_low = true;
+    bool include_high = true;
+};
 
 // What the files of an index are bound to.
 struct IndexIdentity {
@@ -175,6 +195,13 @@ class SecondaryIndex {
     // then written as one unlisted run. The chunks must be in coordinate
     // order. The caller serializes preparation against other layer changes.
     [[nodiscard]] PreparedRun PrepareRun(std::uint64_t revision, std::size_t chunk_count, const FixedChunks& chunks);
+    // Visits at most limit distinct positions in a fixed-width key range.
+    // Returns true if the range was exhausted, false when the visitor or the
+    // candidate bound stopped the read. The owner holds the layer lock.
+    [[nodiscard]] bool VisitFixedRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
+        const std::function<bool(const IndexEntry&, bool effective)>& visit, const IndexChunkWindow* window = nullptr) const;
+    [[nodiscard]] static std::size_t FixedVisitCaptureBytes(std::size_t limit) noexcept;
+
     [[nodiscard]] bool has_pending_run() const noexcept { return pending_run_.has_value(); }
 
     // `directory` is the index's own directory; `column_index` the place of

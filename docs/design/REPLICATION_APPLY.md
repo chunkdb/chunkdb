@@ -1,7 +1,7 @@
 # Replication apply
 
 `APPLY $1` accepts single-table commit and progress pushes for follower tables (DESIGN-2.0 F3, #146 box 4).
-The [feed reference](../reference/FEED.md#apply) describes the implemented push format.
+The [feed reference](../reference/feed/apply.md#apply) describes the implemented push format.
 [Replication feed](REPLICATION_FEED.md) describes the `WATCH t REPLICATION` sender (box 3).
 The mirror test is planned for box 5 and the follower program comes after 2.0.
 
@@ -43,7 +43,7 @@ The decoder bounds every length before allocating and refuses malformed pushes w
 
 ## Sender requirements
 
-- Exact values: `rows` entries and `chunk_row` carry each value as a bulk string in its [parameter encoding](../PROTOCOL.md#parameters), null for NULL, in schema order. A RESP3 double loses a NaN's sign and payload, and a follower must hold the primary's bytes; forms are exact already.
+- Exact values: `rows` entries and `chunk_row` carry each value as a bulk string in its [parameter encoding](../protocol/parameters.md#parameters), null for NULL, in schema order. A RESP3 double loses a NaN's sign and payload, and a follower must hold the primary's bytes; forms are exact already.
 - The epoch in schema pushes: a REPLICATION watch's `schema` map carries `epoch`, so APPLY finds the table without a name.
 - Every commit that took a revision, also one whose write changed no value, since its chunks took the revision as their version.
 - `AFTER epoch 0` continues on a table that has no commit and no schema change, whatever its revision: a new table's clock starts at the directory's version floor, so its revision can be above 0 before its first commit.

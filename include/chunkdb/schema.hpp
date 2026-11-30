@@ -44,7 +44,7 @@ inline constexpr std::uint64_t kMaxSchemaVersions = 65535;
 inline constexpr std::size_t kMaxChecksPerTable = 64;
 inline constexpr std::size_t kMaxCheckExpressionBytes = 16384;
 
-// A CHECK constraint (docs/reference/TABLES.md): a condition over the block
+// A CHECK constraint (docs/reference/tables/checks.md): a condition over the block
 // columns and positions that every present block must not make false. NULL
 // (unknown) passes, as in SQL.
 struct CheckConstraint {
@@ -292,7 +292,7 @@ void ValidateCheck(const CheckConstraint& check, const std::vector<Column>& colu
 [[nodiscard]] TableSchema DropCheck(const TableSchema& schema, std::string_view name);
 [[nodiscard]] bool HasCheck(const TableSchema& schema, std::string_view name) noexcept;
 
-// The schema area of the table manifest (docs/STORAGE_FORMAT.md Section 1.2).
+// The schema area of the table manifest (docs/storage-format/schema-history.md).
 [[nodiscard]] std::vector<std::uint8_t> EncodeTableSchema(const TableSchema& schema);
 // Throws std::runtime_error for malformed bytes and std::invalid_argument
 // (through ValidateTableSchema) for a schema that breaks a rule.
