@@ -58,6 +58,7 @@
 
 #include "bench_data_dir.hpp"
 #include "chunk_map_bench_args.hpp"
+#include "chunk_map_bench_query.hpp"
 #include "chunkdb/bench_build.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/logging.hpp"
@@ -66,7 +67,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using chunkdb::chunk_map_bench::Args;
+using chunkdb::chunk_map_bench::HashQuery;
 using chunkdb::chunk_map_bench::kSegmentOps;
+using chunkdb::chunk_map_bench::QueryHasher;
+using chunkdb::chunk_map_bench::QueryTimingSamples;
 using chunkdb::bench::OwnedDataDir;
 
 constexpr std::uint64_t kSeed = 135;
@@ -373,31 +377,6 @@ struct PreviousCoordHash {
     }
 };
 
-template <typename Coord, bool Precomputed>
-struct HashQuery {
-    const Coord& coord;
-    const volatile std::size_t* hash = nullptr;
-
-    friend bool operator==(const HashQuery& query, const Coord& key) noexcept { return query.coord == key; }
-};
-
-template <typename Hash>
-struct QueryHasher : Hash {
-    using is_transparent = void;
-    using Hash::operator();
-
-    explicit QueryHasher(const Hash& hash) : Hash(hash) {}
-
-    template <typename Coord, bool Precomputed>
-    [[nodiscard]] std::size_t operator()(const HashQuery<Coord, Precomputed>& query) const noexcept {
-        if constexpr (Precomputed) {
-            return *query.hash;
-        } else {
-            return Hash::operator()(query.coord);
-        }
-    }
-};
-
 template <typename>
 using QueryEqual = std::equal_to<>;
 
@@ -451,13 +430,20 @@ enum MapVariant { kSeededFull, kLegacyFull, kSeededHead, kLegacyHead, kMapVarian
 constexpr const char* kMapHashNames[kMapVariantCount] = {"seeded", "legacy", "seeded", "legacy"};
 constexpr const char* kMapLayoutNames[kMapVariantCount] = {"full", "full", "head", "head"};
 enum HashWindow { kSeededHash, kLegacyHash, kHashControl, kHashWindowCount };
-enum QueryHash { kQuerySeeded, kQueryLegacy, kQueryPrevious, kQueryHashCount };
+enum QueryHash { kQuerySeeded, kQueryLegacy, kQueryPrevious };
+constexpr int kQueryHashCount = 3;
 enum QuerySeries { kSeededQueryGap = kQueryHashCount, kPreviousQueryGap, kQuerySeriesCount };
 enum QueryMode { kLiveQuery, kPrecomputedQuery, kQueryModeCount };
 enum QueryLayout { kQueryFull, kQueryHead, kQueryLayoutCount };
-constexpr const char* kQueryHashNames[] = {"seeded", "legacy", "previous", "seeded-minus-legacy", "previous-minus-legacy"};
-constexpr const char* kQueryModeNames[] = {"live", "precomputed"};
+constexpr const char* kQueryHashNames[] = {
+    "seeded", "legacy", "previous", "seeded-minus-legacy", "previous-minus-legacy"};
 constexpr const char* kQueryLayoutNames[] = {"full", "head"};
+using QueryHashOrder = std::array<QueryHash, kQueryHashCount>;
+constexpr std::array kQueryHashOrders{
+    QueryHashOrder{kQuerySeeded, kQueryLegacy, kQueryPrevious},
+    QueryHashOrder{kQueryLegacy, kQueryPrevious, kQuerySeeded},
+    QueryHashOrder{kQueryPrevious, kQuerySeeded, kQueryLegacy},
+};
 
 using LookupStageTimes = std::array<double, kLookupStageCount>;
 
@@ -477,6 +463,7 @@ struct LookupBreakdown {
     std::array<MapBreakdown, kMapVariantCount> maps{};
     std::array<double, kHashWindowCount> hashes{};
     std::array<std::array<QueryHashBreakdown, kQueryLayoutCount>, kQueryHashCount> query_hashes{};
+    QueryHashOrder query_hash_order{};
 };
 
 struct RunResult {
@@ -654,7 +641,7 @@ double MeasureHash(const Sequence& one, const Operation& operation) {
 }
 
 LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const Args& args,
-    std::uint64_t replica_hash_seed, bool precomputed_first) {
+    std::uint64_t replica_hash_seed, std::size_t run) {
     const auto& geometry = world.store->geometry();
     std::vector<chunkdb::LargeChunkCoord> large_coords;
     large_coords.reserve(one.chunk_coord.size());
@@ -688,12 +675,19 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const 
     });
     if (args.lookup_query_hash) {
         const PreviousCoordHash previous_hash{replica_hash_seed};
-        result.query_hashes[kQuerySeeded] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
-            seeded_hash, seeded_large_hash, precomputed_first);
-        result.query_hashes[kQueryLegacy] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
-            legacy_hash, legacy_hash, precomputed_first);
-        result.query_hashes[kQueryPrevious] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
-            previous_hash, previous_hash, precomputed_first);
+        const bool precomputed_first = run % 2 != 0;
+        result.query_hash_order = kQueryHashOrders[run % kQueryHashOrders.size()];
+        const auto measure = [&](QueryHash hash, const auto& regular_hash, const auto& large_hash) {
+            result.query_hashes[hash] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
+                regular_hash, large_hash, precomputed_first);
+        };
+        for (const auto hash : result.query_hash_order) {
+            switch (hash) {
+                case kQuerySeeded: measure(hash, seeded_hash, seeded_large_hash); break;
+                case kQueryLegacy: measure(hash, legacy_hash, legacy_hash); break;
+                case kQueryPrevious: measure(hash, previous_hash, previous_hash); break;
+            }
+        }
     }
     return result;
 }
@@ -760,7 +754,7 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
     RequireUnchanged(before, world.store->RuntimeStats());
 
     if (args.lookup_breakdown) {
-        result.lookup = MeasureLookupBreakdown(world, sequences[kOne], args, replica_hash_seed, !many_first);
+        result.lookup = MeasureLookupBreakdown(world, sequences[kOne], args, replica_hash_seed, run);
     }
     return result;
 }
@@ -802,42 +796,52 @@ void PrintBucket(const char* map, const BucketPosition& bucket, const char* hash
     std::cout << '\n';
 }
 
-using QuerySamples = std::array<std::array<std::array<std::array<std::vector<double>, kLookupStageCount>,
-    kQueryModeCount>, kQueryLayoutCount>, kQuerySeriesCount>;
+using QuerySamples = std::array<std::array<std::array<QueryTimingSamples, kLookupStageCount>,
+    kQueryLayoutCount>, kQuerySeriesCount>;
 
-void RecordQueryHashes(QuerySamples& samples, const LookupBreakdown& lookup, bool print_buckets) {
+void RecordQueryHashes(QuerySamples& samples, const LookupBreakdown& lookup, std::size_t run) {
+    const auto& order = lookup.query_hash_order;
+    std::cout << "query_hash_order run=" << run + 1 << " hashers=" << kQueryHashNames[order[0]] << ','
+              << kQueryHashNames[order[1]] << ',' << kQueryHashNames[order[2]] << '\n';
     for (int layout = 0; layout < kQueryLayoutCount; ++layout) {
         for (int hash = 0; hash < kQueryHashCount; ++hash) {
             const auto& map = lookup.query_hashes[hash][layout];
-            if (print_buckets) {
+            if (run == 0) {
                 PrintBucket("large", map.large_bucket, kQueryHashNames[hash], kQueryLayoutNames[layout], "query_bucket");
                 PrintBucket("regular", map.regular_bucket, kQueryHashNames[hash], kQueryLayoutNames[layout], "query_bucket");
             }
-            for (int mode = 0; mode < kQueryModeCount; ++mode) {
-                for (int stage = 0; stage < kLookupStageCount; ++stage) {
-                    samples[hash][layout][mode][stage].push_back(map.times[mode][stage]);
-                }
-            }
-        }
-        for (int mode = 0; mode < kQueryModeCount; ++mode) {
             for (int stage = 0; stage < kLookupStageCount; ++stage) {
-                const auto legacy = lookup.query_hashes[kQueryLegacy][layout].times[mode][stage];
-                const auto seeded = lookup.query_hashes[kQuerySeeded][layout].times[mode][stage];
-                const auto previous = lookup.query_hashes[kQueryPrevious][layout].times[mode][stage];
-                samples[kSeededQueryGap][layout][mode][stage].push_back(seeded - legacy);
-                samples[kPreviousQueryGap][layout][mode][stage].push_back(previous - legacy);
+                auto& stage_samples = samples[hash][layout][stage];
+                stage_samples.live.push_back(map.times[kLiveQuery][stage]);
+                stage_samples.precomputed.push_back(map.times[kPrecomputedQuery][stage]);
             }
         }
+        const auto& legacy = lookup.query_hashes[kQueryLegacy][layout].times;
+        const auto record_gap = [&](QueryHash hash, QuerySeries gap) {
+            const auto& times = lookup.query_hashes[hash][layout].times;
+            for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                samples[gap][layout][stage].RecordGap(times[kLiveQuery][stage] - legacy[kLiveQuery][stage],
+                    times[kPrecomputedQuery][stage] - legacy[kPrecomputedQuery][stage]);
+            }
+        };
+        record_gap(kQuerySeeded, kSeededQueryGap);
+        record_gap(kQueryPrevious, kPreviousQueryGap);
     }
 }
 
 void PrintQueryHashes(const QuerySamples& samples, std::size_t runs) {
     for (int hash = 0; hash < kQuerySeriesCount; ++hash) {
         for (int layout = 0; layout < kQueryLayoutCount; ++layout) {
-            for (int mode = 0; mode < kQueryModeCount; ++mode) {
-                for (int stage = 0; stage < kLookupStageCount; ++stage) {
-                    PrintSpread(kLookupStageNames[stage], "one", runs, SpreadOf(samples[hash][layout][mode][stage]),
-                        kQueryHashNames[hash], kQueryLayoutNames[layout], kQueryModeNames[mode]);
+            for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                const auto& stage_samples = samples[hash][layout][stage];
+                const auto print = [&](const char* mode, const std::vector<double>& values) {
+                    PrintSpread(kLookupStageNames[stage], "one", runs, SpreadOf(values),
+                        kQueryHashNames[hash], kQueryLayoutNames[layout], mode);
+                };
+                print("live", stage_samples.live);
+                print("precomputed", stage_samples.precomputed);
+                if (hash >= kQueryHashCount) {
+                    print("paired-saving", stage_samples.paired_savings);
                 }
             }
         }
@@ -931,7 +935,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < kHashWindowCount; ++i) {
                     hash_values[i].push_back(result.lookup.hashes[i]);
                 }
-                if (args.lookup_query_hash) RecordQueryHashes(query_samples, result.lookup, run == 0);
+                if (args.lookup_query_hash) RecordQueryHashes(query_samples, result.lookup, run);
             }
             std::cout << std::flush;
         }

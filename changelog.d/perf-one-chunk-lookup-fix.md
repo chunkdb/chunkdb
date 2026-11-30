@@ -1,1 +1,1 @@
-- Shorten the coordinate hash dependency chain on cached chunk lookups while retaining process-seeded hashing. (#324)
+- Shorten the coordinate hash dependency chain on cached chunk lookups and reuse the process-derived hash salts when creating maps. (#324)

@@ -53,6 +53,8 @@ struct CoordinateHashSalts {
     std::uint64_t z = 0;
 };
 
+[[nodiscard]] const CoordinateHashSalts& DefaultCoordinateHashSalts();
+
 [[nodiscard]] constexpr CoordinateHashSalts MakeCoordinateHashSalts(std::uint64_t seed) noexcept {
     return {MixCoordinateWord(seed), MixCoordinateWord(seed ^ UINT64_C(0x9e3779b97f4a7c15)),
         MixCoordinateWord(seed ^ UINT64_C(0xd1b54a32d192ed03))};
@@ -73,7 +75,7 @@ struct CoordinateHashSalts {
 }  // namespace detail
 
 struct ChunkCoordHash {
-    ChunkCoordHash() : ChunkCoordHash(detail::CoordinateHashSeed()) {}
+    ChunkCoordHash() : salts_(detail::DefaultCoordinateHashSalts()) {}
     explicit constexpr ChunkCoordHash(std::uint64_t seed) noexcept : salts_(detail::MakeCoordinateHashSalts(seed)) {}
 
     [[nodiscard]] std::size_t operator()(const ChunkCoord& c) const noexcept {
@@ -85,7 +87,7 @@ struct ChunkCoordHash {
 };
 
 struct LargeChunkCoordHash {
-    LargeChunkCoordHash() : LargeChunkCoordHash(detail::CoordinateHashSeed()) {}
+    LargeChunkCoordHash() : salts_(detail::DefaultCoordinateHashSalts()) {}
     explicit constexpr LargeChunkCoordHash(std::uint64_t seed) noexcept
         : salts_(detail::MakeCoordinateHashSalts(seed)) {}
 

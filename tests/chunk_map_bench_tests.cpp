@@ -1,5 +1,5 @@
-// chunkdb_chunk_map_bench options and data directories; these do not run the
-// benchmark.
+// Unit checks for chunkdb_chunk_map_bench; these do not run timed windows.
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +12,7 @@
 #include "bench_data_dir.hpp"
 #include "bench_statistics.hpp"
 #include "chunk_map_bench_args.hpp"
+#include "chunk_map_bench_query.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -284,6 +285,41 @@ void TestQueryHashRequiresBreakdown() {
     assert(Rejected({"--lookup-breakdown", "--lookup-query-hash", "1"}));
 }
 
+void TestQueryHasherUsesSuppliedCode() {
+    struct CountingHasher {
+        std::size_t* calls = nullptr;
+
+        std::size_t operator()(int key) const noexcept {
+            ++*calls;
+            return static_cast<std::size_t>(key);
+        }
+    };
+
+    std::size_t calls = 0;
+    const cmb::QueryHasher<CountingHasher> hasher{CountingHasher{&calls}};
+    const int key = 7;
+    const volatile std::size_t supplied_code = 99;
+    assert(hasher(cmb::HashQuery<int, false>{key, &supplied_code}) == 7U);
+    assert(calls == 1U);
+    assert(hasher(cmb::HashQuery<int, true>{key, &supplied_code}) == 99U);
+    assert(calls == 1U);
+}
+
+void TestQueryGapSavingsArePaired() {
+    cmb::QueryTimingSamples samples;
+    samples.RecordGap(20.0, 0.0);
+    samples.RecordGap(30.0, 29.0);
+    samples.RecordGap(50.0, 31.0);
+    const auto median = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return bench::PercentileFromSorted(values, 50.0);
+    };
+    assert(median(samples.live) - median(samples.precomputed) == 1.0);
+    assert(median(samples.paired_savings) == 19.0);
+    assert(*std::min_element(samples.paired_savings.begin(), samples.paired_savings.end()) == 1.0);
+    assert(*std::max_element(samples.paired_savings.begin(), samples.paired_savings.end()) == 20.0);
+}
+
 void TestReplicaHashSeedRequiresBreakdown() {
     assert(!Parse({"--lookup-breakdown"}).replica_hash_seed.has_value());
     assert(Parse({"--replica-hash-seed", "0", "--lookup-breakdown"}).replica_hash_seed == 0U);
@@ -313,6 +349,8 @@ int main() {
     TestSizesMustBePositiveDigits();
     TestLookupBreakdownIsOptIn();
     TestQueryHashRequiresBreakdown();
+    TestQueryHasherUsesSuppliedCode();
+    TestQueryGapSavingsArePaired();
     TestReplicaHashSeedRequiresBreakdown();
     return 0;
 }
