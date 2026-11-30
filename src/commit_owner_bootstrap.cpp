@@ -19,7 +19,6 @@ namespace {
 [[noreturn]] void Bad(const char* reason) {
     throw std::runtime_error(std::string("commit owner bootstrap: ") + reason);
 }
-void Crash(const char* name) { if (ConsumeFailpointEnv(name)) std::_Exit(86); }
 
 void CheckCreationNamespace(const std::filesystem::path& directory, CommitOwnerBootstrapKind kind,
     bool pending, bool manifested) {
@@ -54,10 +53,10 @@ void CheckEmptyInventory(const std::optional<std::vector<std::uint8_t>>& bytes,
 }
 
 void FinishDecision(const std::filesystem::path& directory) {
-    Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_BEFORE_PENDING_REMOVE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_BEFORE_PENDING_REMOVE_ONCE");
     if (!std::filesystem::remove(directory / kCommitOwnerBootstrapName)) Bad("creation decision disappeared");
     SyncDirectoryPath(directory);
-    Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_PENDING_REMOVE_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_PENDING_REMOVE_ONCE");
 }
 
 void RequireInitialRoot(const std::optional<CommitOwnerRootArtifact>& selected, const CommitOwnerScope& scope,
@@ -123,14 +122,14 @@ StoreManifest CommitOwnerBootstrap::InitializeStandalone(const std::filesystem::
     CheckEmptyInventory(writer.ReadEmptyInventoryBytes(), geometry, target.store_id, existing.has_value());
     RequireInitialRoot(writer.ReadCanonicalRoot(), *target.commit_owner, existing.has_value());
     if (!pending) {
-        Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_BEFORE_DECISION_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_BEFORE_DECISION_ONCE");
     }
     writer.PublishBootstrapBytes(SerializeCommitOwnerBootstrapDecision(decision));
-    if (!pending) Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_DECISION_ONCE");
+    if (!pending) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_DECISION_ONCE");
     if (!std::filesystem::exists(directory / kChunkIndexFileName) &&
         !ChunkCoordinateIndex::InitializeEmpty(directory, geometry, target.store_id)) Bad("creation inventory appeared");
     (void)writer.InstallCanonicalInactive();
-    Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_OWNER_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_OWNER_ONCE");
     if (!existing && !PublishNewFile(StoreManifestPath(directory), decision.manifest,
             "CHUNKDB_FAILPOINT_CRASH_MANIFEST_BEFORE_PUBLISH_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_MANIFEST_AFTER_PUBLISH_ONCE")) Bad("creation manifest appeared");
@@ -166,7 +165,7 @@ DataDirManifest CommitOwnerBootstrap::InitializeDirectory(const std::filesystem:
         if (pending->kind != CommitOwnerBootstrapKind::kDirectory) Bad("creation kind differs");
         decision = *pending;
     } else {
-        DataDirManifest target{.features = kKnownFeatures, .data_dir_id = NewStoreId(), .options = {}};
+        DataDirManifest target{.features = kDefaultFeatures, .data_dir_id = NewStoreId(), .options = {}};
         target.commit_owner = CommitOwnerScope{target.data_dir_id, NewStoreId(), CommitOwnerRole::kCatalog};
         decision = {CommitOwnerBootstrapKind::kDirectory, SerializeDataDirManifest(target)};
     }
@@ -178,12 +177,12 @@ DataDirManifest CommitOwnerBootstrap::InitializeDirectory(const std::filesystem:
     if (pending) writer.ValidateBootstrapTemporaries(decision);
     RequireInitialRoot(writer.ReadCanonicalRoot(), *target.commit_owner, existing.has_value());
     if (!pending) {
-        Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_BEFORE_DECISION_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_BEFORE_DECISION_ONCE");
     }
     writer.PublishBootstrapBytes(SerializeCommitOwnerBootstrapDecision(decision));
-    if (!pending) Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_DECISION_ONCE");
+    if (!pending) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_DECISION_ONCE");
     (void)writer.InstallCanonicalInactive();
-    Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_OWNER_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_BOOTSTRAP_AFTER_OWNER_ONCE");
     if (!existing && !PublishNewFile(DataDirManifestPath(directory), decision.manifest,
             "CHUNKDB_FAILPOINT_CRASH_DATA_DIR_MANIFEST_BEFORE_PUBLISH_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_DATA_DIR_MANIFEST_AFTER_PUBLISH_ONCE")) Bad("creation manifest appeared");
@@ -204,7 +203,7 @@ void CommitOwnerBootstrap::CompleteFeatureOwner(const std::filesystem::path& dir
         Bad("feature-visible manifest lost its canonical owner");
     writer.SyncFeatureDecision(EncodeFeatureActivationJournal(*decision));
     (void)writer.InstallCanonicalInactive();
-    Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_FEATURE_AFTER_OWNER_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_FEATURE_AFTER_OWNER_ONCE");
 }
 
 DataDirManifest CommitOwnerBootstrap::RewriteInactiveRestore(const std::filesystem::path& private_copy,
@@ -243,7 +242,7 @@ DataDirManifest CommitOwnerBootstrap::RewriteInactiveRestore(const std::filesyst
     if (manifest.commit_owner->owner_id == source_scope.owner_id) Bad("restored owner identity collided");
     pinned->RewriteRestoredInactive(source_scope, *manifest.commit_owner);
     pinned->RequireRestoreDirectory();
-    Crash("CHUNKDB_FAILPOINT_CRASH_OWNER_RESTORE_AFTER_PRIVATE_ROOT_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_OWNER_RESTORE_AFTER_PRIVATE_ROOT_ONCE");
     return manifest;
 }
 }  // namespace chunkdb

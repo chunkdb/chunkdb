@@ -1,3 +1,5 @@
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -12,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -24,10 +27,12 @@
 #include "chunkdb/server_bench.hpp"
 #include "listener_port_test_utils.hpp"
 #include "login_helpers.hpp"
+#include "secret_file.hpp"
 #include "sectioned_chunk_form.hpp"
 #include "server_bench_geometry.hpp"
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
+#include "server_bench_watch_clock.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -211,7 +216,8 @@ void TestSpawnGeometryFlagValidation() {
 
     for (const char* mode : {"external", "spawn"}) {
         const auto expect_range_error = [mode](const char* flag, const char* value, const char* maximum) {
-            const auto expected = std::string(flag) + " must be between 1 and " + maximum;
+            const auto expected = std::string("invalid ") + flag + " value: " + value +
+                " (expected 1 to " + maximum + ")";
             bool refused = false;
             try {
                 (void)ParseArgs({"bench", "--server-mode", mode, flag, value});
@@ -251,7 +257,8 @@ void TestSpawnGeometryWithWideBlockWrites() {
     using chunkdb::server_bench::ParseArgs;
     using chunkdb::server_bench::Run;
     const auto args = ParseArgs({"bench", "--chunk-blocks", "3", "--block-bits", "65535", "--server-mode", "spawn",
-        "--port", "0", "--tests", "set,simulation", "--clients", "1", "--pipeline", "2", "--requests", "4", "--keyspace", "3",
+        "--port", "0", "--tests", "set,simulation", "--clients", "1", "--pipeline", "2", "--pipeline-burst",
+        "--requests", "4", "--keyspace", "3",
         "--log-level", "warn"});
     assert(args.chunk_blocks == 3U && args.block_bits == 65535U);
     const auto report = Run(args);
@@ -261,6 +268,26 @@ void TestSpawnGeometryWithWideBlockWrites() {
     assert(report.results[1].name == "simulation" && report.results[1].completed_requests == 4U);
     assert(report.results[1].completed_blocks == 36U);
     assert(report.results[1].payload_bytes == (9U * 65535U + 7U) / 8U + 2U);
+    for (const auto& result : report.results) {
+        assert(result.request_bursts == 4U && result.max_in_flight == 1U);
+    }
+}
+
+void TestPipelineBurst() {
+    using namespace chunkdb::server_bench;
+    assert(!ParseArgs({"bench"}).pipeline_burst);
+    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping,simulation",
+        "--clients", "1", "--pipeline", "3", "--pipeline-burst", "--requests", "5", "--keyspace", "16",
+        "--log-level", "warn"});
+    assert(args.pipeline_burst);
+    const auto report = Run(args);
+    assert(report.pipeline_burst && report.results.size() == 2U);
+    for (const auto& result : report.results) {
+        assert(result.completed_requests == 5U);
+        assert(result.max_in_flight == 3U && result.request_bursts == 2U);
+    }
+    assert(RenderJsonReport(report).find("\"pipeline_burst\":true,") != std::string::npos);
+    assert(RenderJsonReport(report).find("\"request_bursts\":2,") != std::string::npos);
 }
 
 void TestIoTimeoutValidation() {
@@ -415,8 +442,8 @@ void TestParseArgsUriPopulatesEndpointAndUser() {
 void TestParseArgsExplicitFlagsOverrideUri() {
     const auto password_file = TempDataDir("password");
     {
-        std::ofstream out(password_file);
-        out << "flag-password\n";
+        std::ofstream out(password_file, std::ios::binary);
+        out << "flag-password\r\nignored\r\n";
     }
     const auto args = chunkdb::server_bench::ParseArgs({
         "chunkdb_server_bench",
@@ -426,12 +453,38 @@ void TestParseArgsExplicitFlagsOverrideUri() {
         "--user", "flag_user",
         "--password-file", password_file.string(),
     });
-    std::filesystem::remove(password_file);
-
     assert(args.host == "127.0.0.1");
     assert(args.port == 4242);
     assert(args.user == "flag_user");
     assert(args.password == "flag-password");
+
+#ifndef _WIN32
+    using std::filesystem::perms;
+    std::filesystem::permissions(password_file, perms::owner_read | perms::owner_write | perms::group_read);
+    assert(chunkdb::ReadFirstLineSecret(password_file.string(), "password") == "flag-password");
+    bool refused_group_read = false;
+    try {
+        (void)chunkdb::ReadFirstLineSecret(password_file.string(), "password", true);
+    } catch (const std::invalid_argument& error) {
+        refused_group_read = std::string(error.what()).find("accessible by group or others") != std::string::npos;
+    }
+    assert(refused_group_read);
+    std::filesystem::permissions(password_file, perms::owner_read | perms::owner_write);
+    assert(chunkdb::ReadFirstLineSecret(password_file.string(), "password", true) == "flag-password");
+#endif
+
+    {
+        std::ofstream out(password_file, std::ios::binary);
+        out << "\r\nignored\r\n";
+    }
+    bool refused_empty = false;
+    try {
+        (void)chunkdb::server_bench::ParseArgs({"bench", "--password-file", password_file.string()});
+    } catch (const std::invalid_argument&) {
+        refused_empty = true;
+    }
+    assert(refused_empty);
+    std::filesystem::remove(password_file);
 
     // A password file that cannot be read is refused.
     bool threw = false;
@@ -445,6 +498,56 @@ void TestParseArgsExplicitFlagsOverrideUri() {
     }
     assert(threw);
 }
+
+void TestNumericFlagsRejectSignsAndOverflow() {
+    using chunkdb::server_bench::ParseArgs;
+    for (const std::string flag : {"--keyspace", "--port", "--clients", "--seed"}) {
+        for (const std::string value : {"-1", "+1", " 1", "1x", "18446744073709551616"}) {
+            bool rejected = false;
+            try {
+                (void)ParseArgs({"bench", flag, value});
+            } catch (const std::invalid_argument& error) {
+                rejected = std::string(error.what()).find(flag) != std::string::npos;
+            }
+            assert(rejected);
+        }
+    }
+    assert(ParseArgs({"bench", "--seed", "0"}).seed == 0U);
+    assert(ParseArgs({"bench", "--port", "65535"}).port == 65535U);
+}
+
+#ifndef _WIN32
+void TestPasswordPermissionsFollowOpenedFile() {
+    const auto path = TempDataDir("password-rotation");
+    const auto previous = path.string() + "-previous";
+    using std::filesystem::perms;
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "old-password\n";
+    }
+    std::filesystem::permissions(path, perms::owner_read | perms::owner_write | perms::group_read);
+    const auto close = [](std::FILE* file) { (void)std::fclose(file); };
+    const std::unique_ptr<std::FILE, decltype(close)> opened(std::fopen(path.c_str(), "rb"), close);
+    assert(opened);
+    std::filesystem::rename(path, previous);
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "new-password\n";
+    }
+    std::filesystem::permissions(path, perms::owner_read | perms::owner_write);
+
+    bool refused = false;
+    try {
+        (void)chunkdb::secret_detail::ReadOpenedSecret(*opened, "password file " + path.string(), true);
+    } catch (const std::invalid_argument& error) {
+        refused = std::string_view(error.what()).find("accessible by group or others") != std::string_view::npos;
+    }
+    assert(refused);
+    assert(chunkdb::ReadFirstLineSecret(path.string(), "password", true) == "new-password");
+    std::filesystem::remove(previous);
+    std::filesystem::remove(path);
+}
+#endif
 
 void TestParseArgsChunksUriRejected() {
     bool threw = false;
@@ -537,6 +640,7 @@ void TestOutputContainsPercentilesAndJsonFields() {
     assert(human.find("requested_clients=") != std::string::npos);
     assert(human.find("active_clients=") != std::string::npos);
     assert(human.find("io_timeout_ms=5000") != std::string::npos);
+    assert(human.find("failpoints=on") != std::string::npos);
 
     const std::string json = chunkdb::server_bench::RenderJsonReport(report);
     assert(!json.empty());
@@ -545,6 +649,13 @@ void TestOutputContainsPercentilesAndJsonFields() {
     assert(json.find("\"requested_clients\"") != std::string::npos);
     assert(json.find("\"active_clients\"") != std::string::npos);
     assert(json.find("\"io_timeout_ms\":5000") != std::string::npos);
+    assert(json.find("\"failpoints\":true") != std::string::npos);
+#ifdef CHUNKDB_BENCH_CONSTANT_COMMIT_TIME
+    assert(json.find("\"commit_time_mode\":\"constant\"") != std::string::npos);
+#else
+    assert(json.find("\"commit_time_mode\":\"wall-clock\"") != std::string::npos);
+#endif
+    assert(report.chunk_lock_mode == chunkdb::ChunkLockModeName());
     assert(json.find("\"results\"") != std::string::npos);
     assert(json.find("\"latency_ms\"") != std::string::npos);
     assert(json.find("\"percentiles_ms\"") != std::string::npos);
@@ -885,7 +996,7 @@ void TestShortGridMixAndClippedAreas() {
 void TestChunkReadsCoverNullAndForms() {
     ExternalServerHarness harness("chunk-null");
     chunkdb::SessionState session;
-    assert(harness.engine->Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(harness.engine->Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
     assert(harness.engine->Execute(session, "GET CHUNK 0 0 FROM default\n") == "_\r\n");
     const chunkdb::server_bench::Args args{
         .server_mode = chunkdb::server_bench::ServerMode::kExternal,
@@ -1312,14 +1423,27 @@ void TestEnabledBenchmarkOptions() {
 
 // Synthetic wire peers exercise legacy/map start compatibility and negative
 // frames through the public benchmark path, without a production test branch.
+struct ScriptedWatchClock {
+    chunkdb::server_bench::detail::WatchClock now;
+    std::array<std::atomic<bool>, 2> replying{};
+    std::array<std::future<void>, 2> finished;
+};
+
 std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
                        const std::string& start, bool start_fails, bool run_fails,
                        bool takeover = false, const std::string& terminal = "",
                        const std::string& cleanup = "", const std::string& expected_error = "",
-                       const std::string& slow_phase = "", const std::string& delivery = "strict") {
+                       const std::string& slow_phase = "", const std::string& delivery = "strict",
+                       ScriptedWatchClock* clock = nullptr) {
     ScopedSocketPlatform platform;
     (void)platform;
-    struct Owner { SocketHandle fd; ~Owner() { CloseSocket(fd); } } listener{socket(AF_INET, SOCK_STREAM, 0)};
+    struct Owner {
+        SocketHandle fd = kInvalidSocket;
+        void Close() {
+            if (fd != kInvalidSocket) CloseSocket(std::exchange(fd, kInvalidSocket));
+        }
+        ~Owner() { Close(); }
+    } listener{socket(AF_INET, SOCK_STREAM, 0)};
     assert(listener.fd != kInvalidSocket);
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = 0;  // A free port the system picks.
@@ -1328,15 +1452,21 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     socklen_t length = sizeof(address);
     assert(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     const std::uint16_t port = ntohs(address.sin_port);
-    auto accept_peer = [&] {
+    auto accept_peer = [&](const char* role) {
         fd_set ready; FD_ZERO(&ready); FD_SET(listener.fd, &ready);
         timeval guard{3, 0};
 #ifdef _WIN32
         const auto status = select(0, &ready, nullptr, nullptr, &guard);
+        const auto error = status < 0 ? WSAGetLastError() : 0;
 #else
         const auto status = select(listener.fd + 1, &ready, nullptr, nullptr, &guard);
+        const auto error = status < 0 ? errno : 0;
 #endif
-        if (status != 1) throw std::runtime_error("TestScriptedWatch: waited for peer accept");
+        if (status != 1) {
+            throw std::runtime_error(std::string("waiting for ") + role +
+                " connection returned select status " + std::to_string(status) +
+                ", socket error " + std::to_string(error));
+        }
         const auto fd = accept(listener.fd, nullptr, nullptr);
         if (fd == kInvalidSocket) throw std::runtime_error("TestScriptedWatch: accept failed");
 #ifdef _WIN32
@@ -1353,14 +1483,37 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
 #endif
         return fd;
     };
-    auto read = [](SocketHandle fd, std::string_view expected) {
+    const auto read_line = [](SocketHandle fd) {
         std::string line;
         for (;;) {
             char byte;
-            if (recv(fd, &byte, 1, 0) != 1) throw std::runtime_error("TestScriptedWatch: waited for " + std::string(expected));
-            line += byte; if (byte == '\n') break;
+            if (recv(fd, &byte, 1, 0) != 1) throw std::runtime_error("TestScriptedWatch: expected a command");
+            line += byte;
+            if (byte == '\n') return line;
         }
-        if (line != std::string(expected) + "\r\n") throw std::runtime_error("TestScriptedWatch: unexpected command " + line);
+    };
+    const auto read = [&](SocketHandle fd, std::string_view expected) {
+        const auto line = read_line(fd);
+        if (line != std::string(expected) + "\r\n")
+            throw std::runtime_error("TestScriptedWatch: unexpected command " + line);
+    };
+    const std::string slot_epoch(32, 'a');
+    std::string unverified_slot;
+    const auto read_created_slot = [&](SocketHandle fd, bool guarded = false) {
+        const auto line = read_line(fd);
+        constexpr std::string_view prefix = "CREATE SLOT '";
+        const auto end = line.find('\'', prefix.size());
+        const auto suffix = std::string("' ON default") + (guarded ? " IF EPOCH '" + slot_epoch + "'" : "") + "\r\n";
+        if (!line.starts_with(prefix) || end == std::string::npos || line.substr(end) != suffix)
+            throw std::runtime_error("TestScriptedWatch: expected exclusive slot creation");
+        return line.substr(prefix.size(), end - prefix.size());
+    };
+    const auto expect_closed = [](Owner& peer) {
+        char byte;
+        if (recv(peer.fd, &byte, 1, 0) != 0) throw std::runtime_error("TestScriptedWatch: expected socket EOF");
+        // EOF only closes the client's write side. Close our side too so
+        // the watch reader can exit before the client starts slot cleanup.
+        peer.Close();
     };
     auto send_reply = [](SocketHandle fd, const std::string& bytes) {
         std::size_t offset = 0;
@@ -1374,10 +1527,10 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     // the complete-frame absolute deadline must still fail, not wait for EOF.
     auto slow_fragment = [&](SocketHandle fd, const std::string& epoch) {
         send_reply(fd, ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:");
-        std::mutex mutex; std::condition_variable clock;
+        std::mutex mutex; std::condition_variable fragment_timer;
         std::unique_lock lock(mutex); const auto start = std::chrono::steady_clock::now();
         for (std::size_t i = 1; i <= 20U; ++i) {
-            (void)clock.wait_until(lock, start + std::chrono::milliseconds(25 * i), [] { return false; });
+            (void)fragment_timer.wait_until(lock, start + std::chrono::milliseconds(25 * i), [] { return false; });
 #ifdef MSG_NOSIGNAL
             constexpr int flags = MSG_NOSIGNAL;
 #else
@@ -1396,13 +1549,24 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     const std::string hello = "%4\r\n$8\r\nprotocol\r\n:3\r\n$14\r\nserver_version\r\n$4\r\ntest\r\n"
         "$16\r\nserver_signature\r\n_\r\n$7\r\nunknown\r\n*3\r\n*-1\r\n$-1\r\n(184467440737095516160000\r\n";
     const bool hold_ping_reply = slow_phase == "ping";
+    const bool slot_case = slow_phase.starts_with("slot-");
+    const bool reject_create = slow_phase == "slot-create-rejected";
+    const bool lost_create_reply = slow_phase == "slot-create-lost-reply";
+    const bool reject_unwatch = slow_phase == "slot-unwatch-error";
+    const auto reply_unwatch = [&](SocketHandle fd, std::size_t index, const char* reply) {
+        read(fd, "UNWATCH");
+        if (clock) clock->replying.at(index).store(true);
+        send_reply(fd, reply);
+        if (clock && clock->finished.at(index).wait_for(std::chrono::seconds(3)) != std::future_status::ready)
+            throw std::runtime_error("TestScriptedWatch: watch reader did not record UNWATCH completion");
+    };
     auto peer = std::async(std::launch::async, [&] {
-        { Owner metadata{accept_peer()}; read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
+        { Owner metadata{accept_peer("geometry")}; read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
           read(metadata.fd, "DESCRIBE default"); send_reply(metadata.fd,
             "%3\r\n$7\r\nversion\r\n:1\r\n$5\r\nchunk\r\n*2\r\n:1\r\n:1\r\n$7\r\ncolumns\r\n*1\r\n"
             "%3\r\n$2\r\nid\r\n:1\r\n$4\r\nname\r\n$4\r\nbits\r\n$4\r\ntype\r\n$7\r\nbits(8)\r\n"); }
         if (hold_ping_reply) {
-            Owner worker{accept_peer()};
+            Owner worker{accept_peer("timed PING worker")};
             read(worker.fd, "HELLO 3");
             send_reply(worker.fd, hello);
             read(worker.fd, "PING");
@@ -1413,27 +1577,19 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
         if (takeover) {
             const std::string epoch(32, 'a');
             const std::string initial = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
-            Owner admin{accept_peer()}; read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
-            // The slot name is deliberately generated by the benchmark; parse
-            // only this owned CREATE so later command identities remain exact.
-            std::string create;
-            for (;;) { char byte; if (recv(admin.fd, &byte, 1, 0) != 1) throw std::runtime_error("TestTakeover: waited for CREATE SLOT");
-                create += byte; if (byte == '\n') break; }
-            const auto quote = create.find('\''); const auto end = create.find('\'', quote + 1U);
-            if (create.rfind("CREATE SLOT '", 0) != 0 || end == std::string::npos || create.substr(end) != "' ON default\r\n")
-                throw std::runtime_error("TestTakeover: invalid slot creation");
-            const auto slot = create.substr(quote + 1U, end - quote - 1U);
+            Owner admin{accept_peer("takeover admin")}; read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
+            const auto slot = read_created_slot(admin.fd);
             send_reply(admin.fd, "+OK\r\n");
-            Owner old{accept_peer()}; read(old.fd, "HELLO 3"); send_reply(old.fd, hello);
+            Owner old{accept_peer("old slot owner")}; read(old.fd, "HELLO 3"); send_reply(old.fd, hello);
             read(old.fd, "WATCH default SLOT '" + slot + "'"); send_reply(old.fd, initial);
             read(admin.fd, "SHOW SLOTS ON default"); send_reply(admin.fd,
                 "*1\r\n%3\r\n$4\r\nname\r\n$" + std::to_string(slot.size()) + "\r\n" + slot +
                 "\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$5\r\nacked\r\n:0\r\n");
-            Owner next{accept_peer()}; read(next.fd, "HELLO 3"); send_reply(next.fd, hello);
+            Owner next{accept_peer("new slot owner")}; read(next.fd, "HELLO 3"); send_reply(next.fd, hello);
             read(next.fd, "WATCH default SLOT '" + slot + "' TAKEOVER"); send_reply(next.fd, start);
             if (slow_phase == "old") slow_fragment(old.fd, epoch);
             else if (!terminal.empty()) send_reply(old.fd, terminal);
-            CloseSocket(old.fd); old.fd = kInvalidSocket;
+            old.Close();
             if (run_fails && slow_phase != "cleanup" && cleanup.empty()) return;
             read(next.fd, "UNWATCH");
             if (slow_phase == "cleanup") { slow_fragment(next.fd, epoch); return; }
@@ -1442,12 +1598,71 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
             read(admin.fd, "DROP SLOT '" + slot + "' ON default"); send_reply(admin.fd, "+OK\r\n");
             return;
         }
-        Owner watch{accept_peer()}; read(watch.fd, "HELLO 3"); send_reply(watch.fd, hello);
-        read(watch.fd, "WATCH default"); send_reply(watch.fd, start);
+        if (slot_case) {
+            Owner metadata{accept_peer("slot metadata")};
+            read(metadata.fd, "HELLO 3"); send_reply(metadata.fd, hello);
+            read(metadata.fd, "DESCRIBE default");
+            send_reply(metadata.fd, "%1\r\n$5\r\nepoch\r\n$32\r\n" + slot_epoch + "\r\n");
+        }
+        const auto drop = [&](const std::string& first, const std::string& second) {
+            Owner admin{accept_peer("slot cleanup admin")};
+            read(admin.fd, "HELLO 3"); send_reply(admin.fd, hello);
+            const auto drop_slot = [&](const std::string& slot) {
+                read(admin.fd, "DROP SLOT IF EXISTS '" + slot + "' ON default IF EPOCH '" + slot_epoch + "'");
+                send_reply(admin.fd, "+OK\r\n");
+            };
+            drop_slot(first);
+            if (!second.empty()) drop_slot(second);
+            expect_closed(admin);
+        };
+        Owner watch{accept_peer("first watcher")}; read(watch.fd, "HELLO 3"); send_reply(watch.fd, hello);
+        std::string first_slot;
+        if (slot_case) {
+            first_slot = read_created_slot(watch.fd, true);
+            assert(first_slot != "bench_watch_0");
+            send_reply(watch.fd, "+OK\r\n");
+            read(watch.fd, "WATCH default SLOT '" + first_slot + "'");
+        } else {
+            read(watch.fd, "WATCH default");
+        }
+        send_reply(watch.fd, start);
         if (start_fails) return;
-        { Owner worker{accept_peer()}; read(worker.fd, "HELLO 3"); send_reply(worker.fd, hello);
+        Owner second_watch;
+        std::string second_slot;
+        if (slot_case) {
+            second_watch.fd = accept_peer("second watcher");
+            read(second_watch.fd, "HELLO 3"); send_reply(second_watch.fd, hello);
+            second_slot = read_created_slot(second_watch.fd, true);
+            assert(second_slot != first_slot && second_slot != "bench_watch_1");
+            if (lost_create_reply) {
+                // Model publication before the peer loses the CREATE reply.
+                unverified_slot = second_slot;
+                second_watch.Close();
+                expect_closed(watch);
+                drop(first_slot, "");
+                return;
+            }
+            if (reject_create) {
+                send_reply(second_watch.fd, "-ERR INVALID_ARGUMENT slot already exists\r\n");
+                expect_closed(watch);
+                expect_closed(second_watch);
+                drop(first_slot, "");
+                return;
+            }
+            send_reply(second_watch.fd, "+OK\r\n");
+            read(second_watch.fd, "WATCH default SLOT '" + second_slot + "'"); send_reply(second_watch.fd, start);
+        }
+        { Owner worker{accept_peer("PING worker")}; read(worker.fd, "HELLO 3"); send_reply(worker.fd, hello);
           read(worker.fd, "PING"); send_reply(worker.fd, "+PONG\r\n"); }
-        read(watch.fd, "UNWATCH"); send_reply(watch.fd, "+OK\r\n");
+        reply_unwatch(watch.fd, 0, "+OK\r\n");
+        if (slot_case) {
+            // An already-unwatched connection can close before a slower
+            // watch finishes. Cleanup must still reach both slots.
+            watch.Close();
+            reply_unwatch(second_watch.fd, 1, reject_unwatch ? "-ERR KILLED watch stopped\r\n" : "+OK\r\n");
+            expect_closed(second_watch);
+            drop(first_slot, second_slot);
+        }
     });
     auto args = chunkdb::server_bench::Args{};
     args.port = port; args.clients = 1; args.requests = 1; args.tests = {chunkdb::server_bench::Scenario::kPing};
@@ -1456,17 +1671,39 @@ std::optional<chunkdb::server_bench::BenchmarkReport> TestScriptedWatch(
     if (hold_ping_reply) {
         args.io_timeout_ms = 1000;
         args.system_stats = true;
+    } else if (slot_case) {
+        args.watch_count = 2;
+        args.watch_slots = true;
     } else if (!slow_phase.empty()) {
         args.io_timeout_ms = 150;
     }
     args.watch_delivery = delivery;
     std::optional<chunkdb::server_bench::BenchmarkReport> result;
     bool failed = false; std::string failure;
-    try { const auto report = chunkdb::server_bench::Run(args); result = report; if (takeover) assert(report.results.front().ownership_cycles == 1U && report.results.front().completed_requests == 2U);
+    try { const auto report = clock ? chunkdb::server_bench::detail::RunWithWatchClock(args, clock->now)
+                                   : chunkdb::server_bench::Run(args);
+          result = report; if (takeover) assert(report.results.front().ownership_cycles == 1U && report.results.front().completed_requests == 2U);
           else assert(report.results.front().watch_bytes >= 5U); }
     catch (const std::runtime_error& error) { failed = true; failure = error.what(); }
-    peer.get(); assert(failed == run_fails);
-    if (!expected_error.empty()) assert(failure.find(expected_error) != std::string::npos);
+    try {
+        peer.get();
+    } catch (const std::runtime_error& error) {
+        const auto phase = slow_phase.empty() ? (takeover ? "takeover" : "watch") : slow_phase;
+        throw std::runtime_error("TestScriptedWatch (" + phase + ", expected error '" + expected_error +
+            "'): " + error.what() + ". Benchmark result: " + (failed ? failure : "success"));
+    }
+    assert(failed == run_fails);
+    assert(run_fails == !expected_error.empty());
+    const bool matches_error = reject_create || reject_unwatch ? failure == expected_error :
+        failure.find(expected_error) != std::string::npos;
+    if (run_fails && !matches_error) {
+        throw std::runtime_error("scripted watch expected '" + expected_error + "', got '" + failure + "'");
+    }
+    if (lost_create_reply) {
+        assert(!unverified_slot.empty());
+        assert(failure.ends_with("; slot cleanup failed: slot '" + unverified_slot +
+            "' on table 'default' at epoch '" + slot_epoch + "' remains unverified: CREATE SLOT outcome unknown"));
+    }
     return result;
 }
 
@@ -1537,33 +1774,197 @@ void TestCompatibleWatchReplies() {
     TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=slot_takeover replaced\n", "", "line terminator");
     TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=slot_takeover reason=slot_takeover replaced\r\n", "", "error fields");
     TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=slot_takeover future=bad% replaced\r\n", "", "error fields");
-    TestScriptedWatch(map, false, true, true, ">3\r\n+progress\r\n$32\r\n" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, ">3\r\n$8\r\nprogress\r\n+" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, "", ">3\r\n+progress\r\n$32\r\n" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, "", ">3\r\n$8\r\nprogress\r\n+" + epoch + "\r\n:0\r\n");
-    TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=other replaced\r\n");
-    TestScriptedWatch(map, false, true, true, ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n");
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + std::string(32, 'b') + "\r\n$8\r\nrevision\r\n:0\r\n", false, true, true);
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n", false, true, true);
+    for (const auto& push : {">3\r\n+progress\r\n$32\r\n" + epoch + "\r\n:0\r\n",
+                            ">3\r\n$8\r\nprogress\r\n+" + epoch + "\r\n:0\r\n"}) {
+        TestScriptedWatch(map, false, true, true, push, "", "unexpected idle takeover terminal event");
+        TestScriptedWatch(map, false, true, true, "", push, "takeover cleanup received an unexpected event");
+    }
+    TestScriptedWatch(map, false, true, true, "-ERR KILLED reason=other replaced\r\n", "", "error fields");
+    TestScriptedWatch(map, false, true, true, ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n", "", "truncated a reply aggregate");
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + std::string(32, 'b') + "\r\n$8\r\nrevision\r\n:0\r\n",
+        false, true, true, "", "", "changed the slot frontier");
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n",
+        false, true, true, "", "", "changed the slot frontier");
     TestScriptedWatch(map + ">4\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:0\r\n(184467440737095516160000\r\n", false, false);
     TestScriptedWatch(map + ">2\r\n$7\r\nunknown\r\n%1\r\n$6\r\nfuture\r\n*2\r\n"
         "(184467440737095516160000\r\n*-1\r\n", false, false);
     TestScriptedWatch("%3\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551615\r\n"
         "$7\r\nunknown\r\n*2\r\n*-1\r\n$-1\r\n", false, false);
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n", true, true);
-    TestScriptedWatch("*1048577\r\n", true, true);
-    TestScriptedWatch("$67108865\r\n", true, true);
-    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch.substr(0, 16), true, true);
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n",
+        true, true, false, "", "", "invalid unsigned reply value");
+    TestScriptedWatch("*1048577\r\n", true, true, false, "", "", "reply item count exceeds limit");
+    TestScriptedWatch("$67108865\r\n", true, true, false, "", "", "reply bulk exceeds limit");
+    TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch.substr(0, 16),
+        true, true, false, "", "", "recv while reading exact bytes");
     std::string deep;
     for (std::size_t i = 0; i < 66U; ++i) deep += "*1\r\n";
-    TestScriptedWatch(deep + "_\r\n", true, true);
-    TestScriptedWatch("+OK " + epoch + " 0\n", true, true);
-    TestScriptedWatch("+OK " + epoch + " -1\r\n", true, true);
-    TestScriptedWatch("+OK " + epoch + " 0 trailing\r\n", true, true);
-    TestScriptedWatch("%1\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n", true, true);
-    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + std::string(32, 'b') + "\r\n:1\r\n", false, true);
-    TestScriptedWatch(map + "-ERR KILLED reason=unexpected wrong terminal\r\n", false, true);
-    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:-1\r\n", false, true);
+    TestScriptedWatch(deep + "_\r\n", true, true, false, "", "", "reply nesting exceeds limit");
+    TestScriptedWatch("+OK " + epoch + " 0\n", true, true, false, "", "", "invalid reply line terminator");
+    TestScriptedWatch("+OK " + epoch + " -1\r\n", true, true, false, "", "", "invalid unsigned reply value");
+    TestScriptedWatch("+OK " + epoch + " 0 trailing\r\n", true, true, false, "", "", "invalid legacy WATCH start");
+    TestScriptedWatch("%1\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n", true, true, false, "", "", "missing reply field revision");
+    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + std::string(32, 'b') + "\r\n:1\r\n",
+        false, true, false, "", "", "watch epoch changed");
+    TestScriptedWatch(map + "-ERR KILLED reason=unexpected wrong terminal\r\n", false, true, false, "", "", "reason=unexpected wrong terminal");
+    TestScriptedWatch(map + ">3\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:-1\r\n",
+        false, true, false, "", "", "invalid unsigned reply value");
+}
+
+void TestWatchDurationStopsBeforeSlotCleanup() {
+    const std::string epoch(32, 'a');
+    const std::string start = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
+    using Clock = std::chrono::steady_clock;
+    for (std::size_t longest = 0; longest < 2; ++longest) {
+        std::array<std::atomic<unsigned>, 2> calls{};
+        std::array<std::promise<void>, 2> measured;
+        ScriptedWatchClock clock;
+        for (std::size_t i = 0; i < measured.size(); ++i) clock.finished[i] = measured[i].get_future();
+        clock.now = [&](std::size_t index) {
+            const auto call = calls.at(index).fetch_add(1U);
+            const auto start_time = Clock::time_point{} + std::chrono::seconds(10U * index);
+            assert(call < 2U);
+            if (call == 0U) {
+                assert(!clock.replying.at(index).load());
+                return start_time;
+            }
+            assert(clock.replying.at(index).load());
+            measured.at(index).set_value();
+            return start_time + std::chrono::seconds(index == longest ? 5 : 2);
+        };
+        const auto report = TestScriptedWatch(start, false, false, false, "", "", "", "slot-drop", "strict", &clock);
+        assert(report && report->results.front().watchers.size() == 2U);
+        assert(report->results.front().watch_duration_s == 5.0);
+        assert(calls[0].load() == 2U && calls[1].load() == 2U);
+        assert(!report->failpoints.has_value());
+    }
+}
+
+void TestSlotCleanupOnWatchFailure() {
+    const std::string epoch(32, 'a');
+    const std::string start = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
+    TestScriptedWatch(start, false, true, false, "", "",
+        "server error response: -ERR INVALID_ARGUMENT slot already exists", "slot-create-rejected");
+    TestScriptedWatch(start, false, true, false, "", "", "CREATE SLOT outcome unknown", "slot-create-lost-reply");
+    TestScriptedWatch(start, false, true, false, "", "",
+        "server error response: -ERR KILLED watch stopped", "slot-unwatch-error");
+}
+
+void TestExistingDetachedSlotSurvivesBenchmark() {
+    ExternalServerHarness harness("existing-slot");
+    const auto table = harness.catalog->Find("default");
+    assert(table);
+    const auto existing = table->CreateFeedSlot("bench_watch_0");
+
+    auto args = chunkdb::server_bench::ParseArgs({
+        "bench", "--port", std::to_string(harness.port), "--clients", "1",
+        "--requests", "1", "--tests", "ping", "--watch", "default:slots",
+    });
+    const auto report = chunkdb::server_bench::Run(args);
+    assert(report.results.front().watchers.size() == 1U);
+    const auto slots = table->ListFeedSlots();
+    assert(slots.size() == 1U && slots.front().name == existing.name && slots.front().position == existing.position);
+}
+
+void TestRetargetedTableDoesNotLoseItsSlot() {
+    using namespace chunkdb::server_bench;
+    using Clock = std::chrono::steady_clock;
+    ExternalServerHarness harness("rename-slot");
+    const auto original = harness.catalog->Find("default");
+    assert(original);
+    auto args = ParseArgs({
+        "bench", "--port", std::to_string(harness.port), "--clients", "1",
+        "--requests", "1", "--tests", "ping", "--watch", "default:slots",
+    });
+    std::string name;
+    unsigned calls = 0;
+    const detail::WatchClock clock = [&](std::size_t) {
+        if (++calls == 2U) {
+            const auto slots = original->ListFeedSlots();
+            assert(slots.size() == 1U);
+            name = slots.front().name;
+            const auto geometry = original->geometry().config();
+            harness.catalog->RenameTable("default", "moved", nullptr);
+            const auto replacement = chunkdb::test::CreateBitsTable(*harness.catalog, geometry);
+            assert(replacement->store_id() != original->store_id());
+            // Even a colliding name on the replacement table cannot be dropped.
+            (void)replacement->CreateFeedSlot(name);
+        }
+        return Clock::now();
+    };
+    bool refused = false;
+    try {
+        (void)detail::RunWithWatchClock(args, clock);
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        refused = message.find("slot '" + name + "' on table 'default'") != std::string_view::npos &&
+            message.find("remains unverified") != std::string_view::npos &&
+            message.find("epoch does not match IF EPOCH") != std::string_view::npos;
+    }
+    assert(calls == 2U && refused);
+    for (const auto table : {"moved", "default"}) {
+        const auto slots = harness.catalog->Require(table)->ListFeedSlots();
+        assert(slots.size() == 1U && slots.front().name == name);
+    }
+}
+
+void TestWorkerLaunchFailureCleansSlots() {
+    using namespace chunkdb::server_bench;
+    using detail::WorkerGroup;
+    for (const auto group : {WorkerGroup::kMeasured, WorkerGroup::kFailedLogin}) {
+        // Keep the same authenticated setup for both launch-failure cases.
+        const auto geometry = chunkdb::GeometryConfig{
+            .large_chunk_width_chunks = 8, .large_chunk_height_chunks = 8,
+            .chunk_width_blocks = 16, .chunk_height_blocks = 16, .block_bits = 16,
+        };
+        ExternalServerHarness harness("worker-launch", geometry, "worker-password");
+        Args args;
+        args.port = harness.port;
+        args.clients = 2;
+        args.requests = 2;
+        args.tests = {Scenario::kPing};
+        args.watch_table = "default";
+        args.watch_slots = true;
+        args.user = "bench";
+        args.password = "worker-password";
+        args.io_timeout_ms = 30000;
+        if (group == WorkerGroup::kFailedLogin) args.failed_logins = 2;
+
+        std::promise<void> started;
+        auto first_started = started.get_future();
+        unsigned launched = 0;
+        bool held_measured = false;
+        const detail::WorkerLauncher launch = [&](WorkerGroup current, std::stop_token stop,
+                                                  std::function<void()> worker) -> std::jthread {
+            if (group == WorkerGroup::kFailedLogin && current == WorkerGroup::kMeasured && !held_measured) {
+                held_measured = true;
+                // Keep one measured login pending so the failed-login group
+                // cannot pass its readiness wait until launch cancellation.
+                return std::jthread([stop] {
+                    std::mutex mutex;
+                    std::condition_variable_any changed;
+                    std::unique_lock lock(mutex);
+                    (void)changed.wait(lock, stop, [] { return false; });
+                });
+            }
+            if (current != group) return std::jthread(std::move(worker));
+            if (++launched == 1U) {
+                return std::jthread([&, worker = std::move(worker)] {
+                    started.set_value();
+                    worker();
+                });
+            }
+            first_started.get();
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        };
+        bool failed = false;
+        try {
+            (void)detail::RunWithWatchClock(args, [](std::size_t) { return std::chrono::steady_clock::now(); }, launch);
+        } catch (const std::system_error& error) {
+            failed = error.code() == std::errc::resource_unavailable_try_again;
+        }
+        assert(failed && launched == 2U);
+        assert(harness.catalog->Require("default")->ListFeedSlots().empty());
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1581,12 +1982,17 @@ int main(int argc, char** argv) {
     TestParseArgsNewFlags();
     TestSpawnGeometryFlagValidation();
     TestSpawnGeometryWithWideBlockWrites();
+    TestPipelineBurst();
     TestIoTimeoutValidation();
     TestBenchmarkReceiveTimeout();
     TestSystemStatsOnTimeout();
     TestParseArgsInvalidCombination();
     TestParseArgsUriPopulatesEndpointAndUser();
     TestParseArgsExplicitFlagsOverrideUri();
+    TestNumericFlagsRejectSignsAndOverflow();
+#ifndef _WIN32
+    TestPasswordPermissionsFollowOpenedFile();
+#endif
     TestParseArgsChunksUriRejected();
     TestExternalModeDoesNotSpawn();
     TestExternalModeLogsIn();
@@ -1594,6 +2000,14 @@ int main(int argc, char** argv) {
     TestFailedLoginClients();
     TestSpawnModeStartsAndStops();
     TestOutputContainsPercentilesAndJsonFields();
+    {
+        chunkdb::server_bench::BenchmarkReport report{};
+        assert(chunkdb::server_bench::RenderJsonReport(report).find("archive_enabled") == std::string::npos);
+        report.archive_dir = "archive";
+        report.archive_interval_ms = 250U;
+        const auto json = chunkdb::server_bench::RenderJsonReport(report);
+        assert(json.find("\"archive_enabled\":true,\"archive_interval_ms\":250") != std::string::npos);
+    }
     TestIdleClientsNoteWhenRequestsLessThanClients();
     TestIdleConnections();
     TestParseArgsGridScenariosAndDurability();
@@ -1608,6 +2022,11 @@ int main(int argc, char** argv) {
     TestEveryScenario();
     TestEnabledBenchmarkOptions();
     TestCompatibleWatchReplies();
+    TestWatchDurationStopsBeforeSlotCleanup();
+    TestSlotCleanupOnWatchFailure();
+    TestExistingDetachedSlotSurvivesBenchmark();
+    TestRetargetedTableDoesNotLoseItsSlot();
+    TestWorkerLaunchFailureCleansSlots();
     TestWatchCompletedWriteCut();
     TestWatchCountAndSlots();
     TestCpuCounterDeltas();

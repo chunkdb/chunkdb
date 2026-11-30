@@ -1,9 +1,10 @@
-# Change feed
+# Consume the change feed
 
-A change feed streams committed table updates in revision order, with their previous values, new values, and writing user.
+Use WATCH on a dedicated connection to follow a table's committed changes. Use a durable slot if you need to resume after the live history expires or the server restarts. The [quick start](QUICK_START.md) shows how to connect with the CLI.
 
-You can update a game view when another player changes a block.
-Start a watcher in a separate terminal after creating the table:
+## Start a watch
+
+Create a table in a session with ADMIN on its name:
 
 ```cql docs-check session=main
 CREATE TABLE world (kind u8) CHUNK 2 x 2
@@ -12,6 +13,8 @@ CREATE TABLE world (kind u8) CHUNK 2 x 2
 ```output
 OK
 ```
+
+In a second terminal, connect with READ on the table. With no saved position, the watch starts at the completed revision.
 
 ```sh docs-check-watch
 chunk-cli --uri "$CHUNKDB_URI" watch world
@@ -23,7 +26,7 @@ change revision 1 time_ms <time-ms> user admin
   block 0 0: (absent) -> {kind = 1}
 ```
 
-After the start line, write from your shell:
+After the start line, write from the first session:
 
 ```cql docs-check session=main
 SET BLOCK 0 0 IN world kind = 1
@@ -33,99 +36,70 @@ SET BLOCK 0 0 IN world kind = 1
 1
 ```
 
-The **epoch** identifies the table; it changes when the table is recreated or restored, and SWAP TABLES moves each epoch to the other name; ALTER TABLE ... RENAME TO keeps it under the new name.
-The **revision** orders changes within that epoch and can contain gaps.
+A change carries before and after rows, the writing user and the commit time. An absent or deleted row is null. Chunk-column changes carry their own before and after rows, including writes with no block changes. One transaction has one revision, and schema pushes precede changes that need that schema. Order by revision within an epoch because timestamps can move backward. A [write tag](protocol/write-tags.md#write-tags) travels with its commit in live delivery and in slot replay across restart while its history is retained.
 
-A restored table records its immediate parent epoch and the completed backup cut, called its **fork revision**.
-Resync events include both fields, or nulls for tables without a recorded parent.
-An exact parent-fork position continues when the completed cut or retained history proves that no changes are missing.
-Earlier positions require their replay prefix; later or unrelated parent positions require rebuilding.
+## Save and resume a position
 
-Backups contain state at the cut, without archived catch-up history.
-After a restart, an ordinary watch continues only from the completed position the restarted table reports.
-That position is at or above every revision issued before the restart, including revisions whose changes left only a tombstone or no chunk file.
-An earlier position, including an exact-fork position once any revision was issued after the restore, receives a resync; a durable slot replays its retained history instead.
-Timestamps can move backward, so use revisions for ordering.
-Idle or filtered watches receive progress at most once per `--feed-progress-ms`, default 1000.
-It marks a sender-drained revision; slot progress also stays within the durable frontier.
+A position pairs a table epoch with an unsigned revision. Revisions can have gaps. Recreating or restoring a table gives it a new epoch. RENAME keeps the epoch, and SWAP moves it with the data. Pass the position of your last applied event to `WATCH world AFTER <epoch> <revision>`. The CLI uses `--after "$epoch:$revision"`.
 
-## Guarantees
+Ordinary watches replay only retained live history. After restart, the reopened table's completed position is the live resume point, with a restored fork eligible when the server can prove its prefix is complete. Backups preserve state at the cut and omit catch-up history. A resync push means the position cannot be continued. It carries the immediate parent epoch and fork revision for a restored table.
 
-- One committed transaction produces one change containing all its affected blocks.
-- A write or transaction that [publishes a message](reference/BLOCKS.md#publish) delivers it in its change, never in another one.
-- Chunk metadata changes carry complete before and after rows, including changes with no affected blocks.
-- Every coordinate has exactly the table's active axes, and block-column projections preserve chunk metadata.
-- Schema descriptions precede changes that need their columns.
-- An ordinary watch starts after currently completed writes unless you supply AFTER.
-- A durable slot retains a saved consumer position across server restarts.
-- A slot delivers only changes that have reached the durable frontier.
-- A resync event means you must rebuild consumer state because the requested history is unavailable.
-- A terminal error closes the watch; acknowledgements arriving after termination do not replace that error.
+Create the slot before the changes you want to retain. Creating or dropping a slot requires table ADMIN. With SCRAM, the creator owns the slot by default. Watching another user's slot requires READ on the table and ADMIN on `*`.
 
-A slot is a named consumer that retains changes until its saved acknowledgement advances.
-A restore or SWAP TABLES moves a slot away from its consumer's position, so its next watch without AFTER starts with resync until an acknowledgement passes it; a watch with AFTER follows the epoch and lineage rules above.
-Create it with fixed AREA, COLUMNS, NO BEFORE, or CHUNKS filters when a consumer needs a restricted stream.
-WATCH inherits these filters; changing them requires a different slot.
-Projection IDs survive renames, but dropping a projected column makes its slot lost with `reason=schema_filter`.
-Acknowledgements alone cannot make writes to another system atomic.
-Store your applied position together with your output, and ignore repeated positions after a crash.
+```cql
+CREATE SLOT 'consumer' ON world
+SHOW SLOTS ON world
+```
 
-## Limits
+```sh
+chunk-cli --uri "$CHUNKDB_URI" watch world --slot consumer
+```
 
-| Limit | Default |
-| --- | --- |
-| Watches per server | 64, `--max-watches` |
-| Live history per table | 67108864 bytes, `feed_buffer_bytes` |
-| Live history across tables | no limit, `--feed-total-bytes` |
-| Queued watch output per table, split into watch shares | 67108864 bytes, `feed_buffer_bytes` |
-| Queued slot changes larger than a share, per table | 67108864 bytes, `feed_buffer_bytes` |
-| Retained history per slot | 1073741824 bytes, `slot_max_bytes` |
-| Ordinary history after the last watch | 30000 ms, `--feed-linger-ms` |
-| Slot durable-frontier sync interval | 100 ms, `--slot-sync-ms` |
+A slot delivers only through its durable frontier, including in relaxed mode. An unpartitioned slot starts at its saved ACK or at a later valid AFTER position. AFTER leaves the ACK unchanged. Restore and SWAP mark slots for resync on attach without AFTER until an ACK advances them. TAKEOVER saves the old watch's accepted ACK and closes it before the new watch attaches.
 
-Slow ordinary watches resync when the live history budget is exceeded.
-Past `--feed-total-bytes`, a table drops its own oldest live history first, and its watches resync when a change still does not fit.
-One table holds at most its own `feed_buffer_bytes` of that total, so a slow watch on one table can leave the others that much less.
-Each watch queues output within its share of `feed_buffer_bytes`, and slot changes larger than a share use one more table pool of that size.
-So queued output per table stays within twice `feed_buffer_bytes`, apart from frames admitted before a new watch reduced the shares.
-A waiting slot watch keeps its encoded change or schema event only while it fits the share or is next for the pool, so at most one waiting change or schema event larger than a share per table is held outside these limits.
-An ordinary watch resyncs instead of queuing a change larger than its share.
-A slot becomes lost when its retained history exceeds its limit.
-Reducing a table's limits can also trigger resync or mark existing slots lost.
+Persist your applied epoch and revision with your output before sending `ACK revision` on the slot connection. The accepted WATCH start position is eligible immediately, including when AFTER moves it forward. A fully sent change, chunks or progress push can raise that upper bound. ACKs must be monotonic. Schema and resync do not raise the bound. A successful ACK sends no reply. Persistence is asynchronous, so a crash can replay events. UNWATCH waits for persistence of that watch's accepted ACK before returning OK. The CLI acknowledges after printing.
 
-## Slots watched with AREA
+`ACK TIMEOUT 30000` closes a slot watch if its oldest fully sent mutation remains unacknowledged for 30 seconds. Progress can be acknowledged after all earlier mutations are applied. It does not start or extend the deadline. Use [Resume a consumer](FEED_RESUME.md) to rebuild after resync or reconstruct a lost slot.
 
-ACK accepts at most the last change, chunks or progress revision delivered to your application.
-A slot watch with AREA filters mutations, while progress can advance its ACK through completed writes outside its areas.
-Writes outside its areas still add to the slot's retained history until acknowledged, which can exceed `slot_max_bytes` and mark the slot lost.
-Consume and acknowledge progress as well as mutations, or raise `slot_max_bytes` to cover the writes between acknowledgements.
-SHOW SLOTS reports each slot's retained bytes.
+### Share a slot across workers
 
-To follow table, user and slot changes rather than data, see [WATCH CATALOG](reference/FEED.md#watch-catalog).
-See [Feed statements](reference/FEED.md), [Resume a consumer](FEED_RESUME.md), and [Users and rights](USERS.md).
-To keep a history of every change, see [Event journal](EVENT_JOURNAL.md).
+```cql
+CREATE SLOT 'workers' ON world PARTITIONS 2
+WATCH world SLOT 'workers' PARTITION 0
+```
 
-A `chunks` push carries mutations exactly like `change`, so a fully written `chunks` frame delivered to the application is ACK-eligible and starts (or keeps) the deadline of the oldest unacknowledged mutation; progress stays ACK-eligible but never starts or extends the timeout; schema, resync and unknown pushes move nothing.
+The `slot_partitions` HELLO feature exposes partitioned slots. Each chunk is assigned to a fixed partition by its coordinates. A watch holds all partitions when PARTITION is omitted. Pass a subset on each worker's connection. Without AFTER the watch starts at the lowest saved ACK of the partitions it holds and skips each partition's changes through its own ACK. See the [partition hash](storage-format/feed-slots.md#feed-slots-and-archives).
 
-The server enables TCP keepalive for plain and TLS connections with `--tcp-keepalive-ms`, default 60000.
-See [server flags](SERVER_FLAGS.md) for platform rounding and probe counts.
+Store applied positions per partition. AFTER is one bound for the whole watch. If partition 0 is applied through 100 and partition 1 through 40, resume both from 40 and deduplicate per partition. ACK raises every held partition through the acknowledged revision. SHOW SLOTS lists the individual ACKs. The lowest ACK across the slot controls retention.
 
-`WATCH table SLOT 'consumer' ACK TIMEOUT 30000` sets a deadline for unacknowledged mutations.
-The clock starts after a complete mutation frame is sent, and later mutations keep the oldest timestamp.
-ACK removes covered timestamps; progress never starts or extends this clock.
-Expiry closes the connection and keeps the accepted saved ACK.
-At a clean frame boundary, the server attempts `TIMEOUT reason=ack_timeout` before closing.
-A blocked socket or partial frame can close without this terminal error.
-Omitting this option disables the mutation deadline.
+TAKEOVER reserves the requested partitions. It saves the current holder's accepted ACK and closes that watch, releasing its partitions. If several watches hold the requested set, or a handoff already reserved part of it, TAKEOVER returns SLOT_BUSY. An authorized takeover can target a watch as soon as its WATCH success reply arrives.
 
-CHUNKS delivers exact post-commit whole-chunk forms, including unchanged blocks; a null form denotes deletion.
-COLUMNS projects each form in its declared column order, matching GET CHUNK with the same projection.
-Queued forms retain their commit's values even when later writes change the chunk.
-A CHUNKS watch that lags merges its next pushes, so each chunk arrives with its newest form; see [Feed statements](reference/FEED.md#notes).
-An ordinary resume over earlier row-only history requires resync; a slot can use its retained archive prefix.
+## Select areas and change forms
 
-`WATCH table SLOT 'consumer' TAKEOVER` replaces the slot's watching connection.
-The server persists its last accepted ACK and closes it before attaching the replacement.
-Only the slot's owner replacing its own watch, or a user with ADMIN on `*`, can take over.
-Unacknowledged events remain replayable; queued or delivered events never become automatic ACKs.
-The old connection receives best-effort `KILLED reason=slot_takeover`, while competing handoffs receive `SLOT_BUSY reason=takeover_pending`.
+AREA matches the union of up to 64 inclusive ranges in chunk coordinates. Give x and y for a 2D table and x, y and z for a 3D table. On an ordinary table watch, send `WATCH AREA 0 0 TO 3 3, AREA 8 8 TO 9 9` on the watch connection. The reply follows old-area output and gives the boundary for later pushes. Fetch a baseline for newly included chunks.
+
+A slot's AREA, COLUMNS, CHANNEL, NO BEFORE and CHUNKS options are fixed at creation and inherited on attach. Column projections follow stable IDs through renames. Dropping a projected column makes the slot lost. NO BEFORE replaces before rows with null. CHUNKS sends full post-commit forms in the selected projection, using null for a deleted chunk. Ordinary and unpartitioned CHUNKS watches may merge while lagging. A partitioned CHUNKS watch keeps each matching commit's revision. Every CHUNKS watch sends matching tagged commits individually.
+
+With the `watch_channel` HELLO capability, `CHANNEL 'world.updated'` selects commits publishing on that channel in WATCH or CREATE SLOT. A matching commit carries its data and message, subject to the other filters. An ordinary CHUNKS resume resyncs if a matching retained commit lacks complete forms. A durable slot can use its retained archive prefix.
+
+Progress advances through filtered-out revisions. Acknowledge it once up to date to release retained history, including commits skipped by AREA or CHANNEL. Inspect `acked`, `revision`, `retained_bytes` and `lost_reason` in SHOW SLOTS. Ordinary watches resync when live history runs out. Slots become lost if they exceed `slot_max_bytes`. A slot event that cannot fit within `feed_buffer_bytes` fails with OUT_OF_RANGE. See [Feed limits](SERVER_FLAGS.md#transactions-and-change-feed) for live, output and retention settings.
+
+## Watch the catalog
+
+Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push waits for a complete snapshot of the visible catalog. A busy or fenced table can delay that snapshot until recovery or a later refresh can read its records. Existing watches retain previously published records and receive later changes as `delta` pushes. Slot ACKs and lag stay out of this feed.
+
+Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, replace your catalog with the snapshot that follows and apply later deltas. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy. Positions saved before catalog slot records reported `channels` or before the `snapshot` marker was introduced resync.
+
+## Publish a message with a write
+
+```cql
+SET BLOCK 0 0 IN world kind = 2 PUBLISH 'world.updated' 'new kind'
+```
+
+With `messages` enabled, SET BLOCK, DELETE BLOCK and SET CHUNK can append PUBLISH. A commit can publish one message of up to 16384 bytes, even when its data are unchanged. A rejected conditional write or a rolled-back transaction publishes nothing. The message follows the data's durability and appears in a trailing `messages` array in the commit's change or chunks push. CHUNKS keeps message pushes separate. AREA drops a message along with a push that keeps no matching rows, chunk-column changes or chunk forms. A partitioned watch can receive the message on each matching fragment of the same commit. Replay requires retained history. Rebuilding table state cannot recover discarded messages.
+
+## Replicate a table
+
+`WATCH world REPLICATION` streams a table for mirroring with live history and requires REPLICATION on `*`. Resume with AFTER while capture still holds the follower's epoch and position. Applications forward commit and progress pushes to follower APPLY and stop at a gap. A `resync` requires a new baseline. Backup and WAL archive restore create a new epoch. See [Resume or rebuild](REPLICATION.md#resume-or-rebuild) and [Replication watch](reference/feed/watch-replication.md#watch-replication).
+
+See [Feed statements](reference/FEED.md), the [wire format](protocol/watch-and-durable-slots.md#watch-and-durable-slots), and [Operations](OPERATIONS.md).

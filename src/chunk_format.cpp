@@ -17,7 +17,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <random>
@@ -114,7 +113,7 @@ void SetBlockPresent(
         [](std::uint8_t byte) { return byte != 0U; });
 }
 
-std::size_t PresentBlockCount(const std::vector<std::uint8_t>& presence_bitmap) noexcept {
+std::size_t PresentBlockCount(std::span<const std::uint8_t> presence_bitmap) noexcept {
     std::size_t count = 0U;
     for (const auto byte : presence_bitmap) count += std::popcount(byte);
     return count;
@@ -597,13 +596,19 @@ std::vector<std::uint8_t> LoadChunkImageFile(
     if (file_size < header_size) throw std::runtime_error("chunk image directory is truncated");
     bytes.resize(header_size);
     read_exact(bytes.data() + 12U, header_size - 12U);
+    std::size_t scratch = 0U;
     try {
-        (void)ParseChunkImageHeader(bytes, file_size,
+        const auto header = ParseChunkImageHeader(bytes, file_size,
             {.dims = geometry.dims(), .epoch = store_id, .coord = coord, .admitted_features = store_features},
             ImageHeaderLimits());
+        if (ScopedChunkReadCapture::Active()) {
+            scratch = static_cast<std::size_t>(file_size);
+            for (const auto& section : header.sections) scratch += section.raw_size;
+        }
     } catch (const std::invalid_argument& error) {
         throw std::runtime_error(error.what());
     }
+    if (scratch != 0U) ScopedChunkReadCapture::Grow(scratch);
     bytes.resize(static_cast<std::size_t>(file_size));
     read_exact(bytes.data() + header_size, bytes.size() - header_size);
     return bytes;
@@ -685,30 +690,6 @@ void BringToCurrentSchema(
     for (std::uint64_t step = version + 1U; step <= current.schema().version; ++step) {
         TranslateChunk(geometry.LayoutAt(step - 1U), geometry.LayoutAt(step), presence, payload, vars);
     }
-}
-
-std::vector<std::uint8_t> LoadFile(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("failed to open file: " + path.string());
-    }
-
-    input.seekg(0, std::ios::end);
-    const std::streamoff size = input.tellg();
-    if (size < 0) {
-        throw std::runtime_error("failed to read file size: " + path.string());
-    }
-
-    input.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    if (!bytes.empty()) {
-        input.read(reinterpret_cast<char*>(bytes.data()), size);
-    }
-    if (!input.good() && !input.eof()) {
-        throw std::runtime_error("failed to read file: " + path.string());
-    }
-
-    return bytes;
 }
 
 }  // namespace chunkdb

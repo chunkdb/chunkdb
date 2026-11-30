@@ -7,6 +7,7 @@
 
 #include "chunkdb/engine.hpp"
 #include "login_helpers.hpp"
+#include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 #include "../src/migrations_records.hpp"
 
@@ -36,7 +37,7 @@ struct Engine {
 };
 
 inline void Reply(const std::string& actual, const std::string& expected) {
-    if (actual != expected) { std::fprintf(stderr, "expected [%s], got [%s]\n", expected.c_str(), actual.c_str()); std::abort(); }
+    test::RequireReply(actual == expected, actual, expected);
 }
 
 inline void Error(const std::string& actual, const std::string& code) {

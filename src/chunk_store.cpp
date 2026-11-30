@@ -8,10 +8,11 @@
 #include "eviction.hpp"
 #include "process_lock.hpp"
 #include "snapshot_generation.hpp"
-#include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "backup.hpp"
+#include "durability_io.hpp"
 #include "txn_history.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
@@ -75,6 +76,8 @@ namespace chunkdb {
 
 
 StartupRecoveryScan ScanStartupRecovery(const std::filesystem::path& data_dir, std::uint64_t file_limit) {
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_STARTUP_INVENTORY_LOW_CAP_ONCE"))
+        file_limit = std::min(file_limit, std::uint64_t{1});
     StartupRecoveryScan result;
     std::error_code exists_ec;
     if (!std::filesystem::exists(data_dir, exists_ec) || exists_ec) {
@@ -438,6 +441,8 @@ ChunkStore::ChunkStore(StoreConfig config)
       background_maintenance_(config.background_maintenance),
       background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit) {
     RequireValidQueryLimits(query_limits_);
+    if (access_mode_ == AccessMode::kReadWrite)
+        durability_sync_state_ = std::make_unique<DurabilitySyncState>(durability_poisoned_);
     write_producers_ = std::make_shared<FeedProducerRegistry>();
     if (data_dir_.empty()) {
         throw std::invalid_argument("data_dir must not be empty");
@@ -528,7 +533,9 @@ ChunkStore::ChunkStore(StoreConfig config)
                 std::make_unique<SnapshotGenerationMapping>(data_dir_);
         }
         // Initialize the checked inventory and manifest before chunk data.
-        InitializeStoreManifest(bootstrap_owner);
+        const auto manifest = InitializeStoreManifest(bootstrap_owner);
+        if (access_mode_ == AccessMode::kReadWrite && allow_multiple_processes_ && !manifest.indexes.empty())
+            throw std::invalid_argument("secondary indexes require a single writer");
         if (owner_admission_) {
             commit_owner_context_ = owner_admission_->owner();
         } else if ((features_.incompat & kFeatureCommitGroups) != 0U) {
@@ -546,6 +553,8 @@ ChunkStore::ChunkStore(StoreConfig config)
             throw std::runtime_error("chunkdb.slots requires the feed slots storage feature");
         if (slots && slots->filter_format && (features_.incompat & kFeatureSlotFilters) == 0U)
             throw std::runtime_error("chunkdb.slots filters require the slot filters storage feature");
+        if (slots && slots->partition_format && (features_.incompat & kFeatureSlotPartitions) == 0U)
+            throw std::runtime_error("chunkdb.slots partitions require the slot partitions storage feature");
         if (config.allow_multiple_processes && slots &&
             std::any_of(slots->slots.begin(), slots->slots.end(), [](const auto& slot) { return !slot.lost; }))
             throw std::invalid_argument("feed slots require a single-process table");
@@ -574,8 +583,10 @@ ChunkStore::ChunkStore(StoreConfig config)
         } else {
             RaiseVersionClockToFloor();
         }
+        InitializeSecondaryIndexes(manifest);
         FinishSnapshotGenerationRecovery();
-        feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval);
+        feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
+            config.wal_archive && access_mode_ == AccessMode::kReadWrite);
     } catch (...) {
         // AcquireProcessLock starts the metadata heartbeat. A throwing
         // constructor does not run ChunkStore's destructor, so release the
@@ -632,7 +643,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
 }
 
-void ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
+StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
     const auto manifest_path = StoreManifestPath(data_dir_);
     const auto pending = CommitOwnerBootstrap::ReadPending(data_dir_);
     auto manifest = owner_admission_ ? std::optional<StoreManifest>(owner_admission_->ReadCurrentManifest()) :
@@ -676,6 +687,7 @@ void ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
     follower_base_ = manifest->follower;
     name_floor_ = follower() ? 0U : manifest->name_floor;
     features_ = manifest->features;
+    return std::move(*manifest);
 }
 
 void ChunkStore::SyncUnsyncedOnClose() noexcept {
@@ -734,6 +746,7 @@ ChunkStore::~ChunkStore() {
     // instead of when the chunks are destroyed.
     CloseAllWalStreams();
     resources_->ForgetWalStreams(this);
+    CloseSnapshotGeneration();
     {
         std::lock_guard lock(unsynced_mutex_);
         if (unsynced_handover_ != nullptr) {
@@ -741,55 +754,19 @@ ChunkStore::~ChunkStore() {
             unsynced_handover_->dirs = std::move(unsynced_dirs_);
             unsynced_handover_->swept_dirs = std::move(unsynced_swept_dirs_);
             unsynced_handover_->overflow = unsynced_overflow_;
+            unsynced_handover_->durability_failed_on_close = durability_poisoned_.load(std::memory_order_acquire);
         }
     }
-    CloseSnapshotGeneration();
     snapshot_generation_mapping_.reset();
     ReleaseProcessLock();
 }
 
 std::size_t ChunkStore::ApproxLoadedChunkCount() const {
-    std::size_t loaded = 0;
-    std::lock_guard global_lock(large_chunks_mutex_);
-    for (const auto& [_, large_chunk] : large_chunks_) {
-        std::lock_guard chunk_lock(large_chunk->mutex);
-        loaded += large_chunk->chunks.size();
-    }
-    return loaded;
+    return static_cast<std::size_t>(loaded_chunk_count_.load(std::memory_order_relaxed));
 }
 
-std::uint64_t ChunkStore::LoadedChunkBytes() const {
-    // One lock at a time, and one chunk referenced at a time: eviction skips a
-    // chunk someone else references.
-    std::vector<std::shared_ptr<LargeChunk>> large_chunks;
-    {
-        std::lock_guard global_lock(large_chunks_mutex_);
-        large_chunks.reserve(large_chunks_.size());
-        for (const auto& [_, large_chunk] : large_chunks_) large_chunks.push_back(large_chunk);
-    }
-    std::uint64_t bytes = 0U;
-    std::vector<ChunkCoord> coords;
-    for (const auto& large_chunk : large_chunks) {
-        CheckStatementCancellation();
-        coords.clear();
-        {
-            std::lock_guard chunk_lock(large_chunk->mutex);
-            coords.reserve(large_chunk->chunks.size());
-            for (const auto& [coord, _] : large_chunk->chunks) coords.push_back(coord);
-        }
-        for (const auto& coord : coords) {
-            std::shared_ptr<RegularChunk> chunk;
-            {
-                std::lock_guard chunk_lock(large_chunk->mutex);
-                const auto it = large_chunk->chunks.find(coord);
-                if (it == large_chunk->chunks.end()) continue;
-                chunk = it->second;
-            }
-            auto lock = LockStatementChunkShared(chunk->mutex);
-            bytes += ChunkCacheAllocationBytes(*chunk);
-        }
-    }
-    return bytes;
+std::uint64_t ChunkStore::LoadedChunkBytes() const noexcept {
+    return live_chunk_instances_->table_cache_bytes.load(std::memory_order_relaxed);
 }
 
 StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
@@ -825,7 +802,7 @@ StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
             stats_compressed_checkpoint_images_.load(std::memory_order_relaxed),
         .txn_history_copies = txn_history_->CopiedStates(),
         .txn_history_copied_bytes = txn_history_->CopiedBytes(),
-        .txn_history_bytes = txn_history_->KeptBytesCounter().load(std::memory_order_acquire),
+        .txn_history_bytes = TxnHistoryBytes(),
         .version_clock_extensions = stats_version_clock_extensions_.load(std::memory_order_relaxed),
         .version_clock_extension_us = stats_version_clock_extension_us_.load(std::memory_order_relaxed),
         .version_clock_wait_us = stats_version_clock_wait_us_.load(std::memory_order_relaxed),

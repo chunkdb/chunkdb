@@ -624,12 +624,9 @@ void TestScanExtremeCoordinateLargeChunks() {
     assert(after_min_row.has_more);
 }
 
-// CHUNKRANGE and CHUNKRADIUS probe each coordinate of their shape directly;
-// they never run the scan-candidate walk. Pin that down so the walk stays
-// free to prune: the results must not depend on the cache state, and the two
-// commands must not touch the scan counters at all.
-void TestRangeAndRadiusDoNotUseTheScanWalk() {
-    chunkdb::test::ScopedTempDir dir("chunkdb-world-range-no-scan-walk");
+// The populated range and radius coordinates are the same with a cold or warm cache.
+void TestRangeAndRadiusAgreeWarmAndCold() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-world-range-warm-cold");
 
     std::vector<chunkdb::ChunkCoord> populated;
     for (std::int64_t cx = -4; cx <= 4; ++cx) {
@@ -1278,6 +1275,10 @@ void TestMetricsTableLabels() {
     tables[1].table = "odd\"name\\x\n";
     tables[1].stats.checkpoints = 9;
     const auto text = registry.RenderPrometheus(tables, 0);
+    assert(text.find("# HELP chunkdb_connections_rejected_total Connections rejected for an invalid "
+                     "PROXY header or exceeding the per-address handshake limit.\n") != std::string::npos);
+    assert(text.find("# HELP chunkdb_background_checkpoints_total Checkpoints completed by background maintenance.\n")
+           != std::string::npos);
     assert(text.find("chunkdb_checkpoints_total{table=\"terrain\"} 7\n") != std::string::npos);
     assert(text.find("chunkdb_checkpoints_total{table=\"odd\\\"name\\\\x\\n\"} 9\n") != std::string::npos);
     assert(text.find("chunkdb_open_wal_streams{table=\"terrain\"} 2\n") != std::string::npos);
@@ -1360,6 +1361,15 @@ void TestMetricsTableStates() {
 void TestMetricNamesFixed() {
     std::vector<chunkdb::TableRuntimeStats> tables(1);
     tables[0].table = "t";
+    tables[0].present_blocks = 0U;
+    tables[0].image_bytes = 0U;
+    tables[0].wal_bytes = 0U;
+    tables[0].archive_bytes = 0U;
+    tables[0].index_bytes = 0U;
+    tables[0].wal_archive_bytes = 0U;
+    tables[0].cache_bytes = 0U;
+    tables[0].feed_bytes = 0U;
+    tables[0].open_transactions = 0U;
     const std::vector<chunkdb::MetricsRegistry::TableState> states = {
         {.table = "t", .fenced = false, .slot_frontier_frozen = false}};
     // The expiry metrics appear for a table with an expire_column.
@@ -1429,6 +1439,15 @@ void TestMetricNamesFixed() {
         {"chunkdb_empty_chunk_gcs_total", {"counter", {"table"}}},
         {"chunkdb_unique_loaded_chunks_total", {"counter", {"table"}}},
         {"chunkdb_txn_history_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_present_blocks", {"gauge", {"table"}}},
+        {"chunkdb_table_image_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_index_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_cache_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_feed_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_open_transactions", {"gauge", {"table"}}},
         {"chunkdb_txn_history_copies_total", {"counter", {"table"}}},
         {"chunkdb_txn_history_copied_bytes_total", {"counter", {"table"}}},
         {"chunkdb_table_fenced", {"gauge", {"table"}}},
@@ -1531,7 +1550,7 @@ void TestEngineAreaReadsMatchChunkGet() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     // Full, sparse and dense chunks; (1, 1) stays absent and is omitted.
     (void)VersionOf(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'10101'\n"));
@@ -1587,7 +1606,7 @@ void TestEngineChunkPutIfRequiresZeroPadding() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     assert(engine.Execute(session, "GET CHUNK 0 0 FROM default\n") == "_\r\n");
     // NULL has no CAS token. Populate one block to read the initial version.
@@ -1672,7 +1691,7 @@ void TestEngineAreaStaysWithinResponseCap() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
     const auto reply = engine.Execute(session, "GET AREA 0 0 TO 15 14 FROM default\n");
     assert(reply.rfind("*227\r\n", 0) == 0);
     assert(reply.size() <= chunkdb::kMaxChunkRangeResponseBytes);
@@ -1689,7 +1708,7 @@ void TestEngineCommands() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     const auto first = VersionOf(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'10101'\n"));
     const auto second = VersionOf(engine.Execute(session, "SET BLOCK -1 -1 IN default bits = b'11111'\n"));
@@ -1741,7 +1760,7 @@ int main() {
     TestScanMergesCacheEvenWhereADirectoryExists();
     TestScanCursorSweepAgreesWarmAndCold();
     TestScanExtremeCoordinateLargeChunks();
-    TestRangeAndRadiusDoNotUseTheScanWalk();
+    TestRangeAndRadiusAgreeWarmAndCold();
     TestScanAndRange();
     TestScanDuplicateArtifactsStayEnumerable();
     TestScanSeesUnloadedCheckpoints();

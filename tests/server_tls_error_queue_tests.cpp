@@ -1,164 +1,259 @@
-#include "server_tls.hpp"
+#include "chunkdb/logging.hpp"
+#include "server_feed.hpp"
+#include "server_idle.hpp"
 #include "server_slots_test_utils.hpp"
+#include "server_tls.hpp"
 
+#include <openssl/bio.h>
+#include <openssl/err.h>
+
+#include <array>
 #include <cassert>
-#include <future>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
 #include <string>
-#ifndef _WIN32
-#include <csignal>
-#endif
+#include <string_view>
+
+namespace chunkdb {
+struct IdleTransportTestAccess {
+    static void SetPools(IdleIo& io, const std::shared_ptr<server_detail::ConnectionByteBudget>& pool) {
+        io.login_line_credit_ = pool;
+        io.line_credit_ = pool;
+        io.control_output_credit_ = pool;
+    }
+    static bool Progress(IdleIo& io, ServerConnection& connection) { return io.Progress(connection); }
+    static bool Read(IdleIo& io, ServerConnection& connection) { return io.Read(connection); }
+    static bool WriteBuffer(IdleIo& io, ServerConnection& connection) { return io.WriteBuffer(connection); }
+    static bool Write(IdleIo& io, ServerConnection& connection) { return io.Write(connection); }
+    static void Serve(IdleIo& io, std::shared_ptr<ServerConnection>& connection) {
+        // The BIO fixture drives an established connection, outside worker handoff.
+        io.Serve(connection, /*first_service=*/false);
+    }
+};
+}
 
 namespace {
+using namespace chunkdb;
 using namespace chunkdb::server_detail;
-using namespace std::chrono_literals;
+using chunkdb::test::tls_detail::Owned;
+using Phase = ServerConnection::Phase;
+using Clock = std::chrono::steady_clock;
+
+ServerConfig TlsConfig(const std::filesystem::path& directory) {
+    const auto cert = directory / "test-cert.pem";
+    const auto key = directory / "test-key.pem";
+    test::WriteTestTlsFiles(cert, key);
+    ServerConfig config;
+    config.tls_enabled = true;
+    config.tls_cert_path = cert.string();
+    config.tls_key_path = key.string();
+    return config;
+}
+
+struct Transport {
+    test::ScopedTempDir directory{"chunkdb-tls-error-queue"};
+    const ServerConfig config = TlsConfig(directory.path());
+    ChunkServer server{config, std::make_shared<CommandEngine>(EngineConfig{.require_auth = false},
+        std::make_shared<TableCatalog>(feed_test::Config(std::filesystem::canonical(directory.path()))))};
+    IdleIo io{server};
+    Owned<SSL_CTX, SSL_CTX_free> server_context{BuildTlsContext(config)};
+    std::shared_ptr<ConnectionByteBudget> pool = std::make_shared<ConnectionByteBudget>(1048576U, [] {});
+
+    Transport() { IdleTransportTestAccess::SetPools(io, pool); }
+};
+
+// A bounded BIO pair drives real TLS operations one readiness step at a time.
+// An empty input or full output deterministically forces OpenSSL to return WANT.
 struct TlsPair {
-    SSL_CTX* server_context = nullptr;
-    SSL_CTX* client_context = nullptr;
-    SSL* server = nullptr;
-    SSL* client = nullptr;
-    SocketHandle listener = kInvalidSocket, client_socket = kInvalidSocket, accepted = kInvalidSocket;
-    TlsPair() {
-        chunkdb::slot_socket_test::InitializeSockets();
-        server_context = SSL_CTX_new(TLS_server_method());
-        client_context = SSL_CTX_new(TLS_client_method());
-        assert(server_context && client_context);
-        SSL_CTX_set_verify(client_context, SSL_VERIFY_NONE, nullptr);
-        // Reuse the protocol fixture's certificate, without its Client or Harness.
-        const auto& cert_text = chunkdb::test::TestTls().cert_pem;
-        const auto& key_text = chunkdb::test::TestTls().key_pem;
-        auto* cert_bio = BIO_new_mem_buf(cert_text.data(), static_cast<int>(cert_text.size()));
-        auto* key_bio = BIO_new_mem_buf(key_text.data(), static_cast<int>(key_text.size()));
-        assert(cert_bio && key_bio);
-        auto* certificate = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
-        auto* key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
-        assert(certificate && key);
-        assert(SSL_CTX_use_certificate(server_context, certificate) == 1);
-        assert(SSL_CTX_use_PrivateKey(server_context, key) == 1);
-        X509_free(certificate); EVP_PKEY_free(key); BIO_free(cert_bio); BIO_free(key_bio);
-        listener = CreateListenSocket("127.0.0.1", 0);
-        sockaddr_in address{};
-#ifdef _WIN32
-        int length = sizeof(address);
-#else
-        socklen_t length = sizeof(address);
-#endif
-        assert(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
-        client_socket = socket(AF_INET, SOCK_STREAM, 0); assert(client_socket != kInvalidSocket);
-        assert(connect(client_socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-        accepted = accept(listener, nullptr, nullptr); assert(accepted != kInvalidSocket);
-        server = SSL_new(server_context); client = SSL_new(client_context); assert(server && client);
-        assert(SSL_set_fd(server, static_cast<int>(accepted)) == 1);
-        assert(SSL_set_fd(client, static_cast<int>(client_socket)) == 1);
-        std::string error;
-        assert(ConfigureSocketRecvTimeout(client_socket, 5000U, &error));
-        assert(ConfigureSocketSendTimeout(client_socket, 5000U, &error));
+    explicit TlsPair(Transport& owner) : transport(owner) {
+        assert(client_context);
+        assert(SSL_CTX_set_max_proto_version(client_context.get(), TLS1_2_VERSION) == 1);
+        SSL_CTX_set_options(client_context.get(), SSL_OP_NO_COMPRESSION);
+        client.reset(SSL_new(client_context.get()));
+        assert(server && client);
+        BIO* server_bio = nullptr;
+        BIO* client_bio = nullptr;
+        assert(BIO_new_bio_pair(&server_bio, 32768U, &client_bio, 32768U) == 1);
+        SSL_set_bio(server.get(), server_bio, server_bio);
+        SSL_set_bio(client.get(), client_bio, client_bio);
+        connection.tls = server.get();
+        connection.phase = Phase::kTls;
     }
-    ~TlsPair() {
-        SSL_free(server); SSL_free(client); SSL_CTX_free(server_context); SSL_CTX_free(client_context);
-        for (const auto fd : {accepted, client_socket, listener}) if (fd != kInvalidSocket) CloseSocket(fd);
+
+    void ConnectStep(bool finished) {
+        ERR_clear_error();
+        const auto result = SSL_connect(client.get());
+        if (finished) assert(result == 1);
+        else assert(result < 0 && SSL_get_error(client.get(), result) == SSL_ERROR_WANT_READ);
     }
-    void Handshake() {
-        auto connected = std::async(std::launch::async, [&] { return SSL_connect(client); });
-        std::string error; assert(SetSocketNonBlocking(accepted, true, &error));
-        ConnectionTermination ended;
-        assert(CompleteTlsHandshake(server, accepted, 5000U, &ended));
-        assert(connected.get() == 1);
-        assert(SetSocketNonBlocking(accepted, false, &error));
+
+    void FinishHandshake() {
+        ConnectStep(false); // ClientHello
+        assert(IdleTransportTestAccess::Progress(transport.io, connection));
+        assert(connection.phase == Phase::kTls && connection.io_wait == POLLIN);
+        ConnectStep(false); // client Finished
+        assert(IdleTransportTestAccess::Progress(transport.io, connection));
+        assert(connection.phase == Phase::kInput);
+        ConnectStep(true); // server Finished
     }
+
+    Transport& transport;
+    Owned<SSL_CTX, SSL_CTX_free> client_context{SSL_CTX_new(TLS_client_method())};
+    Owned<SSL, SSL_free> server{SSL_new(transport.server_context.get())};
+    Owned<SSL, SSL_free> client;
+    std::shared_ptr<ServerConnection> owned = std::make_shared<ServerConnection>();
+    ServerConnection& connection = *owned;
 };
-// Signal only once a real nonblocking BIO syscall has returned would-block.
-// The peer starts sending/draining then, so the original SSL call necessarily
-// needs SSL_get_error's WANT result before it can make progress.
-struct RetryObserved {
-    std::promise<void> retry;
-    bool observed = false;
-    int operation;
-    explicit RetryObserved(int value) : operation(value) {}
-    static long Callback(BIO* bio, int operation, const char*, std::size_t, int, long, int result, std::size_t*) {
-        auto* state = reinterpret_cast<RetryObserved*>(BIO_get_callback_arg(bio));
-        if (operation == (state->operation | BIO_CB_RETURN) && result <= 0 && BIO_should_retry(bio) && !state->observed) {
-            state->observed = true; state->retry.set_value();
-        }
-        return result;
-    }
-    void Attach(BIO* bio) { BIO_set_callback_arg(bio, reinterpret_cast<char*>(this)); BIO_set_callback_ex(bio, Callback); }
-    void Detach(BIO* bio) { BIO_set_callback_ex(bio, nullptr); BIO_set_callback_arg(bio, nullptr); }
-};
-void PriorThreadErrorDoesNotEndRead(bool syscall = true) {
-    TlsPair pair; pair.Handshake();
-    RetryObserved retry(BIO_CB_READ); retry.Attach(SSL_get_rbio(pair.server));
-    auto ready = retry.retry.get_future();
-    auto send = std::async(std::launch::async, [&] {
-        assert(ready.wait_for(5s) == std::future_status::ready);
-        return SSL_write(pair.client, "x", 1);
-    });
+
+void PriorThreadErrorDoesNotEndHandshake(Transport& transport) {
+    TlsPair pair(transport);
+    ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR);
+    assert(ERR_peek_error() != 0);
+    assert(IdleTransportTestAccess::Progress(transport.io, pair.connection));
+    assert(pair.connection.phase == Phase::kTls && pair.connection.io_wait == POLLIN);
+    assert(ERR_peek_error() == 0);
+    pair.FinishHandshake();
+    assert(!pair.connection.session.channel_bindings.tls_server_end_point.empty());
+}
+
+void PriorThreadErrorDoesNotEndRead(Transport& transport, bool syscall) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
     if (syscall) ERR_raise(ERR_LIB_SYS, EPIPE);
-    else ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR); // an unrelated earlier operation on this thread
-    ConnectionTermination ended; PhaseDeadline deadline; char byte{};
-    const auto result = ReadTlsWithin(pair.server, &byte, 1, 5s, 5000U, &deadline, "test read deadline", &ended);
-    retry.Detach(SSL_get_rbio(pair.server));
-    if (result != 1) std::fprintf(stderr, "TLS read failed result=%d reason=%s error=%s\n", result, ended.reason.c_str(), ended.error.c_str());
-    assert(result == 1 && byte == 'x' && !ended.should_log);
-    assert(send.get() == 1 && retry.observed);
+    else ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR);
+    assert(ERR_peek_error() != 0);
+    assert(IdleTransportTestAccess::Read(transport.io, pair.connection));
+    assert(pair.connection.io_wait == POLLIN && pair.connection.pending.empty() && !pair.connection.input_deadline);
     assert(ERR_peek_error() == 0);
+
+    assert(SSL_write(pair.client.get(), "PING\r\n", 6) == 6);
+    assert(IdleTransportTestAccess::Read(transport.io, pair.connection));
+    std::string line;
+    assert(pair.connection.pending.extract_line(&line, 1024U) && line == "PING\r\n");
 }
-void PriorThreadErrorDoesNotEndHandshake() {
-    TlsPair pair;
-    RetryObserved retry(BIO_CB_READ); retry.Attach(SSL_get_rbio(pair.server));
-    auto ready = retry.retry.get_future();
-    auto connect = std::async(std::launch::async, [&] {
-        assert(ready.wait_for(5s) == std::future_status::ready);
-        return SSL_connect(pair.client);
-    });
-    std::string error; assert(SetSocketNonBlocking(pair.accepted, true, &error));
+
+void PriorThreadErrorDoesNotEndWrite(Transport& transport) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    connection.response = "+PONG\r\n";
+    connection.reply_credit = transport.pool->TryAcquire(connection.response.size());
+    assert(connection.reply_credit);
+
+    // Occupy the entire BIO before the first SSL_write. Remove these bytes
+    // from the peer BIO before letting the client read any TLS data.
+    auto* output = SSL_get_wbio(pair.server.get());
+    auto* input = SSL_get_rbio(pair.client.get());
+    assert(BIO_ctrl_pending(input) == 0U);
+    const std::string filler(BIO_get_write_guarantee(output), 'x');
+    assert(!filler.empty());
+    std::size_t count = 0U;
+    assert(BIO_write_ex(output, filler.data(), filler.size(), &count) == 1 && count == filler.size());
+    assert(BIO_get_write_guarantee(output) == 0U);
+
     ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR);
-    ConnectionTermination ended;
-    const bool connected = CompleteTlsHandshake(pair.server, pair.accepted, 5000U, &ended);
-    retry.Detach(SSL_get_rbio(pair.server));
-    assert(connected && !ended.should_log);
-    assert(connect.get() == 1 && retry.observed);
+    assert(ERR_peek_error() != 0);
+    assert(IdleTransportTestAccess::WriteBuffer(transport.io, connection));
+    assert(connection.io_wait == POLLOUT && connection.response_offset == 0U);
+    assert(connection.response_write_size == static_cast<int>(connection.response.size()));
     assert(ERR_peek_error() == 0);
+
+    std::string drained(filler.size(), '\0');
+    assert(BIO_read_ex(input, drained.data(), drained.size(), &count) == 1 && drained == filler);
+    assert(IdleTransportTestAccess::WriteBuffer(transport.io, connection));
+    assert(connection.response_offset == connection.response.size() && connection.response_write_size == 0);
+    std::string reply(connection.response.size(), '\0');
+    assert(SSL_read_ex(pair.client.get(), reply.data(), reply.size(), &count) == 1);
+    assert(count == reply.size() && reply == connection.response);
 }
-void PriorThreadErrorDoesNotEndWrite() {
-    TlsPair pair; pair.Handshake();
-    const int send_bytes = 1024;
-#ifdef _WIN32
-    assert(setsockopt(pair.accepted, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_bytes), sizeof(send_bytes)) == 0);
-#else
-    assert(setsockopt(pair.accepted, SOL_SOCKET, SO_SNDBUF, &send_bytes, sizeof(send_bytes)) == 0);
-#endif
-    RetryObserved retry(BIO_CB_WRITE); retry.Attach(SSL_get_wbio(pair.server));
-    auto ready = retry.retry.get_future();
-    const std::string payload(1024U * 1024U, 'w');
-    auto receive = std::async(std::launch::async, [&] {
-        assert(ready.wait_for(5s) == std::future_status::ready);
-        std::string received(payload.size(), '\0'); std::size_t at = 0U;
-        while (at != received.size()) {
-            const int count = SSL_read(pair.client, received.data() + at, static_cast<int>(received.size() - at));
-            assert(count > 0); at += static_cast<std::size_t>(count);
-        }
-        return received;
-    });
-    ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR);
-    ConnectionTermination ended;
-    const bool sent = WriteAllTls(pair.server, payload.data(), payload.size(), std::chrono::steady_clock::now() + 10s, &ended);
-    retry.Detach(SSL_get_wbio(pair.server));
-    if (!sent) std::fprintf(stderr, "TLS write failed reason=%s error=%s\n", ended.reason.c_str(), ended.error.c_str());
-    assert(sent && !ended.should_log && retry.observed);
-    assert(receive.get() == payload);
-    assert(ERR_peek_error() == 0);
+
+void ExpiredFrameRefusesReadableRemainder(Transport& transport) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    connection.session.greeted = true;
+    connection.request_line = "SET BLOCK 0 0 IN default data = $1\r\n";
+    connection.framing_started = true;
+    const std::array<std::size_t, 1> limits{3U};
+    connection.frames = std::make_unique<ParameterFrameDecoder>(
+        ParameterFrameRules{.frame_count = limits.size(), .limits = limits});
+    connection.pending.append("$3\r\nab", 6U);
+    assert(!connection.frames->Consume(connection.pending, 1024U) && connection.pending.empty());
+    connection.input_deadline = Clock::now() - std::chrono::milliseconds(1);
+    assert(SSL_write(pair.client.get(), "c\r\n", 3) == 3);
+    auto* input = SSL_get_rbio(pair.server.get());
+    const auto queued = BIO_ctrl_pending(input);
+    assert(queued != 0U);
+    connection.read_ready = true;
+
+    auto ready = pair.owned;
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    assert(ready && connection.phase == Phase::kReply && connection.session.close_after_reply);
+    assert(!connection.session.request_admitted);
+    assert(BIO_ctrl_pending(input) == queued);
+    const std::string expected = "-ERR PROTOCOL reason=parameter_timeout incomplete parameter frame\r\n";
+    assert(connection.response == expected);
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    assert(!ready);
+    std::string reply(expected.size(), '\0');
+    assert(SSL_read(pair.client.get(), reply.data(), static_cast<int>(reply.size())) == static_cast<int>(reply.size()));
+    assert(reply == expected);
+}
+
+void WriteTimeoutCountsCompletedTlsRecord(Transport& transport) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    connection.session.greeted = true;
+    connection.phase = Phase::kReply;
+    connection.response.assign(65536U, 'w');
+    connection.reply_credit = transport.pool->TryAcquire(connection.response.size());
+    assert(connection.reply_credit);
+    const auto start = Clock::now();
+    const auto interval = std::chrono::milliseconds(transport.config.client_io_timeout_ms);
+    connection.output_deadline = start + interval / 2;
+
+    // One record fits in the BIO pair, but two records plus their overhead do not.
+    assert(IdleTransportTestAccess::Write(transport.io, connection));
+    assert(connection.response_offset == 16384U);
+    assert(connection.output_deadline && *connection.output_deadline >= start + interval);
+    const auto extended = connection.output_deadline;
+    assert(IdleTransportTestAccess::Write(transport.io, connection));
+    assert(connection.response_offset == 16384U && connection.response_write_size == 16384);
+    assert(connection.io_wait == POLLOUT && connection.output_deadline == extended);
+
+    std::string log;
+    SetLogSinkForTests([&](const std::string& line) { log += line; });
+    connection.output_deadline = Clock::now() - std::chrono::milliseconds(1);
+    auto ready = pair.owned;
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    ResetLogSinkForTests();
+    assert(!ready);
+    assert(log.find("reply progress deadline exceeded after 16384 of 65536 bytes in the current reply buffer") !=
+        std::string::npos);
+    std::string record(16384U, '\0');
+    assert(SSL_read(pair.client.get(), record.data(), static_cast<int>(record.size())) == static_cast<int>(record.size()));
+    assert(record == std::string(record.size(), 'w'));
 }
 }
+
 int main(int argc, char** argv) {
-#ifndef _WIN32
-    (void)signal(SIGPIPE, SIG_IGN);
-#endif
+    slot_socket_test::InitializeSockets();
+    Transport transport;
     if (argc == 2) {
-        if (std::string_view(argv[1]) == "--read") { PriorThreadErrorDoesNotEndRead(); return 0; }
-        if (std::string_view(argv[1]) == "--read-ssl") { PriorThreadErrorDoesNotEndRead(false); return 0; }
-        if (std::string_view(argv[1]) == "--handshake") { PriorThreadErrorDoesNotEndHandshake(); return 0; }
-        if (std::string_view(argv[1]) == "--write") { PriorThreadErrorDoesNotEndWrite(); return 0; }
+        if (std::string_view(argv[1]) == "--read") { PriorThreadErrorDoesNotEndRead(transport, true); return 0; }
+        if (std::string_view(argv[1]) == "--read-ssl") { PriorThreadErrorDoesNotEndRead(transport, false); return 0; }
+        if (std::string_view(argv[1]) == "--handshake") { PriorThreadErrorDoesNotEndHandshake(transport); return 0; }
+        if (std::string_view(argv[1]) == "--write") { PriorThreadErrorDoesNotEndWrite(transport); return 0; }
     }
-    PriorThreadErrorDoesNotEndRead(); PriorThreadErrorDoesNotEndRead(false); PriorThreadErrorDoesNotEndHandshake(); PriorThreadErrorDoesNotEndWrite();
-    std::puts("TLS error queue passed: 2 reads, handshake, write after unrelated thread error");
+    PriorThreadErrorDoesNotEndHandshake(transport);
+    PriorThreadErrorDoesNotEndRead(transport, true);
+    PriorThreadErrorDoesNotEndRead(transport, false);
+    PriorThreadErrorDoesNotEndWrite(transport);
+    ExpiredFrameRefusesReadableRemainder(transport);
+    WriteTimeoutCountsCompletedTlsRecord(transport);
+    std::puts("TLS transport passed: error queue, late frame refusal and record write progress");
 }

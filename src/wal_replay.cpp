@@ -2,6 +2,7 @@
 #include "wal_replay_source.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -79,6 +80,7 @@ struct ParsedFrame {
     std::optional<WalGroupRef> group;
     // The MESSAGE TLV's value: its offset and size in the parsed bytes.
     std::optional<std::pair<std::size_t, std::size_t>> message;
+    std::optional<std::pair<std::size_t, std::size_t>> write_tag{};
     bool gc = false;
     std::size_t size = 0;
     std::vector<PendingSpan> spans;
@@ -96,33 +98,42 @@ struct FrameShape {
     std::size_t block_count = 0;
     // The table has text or bytes columns.
     bool vars_enabled = false;
-    bool may_skip_unknown = false;
 };
 
-// Parses a value record into `frame`; returns the stop reason, or empty
-// when the record is valid.
+struct VarRecordOrder {
+    std::optional<VarKey> last_key{};
+    std::optional<std::uint32_t> replacement_bytes{};
+};
+
+// Checks a value record and its order. Replay also retains the operation.
+template <bool KeepReplay>
 [[nodiscard]] std::string ParseVarRecord(
     const std::vector<std::uint8_t>& wal,
     std::uint8_t type,
     std::size_t body_at,
     std::uint32_t size,
     const FrameShape& shape,
-    ParsedFrame* frame) {
+    VarRecordOrder* order,
+    [[maybe_unused]] ParsedFrame* frame) {
     if (!shape.vars_enabled) {
         return "record_vars_without_columns";
     }
-    if (frame->var_replace.has_value()) {
+    if (order->replacement_bytes) {
         return "record_vars_order";
     }
     if (type == kWalRecordVarReplace) {
-        if (!frame->var_ops.empty()) {
+        if (order->last_key) {
             return "record_vars_order";
         }
         try {
-            frame->var_replace = ChunkVars::Decode(wal.data() + body_at, size, shape.block_count);
+            if constexpr (KeepReplay)
+                frame->var_replace = ChunkVars::Decode(wal.data() + body_at, size, shape.block_count);
+            else
+                ChunkVars::ValidateEncoding(std::span(wal).subspan(body_at, size), shape.block_count);
         } catch (const std::invalid_argument&) {
             return "record_vars_invalid";
         }
+        order->replacement_bytes = size;
         return {};
     }
     const bool put = type == kWalRecordVarPut;
@@ -136,22 +147,24 @@ struct FrameShape {
     if (op.key.block_index >= shape.block_count) {
         return "record_out_of_range";
     }
-    if (!frame->var_ops.empty() && op.key <= frame->var_ops.back().key) {
+    if (order->last_key && op.key <= *order->last_key) {
         return "record_vars_order";
     }
     if (put) {
         op.length = ReadLe32(wal, body_at + 8U);
         op.source = body_at + kVarEntryHeaderBytes;
-        if (size != kVarEntryHeaderBytes + op.length) {
+        if (size - kVarEntryHeaderBytes != op.length) {
             return "record_vars_invalid";
         }
     }
-    frame->var_ops.push_back(op);
+    order->last_key = op.key;
+    if constexpr (KeepReplay) frame->var_ops.push_back(op);
     return {};
 }
 
 // Parses and validates one whole frame at `cursor` without applying it.
 // Returns false with `stop_reason` set when the frame is torn or invalid.
+template <bool KeepReplay = true>
 [[nodiscard]] bool ParseFrame(
     const std::vector<std::uint8_t>& wal,
     std::size_t cursor,
@@ -160,12 +173,15 @@ struct FrameShape {
     bool slots_enabled,
     bool groups_enabled,
     bool messages_enabled,
+    bool write_tags_enabled,
     ParsedFrame* frame,
     std::string* stop_reason,
     bool* reaches_end,
     bool* intact,
-    std::optional<std::uint64_t> file_remaining = std::nullopt) {
-    // Set when the failing frame provably extends to the end of the file.
+    std::optional<std::uint64_t> file_remaining = std::nullopt,
+    [[maybe_unused]] CommitGroupWalSchema* discovery_schema = nullptr) {
+    // The ordinary replay tail test trusts a short header window or a
+    // checked frame extent that reaches the end of the file.
     *reaches_end = false;
     // Set once the whole frame is present and both CRCs match: a frame a
     // crash cannot have cut, so any later failure is damage.
@@ -237,6 +253,7 @@ struct FrameShape {
     frame->user.reset();
     frame->group.reset();
     frame->message.reset();
+    frame->write_tag.reset();
     frame->gc = (frame_flags & kWalFrameGc) != 0U;
     frame->schema_version = 1;
     for (std::size_t at = cursor + kWalFrameFixedHeaderSize; at < crc_at;) {
@@ -270,7 +287,8 @@ struct FrameShape {
                 return false;
             }
             have_user = true;
-            frame->user.emplace(reinterpret_cast<const char*>(wal.data() + at + kWalTlvHeaderSize), length);
+            if constexpr (KeepReplay)
+                frame->user.emplace(reinterpret_cast<const char*>(wal.data() + at + kWalTlvHeaderSize), length);
         } else if (type == kWalTlvGroup) {
             if (!groups_enabled || frame->group) {
                 *stop_reason = !groups_enabled ? "tlv_group_without_feature" : "tlv_duplicate_group";
@@ -294,6 +312,13 @@ struct FrameShape {
                 return false;
             }
             frame->message.emplace(body, length);
+        } else if (type == kWalTlvWriteTag) {
+            if (!write_tags_enabled || frame->write_tag || frame->gc || length > kMaxWriteTagBytes) {
+                *stop_reason = !write_tags_enabled ? "tlv_write_tag_without_feature" :
+                    (frame->write_tag ? "tlv_duplicate_write_tag" : "tlv_write_tag_invalid");
+                return false;
+            }
+            frame->write_tag.emplace(at + kWalTlvHeaderSize, length);
         } else if (!may_skip_unknown) {
             *stop_reason = "tlv_unknown_type";
             return false;
@@ -307,21 +332,33 @@ struct FrameShape {
         *stop_reason = "frame_schema_version";
         return false;
     }
-    const ChunkLayout& layout = geometry.LayoutAt(frame->schema_version);
-    const FrameShape shape{
-        .payload_boundary = layout.payload_bytes(),
-        .state_size = layout.payload_bytes() + ChunkPresenceBitmapBytes(geometry),
-        .block_count = layout.block_count(),
-        .vars_enabled = layout.has_var_columns(),
-        .may_skip_unknown = may_skip_unknown,
-    };
+    FrameShape shape;
+    if constexpr (KeepReplay) {
+        const ChunkLayout& layout = geometry.LayoutAt(frame->schema_version);
+        shape.payload_boundary = layout.payload_bytes();
+        shape.block_count = layout.block_count();
+        shape.vars_enabled = layout.has_var_columns();
+    } else {
+        const auto& block = discovery_schema->BlockAt(frame->schema_version);
+        shape.payload_boundary = static_cast<std::size_t>(block.payload_bytes);
+        shape.block_count = geometry.ChunkBlockCount();
+        shape.vars_enabled = block.variable_columns != 0U;
+    }
+    shape.state_size = shape.payload_boundary + ChunkPresenceBitmapBytes(geometry);
     const std::size_t payload_boundary = shape.payload_boundary;
     const std::size_t state_size = shape.state_size;
 
-    frame->spans.clear();
-    frame->var_ops.clear();
-    frame->var_replace.reset();
-    frame->chunk_columns.reset();
+    if constexpr (KeepReplay) {
+        frame->spans.clear();
+        frame->var_ops.clear();
+        frame->var_replace.reset();
+        frame->chunk_columns.reset();
+    }
+    VarRecordOrder var_order;
+    bool have_chunk_columns = false;
+    // Checking a collection reset needs at most the two expected spans.
+    [[maybe_unused]] std::array<PendingSpan, 2U> gc_spans{};
+    [[maybe_unused]] std::size_t gc_span_count = 0U;
     std::size_t at = records_begin;
     for (std::uint32_t i = 0; i < record_count; ++i) {
         if (records_end - at < kWalRecordHeaderSize) {
@@ -350,30 +387,41 @@ struct FrameShape {
                 *stop_reason = "record_region_straddle";
                 return false;
             }
-            frame->spans.push_back({offset, body_at + kWalSpanOffsetSize, data_size});
+            const PendingSpan span{offset, body_at + kWalSpanOffsetSize, data_size};
+            if constexpr (KeepReplay) {
+                frame->spans.push_back(span);
+            } else if (frame->gc) {
+                if (gc_span_count < gc_spans.size()) gc_spans[gc_span_count] = span;
+                ++gc_span_count;
+            }
         } else if (
             type == kWalRecordVarPut || type == kWalRecordVarDel || type == kWalRecordVarReplace) {
-            auto reason = ParseVarRecord(wal, type, body_at, size, shape, frame);
+            auto reason = ParseVarRecord<KeepReplay>(wal, type, body_at, size, shape, &var_order, frame);
             if (!reason.empty()) {
                 *stop_reason = std::move(reason);
                 return false;
             }
         } else if (type == kWalRecordChunkColumns) {
-            if (frame->chunk_columns || size > kMaxChunkColumnsSectionBytes || !geometry.has_chunk_column_history()) {
+            if (have_chunk_columns || size > kMaxChunkColumnsSectionBytes || !geometry.has_chunk_column_history()) {
                 *stop_reason = "record_chunk_columns_invalid";
                 return false;
             }
             try {
-                const auto& schema = geometry.ChunkColumnsLayoutAt(frame->schema_version).schema();
+                const auto& schema = [&]() -> const TableSchema& {
+                    if constexpr (KeepReplay) return geometry.ChunkColumnsLayoutAt(frame->schema_version).schema();
+                    else return discovery_schema->ChunkColumnsAt(frame->schema_version);
+                }();
                 if (schema.columns.empty()) throw std::invalid_argument("metadata schema is empty");
                 const auto bytes = std::span(wal).subspan(body_at, size);
-                const auto variable_bytes = ValidateChunkColumns(schema, bytes);
-                frame->chunk_columns = std::make_shared<const ChunkColumnState>(ChunkColumnState{
-                    .bytes = std::vector<std::uint8_t>(bytes.begin(), bytes.end()), .variable_bytes = variable_bytes});
+                [[maybe_unused]] const auto variable_bytes = ValidateChunkColumns(schema, bytes);
+                if constexpr (KeepReplay)
+                    frame->chunk_columns = std::make_shared<const ChunkColumnState>(ChunkColumnState{
+                        .bytes = std::vector<std::uint8_t>(bytes.begin(), bytes.end()), .variable_bytes = variable_bytes});
             } catch (const std::invalid_argument&) {
                 *stop_reason = "record_chunk_columns_invalid";
                 return false;
             }
+            have_chunk_columns = true;
         } else if (!may_skip_unknown) {
             *stop_reason = "record_unknown_type";
             return false;
@@ -387,16 +435,21 @@ struct FrameShape {
     if (frame->gc) {
         // A collection marker may only reset the complete state to empty.
         // Otherwise suppressing it in catch-up would hide a user mutation.
-        bool empty_reset = !have_tag && !frame->chunk_columns && frame->spans.size() == 2U && frame->var_ops.empty() &&
+        const auto spans = [&]() -> std::span<const PendingSpan> {
+            if constexpr (KeepReplay)
+                return frame->spans;
+            else
+                return gc_span_count == gc_spans.size() ? std::span<const PendingSpan>(gc_spans) : std::span<const PendingSpan>{};
+        }();
+        bool empty_reset = !have_tag && !have_chunk_columns && spans.size() == 2U && !var_order.last_key &&
             record_count == (shape.vars_enabled ? 3U : 2U) &&
-            (shape.vars_enabled ? frame->var_replace.has_value() && frame->var_replace->empty()
-                                : !frame->var_replace.has_value());
+            (shape.vars_enabled ? var_order.replacement_bytes == 0U : !var_order.replacement_bytes);
         if (empty_reset) {
-            const auto& payload = frame->spans[0];
-            const auto& presence = frame->spans[1];
+            const auto& payload = spans[0];
+            const auto& presence = spans[1];
             empty_reset = payload.offset == 0U && payload.size == payload_boundary &&
                 presence.offset == payload_boundary && presence.size == state_size - payload_boundary;
-            for (const auto& span : frame->spans) {
+            for (const auto& span : spans) {
                 empty_reset = empty_reset && std::all_of(wal.data() + span.source,
                     wal.data() + span.source + span.size, [](std::uint8_t byte) { return byte == 0U; });
             }
@@ -411,6 +464,43 @@ struct FrameShape {
     frame->size = total;
     frame->record_count = record_count;
     return true;
+}
+
+// A partial TLV area can contain arbitrary FRM2 bytes. For discovery only,
+// look for a preceding frame boundary independently of the later header:
+// a complete TLV prefix, the original header CRC with the corrected length,
+// and the body CRC must all lead to that exact later header.
+[[nodiscard]] bool HasFrameAfterDamagedTlvLength(const std::vector<std::uint8_t>& wal, std::size_t at) {
+    constexpr auto fixed = kWalFrameFixedHeaderSize;
+    constexpr std::size_t length_at = 22U;
+    const auto remaining = wal.size() - at;
+    if (remaining < fixed + kWalFrameHeaderCrcSize + kWalFrameTrailerSize) return false;
+    const auto body_size = ReadLe32(wal, at + 28U);
+    if (body_size > remaining - fixed - kWalFrameHeaderCrcSize - kWalFrameTrailerSize) return false;
+    const auto last = wal.size() - kWalFrameHeaderCrcSize - body_size - kWalFrameTrailerSize;
+    const auto prefix_crc = Crc32(wal.data() + at + kWalFrameMagicSize, length_at - kWalFrameMagicSize);
+    for (auto end = at + fixed; end <= last;) {
+        const auto body = end + kWalFrameHeaderCrcSize;
+        const auto next = body + body_size + kWalFrameTrailerSize;
+        if (wal.size() - next >= fixed + kWalFrameHeaderCrcSize &&
+            std::memcmp(wal.data() + next, kWalFrameMagic, kWalFrameMagicSize) == 0) {
+            const auto later_crc = next + fixed + ReadLe16(wal, next + length_at);
+            if (later_crc <= wal.size() - kWalFrameHeaderCrcSize &&
+                Crc32(wal.data() + next + kWalFrameMagicSize, later_crc - next - kWalFrameMagicSize) == ReadLe32(wal, later_crc)) {
+                const auto length = end - at - fixed;
+                const std::array corrected{static_cast<std::uint8_t>(length), static_cast<std::uint8_t>(length >> 8U)};
+                auto crc = Crc32Extend(prefix_crc, corrected.data(), corrected.size());
+                crc = Crc32Extend(crc, wal.data() + at + length_at + corrected.size(),
+                    end - at - length_at - corrected.size());
+                if (crc == ReadLe32(wal, end) &&
+                    Crc32(wal.data() + body, body_size) == ReadLe32(wal, body + body_size))
+                    return true;
+            }
+        }
+        if (last - end < kWalTlvHeaderSize) break;
+        end += kWalTlvHeaderSize + ReadLe16(wal, end + 2U);
+    }
+    return false;
 }
 
 // Applies a frame's value records the way spans apply: blindly, so a WAL
@@ -515,7 +605,75 @@ void ApplyFrameVars(
     return FeedMessage{.channel = std::string(text, channel), .payload = std::string(text + channel, length - 1U - channel)};
 }
 
+std::optional<std::string> FrameWriteTag(const std::vector<std::uint8_t>& bytes, const ParsedFrame& frame) {
+    if (!frame.write_tag) return std::nullopt;
+    const auto [offset, length] = *frame.write_tag;
+    return std::string(reinterpret_cast<const char*>(bytes.data() + offset), length);
+}
+
 }  // namespace
+
+CommitGroupWalSchema::CommitGroupWalSchema(const Geometry& geometry) : geometry_(geometry) {
+    const auto& schema = geometry.layout().schema();
+    const auto block_count = static_cast<std::uint64_t>(geometry.ChunkBlockCount());
+    // Match ChunkLayout's separately rounded value and validity planes.
+    const auto column_bytes = [&](const Column& column, std::uint32_t width) {
+        return (block_count * width + 7U) / 8U + (column.nullable ? (block_count + 7U) / 8U : 0U);
+    };
+    BlockShape shape{geometry.ChunkPayloadBytes(), static_cast<std::size_t>(
+        std::count_if(schema.columns.begin(), schema.columns.end(), [](const auto& column) {
+            return !IsFixedWidth(column.type.kind);
+        }))};
+    const auto remove = [&](const Column& column) {
+        const auto width = FixedWidthBits(column.type);
+        if (width == 0U) --shape.variable_columns;
+        else shape.payload_bytes -= column_bytes(column, width);
+    };
+    const auto add = [&](const Column& column) {
+        const auto width = FixedWidthBits(column.type);
+        if (width == 0U) ++shape.variable_columns;
+        else shape.payload_bytes += column_bytes(column, width);
+    };
+    blocks_.resize(schema.history.size() + 1U);
+    blocks_.back() = shape;
+    for (auto step = schema.history.rbegin(); step != schema.history.rend(); ++step) {
+        for (auto change = step->changes.rbegin(); change != step->changes.rend(); ++change) {
+            switch (change->kind) {
+                case SchemaChange::Kind::kAddColumn: remove(change->column); break;
+                case SchemaChange::Kind::kDropColumn: add(change->column); break;
+                case SchemaChange::Kind::kChangeType:
+                case SchemaChange::Kind::kChangeAttributes:
+                    remove(change->column);
+                    add(change->previous);
+                    break;
+                default: break;  // Name, CHECK and other-domain changes keep the shape.
+            }
+        }
+        blocks_[static_cast<std::size_t>(step->version - 2U)] = shape;
+    }
+}
+
+const CommitGroupWalSchema::BlockShape& CommitGroupWalSchema::BlockAt(std::uint64_t version) const {
+    const auto& shape = blocks_.at(static_cast<std::size_t>(version - 1U));
+    if (shape.payload_bytes > geometry_.layout().payload_bytes_limit())
+        throw std::invalid_argument("historical WAL chunk payload exceeds its byte limit");
+    return shape;
+}
+
+const TableSchema& CommitGroupWalSchema::ChunkColumnsAt(std::uint64_t version) {
+    if (chunk_columns_version_ != version) {
+        const auto& current = geometry_.chunk_schema();
+        // Row validation needs only the admitted columns and their IDs.
+        if (version == current.version) {
+            chunk_columns_ = TableSchema{.next_column_id = current.next_column_id, .columns = current.columns};
+        } else {
+            auto earlier = SchemaAtVersion(current, version);
+            chunk_columns_ = TableSchema{.next_column_id = earlier.next_column_id, .columns = std::move(earlier.columns)};
+        }
+        chunk_columns_version_ = version;
+    }
+    return chunk_columns_;
+}
 
 bool IsInterruptedWalCreation(const std::vector<std::uint8_t>& bytes,
     const ChunkCoord& coord, const StoreId& table_id, std::uint8_t dims) {
@@ -532,7 +690,8 @@ FeedFrameInfo ReplayFeedFrame(
     if (!ParseFrame(bytes, 0U, geometry, MaySkipUnknownTypes(features),
                     (features.incompat & kFeatureFeedSlots) != 0U,
                     (features.incompat & kFeatureCommitGroups) != 0U,
-                    (features.incompat & kFeatureMessages) != 0U, &frame, &reason, &reaches_end, &intact) ||
+                    (features.incompat & kFeatureMessages) != 0U,
+                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
         frame.size != bytes.size()) {
         throw std::runtime_error("invalid captured feed frame: " + reason);
     }
@@ -576,7 +735,7 @@ FeedFrameInfo ReplayFeedFrame(
     state->commit_time_ms = frame.commit_time_ms;
     state->written = true;
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
-        FrameMessage(bytes, frame)};
+        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
 }
 
 FeedFrameInfo InspectFeedFrame(
@@ -588,13 +747,92 @@ FeedFrameInfo InspectFeedFrame(
     if (!ParseFrame(bytes, 0U, geometry, MaySkipUnknownTypes(features),
                     (features.incompat & kFeatureFeedSlots) != 0U,
                     (features.incompat & kFeatureCommitGroups) != 0U,
-                    (features.incompat & kFeatureMessages) != 0U, &frame, &reason, &reaches_end, &intact) ||
+                    (features.incompat & kFeatureMessages) != 0U,
+                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
         frame.size != bytes.size()) {
         throw std::runtime_error("invalid feed archive frame: " + reason);
     }
     if (frame.group) throw std::runtime_error("WAL group frame requires directory admission");
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
-        FrameMessage(bytes, frame)};
+        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
+}
+
+CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source, CommitGroupWalSchema& schema,
+    const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
+    const std::function<void(const CommitGroupWalFrame&)>& visit) {
+    const auto& geometry = schema.geometry();
+    const auto& header = source.Header();
+    const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
+    if (header.size() >= 10U && ReadLe16(header, 8U) == 1U)
+        throw EarlierDevelopmentFormatError();
+    try {
+        ValidateWalHeader(header, coord, table_id, features, geometry.dims());
+    } catch (const std::runtime_error&) {
+        // A complete checked header with invalid context is damage, even if
+        // its remaining bytes look like an interrupted first append.
+        const auto crc_at = header_bytes - 4U;
+        if ((header.size() == header_bytes && Crc32(header.data(), crc_at) == ReadLe32(header, crc_at)) ||
+            !IsInterruptedCreation(header, coord, table_id, geometry.dims()) || !source.AllZeroAfterHeader()) throw;
+        return {CommitGroupWalEnd::kInterruptedCreation, 0U};
+    }
+
+    const FeatureFlags file_features{
+        .incompat = ReadLe32(header, 16U),
+        .ro_compat = ReadLe32(header, 20U),
+        .compat = ReadLe32(header, 24U),
+    };
+    const bool may_skip_unknown = MaySkipUnknownTypes(UnionFeatures(file_features, features));
+    auto offset = header_bytes;
+    std::uint64_t previous_revision = 0U;
+    std::uint64_t previous_schema = 0U;
+    ParsedFrame frame;
+    while (offset < source.Size()) {
+        const auto window = source.Frame(offset);
+        std::string reason;
+        bool reaches_end = false;
+        bool intact = false;
+        if (!ParseFrame<false>(window.bytes, window.offset, geometry, may_skip_unknown,
+                (features.incompat & kFeatureFeedSlots) != 0U, (features.incompat & kFeatureCommitGroups) != 0U,
+                (features.incompat & kFeatureMessages) != 0U, (features.incompat & kFeatureWriteTags) != 0U,
+                &frame, &reason, &reaches_end, &intact,
+                source.Size() - offset, &schema)) {
+            if (!intact) {
+                const bool recovery_tail = reaches_end
+                    ? reason != "partial_frame_header" || !HasFrameAfterDamagedTlvLength(window.bytes, window.offset)
+                    : !source.HasLaterFrameHeader(offset);
+                if (recovery_tail) return {CommitGroupWalEnd::kCrashTail, offset};
+            }
+            throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": " + reason);
+        }
+        if (frame.revision <= previous_revision)
+            throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": frame_revision_order");
+        if (frame.schema_version < previous_schema)
+            throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": frame_schema_version_order");
+        previous_revision = frame.revision;
+        previous_schema = frame.schema_version;
+        if (frame.group) {
+            const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
+            visit({.table_epoch = table_id, .coord = coord, .dims = geometry.dims(), .group = *frame.group,
+                .revision = frame.revision, .commit_time_ms = frame.commit_time_ms, .schema_version = frame.schema_version,
+                .offset = offset, .bytes = frame.size, .sha256 = crypto::Sha256Of(raw)});
+        }
+        offset += frame.size;
+    }
+    return {CommitGroupWalEnd::kComplete, offset};
+}
+
+void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const CommitGroupWalFrame& frame) {
+    if (frame.group.id != decision.id || frame.group.member_count != decision.members.size() ||
+        frame.group.member_ordinal >= decision.members.size())
+        throw std::runtime_error("commit group WAL reference differs from decision");
+    const auto& member = decision.members[static_cast<std::size_t>(frame.group.member_ordinal)];
+    if (member.kind != CommitGroupMemberKind::kChanged || frame.table_epoch != member.table_epoch ||
+        frame.dims != member.dims || frame.coord != member.coord)
+        throw std::runtime_error("commit group WAL member context differs from decision");
+    if (frame.revision != member.revision || frame.commit_time_ms != member.commit_time_ms ||
+        frame.schema_version != member.schema_version || frame.offset != member.frame_offset ||
+        frame.bytes != member.frame_bytes || frame.sha256 != member.frame_sha256)
+        throw std::runtime_error("commit group WAL member identity or exact frame differs from decision");
 }
 
 WalReplayResult wal_detail::ReplayFromSource(
@@ -763,6 +1001,7 @@ WalReplayResult wal_detail::ReplayFromSource(
                        (store_features.incompat & kFeatureFeedSlots) != 0U,
                        (store_features.incompat & kFeatureCommitGroups) != 0U,
                        (store_features.incompat & kFeatureMessages) != 0U,
+                       (store_features.incompat & kFeatureWriteTags) != 0U,
                        &frame, &stop_reason, &reaches_end, &intact, source.Size() - cursor);
         if (parsed && frame.group) {
             parsed = false;

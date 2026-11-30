@@ -43,6 +43,8 @@ std::string EncodeReplicationSchema(const FeedEntry& entry, const TableSchema& b
 std::string EncodeReplicationCollect(const FeedEntry& entry, ChunkCoord coord, std::uint64_t version,
     std::uint64_t commit_time_ms);
 std::string EncodeReplicationCompact(FeedPosition position, std::uint64_t before);
+std::string_view FeedEndMessage(FeedEndCause cause);
+std::string EncodeFeedEnd(FeedEndCause cause);
 std::size_t FeedEntryRetainedBytes(const FeedEntry& entry);
 std::size_t FeedRowRetainedBytes(const std::optional<std::vector<ColumnValue>>& row);
 // Lower bounds of the bytes EncodeFeedEntry writes for one row, for one block or chunk change, and for one chunk
@@ -60,6 +62,11 @@ inline bool FeedEntryKept(const FeedEntry& entry, bool area_filtered, bool has_m
 }
 // True when `areas` is empty or one of them holds chunk `coord`.
 bool FeedAreaHolds(std::span<const FeedArea> areas, std::uint8_t dims, ChunkCoord coord);
+// Validates the input list, then orders names and removes repeats.
+void NormalizeFeedChannels(std::vector<std::string>& channels);
+bool FeedChannelHolds(std::span<const std::string> channels, const std::string& channel);
+// Channel filters select entire mutation entries and leave control entries alone.
+bool FeedEntryMatchesChannels(const FeedEntry& entry, std::span<const std::string> channels);
 // The indexes in `columns` of the projected column `ids`, in their order, as FilterFeedEntry and ChunkFeedEntry
 // project them; throws when one was dropped or repeats.
 std::vector<std::size_t> FeedProjectionIndexes(const std::vector<Column>& columns, const std::vector<std::uint32_t>& ids);

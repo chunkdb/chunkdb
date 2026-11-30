@@ -348,18 +348,61 @@ void ChunkStore::InvalidateWalParentDirectoryCache(const std::filesystem::path& 
     wal_parent_dir_cache_.erase(key);
 }
 
+void ChunkStore::OpenWalAppendFile(
+    const ChunkCoord& chunk_coord,
+    WalAppendStream& stream,
+    const std::filesystem::path& path,
+    bool first_create,
+    WalAppendKind kind,
+    bool& artifact_touched,
+    std::span<const std::uint8_t> inline_header) {
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE")) {
+        throw std::runtime_error("injected WAL open failure: " + path.string());
+    }
+
+    stream.clear();
+    PauseWalOpenForTests(chunk_coord);
+    // The open itself may create the WAL before returning an error.
+    artifact_touched = true;
+    stream.open(path, std::ios::binary | std::ios::app, !first_create);
+    const bool transaction = kind == WalAppendKind::kTransaction;
+    if (!stream.is_open() && (!transaction || first_create)) {
+        const auto parent = path.parent_path();
+        InvalidateWalParentDirectoryCache(parent);
+        EnsureWalParentDirectoryCached(parent, true, transaction || durability_mode_ != DurabilityMode::kRelaxed);
+        stream.clear();
+        stream.open(path, std::ios::binary | std::ios::app);
+    }
+    if (!stream.is_open()) throw BuildWalOpenError(path, stream.error());
+
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE")) {
+        throw std::runtime_error("injected WAL failure after open: " + path.string());
+    }
+    if (!first_create) return;
+
+    // A transaction has already encoded its header and frame together before
+    // publishing the intent. On success they still leave in one write.
+    const bool torn = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_HEADER_WRITE_FAIL_ONCE");
+    if (!torn && !inline_header.empty()) return;
+    const auto generated = inline_header.empty()
+        ? BuildWalHeader(chunk_coord, store_id_, features_, geometry_.dims())
+        : std::vector<std::uint8_t>{};
+    const auto header = inline_header.empty() ? std::span<const std::uint8_t>(generated) : inline_header;
+    stream.write(reinterpret_cast<const char*>(header.data()),
+        static_cast<std::streamsize>(torn ? header.size() / 2U : header.size()));
+    stream.flush();
+    if (!stream.good() || torn) {
+        const int append_error = stream.error() != 0 ? stream.error() : EIO;
+        throw std::system_error(append_error, std::generic_category(), "failed to append WAL header: " + path.string());
+    }
+}
+
 void ChunkStore::EnsureWalAppendStream(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
-    bool* first_create,
-    bool* artifact_touched) {
-    if (first_create != nullptr) {
-        *first_create = false;
-    }
-    if (artifact_touched != nullptr) {
-        *artifact_touched = false;
-    }
-
+    bool& first_create,
+    std::filesystem::path& wal_parent,
+    bool& artifact_touched) {
     if (chunk->wal_stream_initialized.load(std::memory_order_acquire) && WalAppendStreamOpen(*chunk)) {
         TouchWalStreamState(chunk);
         return;
@@ -373,9 +416,9 @@ void ChunkStore::EnsureWalAppendStream(
         chunk->wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
     }
     const auto& wal_path = chunk->wal_path;
-    const auto wal_parent_path = wal_path.parent_path();
+    wal_parent = wal_path.parent_path();
     EnsureWalParentDirectoryCached(
-        wal_parent_path,
+        wal_parent,
         false,
         durability_mode_ != DurabilityMode::kRelaxed);
 
@@ -395,73 +438,16 @@ void ChunkStore::EnsureWalAppendStream(
         }
     } release{this, chunk, registered};
 
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE")) {
-        throw std::runtime_error("injected WAL open failure: " + wal_path.string());
-    }
-
-    const bool needs_header = !chunk->wal_header_written;
-
     // The stream object (and the ~4 KiB buffer its filebuf allocates in the
     // constructor) exists only while the chunk holds an open stream. Every
     // exit below either leaves it open or releases it again.
     if (chunk->wal_append_stream == nullptr) {
         chunk->wal_append_stream = std::make_unique<WalAppendStream>();
     }
-    WalAppendStream& stream = *chunk->wal_append_stream;
-
-    stream.clear();
-    if (artifact_touched != nullptr) {
-        *artifact_touched = true;
-    }
-    PauseWalOpenForTests(chunk_coord);
-    // A WAL with its header written exists, so it is opened as it is.
-    stream.open(wal_path, std::ios::binary | std::ios::app, !needs_header);
-    if (!stream.is_open()) {
-        int open_err = errno;
-        InvalidateWalParentDirectoryCache(wal_parent_path);
-        EnsureWalParentDirectoryCached(
-            wal_parent_path,
-            true,
-            durability_mode_ != DurabilityMode::kRelaxed);
-        stream.clear();
-        stream.open(wal_path, std::ios::binary | std::ios::app);
-        if (!stream.is_open()) {
-            open_err = errno;
-            // Keep wal_stream_initialized a faithful mirror of "this chunk owns
-            // an open stream" before releasing the object: the stream cache
-            // scans that flag for other chunks holding only its own mutex
-            // alone, and must never be told to look at a stream that is gone.
-            chunk->wal_stream_initialized.store(false, std::memory_order_release);
-            chunk->wal_append_stream.reset();
-            throw BuildWalOpenError(wal_path, open_err);
-        }
-    }
-
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE")) {
-        throw std::runtime_error("injected WAL failure after open: " + wal_path.string());
-    }
-
-    if (needs_header) {
-        const auto wal_header = BuildWalHeader(chunk_coord, store_id_, features_, geometry_.dims());
-        // The failpoint tears the header: half of it reaches the file.
-        const bool torn = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_HEADER_WRITE_FAIL_ONCE");
-        stream.write(
-            reinterpret_cast<const char*>(wal_header.data()),
-            static_cast<std::streamsize>(torn ? wal_header.size() / 2U : wal_header.size()));
-        stream.flush();
-        if (!stream.good() || torn) {
-            // A torn header leaves the stream good; report it as an I/O error.
-            const int append_error = stream.error() != 0 ? stream.error() : EIO;
-            stream.close();
-            chunk->wal_stream_initialized.store(false, std::memory_order_release);
-            chunk->wal_append_stream.reset();
-            throw std::system_error(append_error, std::generic_category(), "failed to append WAL header: " + wal_path.string());
-        }
-        if (first_create != nullptr) {
-            *first_create = true;
-        }
-        chunk->wal_header_written = true;
-    }
+    first_create = !chunk->wal_header_written;
+    OpenWalAppendFile(chunk_coord, *chunk->wal_append_stream, wal_path, first_create,
+        WalAppendKind::kPooledBatch, artifact_touched);
+    if (first_create) chunk->wal_header_written = true;
 
     chunk->wal_stream_initialized.store(true, std::memory_order_release);
     stats_wal_open_count_.fetch_add(1, std::memory_order_relaxed);

@@ -413,15 +413,25 @@ Span ChangeTime(const std::string& text, std::size_t line) {
     return std::pair{begin, s.pos()};
 }
 
-// ^(\d+\) name = [a-z_][a-z0-9_]*, applied_ms = )\d+
 Span MigrationTime(const std::string& text, std::size_t line) {
     Scanner s(text, line);
-    if (!s.Digits() || !s.Literal(") name = ") || !s.Name(true) || !s.Literal(", applied_ms = ")) {
-        return std::nullopt;
-    }
+    if (!s.Digits() || !s.Literal(")")) return std::nullopt;
+    const bool multiline = s.Newline();
+    if (!s.Literal(multiline ? "  name = " : " name = ") || !s.Name(true)) return std::nullopt;
+    if (multiline && !s.Newline()) return std::nullopt;
+    if (!s.Literal(multiline ? "  applied_ms = " : ", applied_ms = ")) return std::nullopt;
     const std::size_t begin = s.pos();
     if (!s.Digits()) return std::nullopt;
-    return std::pair{begin, s.pos()};
+    const auto end = s.pos();
+    if (multiline) {
+        if (!s.Newline() || !s.Literal("  user = ")) return std::nullopt;
+        s.RestOfLine(); // The applying user can be empty with authentication disabled.
+        if (!s.Newline() || !s.Literal("  statement = ") || !s.RestOfLine() ||
+            !s.Newline() || !s.Literal("  outcome = applied") || !s.Newline() || !s.Literal("  steps = [")) {
+            return std::nullopt;
+        }
+    }
+    return std::pair{begin, end};
 }
 
 // ^(server_version = )[^\r\n]+
@@ -663,6 +673,56 @@ std::u32string RemoveFences(const std::u32string& text) {
     }
     if (copied < n) out.append(text, copied, std::u32string::npos);
     return out;
+}
+
+std::size_t BacktickRunEnd(std::u32string_view text, std::size_t start) {
+    return std::min(text.find_first_not_of(U'`', start), text.size());
+}
+
+std::size_t SkipCodeSpan(std::u32string_view text, std::size_t start) {
+    const std::size_t opening_end = BacktickRunEnd(text, start);
+    for (std::size_t at = text.find_first_of(U"`\n", opening_end); at != text.npos;) {
+        if (text[at] == U'\n') {
+            // Inline code can span a line break within a paragraph.
+            const std::size_t next = text.find_first_not_of(U" \t", at + 1);
+            if (next == text.npos || text[next] == U'\n') break;
+            ++at;
+        } else {
+            const std::size_t end = BacktickRunEnd(text, at);
+            if (end - at == opening_end - start) return end;
+            at = end;
+        }
+        at = text.find_first_of(U"`\n", at);
+    }
+    return opening_end;
+}
+
+void AddNamedAnchors(const std::u32string& text, std::set<std::string>& anchors) {
+    constexpr std::u32string_view kNamedAnchor = U"<a name=\"";
+    constexpr std::u32string_view kAnchorEnd = U"\"></a>";
+    for (std::size_t at = 0; at < text.size();) {
+        if (text[at] == U'\\' && at + 1 < text.size() &&
+            std::u32string_view(U"\\`<").find(text[at + 1]) != std::u32string_view::npos) {
+            at += 2;
+        } else if (text[at] == U'`') {
+            at = SkipCodeSpan(text, at);
+        } else if (StartsWithAt(text, at, U"<!--")) {
+            const std::size_t end = text.find(U"-->", at + 4);
+            if (end == text.npos) break;
+            at = end + 3;
+        } else if (StartsWithAt(text, at, kNamedAnchor)) {
+            const std::size_t name = at + kNamedAnchor.size();
+            const std::size_t end = text.find_first_of(U"\"\n", name);
+            if (end != text.npos && end != name && StartsWithAt(text, end, kAnchorEnd)) {
+                anchors.insert(EncodeUtf8(std::u32string_view(text).substr(name, end - name)));
+                at = end + kAnchorEnd.size();
+            } else {
+                at = name;
+            }
+        } else {
+            ++at;
+        }
+    }
 }
 
 // \s*#*$ at `pos`: the end of the match, as the regex engine would choose it.
@@ -1223,6 +1283,7 @@ class Fixture {
         env_["CHUNKDB_PASSWORD"] = env_["CHUNKDB_ADMIN_PASSWORD"];
         env_.erase("CHUNKDB_ADMIN_PASSWORD_FILE");
         env_["EXAMPLE_DIR"] = directory;
+        env_["EXAMPLE_SERVER"] = server.string();
         env_["PATH"] = cli.parent_path().string() + ":" + env_.at("PATH");
         process_ = std::make_unique<Child>(
             // Port 0: the server picks a free port and names it in its INFO ready line.
@@ -1798,6 +1859,7 @@ std::string Unquote(std::string_view text) {
 std::set<std::string> Anchors(const std::string& source) {
     const std::u32string text = RemoveFences(DecodeUtf8(source));
     std::set<std::string> result;
+    AddNamedAnchors(text, result);
     std::map<std::u32string, int> counts;
     const std::size_t n = text.size();
     std::size_t line = 0;
@@ -2093,8 +2155,8 @@ int RunExamples(const ExamplesOptions& options, std::ostream& out) {
 int RunWalkthrough(const ExamplesOptions& options, std::ostream& out) {
     const fs::path root = Resolve(options.root);
     const fs::path server = Resolve(options.server.empty() ? root / "build/chunkdb_server" : options.server);
-    const std::vector<std::string> pages{"docs/QUICK_START.md", "README.md", "docs/reference/BLOCKS.md",
-                                         "docs/reference/MIGRATIONS.md", "docs/reference/FEED.md"};
+    const std::vector<std::string> pages{"docs/QUICK_START.md", "README.md", "docs/reference/blocks/examples.md",
+                                         "docs/reference/migrations/examples.md", "docs/reference/feed/examples.md"};
     TempDir directory("chunkdb-walkthrough-");
     Fixture fixture(server, Resolve(options.cli), directory.path());
     std::size_t count = 0;
@@ -2102,6 +2164,7 @@ int RunWalkthrough(const ExamplesOptions& options, std::ostream& out) {
         fixture.Start();
         for (const std::string& page : pages) {
             const std::vector<Example> blocks = Examples(ReadText(root / page));
+            if (blocks.empty()) throw DocsError(page + ": no checked examples found for the walkthrough");
             std::vector<std::string> results;
             std::optional<std::size_t> watcher;
             for (std::size_t index = 0; index < blocks.size(); ++index) {

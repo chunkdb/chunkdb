@@ -1,4 +1,5 @@
 #include "feed_protocol.hpp"
+#include "chunkdb/migration_health.hpp"
 #include "chunkdb/protocol.hpp"
 #include "store_manifest.hpp"
 #include "chunkdb/feed_slots.hpp"
@@ -204,6 +205,8 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
     result->dims = entry->dims;
     result->chunk_columns = entry->chunk_columns;
     result->messages = entry->messages;
+    result->message_chunk = entry->message_chunk;
+    result->tag = entry->tag;
     const auto& layout = geometry.LayoutAt(entry->schema_version);
     std::vector<std::size_t> selected;
     if (ids) selected = FeedProjectionIndexes(layout.schema().columns, *ids);
@@ -470,8 +473,29 @@ std::string EncodeReplicationCompact(FeedPosition position, std::uint64_t before
     return out;
 }
 
+std::string_view FeedEndMessage(FeedEndCause cause) {
+    switch (cause) {
+        case FeedEndCause::kStopped: return "watched feed was stopped; watch it again";
+        case FeedEndCause::kDropped: return "watched table was dropped";
+        case FeedEndCause::kFenced: return "watched table is fenced; watch it again after RECOVER TABLE";
+        case FeedEndCause::kRecovered: return "watched table was recovered; watch it again to resume";
+        case FeedEndCause::kSwapped: return "watched table was swapped; watch it again";
+        case FeedEndCause::kRenamed: return "watched table was renamed; watch it again";
+        case FeedEndCause::kMigrationRecovery: return kMigrationRecoveryRequiredMessage;
+        case FeedEndCause::kPromoted: return "watched table was promoted; watch it again";
+    }
+    throw std::logic_error("unknown watch end cause");
+}
+
+std::string EncodeFeedEnd(FeedEndCause cause) {
+    if (cause == FeedEndCause::kDropped)
+        return Protocol::Error("NO_TABLE", FeedEndMessage(cause), {{"reason", "watch_table_dropped"}});
+    return Protocol::Error("INTERNAL", FeedEndMessage(cause), {{"reason", "watch_feed_failed"}});
+}
+
 std::string EncodeFeedEntry(const FeedEntry& entry) {
-    if (entry.kind == FeedEntry::Kind::kEnd) return Protocol::Error("NO_TABLE", "watched table was dropped");
+    if (entry.kind == FeedEntry::Kind::kEnd)
+        return entry.protocol_frame ? *entry.protocol_frame : EncodeFeedEnd(FeedEndCause::kStopped);
     if (entry.kind == FeedEntry::Kind::kResync) return EncodeFeedResync(entry.position, std::nullopt);
     if (entry.kind != FeedEntry::Kind::kProgress) ValidateDims(entry.dims);
     std::string out;
@@ -500,7 +524,8 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
             Number(out, ':', chunk.version);
             if (chunk.form) Protocol::AppendBulk(out, *chunk.form); else Protocol::AppendNull(out);
         }
-        out += "_\r\n_\r\n";
+        if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
+        Protocol::AppendNull(out);  // Reserved transaction id.
         AppendMessages(out, entry.messages);
         return out;
     }
@@ -526,7 +551,8 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         before.Append(out, block.before);
         after.Append(out, block.after);
     }
-    out += "_\r\n_\r\n";  // Reserved tag and transaction id.
+    if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
+    Protocol::AppendNull(out);  // Reserved transaction id.
     Number(out, '*', entry.chunk_changes.size());
     for (const auto& change : entry.chunk_changes) {
         ValidateCoord(change.chunk, entry.dims);
@@ -602,6 +628,22 @@ void SortFeedAreas(std::vector<FeedArea>& areas) {
 bool FeedAreaHolds(std::span<const FeedArea> areas, std::uint8_t dims, ChunkCoord coord) {
     return InArea(coord, dims, areas);
 }
+void NormalizeFeedChannels(std::vector<std::string>& channels) {
+    if (channels.size() > kMaxFeedChannels) throw std::invalid_argument("a watch or slot takes at most 64 channels");
+    if (std::any_of(channels.begin(), channels.end(), [](const auto& channel) { return !IsValidFeedChannel(channel); }))
+        throw std::invalid_argument("channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
+    std::sort(channels.begin(), channels.end());
+    channels.erase(std::unique(channels.begin(), channels.end()), channels.end());
+}
+bool FeedChannelHolds(std::span<const std::string> channels, const std::string& channel) {
+    return std::binary_search(channels.begin(), channels.end(), channel);
+}
+bool FeedEntryMatchesChannels(const FeedEntry& entry, std::span<const std::string> channels) {
+    if (channels.empty() || (entry.kind != FeedEntry::Kind::kChange && entry.kind != FeedEntry::Kind::kChunks)) return true;
+    return std::any_of(entry.messages.begin(), entry.messages.end(), [&](const auto& message) {
+        return FeedChannelHolds(channels, message.channel);
+    });
+}
 std::vector<std::size_t> FeedProjectionIndexes(const std::vector<Column>& columns, const std::vector<std::uint32_t>& ids) {
     if (ids.empty()) throw std::invalid_argument("feed projection must not be empty");
     std::vector<std::size_t> selected;
@@ -626,6 +668,7 @@ std::size_t FeedEntryRetainedBytes(const FeedEntry& entry) {
     bytes.Add(sizeof(FeedEntry)); bytes.Add(2U * sizeof(void*));
     if (entry.protocol_frame) { bytes.Add(entry.protocol_frame->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     if (entry.user) bytes.Add(entry.user->capacity());
+    if (entry.tag) { bytes.Add(entry.tag->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     bytes.Storage(entry.blocks.capacity(), sizeof(FeedBlockChange));
     for (const auto& block : entry.blocks) { bytes.Add(FeedRowRetainedBytes(block.before)); bytes.Add(FeedRowRetainedBytes(block.after)); }
     bytes.Storage(entry.chunk_changes.capacity(), sizeof(FeedChunkChange));
@@ -668,7 +711,8 @@ std::size_t ChunksHeaderBytes(const FeedEntry& entry, std::size_t count) {
     return (entry.messages.empty() ? 4U : 5U) + BulkBytes(6U) + BulkBytes(StoreIdHex(entry.position.epoch).size()) +
         NumberBytes(entry.position.revision) +
         NumberBytes(entry.commit_time_ms) + (entry.user ? BulkBytes(entry.user->size()) : 3U) +
-        NumberBytes(entry.schema_version) + NumberBytes(count) + 6U + MessagesBytes(entry.messages);
+        NumberBytes(entry.schema_version) + NumberBytes(count) + (entry.tag ? BulkBytes(entry.tag->size()) : 3U) +
+        3U + MessagesBytes(entry.messages);
 }
 }
 std::size_t FeedChunksEncodedBytes(const FeedEntry& entry) {
@@ -695,8 +739,8 @@ bool FeedChunksMerge::Add(const std::shared_ptr<const FeedEntry>& entry, std::si
     if (entry->position.epoch != newest_->position.epoch || entry->position.revision <= newest_->position.revision ||
         entry->dims != newest_->dims) throw std::logic_error("merged chunks pushes are out of order");
     if (entry->schema_version != newest_->schema_version) return false;
-    // A message belongs to its own commit, so a push that carries one is never merged.
-    if (!entry->messages.empty() || !newest_->messages.empty()) return false;
+    // Messages and tags belong to their own commits.
+    if (!entry->messages.empty() || !newest_->messages.empty() || entry->tag || newest_->tag) return false;
     // A push names each chunk once, so each replaced chunk is counted once.
     auto bytes = item_bytes_;
     auto count = items_.size();

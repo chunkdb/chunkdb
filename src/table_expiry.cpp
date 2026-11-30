@@ -14,7 +14,7 @@
 #include "chunkdb/logging.hpp"
 #include "maintenance_pool.hpp"
 
-// Expiry by expire_column (docs/reference/TABLES.md#expiry). The catalog's
+// Expiry by expire_column (docs/reference/tables/expiry.md). The catalog's
 // ticker requests a sweep of each table every expiry_interval; a sweep is a
 // series of bounded passes, one per maintenance pool turn, each under a
 // table lease taken without waiting, so schema changes, drops and reopens

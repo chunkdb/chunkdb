@@ -32,6 +32,9 @@ struct VerifyCounters {
     const std::filesystem::path& table_dir,
     std::ostream& out);
 
+// Checks sealed archive records and the files they reference without writing.
+[[nodiscard]] VerifyCounters VerifyWalArchive(const std::filesystem::path& archive, std::ostream& out);
+
 // Checks the commit group owner of a directory for an admitted scope without
 // changing it. VerifyDataDirectory only admits the initial INACTIVE root.
 // Journal records are checked as records only; member frames are not checked.
@@ -49,8 +52,8 @@ struct TableRevisions {
     std::uint64_t highest = 0;
 };
 
-// Runs the checks of VerifyDataDirectory, writing its findings to `out`, and
-// collects what a rebuilt version clock must stay above. `damage` counts its
+// Checks authoritative records as VerifyDataDirectory does and writes its
+// findings to `out`. Collects what a rebuilt clock must stay above. `damage` counts its
 // errors except a missing or malformed chunkdb.version or
 // .chunkdb.initialized, which a rebuild replaces.
 struct RevisionSurvey {

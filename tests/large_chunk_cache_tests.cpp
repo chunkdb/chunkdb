@@ -7,7 +7,9 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <utility>
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
@@ -15,14 +17,52 @@
 #include "chunkdb/table_catalog.hpp"
 #include "test_utils.hpp"
 
+namespace chunkdb {
+struct LargeChunkCacheTestAccess {
+    struct Resident {
+        std::shared_ptr<const void> large{};
+        std::shared_ptr<const void> regular{};
+        std::size_t large_buckets = 0U;
+        std::size_t regular_buckets = 0U;
+    };
+
+    static Resident Pin(const ChunkStore& store, const ChunkCoord& key) {
+        std::lock_guard lock(store.large_chunks_mutex_);
+        const auto& registry = store.large_chunks_;
+        const auto large = registry.find(store.geometry_.ChunkToLarge(key));
+        assert(large != registry.end() && registry.bucket_count() >= 2U * registry.size());
+        std::lock_guard container(large->second->mutex);
+        const auto& regular = large->second->chunks;
+        const auto chunk = regular.find(key);
+        assert(chunk != regular.end() && regular.bucket_count() >= 2U * regular.size());
+        return {large->second, chunk->second, registry.bucket_count(), regular.bucket_count()};
+    }
+
+    static void CheckOuterLocked(const ChunkStore& store) {
+        const std::unique_lock lock(store.large_chunks_mutex_, std::try_to_lock);
+        assert(!lock.owns_lock());
+    }
+
+    static void CheckInnerLocked(const ChunkStore& store, const LargeChunkCoord& key) {
+        const std::unique_lock lock(store.large_chunks_mutex_, std::try_to_lock);
+        assert(lock.owns_lock());
+        const auto large = store.large_chunks_.find(key);
+        assert(large != store.large_chunks_.end());
+        const std::unique_lock container(large->second->mutex, std::try_to_lock);
+        assert(!container.owns_lock());
+    }
+};
+}  // namespace chunkdb
+
 namespace {
 using namespace chunkdb;
 
 class PausedRead {
   public:
-    PausedRead(ChunkStore& store, CachePausePoint point) : store_(store), point_(point) {
-        store_.ArmCachePauseForTests(point_, {});
-        result_ = std::async(std::launch::async, [&store] { return store.ReadChunkState(ChunkCoord{}); });
+    PausedRead(ChunkStore& store, CachePausePoint point, ChunkCoord input = {}, ChunkCoord pause_key = {})
+        : store_(store), point_(point) {
+        store_.ArmCachePauseForTests(point_, pause_key);
+        result_ = std::async(std::launch::async, [&store, input] { return store.ReadChunkState(input); });
     }
     ~PausedRead() { Release(); if (result_.valid()) result_.wait(); }
     void Wait() { assert(store_.WaitForCachePauseForTests(point_)); }
@@ -49,6 +89,34 @@ StoreConfig Config(const std::filesystem::path& root, const std::shared_ptr<Stor
     config.background_maintenance = false;
     config.durability_mode = DurabilityMode::kRelaxed;
     return config;
+}
+
+void RegistriesGrowUnderCacheLocks() {
+    test::ScopedTempDir temporary("large-container-registry-growth");
+    auto config = Config(temporary.path(), nullptr);
+    config.geometry.large_chunk_width_chunks = 8U;
+    config.max_loaded_chunks = 64U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10100101");
+    const auto initial = LargeChunkCacheTestAccess::Pin(store, {});
+
+    PausedRead sibling(store, CachePausePoint::kColdChunkBeforeLoad, {1, 0}, {1, 0});
+    sibling.Wait();
+    LargeChunkCacheTestAccess::CheckInnerLocked(store, {});
+    assert(!sibling.Get().written);
+    const auto inner_grown = LargeChunkCacheTestAccess::Pin(store, {});
+    assert(inner_grown.regular_buckets > initial.regular_buckets);
+    assert(inner_grown.large_buckets == initial.large_buckets);
+    assert(inner_grown.large == initial.large && inner_grown.regular == initial.regular);
+
+    PausedRead another(store, CachePausePoint::kLargeChunkAfterReservation, {8, 0}, {1, 0});
+    another.Wait();
+    LargeChunkCacheTestAccess::CheckOuterLocked(store);
+    assert(!another.Get().written);
+    const auto outer_grown = LargeChunkCacheTestAccess::Pin(store, {});
+    assert(outer_grown.large_buckets > initial.large_buckets);
+    assert(outer_grown.large == initial.large && outer_grown.regular == initial.regular);
+    assert(store.GetBlockBits(0, 0) == "10100101");
 }
 
 void SharedConstructionAndReply() {
@@ -154,20 +222,30 @@ void AllocationRollback() {
     test::ScopedTempDir temporary("large-container-allocation");
     auto resources = std::make_shared<StoreResources>(1U, 16U);
     ChunkStore store(Config(temporary.path(), resources));
-    for (const auto name : {"CHUNKDB_FAILPOINT_LARGE_CHUNK_AFTER_RESERVATION_ONCE",
-                           "CHUNKDB_FAILPOINT_LARGE_CHUNK_BEFORE_RING_ONCE"}) {
+    const auto reject_read = [&](const char* name, const ChunkCoord& key) {
 #ifdef _WIN32
         assert(_putenv_s(name, "1") == 0);
 #else
         assert(setenv(name, "1", 1) == 0);
 #endif
         bool rejected = false;
-        try { (void)store.ReadChunkState(ChunkCoord{}); }
+        try { (void)store.ReadChunkState(key); }
         catch (const std::bad_alloc&) { rejected = true; }
-        assert(rejected && resources->LargeChunkCount() == 0U && store.ApproxLoadedChunkCount() == 0U);
+        assert(rejected);
+    };
+    for (const auto name : {"CHUNKDB_FAILPOINT_LARGE_CHUNK_AFTER_RESERVATION_ONCE",
+                           "CHUNKDB_FAILPOINT_LARGE_CHUNK_BEFORE_RING_ONCE"}) {
+        reject_read(name, {});
+        assert(resources->LargeChunkCount() == 0U && store.ApproxLoadedChunkCount() == 0U);
         assert(store.EvictionLargeChunkRingSizeForTests() == 0U);
     }
     assert(!store.ReadChunkState(ChunkCoord{}).written && resources->LargeChunkCount() == 1U);
+    const auto before = LargeChunkCacheTestAccess::Pin(store, {});
+    reject_read("CHUNKDB_FAILPOINT_LARGE_CHUNK_BEFORE_RING_ONCE", {1, 0});
+    const auto after = LargeChunkCacheTestAccess::Pin(store, {});
+    assert(after.large_buckets > before.large_buckets && after.large == before.large && after.regular == before.regular);
+    assert(resources->LargeChunkCount() == 1U && store.ApproxLoadedChunkCount() == 1U);
+    assert(store.EvictionLargeChunkRingSizeForTests() == 1U && !store.IsChunkLoadedForTests(1, 0));
     bool overflow = false;
     try { StoreResources invalid(std::numeric_limits<std::size_t>::max(), 16U); }
     catch (const std::invalid_argument&) { overflow = true; }
@@ -371,6 +449,7 @@ void DropReleasesOwnership() {
 }
 
 int main() {
+    RegistriesGrowUnderCacheLocks();
     SharedConstructionAndReply();
     RetiredOwnerKeepsCredit();
     AllocationRollback();

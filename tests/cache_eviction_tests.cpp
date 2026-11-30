@@ -95,6 +95,7 @@ void TestEvictionFlushFailureKeepsStoreServing() {
         .durability_mode = chunkdb::DurabilityMode::kRelaxed,
         .checkpoint_update_interval = 10'000,
         .checkpoint_wal_bytes = 10'000'000,
+        .wal_group_commit_updates = 10'000,
         .max_loaded_chunks = 2,
         .allow_multiple_processes = false,
     };
@@ -117,17 +118,13 @@ void TestEvictionFlushFailureKeepsStoreServing() {
             for (int i = 2; i < 8; ++i) {
                 store.SetBlockBits(i * 4, 0, "1010");
             }
-        } catch (const std::exception&) {
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).starts_with("injected WAL open failure: "));
             observed_failure = true;
         }
-#ifdef _WIN32
-        _putenv_s("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE", "");
-#else
-        unsetenv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
-#endif
-        // The failpoint is one-shot; whether or not it surfaced on this exact
-        // write, the store must still accept new writes and reads.
-        (void)observed_failure;
+        const char* left = std::getenv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
+        assert(left == nullptr || left[0] == '\0');
+        assert(observed_failure);
         store.SetBlockBits(100, 0, "1010");
         assert(store.GetBlockBits(100, 0) == "1010");
         store.SetBlockBits(0, 0, "0101");

@@ -1,8 +1,8 @@
 # Server flags
 
 `chunkdb_server --help` (or `-h`) prints the accepted options.
-Flags take the following argument as their value, except `--background-maintenance` and `--read-only`.
-Numeric values are decimal integers, with the bounds shown here.
+`--background-maintenance`, `--read-only` and `--help` take no value. Other flags take the following argument as their value.
+Numeric flags take decimal digits within their documented bounds and the range of the corresponding setting. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
 
 ## Connection and authentication
 
@@ -10,14 +10,14 @@ Numeric values are decimal integers, with the bounds shown here.
 |---|---|---|
 | `--host` | `127.0.0.1` | Bind address. |
 | `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. |
-| `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`; sets address, port and TLS at this point in argument order; port 0 picks a free port as with `--port`; a username is refused. |
-| `--workers` | CPU thread count, or 4 | Concurrent statement execution; idle input, partial frames, TLS, authentication and output wait on I/O pollers, except that a worker with no queued request waits for the next request of the connection it answered. |
+| `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`. Sets address, port and TLS at this point in argument order. The port defaults to 4242 within the URI and 0 picks a free port. Credentials are refused and the path is ignored. Enclose IPv6 literals in brackets, as in `chunk://[::1]:4242/`. |
+| `--workers` | CPU thread count, or 4 | Concurrent execution of ordinary statements. I/O pollers handle handshakes, incomplete requests, and stalled output. A worker can keep the connection it just answered until more input arrives, the idle deadline expires, or the server wakes it to yield or close. |
 | `--client-io-timeout-ms` | `5000` | 1–86400000 ms each for the PROXY header, the TLS handshake, HELLO and AUTH with all their parameter frames (after those two), each later request line (from its first byte), frame header (from the end of the line or the previous frame) and frame body, kept or drained (from the end of its header), not counting a wait for the server's input credit, which receives `BUSY reason=input_budget` and closes after this interval; reply writes close after this interval without output progress, and a slot watch sending any frame above its feed share is closed when no byte of its output is written for this long, where on TLS each completed record of up to 16 KiB counts. |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
 | `--statement-timeout-ms` | `0` | 0–86400000 ms from complete request admission through queue wait and cancellable execution; zero disables it and HELLO may override it. |
-| `--max-pending-clients` | `1024` | Complete statements queued for a worker; additional ready statements wait for queue credit while HELLO and session controls remain available. |
-| `--max-handshakes-per-ip` | `64` | Connections from an IPv4 address or IPv6 /64 before HELLO; exceeding the limit is refused. `0` disables the limit. |
-| `--max-line-bytes` | `65536` | Request line limit including terminator; parameter frames are bounded separately by column/chunk size. Before authentication lines and kept frames take at most 8192 bytes, or this limit when smaller. |
+| `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
+| `--max-handshakes-per-ip` | `64` | Concurrent connections from an IPv4 address or IPv6 /64 that have yet to authenticate. Excess connections receive BUSY and close. `0` disables the limit. |
+| `--max-line-bytes` | `65536` | Request and frame header line limit including the terminator. Before authentication those lines and the `client_name` payload take at most 8192 bytes, or this limit when smaller. Other parameter payloads have their own bounds. |
 | `--max-unparsed-parameter-bytes` | `1048576` | Payload bytes drained after a statement cannot parse or its parameter types cannot resolve; excess closes with PROTOCOL. |
 | `--log-level` | `info` | `info`, `warn`, `error`. |
 | `--auth` | `scram` | `scram` or `none`; `none` grants all rights and is intended for local development. |
@@ -37,6 +37,13 @@ Numeric values are decimal integers, with the bounds shown here.
 The handshake limit bounds connections from one source before authentication finishes.
 Raise --max-handshakes-per-ip when many clients share a network address and connect together.
 
+On Linux and macOS, startup can lower the WAL stream and worker queue limits based on `RLIMIT_NOFILE`.
+The worker queue limit counts statements. Open sockets count against the operating system's descriptor limit.
+[CREATE INDEX](reference/tables/secondary-indexes.md#secondary-indexes) uses a dedicated worker and a separate queue with one waiting slot.
+When the listener runs out of descriptors, it logs a warning and waits 250 ms before trying to accept again.
+The next failure after a successful accept is logged again.
+On Windows, the listening address and port are bound for exclusive use.
+
 CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD supply the first administrator credentials.
 Explicit corresponding flags take precedence.
 A directory with no users needs both credentials unless `--auth none` is selected.
@@ -52,7 +59,7 @@ A `chunks://` listener accepts TLS from `--tls-min-version` up and refuses reneg
 TLS 1.2 connections use ECDHE key exchange with AES-GCM or ChaCha20-Poly1305 only; a client offering no such cipher fails the handshake.
 TLS 1.3 uses the OpenSSL default cipher suites.
 The `--tls-cert` file holds the server certificate followed by any intermediate certificates, which are sent to clients; the `--tls-key` file holds an unencrypted private key.
-To renew the certificate, replace both files, then run [RELOAD TLS](reference/SERVER.md) or, on Linux and macOS, send the server SIGHUP.
+To renew the certificate, replace both files, then run [RELOAD TLS](reference/server/tls.md) or, on Linux and macOS, send the server SIGHUP.
 The server reads both files again and checks that the key matches the certificate.
 Connections that start afterwards use the new certificate; open connections keep their session.
 If the files are unreadable or do not match, the previous certificate stays in use, RELOAD TLS returns the error, and SIGHUP logs it.
@@ -76,13 +83,16 @@ With `off`, the server never reads a header, so a client cannot claim another ad
 The server log goes to standard output at `--log-level`.
 The INFO line `ready to accept connections` is written out as soon as the server accepts connections, also to a pipe or file; its `port` field names the port it listens on.
 
+The writer heartbeat logs its first failed refresh. An independent watchdog queues an ERROR when the last published heartbeat reaches five seconds of age, even if a refresh is still in progress.
+It repeats the stale-heartbeat error every 30 seconds and queues a recovery message when a fresh heartbeat is published. If the log sink blocks, the bounded diagnostics queue keeps older messages and reports drops when output resumes.
+
 `--slow-statement-ms` logs a WARN line for each statement that took at least that long.
 The line names the statement verb, table, user, peer address, duration in milliseconds and, where the server knows it, the number of chunks read or written; it never contains values.
 Slow-statement lines are WARN lines, so `--log-level error` leaves them out.
 
 `--audit-log` appends one JSON object per line to the file, creating it readable and writable by its owner only.
-Each line is written and flushed when its event ends; it is not synced to disk.
-A line that cannot be written does not fail the statement; the server log reports the first failure.
+Completed events enter a queue of up to 256 lines, and an audit writer appends and flushes them without a disk sync. Replies can arrive before their audit lines.
+New events are dropped when the queue is full, and the writer reports the number dropped when output catches up. The server log reports the first file write failure.
 The path must name a regular file or nothing yet.
 These events are recorded:
 
@@ -90,8 +100,10 @@ These events are recorded:
 |---|---|
 | `login` | A login succeeds or fails. |
 | `create_table`, `alter_table`, `drop_table`, `recover_table` | Schema statements and RECOVER TABLE; ALTER TABLE ... RENAME TO names both tables as `a,b`. |
+| `create_index`, `drop_index` | Secondary index definition changes. |
+| `promote_table`, `compact_tombstones` | PROMOTE TABLE and COMPACT TOMBSTONES. |
 | `create_user`, `alter_user`, `drop_user`, `grant`, `revoke` | User and right statements. |
-| `backup` | BACKUP. BACKUP STREAM records `change="stream"`. |
+| `backup` | BACKUP TO or BACKUP STREAM. BACKUP STREAM records `change="stream"`. |
 | `restore_table`, `swap_tables` | RESTORE TABLE, with the new table, and SWAP TABLES, with both tables as `a,b`. |
 | `reload_tls` | RELOAD TLS. |
 | `enable_feature` | ENABLE FEATURE. |
@@ -101,7 +113,8 @@ These events are recorded:
 
 Every line has `time_ms` (UTC milliseconds since the Unix epoch), `connection` (an identifier unique within the server process), `event`, `user`, `peer` and `ok`.
 A failure adds `error_code`; a failed login adds `reason`: `wrong_password`, `unknown_user`, `banned`, `no_user`, `invalid_user_name`, `invalid_login`, `channel_binding` (bound to another connection, or not bound on a server that requires it), `channel_binding_required` (not bound, for a user that requires it), `stale_login` (a right proof, but the user's verifier or channel binding requirement changed between HELLO and AUTH in a way that leaves the login otherwise valid, or the user was dropped after the proof was checked and before the connection was admitted) or `max_connections` (the user's connection limit is reached).
-A failed login whose name could not name a user (see [Users and rights](USERS.md)) is written with an empty `user`.
+A failed login records the valid name from the full HELLO user field or the pending login's name for AUTH. This includes rejected options and terminal framing errors after the login line is read.
+A failed login has an empty `user` when the name is unavailable or the user field is invalid. An invalid user field has reason `invalid_user_name`. A ban retains its `banned` reason. See [Users and rights](USERS.md).
 Lines add `table`, `target_user`, `slot`, `migration` or `target_connection` when the event names them.
 `alter_user` lines add `change`, the form that ran: `verifier`, `add_verifier`, `drop_old_verifier`, `manages_users`, `limit` or `requires_channel_binding`.
 Passwords, verifiers, parameter values and block data are never written.
@@ -132,14 +145,14 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--min-free-disk-bytes` | `0` | Data writes answer `DISK_FULL` while the file system of `--data-dir` has fewer bytes available; `0` turns the check off. |
 | `--disk-check-ms` | `1000` | 1–86400000 ms between samples of free space and of the files of tables with `max_disk_bytes`. |
 
-To size `--max-loaded-chunks`, divide the server's resident memory growth after a warm-up with your own data by `chunkdb_loaded_chunks` from SHOW METRICS.
-The recorded figure, for the default chunk size with one 16-bit column, is in [Resident memory per chunk](releases/PERFORMANCE_HISTORY.md#resident-memory-per-chunk); larger chunks, more or wider columns and variable values use more.
+To size `--max-loaded-chunks`, divide the server's resident memory growth after a warm-up with your own data and durability mode by `chunkdb_loaded_chunks` from SHOW METRICS.
+With one 16-bit column at the default chunk size, the first sparse-write warm-up on the recorded Linux/ext4 run added 1,380 B of process RSS per chunk in `relaxed` and 2,390 B in `fsync-wal`. This includes the WAL streams still open at the sample and memory freed by the application but retained by the allocator. Larger chunks, more or wider columns and variable values use more. See the [recorded benchmark](releases/PERFORMANCE_HISTORY.md#recorded-for-the-20-engine-2026-11-08-linuxext4).
 The cache setting also bounds large-chunk containers shared by the tables, including containers being loaded or still held after retirement.
 `chunkdb_large_chunk_containers` reports the count, `chunkdb_large_chunk_container_limit` reports its exact limit, and `chunkdb_large_chunk_refusals_total` counts new containers refused at capacity.
 A new cache miss that cannot fit returns `BUSY reason=large_chunk_cache_full` before applying a mutation; existing container hits remain usable.
 Raise `--max-loaded-chunks` to raise the associated container limit.
 
-`--cache-max-bytes` uses the same per-chunk memory estimate as [SHOW TABLE STATS](reference/CHUNKS.md#table-stats), including the chunk object and its retained value, presence, variable value and offset, chunk-column, WAL batch and write scratch storage.
+`--cache-max-bytes` uses the same per-chunk memory estimate as [SHOW TABLE STATS](reference/chunks/table-stats.md#table-stats), including the chunk object and its retained value, presence, variable value and offset, chunk-column, WAL batch and write scratch storage.
 A chunk is measured when it loads and at each of its checkpoints, so writes that grow variable values between checkpoints are counted late.
 A cache miss above the byte limit starts eviction of the coldest chunks across all tables, aiming to reduce measured use to roughly fifteen sixteenths of the limit.
 Checkpoint growth queues a bounded eviction pass on the maintenance pool even when background checkpoints are off, and overshoot has no fixed byte or time bound if eviction falls behind or a pass cannot free enough eligible chunks.
@@ -147,17 +160,39 @@ Chunks in use and chunks with an unrepaired WAL are skipped during eviction.
 
 ## Disk space
 
-`--min-free-disk-bytes` keeps the disk from filling: while the file system of `--data-dir` has fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower answer `DISK_FULL reason=min_free_disk` and change nothing.
+`--min-free-disk-bytes` is a sampled write admission threshold for the file system of `--data-dir`. When the latest sample finds fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, CREATE INDEX, PROMOTE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower can answer `DISK_FULL reason=min_free_disk` before mutation.
 Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transaction before its COMMIT still run.
-The table option `max_disk_bytes` does the same for one table: once its files take at least that many bytes, its SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes and APPLY that advances the table answer `DISK_FULL reason=max_disk_bytes`; see [Tables](reference/TABLES.md#options).
-Writes check the result of the last sample, taken at startup and every `--disk-check-ms` by one background thread, so writes between two samples can pass the floor or the limit.
+The table option `max_disk_bytes` is a sampled threshold for one table. When its latest sample finds at least that many bytes in the table's files, SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes, CREATE INDEX, PROMOTE TABLE and APPLY that advances the table can answer `DISK_FULL reason=max_disk_bytes`. See [Table options](reference/tables/options.md#options).
+The server samples at startup and every `--disk-check-ms` on a background thread. Writes between samples can cross either threshold or exhaust the file system's free space.
 A sample lists the files of each table with `max_disk_bytes`, so it reads more with more files; raise `--disk-check-ms` for tables with many chunks.
 Refusals end when a successful sample shows sufficient free space or table use below its limit.
 ALTER TABLE ... SET max_disk_bytes requests a sample immediately.
 If free space cannot be queried, the last result stands and the server log reports it.
 An incomplete table scan keeps that table's last result.
-[Expiry sweeps](reference/TABLES.md#expiry) can still delete expired blocks while the configured disk limits refuse client writes.
-See [Durability](DURABILITY_CONTRACT.md#disk-full) for writes that meet a full disk.
+[Expiry sweeps](reference/tables/expiry.md#expiry) can still delete expired blocks while the configured disk limits refuse client writes.
+See [Durability](durability/disk-full.md#disk-full) for writes that meet a full disk.
+
+## WAL archive
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--archive-dir` | unset | Copies every table's sealed WAL segments, manifests, users file and migrations ledger to this directory, which must not contain or lie in `--data-dir`. |
+| `--archive-command` | unset | Instead of `--archive-dir`, runs this command through the system shell for each file: `%p` is its local path, `%f` its name in the archive, `%%` a `%`; exit status 0 means archived. |
+| `--archive-interval-ms` | `60000` | 100 to 86400000; how often the server attempts a seal and ships its files. |
+| `--archive-retention-ms` | `0` | 0–9223372036854775807 ms. With `--archive-dir`, the newest seal in the current chain older than this age is the pruning boundary. Earlier seals are eligible for pruning, and a segment stays while any retained seal lists it. Zero disables pruning. A positive value is refused with `--archive-command`. |
+
+The two archive flags exclude each other, and `--read-only` refuses them.
+A pass also runs when the server starts and at clean shutdown; see [WAL archive](durability/wal-archive.md#wal-archive) for what a seal record guarantees.
+Busy and fenced tables appear in the seal record with their last published positions when available; other tables continue to receive new seal points.
+`--archive-command` must succeed again for a file it already archived with the same bytes.
+Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
+If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
+A table needs the `feed_slots` feature, which tables created by this version have; for an older table, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
+Starting a writer without the archive flags ends the archive's chain of seal records; the next start with them begins a new chain.
+Format-3 writers cannot resume a session upgraded for covered seals. This applies to both archive options, even when time certification is off.
+Starting with either archive flag enables the persistent directory feature `wal_archive`. To certify commit times, run `ENABLE FEATURE 'wal_archive_time'` and restart with the same archive configuration. A binary that lacks a recorded feature refuses that directory even after archiving stops.
+To change the archive destination or command, first start the writer without archiving to end the existing chain.
+An archive command gets up to 30 seconds per invocation, and a clean shutdown gives all commands in the final pass up to 30 seconds in total.
 
 ## Read-only
 
@@ -165,7 +200,7 @@ See [Durability](DURABILITY_CONTRACT.md#disk-full) for writes that meet a full d
 It takes no writer lock, so it can run next to the server that writes the directory.
 It runs no recovery, checkpoints or maintenance, and reserves no revisions.
 It leaves the users file and its permissions as they are, and logs a warning when the file is not owner-only.
-GET BLOCK, GET CHUNK, GET AREA, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING and RELOAD TLS work.
+GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work. Table-wide GET BLOCKS WHERE requires ALLOW SCAN because a read-only server does not serve secondary index lookups.
 COMMIT, ROLLBACK, UNWATCH and ACK answer as they do when nothing is open, because no transaction or watch can start.
 Every other statement answers `INVALID_ARGUMENT reason=invalid_argument <statement> is not available: the server opened its data directory read-only`, including WATCH, BEGIN, FLUSH WAL and BACKUP.
 
@@ -181,7 +216,7 @@ Until then, a table the writer dropped returns an error, and in a table it alter
 
 A directory whose last writer stopped without closing it needs recovery, which only a writer runs.
 `--read-only` refuses such a directory with a message saying so; start the server once without `--read-only` to recover it.
-It also refuses a directory with a pending Windows swap until a writer finishes it.
+It also refuses a directory with a pending guarded swap or promotion until a writer finishes it.
 The same refusal appears while a writer is recovering a table or finishing a migration; try again once it has.
 With `--auth scram` the directory must already have users, because `--read-only` does not create the first administrator.
 
@@ -189,13 +224,13 @@ With `--auth scram` the directory must already have users, because `--read-only`
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--txn-max-duration-ms` | `5000` | Transaction lifetime from BEGIN, also for BEGIN READ ONLY; expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
-| `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, area page or AGGREGATE, including empty cells. |
-| `--max-area-response-bytes` | `67108864` | Complete encoded GET AREA or AGGREGATE reply, including page headers and cursor. |
+| `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Transaction lifetime from BEGIN, also for BEGIN READ ONLY. Expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
+| `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, rectangular GET BLOCKS or AGGREGATE, including empty cells and cells visited by a page. |
+| `--max-area-response-bytes` | `67108864` | Byte limit for GET AREA, every GET BLOCKS form, AGGREGATE and RETURNING rows, including framing. GET BLOCK and SCAN CHUNKS have separate fixed limits. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
-| `--txn-max-read-chunks` | `8192` | Distinct chunks read by one transaction; a BEGIN READ ONLY transaction keeps no read set and has no such limit. |
-| `--txn-max-bytes` | `16777216` | Private written-chunk bytes for one transaction. |
-| `--txn-total-bytes` | `268435456` | Private written-chunk bytes for all open transactions; a write that finds it full first ends the transactions past `--txn-max-duration-ms`. |
+| `--txn-max-read-chunks` | `8192` | Distinct table and chunk-coordinate pairs read by one transaction. BEGIN READ ONLY keeps no read set and has no such limit. |
+| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state, block observations and edits, and block commit staging for one transaction. |
+| `--txn-total-bytes` | `268435456` | The same memory across transactions. Snapshot capture and statements that need private state can reclaim budget from idle transactions past `--txn-max-duration-ms`. |
 | `--txn-history-bytes` | `67108864` | Earlier chunk states retained per table for open snapshots, also of BEGIN READ ONLY; overflow cancels oldest transactions. `chunkdb_txn_history_bytes` reports the retained bytes. |
 | `--txn-history-total-bytes` | `0` | Earlier chunk states retained across all tables; `0` sets no limit beyond `--txn-history-bytes`. |
 | `--feed-buffer-bytes` | `67108864` | Default live feed budget for tables without an explicit `feed_buffer_bytes` option, shared among watches. |
@@ -205,7 +240,7 @@ With `--auth scram` the directory must already have users, because `--read-only`
 | `--feed-linger-ms` | `30000` | Keep live history after the last watch closes, 0–2147483647 ms; 0 releases it immediately. Writes keep copying into the feed during this interval; slots retain history independently. |
 | `--max-watches` | `64` | Concurrent server watches; excess receives BUSY. |
 | `--slot-max-bytes` | `1073741824` | Default retained history per slot for tables without an explicit `slot_max_bytes` option; exceeding it marks that slot lost. |
-| `--slot-sync-ms` | `100` | Durable frontier pass interval in ms, 1–2147483647; see [Feed statements](reference/FEED.md#notes). |
+| `--slot-sync-ms` | `100` | Durable frontier pass interval in ms, 1–2147483647; see [Feed statements](reference/feed/watch-and-slot-statements.md#notes). |
 
 Watches release workers and have no idle timeout.
 The four area and chunk-count limits must be positive and are reported by HELLO.
@@ -231,11 +266,11 @@ An explicitly supplied option flag must also match every existing table's stored
 Omit flags to use different stored options, or change a table with `ALTER TABLE ... SET`.
 The var_max_chunk_bytes option has no flag; its default is 1048576 bytes.
 Set it through CQL, from 13 through 67108864 bytes.
-See the [Durability](DURABILITY_CONTRACT.md).
+See [Operations](OPERATIONS.md) for setup and recovery and the [durability contract](durability/write-acknowledgements.md) for acknowledgement guarantees.
 
 ## Table geometry
 
-Create tables with `CREATE TABLE`; see [Tables](reference/TABLES.md).
+Create tables with `CREATE TABLE`; see [Tables](reference/tables/table-statements.md).
 The default chunk is 16 × 16 blocks and the default large chunk is 8 × 8 chunks.
 Geometry belongs to the table definition and remains fixed for the table's lifetime.
 Column types are defined with `CREATE TABLE` and can be changed with `ALTER TABLE`.

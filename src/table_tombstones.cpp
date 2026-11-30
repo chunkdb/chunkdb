@@ -6,9 +6,14 @@
 #include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 
 namespace chunkdb {
 namespace {
+
+constexpr const char* kFenceTombstoneReopen = "tombstone compaction could not reopen it";
+constexpr const char* kFenceTombstoneCompaction = "tombstone compaction failed during publication";
+
 template <typename Fn>
 class ScopeExit {
   public:
@@ -27,10 +32,10 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
     RequireWritable("COMPACT TOMBSTONES");
     auto metadata = LockFeatureMetadataShared();
     const auto table = Require(name);
-    std::lock_guard ddl(table->ddl_mutex_);
+    std::unique_lock ddl(table->ddl_mutex_);
     table->RequireLocalDdl("COMPACT TOMBSTONES");
     const auto options = table->Info().options;
-    auto fence = PrepareFence(table, table->name_, "tombstone compaction could not reopen it");
+    auto fence = PrepareFence(table, table->name_, kFenceTombstoneReopen);
     auto store = table->BeginExclusive();
     if (!store) throw TableNotFoundError("table was dropped");
     ScopeExit retire([&] { FenceTable(*table, options, std::move(fence)); store.reset(); });
@@ -55,6 +60,7 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
         const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
         store->HandOverUnsyncedOnClose(unsynced);
         publication_started = true;
+        fence.mapped().reason = kFenceTombstoneCompaction;
         // A current WAL may omit the REQUIRED metadata initialized by an old
         // retained base. Publish complete durable current states before that
         // base can disappear, while each checkpoint owns its normal locks.
@@ -97,7 +103,7 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
                     if (retained && retained->revision == chunk->version &&
                         !ChunkPopulated(store->geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) continue;
                 }
-                if (!store->CheckpointChunk(coord, chunk))
+                if (!store->CheckpointChunk(coord, chunk, nullptr, nullptr, ChunkStore::CheckpointFailureLog::kCaller))
                     throw std::runtime_error("tombstone compaction could not checkpoint current state");
             }
             if (!page.more) break;
@@ -115,16 +121,30 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
             snapshot.Finish();
         }
         store.reset();
+        if (unsynced->durability_failed_on_close)
+            throw std::runtime_error("table durability failed while closing after tombstone compaction");
         store = OpenStore(table->name_, table->dir_, table->geometry().config(), 0U, options);
         store->AdoptUnsynced(*unsynced);
         const auto floor = store->RetainedDeletionFloor();
         table->EndExclusive(store, options);
         retire.Dismiss();
         return floor;
-    } catch (const std::exception&) {
-        // Resume the old owner explicitly while its artifacts are unchanged.
-        // If resume itself fails, the prepared fence still closes admission.
-        if (!publication_started && store) {
+    } catch (const std::exception& error) {
+        if (publication_started) {
+            retire.Dismiss();
+            FenceTable(*table, options, std::move(fence));
+            store.reset();
+            ddl.unlock();
+            metadata.unlock();
+            try {
+                LogMessage(LogLevel::kError, LogComponent::kStore,
+                    "tombstone compaction failed; the table is fenced until RECOVER TABLE or a restart",
+                    {{"table", table->name_}, {"error", error.what()}});
+            } catch (const std::exception&) {
+                // Preserve the compaction failure if logging also fails.
+            }
+        } else if (store) {
+            // If resuming the old owner fails, the prepared fence closes admission.
             table->EndExclusive(store, options);
             retire.Dismiss();
         }

@@ -62,11 +62,14 @@ std::map<std::string, Bytes> Tree(const std::filesystem::path& root) {
         // temporary files on its own schedule. It is not activation state,
         // so it is skipped before anything reads it.
         if (relative == ".chunkdb.lock/writer.meta" || relative.starts_with(".chunkdb.lock/writer.meta.tmp.")) continue;
-        // The empty writer lock is held without sharing on Windows. Preserve
-        // its inventory entry without reopening the live OS lock handle.
-        if (relative == ".chunkdb.lock/writer.lock")
+        // Preserve empty lock files in the inventory. On Windows the
+        // root writer lock denies sharing and snapshot leases lock a byte.
+        const auto name = entry.path().filename();
+        const bool lock_file = entry.path().parent_path().filename() == ".chunkdb.lock" &&
+            (name == "writer.lock" || name == "snapshot.owner" || name == "snapshot.writer");
+        if (lock_file)
             assert(entry.is_regular_file() && entry.file_size() == 0U);
-        tree.emplace(relative, entry.is_regular_file() && relative != ".chunkdb.lock/writer.lock"
+        tree.emplace(relative, !lock_file && entry.is_regular_file()
             ? LoadFile(entry.path()) : Bytes{});
     }
     return tree;
@@ -108,12 +111,12 @@ void RuntimeActivation() {
         const auto status = catalog.FeatureStatus();
         assert(!status.activation_pending && status.tables.size() == 2U);
         assert((status.directory.incompat & kFeatureSlotFilters) != 0U);
-        for (const auto& [name, features, fence, frozen] : status.tables) {
-            assert(features && !fence && !frozen);
-            const auto& flags = *features;
+        for (const auto& entry : status.tables) {
+            assert(entry.features && !entry.fence && !entry.frontier_frozen);
+            const auto& flags = *entry.features;
             assert((flags.incompat & kFeatureSlotFilters) != 0U);
             assert((flags.compat & (1U << 29U)) != 0U);
-            auto table = catalog.Find(name);
+            auto table = catalog.Find(entry.name);
             FeedSlotFilters filters; filters.no_before = true;
             assert(table->CreateFeedSlot("filtered", false, filters).filters == filters);
         }
@@ -142,7 +145,7 @@ void RuntimeActivation() {
     test::ScopedTempDir fresh("chunkdb-feature-baseline"); config.data_dir = fresh.path();
     {
         TableCatalog catalog(config);
-        assert(DescribeFeatures(ReadDataDirManifest(fresh.path())->features) == DescribeFeatures(kKnownFeatures));
+        assert(DescribeFeatures(ReadDataDirManifest(fresh.path())->features) == DescribeFeatures(kDefaultFeatures));
         auto table = catalog.Create("world", {1U, 1U, 2U, 2U, 8U}, config.default_options);
         assert(DescribeFeatures(table->Acquire()->store().features()) == DescribeFeatures(kTableBaselineFeatures));
     }
@@ -242,6 +245,42 @@ void RuntimePublishedFailure() {
     TableCatalog catalog(config);
     assert(!ReadFeatureActivationJournal(dir.path()));
     assert((catalog.FeatureStatus().directory.incompat & kFeatureSlotFilters) != 0U);
+}
+
+void WriteTagsActivation() {
+    test::ScopedTempDir dir("chunkdb-write-tags-activation");
+    (void)Seed(dir.path());
+    CatalogConfig config; config.data_dir = dir.path();
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    constexpr std::string_view hello = "HELLO 3 WITH default_tag=x'00'\r\n";
+    SessionState deferred, plain;
+    const auto legacy = engine.Execute(deferred, hello);
+    assert(legacy.find("$11\r\nnot_applied\r\n%1\r\n$11\r\ndefault_tag\r\n%1\r\n"
+        "$6\r\nreason\r\n$16\r\nfeature_disabled\r\n") != std::string::npos);
+    assert(!deferred.hello_options.default_tag);
+    assert(engine.Execute(plain, "HELLO 3\r\n").starts_with("%"));
+    const auto write = "SET BLOCK 0 0 IN alpha bits=b'00000001'\r\n";
+    const std::vector<std::optional<std::string>> parameters{std::string("explicit")};
+    const auto refused = engine.Execute(deferred, "SET BLOCK 0 0 IN alpha bits=b'00000001' TAG $1\r\n", parameters);
+    assert(refused.starts_with("-ERR INVALID_ARGUMENT") &&
+        refused.find("reason=feature_disabled") != std::string::npos &&
+        refused.find("feature=write_tags") != std::string::npos);
+    assert(engine.Execute(plain, "GET BLOCK 0 0 FROM alpha\r\n") == "_\r\n");
+    assert(engine.Execute(deferred, write).starts_with(":"));
+    const auto table = catalog->Find("alpha");
+    auto feed = table->SubscribeFeed();
+    assert(engine.Execute(plain, "ENABLE FEATURE 'write_tags'\r\n") == "+OK\r\n");
+    assert(engine.Execute(deferred, "SET BLOCK 0 0 IN alpha bits=b'00000010'\r\n").starts_with(":"));
+    const auto untagged = feed->Next(std::chrono::seconds(10));
+    assert(untagged && untagged->kind == FeedEntry::Kind::kChange && !untagged->tag);
+    SessionState tagged;
+    const auto applied = engine.Execute(tagged, hello);
+    assert(applied.find("$11\r\ndefault_tag\r\n$1\r\n" + std::string(1U, '\0') + "\r\n"
+        "$11\r\nnot_applied\r\n%0\r\n") != std::string::npos);
+    assert(engine.Execute(tagged, write).starts_with(":"));
+    const auto change = feed->Next(std::chrono::seconds(10));
+    assert(change && change->kind == FeedEntry::Kind::kChange && change->tag && *change->tag == std::string(1U, '\0'));
 }
 
 void MetadataAdmission() {
@@ -537,5 +576,5 @@ int main(int argc, char** argv) {
         return 3;
     }
     assert(argc == 1);
-    RuntimeActivation(); CommitGroupOwnership(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
+    RuntimeActivation(); CommitGroupOwnership(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); WriteTagsActivation(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
 }

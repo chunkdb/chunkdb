@@ -2,15 +2,21 @@
 // such as the default action of SIGPIPE when a peer resets a connection.
 // Usage: chunkdb_server_process_test <chunkdb_server>
 
+#include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,15 +29,20 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
+#include "chunk_form.hpp"
 #include "listener_port_test_utils.hpp"
 #include "test_utils.hpp"
 
 #ifndef _WIN32
+#include "chunkdb/protocol.hpp"
+#include "server_slots_test_utils.hpp"
+
 namespace {
 
 [[noreturn]] void ExecServer(const std::string& binary, std::vector<std::string> arguments) {
@@ -58,8 +69,8 @@ std::string ReadFile(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
-std::string StartupFailure(const std::string& binary, const std::filesystem::path& log,
-                           std::vector<std::string> arguments, int expected_exit = 1) {
+std::string RunToExit(const std::string& binary, const std::filesystem::path& log,
+                      std::vector<std::string> arguments, int expected_exit = 1) {
     const pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
@@ -71,8 +82,13 @@ std::string StartupFailure(const std::string& binary, const std::filesystem::pat
     }
     int status = 0;
     assert(waitpid(pid, &status, 0) == pid);
+    auto output = ReadFile(log);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != expected_exit) {
+        std::fprintf(stderr, "%s: expected exit %d, got wait status %d\n%s",
+            binary.c_str(), expected_exit, status, output.c_str());
+    }
     assert(WIFEXITED(status) && WEXITSTATUS(status) == expected_exit);
-    return ReadFile(log);
+    return output;
 }
 
 int Connect(int port) {
@@ -94,6 +110,7 @@ void SendAll(int fd, const std::string& data) {
     std::size_t sent = 0;
     while (sent < data.size()) {
         const ssize_t n = send(fd, data.data() + sent, data.size() - sent, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             return;  // the server may already have closed: what the caller tests
         }
@@ -101,9 +118,11 @@ void SendAll(int fd, const std::string& data) {
     }
 }
 
+constexpr std::string_view kHelloMapHeader = "%15\r\n";
+
 // Consume one complete HELLO map, including future nested values.
 std::size_t HelloReplySize(const std::string& all) {
-    assert(all.rfind("%14\r\n", 0) == 0);
+    assert(all.starts_with(kHelloMapHeader));
     std::size_t cursor = 0;
     const auto consume = [&](auto&& self) -> void {
         const auto line_end = all.find("\r\n", cursor);
@@ -118,7 +137,7 @@ std::size_t HelloReplySize(const std::string& all) {
         } else if (prefix == '*' || prefix == '%') {
             const auto count = std::stoull(all.substr(start + 1U, line_end - start - 1U)) * (prefix == '%' ? 2U : 1U);
             for (std::size_t i = 0; i < count; ++i) self(self);
-        } else assert(prefix == ':' || prefix == '(' || prefix == '_');
+        } else assert(prefix == ':' || prefix == '(' || prefix == '_' || prefix == '#');
     };
     consume(consume);
     return cursor;
@@ -127,21 +146,32 @@ std::size_t HelloReplySize(const std::string& all) {
 // The reply to one statement on a fresh connection: the client sends HELLO 3
 // and the statement, then closes its side, and the server closes after
 // answering.
-std::string Command(int port, const std::string& line, std::string* hello = nullptr) {
+std::string Command(int port, const std::string& line, std::string* hello = nullptr,
+                    const std::source_location& caller = std::source_location::current()) {
     const int fd = Connect(port);
     assert(fd >= 0);
     SendAll(fd, "HELLO 3\r\n" + line + "\r\n");
     assert(shutdown(fd, SHUT_WR) == 0);
     std::string all;
     char buffer[4096];
+    int receive_error = 0;
     for (;;) {
         const ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
-        if (n <= 0) {
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            receive_error = errno;
             break;
         }
         all.append(buffer, static_cast<std::size_t>(n));
     }
     close(fd);
+    if (!all.starts_with(kHelloMapHeader)) {
+        const auto header_bytes = std::min({all.size(), all.find("\r\n"), std::size_t{160U}});
+        std::fprintf(stderr, "%s:%u: %s on port %d: received %zu bytes before %s; first line: %.*s\n",
+            caller.file_name(), static_cast<unsigned>(caller.line()), line.c_str(), port, all.size(),
+            receive_error == 0 ? "EOF" : std::strerror(receive_error), static_cast<int>(header_bytes), all.data());
+    }
     const auto hello_size = HelloReplySize(all);
     if (hello != nullptr) *hello = all.substr(0U, hello_size);
     return all.substr(hello_size);
@@ -153,12 +183,16 @@ class ServerProcess {
     // ready line; its output goes to `log`, or to a new file beside `data_dir`.
     ServerProcess(const std::string& binary, const std::filesystem::path& data_dir,
                   const std::vector<std::string>& options = {"--auth", "none"},
-                  std::filesystem::path log = {})
+                  std::filesystem::path log = {}, rlim_t descriptor_limit = 0, const char* failpoint = nullptr)
         : log_(std::move(log)) {
         static int starts = 0;
         if (log_.empty())
             log_ = data_dir.parent_path() / (data_dir.filename().string() + "-server-" + std::to_string(++starts) + ".log");
-        const bool started = Start(binary, data_dir, options);
+        const bool started = Start(binary, data_dir, options, descriptor_limit, failpoint);
+        if (!started) {
+            std::fprintf(stderr, "server for %s exited before ready (wait status %d)\n%s",
+                data_dir.c_str(), exit_status_, ReadFile(log_).c_str());
+        }
         assert(started && "server did not start");
     }
 
@@ -172,7 +206,7 @@ class ServerProcess {
         }
     }
 
-    [[nodiscard]] int port() const noexcept { return port_; }
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
 
     [[nodiscard]] bool Alive() {
         int status = 0;
@@ -185,14 +219,11 @@ class ServerProcess {
         return pid_ > 0;
     }
 
-    // SIGTERM and the exit status.
-    int Terminate() {
-        assert(pid_ > 0);
-        kill(pid_, SIGTERM);
-        int status = 0;
-        assert(waitpid(pid_, &status, 0) == pid_);
-        pid_ = -1;
-        return status;
+    int Terminate() { return Stop(SIGTERM); }
+
+    void Kill() {
+        const int status = Stop(SIGKILL);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     }
 
     [[nodiscard]] int exit_status() const noexcept { return exit_status_; }
@@ -203,8 +234,16 @@ class ServerProcess {
     }
 
   private:
+    int Stop(int signal_number) {
+        Signal(signal_number);
+        int status = 0;
+        assert(waitpid(pid_, &status, 0) == pid_);
+        pid_ = -1;
+        return status;
+    }
+
     bool Start(const std::string& binary, const std::filesystem::path& data_dir,
-               const std::vector<std::string>& options) {
+               const std::vector<std::string>& options, rlim_t descriptor_limit, const char* failpoint) {
         // Emptied before the fork: a server that reuses `log_` must not show an
         // earlier server's ready line to the wait below.
         const int out = open(log_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -212,6 +251,14 @@ class ServerProcess {
         pid_ = fork();
         assert(pid_ >= 0);
         if (pid_ == 0) {
+            if (failpoint != nullptr) assert(setenv(failpoint, "1", 1) == 0);
+            if (descriptor_limit != 0) {
+                rlimit limit{};
+                assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+                limit.rlim_cur = descriptor_limit;
+                assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+                assert(setenv("CHUNKDB_TEST_TRACE_ACCEPT_EXHAUSTION", "1", 1) == 0);
+            }
             // A test runner may ignore SIGPIPE; the server must not rely on it.
             signal(SIGPIPE, SIG_DFL);
             const std::string dir = data_dir.string();
@@ -239,7 +286,7 @@ class ServerProcess {
     }
 
     std::filesystem::path log_;
-    int port_ = 0;
+    std::uint16_t port_ = 0;
     pid_t pid_ = -1;
     int exit_status_ = 0;
 };
@@ -307,7 +354,7 @@ void TestStartupDiagnostics(const std::string& binary) {
     auto failure = [&](const std::filesystem::path& data, std::vector<std::string> extra = {}) {
         std::vector<std::string> args = {"--auth", "none", "--data-dir", data.string(), "--log-level", "error"};
         args.insert(args.end(), extra.begin(), extra.end());
-        return StartupFailure(binary, log, std::move(args));
+        return RunToExit(binary, log, std::move(args));
     };
     const auto blocked = dir.path() / "not-a-directory";
     WriteFile(blocked, "file");
@@ -371,7 +418,7 @@ void TestListenWarnings(const std::string& binary) {
         std::vector<std::string> arguments{"--host", host, "--auth", "none", "--log-level", "warn",
             "--data-dir", (blocked / "data").string()};
         if (tls) arguments.insert(arguments.end(), {"--listen-uri", "chunks://" + host + ":6499"});
-        return StartupFailure(binary, dir.path() / "warnings.log", std::move(arguments));
+        return RunToExit(binary, dir.path() / "warnings.log", std::move(arguments));
     };
     const auto plain = warning("0.0.0.0", false);
     assert(plain.find("authentication disabled on non-loopback bind address") != std::string::npos);
@@ -387,7 +434,7 @@ void TestListenWarnings(const std::string& binary) {
 void TestRemovedServerFlags(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-removed-flags");
     const auto log = dir.path() / "server.log";
-    const auto help = StartupFailure(binary, log, {"--help"}, 0);
+    const auto help = RunToExit(binary, log, {"--help"}, 0);
     for (const std::string flag : {"--block-bits", "--chunk-width", "--chunk-height",
                                   "--large-chunk-width", "--large-chunk-height", "--allow-multi-process"}) {
         assert(help.find(flag) == std::string::npos);
@@ -396,7 +443,7 @@ void TestRemovedServerFlags(const std::string& binary) {
         if (flag != "--allow-multi-process") arguments.push_back("1");
         // Removed options are rejected even when --help would skip startup.
         arguments.push_back("--help");
-        const auto error = StartupFailure(binary, log, arguments);
+        const auto error = RunToExit(binary, log, arguments);
         assert(error.find("unknown argument: " + flag) != std::string::npos);
         assert(!std::filesystem::exists(data));
     }
@@ -415,17 +462,17 @@ void TestFeedLingerFlag(const std::string& binary) {
 void TestQueryLimitFlags(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-query-limits");
     const auto log = dir.path() / "server.log";
-    const auto help = StartupFailure(binary, log, {"--help"}, 0);
+    const auto help = RunToExit(binary, log, {"--help"}, 0);
     for (const std::string flag : {"--max-area-chunks", "--max-area-response-bytes",
                                  "--txn-max-written-chunks", "--txn-max-read-chunks"}) {
         assert(help.find(flag) != std::string::npos);
         const auto data = dir.path() / flag.substr(2U);
         for (const char* value : {"0", "-1", "+1", "1x", "18446744073709551616", ""}) {
-            const auto error = StartupFailure(binary, log, {"--data-dir", data.string(), "--auth", "none", flag, value});
+            const auto error = RunToExit(binary, log, {"--data-dir", data.string(), "--auth", "none", flag, value});
             assert(error.find("invalid " + flag) != std::string::npos);
             assert(!std::filesystem::exists(data));
         }
-        const auto missing = StartupFailure(binary, log, {"--data-dir", data.string(), "--auth", "none", flag});
+        const auto missing = RunToExit(binary, log, {"--data-dir", data.string(), "--auth", "none", flag});
         assert(missing.find("missing value for " + flag) != std::string::npos);
         assert(!std::filesystem::exists(data));
     }
@@ -450,10 +497,10 @@ void TestQueryLimitFlags(const std::string& binary) {
 void TestStatementTimeoutFlag(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-statement-timeout");
     const auto log = dir.path() / "server.log";
-    assert(StartupFailure(binary, log, {"--help"}, 0).find("--statement-timeout-ms") != std::string::npos);
+    assert(RunToExit(binary, log, {"--help"}, 0).find("--statement-timeout-ms") != std::string::npos);
     const auto data = dir.path() / "refused";
     for (const char* value : {"-1", "+1", "1s", "", "86400001", "18446744073709551616"}) {
-        const auto error = StartupFailure(binary, log, {"--data-dir", data.string(), "--auth", "none",
+        const auto error = RunToExit(binary, log, {"--data-dir", data.string(), "--auth", "none",
                                                         "--statement-timeout-ms", value});
         assert(error.find("invalid --statement-timeout-ms") != std::string::npos);
         assert(!std::filesystem::exists(data));
@@ -468,12 +515,15 @@ void TestStatementTimeoutFlag(const std::string& binary) {
 
 // SIGHUP reopens the audit log at its path, so a renamed file stops
 // growing (log rotation), and leaves the server running.
+void WaitForText(const std::filesystem::path& path, const std::string& text);
+
 void TestAuditLogReopensOnHangup(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-audit");
     const auto audit = dir.path() / "audit.log";
     const auto rotated = dir.path() / "audit.log.1";
     ServerProcess server(binary, dir.path() / "data", {"--auth", "none", "--audit-log", audit.string()});
     assert(Command(server.port(), "CREATE TABLE before_hangup (kind u8)") == "+OK\r\n");
+    WaitForText(audit, "before_hangup");
     std::filesystem::rename(audit, rotated);
     server.Signal(SIGHUP);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -483,6 +533,7 @@ void TestAuditLogReopensOnHangup(const std::string& binary) {
     }
     assert(server.Alive());
     assert(Command(server.port(), "CREATE TABLE after_hangup (kind u8)") == "+OK\r\n");
+    WaitForText(audit, "after_hangup");
     const auto old_lines = ReadFile(rotated);
     const auto new_lines = ReadFile(audit);
     assert(old_lines.find("before_hangup") != std::string::npos && old_lines.find("after_hangup") == std::string::npos);
@@ -596,16 +647,16 @@ void TestLogAndLimitFlagsAreValidated(const std::string& binary) {
              {"--auth-ban-failures", "1000001"}, {"--auth-ban-ms", "0"}, {"--auth-ban-ms", "86400001"},
              {"--proxy-protocol", "v1"}, {"--proxy-protocol", "on"}, {"--audit-log", ""},
              {"--max-handshakes-per-ip", "-1"}, {"--max-handshakes-per-ip", "no"}, {"--max-handshakes-per-ip", "1x"}}) {
-        const auto error = StartupFailure(binary, log, {"--data-dir", data.string(), "--auth", "none", flag, value});
+        const auto error = RunToExit(binary, log, {"--data-dir", data.string(), "--auth", "none", flag, value});
         assert(error.find(flag) != std::string::npos);
         if (flag == "--max-handshakes-per-ip") {
             assert(error.find("(expected 0 or more)") != std::string::npos);
         }
     }
-    const auto unopenable = StartupFailure(binary, log, {"--data-dir", data.string(), "--auth", "none",
+    const auto unopenable = RunToExit(binary, log, {"--data-dir", data.string(), "--auth", "none",
                                                          "--audit-log", (dir.path() / "missing" / "audit.log").string()});
     assert(unopenable.find("audit log") != std::string::npos);
-    const auto help = StartupFailure(binary, log, {"--help"}, 0);
+    const auto help = RunToExit(binary, log, {"--help"}, 0);
     for (const char* flag : {"--audit-log", "--slow-statement-ms", "--auth-max-failures-per-connection",
                              "--auth-ban-failures", "--auth-ban-ms", "--proxy-protocol", "--max-handshakes-per-ip"}) {
         assert(help.find(flag) != std::string::npos);
@@ -617,16 +668,116 @@ void TestLogAndLimitFlagsAreValidated(const std::string& binary) {
     assert(Command(server.port(), "PING") == "+PONG\r\n");
 }
 
+void TestUnsignedNumericFlags(const std::string& binary) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-process-numeric-flags");
+    const auto log = dir.path() / "server.log";
+    for (const auto& [flag, value] : std::vector<std::pair<std::string, std::string>>{
+             {"--port", "+1"}, {"--port", " 1"}, {"--port", "65536"},
+             {"--workers", "-1"}, {"--workers", "18446744073709551616"},
+             {"--max-pending-clients", "-1"}, {"--max-line-bytes", "-1"},
+             {"--txn-max-duration-ms", "-1"}, {"--txn-max-duration-ms", "9223372036854775808"},
+             {"--max-open-wal-streams", "-1"}, {"--wal-group-commit-updates", "+1"},
+             {"--maintenance-workers", "1 "}, {"--slot-sync-ms", "2147483648"},
+             {"--client-io-timeout-ms", "86400001"}, {"--idle-connection-timeout-ms", "0"}}) {
+        // --help skips startup, so a failure here has to come from flag parsing.
+        const auto error = RunToExit(binary, log, {flag, value, "--help"});
+        assert(error.find("invalid " + flag + ":") != std::string::npos);
+        assert(error.find("(expected ") != std::string::npos);
+    }
+    const auto too_long = RunToExit(binary, log, {"--txn-max-duration-ms", "31536000001", "--help"});
+    assert(too_long.find("invalid --txn-max-duration-ms: 31536000001 (expected 1 to 31536000000)") != std::string::npos);
+    (void)RunToExit(binary, log, {"--txn-max-duration-ms", "31536000000", "--help"}, 0);
+}
+
+#ifdef __linux__
+void TestAcceptRecoversFromDescriptorExhaustion(const std::string& binary) {
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr bool kAddressSanitizer = true;
+#elif defined(__has_feature)
+    constexpr bool kAddressSanitizer = __has_feature(address_sanitizer);
+#else
+    constexpr bool kAddressSanitizer = false;
+#endif
+    if (kAddressSanitizer) {
+        // Real EMFILE leaves no descriptors for the sanitizer's own pipes.
+        std::puts("Skipping native descriptor exhaustion under AddressSanitizer");
+        return;
+    }
+
+    chunkdb::test::ScopedTempDir dir("chunkdb-process-accept-exhaustion");
+    const auto log = dir.path() / "server.log";
+    const auto data = dir.path() / "data";
+    {
+        ServerProcess seed(binary, data);
+        const int status = seed.Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    // Only the child is limited. Opening more than 48 clients forces accept
+    // to fail while the listening socket still has connections queued.
+    // Read-only mode keeps the writer heartbeat from borrowing descriptors.
+    ServerProcess server(binary, data, {
+        "--auth", "none", "--read-only", "--client-io-timeout-ms", "30000", "--max-handshakes-per-ip", "0",
+    }, log, 48);
+    std::vector<int> peers;
+    for (int i = 0; i < 56; ++i) {
+        const int fd = Connect(server.port());
+        assert(fd >= 0);
+        peers.push_back(fd);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto warning = std::string("server listener cannot accept error=\"errno=") + std::to_string(EMFILE);
+    const std::string_view attempt = "test observed accept EMFILE";
+    std::string exhausted;
+    for (;;) {
+        exhausted = ReadFile(log);
+        const auto first = exhausted.find(attempt);
+        if (first != std::string::npos && exhausted.find(attempt, first + attempt.size()) != std::string::npos) break;
+        assert(server.Alive() && std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    assert(exhausted.find("WAL stream and worker queue limits sized using RLIMIT_NOFILE") != std::string::npos);
+    assert(exhausted.find(warning) != std::string::npos && exhausted.find(warning) == exhausted.rfind(warning));
+    // Signal EOF to all peers before waiting on any one of them. A local
+    // close alone leaves accepted and queued sockets competing with PING.
+    for (const auto fd : peers) assert(shutdown(fd, SHUT_WR) == 0);
+    for (const auto fd : peers) {
+        char byte;
+        ssize_t result;
+        do { result = recv(fd, &byte, 1U, 0); } while (result < 0 && errno == EINTR);
+        if (result != 0) {
+            const int error = result < 0 ? errno : 0;
+            std::fprintf(stderr, "draining exhaustion peer: recv=%zd errno=%d (%s)\n",
+                result, error, std::strerror(error));
+            if (server.Alive()) {
+                std::fputs("server still running\n", stderr);
+            } else {
+                const int status = server.exit_status();
+                if (WIFEXITED(status)) std::fprintf(stderr, "server exit code: %d\n", WEXITSTATUS(status));
+                else if (WIFSIGNALED(status)) std::fprintf(stderr, "server exit signal: %d\n", WTERMSIG(status));
+            }
+            const auto output = ReadFile(log);
+            constexpr std::size_t kLogTailBytes = 4096U;
+            std::fputs(output.c_str() + (output.size() - std::min(output.size(), kLogTailBytes)), stderr);
+        }
+        assert(result == 0);
+        close(fd);
+    }
+    assert(Command(server.port(), "PING") == "+PONG\r\n");
+    const int status = server.Terminate();
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 // --tls-min-version takes 1.2 or 1.3.
 void TestTlsMinVersionFlag(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-tls-min");
     const auto log = dir.path() / "server.log";
     for (const char* value : {"1.1", "1.0", "1.4", "tls1.3", ""}) {
-        const auto error = StartupFailure(binary, log, {"--data-dir", (dir.path() / "data").string(), "--auth", "none",
+        const auto error = RunToExit(binary, log, {"--data-dir", (dir.path() / "data").string(), "--auth", "none",
                                                         "--tls-min-version", value});
         assert(error.find("--tls-min-version") != std::string::npos);
     }
-    assert(StartupFailure(binary, log, {"--help"}, 0).find("--tls-min-version") != std::string::npos);
+    assert(RunToExit(binary, log, {"--help"}, 0).find("--tls-min-version") != std::string::npos);
 }
 
 void TestPersistedUsersIgnoreBootstrap(const std::string& binary) {
@@ -662,7 +813,7 @@ void TestPersistedUsersIgnoreBootstrap(const std::string& binary) {
         assert(ReadFile(data / "chunkdb.users") == persisted);
     }
     WriteFile(data / "chunkdb.users", "corrupt persisted users");
-    const auto message = StartupFailure(binary, dir.path() / "corrupt.log",
+    const auto message = RunToExit(binary, dir.path() / "corrupt.log",
         {"--data-dir", data.string(), "--auth", "scram", "--admin-user", "admin",
          "--admin-password-file", (dir.path() / "missing-password").string()});
     assert(message.find("chunkdb.users") != std::string::npos);
@@ -683,6 +834,55 @@ std::map<std::string, std::string> Tree(const std::filesystem::path& root) {
 // The reply to GET BLOCK of a bits(16) block holding these two bytes.
 std::string Bits(unsigned char low, unsigned char high) {
     return std::string("*1\r\n$2\r\n") + static_cast<char>(low) + static_cast<char>(high) + "\r\n";
+}
+
+// Read the single scan row's chunk form and return the page's epoch.
+std::string CheckBaselineScan(std::string_view reply, const std::string& revision, std::uint8_t expected_byte) {
+    const std::string prefix = "%5\r\n$6\r\nchunks\r\n*1\r\n*4\r\n:0\r\n:0\r\n" + revision + "$";
+    assert(reply.starts_with(prefix));
+    reply.remove_prefix(prefix.size());
+    const auto header_end = reply.find("\r\n");
+    assert(header_end != std::string_view::npos);
+    const auto form_size = std::stoul(std::string(reply.substr(0U, header_end)));
+    reply.remove_prefix(header_end + 2U);
+    assert(form_size <= reply.size());
+    const chunkdb::Geometry geometry({.chunk_width_blocks = 2U, .chunk_height_blocks = 2U, .block_bits = 16U});
+    const auto chunk = chunkdb::DecodeChunkForm(geometry, reply.substr(0U, form_size));
+    assert(!chunk.presence_bitmap.empty() && (chunk.presence_bitmap.front() & 1U) != 0U);
+    assert(chunk.payload.size() >= 2U && chunk.payload[0] == expected_byte && chunk.payload[1] == expected_byte);
+
+    reply.remove_prefix(form_size);
+    constexpr std::string_view epoch_header = "\r\n$4\r\nmore\r\n#f\r\n$5\r\nepoch\r\n$32\r\n";
+    assert(reply.starts_with(epoch_header));
+    reply.remove_prefix(epoch_header.size());
+    assert(reply.size() >= 34U && reply.substr(32U, 2U) == "\r\n");
+    return std::string(reply.substr(0U, 32U));
+}
+
+// A baseline scan includes relaxed writes still in memory. With no slot
+// maintenance, only the explicit barrier can preserve this batch on restart.
+void TestRelaxedScanBaselineAfterCrash(const std::string& binary) {
+    for (const bool flush : {false, true}) {
+        chunkdb::test::ScopedTempDir dir("chunkdb-process-relaxed-baseline");
+        const auto data = dir.path() / "data";
+        {
+            ServerProcess writer(binary, data);
+            assert(Command(writer.port(), "CREATE TABLE t (bits bits(16)) CHUNK 2 x 2") == "+OK\r\n");
+            const auto first = Command(writer.port(), "SET BLOCK 0 0 IN t bits = b'1111000011110000'");
+            assert(first.starts_with(":"));
+            assert(Command(writer.port(), "FLUSH WAL") == "+OK\r\n");
+
+            ServerProcess reader(binary, data, {"--auth", "none", "--read-only"});
+            const auto revision = Command(writer.port(), "SET BLOCK 0 0 IN t bits = b'0000111100001111'");
+            assert(revision.starts_with(":"));
+            const auto epoch = CheckBaselineScan(Command(writer.port(), "SCAN CHUNKS FROM t WITH DATA"), revision, 0xf0);
+            // The read-only server sees the old file contents under the same epoch.
+            assert(CheckBaselineScan(Command(reader.port(), "SCAN CHUNKS FROM t WITH DATA"), first, 0x0f) == epoch);
+            if (flush) assert(Command(writer.port(), "FLUSH WAL") == "+OK\r\n");
+        } // The process fixture kills and reaps the writer without shutdown.
+        ServerProcess reopened(binary, data);
+        assert(Command(reopened.port(), "GET BLOCK 0 0 FROM t") == (flush ? Bits(0xf0, 0xf0) : Bits(0x0f, 0x0f)));
+    }
 }
 
 // What a --read-only server refuses: every statement that changes data,
@@ -742,6 +942,7 @@ void TestReadOnlyNextToWriter(const std::string& binary) {
     assert(scan == scan_prefix + scan_epoch + "\r\n$8\r\nposition\r\n_\r\n$23\r\nretained_deletion_floor\r\n:0\r\n");
     assert(Command(reader.port(), "GET CHUNK 0 0 FROM default").rfind("$", 0) == 0);
     assert(Command(reader.port(), "GET AREA 0 0 TO 1 1 FROM default").rfind("*1\r\n*3\r\n:0\r\n:0\r\n$", 0) == 0);
+    assert(Command(reader.port(), "GET BLOCKS 0 0 TO 0 0 FROM default").starts_with("*1\r\n*3\r\n:0\r\n:0\r\n$"));
     assert(Command(reader.port(), "SHOW METRICS").find("chunkdb_") != std::string::npos);
     assert(Command(reader.port(), "SHOW SLOTS") == "*0\r\n");
     assert(Command(reader.port(), "SHOW MIGRATIONS") == "*0\r\n");
@@ -782,7 +983,7 @@ void TestReadOnlyRefusesRecovery(const std::string& binary) {
         while (writer.Alive()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     const auto before = Tree(data);
-    const auto message = StartupFailure(binary, dir.path() / "recovery.log",
+    const auto message = RunToExit(binary, dir.path() / "recovery.log",
         {"--data-dir", data.string(), "--auth", "none", "--read-only"});
     assert(message.find("needs recovery") != std::string::npos);
     assert(message.find("without --read-only") != std::string::npos);
@@ -796,7 +997,7 @@ void TestReadOnlyRefusesRecovery(const std::string& binary) {
     assert(Command(reader.port(), "GET BLOCK 0 0 FROM default") == "*1\r\n$2\r\n\x0f\x0f\r\n");
 
     // --read-only never creates the first administrator.
-    const auto users = StartupFailure(binary, dir.path() / "users.log",
+    const auto users = RunToExit(binary, dir.path() / "users.log",
         {"--data-dir", data.string(), "--auth", "scram", "--read-only", "--admin-user", "admin"});
     assert(users.find("does not create the first administrator") != std::string::npos);
     assert(!std::filesystem::exists(data / "chunkdb.users"));
@@ -830,7 +1031,7 @@ void TestReadOnlyBackup(const std::string& binary) {
     assert(Tree(backup) == published);
 
     // Without --read-only a backup is still refused.
-    auto message = StartupFailure(binary, dir.path() / "writer.log",
+    auto message = RunToExit(binary, dir.path() / "writer.log",
         {"--data-dir", backup.string(), "--auth", "none"});
     assert(message.find("use chunkdb_restore") != std::string::npos);
     assert(Tree(backup) == published);
@@ -846,7 +1047,7 @@ void TestReadOnlyBackup(const std::string& binary) {
         }
         assert(!chunk.empty());
         damage(damaged, chunk);
-        const auto failure = StartupFailure(binary, dir.path() / (std::string(name) + ".log"),
+        const auto failure = RunToExit(binary, dir.path() / (std::string(name) + ".log"),
             {"--data-dir", damaged.string(), "--auth", "none", "--read-only"});
         assert(failure.find("does not match its inventory") != std::string::npos);
     };
@@ -940,10 +1141,375 @@ void TestReadOnlyWithUsers(const std::string& binary) {
     assert(ReadFile(log).find("users file is not owner-only") != std::string::npos);
 }
 
+using chunkdb::slot_socket_test::Boolean;
+using chunkdb::slot_socket_test::Client;
+using chunkdb::slot_socket_test::Closed;
+using chunkdb::slot_socket_test::Error;
+using chunkdb::slot_socket_test::ExpectSameReply;
+using chunkdb::slot_socket_test::Field;
+using chunkdb::slot_socket_test::Number;
+using chunkdb::slot_socket_test::Reply;
+using chunkdb::slot_socket_test::Start;
+
+constexpr std::string_view kWatchReplication = "WATCH t REPLICATION";
+constexpr std::string_view kCreatePrimary =
+    "CREATE TABLE t (n u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'";
+const std::vector<std::string> kReplicationOptions = {
+    "--auth", "none", "--feed-linger-ms", "0", "--feed-progress-ms", "3600000"};
+
+void StopCleanly(ServerProcess& server) {
+    const auto status = server.Terminate();
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+std::string After(std::string_view watch, const std::string& epoch, std::uint64_t revision) {
+    return std::string(watch) + " AFTER " + epoch + " " + std::to_string(revision);
+}
+
+std::string NextReplication(Client& watch, const std::string& epoch, std::uint64_t revision) {
+    auto [reply, frame] = watch.ReadFrame();
+    assert(reply.type == '>' && reply.items.size() == 10U && reply.items[0].value == "replication");
+    assert(reply.items[1].value == epoch && Number(reply.items[2]) == revision);
+    return frame;
+}
+
+Reply Apply(Client& follower, std::string_view frame) {
+    std::string request = "APPLY $1\r\n";
+    chunkdb::Protocol::AppendBulk(request, frame);
+    follower.Send(request);
+    return follower.Read();
+}
+
+std::pair<Reply, std::string> CheckResync(Client& watch, const std::string& epoch, std::uint64_t revision) {
+    auto result = watch.ReadFrame();
+    const auto& reply = result.first;
+    assert(reply.type == '>' && reply.items.size() == 5U && reply.items[0].value == "resync");
+    assert(reply.items[1].value == epoch && Number(reply.items[2]) == revision);
+    return result;
+}
+
+std::uint64_t WriteBlock(Client& writer, unsigned x, unsigned value) {
+    return Number(writer.Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = " + std::to_string(value)));
+}
+
+void CheckBlock(Client& reader, unsigned x, std::optional<unsigned> value) {
+    const auto block = reader.Command("GET BLOCK " + std::to_string(x) + " 0 FROM t");
+    if (value) ExpectSameReply(block, {'*', "1", {{':', std::to_string(*value), {}}}});
+    else ExpectSameReply(block, {'_', "", {}});
+}
+
+void CheckRole(Client& client, std::string_view role, const std::string& epoch, bool read_only = false) {
+    const auto status = client.Command("SHOW STATUS");
+    assert(Boolean(Field(status, "read_only")) == read_only);
+    const auto& tables = Field(status, "tables").items;
+    assert(tables.size() == 1U && Field(tables.front(), "name").value == "t");
+    assert(Field(tables.front(), "state").value == "ok");
+    assert(Field(tables.front(), "role").value == role && Field(tables.front(), "epoch").value == epoch);
+}
+
+struct ReplicationPair {
+    chunkdb::test::ScopedTempDir dir{"chunkdb-process-replication"};
+    ServerProcess primary;
+    ServerProcess follower;
+    Client writer;
+    Client replica;
+    std::string epoch;
+
+    explicit ReplicationPair(const std::string& binary, const char* failpoint = nullptr)
+        : primary(binary, dir.path() / "primary", kReplicationOptions),
+          follower(binary, dir.path() / "follower", kReplicationOptions, {}, 0, failpoint),
+          writer(primary.port()), replica(follower.port()) {
+        writer.Hello();
+        replica.Hello();
+        writer.Ok(kCreatePrimary);
+        epoch = Start(writer.Command("DESCRIBE t")).first;
+        replica.Ok("CREATE TABLE t (n u8) CHUNK 2 x 2 WITH follower = '" + epoch + "', durability_mode = 'relaxed'");
+        assert(Start(replica.Command("DESCRIBE t")) == std::make_pair(epoch, std::uint64_t{0}));
+    }
+};
+
+void TestPrimaryCrashBeforeApply(const std::string& binary) {
+    ReplicationPair pair(binary);
+    Client watch(pair.primary.port());
+    watch.Hello();
+    assert(Start(watch.Command(kWatchReplication)).first == pair.epoch);
+    const auto applied = WriteBlock(pair.writer, 0, 11);
+    ExpectSameReply(Apply(pair.replica, NextReplication(watch, pair.epoch, applied)), {'+', "applied", {}});
+    const auto acknowledged = WriteBlock(pair.writer, 2, 22);
+    const auto in_flight = NextReplication(watch, pair.epoch, acknowledged);
+    pair.primary.Kill();
+    Closed(pair.writer);
+    Closed(watch);
+    const auto primary_data = pair.dir.path() / "primary";
+    const auto refusal = RunToExit(binary, pair.dir.path() / "primary-read-only.log",
+        {"--data-dir", primary_data.string(), "--auth", "none", "--read-only"});
+    assert(refusal.find("needs recovery: its last writer stopped without closing it") != std::string::npos);
+    {
+        // Recover the isolated old primary, then stop it before promoting the follower.
+        ServerProcess recovered(binary, primary_data, kReplicationOptions);
+        Client old_client(recovered.port());
+        old_client.Hello();
+        CheckRole(old_client, "primary", pair.epoch);
+        CheckBlock(old_client, 0, 11);
+        CheckBlock(old_client, 2, 22);
+        StopCleanly(recovered);
+    }
+
+    // A successful data APPLY also survives a follower process crash in relaxed mode.
+    pair.follower.Kill();
+    ServerProcess restarted(binary, pair.dir.path() / "follower", kReplicationOptions);
+    Client replica(restarted.port());
+    replica.Hello();
+    CheckRole(replica, "follower", pair.epoch);
+    assert(Start(replica.Command("DESCRIBE t")) == std::make_pair(pair.epoch, applied));
+    CheckBlock(replica, 0, 11);
+    CheckBlock(replica, 2, std::nullopt);
+    Error(replica.Command("SET BLOCK 2 0 IN t n = 99"), "INVALID_ARGUMENT reason=follower ");
+
+    const auto promoted = replica.Command("PROMOTE TABLE t");
+    const auto epoch = Field(promoted, "epoch").value;
+    assert(epoch != pair.epoch && Field(promoted, "parent_epoch").value == pair.epoch);
+    assert(Number(Field(promoted, "fork_revision")) == applied);
+    CheckRole(replica, "primary", epoch);
+    Error(Apply(replica, in_flight), "NO_TABLE ");
+    Error(replica.Command("PROMOTE TABLE t"), "INVALID_ARGUMENT reason=not_follower ");
+    CheckBlock(replica, 0, 11);
+    CheckBlock(replica, 2, std::nullopt);
+    assert(WriteBlock(replica, 4, 33) > applied);
+    CheckBlock(replica, 4, 33);
+}
+
+void TestReplicationLinkGap(const std::string& binary) {
+    ReplicationPair pair(binary);
+    Client watch(pair.primary.port());
+    watch.Hello();
+    assert(Start(watch.Command(kWatchReplication)).first == pair.epoch);
+    const auto applied = WriteBlock(pair.writer, 0, 11);
+    ExpectSameReply(Apply(pair.replica, NextReplication(watch, pair.epoch, applied)), {'+', "applied", {}});
+
+    // The server releases the watch before closing its socket. With zero linger
+    // this proves the next write runs without replication capture.
+    watch.CloseWrite();
+    Closed(watch);
+    const auto missed = WriteBlock(pair.writer, 2, 22);
+    assert(Start(pair.writer.Command("DESCRIBE t")) == std::make_pair(pair.epoch, missed));
+    CheckBlock(pair.writer, 2, 22);
+    Error(pair.writer.Command("PROMOTE TABLE t"), "INVALID_ARGUMENT reason=not_follower ");
+
+    Client resumed(pair.primary.port());
+    resumed.Hello();
+    assert(Start(resumed.Command(After(kWatchReplication, pair.epoch, applied))) == std::make_pair(pair.epoch, applied));
+    const auto capture = Start(pair.writer.Command("DESCRIBE t"));
+    assert(capture.first == pair.epoch && capture.second > missed);
+    const auto [resync, frame] = CheckResync(resumed, pair.epoch, capture.second);
+    assert(resync.items[3].type == '_' && resync.items[4].type == '_');
+    Error(Apply(pair.replica, frame), "INVALID_ARGUMENT ");
+    assert(Start(pair.replica.Command("DESCRIBE t")) == std::make_pair(pair.epoch, applied));
+    CheckBlock(pair.replica, 0, 11);
+    CheckBlock(pair.replica, 2, std::nullopt);
+    const auto live = WriteBlock(pair.writer, 4, 33);
+    (void)NextReplication(resumed, pair.epoch, live);
+    CheckBlock(pair.replica, 4, std::nullopt);
+}
+
+void TestLaggingFollowerPromotionFence(const std::string& binary) {
+    ReplicationPair pair(binary, "CHUNKDB_FAILPOINT_PROMOTE_SYNC_FAIL_ONCE");
+    Client watch(pair.primary.port());
+    watch.Hello();
+    assert(Start(watch.Command(kWatchReplication)).first == pair.epoch);
+    const auto applied = WriteBlock(pair.writer, 0, 11);
+    ExpectSameReply(Apply(pair.replica, NextReplication(watch, pair.epoch, applied)), {'+', "applied", {}});
+    std::string last_frame;
+    std::uint64_t head = applied;
+    for (unsigned x = 2; x <= 16; x += 2) {
+        const auto revision = WriteBlock(pair.writer, x, x);
+        assert(revision > head);
+        head = revision;
+        last_frame = NextReplication(watch, pair.epoch, revision);
+    }
+    assert(Start(pair.writer.Command("DESCRIBE t")) == std::make_pair(pair.epoch, head));
+    StopCleanly(pair.primary);
+    Closed(pair.writer);
+    Closed(watch);
+
+    // Reopen the old storage read-only to model the operator's fence.
+    ServerProcess old(binary, pair.dir.path() / "primary", {"--auth", "none", "--read-only"});
+
+    assert(Start(pair.replica.Command("DESCRIBE t")) == std::make_pair(pair.epoch, applied));
+    Error(pair.replica.Command("PROMOTE TABLE t"), "OUTCOME_UNKNOWN stage=table_promotion table=t ");
+    const auto status = pair.replica.Command("SHOW STATUS");
+    const auto& fenced = Field(status, "fenced").items;
+    assert(fenced.size() == 1U && Field(fenced.front(), "name").value == "t");
+    Error(pair.replica.Command("SET BLOCK 0 0 IN t n = 99"), "INTERNAL ");
+    Error(pair.replica.Command("PROMOTE TABLE t"), "INTERNAL ");
+    pair.replica.Ok("RECOVER TABLE t");
+    const auto position = Start(pair.replica.Command("DESCRIBE t"));
+    assert(position.first != pair.epoch);
+    CheckRole(pair.replica, "primary", position.first);
+
+    Client resume(pair.follower.port());
+    resume.Hello();
+    (void)Start(resume.Command(After("WATCH t", pair.epoch, head)));
+    const auto resync = CheckResync(resume, position.first, position.second).first;
+    assert(resync.items[3].value == pair.epoch && Number(resync.items[4]) == applied);
+    Error(Apply(pair.replica, last_frame), "NO_TABLE ");
+    CheckBlock(pair.replica, 0, 11);
+    for (unsigned x = 2; x <= 16; x += 2) CheckBlock(pair.replica, x, std::nullopt);
+
+    Client old_client(old.port());
+    old_client.Hello();
+    CheckRole(old_client, "primary", pair.epoch, true);
+    const auto refused = old_client.Command("SET BLOCK 0 0 IN t n = 99");
+    Error(refused, "INVALID_ARGUMENT reason=invalid_argument ");
+    assert(refused.value.find("the server opened its data directory read-only") != std::string::npos);
+    CheckBlock(old_client, 0, 11);
+    for (unsigned x = 2; x <= 16; x += 2) CheckBlock(old_client, x, x);
+}
+
+void TestArchiveRestoreCannotSeedFollower(const std::string& binary, const std::string& restore) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-process-replication-archive");
+    const auto data = dir.path() / "primary";
+    const auto backups = dir.path() / "backups";
+    const auto archive = dir.path() / "archive";
+    const auto target = dir.path() / "restored";
+    auto options = kReplicationOptions;
+    options.insert(options.end(), {"--archive-dir", archive.string(), "--backup-dir", backups.string(),
+        "--archive-interval-ms", "86400000"});
+    std::string epoch;
+    std::uint64_t base = 0;
+    std::uint64_t restore_cut = 0;
+    {
+        ServerProcess primary(binary, data, options);
+        Client writer(primary.port());
+        writer.Hello();
+        writer.Ok(kCreatePrimary);
+        epoch = Start(writer.Command("DESCRIBE t")).first;
+        base = WriteBlock(writer, 0, 11);
+        StopCleanly(primary);  // The final pass publishes the backup's anchor.
+    }
+    {
+        ServerProcess primary(binary, data, options);
+        Client writer(primary.port());
+        writer.Hello();
+        // Finish the startup pass before either write so the first seal that
+        // covers the requested revision is the shutdown seal covering both.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            const auto status = writer.Command("SHOW STATUS");
+            const auto& archive_status = Field(status, "archive");
+            assert(Field(archive_status, "error").type == '_');
+            if (Number(Field(archive_status, "last_seal_ms")) != 0U) break;
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("archive startup pass did not publish a seal");
+        }
+        const auto backup = writer.Command("BACKUP TO 'snapshot'");
+        const auto& cuts = Field(backup, "cuts").items;
+        assert(cuts.size() == 1U);
+        const auto cut = Start(cuts.front());
+        assert(cut.first == epoch && cut.second >= base);
+        restore_cut = WriteBlock(writer, 2, 22);
+        assert(restore_cut > cut.second);
+        // The two revisions share a chunk WAL, so restore has to cut the segment.
+        assert(WriteBlock(writer, 3, 33) > restore_cut);
+        StopCleanly(primary);
+    }
+
+    const auto result = RunToExit(restore, dir.path() / "restore.log",
+        {(backups / "snapshot").string(), target.string(), "--archive", archive.string(),
+            "--until-revision", std::to_string(restore_cut), "--table", "t"}, 0);
+    ServerProcess restored(binary, target, kReplicationOptions);
+    Client recovered(restored.port());
+    recovered.Hello();
+    const auto [restored_epoch, restored_revision] = Start(recovered.Command("DESCRIBE t"));
+    assert(restored_epoch != epoch && restored_revision == restore_cut);
+    // The restore takes a writer lock and logs its acquisition before the summary.
+    const auto summary = "restored table t: epoch " + restored_epoch + " at revision " + std::to_string(restore_cut) + "\n";
+    assert(result == summary || result.ends_with('\n' + summary));
+    CheckRole(recovered, "primary", restored_epoch);
+    CheckBlock(recovered, 0, 11);
+    CheckBlock(recovered, 2, 22);
+    CheckBlock(recovered, 3, std::nullopt);
+    Error(recovered.Command("PROMOTE TABLE t"), "INVALID_ARGUMENT reason=not_follower ");
+
+    ServerProcess primary(binary, data, options);
+    Client writer(primary.port());
+    Client watch(primary.port());
+    writer.Hello();
+    watch.Hello();
+    assert(Start(watch.Command(After(kWatchReplication, epoch, restore_cut))) == std::make_pair(epoch, restore_cut));
+    const auto capture = Start(writer.Command("DESCRIBE t"));
+    assert(capture.first == epoch && capture.second > restore_cut);
+    (void)CheckResync(watch, epoch, capture.second);
+    CheckBlock(writer, 3, 33);
+    const auto live = WriteBlock(writer, 4, 44);
+    Error(Apply(recovered, NextReplication(watch, epoch, live)), "NO_TABLE ");
+    CheckBlock(recovered, 0, 11);
+    CheckBlock(recovered, 2, 22);
+    CheckBlock(recovered, 3, std::nullopt);
+    CheckBlock(recovered, 4, std::nullopt);
+    CheckBlock(writer, 4, 44);
+
+    Client restored_watch(restored.port());
+    restored_watch.Hello();
+    (void)Start(restored_watch.Command(After("WATCH t", epoch, live)));
+    const auto lineage = CheckResync(restored_watch, restored_epoch, restored_revision).first;
+    assert(lineage.items[3].value == epoch && Number(lineage.items[4]) == restore_cut);
+}
+
+void TestRebuildFromCapturedPushes(const std::string& binary) {
+    ReplicationPair pair(binary);
+    Client watch(pair.primary.port());
+    watch.Hello();
+    assert(Start(watch.Command(kWatchReplication)).first == pair.epoch);
+    const auto first = WriteBlock(pair.writer, 0, 11);
+    const auto first_frame = NextReplication(watch, pair.epoch, first);
+    ExpectSameReply(Apply(pair.replica, first_frame), {'+', "applied", {}});
+    const auto saved = WriteBlock(pair.writer, 2, 22);
+    const auto saved_frame = NextReplication(watch, pair.epoch, saved);
+    pair.follower.Kill();
+
+    ServerProcess replacement(binary, pair.dir.path() / "replacement", kReplicationOptions);
+    Client replica(replacement.port());
+    replica.Hello();
+    replica.Ok("CREATE TABLE t (n u8) CHUNK 2 x 2 WITH follower = '" + pair.epoch + "'");
+    assert(Start(replica.Command("DESCRIBE t")) == std::make_pair(pair.epoch, std::uint64_t{0}));
+    ExpectSameReply(Apply(replica, first_frame), {'+', "applied", {}});
+    ExpectSameReply(Apply(replica, saved_frame), {'+', "applied", {}});
+    assert(Start(replica.Command("DESCRIBE t")) == std::make_pair(pair.epoch, saved));
+    CheckBlock(replica, 0, 11);
+    CheckBlock(replica, 2, 22);
+    CheckBlock(replica, 4, std::nullopt);
+
+    const auto live = WriteBlock(pair.writer, 4, 33);
+    const auto live_frame = NextReplication(watch, pair.epoch, live);
+    Client resumed(pair.primary.port());
+    resumed.Hello();
+    assert(Start(resumed.Command(After(kWatchReplication, pair.epoch, saved))) == std::make_pair(pair.epoch, saved));
+    const auto replayed = NextReplication(resumed, pair.epoch, live);
+    assert(replayed == live_frame);
+    ExpectSameReply(Apply(replica, replayed), {'+', "applied", {}});
+    CheckRole(replica, "follower", pair.epoch);
+    assert(Start(replica.Command("DESCRIBE t")) == std::make_pair(pair.epoch, live));
+    CheckBlock(replica, 0, 11);
+    CheckBlock(replica, 2, 22);
+    CheckBlock(replica, 4, 33);
+}
+
 }  // namespace
 #endif
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    if (argc == 4 && std::string_view(argv[1]) == "--replication-failures") {
+        TestPrimaryCrashBeforeApply(argv[2]);
+        TestReplicationLinkGap(argv[2]);
+        TestLaggingFollowerPromotionFence(argv[2]);
+        TestArchiveRestoreCannotSeedFollower(argv[2], argv[3]);
+        TestRebuildFromCapturedPushes(argv[2]);
+        std::puts("replication failure tests passed");
+        return 0;
+    }
+#endif
     if (argc != 2 && !(argc == 3 && std::string(argv[2]) == "--startup-errors")) {
         throw std::invalid_argument("usage: chunkdb_server_process_test <chunkdb_server>");
     }
@@ -962,17 +1528,22 @@ int main(int argc, char** argv) {
     TestAuditLogReopensOnHangup(argv[1]);
     TestTlsMinVersionFlag(argv[1]);
     TestTlsReloadsOnHangup(argv[1]);
+    TestUnsignedNumericFlags(argv[1]);
     if (argc == 3) {
         std::puts("startup diagnostics and persisted bootstrap tests passed");
         return 0;
     }
     TestResetPeersDoNotKillTheServer(argv[1]);
+    TestRelaxedScanBaselineAfterCrash(argv[1]);
     TestReadOnlyNextToWriter(argv[1]);
     TestReadOnlyRefusesRecovery(argv[1]);
     TestReadOnlyBackup(argv[1]);
     TestReadOnlyOldSchemaImages(argv[1]);
     TestReadOnlyWithUsers(argv[1]);
     TestTerminateKeepsAcknowledgedWrites(argv[1]);
+#ifdef __linux__
+    TestAcceptRecoversFromDescriptorExhaustion(argv[1]);
+#endif
     std::puts("server process tests passed");
 #endif
     return 0;

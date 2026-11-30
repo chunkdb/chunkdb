@@ -7,11 +7,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <string>
 #include <vector>
 
+#include "bench_args.hpp"
+#include "bench_statistics.hpp"
 #include "crc32_impl.hpp"
 
 namespace {
@@ -35,14 +35,25 @@ double MegabytesPerSecond(Crc32Impl impl, const std::vector<std::uint8_t>& buffe
 }  // namespace
 
 int main(int argc, char** argv) {
-    int runs = 9;
+    std::size_t runs = 9;
     std::size_t bytes_per_run = 256U << 20U;
-    for (int i = 1; i + 1 < argc; i += 2) {
-        if (std::strcmp(argv[i], "--runs") == 0) {
-            runs = std::atoi(argv[i + 1]);
-        } else if (std::strcmp(argv[i], "--bytes-per-run") == 0) {
-            bytes_per_run = static_cast<std::size_t>(std::strtoull(argv[i + 1], nullptr, 10));
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string flag = argv[i];
+            if (flag == "--help" || flag == "-h") {
+                std::puts("Usage: chunkdb_crc32_bench [--runs N] [--bytes-per-run N]");
+                return 0;
+            }
+            if (flag != "--runs" && flag != "--bytes-per-run") {
+                throw std::invalid_argument("unknown argument: " + flag);
+            }
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
+            auto& value = flag == "--runs" ? runs : bytes_per_run;
+            value = chunkdb::bench::ParseSize(argv[++i], flag.c_str());
         }
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "CRC32 benchmark failed: %s\n", error.what());
+        return 2;
     }
     const std::size_t sizes[] = {64, 1024, 16 * 1024, 1024 * 1024};
     std::vector<std::uint8_t> buffer(sizes[3] + 8);
@@ -50,7 +61,7 @@ int main(int argc, char** argv) {
         buffer[i] = static_cast<std::uint8_t>(i * 2654435761U >> 13U);
     }
     std::uint32_t sink = 0;
-    std::printf("%-8s %12s %12s %12s %12s   (MB/s, median of %d)\n", "impl", "64 B", "1 KiB", "16 KiB", "1 MiB", runs);
+    std::printf("%-8s %12s %12s %12s %12s   (MB/s, median of %zu)\n", "impl", "64 B", "1 KiB", "16 KiB", "1 MiB", runs);
     for (const Crc32Impl impl : chunkdb::crc32_detail::kAllCrc32Impls) {
         if (!chunkdb::crc32_detail::Crc32ImplAvailable(impl)) {
             continue;
@@ -58,11 +69,11 @@ int main(int argc, char** argv) {
         std::printf("%-8s", chunkdb::crc32_detail::Crc32ImplName(impl));
         for (const std::size_t size : sizes) {
             std::vector<double> results;
-            for (int run = 0; run < runs; ++run) {
+            for (std::size_t run = 0; run < runs; ++run) {
                 results.push_back(MegabytesPerSecond(impl, buffer, size, bytes_per_run, &sink));
             }
             std::sort(results.begin(), results.end());
-            std::printf(" %12.0f", results[results.size() / 2]);
+            std::printf(" %12.0f", chunkdb::bench::PercentileFromSorted(results, 50.0));
         }
         std::printf("\n");
     }

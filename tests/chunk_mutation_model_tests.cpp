@@ -167,7 +167,7 @@ std::shared_ptr<const ChunkColumnState> Owner(const ChunkStore& store, std::uint
         store.geometry().chunk_schema(), nullptr, {{"owner", owner}}, true));
 }
 // A relaxed write without a condition is applied in memory, a never-written
-// chunk's first write included (docs/DURABILITY_CONTRACT.md); only IF
+// chunk's first write included (docs/durability/write-acknowledgements.md); only IF
 // VERSION and IF ABSENT publish a durable decision.
 void RelaxedUnconditionalWritesSyncNothing() {
     test::ScopedTempDir directory("chunkdb-relaxed-first-write");

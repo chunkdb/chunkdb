@@ -23,6 +23,9 @@ std::vector<std::uint8_t> RandomBytes(std::size_t bytes) {
 
 int main(int argc, char** argv) {
     fail = argc == 2 && std::string_view(argv[1]) == "--failure";
+    constexpr auto seed = UINT64_C(0xa5a5a5a5a5a5a5a5);
+    const auto expected = chunkdb::ChunkCoordHash{seed}({1, 2, 3});
+    assert(chunkdb::LargeChunkCoordHash{seed}({1, 2, 3}) == expected && calls == 0U);
     if (fail) {
         bool failed = false;
         try { (void)chunkdb::ChunkCoordHash{}; }
@@ -33,7 +36,10 @@ int main(int argc, char** argv) {
     assert(argc == 1);
     const chunkdb::ChunkCoordHash first;
     const chunkdb::LargeChunkCoordHash second;
-    const auto expected = chunkdb::ChunkCoordHash{UINT64_C(0xa5a5a5a5a5a5a5a5)}({1, 2, 3});
+    const auto& salts = chunkdb::detail::DefaultCoordinateHashSalts();
+    const auto expected_salts = chunkdb::detail::MakeCoordinateHashSalts(seed);
+    assert(salts.x == expected_salts.x && salts.y == expected_salts.y && salts.z == expected_salts.z);
+    assert(&salts == &chunkdb::detail::DefaultCoordinateHashSalts());
     assert(first({1, 2, 3}) == expected && second({1, 2, 3}) == expected);
     assert(first({1, 2, 3}) == first({1, 2, 3}) && calls == 1U);
 }

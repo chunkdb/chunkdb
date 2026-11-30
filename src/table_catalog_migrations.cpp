@@ -7,11 +7,14 @@
 #include <mutex>
 
 #include "chunk_store_internal.hpp"
+#include "shared_file_input.hpp"
+#include "populated_index_format.hpp"
 #include "checkpoint.hpp"
 #include "file_permissions.hpp"
 #include "durability_io.hpp"
 #include "feature_flags.hpp"
 #include "feed_slots.hpp"
+#include "feed_protocol.hpp"
 #include "slot_watch.hpp"
 #include "user_registry.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -22,13 +25,15 @@
 namespace chunkdb {
 namespace {
 
-std::optional<std::vector<std::uint8_t>> FileImage(const std::filesystem::path& path) {
-    if (!std::filesystem::exists(path)) return std::nullopt;
-    return LoadFile(path);
+std::optional<std::vector<std::uint8_t>> FileImage(
+    const std::filesystem::path& root, const std::filesystem::path& relative) {
+    return ReadOptionalRegularFile(root / relative, MigrationParticipantLimit(relative.generic_string()),
+        "migration participant");
 }
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) ExitAbruptly(86);
+
+void CrashAfterUnitStep(const std::string& number) {
+    CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + number + "_ONCE").c_str());
 }
 
 // The slot filters of `request` on a table of `dims` with block columns `schema`.
@@ -41,6 +46,7 @@ FeedSlotFilters MigrationSlotFilters(const MigrationRequest& request, std::uint8
                                         std::to_string(area.dims) +
                                         "; give one coordinate per table dimension (DESCRIBE shows dims)");
     SortFeedAreas(filters.areas);
+    NormalizeFeedChannels(filters.channels);
     if (request.slot_columns) {
         filters.column_ids.emplace();
         for (const auto& name : *request.slot_columns) {
@@ -61,9 +67,12 @@ std::string OperationName(const std::string& table) {
 
 }  // namespace
 
-std::vector<MigrationRecord> TableCatalog::Migrations() const {
+std::vector<MigrationRecord> TableCatalog::Migrations(const std::function<bool()>& can_list) const {
+    if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
+        hook->Run(MigrationTestHook::Point::kBeforeListingAdmission, {});
     std::lock_guard lock(operations_mutex_);
     migration_health_->Check();
+    if (can_list && !can_list()) return {};
     return ReadMigrationRecords(config_.data_dir);
 }
 
@@ -184,6 +193,9 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     if (request.kind == MigrationRequest::Kind::kCreateSlot && exists &&
                         existing->filters != MigrationSlotFilters(request, lease->store().geometry().dims(), lease->store().geometry().layout().schema()))
                         throw FeedSlotFiltersError("feed slot filters differ from existing slot");
+                    // A migration creates only slots without partitions.
+                    if (request.kind == MigrationRequest::Kind::kCreateSlot && exists && !existing->partitions.empty())
+                        throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
                     if (request.kind == MigrationRequest::Kind::kCreateSlot && exists && request.slot_owner_given &&
                         existing->owner != request.slot_owner)
                         throw FeedSlotFiltersError("feed slot owner differs from existing slot");
@@ -260,7 +272,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 try { table->EndExclusive(std::move(store), previous); }
                 catch (const std::exception& error) {
                     migration_health_->failed.store(true, std::memory_order_release);
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     throw MigrationRecoveryRequiredError("cannot resume table '" + request.table + "' after migration retry: " + error.what());
                 }
             }
@@ -288,7 +300,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             std::chrono::system_clock::now().time_since_epoch()).count());
         journal.table = request.kind == MigrationRequest::Kind::kGrant ? std::string{} : request.table;
         const auto add_file = [&](const std::filesystem::path& relative, std::vector<std::uint8_t> after) {
-            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir / relative), std::move(after)});
+            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir, relative), std::move(after)});
         };
         std::optional<Users> next_users;
         std::shared_ptr<const CommitOwnerContext> creation_admission;
@@ -325,7 +337,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             SyncDirectoryPath(StagingDir());
             journal.files.push_back({"tables/" + request.table + "/" + std::string(kStoreManifestFileName), std::nullopt, bytes});
             journal.files.push_back({"tables/" + request.table + "/" + std::string(kChunkIndexFileName),
-                std::nullopt, LoadFile(staging / kChunkIndexFileName)});
+                std::nullopt, LoadFile(staging / kChunkIndexFileName, kEmptyIndexInventoryBytes)});
             next_options = definition.options;
         } else if (request.kind != MigrationRequest::Kind::kGrant) {
             store->ThrowIfDurabilityPoisoned();
@@ -372,6 +384,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     manifest->schema = AddPendingCheck(manifest->schema);
                 } else request.alter(*manifest);
                 AlignManifestSchemaDomains(&*manifest, previous_schema, previous_chunk_schema);
+                RequireCompatibleIndexColumns(manifest->indexes, previous_schema, manifest->schema);
                 RequireCompatibleColumnAdditions(previous_schema, manifest->schema, *store);
                 for (const auto& column : manifest->chunk_schema->columns) {
                     if (!column.required || column.has_default ||
@@ -401,8 +414,10 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     const auto filters = MigrationSlotFilters(request, store->geometry().dims(), store->geometry().layout().schema());
                     // Validate every field before syncing a baseline or preparing publication.
                     if (request.slot_owner) RequireValidFeedSlotOwner(*request.slot_owner);
+                    FeedSlotRecord created{request.slot, 0U, false, filters, false, request.slot_owner};
                     (void)SerializeFeedSlotRecords(FeedSlotRecords{.epoch = journal.table_id, .durable_watermark = 0U,
-                        .slots = {{request.slot, 0U, false, filters, false, request.slot_owner}}, .dims = dims});
+                        .slots = {created}, .dims = dims});
+                    RequireFeedSlotRoom(slots, created);
                     RequireFeature(store->features(), *FindFeature("feed_slots"));
                     if (!filters.empty()) RequireFeature(store->features(), *FindFeature("slot_filters"));
                     table->PrepareFeedSlotBaseline(*store);
@@ -410,7 +425,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                     store->feed_slots_->Sync(completed);
                     slots = ReadFeedSlotRecords(table->dir_, journal.table_id, dims).value_or(
                         FeedSlotRecords{.epoch = journal.table_id, .durable_watermark = completed, .slots = {}, .dims = dims});
-                    slots.slots.push_back({request.slot, completed, false, filters, false, request.slot_owner});
+                    created.written = completed;
+                    slots.slots.push_back(std::move(created));
                     slots.filter_format = slots.filter_format || !filters.empty();
                     // The unchanged manifest image binds redo to the participant
                     // identity; slot creation must not enable missing bits.
@@ -471,6 +487,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
             store->HandOverUnsyncedOnClose(unsynced);
             store.reset();
+            if (unsynced->durability_failed_on_close)
+                throw std::runtime_error("a participating table failed a durability step while closing for migration");
         }
         CompleteMigrationJournal(config_.data_dir, journal);
         version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
@@ -485,19 +503,15 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             tables_.emplace(request.table, std::move(created));
         } else if (table && table_admitted) {
             if (request.kind == MigrationRequest::Kind::kDrop) {
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kDropped);
                 RemoveDroppedTree(DroppedDir() / journal.operation_name);
             }
             else {
                 auto reopened = OpenStore(request.table, table->dir_, table->geometry().config(), 0U, next_options);
                 if (unsynced) reopened->AdoptUnsynced(*unsynced);
                 if (request.kind == MigrationRequest::Kind::kDropSlot) {
-                    const auto at = table->slot_claims_.find(request.slot);
-                    if (at != table->slot_claims_.end()) {
-                        if (const auto claim = at->second.lock()) claim->valid.store(false, std::memory_order_release);
-                        table->slot_claims_.erase(at);
-                    }
-                    table->slot_ack_state_->pending.erase(request.slot);
+                    table->InvalidateFeedSlotClaims(request.slot);
+                    table->slot_ack_state_->Erase(request.slot);
                 }
                 table->EndExclusive(std::move(reopened), next_options);
             }
@@ -509,11 +523,11 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
         if (decided) {
             migration_health_->failed.store(true, std::memory_order_release);
             store.reset();
-            if (table && table_admitted && !serving_finished) RetireTable(*table, previous);
+            if (table && table_admitted && !serving_finished) RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
         } else {
             if (table && store && migration_health_->failed.load(std::memory_order_acquire)) {
                 store.reset();
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
             }
             if (table && store) {
                 try {
@@ -524,7 +538,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
                     store.reset();
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     std::string reason;
                     try { std::rethrow_exception(failure); }
                     catch (const std::exception& original) { reason = original.what(); }
@@ -555,8 +569,8 @@ bool ChecksStoredValues(const MigrationRequest& step) {
 }
 
 // The shape of a migration of several steps, checked before it waits for
-// anything: one table, no DROP TABLE, CREATE TABLE and a value check only
-// as the first step. Steps across tables need the cross-table commit.
+// anything: one table or grant target, no DROP TABLE, CREATE TABLE and a
+// value check only as the first step. The redo decision binds one table epoch.
 void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
     using Kind = MigrationRequest::Kind;
     if (steps.size() > cql::kMaxMigrationSteps)
@@ -566,7 +580,7 @@ void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
         const auto where = "step " + std::to_string(i + 1U) + " of the migration ";
         if (step.table != steps.front()->table)
             throw std::invalid_argument(where + "names '" + step.table + "' and step 1 names '" + steps.front()->table +
-                                        "'; the steps of one migration change one table, so migrate each table under its own name");
+                                        "'; use one table name or grant target per migration");
         if (step.kind == Kind::kDrop)
             throw std::invalid_argument(where + "drops the table; run DROP TABLE as a migration of its own");
         if (step.kind == Kind::kCreate && i != 0U)
@@ -714,6 +728,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 break;
             }
         }
+        RequireCompatibleIndexColumns(manifest.indexes, previous_schema, manifest.schema);
         if (const auto reason = UnsupportedSchemaReason(manifest.schema); !reason.empty()) throw std::invalid_argument(reason);
         manifest.geometry.block_bits = FixedBitsPerBlock(manifest.schema);
         (void)Geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
@@ -752,9 +767,13 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                         .store_id = prepared_create.table_id, .options = EncodeTableOptions(definition.options),
                         .schema = block_schema, .chunk_schema = geometry.chunk_schema(), .commit_owner = initial_root->commit_owner};
                     next_options = definition.options;
+                    CrashAfterUnitStep("1");
                     for (std::size_t i = 1U; i < steps.size(); ++i) {
                         const auto& step = *steps[i];
-                        if (step.kind == Kind::kAlter) apply_alter(step, i, staged_manifest);
+                        if (step.kind == Kind::kAlter) {
+                            apply_alter(step, i, staged_manifest);
+                            CrashAfterUnitStep(std::to_string(i + 1U));
+                        }
                         if (step.kind == Kind::kCreateSlot || step.kind == Kind::kDropSlot)
                             throw std::invalid_argument("CREATE SLOT and DROP SLOT on a table that the same migration creates run in a later migration");
                     }
@@ -772,7 +791,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     prepared_create.files.push_back({"tables/" + request.table + "/" + std::string(kStoreManifestFileName),
                         std::nullopt, std::move(bytes)});
                     prepared_create.files.push_back({"tables/" + request.table + "/" + std::string(kChunkIndexFileName),
-                        std::nullopt, LoadFile(staging / kChunkIndexFileName)});
+                        std::nullopt, LoadFile(staging / kChunkIndexFileName, kEmptyIndexInventoryBytes)});
                 } catch (const std::exception&) {
                     preparation_failure = std::current_exception();
                 }
@@ -863,7 +882,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             try { table->EndExclusive(std::move(store), previous); }
             catch (const std::exception& error) {
                 migration_health_->failed.store(true, std::memory_order_release);
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                 throw MigrationRecoveryRequiredError("cannot resume table '" + request.table + "' after migration retry: " + error.what());
             }
             drop_recorded_narrowing();
@@ -890,7 +909,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             std::chrono::system_clock::now().time_since_epoch()).count());
         journal.table = grants_only ? std::string{} : request.table;
         const auto add_file = [&](const std::filesystem::path& relative, std::vector<std::uint8_t> after) {
-            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir / relative), std::move(after)});
+            journal.files.push_back({relative.generic_string(), FileImage(config_.data_dir, relative), std::move(after)});
         };
         // The table's manifest as the steps change it, step by step.
         StoreManifest manifest = std::move(staged_manifest);
@@ -984,16 +1003,20 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     if (at != slots->slots.end()) {
                         if (!step.if_not_exists) throw std::invalid_argument("feed slot already exists: " + step.slot);
                         if (at->filters != filters) throw FeedSlotFiltersError("feed slot filters differ from existing slot");
+                        if (!at->partitions.empty()) throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
                         if (step.slot_owner_given && at->owner != step.slot_owner)
                             throw FeedSlotFiltersError("feed slot owner differs from existing slot");
                         break;
                     }
                     if (step.slot_owner) RequireValidFeedSlotOwner(*step.slot_owner);
+                    FeedSlotRecord created_slot{step.slot, 0U, false, filters, false, step.slot_owner};
                     (void)SerializeFeedSlotRecords(FeedSlotRecords{.epoch = journal.table_id, .durable_watermark = 0U,
-                        .slots = {{step.slot, 0U, false, filters, false, step.slot_owner}}, .dims = dims});
+                        .slots = {created_slot}, .dims = dims});
+                    RequireFeedSlotRoom(*slots, created_slot);
                     if (!filters.empty()) RequireFeature(store->features(), *FindFeature("slot_filters"));
                     prepare_baseline();
-                    slots->slots.push_back({step.slot, completed, false, filters, false, step.slot_owner});
+                    created_slot.written = completed;
+                    slots->slots.push_back(std::move(created_slot));
                     slots->filter_format = slots->filter_format || !filters.empty();
                     slots_changed = true;
                     break;
@@ -1022,7 +1045,9 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 case Kind::kDrop:
                     throw std::logic_error("RequireMigrationUnit admits no DROP TABLE step");
             }
-            CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + number + "_ONCE").c_str());
+            // CREATE and ALTER for a new table already ran against the private manifest.
+            if (!created || (step.kind != Kind::kCreate && step.kind != Kind::kAlter))
+                CrashAfterUnitStep(number);
         }
         if (!created && (manifest_changed || slots_changed)) {
             // A slot change carries the manifest too, which binds redo to the
@@ -1055,6 +1080,8 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
             store->HandOverUnsyncedOnClose(unsynced);
             store.reset();
+            if (unsynced->durability_failed_on_close)
+                throw std::runtime_error("a participating table failed a durability step while closing for migration");
         }
         CompleteMigrationJournal(config_.data_dir, journal);
         forget_staging();
@@ -1072,12 +1099,8 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             auto reopened = OpenStore(request.table, table->dir_, table->geometry().config(), 0U, next_options);
             if (unsynced) reopened->AdoptUnsynced(*unsynced);
             for (const auto& slot : dropped_slots) {
-                const auto at = table->slot_claims_.find(slot);
-                if (at != table->slot_claims_.end()) {
-                    if (const auto claim = at->second.lock()) claim->valid.store(false, std::memory_order_release);
-                    table->slot_claims_.erase(at);
-                }
-                table->slot_ack_state_->pending.erase(slot);
+                table->InvalidateFeedSlotClaims(slot);
+                table->slot_ack_state_->Erase(slot);
             }
             table->EndExclusive(std::move(reopened), next_options);
             serving_finished = true;
@@ -1090,11 +1113,11 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             migration_health_->failed.store(true, std::memory_order_release);
             forget_staging();
             store.reset();
-            if (table && table_admitted && !serving_finished) RetireTable(*table, previous);
+            if (table && table_admitted && !serving_finished) RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
         } else {
             if (table && store && migration_health_->failed.load(std::memory_order_acquire)) {
                 store.reset();
-                RetireTable(*table, previous);
+                RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
             }
             if (table && store) {
                 try {
@@ -1105,7 +1128,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 } catch (const std::exception& restore_error) {
                     migration_health_->failed.store(true, std::memory_order_release);
                     store.reset();
-                    RetireTable(*table, previous);
+                    RetireTable(*table, previous, FeedEndCause::kMigrationRecovery);
                     std::string reason;
                     try { std::rethrow_exception(failure); }
                     catch (const std::exception& original) { reason = original.what(); }

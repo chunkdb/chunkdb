@@ -21,9 +21,13 @@ namespace {
 constexpr std::string_view kScenarios = "world,canvas,simulation";
 constexpr std::array<std::string_view, 3> kScenarioNames = {"world", "canvas", "simulation"};
 constexpr std::array<std::string_view, 6> kKinds = {"ping", "set_block", "get_block", "set_chunk", "get_chunk", "get_area"};
-constexpr std::array<std::string_view, 6> kBuildFields = {"source_commit", "source_state", "build_type",
-                                                         "benchmark_source_sha256", "chunk_width_blocks",
-                                                         "chunk_height_blocks"};
+constexpr std::array<std::string_view, 9> kBuildFields = {
+    "source_commit", "source_state", "build_type", "benchmark_source_sha256",
+    "chunk_width_blocks", "chunk_height_blocks", "chunk_lock_mode", "failpoints", "commit_time_mode",
+};
+constexpr std::array<std::string_view, 5> kMatchingBuildFields = {
+    "chunk_width_blocks", "chunk_height_blocks", "build_type", "chunk_lock_mode", "failpoints",
+};
 constexpr int kResamples = 100000;
 constexpr std::uint64_t kBootstrapSeed = 20261011;
 
@@ -459,6 +463,17 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
                                         "; rebuild both benchmarks with reporting support");
         }
     }
+    if (!GetItem(report, "failpoints").IsBool()) {
+        Fail(ErrorKind::kValue, "Invalid benchmark failpoints metadata (expected a boolean)");
+    }
+    const Value& commit_time_mode = GetItem(report, "commit_time_mode");
+    if (!PyEqual(commit_time_mode, S("wall-clock")) && !PyEqual(commit_time_mode, S("constant"))) {
+        Fail(ErrorKind::kValue, "Invalid benchmark commit_time_mode metadata");
+    }
+    const Value& lock_mode = GetItem(report, "chunk_lock_mode");
+    if (!PyEqual(lock_mode, S("serial-mutex")) && !PyEqual(lock_mode, S("shared-mutex"))) {
+        Fail(ErrorKind::kValue, "Invalid benchmark chunk_lock_mode metadata");
+    }
     if (!IsHexDigest(GetItem(report, "benchmark_source_sha256"))) {
         Fail(ErrorKind::kValue, "Invalid benchmark source SHA256");
     }
@@ -794,15 +809,15 @@ std::string CanonicalWatch(std::string watch) {
 
 Value SummarizeProfile(const Value& name, const Value& mode, const Value& requests, const Value& clients,
                        const Value& keyspace, const Value& gates, const Value& samples, const Value& budget,
-                       const Value& watch, bool watch_both) {
+                       const Value& watch, bool watch_both, bool commit_time_experiment) {
     if (!samples.IsObject()) {
         Fail(ErrorKind::kAttribute, "'" + TypeName(samples) + "' object has no attribute 'items'");
     }
     Value builds = Value::Object();
     std::vector<Value> observations;
     for (const Member& member : samples.Members()) {
-        if (watch_both) {
-            const auto expected_watch = Value::Str(CanonicalWatch(watch.AsString()));
+        if (watch_both || commit_time_experiment) {
+            const auto expected_watch = watch_both ? S(CanonicalWatch(watch.AsString())) : S("");
             for (const auto& sample : member.value.Items()) {
                 if (!PyEqual(GetOr(GetItem(sample, "report"), "watch"), expected_watch))
                     Fail(ErrorKind::kValue, "Subscriber settings do not match the raw benchmark report");
@@ -840,10 +855,29 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
         }
         builds.Set(member.key, std::move(build));
     }
-    for (const std::string_view field : {"chunk_width_blocks", "chunk_height_blocks", "build_type"}) {
+    for (const std::string_view field : kMatchingBuildFields) {
         if (!PyEqual(GetItem(GetItem(builds, "before"), field), GetItem(GetItem(builds, "after"), field))) {
-            Fail(ErrorKind::kValue, "Compared builds must use the same geometry and build type");
+            Fail(ErrorKind::kValue, "Compared builds must use the same " + std::string(field));
         }
+    }
+    const auto& before_time = GetItem(GetItem(builds, "before"), "commit_time_mode");
+    const auto& after_time = GetItem(GetItem(builds, "after"), "commit_time_mode");
+    if (commit_time_experiment) {
+        const auto& before = GetItem(builds, "before");
+        const auto& after = GetItem(builds, "after");
+        const auto& commit = GetItem(before, "source_commit");
+        if (!commit.IsString() || commit.AsString().empty() || commit.AsString() == "unknown" ||
+            !PyEqual(commit, GetItem(after, "source_commit")) ||
+            !PyEqual(GetItem(before, "source_state"), S("clean")) ||
+            !PyEqual(GetItem(after, "source_state"), S("clean")) ||
+            !PyEqual(GetItem(before, "benchmark_source_sha256"), GetItem(after, "benchmark_source_sha256"))) {
+            Fail(ErrorKind::kValue, "--commit-time-experiment requires matching clean source provenance");
+        }
+        if (!PyEqual(before_time, S("constant")) || !PyEqual(after_time, S("wall-clock"))) {
+            Fail(ErrorKind::kValue, "--commit-time-experiment requires constant before and wall-clock after");
+        }
+    } else if (!PyEqual(before_time, after_time)) {
+        Fail(ErrorKind::kValue, "Compared builds must use the same commit_time_mode");
     }
     Value results = Value::Array();
     bool any_unknown = false;
@@ -1173,7 +1207,10 @@ std::string RenderMarkdown(const Value& report) {
             lines.push_back(Capitalize(member.key) + ": `" + PyStr(GetItem(build, "source_commit")) + "` (" +
                             PyStr(GetItem(build, "source_state")) + "), " + PyStr(GetItem(build, "build_type")) +
                             "; chunk " + PyStr(GetItem(build, "chunk_width_blocks")) + "x" +
-                            PyStr(GetItem(build, "chunk_height_blocks")) + "; binary SHA256 `" +
+                            PyStr(GetItem(build, "chunk_height_blocks")) + "; locks " +
+                            PyStr(GetItem(build, "chunk_lock_mode")) + "; failpoints " +
+                            (GetItem(build, "failpoints").AsBool() ? "on" : "off") + "; commit time " +
+                            PyStr(GetItem(build, "commit_time_mode")) + "; binary SHA256 `" +
                             PyStr(GetItem(build, "binary_sha256")) + "`; benchmark source SHA256 `" +
                             PyStr(GetItem(build, "benchmark_source_sha256")) + "`.");
         }
@@ -1800,6 +1837,8 @@ constexpr std::string_view kHelp =
     "  --watch-both WATCH    attach TABLE[:N][:slots] watches to both builds\n"
     "  --json [FILE]         write full artifact JSON; omit FILE for stdout\n"
     "  --markdown [FILE]     write pasteable Markdown; omit FILE for stdout\n"
+    "  --commit-time-experiment\n"
+    "                        compare constant before and wall-clock after from the same clean source\n"
     "  --noise-floor         same-binary window-start calibration without older reference\n"
     "  --window-id WINDOW_ID\n"
     "                        coordinator-assigned measurement window identity\n"
@@ -1819,6 +1858,7 @@ struct Options {
     std::optional<std::string> json;
     std::optional<std::string> markdown;
     bool noise_floor = false;
+    bool commit_time_experiment = false;
     std::optional<std::string> window_id;
     std::optional<std::string> noise_reference;
     BigInt relaxed_concurrency = BigInt(4);
@@ -1832,7 +1872,7 @@ struct OptionSpec {
     Arity arity;
 };
 
-constexpr std::array<OptionSpec, 12> kOptionSpecs = {{
+constexpr std::array<OptionSpec, 13> kOptionSpecs = {{
     {"--help", Arity::kHelp},
     {"--runs", Arity::kOne},
     {"--budget", Arity::kOne},
@@ -1842,6 +1882,7 @@ constexpr std::array<OptionSpec, 12> kOptionSpecs = {{
     {"--json", Arity::kOptional},
     {"--markdown", Arity::kOptional},
     {"--noise-floor", Arity::kFlag},
+    {"--commit-time-experiment", Arity::kFlag},
     {"--window-id", Arity::kOne},
     {"--noise-reference", Arity::kOne},
     {"--relaxed-concurrency", Arity::kOne},
@@ -2140,7 +2181,8 @@ Options ParseOptions(const std::vector<std::string>& args) {
                     throw UsageError{"argument " + option + ": ignored explicit argument " +
                                      PyRepr(Value::Str(*explicit_value))};
                 }
-                options.noise_floor = true;
+                if (option == "--commit-time-experiment") options.commit_time_experiment = true;
+                else options.noise_floor = true;
                 break;
             case Arity::kOne:
                 if (explicit_value) {
@@ -2273,6 +2315,12 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
     }
     const bool watch_both = options.watch_both.has_value();
     if (watch_both) options.watch = options.watch_both;
+    if (options.noise_floor && options.commit_time_experiment) {
+        return usage_error("--commit-time-experiment cannot be used with --noise-floor");
+    }
+    if (options.commit_time_experiment && options.watch && !watch_both) {
+        return usage_error("--commit-time-experiment requires symmetric WATCH settings; use --watch-both");
+    }
     const bool watch_set = options.watch && !options.watch->empty();
     const bool reference_set = options.noise_reference && !options.noise_reference->empty();
     if (StripText(*options.window_id).empty() || (options.noise_floor && ((watch_set && !watch_both) || reference_set))) {
@@ -2336,7 +2384,8 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
         Value report = Value::Object();
         report.Set("schema_version", I(2));
         report.Set("window_id", Value::Str(*options.window_id));
-        report.Set("measurement_kind", S(options.noise_floor ? "noise-floor" : "source-comparison"));
+        report.Set("measurement_kind", S(options.noise_floor ? "noise-floor" :
+            options.commit_time_experiment ? "commit-time-experiment" : "source-comparison"));
         report.Set("paired_method", BootstrapMethod());
         report.Set("noise_reference", std::move(reference));
         report.Set("started_utc", Value::Str(IsoUtc(started)));
@@ -2382,7 +2431,8 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
             report.Find("profiles")->Append(SummarizeProfile(S(profile.name), S(profile.mode), I(profile.requests),
                                                              I(profile.clients), I(profile.keyspace),
                                                              Value::Bool(profile.gates), samples,
-                                                             Value::Float(options.budget), watch, watch_both));
+                                                             Value::Float(options.budget), watch, watch_both,
+                                                             options.commit_time_experiment));
         }
         if (options.noise_floor) {
             std::vector<std::string_view> fields(kBuildFields.begin(), kBuildFields.end());

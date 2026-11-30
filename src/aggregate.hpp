@@ -9,7 +9,7 @@
 #include "chunkdb/chunk_layout.hpp"
 #include "cql.hpp"
 
-// AGGREGATE (docs/reference/AGGREGATE.md): COUNT(*), SUM, MIN, MAX and AVG
+// AGGREGATE (docs/reference/aggregate/aggregate.md): COUNT(*), SUM, MIN, MAX and AVG
 // over the present blocks of chunks.
 namespace chunkdb {
 

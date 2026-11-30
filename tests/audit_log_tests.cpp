@@ -4,10 +4,13 @@
 
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -157,6 +160,17 @@ void TestLoginEvents() {
     assert(!Contains(ReadAll(e.audit_path), "SCRAM"));
 }
 
+void TestRejectedHelloWithOptionsNamesUser() {
+    Engine e;
+    auto session = e.Session(11);
+    const auto response = e.Run(session, "HELLO 3 USER admin $1 WITH statement_timeout_ms = -1");
+    assert(response.starts_with("-ERR INVALID_ARGUMENT reason=option_value"));
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 1U);
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":11", "\"ok\":false",
+                     "\"user\":\"admin\"", "\"reason\":\"invalid_login\""});
+}
+
 // Logins that channel binding refuses: one bound to another connection, one
 // not bound on a server that requires it, and one not bound for a user that
 // requires it.
@@ -195,6 +209,15 @@ void TestChannelBindingEvents() {
         LineWith(lines, {"\"event\":\"login\"", "\"connection\":22", "\"ok\":true"});
         LineWith(lines, {"\"event\":\"login\"", "\"connection\":24", "\"user\":\"admin\"", "\"ok\":false",
                          "\"error_code\":\"AUTH_FAILED\"", "\"reason\":\"channel_binding_required\""});
+    }
+    {
+        Engine e(chunkdb::EngineConfig{.max_auth_failures = 1U});
+        auto relayed = tls(e, 25);
+        assert(bound_login(e, relayed, relay).starts_with(
+            "-ERR AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding "));
+        assert(relayed.close_after_reply);
+        LineWith(Lines(e.audit_path), {"\"connection\":25", "\"user\":\"admin\"", "\"error_code\":\"AUTH_FAILED\"",
+                                      "\"reason\":\"channel_binding\""});
     }
     chunkdb::EngineConfig config;
     config.require_channel_binding = true;
@@ -464,20 +487,68 @@ void TestJsonEscaping() {
 // name, so a client cannot put arbitrary or oversized bytes into the log.
 void TestInvalidUserNames() {
     Engine e;
-    const std::string names[] = {"Admin", std::string(200, 'a'), "\xff\xfe"};
+    const std::string names[] = {"Admin", std::string(200, 'a'), "\xff\xfe", "admin!", "admin\r!"};
     std::uint64_t id = 20;
     for (const auto& name : names) {
         auto session = e.Session(id++);
         assert(e.Login(session, name, std::nullopt).rfind("-ERR", 0) == 0);
     }
     const auto lines = Lines(e.audit_path);
-    assert(lines.size() == 3U);
+    assert(lines.size() == std::size(names));
     for (const auto& line : lines) {
         assert(Contains(line, "\"user\":\"\"") && Contains(line, "\"reason\":\"invalid_user_name\""));
         assert(line.size() < 300U);
     }
     const auto all = ReadAll(e.audit_path);
     assert(!Contains(all, "Admin") && !Contains(all, std::string(200, 'a')) && !Contains(all, "\xff"));
+}
+
+void TestHelloRequiresASeparatedUserField() {
+    Engine e;
+    const auto login = chunkdb::scram::StartClientLogin(kAdmin, chunkdb::scram::NewNonce());
+    auto session = e.Session(30);
+    assert(e.Run(session, "HELLO 3 USER admin$1", {login.first}).starts_with("-ERR SYNTAX "));
+    assert(session.pending_login == nullptr);
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 1U);
+    LineWith(lines, {"\"connection\":30", "\"user\":\"\"", "\"reason\":\"invalid_user_name\""});
+}
+
+void TestAuditQueueDropsNewest() {
+    Engine e;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool blocked = false;
+    bool released = false;
+    const std::function<void()> hook = [&] {
+        std::unique_lock lock(mutex);
+        blocked = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+    };
+    e.audit->SetBeforeWriteHookForTests(&hook);
+    chunkdb::AuditLog::Event event{.event = "login", .user = kAdmin, .peer = kPeer};
+    event.connection = 1U;
+    e.audit->Enqueue(event);
+    {
+        std::unique_lock lock(mutex);
+        assert(changed.wait_for(lock, std::chrono::seconds(5), [&] { return blocked; }));
+    }
+    for (std::uint64_t id = 2U; id <= 258U; ++id) {
+        event.connection = id;
+        e.audit->Enqueue(event);
+    }
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    changed.notify_all();
+    e.audit->DrainPendingForTests();
+    e.audit->SetBeforeWriteHookForTests(nullptr);
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 257U);
+    assert(Contains(lines.front(), "\"connection\":1,"));
+    assert(Contains(lines.back(), "\"connection\":257,"));
 }
 
 class LogCapture {
@@ -603,6 +674,7 @@ int main() {
         assert(!Contains(ReadAll(e.audit_path), kPassword));
     }
     TestLoginEvents();
+    TestRejectedHelloWithOptionsNamesUser();
     TestChannelBindingEvents();
     TestAdmissionLoginEvents();
     TestCredentialsChangedDuringLoginEvents();
@@ -613,6 +685,8 @@ int main() {
     TestFileAndReopen();
     TestJsonEscaping();
     TestInvalidUserNames();
+    TestHelloRequiresASeparatedUserField();
+    TestAuditQueueDropsNewest();
     TestSlowStatements();
     TestLoginLimits();
     std::printf("audit log tests passed\n");

@@ -91,7 +91,10 @@ class ChunkVars {
     // The entries in ascending key order: `for (const auto entry : vars)`.
     [[nodiscard]] Iterator begin() const noexcept { return Iterator(this, 0); }
     [[nodiscard]] Iterator end() const noexcept { return Iterator(this, offsets_.size()); }
+    // The first entry with a key at or above `key`.
+    [[nodiscard]] Iterator lower_bound(VarKey key) const noexcept { return Iterator(this, LowerBound(key)); }
     [[nodiscard]] Entry entry(std::size_t index) const;
+    [[nodiscard]] std::size_t ColumnEntryCount(std::uint32_t column_id) const noexcept;
 
     // The value at `key`; valid until this ChunkVars changes.
     [[nodiscard]] std::optional<std::span<const std::uint8_t>> Find(VarKey key) const noexcept;
@@ -124,6 +127,8 @@ class ChunkVars {
     // kVarMaxChunkBytesLimit bytes. Which columns and values the table
     // allows is the caller's to check.
     [[nodiscard]] static ChunkVars Decode(const std::uint8_t* data, std::size_t size, std::size_t block_count);
+    // Checks the same encoding without keeping bytes or an entry index.
+    static void ValidateEncoding(std::span<const std::uint8_t> bytes, std::size_t block_count);
 
     friend bool operator==(const ChunkVars& lhs, const ChunkVars& rhs) noexcept {
         return lhs.data_ == rhs.data_;
