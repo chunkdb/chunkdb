@@ -222,21 +222,31 @@ void ArchiveFilterMatchesTheWatchFilter() {
     const auto run = [&](const std::string& statement) {
         const auto reply = engine.Execute(session, statement + "\r\n");
         test::RequireReply(!reply.empty() && !reply.starts_with('-'), reply, "success for " + statement);
+        return reply;
     };
     run("CREATE TABLE t (n u8, label text(128) NULL) CHUNK 4 x 4 CHUNK COLUMNS (owner u8 NULL)");
     const auto table = catalog->Find("t");
     const auto slot = table->CreateFeedSlot("all");
-    run("SET BLOCK 0 0 IN t n = 1, label = 'a'");
-    run("BEGIN");
-    run("SET BLOCK 1 1 IN t n = 2, label = 'b'");
-    run("SET BLOCK 5 0 IN t n = 3, label = 'c'");
-    run("COMMIT");
+    const auto before = feed_test::VersionReply(run("SET BLOCK 0 0 IN t n = 1, label = 'a'"));
+    feed_test::ExpectReply(run("BEGIN"), "+OK\r\n");
+    feed_test::ExpectReply(run("SET BLOCK 1 1 IN t n = 2, label = 'b'"), "_\r\n");
+    feed_test::ExpectReply(run("SET BLOCK 5 0 IN t n = 3, label = 'c'"), "_\r\n");
+    const auto committed = feed_test::VersionReply(run("COMMIT"));
     run("SET BLOCK 0 0 IN t n = 1, label = 'd'");
     run("SET CHUNK 0 0 IN t META owner = 4");
     run("SET CHUNK 1 0 IN t META owner = 5");
     run("DELETE BLOCK 0 0 FROM t");
     run("SET BLOCK 4 4 IN t n = 9");
     FeedSlotTestAccess::Sync(*table);
+    {
+        auto unfiltered = table->ReadFeedArchive({slot.position.epoch, before});
+        const auto change = unfiltered.Next();
+        assert(change && change->kind == FeedEntry::Kind::kChange && change->position.revision == committed);
+        feed_test::EqualBlocks({
+            {{0, 0}, 1, 1, std::nullopt, std::vector<ColumnValue>{std::uint64_t{2}, std::string("b")}, 1U, 1U},
+            {{1, 0}, 5, 0, std::nullopt, std::vector<ColumnValue>{std::uint64_t{3}, std::string("c")}, 1U, 0U},
+        }, change->blocks);
+    }
     const auto geometry = table->geometry();
     const auto n = geometry.layout().schema().columns[0].id, label = geometry.layout().schema().columns[1].id;
     const FeedArea area{{0, 0}, {0, 0}};

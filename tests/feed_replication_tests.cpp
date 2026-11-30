@@ -129,7 +129,8 @@ Resp ReadCommit(const FeedEntry& entry, std::size_t dims, std::string_view table
 }
 
 struct Fixture {
-    explicit Fixture(std::string name, std::chrono::milliseconds linger = {}, std::size_t feed_total_bytes = 0U)
+    explicit Fixture(std::string name, std::chrono::milliseconds linger = {}, std::size_t feed_total_bytes = 0U,
+        std::chrono::milliseconds txn_duration = txn_test::kTxnDuration)
         : dir(std::move(name)),
         catalog([&] {
             auto config = feed_test::Config(dir.path());
@@ -138,7 +139,7 @@ struct Fixture {
             config.expiry_interval = std::chrono::milliseconds{0};
             return std::make_shared<TableCatalog>(config);
         }()),
-        engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog) {
+        engine({.require_auth = false, .txn_max_duration = txn_duration}, catalog) {
         assert(Run("HELLO 3").find("replication_watch") != std::string::npos);
     }
     std::string Run(std::string_view line, std::span<const std::optional<std::string>> arguments = {}) {
@@ -246,9 +247,7 @@ void TransactionsAndSchema() {
     test::RequireReply(first == "_\r\n", first, "null after staging the first SET BLOCK");
     const auto second = f.Run("SET BLOCK 0 0 2 IN t n = 2");
     test::RequireReply(second == "_\r\n", second, "null after staging the second SET BLOCK");
-    const auto reply = f.Run("COMMIT");
-    test::RequireReply(reply.starts_with(':') || reply.starts_with('('), reply, "a COMMIT revision");
-    const auto commit_revision = Unsigned(Parse(reply));
+    const auto commit_revision = feed_test::VersionReply(f.Run("COMMIT"));
     const auto commit = feed_test::Next(*replica);
     const auto decoded = ReadCommit(*commit, 3U);
     assert(commit->position.revision == commit_revision && decoded.items[6].items.size() == 2U);
@@ -281,6 +280,32 @@ void TransactionsAndSchema() {
     assert(rows->position.revision == revision && rows->schema_version == 3U && revision > checked->position.revision);
     const auto& row = rows_push.items[6].items.front().items[5].items[0].items.front().items;
     assert(row[2].text == "-1");
+}
+
+void ExpiredTransactionDoesNotPublish() {
+    const auto duration = EngineConfig{}.txn_max_duration;
+    Fixture f("chunkdb-replication-txn-expired", {}, 0U, duration);
+    f.Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    auto table = f.catalog->Require("t");
+    auto replica = table->SubscribeFeed(Replication());
+    auto ordinary = table->SubscribeFeed();
+    f.Ok("BEGIN");
+    feed_test::ExpectReply(f.Run("SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+    feed_test::ExpectReply(f.Run("SET BLOCK 2 0 IN t n = 2"), "_\r\n");
+    assert(f.session.transaction);
+    f.session.transaction->started -= duration;
+    feed_test::ExpectReply(f.Run("COMMIT"), "-ERR CONFLICT reason=duration the transaction ran longer than " +
+        std::to_string(duration.count()) + " ms\r\n");
+    assert(!f.session.transaction);
+    feed_test::ExpectReply(f.Run("GET BLOCK 0 0 FROM t"), "_\r\n");
+    feed_test::ExpectReply(f.Run("GET BLOCK 2 0 FROM t"), "_\r\n");
+
+    // Read through a later write so a queued feed entry cannot escape the check.
+    const auto revision = feed_test::VersionReply(f.Run("SET BLOCK 0 2 IN t n = 3"));
+    const auto replicated = feed_test::Next(*replica);
+    const auto changed = feed_test::Next(*ordinary);
+    assert(replicated->kind == FeedEntry::Kind::kReplication && replicated->position.revision == revision);
+    assert(changed->kind == FeedEntry::Kind::kChange && changed->position == replicated->position);
 }
 
 void CollectionAndCatchUp() {
@@ -560,6 +585,7 @@ int main() {
     ExactRowsAndForms();
     ExpiryProducesForm();
     TransactionsAndSchema();
+    ExpiredTransactionDoesNotPublish();
     CollectionAndCatchUp();
     OrdersConcurrentCommits();
     OrdersInlineCollectionAfterItsWrite();
