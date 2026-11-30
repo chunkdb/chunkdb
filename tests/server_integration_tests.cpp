@@ -32,6 +32,7 @@
 #include "feed_phase_watchdog.hpp"
 #include "listener_port_test_utils.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 #include "../src/audit_log.hpp"
 #include "../src/change_feed.hpp"
 #include "../src/proxy_protocol.hpp"
@@ -7984,7 +7985,8 @@ template <typename Client> void TestWatchProtocol(bool tls) {
     config.worker_threads = 2;
     config.tls_enabled = tls;
     config.max_watches = 2;
-    ServerHarness harness(tls ? "watch-tls" : "watch-plain", BaseStoreConfig(), chunkdb::EngineConfig{}, config);
+    ServerHarness harness(tls ? "watch-tls" : "watch-plain", BaseStoreConfig(),
+        chunkdb::EngineConfig{.txn_max_duration = chunkdb::txn_test::kTxnDuration}, config);
     Client writer("127.0.0.1", harness.port); writer.SetReadDeadline(std::chrono::seconds(15)); writer.Login();
     writer.SendLine("CREATE TABLE t (n u8, label text(100), active bool, weight f32, flags bits(3), blob bytes(10)) CHUNK 4 x 4");
     assert(writer.ReadLine() == "+OK\r\n");
@@ -8013,9 +8015,14 @@ template <typename Client> void TestWatchProtocol(bool tls) {
     assert(row[0].value == "7" && row[1].value == "hello" && row[2].value == "t" && row[3].value == "1.5");
     assert(row[4].value == std::string(1, '\x05') && row[5].value == std::string("\0\xff", 2));
     assert(ReadFeedReply(area) == change);
-    writer.SendLine("BEGIN"); assert(writer.ReadLine() == "+OK\r\n");
-    writer.SendLine("SET BLOCK 0 0 IN t n = 8"); assert(writer.ReadLine() == "_\r\n");
-    writer.SendLine("SET BLOCK 4 0 IN t n = 9"); assert(writer.ReadLine() == "_\r\n");
+    const auto expect = [&](const std::string& statement, const std::string& expected) {
+        writer.SendLine(statement);
+        const auto reply = writer.ReadLine();
+        chunkdb::test::RequireReply(reply == expected, reply, expected);
+    };
+    expect("BEGIN", "+OK\r\n");
+    expect("SET BLOCK 0 0 IN t n = 8", "_\r\n");
+    expect("SET BLOCK 4 0 IN t n = 9", "_\r\n");
     writer.SendLine("COMMIT"); const auto committed = ReadVersion(writer);
     const auto transaction = ReadFeedReply(whole);
     assert(transaction.items[2].value == std::to_string(committed) && committed > revision);

@@ -2,12 +2,20 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <thread>
 #include <utility>
 
 namespace chunkdb::test {
+
+inline void RequireReply(bool matches, const std::string& actual, const std::string& expected) {
+    if (matches) return;
+    std::fprintf(stderr, "expected [%s], got [%s]\n", expected.c_str(), actual.c_str());
+    std::abort();
+}
 
 class ScopedTempDir {
   public:

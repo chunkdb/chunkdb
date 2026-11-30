@@ -1,17 +1,21 @@
 #pragma once
 
 #include <cassert>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 #include "change_feed.hpp"
 #include "catalog_test_utils.hpp"
 #include "chunkdb/bit_codec.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 
 namespace chunkdb::feed_test {
@@ -25,6 +29,18 @@ inline CatalogConfig Config(const std::filesystem::path& dir) {
 }
 inline std::shared_ptr<Table> CreateDefault(TableCatalog& catalog, bool if_not_exists = false) {
     return test::CreateBitsTable(catalog, txn_test::Config({}).geometry, if_not_exists);
+}
+inline void ExpectReply(const std::string& reply, const std::string& expected) {
+    test::RequireReply(reply == expected, reply, expected);
+}
+inline std::uint64_t VersionReply(const std::string& reply) {
+    test::RequireReply(reply.size() > 3U && reply.ends_with("\r\n") &&
+        (reply.starts_with(':') || reply.starts_with('(')), reply, "an unsigned RESP revision");
+    const auto* end = reply.data() + reply.size() - 2U;
+    std::uint64_t revision = 0U;
+    const auto [parsed, error] = std::from_chars(reply.data() + 1U, end, revision);
+    test::RequireReply(error == std::errc{} && parsed == end, reply, "an unsigned RESP revision");
+    return revision;
 }
 inline std::shared_ptr<const FeedEntry> Next(FeedSubscription& sub) {
     auto entry = sub.Next(10s);
