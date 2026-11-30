@@ -295,6 +295,7 @@ struct TableIndexDefinition {
 inline constexpr std::size_t kMaxTableIndexes = 16U;
 inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;
 class TableSecondaryIndexes;
+struct TableIndexBuild;
 class StatementMutex;
 struct StoreManifest;
 
@@ -1450,6 +1451,7 @@ class ChunkStore {
   private:
     friend class StoreResources;
     friend class TableCatalog;
+    friend struct TableIndexBuild;
     friend class Table;
     friend class CommandEngine;
     friend class ChangeFeed;
@@ -2069,7 +2071,6 @@ class ChunkStore {
     void PrepareCoordinateIndex();
     void InitializeCoordinateIndex();
     void InitializeSecondaryIndexes(const StoreManifest& manifest);
-    void BuildSecondaryIndex(const TableIndexDefinition& definition);
     using IndexCheckpoint = void (*)(ChunkStore&);
     static void SkipSecondaryIndexFlush(ChunkStore&) noexcept {}
     static void FlushSecondaryIndexes(ChunkStore& store);

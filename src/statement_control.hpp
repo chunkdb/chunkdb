@@ -101,6 +101,7 @@ class ScopedStatementControl {
 };
 
 void CheckStatementCancellation();
+[[nodiscard]] StatementControl* CurrentStatementControl() noexcept;
 void EnterStatementDecision();
 // Reports the current statement's progress; does nothing outside a statement.
 void ReportStatementProgress(const StatementProgress& progress);

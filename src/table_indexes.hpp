@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <exception>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
+#include <stop_token>
 
 #include "chunk_store_internal.hpp"
 #include "chunkdb/statement_mutex.hpp"
@@ -17,6 +19,7 @@ namespace chunkdb {
 inline constexpr std::size_t kTableIndexStageBytes = 64U * 1024U * 1024U;
 
 struct StoreManifest;
+struct TableIndexBuild;
 class IndexRecoveryError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -47,6 +50,7 @@ class TableSecondaryIndexes {
         std::uint32_t id = 0U;
         std::uint32_t prefix = 0U;
         std::unique_ptr<SecondaryIndex> layers{};
+        std::optional<std::stop_source> build_stop{};
     };
     std::vector<Index> indexes{};
     std::size_t staging_budget = kTableIndexStageBytes;
@@ -67,6 +71,26 @@ class TableSecondaryIndexes {
     void NoteFailedLayersLocked() noexcept;
     void FlushLocked();
 };
+
+struct TableIndexBuild {
+    TableIndexDefinition definition{};
+    std::weak_ptr<ChunkStore> store_owner{};
+    std::stop_source stop{};
+    std::atomic<std::uint64_t> chunks_done{0U};
+    std::atomic<std::uint64_t> chunks_total{0U};
+    std::mutex mutex;
+    std::condition_variable completed;
+    bool finished = false;
+    [[nodiscard]] SecondaryIndex::BuildBase Scan(ChunkStore& store, const std::optional<ChunkCoord>& last,
+        const std::filesystem::path& directory, std::uint64_t generation);
+};
+
+[[nodiscard]] TableSecondaryIndexes::Index PrepareTableIndexBuild(
+    const std::filesystem::path& root, const StoreManifest& manifest, const ChunkLayout& layout, const TableIndexBuild& build);
+void RemoveTableIndexBuildWorkspace(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id);
+#ifdef CHUNKDB_FAILPOINTS
+void SetIndexBuildScanHookForTests(const std::function<void(std::stop_token)>* hook) noexcept;
+#endif
 
 // Select the write path before any chunk locks. The unindexed specialization
 // reuses this decision through commit and inline checkpointing.

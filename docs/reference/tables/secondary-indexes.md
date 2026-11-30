@@ -12,16 +12,18 @@ Drop an index before dropping, renaming or changing the type of its column.
 Followers can have local index definitions, and APPLY maintains their entries.
 Indexed writes on the same table share staging space. Large writes can take longer and require temporary disk space in the index directories while the server sorts their entries.
 
-CREATE INDEX waits for the table's active work and holds the table while it builds the index from existing chunks. SHOW CONNECTIONS reports `chunks_done` and `chunks_total` while it builds.
-CANCEL, KILL CONNECTION or a statement timeout before publication leaves the definition absent and removes the owned build files.
+CREATE INDEX builds from existing chunks on a worker while other connections can read and write the table. Changes made during the scan are included when the index becomes ready. CREATE INDEX returns OK after publication. The server drains active requests before it starts capture and again before it publishes the result.
+Outside a transaction, DESCRIBE shows `chunks_done` and an estimated `chunks_total` during the build. SHOW CONNECTIONS shows those counts for the waiting CREATE INDEX. Queries can use the index once its state is `ready`.
+DROP INDEX cancels an in-progress build and waits for it to finish. The CREATE INDEX connection receives `reason=index_build_cancelled`. CANCEL, KILL CONNECTION, or a statement timeout before publication also cancels the build. A writer restart discards a build whose definition was never published.
 If the server cannot confirm the manifest replacement is durable, it returns OUTCOME_UNKNOWN and fences the table. RECOVER TABLE or a restart settles the definition.
-If the definition is durable and reopening fails, the reply is INTERNAL with `reason=index_ddl_committed`. Run RECOVER TABLE to reopen with the committed definition.
+If a definition change is durable and the table cannot resume service, the reply is INTERNAL with `reason=index_ddl_committed`. Run RECOVER TABLE to reopen the table.
 Writer startup preserves index directories with damaged ownership records and rebuilds their indexes in replacement directories. If index recovery fails, the affected table is fenced until RECOVER TABLE succeeds.
 IF NOT EXISTS succeeds when the index name exists, and IF EXISTS succeeds when the index name is absent. An unguarded conflict or missing name returns INVALID_ARGUMENT with `reason=index_exists` or `reason=index_not_found`.
+One build can run per table. A concurrent CREATE INDEX returns `reason=index_build_in_progress`. IF NOT EXISTS on the active name returns OK while the original build continues.
 
 DESCRIBE adds an `indexes` array when the table has indexes.
-Each entry has `name`, `column`, `prefix` (an integer for a prefix index and null for a fixed-width index), and `state` (`ready`).
-CREATE INDEX and DROP INDEX change that same array in [WATCH CATALOG](../feed/watch-catalog.md#watch-catalog), which emits a table `alter`.
+Each entry has `name`, `column`, `prefix` (an integer for a prefix index and null for a fixed-width index), and `state` (`building` or `ready`). A building entry includes its chunk counters.
+Publication and removal of a ready index change the committed array in [WATCH CATALOG](../feed/watch-catalog.md#watch-catalog), which emits a table `alter`.
 [GET BLOCKS by value](../blocks/block-value-lookups.md) and [larger rectangular GET BLOCKS filters](../chunks/chunk-statements.md#arguments) can use these indexes.
 
 [Table reference index](../TABLES.md)

@@ -1134,8 +1134,10 @@ Geometry Table::geometry() const {
     return geometry_;
 }
 
-TableInfo Table::Info() const {
+TableInfo Table::Info(bool include_build) const {
     std::lock_guard lock(mutex_);
+    const auto* build = include_build && index_build_ && index_build_->store_owner.lock() == store_
+        ? index_build_.get() : nullptr;
     return TableInfo{
         .name = name_,
         .store_id = store_id_,
@@ -1147,6 +1149,9 @@ TableInfo Table::Info() const {
         .chunk_schema = geometry_.chunk_schema(),
         .follower = follower_,
         .indexes = indexes_ ? *indexes_ : std::vector<TableIndexDefinition>{},
+        .building_index = build ? std::optional(build->definition) : std::nullopt,
+        .index_chunks_done = build ? build->chunks_done.load(std::memory_order_relaxed) : 0U,
+        .index_chunks_total = build ? build->chunks_total.load(std::memory_order_relaxed) : 0U,
     };
 }
 
@@ -2803,7 +2808,7 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
     if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
     auto metadata = LockFeatureMetadataShared();
     const auto table = Require(table_name);
-    std::lock_guard ddl(table->ddl_mutex_);
+    std::unique_lock ddl(table->ddl_mutex_);
     bool uncertain = false;
     // Publish while this table's DDL is still serialized. The next table
     // mutation cannot make this definition disappear before it is read.
@@ -2813,6 +2818,11 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
     if (std::any_of(info.indexes.begin(), info.indexes.end(), [&](const auto& index) { return index.name == name; })) {
         if (if_not_exists) return;
         throw TableArgumentError("index_exists", "index '" + name + "' already exists on table '" + info.name + "'");
+    }
+    if (table->index_build_) {
+        if (if_not_exists && table->index_build_->definition.name == name && !table->index_build_->stop.stop_requested())
+            return;
+        throw TableArgumentError("index_build_in_progress", "another index build is active on table '" + info.name + "'");
     }
     const auto directory = ReadDataDirManifest(config_.data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
@@ -2835,10 +2845,187 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
     }
     if (id > kMaxTableIndexes) throw std::invalid_argument("no unoccupied index directory is available");
     definition.id = id;
-    RewriteManifest(*table, info.options, [&](StoreManifest* manifest) {
-        manifest->indexes.push_back(std::move(definition));
-        manifest->features.incompat |= kFeatureSecondaryIndexes;
-    }, nullptr, std::nullopt, &uncertain);
+    const auto build = std::make_shared<TableIndexBuild>();
+    build->definition = std::move(definition);
+    const std::stop_callback stop_statement(StatementStopToken(), [&] { build->stop.request_stop(); });
+    const auto remove_files = [&] {
+        try {
+            RemoveTableIndexBuildWorkspace(table->dir_, table->store_id_, id);
+            RemoveOwnedTableIndex(table->dir_, table->store_id_, id);
+        } catch (const std::exception& error) {
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "cannot remove an unpublished index",
+                {{"table", table->name_}, {"error", error.what()}});
+        }
+    };
+    const auto resume_maintenance = [](ChunkStore& store) {
+        try { store.StartMaintenanceThread(); }
+        catch (const std::exception& error) { store.PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    };
+    std::exception_ptr scan_failure;
+    SecondaryIndex::BuildBase base;
+    {
+        // A pin prevents reopening or moving the store while the scanner
+        // uses it. Ordinary table leases remain admissible.
+        auto pin = table->PinForBackup(StatementStopToken());
+        auto& store = pin.store();
+        const auto manifest = ReadStoreManifest(table->dir_);
+        if (!manifest) throw std::runtime_error("table manifest disappeared");
+        ScopeExit discard_uninstalled(remove_files);
+        auto overlay = PrepareTableIndexBuild(table->dir_, *manifest, store.geometry_.layout(), *build);
+        const auto destination = overlay.layers->directory();
+        const auto generation = overlay.layers->BeginOnlineBuild();
+        std::optional<ChunkCoord> last;
+        {
+            auto pause = table->PauseAdmission(StatementStopToken());
+            if (store.SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+            last = store.coordinate_index_->LastIdentity();
+            build->chunks_total.store(store.coordinate_index_->populated_count(), std::memory_order_relaxed);
+            store.StopMaintenanceThread();
+            ScopeExit maintenance([&] { resume_maintenance(store); });
+            // Other stores can evict this store's chunks without a table lease.
+            const std::unique_lock eviction(store.resources_->stores_mutex_);
+            if (store.secondary_indexes_) store.secondary_indexes_->indexes.push_back(std::move(overlay));
+            else {
+                auto indexes = std::make_unique<TableSecondaryIndexes>();
+                indexes->indexes.push_back(std::move(overlay));
+                store.secondary_indexes_ = std::move(indexes);
+            }
+            const std::lock_guard lock(table->mutex_);
+            build->store_owner = table->store_;
+            table->index_build_ = build;
+        }
+        discard_uninstalled.Dismiss();
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_CAPTURE_ONCE");
+        ddl.unlock();
+        metadata.unlock();
+        try {
+            const auto control = CurrentStatementControl();
+            std::jthread scanner([&] {
+                const ScopedStatementControl statement(control);
+                try { base = build->Scan(store, last, destination, generation); }
+                catch (const std::exception&) { scan_failure = std::current_exception(); }
+            });
+            scanner.join();
+        } catch (const std::exception&) {
+            scan_failure = std::current_exception();
+        }
+        // Release the pin before reacquiring DDL. Another table operation
+        // may already hold DDL while it waits for this pin.
+    }
+    ScopeExit complete([&] {
+        {
+            std::lock_guard lock(build->mutex);
+            build->finished = true;
+        }
+        build->completed.notify_all();
+    });
+    {
+        // Cancelled CREATE still has to detach the live capture before its
+        // caller or a DROP waiting for cleanup can return.
+        const ScopedStatementControl detached(nullptr);
+        metadata = LockFeatureMetadataShared();
+        ddl.lock();
+    }
+    const auto clear_build = [&] {
+        const std::lock_guard lock(table->mutex_);
+        table->index_build_.reset();
+    };
+    ScopeExit clear(clear_build);
+    auto store = table->BeginExclusive(/*closing=*/true);
+    const auto options = table->options_;
+    if (!store || build->store_owner.lock() != store) {
+        if (store) table->EndExclusive(std::move(store), options);
+        CheckStatementCancellation();
+        throw TableArgumentError("index_build_cancelled", "table changed during its index build");
+    }
+    // Free a cancelled overlay's coverage map after serving requests again.
+    std::unique_ptr<SecondaryIndex> removed;
+    ScopeExit serving([&] { table->EndExclusive(std::move(store), options); });
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] { resume_maintenance(*store); });
+    auto& indexes = store->secondary_indexes_->indexes;
+    const auto staged = std::find_if(indexes.begin(), indexes.end(), [id](const auto& index) { return index.id == id; });
+    ScopeExit discard([&] {
+        {
+            const std::unique_lock eviction(store->resources_->stores_mutex_);
+            removed = std::move(staged->layers);
+            indexes.erase(staged);
+            if (indexes.empty()) store->secondary_indexes_.reset();
+        }
+        remove_files();
+    });
+    CheckStatementCancellation();
+    if (build->stop.stop_requested())
+        throw TableArgumentError("index_build_cancelled", "secondary index build cancelled");
+    if (scan_failure) std::rethrow_exception(scan_failure);
+    std::unique_lock operations(operations_mutex_);
+    migration_health_->Check();
+    store->ThrowIfDurabilityPoisoned();
+    if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+    auto fence = PrepareFence(table, table->name_, kFenceIndexManifest);
+    const WriteOutcomeUnknownError unknown("cannot confirm the index definition is durable",
+        WriteOutcomeUnknownError::Stage::kIndexManifest);
+    const IndexDdlCommittedError committed_error;
+    auto manifest = ReadStoreManifest(table->dir_);
+    if (!manifest) throw std::runtime_error("table manifest disappeared");
+    manifest->indexes.push_back(build->definition);
+    manifest->features.incompat |= kFeatureSecondaryIndexes;
+    auto definitions = std::make_shared<const std::vector<TableIndexDefinition>>(manifest->indexes);
+    const auto manifest_bytes = SerializeStoreManifest(*manifest);
+    {
+        const std::lock_guard layers(store->secondary_indexes_->mutex);
+        staged->layers->PublishBuildBase(base);
+    }
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_BEFORE_DEFINITION_ONCE");
+    bool replaced = false;
+    const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
+    try {
+        AtomicWrite(StoreManifestPath(table->dir_), manifest_bytes, true, true, &replaced,
+            "CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE", false, EnterStatementDecision,
+            "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE");
+    } catch (const std::exception&) {
+        if (!replaced) throw;
+        try {
+            store->ThrowIfDurabilityPoisoned();
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE"))
+                throw std::runtime_error("injected index manifest completion sync failure");
+            SyncDirectoryPath(table->dir_);
+        } catch (const std::exception&) {
+            uncertain = true;
+            discard.Dismiss();
+            maintenance.Dismiss();
+            serving.Dismiss();
+            store.reset();
+            FenceTable(*table, options, std::move(fence));
+            throw WriteOutcomeUnknownError(unknown, {table, &table->name_});
+        }
+    }
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE");
+    discard.Dismiss();
+    {
+        const std::unique_lock eviction(store->resources_->stores_mutex_);
+        staged->build_stop.reset();
+        store->features_.incompat |= kFeatureSecondaryIndexes;
+    }
+    store->index_definitions_ = definitions;
+    clear_build();
+    clear.Dismiss();
+    maintenance.Dismiss();
+    resume_maintenance(*store);
+    serving.Dismiss();
+    try {
+        table->EndExclusive(std::move(store), options);
+    } catch (const std::exception& error) {
+        {
+            const std::lock_guard lock(table->mutex_);
+            table->indexes_ = std::move(definitions);
+        }
+        fence.mapped().reason = kFenceReopen;
+        FenceTable(*table, options, std::move(fence));
+        LogMessage(LogLevel::kError, LogComponent::kStore, "table could not resume after index publication",
+            {{"table", table->name_}, {"error", error.what()}});
+        throw committed_error;
+    }
 }
 
 void TableCatalog::DropIndex(std::string_view table_name, std::string_view name, bool if_exists,
@@ -2847,12 +3034,23 @@ void TableCatalog::DropIndex(std::string_view table_name, std::string_view name,
     if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
     auto metadata = LockFeatureMetadataShared();
     const auto table = Require(table_name);
-    std::lock_guard ddl(table->ddl_mutex_);
+    std::unique_lock ddl(table->ddl_mutex_);
     bool uncertain = false;
     // Publish while this table's DDL is still serialized. The next table
     // mutation cannot make this definition disappear before it is read.
     ScopeExit publish([&] { if (refresh) refresh(uncertain); });
     if (Find(table_name) != table) throw TableNotFoundError("table was dropped");
+    if (const auto build = table->index_build_; build && build->definition.name == name) {
+        EnterStatementDecision();
+        build->stop.request_stop();
+        if (refresh) refresh(false);
+        publish.Dismiss();
+        ddl.unlock();
+        metadata.unlock();
+        std::unique_lock wait(build->mutex);
+        build->completed.wait(wait, [&] { return build->finished; });
+        return;
+    }
     const auto info = table->Info();
     if (std::none_of(info.indexes.begin(), info.indexes.end(), [&](const auto& index) { return index.name == name; })) {
         if (if_exists) return;
@@ -3114,7 +3312,6 @@ void TableCatalog::RewriteManifest(
     if (index_ddl) committed_error.emplace();
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
     std::shared_ptr<const std::vector<TableIndexDefinition>> committed_indexes;
-    std::optional<std::uint32_t> staged_index;
     bool replaced = false;
     std::exception_ptr write_failure;
     try {
@@ -3140,16 +3337,6 @@ void TableCatalog::RewriteManifest(
                     ": a REQUIRED column added to a table needs a DEFAULT for its written chunk identities");
             break;
         }
-        for (const auto& index : manifest->indexes) {
-            if (std::find(previous_indexes.begin(), previous_indexes.end(), index) != previous_indexes.end()) continue;
-            // The table's exclusive gate still holds. Other tables may
-            // publish catalog changes while this one scans its chunks.
-            operations.unlock();
-            staged_index = index.id;
-            store->BuildSecondaryIndex(index);
-            operations.lock();
-            migration_health_->Check();
-        }
         if (index_ddl)
             committed_indexes = std::make_shared<const std::vector<TableIndexDefinition>>(manifest->indexes);
         AtomicWrite(
@@ -3162,16 +3349,7 @@ void TableCatalog::RewriteManifest(
             /*enable_generic_failpoints=*/false, EnterStatementDecision,
             index_ddl ? "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE" : nullptr);
     } catch (const std::exception&) {
-        if (!replaced) {
-            if (staged_index) {
-                try { RemoveOwnedTableIndex(table.dir_, table.store_id_, *staged_index); }
-                catch (const std::exception& error) {
-                    LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "cannot remove an unpublished index",
-                        {{"table", table.name_}, {"error", error.what()}});
-                }
-            }
-            throw;
-        }
+        if (!replaced) throw;
         if (index_ddl) {
             try {
                 store->ThrowIfDurabilityPoisoned();

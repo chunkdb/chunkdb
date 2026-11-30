@@ -968,7 +968,7 @@ void SetCommitTimeDefault(Column& column) {
     };
     const auto& checks = info.schema.checks;
     Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U) +
-        (info.indexes.empty() ? 0U : 1U));
+        (info.indexes.empty() && !info.building_index ? 0U : 1U));
     key("table");
     Protocol::AppendBulk(reply, info.name);
     key("version");
@@ -1040,13 +1040,13 @@ void SetCommitTimeDefault(Column& column) {
             Protocol::AppendBulk(reply, check.expression);
         }
     }
-    if (!info.indexes.empty()) {
+    if (!info.indexes.empty() || info.building_index) {
         key("indexes");
-        Protocol::AppendArrayHeader(reply, info.indexes.size());
-        for (const auto& index : info.indexes) {
+        Protocol::AppendArrayHeader(reply, info.indexes.size() + (info.building_index ? 1U : 0U));
+        const auto append = [&](const TableIndexDefinition& index, bool building) {
             const auto column = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
                 [&](const Column& candidate) { return candidate.id == index.column_id; });
-            Protocol::AppendMapHeader(reply, 4U);
+            Protocol::AppendMapHeader(reply, building ? 6U : 4U);
             key("name");
             Protocol::AppendBulk(reply, index.name);
             key("column");
@@ -1055,8 +1055,16 @@ void SetCommitTimeDefault(Column& column) {
             if (index.prefix == 0U) Protocol::AppendNull(reply);
             else Protocol::AppendInteger(reply, static_cast<std::uint64_t>(index.prefix));
             key("state");
-            Protocol::AppendBulk(reply, "ready");
-        }
+            Protocol::AppendBulk(reply, building ? "building" : "ready");
+            if (building) {
+                key("chunks_done");
+                Protocol::AppendInteger(reply, info.index_chunks_done);
+                key("chunks_total");
+                Protocol::AppendInteger(reply, std::max(info.index_chunks_done, info.index_chunks_total));
+            }
+        };
+        for (const auto& index : info.indexes) append(index, false);
+        if (info.building_index) append(*info.building_index, true);
     }
     if (fenced != nullptr) {
         key("fenced");
@@ -3860,7 +3868,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (auto reply = fenced()) return std::move(*reply);
                     const auto table = catalog_->Require(describe.table);
                     if (const auto lease = table->Acquire())
-                        return DescribeReply(table->Info(), &lease->store(), nullptr);
+                        return DescribeReply(table->Info(/*include_build=*/true), &lease->store(), nullptr);
                     // Fenced or dropped since the first look.
                     if (auto reply = fenced()) return std::move(*reply);
                     throw TableNotFoundError("table '" + describe.table + "' does not exist");

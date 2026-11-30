@@ -163,6 +163,17 @@ class SecondaryIndex {
     using Covers = std::map<ChunkCoord, Cover>;
 
   public:
+    struct BuildBase {
+        IndexRunRef run{};
+        std::uint64_t entries = 0U;
+        Covers covers{};
+    };
+    // Reserve the oldest run before any live replacements are staged.
+    [[nodiscard]] std::uint64_t BeginOnlineBuild();
+    // Export the private build's compacted base into the reserved run.
+    [[nodiscard]] BuildBase ExportBuildBase(const std::filesystem::path& destination, std::uint64_t generation);
+    void PublishBuildBase(BuildBase& base);
+
     // Allocates both map nodes ahead of the chunk's durability decision.
     class PreparedChunk {
       public:
@@ -305,6 +316,8 @@ class SecondaryIndex {
     void ReplaceFromPrefixBuild(const ChunkCoord& coord, std::uint64_t revision,
         const IndexChunkSource::ReadPrefixChunk& read);
     [[nodiscard]] std::vector<IndexEntry> EntriesOf(const ChunkState& state, const ChunkCoord& coord) const;
+    [[nodiscard]] const Cover* FindCover(const ChunkCoord& coord) const;
+    [[nodiscard]] std::size_t RunLimit() const noexcept { return kMaxIndexRuns - (building_online_ ? 1U : 0U); }
     [[nodiscard]] static DeltaChunk MakeDeltaChunk(std::uint64_t revision, std::vector<IndexEntry> entries) noexcept;
     void ResetDelta() noexcept;
     void CheckCancelled() const { if (check_cancelled_) check_cancelled_(); }
@@ -321,6 +334,7 @@ class SecondaryIndex {
     // opening or rebuilding the layers fails.
     bool failed_ = false;
     bool verification_open_ = false;
+    bool building_online_ = false;
     // The highest generation this index may have put on disk.
     std::uint64_t issued_ = 0U;
     IndexManifest manifest_{};
@@ -331,6 +345,9 @@ class SecondaryIndex {
     std::size_t delta_bytes_ = 0U;
     std::optional<IndexRunRef> pending_run_{};
     Covers covers_;
+    // The scanner hands this map over in constant time. Live replacements
+    // take precedence. The next ordinary merge joins the two maps.
+    Covers base_covers_;
 };
 
 }  // namespace chunkdb

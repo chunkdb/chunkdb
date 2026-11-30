@@ -16,7 +16,7 @@ Dropping and recreating a user does not grant the replacement user access to the
 An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains only the statement verb.
 `progress` reports work while RESTORE TABLE is copying or awaiting publication, BACKUP STREAM is sending its file inventory and contents, CHECK TABLE is checking chunks, or CREATE INDEX is building an index.
 CHECK TABLE reports chunks as files.
-CREATE INDEX adds `chunks_done` and `chunks_total` to the progress map and sets the file and byte counters to zero.
+CREATE INDEX adds `chunks_done` and the estimated `chunks_total` to the progress map and sets the file and byte counters to zero.
 At other times `progress` is null.
 A listing that exceeds 1048576 encoded bytes returns `OUT_OF_RANGE reason=response_limit` without a partial listing. `BUSY reason=reply_budget` indicates that the listing output reserve is occupied.
 Missing, unauthorized, idle, self, and decision-entered targets return `cancelled: false`. Missing or unauthorized KILL CONNECTION targets return `killed: false`.

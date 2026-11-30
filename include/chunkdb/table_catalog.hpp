@@ -191,6 +191,9 @@ struct TableInfo {
     // A follower table (docs/design/REPLICATION_APPLY.md).
     bool follower = false;
     std::vector<TableIndexDefinition> indexes{};
+    std::optional<TableIndexDefinition> building_index{};
+    std::uint64_t index_chunks_done = 0U;
+    std::uint64_t index_chunks_total = 0U;
 };
 
 struct CatalogTableStatus {
@@ -309,7 +312,7 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] const std::optional<TableLineage>& lineage() const noexcept { return lineage_; }
     // Changes when the table's columns change.
     [[nodiscard]] Geometry geometry() const;
-    [[nodiscard]] TableInfo Info() const;
+    [[nodiscard]] TableInfo Info(bool include_build = false) const;
     // Waits while the table is being reopened. std::nullopt once it was
     // dropped: a table of the same name created later is another table.
     [[nodiscard]] std::optional<Lease> Acquire();
@@ -532,6 +535,8 @@ class Table : public std::enable_shared_from_this<Table> {
     std::shared_ptr<ChunkStore> store_;
     TableOptions options_;
     std::shared_ptr<const std::vector<TableIndexDefinition>> indexes_{};
+    // Index DDL changes this under both ddl_mutex_ and mutex_.
+    std::shared_ptr<TableIndexBuild> index_build_{};
     // Changes to expire_column reset these under mutex_ with no leases active.
     // A sweep updates its counters and frontier while holding a lease.
     std::uint64_t expiry_generation_ = 0U;

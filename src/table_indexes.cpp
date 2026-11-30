@@ -24,6 +24,10 @@
 namespace chunkdb {
 namespace {
 
+#ifdef CHUNKDB_FAILPOINTS
+std::atomic<const std::function<void(std::stop_token)>*> index_build_scan_hook{nullptr};
+#endif
+
 bool DirectoryPresent(const std::filesystem::path& path) {
     const auto status = std::filesystem::symlink_status(path);
     if (!std::filesystem::exists(status)) return false;
@@ -186,6 +190,7 @@ void RemoveUnlistedIndexes(const std::filesystem::path& root, const StoreManifes
 #endif
     for (std::uint32_t id = 1U; id <= kMaxTableIndexes; ++id) {
         const auto slot = NumericIndexSlot(root, id);
+        RemoveTableIndexBuildWorkspace(root, manifest.store_id, id);
         FinishPrivateIndexRemoval(PrivateIndexPath(slot, manifest.store_id, "removing"), manifest.store_id, id);
         if (std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
                 [id](const TableIndexDefinition& index) { return index.id == id; })) continue;
@@ -333,28 +338,66 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
     throw IndexRecoveryError(error.what());
 }
 
-void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
-    const auto column = RequireIndexColumn(geometry_.layout().schema(), definition);
-    const auto slot = NumericIndexSlot(data_dir_, definition.id);
-    const auto path = ReadIndexLocation(slot, store_id_, definition.id);
-    PrepareTableIndexDirectory(path, slot, store_id_, definition.id);
-    SecondaryIndex index(path, geometry_.layout(), column,
-        {.epoch = store_id_, .dims = geometry_.dims(), .index_id = definition.id,
-         .column_id = definition.column_id, .prefix = definition.prefix, .schema_version = geometry_.layout().schema().version},
-        false, kTableIndexStageBytes, CheckStatementCancellation);
-    const auto total = coordinate_index_->populated_count();
+TableSecondaryIndexes::Index PrepareTableIndexBuild(
+    const std::filesystem::path& root, const StoreManifest& manifest, const ChunkLayout& layout, const TableIndexBuild& build) {
+    const auto& definition = build.definition;
+    const auto column = RequireIndexColumn(manifest.schema, definition);
+    const auto slot = NumericIndexSlot(root, definition.id);
+    const auto path = ReadIndexLocation(slot, manifest.store_id, definition.id);
+    RemoveTableIndexBuildWorkspace(root, manifest.store_id, definition.id);
+    RemoveOwnedTableIndex(root, manifest.store_id, definition.id);
+    PrepareTableIndexDirectory(path, slot, manifest.store_id, definition.id);
+    auto layers = std::make_unique<SecondaryIndex>(path, layout, column,
+        TableIndexIdentity(manifest, definition), false, kTableIndexStageBytes);
+    return {.column = column, .id = definition.id, .prefix = definition.prefix,
+        .layers = std::move(layers), .build_stop = build.stop};
+}
+
+void RemoveTableIndexBuildWorkspace(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id) {
+    const auto slot = NumericIndexSlot(root, id);
+    FinishPrivateIndexRemoval(PrivateIndexPath(slot, epoch, "building"), epoch, id);
+}
+
+#ifdef CHUNKDB_FAILPOINTS
+void SetIndexBuildScanHookForTests(const std::function<void(std::stop_token)>* hook) noexcept {
+    index_build_scan_hook.store(hook, std::memory_order_release);
+}
+#endif
+
+SecondaryIndex::BuildBase TableIndexBuild::Scan(ChunkStore& store, const std::optional<ChunkCoord>& last,
+    const std::filesystem::path& directory, std::uint64_t generation) {
+    const auto cancelled = [&] {
+        CheckStatementCancellation();
+        if (stop.stop_requested()) throw std::runtime_error("secondary index build cancelled");
+    };
+    cancelled();
+    const auto& layout = store.geometry_.layout();
+    const auto epoch = store.store_id_;
+    const auto column = RequireIndexColumn(layout.schema(), definition);
+    const auto slot = NumericIndexSlot(store.data_dir_, definition.id);
+    const auto scratch = PrivateIndexPath(slot, epoch, "building");
+    PrepareTableIndexDirectory(scratch, slot, epoch, definition.id);
+    SecondaryIndex index(scratch, layout, column,
+        {.epoch = epoch, .dims = store.geometry_.dims(), .index_id = definition.id,
+         .column_id = definition.column_id, .prefix = definition.prefix, .schema_version = layout.schema().version},
+        false, kTableIndexStageBytes, cancelled);
     std::uint64_t done = 0U;
-    const auto progress = [&] { ReportStatementProgress({.chunks_done = done, .chunks_total = total}); };
+    const auto progress = [&] {
+        chunks_done.store(done, std::memory_order_relaxed);
+        ReportStatementProgress({.chunks_done = done,
+            .chunks_total = std::max(done, chunks_total.load(std::memory_order_relaxed))});
+    };
     progress();
     IndexChunkSource source{
         .for_each = [&](const auto& visit) {
-            bool have_cursor = false;
-            ChunkCoord cursor{};
+            if (!last) return;
+            std::optional<ChunkCoord> cursor;
             for (;;) {
-                CheckStatementCancellation();
-                const auto page = coordinate_index_->CurrentIdentities(have_cursor, cursor);
+                cancelled();
+                const auto page = store.coordinate_index_->IndexBuildPage(cursor, *last);
                 if (page.empty()) break;
                 for (const auto& item : page) {
+                    if (item.revision == 0U) continue;
                     visit(item.coord, item.revision, item.populated);
                     if (item.populated) {
                         ++done;
@@ -362,43 +405,40 @@ void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
                     }
                 }
                 cursor = page.back().coord;
-                have_cursor = true;
             }
         },
         .read = [&](const ChunkCoord& coord) {
-            auto chunk = GetOrLoadRegularChunk(coord);
-            auto lock = LockStatementChunkShared(chunk->mutex);
-            return ChunkState{.version = chunk->version, .payload = chunk->payload,
-                .presence_bitmap = chunk->presence_bitmap};
+            auto chunk = store.GetOrLoadRegularChunk(coord);
+            if (!chunk->mutex.lock_shared(stop.get_token())) {
+                cancelled();
+                throw std::logic_error("online index chunk lock was not acquired");
+            }
+            const std::shared_lock lock(chunk->mutex, std::adopt_lock);
+            cancelled();
+            ChunkState state{.version = chunk->version, .presence_bitmap = chunk->presence_bitmap};
+            if (definition.prefix == 0U) state.payload = chunk->payload;
+            else state.vars = chunk->vars;
+            return state;
         },
         .retain_empty_revisions = true,
     };
-    if (definition.prefix != 0U) {
-        source.read_prefix = [this, chunk = std::shared_ptr<RegularChunk>{}, current = ChunkCoord{}](
-                                 const ChunkCoord& coord, std::uint64_t revision, const auto& visit) mutable {
-            // Keep the same chunk alive across batches without keeping its lock.
-            if (!chunk || current != coord) {
-                chunk.reset();
-                chunk = GetOrLoadRegularChunk(coord);
-                current = coord;
-            }
-            auto lock = LockStatementChunkShared(chunk->mutex);
-            if (chunk->version != revision) throw std::runtime_error("chunk revision changed during prefix index build");
-            visit(chunk->presence_bitmap, chunk->vars);
-        };
-    }
-    // A recycled slot may have an orphaned run from a dropped definition.
-    // Rebuild always replaces it before the new definition can be admitted.
     index.Rebuild(source);
-    CheckStatementCancellation();
-    // A previous attempt could have created this entry and failed its sync.
-    const ScopedDurabilitySync derived(nullptr);
-    SyncDirectoryPath(path.parent_path());
+#ifdef CHUNKDB_FAILPOINTS
+    if (const auto* hook = index_build_scan_hook.load(std::memory_order_acquire)) (*hook)(stop.get_token());
+#endif
+    cancelled();
+    auto base = index.ExportBuildBase(directory, generation);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_BASE_ONCE");
+    RemoveTableIndexBuildWorkspace(store.data_dir_, epoch, definition.id);
+    return base;
 }
 
 void TableSecondaryIndexes::NoteFailedLayersLocked() noexcept {
-    if (std::any_of(indexes.begin(), indexes.end(), [](const auto& index) { return index.layers->failed(); }))
-        recovery_required.store(true, std::memory_order_release);
+    for (auto& index : indexes) {
+        if (!index.layers->failed()) continue;
+        if (index.build_stop) index.build_stop->request_stop();
+        else recovery_required.store(true, std::memory_order_release);
+    }
 }
 
 void TableSecondaryIndexes::FlushLocked() {
