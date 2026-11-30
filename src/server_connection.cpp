@@ -373,7 +373,7 @@ bool ChunkServer::DispatchClient(const std::shared_ptr<ServerConnection>& connec
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeResumedClientQueue, 0U);
             pending_clients_.push(PendingClient{.resumed = connection,
                 .statement = connection->record->statement,
-                .socket = static_cast<decltype(listen_socket_)>(connection->socket),
+                .socket = connection->socket,
                 .accepted_at = std::chrono::steady_clock::now()});
             connection->worker_queued = true;
             if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))

@@ -313,7 +313,7 @@ void SlowStreamProducerDoesNotSpendWriteDeadline() {
     assert(reader->Command("PING").value == "PONG");
 }
 
-void StreamOutputDeadline() {
+void StreamOutputDeadline(bool tls) {
     struct DeadlineLog : FeedDeliveryTestHook {
         DeadlineLog() {
             SetLogLevel(LogLevel::kWarn);
@@ -344,7 +344,7 @@ void StreamOutputDeadline() {
         bool blocked = false;
     } log;
     AbortNotice notice;
-    Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
     auto admin = harness.Connect();
     admin->Ok("CREATE TABLE t (n u8, data bytes(524288)) CHUNK 2 x 2");
     {
@@ -353,7 +353,7 @@ void StreamOutputDeadline() {
         value.push_back({"data", BytesValue{std::vector<std::uint8_t>(524288U, 0xA1)}});
         for (std::int64_t i = 0; i < 24; ++i) lease->store().SetBlock(2 * i, 0, value);
     }
-    Client slow(harness.port, false);
+    Client slow(harness.port, tls);
     slow.SetReceiveBuffer(1024);
     slow.Hello();
     FeedDeliveryTestAccess::SetObserverHook(harness.server(), &log);
@@ -945,13 +945,13 @@ int main() {
     std::cout << "restore, swap and rename protocol groups passed\n";
     StreamStopped(false, StopStream::kTimeout);
     SlowStreamProducerDoesNotSpendWriteDeadline();
-    StreamOutputDeadline();
     for (const bool tls : {false, true}) {
 #ifndef CHUNKDB_WITH_OPENSSL
         if (tls) continue;
 #endif
         CopyAndResync(tls); Rights(tls); Disconnect(tls); Shutdown(tls); TargetPolicy(tls); DropDuringListingAndPin(tls);
         StreamRoundTrip(tls);
+        StreamOutputDeadline(tls);
         StreamStopped(tls, StopStream::kCancel);
         StreamStopped(tls, StopStream::kKill);
         StreamStopped(tls, StopStream::kDisconnect);

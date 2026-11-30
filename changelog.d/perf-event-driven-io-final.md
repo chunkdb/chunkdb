@@ -1,0 +1,1 @@
+- Make connection admission tolerate stale socket readiness and wake the listener promptly on shutdown (#138)

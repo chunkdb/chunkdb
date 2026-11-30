@@ -4508,6 +4508,61 @@ void TestBytewiseRequestAfterIdleHandoff(bool tls) {
     assert(client.ReadReply() == BitsReply("\x01"));
 }
 
+template <typename Client>
+void TestLargePartialBodyReleasesWorker(bool tls) {
+    PipelineIoObserver observer;
+    std::atomic<std::size_t> queued{0U};
+    auto config = OneWorkerConfig();
+    config.tls_enabled = tls;
+    config.client_io_timeout_ms = 30000U;
+    ServerHarness harness(tls ? "large-partial-body-tls" : "large-partial-body-plain", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    Client other("127.0.0.1", harness.port);
+    other.SetReadDeadline(std::chrono::seconds(10));
+    other.Hello();
+    other.SendLine("CREATE TABLE payload (kind u8 DEFAULT 0, v bytes(8193)) CHUNK 4 x 4");
+    assert(other.ReadLine() == "+OK\r\n");
+
+    Client writer("127.0.0.1", harness.port);
+    writer.SetReadDeadline(std::chrono::seconds(10));
+    writer.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(writer).at("connection_id"));
+    observer.on_event = [&queued, id](auto point, std::size_t value) {
+        if (point == PipelineIoObserver::Point::kAfterStatementQueued && value == id) ++queued;
+    };
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    std::size_t received = 0U;
+    const auto send_part = [&](std::string_view part) {
+        observer.SendChunk(writer, id, std::string(part));
+        received += part.size();
+        observer.WaitForOffset(received);
+    };
+    const auto ping_while_incomplete = [&] {
+        other.SendLine("PING");
+        assert(other.ReadLine() == "+PONG\r\n");
+        assert(queued.load() == 0U);
+    };
+    std::string body(8193U, 'x');
+    body[4095U] = '\r';
+    body[4096U] = '\n';
+    body.back() = '\0';
+    const std::string_view bytes(body);
+    send_part("SET BLOCK 0 0 IN payload v=$1\r\n$8193\r");
+    send_part("\n");
+    send_part(bytes.substr(0U, 4095U));
+    send_part(bytes.substr(4095U, 1U));
+    send_part(bytes.substr(4096U, 4096U));
+    ping_while_incomplete();
+    send_part(bytes.substr(8192U));
+    send_part("\r");
+    ping_while_incomplete();
+    send_part("\nPING\r\n");
+    (void)ReadVersion(writer);
+    assert(writer.ReadLine() == "+PONG\r\n");
+    writer.SendLine("GET BLOCK 0 0 FROM payload COLUMNS v");
+    assert(writer.ReadReply() == "*1\r\n" + Frame(body));
+}
+
 void TestBufferedWorkerStatementTimesOut() {
     PipelineIoObserver observer;
     PipelinePause publication("buffered statement publication");
@@ -5528,6 +5583,52 @@ void TestStopDuringStartup() {
         }
         RemoveAllWithRetry(store_cfg.data_dir);
     }
+}
+
+template <typename Client>
+void TestListenerStaleReadiness(bool tls) {
+    struct DrainOnce : chunkdb::FeedDeliveryTestHook {
+        bool drained = false;
+        bool reported = false;
+        std::promise<std::size_t> failed_accept;
+        void Run(Point point, std::size_t value) override {
+            if (point == Point::kBeforeAccept && !drained) {
+                // Remove the connection that made the listener readable.
+                const auto socket = accept(static_cast<SocketHandle>(value), nullptr, nullptr);
+                assert(socket != kInvalidSocket);
+                CloseSocket(socket);
+                drained = true;
+            } else if (point == Point::kAfterAcceptError && drained && !reported) {
+                reported = true;
+                failed_accept.set_value(value);
+            }
+        }
+    } hook;
+    auto config = BaseServerConfig();
+    config.tls_enabled = tls;
+    ServerHarness harness(tls ? "stale-listener-tls" : "stale-listener-plain", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    // HELLO proves the transports are running before the hook is installed.
+    Client probe("127.0.0.1", harness.port);
+    probe.SetReadDeadline(std::chrono::seconds(10));
+    probe.Hello();
+    chunkdb::FeedDeliveryTestAccess::SetPendingObserverHook(*harness.server, &hook);
+    auto failed_accept = hook.failed_accept.get_future();
+    RawClient stale("127.0.0.1", harness.port);
+    assert(failed_accept.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    const auto error = failed_accept.get();
+#ifdef _WIN32
+    assert(error == static_cast<std::size_t>(WSAEWOULDBLOCK));
+#else
+    assert(error == static_cast<std::size_t>(EAGAIN) || error == static_cast<std::size_t>(EWOULDBLOCK));
+#endif
+    Client next("127.0.0.1", harness.port);
+    next.SetReadDeadline(std::chrono::seconds(10));
+    next.Hello();
+    next.SendLine("PING");
+    assert(next.ReadLine() == "+PONG\r\n");
+    harness.server->Stop();
+    harness.JoinStopped();
 }
 
 // While ALTER TABLE waits for a lease to drain, SHOW METRICS answers at once
@@ -8362,16 +8463,17 @@ template <typename Client> std::string ReadWatchError(Client& client) {
     return reply.value;
 }
 
-void TestWatchReplication() {
+template <typename Client>
+void TestWatchReplication(bool tls) {
     auto config = AuthenticatedFeedServerConfig();
-    config.feed_progress_ms = 60000U;
-    ServerHarness harness("watch-replication", BaseStoreConfig(), chunkdb::EngineConfig{}, config);
-    RawClient admin("127.0.0.1", harness.port); admin.SetReadDeadline(std::chrono::seconds(15)); admin.Login();
+    config.tls_enabled = tls;
+    ServerHarness harness(tls ? "watch-replication-tls" : "watch-replication", BaseStoreConfig(), chunkdb::EngineConfig{}, config);
+    Client admin("127.0.0.1", harness.port); admin.SetReadDeadline(std::chrono::seconds(15)); admin.Login();
     const std::array<std::uint8_t, 16> salt{};
     const auto verifier = chunkdb::scram::FormatVerifier(chunkdb::test::PrepareLoginVerifier("pw", salt, chunkdb::scram::kMinIterations));
     admin.SendLine("CREATE USER mirror VERIFIER '" + verifier + "'"); assert(admin.ReadLine() == "+OK\r\n");
     admin.SendLine("GRANT READ ON default TO mirror"); assert(admin.ReadLine() == "+OK\r\n");
-    RawClient mirror("127.0.0.1", harness.port); mirror.SetReadDeadline(std::chrono::seconds(15)); mirror.Login("mirror", "pw");
+    Client mirror("127.0.0.1", harness.port); mirror.SetReadDeadline(std::chrono::seconds(15)); mirror.Login("mirror", "pw");
     mirror.SendLine("WATCH default REPLICATION");
     assert(mirror.ReadLine().starts_with("-ERR PERMISSION_DENIED reason=permission_denied right=REPLICATION table=* REPLICATION on *"));
     admin.SendLine("REVOKE READ ON default FROM mirror"); assert(admin.ReadLine() == "+OK\r\n");
@@ -9589,9 +9691,10 @@ void TestFeedWatch() {
     run("TestWatchAreaReplace<TlsClient>(true)", [] { TestWatchAreaReplace<TlsClient>(true); });
     run("TestWatchNoIdle<TlsClient>(true)", [] { TestWatchNoIdle<TlsClient>(true); });
     run("TestWatchSlowReader<TlsClient>(true)", [] { TestWatchSlowReader<TlsClient>(true); });
+    run("TestWatchReplicationTls", [] { TestWatchReplication<TlsClient>(true); });
 #endif
     run("TestPublishParameterFraming", TestPublishParameterFraming);
-    run("TestWatchReplication()", [] { TestWatchReplication(); });
+    run("TestWatchReplication()", [] { TestWatchReplication<RawClient>(false); });
 #ifdef _WIN32
     if (failed_children != 0)
         throw std::runtime_error("feed watch: " + std::to_string(failed_children) + " isolated shutdown cases failed");
@@ -10441,6 +10544,10 @@ int main(int argc, char** argv) {
         run("TestStopDuringStartup", TestStopDuringStartup);
         run("TestDeliveryHookNeedsTransports", TestDeliveryHookNeedsTransports);
         run("TestPortZeroReportsPickedPort", TestPortZeroReportsPickedPort);
+        run("TestListenerStaleReadiness", [] { TestListenerStaleReadiness<RawClient>(false); });
+#ifdef CHUNKDB_WITH_OPENSSL
+        run("TestTlsListenerStaleReadiness", [] { TestListenerStaleReadiness<TlsClient>(true); });
+#endif
         run("TestSlowClientTimeoutReleasesWorker", TestSlowClientTimeoutReleasesWorker);
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestTlsHandshakeDeadlineReleasesWorker", TestTlsHandshakeDeadlineReleasesWorker);
@@ -10549,11 +10656,13 @@ int main(int argc, char** argv) {
         run("TestTableCommandsRequireAuth", TestTableCommandsRequireAuth);
         run("TestReadRelatedChunksAtOneCut", TestReadRelatedChunksAtOneCut);
         run("TestBytewiseRequestAfterIdleHandoff", [] { TestBytewiseRequestAfterIdleHandoff<RawClient>(false); });
+        run("TestLargePartialBodyReleasesWorker", [] { TestLargePartialBodyReleasesWorker<RawClient>(false); });
         run("TestBufferedWorkerStatementTimesOut", TestBufferedWorkerStatementTimesOut);
         run("TestPipelinedReplyGathering", [] { TestPipelinedReplyGathering<RawClient>(false); });
         run("TestPipelinedDataReplyGathering", [] { TestPipelinedDataReplyGathering<RawClient>(false); });
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestBytewiseTlsRequestAfterIdleHandoff", [] { TestBytewiseRequestAfterIdleHandoff<TlsClient>(true); });
+        run("TestLargePartialTlsBodyReleasesWorker", [] { TestLargePartialBodyReleasesWorker<TlsClient>(true); });
         run("TestPipelinedReplyGatheringTls", [] { TestPipelinedReplyGathering<TlsClient>(true); });
         run("TestPipelinedDataReplyGatheringTls", [] { TestPipelinedDataReplyGathering<TlsClient>(true); });
         run("TestPipelinedDataFlushWhileExecutingTls", [] { TestPipelinedDataFlushWhileExecuting<TlsClient>(true, false); });

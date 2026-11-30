@@ -7,6 +7,7 @@ The [concurrency rules](CONCURRENCY.md) and [durability contract](../DURABILITY_
 
 Each connection owns its socket, TLS state, input buffer, session and transaction independently of any worker stack.
 Exactly one owner may access its socket or TLS object at a time.
+The listener thread polls its nonblocking listener and a shutdown wake channel. The listener owns the descriptor through shutdown and uses the wake channel alone during the 250 ms accept resource-error backoff.
 An I/O owner handles idle sockets, partial input, TLS handshakes, authentication replies and output readiness.
 The I/O owner keeps socket interest registered with epoll on Linux and kqueue on macOS and FreeBSD, and reuses a poll array elsewhere.
 It serves connections with readiness events, due deadlines, buffered input or a state change, and retries connections waiting for queue space or line credit when it wakes.
@@ -147,6 +148,7 @@ Regression tests prove both sides of every cancellation boundary and reopen dura
 Raw and TLS tests fill statement workers while new HELLO and control requests complete, exercise partial records and pipelined parameters, and close idle transactions on shutdown.
 Idle handoff tests cover a queued request, cancellation, KILL, shutdown, an already-due idle deadline with readable input, partial lines and returned credit. Buffered statement tests cover timeouts before publication.
 Plain POSIX tests hold the worker just before its bounded receive while a request is queued, the connection is killed or the server stops. They also check socket mode and timeouts before and after handoff. Plain and TLS tests send a framed request byte by byte and limit each reply write to one byte. Handoff tests withhold readiness after a real reply byte and check that a second connection can get its reply before the slow connection's output deadline. The bounded TLS BIO test exercises record backpressure and retry state.
+Listener tests consume the queued connection after readiness and verify that the next plain or TLS client can greet and execute a statement. Plain and TLS request tests pause an 8193-byte frame across the 4096-byte receive boundaries and before its final LF, serve another client with the only worker, and verify the stored payload and following pipelined reply.
 Large-reply tests check exact framing, bounded encoded buffers, limit refusal before output and progress deadlines.
 Paused output races concurrent writes and ALTER to prove a fixed reply snapshot and bound.
 KILL and shutdown tests cover idle transactions and each COMMIT decision phase, verifying history and slot release without undoing a committed decision.
