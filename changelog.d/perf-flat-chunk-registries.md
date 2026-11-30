@@ -1,1 +1,1 @@
-- Use flat registries for resident chunk lookups and add fixed-seed comparisons of lookup depth, insertion, erase, iteration and memory use. (#324)
+- Use flat registries for resident chunk lookups with bounded erase work and live-entry scans. Compare lookup depth, insertion, locked eviction erase, iteration after eviction and memory use with fixed seeds. (#324)

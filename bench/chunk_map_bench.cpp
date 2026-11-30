@@ -1095,12 +1095,20 @@ auto RegistryDepths(const Map& map) {
 }
 
 template <typename Key>
-struct RegistrySamples {
+struct DepthSamples {
     std::array<std::optional<Key>, kMeasuredDepths> keys{};
     std::array<std::vector<double>, kMeasuredDepths> lookups{};
+};
+
+template <typename Key>
+struct RegistrySamples {
+    DepthSamples<Key> natural{};
+    DepthSamples<Key> controlled{};
     std::vector<double> insert{};
     std::vector<double> erase{};
     std::vector<double> scan{};
+    std::vector<double> sparse_scan{};
+    std::vector<double> empty_scan{};
     std::size_t bytes = 0U;
 };
 
@@ -1114,7 +1122,7 @@ double TimeRegistryInsert(Map& map, const RegistryEntries<Key>& entries) {
 }
 
 template <typename Map, typename Key>
-void SampleRegistry(Map& map, const RegistryEntries<Key>& entries, std::size_t ops, RegistrySamples<Key>& samples) {
+void SampleRegistryLookups(Map& map, std::size_t ops, DepthSamples<Key>& samples) {
     std::mutex mutex;
     for (std::size_t depth = 0; depth < kMeasuredDepths; ++depth) {
         if (!samples.keys[depth]) continue;
@@ -1128,10 +1136,12 @@ void SampleRegistry(Map& map, const RegistryEntries<Key>& entries, std::size_t o
         }));
         if (mismatches != 0U) throw std::logic_error("registry lookup found a different owner");
     }
+}
 
-    const auto passes = std::max<std::size_t>(1U, ops / entries.size());
-    std::uint64_t expected = 0U;
-    for (const auto& entry : entries) expected += entry.second->marker;
+template <typename Map>
+double TimeRegistryScan(const Map& map, std::mutex& mutex, std::size_t ops, std::uint64_t expected) {
+    const auto entries = map.size();
+    const auto passes = std::max<std::size_t>(1U, ops / std::max<std::size_t>(1U, entries));
     std::uint64_t markers = 0U;
     std::size_t visited = 0U;
     const auto scan_started = Clock::now();
@@ -1142,17 +1152,95 @@ void SampleRegistry(Map& map, const RegistryEntries<Key>& entries, std::size_t o
             ++visited;
         }
     }
-    samples.scan.push_back(std::chrono::duration<double, std::nano>(Clock::now() - scan_started).count() /
-        static_cast<double>(passes));
-    if (markers != expected * passes || visited != entries.size() * passes)
+    const auto ns = std::chrono::duration<double, std::nano>(Clock::now() - scan_started).count();
+    if (markers != expected * passes || visited != entries * passes)
         throw std::logic_error("registry scan did not enumerate its entries");
+    return ns / static_cast<double>(passes);
+}
 
-    std::size_t erased = 0U;
-    const auto erase_started = Clock::now();
-    for (const auto& entry : entries) erased += map.erase(entry.first);
-    samples.erase.push_back(std::chrono::duration<double, std::nano>(Clock::now() - erase_started).count() /
-        static_cast<double>(entries.size()));
-    if (!map.empty() || erased != entries.size()) throw std::logic_error("registry erase left an entry behind");
+template <typename Map, typename Key>
+void SampleRegistry(Map& map, const RegistryEntries<Key>& entries, std::size_t ops, RegistrySamples<Key>& samples) {
+    SampleRegistryLookups(map, ops, samples.natural);
+    std::mutex mutex;
+    std::uint64_t expected = 0U;
+    for (const auto& entry : entries) expected += entry.second->marker;
+    samples.scan.push_back(TimeRegistryScan(map, mutex, ops, expected));
+
+    const auto erase = [&](std::size_t first, std::size_t last) {
+        if (first == last) return 0.0;
+        const auto started = Clock::now();
+        for (auto i = first; i < last; ++i) {
+            std::lock_guard lock(mutex);
+            const auto victim = map.find(entries[i].first);
+            if (victim == map.end()) throw std::logic_error("registry erase missed its victim");
+            if constexpr (requires { map.erase_at(victim); }) map.erase_at(victim);
+            else map.erase(victim);
+        }
+        return std::chrono::duration<double, std::nano>(Clock::now() - started).count();
+    };
+    const auto last = entries.size() - 1U;
+    const auto first_ns = erase(0U, last);
+    if (map.size() != 1U) throw std::logic_error("registry drain did not leave exactly one entry");
+    samples.sparse_scan.push_back(TimeRegistryScan(map, mutex, ops, entries.back().second->marker));
+    const auto last_ns = erase(last, entries.size());
+    if (!map.empty()) throw std::logic_error("registry erase left an entry behind");
+    samples.empty_scan.push_back(TimeRegistryScan(map, mutex, ops, 0U));
+    samples.erase.push_back((first_ns + last_ns) / static_cast<double>(entries.size()));
+}
+
+template <typename Node, typename Flat, typename Key>
+void SelectDepthKeys(const Node& node, const Flat& flat, DepthSamples<Key>& node_sample, DepthSamples<Key>& flat_sample) {
+    const auto node_depth = RegistryDepths(node);
+    const auto flat_depth = RegistryDepths(flat);
+    for (const auto& [key, depth] : node_depth) {
+        if (!node_sample.keys[depth]) node_sample.keys[depth] = key;
+        const auto matching = flat_depth.find(key);
+        if (!flat_sample.keys[depth] && matching != flat_depth.end() && matching->second == depth) {
+            node_sample.keys[depth] = key;
+            flat_sample.keys[depth] = key;
+        }
+    }
+    for (const auto& [key, depth] : flat_depth) {
+        if (!flat_sample.keys[depth]) flat_sample.keys[depth] = key;
+    }
+}
+
+template <typename Node, typename Flat, typename Key>
+void FillDepthFixture(Node& node, Flat& flat, DepthSamples<Key>& node_sample, DepthSamples<Key>& flat_sample) {
+    // Determine the production-hasher bucket counts at three entries, then
+    // keep those counts while replacing the temporary keys with colliders.
+    const auto owner = std::make_shared<ReplicaChunk>();
+    for (std::size_t i = 0; i < kMeasuredDepths; ++i) {
+        const Key key{static_cast<std::int64_t>(i), 0, 0};
+        node.emplace(key, owner);
+        flat.emplace(key, owner);
+    }
+    for (std::size_t i = 0; i < kMeasuredDepths; ++i) {
+        const Key key{static_cast<std::int64_t>(i), 0, 0};
+        node.erase(key);
+        flat.erase(key);
+    }
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<Key>> groups;
+    // Two keys per bucket pair plus one guarantees some group of three.
+    const auto limit = (kMeasuredDepths - 1U) * node.bucket_count() * flat.bucket_count() + 1U;
+    for (std::size_t i = 0; i < limit; ++i) {
+        const Key key{static_cast<std::int64_t>(i), 0, 0};
+        auto& group = groups[{node.bucket(key), flat.bucket(key)}];
+        group.push_back(key);
+        if (group.size() != kMeasuredDepths) continue;
+        for (const auto& collider : group) {
+            const auto resident = std::make_shared<ReplicaChunk>(ReplicaChunk{static_cast<std::uint64_t>(collider.x)});
+            node.emplace(collider, resident);
+            flat.emplace(collider, resident);
+        }
+        SelectDepthKeys(node, flat, node_sample, flat_sample);
+        for (std::size_t depth = 0; depth < kMeasuredDepths; ++depth) {
+            if (!node_sample.keys[depth] || !flat_sample.keys[depth])
+                throw std::logic_error("controlled registry fixture cannot measure every depth");
+        }
+        return;
+    }
+    throw std::logic_error("controlled registry fixture did not find three colliders");
 }
 
 template <typename Key, typename Hash>
@@ -1169,23 +1257,21 @@ void SampleRegistryComparison(const RegistryEntries<Key>& entries, const Hash& h
     in_order([&](auto& map, auto& sample) { sample.insert.push_back(TimeRegistryInsert(map, entries)); });
 
     if (node_sample.insert.size() == 1U) {
-        const auto node_depth = RegistryDepths(node);
-        const auto flat_depth = RegistryDepths(flat);
-        for (const auto& [key, depth] : node_depth) {
-            if (!node_sample.keys[depth]) node_sample.keys[depth] = key;
-            const auto matching = flat_depth.find(key);
-            if (!flat_sample.keys[depth] && matching != flat_depth.end() && matching->second == depth) {
-                node_sample.keys[depth] = key;
-                flat_sample.keys[depth] = key;
-            }
-        }
-        for (const auto& [key, depth] : flat_depth) {
-            if (!flat_sample.keys[depth]) flat_sample.keys[depth] = key;
-        }
+        SelectDepthKeys(node, flat, node_sample.natural, flat_sample.natural);
         node_sample.bytes = NodeRegistryBytes(entries, hash, load_factor);
         flat_sample.bytes = flat.allocation_bytes();
     }
     in_order([&](auto& map, auto& sample) { SampleRegistry(map, entries, ops, sample); });
+
+    // Fresh maps isolate the three-entry control from the high-water capacity.
+    auto node_control = MakeRegistry<Registry<false, Key, ReplicaChunk, Hash>>(hash, load_factor);
+    Registry<true, Key, ReplicaChunk, Hash> flat_control(hash);
+    node_sample.controlled.keys = {};
+    flat_sample.controlled.keys = {};
+    FillDepthFixture(node_control, flat_control, node_sample.controlled, flat_sample.controlled);
+    if (flat_first) SampleRegistryLookups(flat_control, ops, flat_sample.controlled);
+    SampleRegistryLookups(node_control, ops, node_sample.controlled);
+    if (!flat_first) SampleRegistryLookups(flat_control, ops, flat_sample.controlled);
 }
 
 template <typename Key>
@@ -1193,31 +1279,104 @@ void PrintRegistryComparison(std::uint64_t seed, const char* registry, std::size
     const std::array<RegistrySamples<Key>, 2>& samples) {
     for (std::size_t i = 0; i < samples.size(); ++i) {
         const auto& sample = samples[i];
-        const auto prefix = [&] {
+        const auto prefix = [&](std::size_t entries) {
             std::cout << "lookup_registry seed=" << seed << " map=" << registry << " variant="
-                      << (i == 0U ? "current" : "flat") << " entries=" << size;
+                      << (i == 0U ? "current" : "flat") << " entries=" << entries;
         };
-        for (std::size_t depth = 0; depth < kMeasuredDepths; ++depth) {
-            prefix();
-            std::cout << " metric=lookup depth=" << depth;
-            if (sample.keys[depth]) {
-                const auto& key = *sample.keys[depth];
-                std::cout << " key=(" << key.x << ',' << key.y << ',' << key.z << ") median_ns_per_op="
-                          << Median(sample.lookups[depth]);
-            } else {
-                std::cout << " available=0";
+        const auto print_depths = [&](const DepthSamples<Key>& depths, bool controlled) {
+            for (std::size_t depth = 0; depth < kMeasuredDepths; ++depth) {
+                prefix(controlled ? kMeasuredDepths : size);
+                if (controlled) std::cout << " fixture=controlled";
+                std::cout << " metric=lookup depth=" << depth;
+                if (depths.keys[depth]) {
+                    const auto& key = *depths.keys[depth];
+                    std::cout << " key=(" << key.x << ',' << key.y << ',' << key.z << ") median_ns_per_op="
+                              << Median(depths.lookups[depth]);
+                } else {
+                    std::cout << " available=0";
+                }
+                std::cout << '\n';
             }
-            std::cout << '\n';
-        }
+        };
+        print_depths(sample.natural, false);
+        print_depths(sample.controlled, true);
         const std::array metrics{std::pair{"insert", &sample.insert}, std::pair{"erase", &sample.erase},
-                                 std::pair{"full_iteration", &sample.scan}};
+                                 std::pair{"full_iteration", &sample.scan},
+                                 std::pair{"sparse_iteration", &sample.sparse_scan},
+                                 std::pair{"empty_iteration", &sample.empty_scan}};
         for (const auto& [name, values] : metrics) {
-            prefix();
+            prefix(size);
             std::cout << " metric=" << name << " median_ns_per_op=" << Median(*values) << '\n';
         }
-        prefix();
+        prefix(size);
         std::cout << " bytes_per_entry=" << static_cast<double>(sample.bytes) / static_cast<double>(size) << '\n';
     }
+}
+
+constexpr std::size_t kTailStressBuckets = 16384U;
+constexpr std::size_t kTailStressEntries = kTailStressBuckets / 4U + 1U;
+constexpr std::size_t kTailStressOverflow = 32U;
+
+struct TailStressHash {
+    chunkdb::LargeChunkCoordHash seeded;
+
+    std::size_t operator()(const chunkdb::LargeChunkCoord& key) const noexcept {
+        // Force the low bits only in this fixture. The production hash path
+        // and all of the layout comparison fixtures use the unmodified hash.
+        constexpr auto mask = kTailStressBuckets - 1U;
+        return (seeded(key) & ~mask) | (static_cast<std::size_t>(key.y) & mask);
+    }
+};
+
+struct TailGrowthSamples {
+    std::vector<double> insert{};
+    std::vector<double> growth{};
+    std::size_t reallocations = 0U;
+    std::size_t before_bytes = 0U;
+    std::size_t after_bytes = 0U;
+};
+
+void SampleTailGrowth(std::uint64_t seed, TailGrowthSamples& samples) {
+    using StressRegistry = Registry<true, chunkdb::LargeChunkCoord, ReplicaChunk, TailStressHash>;
+    StressRegistry flat(TailStressHash{chunkdb::LargeChunkCoordHash{seed}});
+    const auto owner = std::make_shared<ReplicaChunk>();
+    for (std::size_t i = 0; i < kTailStressEntries; ++i) {
+        const auto home = static_cast<std::int64_t>(i + StressRegistry::kMaxProbes);
+        flat.emplace({home, home}, owner);
+    }
+    for (std::size_t i = 0; i < StressRegistry::kMaxProbes; ++i)
+        flat.emplace({static_cast<std::int64_t>(i), 0}, owner);
+
+    const auto before_bytes = flat.allocation_bytes();
+    auto allocated = before_bytes;
+    std::size_t reallocations = 0U;
+    double total_ns = 0.0;
+    double grow_ns = 0.0;
+    std::mutex mutex;
+    for (std::size_t i = 0; i < kTailStressOverflow; ++i) {
+        const chunkdb::LargeChunkCoord key{static_cast<std::int64_t>(i + StressRegistry::kMaxProbes), 0};
+        const auto started = Clock::now();
+        const auto [position, inserted] = [&] {
+            std::lock_guard lock(mutex);
+            return flat.emplace(key, owner);
+        }();
+        const auto ns = std::chrono::duration<double, std::nano>(Clock::now() - started).count();
+        if (!inserted || position->first != key || flat.probe_distance(key))
+            throw std::logic_error("tail growth fixture did not insert into overflow");
+        total_ns += ns;
+        if (flat.allocation_bytes() != allocated) {
+            allocated = flat.allocation_bytes();
+            grow_ns += ns;
+            ++reallocations;
+        }
+    }
+    if (flat.bucket_count() != kTailStressBuckets || reallocations != 1U)
+        throw std::logic_error("tail growth fixture did not amortize relocation of the primary array");
+    samples.insert.push_back(total_ns / static_cast<double>(kTailStressOverflow));
+    samples.growth.push_back(grow_ns);
+    samples.reallocations = reallocations;
+    samples.before_bytes = before_bytes;
+    samples.after_bytes = allocated;
 }
 
 void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount]) {
@@ -1236,6 +1395,7 @@ void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount
     }
     std::vector<std::array<RegistrySamples<chunkdb::LargeChunkCoord>, 2>> large_samples(seed_count);
     std::vector<std::array<RegistrySamples<chunkdb::ChunkCoord>, 2>> regular_samples(seed_count);
+    std::vector<TailGrowthSamples> tail_samples(seed_count);
     std::cout << "lookup_seed_sweep seeds=" << seed_count << " chunks=" << args.chunks << " ops=" << args.ops
               << " segment_ops=" << kSegmentOps << " runs_per_seed=" << args.runs << " profile_seed=" << kSeed << '\n';
     for (std::size_t run = 0; run < args.runs; ++run) {
@@ -1263,6 +1423,7 @@ void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount
                 args.ops, flat_first, large_samples[i]);
             SampleRegistryComparison(regular_entries, chunkdb::ChunkCoordHash{seed}, kReferenceRegistryLoadFactor,
                 args.ops, flat_first, regular_samples[i]);
+            SampleTailGrowth(seed, tail_samples[i]);
         }
     }
     constexpr std::array kDepthNames{"0", "1", "2", "3+", "overflow"};
@@ -1300,6 +1461,11 @@ void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount
     for (std::size_t i = 0; i < seed_count; ++i) {
         PrintRegistryComparison(args.lookup_seeds[i], "large", large_entries.size(), large_samples[i]);
         PrintRegistryComparison(args.lookup_seeds[i], "regular", regular_entries.size(), regular_samples[i]);
+        const auto& tail = tail_samples[i];
+        std::cout << "lookup_registry_tail seed=" << args.lookup_seeds[i] << " variant=flat buckets=" << kTailStressBuckets
+                  << " overflow_inserts=" << kTailStressOverflow << " reallocations=" << tail.reallocations
+                  << " before_bytes=" << tail.before_bytes << " after_bytes=" << tail.after_bytes
+                  << " median_growth_ns=" << Median(tail.growth) << " median_ns_per_op=" << Median(tail.insert) << '\n';
     }
 }
 

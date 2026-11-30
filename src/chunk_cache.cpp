@@ -151,7 +151,7 @@ void ChunkStore::RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::
         if (!expected->chunks.empty()) return;
         expected->retired = true;
         RemoveLargeChunkFromEvictionRing(coord);
-        large_chunks_.erase(found);
+        large_chunks_.erase_at(found);
     }
     PauseCacheForTests(CachePausePoint::kLargeChunkAfterRetirement, {coord.x, coord.y, coord.z});
 }
@@ -228,7 +228,7 @@ std::shared_ptr<const void> ChunkStore::TakeChunkFromCacheForTests(std::int64_t 
             }
         }
         chunk = it->second;
-        large_chunk->chunks.erase(it);
+        large_chunk->chunks.erase_at(it);
     }
     loaded_chunk_count_.fetch_sub(1, std::memory_order_relaxed);
     resources_->loaded_chunks_.fetch_sub(1, std::memory_order_relaxed);
@@ -314,7 +314,7 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
             selected->cache_owned = true;
             RechargeCacheLocked(*selected);
             const auto published = large_chunk->chunks.emplace(chunk_coord, selected).first;
-            ScopeExit rollback_chunk([&] { large_chunk->chunks.erase(published); });
+            ScopeExit rollback_chunk([&] { large_chunk->chunks.erase_at(published); });
             // Two live objects for one chunk mean writes made through the
             // older one can be discarded by whoever checkpoints from the
             // newer, silently losing acknowledged writes. It is cheap to
