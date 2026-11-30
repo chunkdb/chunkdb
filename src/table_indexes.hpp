@@ -45,6 +45,7 @@ class TableSecondaryIndexes {
     struct Index {
         std::size_t column = 0U;
         std::uint32_t id = 0U;
+        std::uint32_t prefix = 0U;
         std::unique_ptr<SecondaryIndex> layers{};
     };
     std::vector<Index> indexes{};
@@ -91,13 +92,13 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
     const auto& layout = geometry_.layout();
     const auto budget = owner->staging_budget;
     visit([&](const ChunkCoord&, const std::vector<std::uint8_t>& presence,
-              const std::vector<std::uint8_t>&, const ChunkVars&) {
+              const std::vector<std::uint8_t>&, const ChunkVars& vars) {
         ++chunks;
         if (bytes >= budget) return;
         const auto present = PresentBlockCount(presence);
         for (const auto& index : owner->indexes) {
-            const auto width = (layout.FixedColumnAt(index.column)->width + 7U) / 8U;
-            bytes += std::min(budget - bytes, SecondaryIndex::FixedStageBytes(present, width));
+            const auto entries = index.layers->StagingEntries(present, vars);
+            bytes += std::min(budget - bytes, SecondaryIndex::StageBytes(entries, index.layers->key_bytes()));
         }
     });
     RequireSecondaryIndexWrite(*owner, bytes);
@@ -110,8 +111,8 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
                 for (const auto& index : owner->indexes) {
                     runs.push_back(index.layers->PrepareRun(revision, chunks, [&](const auto& emit) {
                         visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
-                                  const std::vector<std::uint8_t>& payload, const ChunkVars&) {
-                            emit(coord, presence, payload);
+                                  const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
+                            emit(coord, presence, payload, vars);
                         });
                     }));
                 }
@@ -134,7 +135,8 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
         CheckStatementCancellation();
         const auto present = PresentBlockCount(presence);
         for (const auto& index : owner->indexes) {
-            auto entries = ChunkIndexEntries(layout, index.column, 0U, coord, presence, payload, vars, present);
+            auto entries = ChunkIndexEntries(layout, index.column, index.prefix, coord, presence, payload, vars,
+                index.layers->StagingEntries(present, vars));
             prepared.push_back(index.layers->PrepareChunk(coord, revision, std::move(entries)));
         }
     });

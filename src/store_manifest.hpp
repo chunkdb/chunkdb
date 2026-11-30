@@ -69,9 +69,10 @@ inline constexpr std::uint16_t kOptionNameFloor = 15;              // u64, > 0
 inline constexpr std::uint16_t kOptionMaxDiskBytes = 12;           // u64, > 0; absent for no limit
 
 inline constexpr std::uint16_t kOptionSecondaryIndexes = 17;
+inline constexpr std::uint16_t kOptionPrefixIndexes = 18;
 
 [[nodiscard]] bool IsValidIndexName(std::string_view name) noexcept;
-[[nodiscard]] std::size_t RequireFixedIndexColumn(const TableSchema& schema, std::uint32_t column_id);
+[[nodiscard]] std::size_t RequireIndexColumn(const TableSchema& schema, const TableIndexDefinition& index);
 
 void RequireCompatibleIndexColumns(const std::vector<TableIndexDefinition>& indexes,
     const TableSchema& before, const TableSchema& after);

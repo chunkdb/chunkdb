@@ -53,7 +53,7 @@ constexpr std::size_t kDataDirOptionsOffset = 40U;
 [[nodiscard]] bool IsKnownTableManifestType(std::uint16_t type) noexcept {
     return IsKnownTableOptionType(type) || type == kOptionParentEpoch ||
            type == kOptionForkRevision || type == kOptionCommitOwnerScope || type == kOptionFollower ||
-           type == kOptionNameFloor || type == kOptionSecondaryIndexes;
+           type == kOptionNameFloor || type == kOptionSecondaryIndexes || type == kOptionPrefixIndexes;
 }
 
 void RequireOwnerScope(const FeatureFlags& features, const std::optional<CommitOwnerScope>& scope,
@@ -194,14 +194,14 @@ void ValidateIndexDefinitions(const StoreManifest& manifest) {
                 return other.id == at->id || other.name == at->name;
             }))
             throw std::invalid_argument("duplicate index name or id");
-        const auto& column = manifest.schema.columns[RequireFixedIndexColumn(manifest.schema, at->column_id)];
+        const auto& column = manifest.schema.columns[RequireIndexColumn(manifest.schema, *at)];
         if (manifest.schema.pending && manifest.schema.pending->column_id == column.id &&
             manifest.schema.pending->type != column.type)
             throw std::invalid_argument("indexed column has a pending type change");
     }
 }
 
-std::vector<std::uint8_t> EncodeIndexDefinitions(const StoreManifest& manifest) {
+std::vector<std::uint8_t> EncodeIndexDefinitions(const StoreManifest& manifest, bool with_prefix) {
     ValidateIndexDefinitions(manifest);
     std::vector<std::uint8_t> value;
     if (manifest.indexes.empty()) return value;
@@ -209,30 +209,37 @@ std::vector<std::uint8_t> EncodeIndexDefinitions(const StoreManifest& manifest) 
     for (const auto& index : manifest.indexes) {
         WriteLe32(value, index.id);
         WriteLe32(value, index.column_id);
+        if (with_prefix) WriteLe32(value, index.prefix);
         value.push_back(static_cast<std::uint8_t>(index.name.size()));
         value.insert(value.end(), index.name.begin(), index.name.end());
     }
     return value;
 }
 
-void DecodeIndexDefinitions(StoreManifest* manifest, const std::vector<std::uint8_t>& value) {
+void DecodeIndexDefinitions(StoreManifest* manifest, const std::vector<std::uint8_t>& value, bool with_prefix) {
     if (!manifest->indexes.empty() || value.empty() || value.front() == 0U ||
         value.front() > kMaxTableIndexes)
         throw std::runtime_error("invalid or duplicate secondary index option");
     std::size_t at = 1U;
+    const std::size_t header_bytes = with_prefix ? 13U : 9U;
+    bool has_prefix = false;
     for (std::size_t i = 0; i < value.front(); ++i) {
-        if (value.size() - at < 9U || value[at + 8U] > value.size() - at - 9U)
+        if (value.size() - at < header_bytes || value[at + header_bytes - 1U] > value.size() - at - header_bytes)
             throw std::runtime_error("truncated secondary index definition");
-        const auto name_size = value[at + 8U];
+        const auto name_size = value[at + header_bytes - 1U];
+        const auto prefix = with_prefix ? ReadLe32(value, at + 8U) : 0U;
+        has_prefix |= prefix != 0U;
+        const auto name = std::span(value).subspan(at + header_bytes, name_size);
         manifest->indexes.push_back(TableIndexDefinition{
-            .name = std::string(value.begin() + static_cast<std::ptrdiff_t>(at + 9U),
-                value.begin() + static_cast<std::ptrdiff_t>(at + 9U + name_size)),
+            .name = std::string(name.begin(), name.end()),
             .id = ReadLe32(value, at),
             .column_id = ReadLe32(value, at + 4U),
+            .prefix = prefix,
         });
-        at += 9U + name_size;
+        at += header_bytes + name_size;
     }
     if (at != value.size()) throw std::runtime_error("trailing bytes in secondary index option");
+    if (with_prefix && !has_prefix) throw std::runtime_error("prefix index option requires a prefix definition");
 }
 
 void ExtractIndexDefinitions(StoreManifest* manifest) {
@@ -242,10 +249,10 @@ void ExtractIndexDefinitions(StoreManifest* manifest) {
         const auto type = ReadLe16(manifest->options, at);
         const auto length = ReadLe16(manifest->options, at + 2U);
         const auto next = at + kOptionEntryHeaderSize + length;
-        if (type == kOptionSecondaryIndexes) {
+        if (type == kOptionSecondaryIndexes || type == kOptionPrefixIndexes) {
             DecodeIndexDefinitions(manifest, std::vector<std::uint8_t>(
                 manifest->options.begin() + static_cast<std::ptrdiff_t>(at + kOptionEntryHeaderSize),
-                manifest->options.begin() + static_cast<std::ptrdiff_t>(next)));
+                manifest->options.begin() + static_cast<std::ptrdiff_t>(next)), type == kOptionPrefixIndexes);
         } else {
             options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
                 manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
@@ -325,20 +332,20 @@ bool IsValidIndexName(std::string_view name) noexcept {
         });
 }
 
-std::size_t RequireFixedIndexColumn(const TableSchema& schema, std::uint32_t column_id) {
+std::size_t RequireIndexColumn(const TableSchema& schema, const TableIndexDefinition& index) {
     const auto at = std::find_if(schema.columns.begin(), schema.columns.end(),
-        [&](const Column& column) { return column.id == column_id; });
+        [&](const Column& column) { return column.id == index.column_id; });
     if (at == schema.columns.end()) throw std::invalid_argument("secondary index column does not exist");
-    if (!IsFixedWidth(at->type.kind))
-        throw std::invalid_argument("secondary indexes require a fixed-width block column");
-    RequireIndexableColumn(*at, 0U);
+    if (!IsFixedWidth(at->type.kind) && index.prefix == 0U)
+        throw std::invalid_argument("text and bytes indexes require PREFIX n");
+    RequireIndexableColumn(*at, index.prefix);
     return static_cast<std::size_t>(at - schema.columns.begin());
 }
 
 void RequireCompatibleIndexColumns(const std::vector<TableIndexDefinition>& indexes,
     const TableSchema& before, const TableSchema& after) {
     for (const auto& index : indexes) {
-        const auto& old_column = before.columns[RequireFixedIndexColumn(before, index.column_id)];
+        const auto& old_column = before.columns[RequireIndexColumn(before, index)];
         const auto next = std::find_if(after.columns.begin(), after.columns.end(),
             [&](const Column& column) { return column.id == index.column_id; });
         if (next == after.columns.end() || next->name != old_column.name ||
@@ -404,6 +411,7 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.store_id, false);
     RequireNoRawOption(manifest.options, kOptionCommitOwnerScope);
     RequireNoRawOption(manifest.options, kOptionSecondaryIndexes);
+    RequireNoRawOption(manifest.options, kOptionPrefixIndexes);
     if ((manifest.features.incompat & kFeatureChunkModel) == 0)
         throw std::invalid_argument("table manifest lacks chunk_model feature");
     const auto chunk_schema = manifest.chunk_schema ? *manifest.chunk_schema : EmptyChunkSchemaFor(manifest.schema);
@@ -420,7 +428,9 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     RequireValidExpireColumn(TableOptions{.expire_column = ExpireColumnEntry(manifest.options)}, manifest.schema);
     const auto schema = EncodeTableSchema(manifest.schema);
     const auto encoded_chunk_schema = EncodeChunkSchema(chunk_schema);
-    const auto indexes = EncodeIndexDefinitions(manifest);
+    const bool with_prefix = std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
+        [](const auto& index) { return index.prefix != 0U; });
+    const auto indexes = EncodeIndexDefinitions(manifest, with_prefix);
     const auto owned_bytes = (manifest.lineage ? 32U : 0U) + (manifest.commit_owner ? 44U : 0U)
         + (manifest.follower ? 12U : 0U) + (manifest.name_floor != 0U ? 12U : 0U)
         + (indexes.empty() ? 0U : kOptionEntryHeaderSize + indexes.size());
@@ -462,7 +472,7 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     if (manifest.follower) AppendOption(bytes, kOptionFollower, *manifest.follower);
     if (manifest.name_floor != 0U) AppendOption(bytes, kOptionNameFloor, manifest.name_floor);
     if (!indexes.empty()) {
-        WriteLe16(bytes, kOptionSecondaryIndexes);
+        WriteLe16(bytes, with_prefix ? kOptionPrefixIndexes : kOptionSecondaryIndexes);
         WriteLe16(bytes, static_cast<std::uint16_t>(indexes.size()));
         bytes.insert(bytes.end(), indexes.begin(), indexes.end());
     }

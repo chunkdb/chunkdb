@@ -33,9 +33,8 @@ constexpr std::size_t kRunFooterBytes = 44U;
 // An entry block holds at most this many entries or about this many bytes.
 constexpr std::size_t kBlockEntries = 512U;
 constexpr std::size_t kBlockBytes = 64U * 1024U;
-// A variable key can escape every byte, then add the terminator.
-constexpr std::size_t kMaxEncodedKeyBytes = 2U * kMaxIndexKeyBytes + 2U;
-constexpr std::size_t kMaxEntryBytes = 2U + kMaxEncodedKeyBytes + 3U * 8U + 12U;
+constexpr std::uint32_t kSpillBatchEntries = 4096U;
+constexpr std::size_t kMaxEntryBytes = 2U + kMaxEncodedIndexKeyBytes + 3U * 8U + 12U;
 constexpr std::size_t kMaxBlockBody = kBlockBytes - 1U + kMaxEntryBytes;
 constexpr std::string_view kManifestName = "manifest";
 constexpr std::string_view kLegacyManifestTemporaryName = "manifest.tmp";
@@ -44,6 +43,10 @@ constexpr std::string_view kRunPrefix = "run-";
 
 bool BlockFull(std::size_t entries, std::size_t bytes) noexcept {
     return entries == kBlockEntries || bytes >= kBlockBytes;
+}
+
+std::uint64_t FixedEntriesPerBlock(std::uint64_t entry_bytes) noexcept {
+    return std::min<std::uint64_t>(kBlockEntries, (kBlockBytes + entry_bytes - 1U) / entry_bytes);
 }
 
 struct FenceOnFailure {
@@ -132,7 +135,7 @@ void PutEntry(std::vector<std::uint8_t>& out, const IndexEntry& entry, std::uint
 IndexEntry ReadEntry(Reader& reader, std::uint8_t dims) {
     IndexEntry entry;
     const auto length = reader.U16();
-    if (length > kMaxEncodedKeyBytes) throw std::runtime_error("index run entry key is too long");
+    if (length > kMaxEncodedIndexKeyBytes) throw std::runtime_error("index run entry key is too long");
     const auto key = reader.Bytes(length);
     entry.key.assign(key.begin(), key.end());
     entry.coord = reader.Coord(dims);
@@ -164,7 +167,7 @@ class RunReader {
   public:
     RunReader(const std::filesystem::path& path, const IndexIdentity& identity, std::uint64_t generation,
         std::uint64_t expected_bytes, SharedFileInput* pinned = nullptr)
-        : input_(pinned == nullptr ? owned_input_.emplace(path) : *pinned), dims_(identity.dims) {
+        : input_(pinned == nullptr ? owned_input_.emplace(path) : *pinned), dims_(identity.dims), prefix_(identity.prefix) {
         if (!input_.is_open()) throw std::runtime_error("index run is missing: " + path.filename().string());
         const auto size = input_.Size();
         if (size != expected_bytes) throw std::runtime_error("index run has another size than its manifest lists");
@@ -255,6 +258,7 @@ class RunReader {
         return false;
     }
     [[nodiscard]] bool MatchesDigest(const IndexRunRef& ref) {
+        if (prefix_ != 0U) return MatchesPrefixDigest(ref);
         std::uint64_t bytes = 0U;
         return FileDigest(input_, &bytes) == ref.sha256 && bytes == ref.bytes;
     }
@@ -264,11 +268,12 @@ class RunReader {
     template <typename Before>
     void SeekFixed(std::size_t key_bytes, const Before& before) {
         fixed_entry_bytes_ = 2U + key_bytes + row_bytes();
-        fixed_entries_per_block_ = std::min<std::uint64_t>(
-            kBlockEntries, (kBlockBytes + fixed_entry_bytes_ - 1U) / fixed_entry_bytes_);
+        fixed_entries_per_block_ = FixedEntriesPerBlock(fixed_entry_bytes_);
         const auto blocks = entry_count_ == 0U ? 0U : 1U + (entry_count_ - 1U) / fixed_entries_per_block_;
-        if (blocks != block_count_ ||
-            entry_count_ * fixed_entry_bytes_ + blocks * 12U != block_index_at_ - blocks_at_)
+        const auto data_bytes = block_index_at_ - blocks_at_;
+        if (blocks != block_count_ || blocks * 12U > data_bytes ||
+            entry_count_ > (data_bytes - blocks * 12U) / fixed_entry_bytes_ ||
+            entry_count_ * fixed_entry_bytes_ + blocks * 12U != data_bytes)
             throw std::runtime_error("fixed-width index run has inconsistent block extents");
 
         const auto stride = 12U + fixed_entry_bytes_ * fixed_entries_per_block_;
@@ -282,7 +287,7 @@ class RunReader {
             (void)count;
             Reader body(std::span<const std::uint8_t>(block).subspan(8U, block.size() - 12U), "index run block");
             const auto entry = ReadEntry(body, dims_);
-            RequireFixedWidth(entry);
+            RequireKey(entry);
             if (before(entry)) first = middle + 1U;
             else end = middle;
         }
@@ -332,7 +337,7 @@ class RunReader {
             if (index.U64() != block_at || index.U32() != 0U)
                 throw std::runtime_error("index run block index does not match its blocks");
             const auto key = index.U16();
-            if (key > kMaxEncodedKeyBytes) throw std::runtime_error("index run block index key is too long");
+            if (key > kMaxEncodedIndexKeyBytes) throw std::runtime_error("index run block index key is too long");
             const auto [entries, body] = BlockSize(block_at);
             (void)entries;
             const auto first = take(key + row_bytes());
@@ -354,6 +359,49 @@ class RunReader {
   private:
     [[nodiscard]] std::uint64_t row_bytes() const noexcept { return dims_ * 8U + 12U; }
 
+    [[nodiscard]] bool MatchesPrefixDigest(const IndexRunRef& ref) {
+        crypto::Sha256 digest;
+        const auto hash_range = [&](std::uint64_t at, std::uint64_t end) {
+            for (; at < end;) {
+                const auto bytes = std::min<std::uint64_t>(kBlockBytes, end - at);
+                digest.Update(ReadRange(input_, at, bytes, "index run digest"));
+                at += bytes;
+            }
+        };
+        hash_range(0U, blocks_at_);
+        const auto entry_bytes = 2U + IndexPrefixKeyBytes(prefix_) + row_bytes();
+        const auto per_block = FixedEntriesPerBlock(entry_bytes);
+        std::uint64_t remaining = entry_count_;
+        std::uint64_t at = blocks_at_;
+        for (std::uint32_t i = 0U; i < block_count_; ++i) {
+            const auto [count, body] = BlockSize(at);
+            if (count != std::min(per_block, remaining) || body != count * entry_bytes)
+                throw std::runtime_error("prefix index data block has another size");
+            const auto bytes = ReadCheckedDataBlock(at, body);
+            Reader entries(std::span<const std::uint8_t>(bytes).subspan(8U, body), "prefix index data block");
+            for (std::uint32_t entry = 0U; entry < count; ++entry) {
+                const auto key = entries.Bytes(entries.U16());
+                if (!IsPrefixIndexKey(key, prefix_)) throw std::runtime_error("index run entry has an invalid prefix key");
+                (void)entries.Bytes(row_bytes());
+            }
+            digest.Update(bytes);
+            at += bytes.size();
+            remaining -= count;
+        }
+        if (at != block_index_at_ || remaining != 0U)
+            throw std::runtime_error("prefix index run has inconsistent block extents");
+        hash_range(at, ref.bytes);
+        return digest.Finish() == ref.sha256 && input_.Size() == ref.bytes;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> ReadCheckedDataBlock(std::uint64_t at, std::size_t body) {
+        const std::size_t payload_end = 8U + body;
+        auto block = ReadRange(input_, at, payload_end + 4U, "index run block");
+        Reader crc{std::span<const std::uint8_t>(block).subspan(payload_end), "index run block"};
+        RequireCrc(std::span(block).first(payload_end), crc.U32(), "index run block");
+        return block;
+    }
+
     [[nodiscard]] std::pair<std::vector<std::uint8_t>, std::uint32_t> ReadDataBlock() {
         const auto [count, body] = BlockSize(offset_);
         if (fixed_entry_bytes_ != 0U) {
@@ -362,16 +410,14 @@ class RunReader {
             if (count != expected || body != count * fixed_entry_bytes_)
                 throw std::runtime_error("fixed-width index data block has another size");
         }
-        const std::size_t payload_end = 8U + body;
-        auto block = ReadRange(input_, offset_, payload_end + 4U, "index run block");
-        Reader crc{std::span<const std::uint8_t>(block).subspan(payload_end), "index run block"};
-        RequireCrc(std::span(block).first(payload_end), crc.U32(), "index run block");
-        return {std::move(block), count};
+        return {ReadCheckedDataBlock(offset_, body), count};
     }
 
-    void RequireFixedWidth(const IndexEntry& entry) const {
+    void RequireKey(const IndexEntry& entry) const {
         if (fixed_entry_bytes_ != 0U && 2U + entry.key.size() + row_bytes() != fixed_entry_bytes_)
             throw std::runtime_error("fixed-width index entry has another width");
+        if (prefix_ != 0U && !IsPrefixIndexKey(entry.key, prefix_))
+            throw std::runtime_error("index run entry has an invalid prefix key");
     }
 
     void LoadBlock() {
@@ -380,7 +426,7 @@ class RunReader {
         pending_.clear();
         for (std::uint32_t i = 0U; i < count; ++i) {
             auto entry = ReadEntry(reader, dims_);
-            RequireFixedWidth(entry);
+            RequireKey(entry);
             pending_.push_back(std::move(entry));
         }
         if (!reader.done()) throw std::runtime_error("index run block has trailing bytes");
@@ -405,6 +451,7 @@ class RunReader {
     std::optional<SharedFileInput> owned_input_{};
     SharedFileInput& input_;
     std::uint8_t dims_;
+    std::uint32_t prefix_ = 0U;
     std::uint64_t chunk_count_ = 0U;
     std::uint64_t chunks_at_ = 0U;
     std::uint64_t blocks_at_ = 0U;
@@ -475,7 +522,7 @@ int CompareIndexKeys(const IndexKey& first, const IndexKey& second) noexcept {
     const auto common = std::min(first.size(), second.size());
     // Keep the byte count bounded for GCC's optimized sort.
     for (std::size_t offset = 0U; offset < common;) {
-        const auto count = std::min(common - offset, kMaxEncodedKeyBytes);
+        const auto count = std::min(common - offset, kMaxEncodedIndexKeyBytes);
         const auto order = std::memcmp(first.data() + offset, second.data() + offset, count);
         if (order != 0) return order;
         offset += count;
@@ -547,12 +594,27 @@ bool AppendFixedIndexKey(const Column& column, const std::uint8_t* value, std::v
 
 void AppendVarIndexKey(std::span<const std::uint8_t> value, std::uint32_t prefix, std::vector<std::uint8_t>* key) {
     const auto count = prefix != 0U ? std::min<std::size_t>(prefix, value.size()) : value.size();
+    const auto end = prefix != 0U ? key->size() + IndexPrefixKeyBytes(prefix) : 0U;
+    if (end != 0U) key->reserve(end);
     for (std::size_t i = 0U; i < count; ++i) {
         key->push_back(value[i]);
         if (value[i] == 0U) key->push_back(0xFFU);
     }
     key->push_back(0U);
     key->push_back(0U);
+    if (end != 0U) key->resize(end, 0U);
+}
+
+bool IsPrefixIndexKey(std::span<const std::uint8_t> key, std::uint32_t prefix) noexcept {
+    if (key.size() != IndexPrefixKeyBytes(prefix)) return false;
+    std::size_t at = 0U;
+    for (std::uint32_t count = 0U; count <= prefix && at + 1U < key.size(); ++count) {
+        if (key[at++] != 0U) continue;
+        if (key[at] == 0U) return std::all_of(key.begin() + static_cast<std::ptrdiff_t>(at), key.end(),
+            [](std::uint8_t byte) { return byte == 0U; });
+        if (key[at++] != 0xFFU) return false;
+    }
+    return false;
 }
 
 namespace {
@@ -580,6 +642,61 @@ void VisitFixedIndexEntries(const ChunkLayout& layout, std::size_t column_index,
     }
 }
 
+template <typename Visit>
+void VisitVarIndexValues(const ChunkLayout& layout, const Column& column, std::span<const std::uint8_t> presence,
+    const ChunkVars& vars, const Visit& visit, std::uint32_t first = 0U,
+    std::uint32_t last = std::numeric_limits<std::uint32_t>::max()) {
+    if (presence.empty()) return;
+    last = std::min(last, static_cast<std::uint32_t>(layout.block_count()));
+    auto at = vars.lower_bound({.column_id = column.id, .block_index = first});
+    // Stop at the next column. Pull values in block order without copying the VARS entries.
+    const auto next = [&]() -> std::optional<ChunkVars::Entry> {
+        if (at == vars.end()) return std::nullopt;
+        const auto value = *at;
+        if (value.key.column_id != column.id || value.key.block_index >= last) return std::nullopt;
+        ++at;
+        return value;
+    };
+    auto value = next();
+    if (column.nullable) {
+        for (; value; value = next()) {
+            const auto block = value->key.block_index;
+            if (BlockPresent(presence, block)) visit(block, value->value);
+        }
+        return;
+    }
+    for (std::uint32_t block = first; block < last; ++block) {
+        std::span<const std::uint8_t> bytes;
+        if (value && value->key.block_index == block) {
+            bytes = value->value;
+            value = next();
+        }
+        if (BlockPresent(presence, block)) visit(block, bytes);
+    }
+}
+
+template <typename Visit>
+void VisitVarIndexEntries(const ChunkLayout& layout, const Column& column, std::uint32_t prefix,
+    const ChunkCoord& coord, std::span<const std::uint8_t> presence, const ChunkVars& vars, const Visit& visit,
+    std::uint32_t first = 0U, std::uint32_t last = std::numeric_limits<std::uint32_t>::max()) {
+    VisitVarIndexValues(layout, column, presence, vars,
+        [&](std::uint32_t block, std::span<const std::uint8_t> bytes) {
+            IndexEntry entry{.coord = coord, .block = block};
+            AppendVarIndexKey(bytes, prefix, &entry.key);
+            visit(std::move(entry));
+        }, first, last);
+}
+
+void VisitIndexEntries(const ChunkLayout& layout, std::size_t column_index, std::uint32_t prefix,
+    const ChunkCoord& coord, std::span<const std::uint8_t> presence, std::span<const std::uint8_t> payload,
+    const ChunkVars& vars, const std::function<void(IndexEntry&&)>& visit) {
+    if (layout.FixedColumnAt(column_index) != nullptr) {
+        VisitFixedIndexEntries(layout, column_index, coord, presence, payload, visit);
+        return;
+    }
+    VisitVarIndexEntries(layout, layout.schema().columns.at(column_index), prefix, coord, presence, vars, visit);
+}
+
 }  // namespace
 
 std::vector<IndexEntry> ChunkIndexEntries(const ChunkLayout& layout, std::size_t column_index, std::uint32_t prefix,
@@ -587,27 +704,9 @@ std::vector<IndexEntry> ChunkIndexEntries(const ChunkLayout& layout, std::size_t
     const ChunkVars& vars, std::size_t reserve_entries) {
     std::vector<IndexEntry> entries;
     if (presence.empty()) return entries;
-    const auto& column = layout.schema().columns.at(column_index);
-    const auto blocks = layout.block_count();
-    if (layout.FixedColumnAt(column_index) != nullptr) {
-        entries.reserve(reserve_entries);
-        VisitFixedIndexEntries(layout, column_index, coord, presence, payload,
-            [&](IndexEntry&& entry) { entries.push_back(std::move(entry)); });
-    } else {
-        std::vector<std::pair<std::uint32_t, std::span<const std::uint8_t>>> values;
-        for (const auto value : vars)
-            if (value.key.column_id == column.id) values.emplace_back(value.key.block_index, value.value);
-        std::size_t at = 0U;
-        for (std::size_t block = 0U; block < blocks; ++block) {
-            if (!BlockPresent(presence, block)) continue;
-            while (at < values.size() && values[at].first < block) ++at;
-            const bool has = at < values.size() && values[at].first == block;
-            if (!has && column.nullable) continue;
-            IndexEntry entry{.coord = coord, .block = static_cast<std::uint32_t>(block)};
-            AppendVarIndexKey(has ? values[at].second : std::span<const std::uint8_t>{}, prefix, &entry.key);
-            entries.push_back(std::move(entry));
-        }
-    }
+    entries.reserve(reserve_entries);
+    VisitIndexEntries(layout, column_index, prefix, coord, presence, payload, vars,
+        [&](IndexEntry&& entry) { entries.push_back(std::move(entry)); });
     std::sort(entries.begin(), entries.end(), IndexEntryLess);
     return entries;
 }
@@ -683,6 +782,8 @@ SecondaryIndex::SecondaryIndex(std::filesystem::path directory, const ChunkLayou
     RequireIndexableColumn(layout_.schema().columns.at(column_index_), identity_.prefix);
     if (layout_.schema().columns.at(column_index_).id != identity_.column_id)
         throw std::invalid_argument("index column id does not match its layout");
+    if (const auto* fixed = layout_.FixedColumnAt(column_index_)) key_bytes_ = (fixed->width + 7U) / 8U;
+    else if (identity_.prefix != 0U) key_bytes_ = IndexPrefixKeyBytes(identity_.prefix);
     manifest_.identity = identity_;
 }
 
@@ -830,24 +931,71 @@ std::vector<IndexEntry> SecondaryIndex::EntriesOf(const ChunkState& state, const
 }
 
 void SecondaryIndex::ReplaceFromSource(const ChunkCoord& coord, const ChunkState& state) {
-    const auto* fixed = layout_.FixedColumnAt(column_index_);
-    if (!read_only_ && rebuild_delta_bytes_ != 0U && fixed != nullptr) {
-        const auto present = PresentBlockCount(state.presence_bitmap);
-        const auto bytes = FixedStageBytes(present, (fixed->width + 7U) / 8U);
+    if (!read_only_ && rebuild_delta_bytes_ != 0U && key_bytes_ != 0U) {
+        const auto entries = StagingEntries(PresentBlockCount(state.presence_bitmap), state.vars);
+        const auto bytes = StageBytes(entries, key_bytes_);
         if (bytes >= rebuild_delta_bytes_ || delta_bytes_ >= rebuild_delta_bytes_ - bytes) Flush();
         if (bytes >= rebuild_delta_bytes_) {
             auto prepared = PrepareRun(state.version, 1U, [&](const auto& visit) {
-                visit(coord, state.presence_bitmap, state.payload);
+                visit(coord, state.presence_bitmap, state.payload, state.vars);
             });
             prepared.Publish();
             Flush();
             return;
         }
         Replace(coord, state.version, ChunkIndexEntries(layout_, column_index_, identity_.prefix, coord,
-            state.presence_bitmap, state.payload, state.vars, present));
+            state.presence_bitmap, state.payload, state.vars, entries));
         return;
     }
     Replace(coord, state.version, EntriesOf(state, coord));
+}
+
+void SecondaryIndex::ReplaceFromPrefixBuild(const ChunkCoord& coord, std::uint64_t revision,
+    const IndexChunkSource::ReadPrefixChunk& read) {
+    std::size_t entries = 0U;
+    read(coord, revision, [&](std::span<const std::uint8_t> presence, const ChunkVars& vars) {
+        entries = StagingEntries(PresentBlockCount(presence), vars);
+    });
+    const auto bytes = StageBytes(entries, key_bytes_);
+    const auto budget = rebuild_delta_bytes_;
+    const bool spill = budget != 0U && bytes >= budget;
+    if (budget != 0U && (spill || delta_bytes_ >= budget - bytes)) Flush();
+    const auto& column = layout_.schema().columns[column_index_];
+    const auto collect = [&](std::vector<IndexEntry>& batch, std::uint32_t first, std::uint32_t last) {
+        CheckCancelled();
+        read(coord, revision, [&](std::span<const std::uint8_t> presence, const ChunkVars& vars) {
+            VisitVarIndexEntries(layout_, column, identity_.prefix, coord, presence, vars,
+                [&](IndexEntry&& entry) { batch.push_back(std::move(entry)); }, first, last);
+        });
+    };
+    const auto blocks = static_cast<std::uint32_t>(layout_.block_count());
+    if (spill) {
+        auto prepared = PrepareCollectedRun(1U, [&](const auto& emit, const auto& append) {
+            std::vector<IndexEntry> batch;
+            batch.reserve(kSpillBatchEntries);
+            std::uint32_t count = 0U;
+            for (std::uint32_t first = 0U; first < blocks; first += kSpillBatchEntries) {
+                collect(batch, first, std::min(blocks, first + kSpillBatchEntries));
+                count += static_cast<std::uint32_t>(batch.size());
+                for (auto& entry : batch) append(std::move(entry));
+                batch.clear();
+            }
+            emit({coord, revision, count});
+        });
+        prepared.Publish();
+        Flush();
+        return;
+    }
+    std::vector<IndexEntry> resident;
+    resident.reserve(entries);
+    if (entries > kSpillBatchEntries) {
+        for (std::uint32_t first = 0U; first < blocks; first += kSpillBatchEntries)
+            collect(resident, first, std::min(blocks, first + kSpillBatchEntries));
+    } else if (entries != 0U) {
+        collect(resident, 0U, blocks);
+    }
+    std::sort(resident.begin(), resident.end(), IndexEntryLess);
+    Replace(coord, revision, std::move(resident));
 }
 
 void SecondaryIndex::RefreshCovers(const IndexChunkSource& source, OpenReport* report) {
@@ -913,7 +1061,9 @@ void SecondaryIndex::RebuildFromSource(const IndexChunkSource& source) {
     manifest_ = IndexManifest{.identity = identity_, .state = IndexState::kBuilding, .generation = issued_};
     source.for_each([&](const ChunkCoord& coord, std::uint64_t revision, bool populated) {
         CheckCancelled();
-        if (populated) {
+        if (populated && source.read_prefix) {
+            ReplaceFromPrefixBuild(coord, revision, source.read_prefix);
+        } else if (populated) {
             const auto state = source.read(coord);
             if (!state.presence_bitmap.empty()) ReplaceFromSource(coord, state);
         } else if (source.retain_empty_revisions && revision != 0U) {
@@ -949,10 +1099,15 @@ SecondaryIndex::DeltaChunk SecondaryIndex::MakeDeltaChunk(
     return {.revision = revision, .entries = std::move(entries), .bytes = bytes};
 }
 
-std::size_t SecondaryIndex::FixedStageBytes(std::size_t present, std::size_t key_bytes) noexcept {
+std::size_t SecondaryIndex::StageBytes(std::size_t entries, std::size_t key_bytes) noexcept {
     // Account for the batch slot, both tree nodes and allocator overhead.
     constexpr std::size_t nodes = 2U * sizeof(ChunkCoord) + sizeof(DeltaChunk) + sizeof(Cover) + 12U * sizeof(void*);
-    return sizeof(PreparedChunk) + nodes + present * (sizeof(IndexEntry) + key_bytes + 2U * sizeof(void*));
+    return sizeof(PreparedChunk) + nodes + entries * (sizeof(IndexEntry) + key_bytes + 2U * sizeof(void*));
+}
+
+std::size_t SecondaryIndex::StagingEntries(std::size_t present, const ChunkVars& vars) const noexcept {
+    if (identity_.prefix == 0U || !layout_.schema().columns[column_index_].nullable) return present;
+    return std::min(present, vars.ColumnEntryCount(identity_.column_id));
 }
 
 SecondaryIndex::PreparedChunk SecondaryIndex::PrepareChunk(
@@ -1164,7 +1319,26 @@ void SecondaryIndex::PreparedRun::RemoveFile::operator()(std::filesystem::path* 
 }
 
 SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
-    std::uint64_t revision, std::size_t chunk_count, const FixedChunks& chunks) {
+    std::uint64_t revision, std::size_t chunk_count, const ChunkStates& chunks) {
+    return PrepareCollectedRun(chunk_count, [&](const auto& emit, const auto& append) {
+        std::optional<ChunkCoord> previous;
+        chunks([&](const ChunkCoord& coord, std::span<const std::uint8_t> presence,
+                   std::span<const std::uint8_t> payload, const ChunkVars& vars) {
+            CheckStatementCancellation();
+            if (previous && !(*previous < coord))
+                throw std::logic_error("index staging chunks must be in coordinate order");
+            previous = coord;
+            std::uint32_t count = 0U;
+            VisitIndexEntries(layout_, column_index_, identity_.prefix, coord, presence, payload, vars, [&](IndexEntry&& entry) {
+                ++count;
+                append(std::move(entry));
+            });
+            emit({coord, revision, count});
+        });
+    });
+}
+
+SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect) {
     RequireWriter();
     if (!delta_.empty() || pending_run_)
         throw std::logic_error("flush the previous index replacements before staging a run");
@@ -1176,7 +1350,6 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
 
     // Binary merging gives a bounded number of spill files and keeps each
     // merge to two streamed inputs. None of the spill files are published.
-    constexpr std::size_t batch_entries = 4096U;
     struct Spill {
         PreparedRun::File file{};
         std::uint64_t bytes = 0U;
@@ -1211,7 +1384,7 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
         });
     };
     std::vector<IndexEntry> batch;
-    batch.reserve(batch_entries);
+    batch.reserve(kSpillBatchEntries);
     const auto spill_batch = [&] {
         std::sort(batch.begin(), batch.end(), IndexEntryLess);
         auto next = spill_run([&](const auto& emit) {
@@ -1231,23 +1404,12 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
 
     Spill sorted;
     prepared.ref_ = WriteRunFile(*prepared.file_, generation, true, chunk_count, [&](const auto& emit) {
-        std::optional<ChunkCoord> previous;
-        chunks([&](const ChunkCoord& coord, std::span<const std::uint8_t> presence,
-                   std::span<const std::uint8_t> payload) {
-            CheckStatementCancellation();
-            if (previous && !(*previous < coord))
-                throw std::logic_error("index staging chunks must be in coordinate order");
-            previous = coord;
-            std::uint32_t count = 0U;
-            VisitFixedIndexEntries(layout_, column_index_, coord, presence, payload, [&](IndexEntry&& entry) {
-                ++count;
-                batch.push_back(std::move(entry));
-                if (batch.size() == batch_entries) {
-                    CheckStatementCancellation();
-                    spill_batch();
-                }
-            });
-            emit({coord, revision, count});
+        collect(emit, [&](IndexEntry&& entry) {
+            batch.push_back(std::move(entry));
+            if (batch.size() == kSpillBatchEntries) {
+                CheckStatementCancellation();
+                spill_batch();
+            }
         });
         if (!batch.empty()) spill_batch();
         for (auto& level : levels) {
@@ -1419,17 +1581,17 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     for (const auto& run : previous) std::filesystem::remove(RunPath(directory_, run.generation), ec);
 }
 
-std::size_t SecondaryIndex::FixedVisitCaptureBytes(std::size_t limit) noexcept {
+std::size_t SecondaryIndex::VisitCaptureBytes(std::size_t limit, std::size_t key_bytes) noexcept {
     // Active/merged run readers, one entry block per run, and a bounded
     // heap of pointers into the resident delta. Allow for vector growth,
     // separately allocated keys, the file buffers and one encoded block.
     constexpr auto runs = kMaxIndexRuns + 1U;
-    constexpr auto per_run = sizeof(RunReader) + 16U * 1024U +
-        2U * kBlockEntries * (sizeof(IndexEntry) + kMaxIndexKeyBytes + 32U);
+    const auto per_run = sizeof(RunReader) + 16U * 1024U +
+        2U * kBlockEntries * (sizeof(IndexEntry) + key_bytes + 32U);
     return runs * per_run + 2U * kMaxBlockBody + (limit + 1U) * sizeof(const IndexEntry*);
 }
 
-bool SecondaryIndex::VisitFixedRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
+bool SecondaryIndex::VisitRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
     const std::function<bool(const IndexEntry&, bool effective)>& visit, const IndexChunkWindow* window) const {
     RequireUsable();
     const auto read_run = [](auto&& read) -> decltype(auto) {
@@ -1441,7 +1603,7 @@ bool SecondaryIndex::VisitFixedRange(const IndexKeyRange& range, const IndexEntr
             throw IndexRunReadError(error.what());
         }
     };
-    const auto key_bytes = (layout_.FixedColumnAt(column_index_)->width + 7U) / 8U;
+    if (key_bytes_ == 0U) throw std::logic_error("index range reads require a fixed key size");
     const auto before = [&](const IndexEntry& entry) {
         return (range.low && (IndexKeyLess(entry.key, *range.low) ||
                     (entry.key == *range.low && (!range.include_low || (window && entry.coord < window->first))))) ||
@@ -1491,7 +1653,7 @@ bool SecondaryIndex::VisitFixedRange(const IndexKeyRange& range, const IndexEntr
                 throw std::system_error(std::make_error_code(std::errc::too_many_files_open), "open index run");
             auto result = std::make_unique<RunReader>(RunPath(directory_, run.generation), identity_, run.generation,
                 run.bytes, pinned);
-            result->SeekFixed(key_bytes, before);
+            result->SeekFixed(key_bytes_, before);
             return result;
         });
         streams.push_back({.generation = run.generation, .run = std::move(reader)});
@@ -1701,7 +1863,35 @@ std::vector<std::string> SecondaryIndex::Verify(const IndexChunkSource& source) 
         if (!matches || revision != state.version)
             problems.push_back("index does not cover chunk " + label(coord) + " at its revision");
         EntryDigest expected;
-        for (const auto& entry : EntriesOf(state, coord)) expected.Add(entry);
+        if (identity_.prefix == 0U) {
+            for (const auto& entry : EntriesOf(state, coord)) expected.Add(entry);
+        } else {
+            // Sort borrowed prefixes to keep at most one encoded key in memory.
+            struct ValuePosition {
+                std::span<const std::uint8_t> bytes{};
+                std::uint32_t block = 0U;
+            };
+            std::vector<ValuePosition> values;
+            values.reserve(StagingEntries(PresentBlockCount(state.presence_bitmap), state.vars));
+            VisitVarIndexValues(layout_, layout_.schema().columns[column_index_], state.presence_bitmap, state.vars,
+                [&](std::uint32_t block, std::span<const std::uint8_t> bytes) {
+                    values.push_back({.bytes = bytes.first(std::min<std::size_t>(bytes.size(), identity_.prefix)), .block = block});
+                });
+            std::sort(values.begin(), values.end(), [](const auto& a, const auto& b) {
+                const auto common = std::min({a.bytes.size(), b.bytes.size(), std::size_t{kMaxIndexKeyBytes}});
+                const auto order = common == 0U ? 0 : std::memcmp(a.bytes.data(), b.bytes.data(), common);
+                if (order != 0) return order < 0;
+                if (a.bytes.size() != b.bytes.size()) return a.bytes.size() < b.bytes.size();
+                return a.block < b.block;
+            });
+            IndexEntry entry;
+            for (const auto& value : values) {
+                entry.block = value.block;
+                entry.key.clear();
+                AppendVarIndexKey(value.bytes, identity_.prefix, &entry.key);
+                expected.Add(entry);
+            }
+        }
         const bool same = found == actual.end() ? expected.count == 0U :
             expected.count == found->second.count && expected.hash.Finish() == found->second.hash.Finish();
         if (!same)

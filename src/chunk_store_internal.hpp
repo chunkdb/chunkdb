@@ -175,7 +175,7 @@ void MaskUnusedPayloadBits(const Geometry& geometry, std::vector<std::uint8_t>* 
 [[nodiscard]] bool BlockPresent(std::span<const std::uint8_t> presence_bitmap, std::size_t block_index);
 void SetBlockPresent(std::vector<std::uint8_t>* presence_bitmap, std::size_t block_index, bool present);
 [[nodiscard]] bool ChunkPresent(const std::vector<std::uint8_t>& presence_bitmap) noexcept;
-[[nodiscard]] std::size_t PresentBlockCount(const std::vector<std::uint8_t>& presence_bitmap) noexcept;
+[[nodiscard]] std::size_t PresentBlockCount(std::span<const std::uint8_t> presence_bitmap) noexcept;
 [[nodiscard]] bool ChunkPopulated(const Geometry& geometry, const std::vector<std::uint8_t>& presence_bitmap,
     const ChunkColumnState* chunk_columns) noexcept;
 // Same test over borrowed bytes, such as a retained transaction state view.

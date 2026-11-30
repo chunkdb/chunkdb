@@ -517,6 +517,98 @@ void TestIndexedLookupsAgainstScan() {
     }));
 }
 
+void TestPrefixLookupsAgainstScan() {
+    Fixture f;
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE t (label text(1024) NULL, data bytes(1024), marker u8) CHUNK 4 x 4");
+    const std::string accent = "\xc3\xa9";
+    const std::string other = "\xc3\xaa";
+    const std::vector<std::string> labels{"NULL", "''", "'a'", "'aa'", "'ab'", "'" + accent + "'",
+        "'" + accent + "a'", "'" + accent + "b'", "'" + other + "'", "'\xe4\xb8\x96'"};
+    const std::vector<std::string> data{"x''", "x'00'", "x'0000'", "x'000001'", "x'0000ff'", "x'0001'", "x'01'", "x'ff'"};
+    std::mt19937 random(147U);
+    for (std::size_t i = 0U; i < 160U; ++i) {
+        if (i == 80U) {
+            f.Ok("CREATE INDEX by_label ON t (label PREFIX 1)");
+            f.Ok("CREATE INDEX by_data ON t (data PREFIX 2)");
+        }
+        const auto x = static_cast<int>(random() % 53U) - 26;
+        const auto y = static_cast<int>(random() % 11U) - 5;
+        const auto coord = std::to_string(x) + " " + std::to_string(y);
+        if (random() % 5U == 0U) f.Ok("DELETE BLOCK " + coord + " FROM t");
+        else {
+            const auto& label = labels[random() % labels.size()];
+            const auto& bytes = data[random() % data.size()];
+            f.Ok("SET BLOCK " + coord + " IN t label = " + label + ", data = " + bytes +
+                ", marker = " + std::to_string(i));
+        }
+    }
+    f.Ok("SET BLOCK 64 0 IN t label = '" + accent + "a', data = x'000001', marker = 250");
+    f.Ok("SET BLOCK 65 0 IN t label = '" + accent + "b', data = x'0000ff', marker = 251");
+    f.Ok("SET BLOCK 68 0 IN t marker = 252"); // NULL text, implicit empty bytes
+    const std::string base = "GET BLOCKS FROM t COLUMNS marker LIMIT 5 WHERE ";
+    const auto equivalence = [&](const std::string& predicate, const Parameters& parameters = {}) {
+        auto indexed = AllLookupRows(f, base + predicate, parameters);
+        auto scanned = AllLookupRows(f, base + "NOT (NOT (" + predicate + ")) ALLOW SCAN", parameters);
+        std::sort(indexed.begin(), indexed.end());
+        std::sort(scanned.begin(), scanned.end());
+        assert(indexed == scanned);
+        assert(std::adjacent_find(indexed.begin(), indexed.end()) == indexed.end());
+        return indexed;
+    };
+    assert((equivalence("label = $1 AND marker >= 250", {accent + "a"}) ==
+        std::vector<LookupRow>{{64, 0, 0, 250}}));
+    assert((equivalence("label > '" + accent + "a' AND label < '" + other + "' AND marker >= 250") ==
+        std::vector<LookupRow>{{65, 0, 0, 251}}));
+    assert((equivalence("data = $1 AND marker >= 250", {std::string("\0\0\1", 3U)}) ==
+        std::vector<LookupRow>{{64, 0, 0, 250}}));
+    assert((equivalence("x'000001' < data AND data < x'0001' AND marker >= 250") ==
+        std::vector<LookupRow>{{65, 0, 0, 251}}));
+    assert((equivalence("data = x'' AND marker >= 250") == std::vector<LookupRow>{{68, 0, 0, 252}}));
+    (void)equivalence("label >= 'a' AND label < 'b'");
+    (void)equivalence("data BETWEEN x'000001' AND x'0000ff'");
+    (void)equivalence("data IN (x'000001', x'0000ff', x'000001', NULL)");
+    (void)equivalence("data > x'00'");
+    (void)equivalence("label IS NOT NULL");
+    assert(equivalence("label = NULL").empty());
+    assert(equivalence("data > x'01' AND data < x'0001'").empty());
+    const std::string rect = "GET BLOCKS -40 -8 TO 68 7 FROM t WHERE ";
+    const auto predicate = "label >= '" + accent + "' AND label < '" + other + "'";
+    assert(f.Run(rect + predicate) == f.Run(rect + "NOT (NOT (" + predicate + ")) ALLOW SCAN"));
+}
+
+void TestMaxPrefixCursor() {
+    Fixture f;
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE t (marker u8, data bytes(300)) CHUNK 32 x 16");
+    std::string value(256U, '\0');
+    value.front() = '\x7f';
+    for (const auto* coord : {"0 0", "32 0"}) {
+        const std::string statement = std::string("SET BLOCK ") + coord + " IN t data = $1";
+        assert(f.Run(statement, {value}).starts_with(":"));
+    }
+    {
+        const auto lease = f.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        auto state = store.ReadChunkState(2, 0);
+        // Default empty keys fill multiple run blocks before the lookup key.
+        for (std::int64_t y = 0; y < 9; ++y)
+            for (std::int64_t x = 64; x < 96; ++x)
+                store.SetBlockInState(state, x, y, {{"marker", std::uint64_t{1U}}});
+        assert(store.WriteChunkState(2, 0, std::move(state), std::nullopt).ok);
+    }
+    f.Ok("CREATE INDEX by_data ON t (data PREFIX 256)");
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS marker LIMIT 1 WHERE data = $1";
+    const auto first = Lookup(f.Run(lookup, {value}));
+    assert((first.after && first.rows == std::vector<LookupRow>{{0, 0, 0, 0}}));
+    const auto continuation = lookup + " AFTER '" + *first.after + "'";
+    assert((Lookup(f.Run(continuation, {value})).rows == std::vector<LookupRow>{{32, 0, 0, 0}}));
+    f.Ok("DROP INDEX by_data ON t");
+    f.Ok("CREATE INDEX by_data ON t (data PREFIX 255)");
+    Error(f.Run(continuation, {value}), "INVALID_ARGUMENT", "reason=index_unavailable");
+}
+
 void TestLookupScanAdmission() {
     Fixture f;
     f.Ok("ENABLE FEATURE 'secondary_indexes'");
@@ -656,6 +748,30 @@ void TestLookupCaptureBudget() {
     assert(requested > 1024U * 1024U);
 }
 
+void TestPrefixRangePlanCaptureBudget() {
+    Fixture f;
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE t (marker u8, data bytes(300)) CHUNK 4 x 4");
+    f.Ok("CREATE INDEX by_data ON t (data PREFIX 256)");
+    std::string condition = " WHERE data IN (x''";
+    for (std::size_t i = 1U; i < 250U; ++i) condition += ", x''";
+    condition += ')';
+    constexpr std::size_t budget = 220U * 1024U;
+    for (const auto* selector : {"GET BLOCKS FROM t COLUMNS marker", "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS marker"}) {
+        std::vector<std::size_t> charges;
+        const std::function<void(std::size_t)> reserve = [&](std::size_t bytes) {
+            charges.push_back(bytes);
+            if (bytes > budget) throw ReplyAdmissionError("test budget exceeded");
+        };
+        Error(f.engine->Execute(f.session, selector + condition + "\r\n", {}, nullptr, &reserve),
+            "BUSY", "reason=reply_budget");
+        // Admit the expression first, then reject the endpoint storage. Run
+        // reader and candidate admission would already exceed one MiB.
+        assert(charges.size() == 2U && charges[0] < budget);
+        assert(charges[1] > budget && charges[1] < 1024U * 1024U);
+    }
+}
+
 void TestLookupTerminalRow() {
     QueryLimits limits;
     limits.max_area_response_bytes = 200U;
@@ -723,11 +839,14 @@ int main() {
     TestClipCancellation();
     TestThreeDimensions();
     TestIndexedLookupsAgainstScan();
+    TestPrefixLookupsAgainstScan();
+    TestMaxPrefixCursor();
     TestLookupScanAdmission();
     TestLookupTransactionScan();
     TestLookupTypedKeys();
     TestLookupResponseBound();
     TestLookupCaptureBudget();
+    TestPrefixRangePlanCaptureBudget();
     TestLookupTerminalRow();
     return 0;
 }

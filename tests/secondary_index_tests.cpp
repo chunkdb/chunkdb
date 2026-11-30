@@ -57,6 +57,10 @@ struct TableIndexTestAccess {
         std::lock_guard lock(store.secondary_indexes_->staging);
         store.secondary_indexes_->staging_budget = bytes;
     }
+    static std::size_t DeltaBytes(ChunkStore& store) {
+        std::lock_guard lock(store.secondary_indexes_->mutex);
+        return store.secondary_indexes_->indexes.front().layers->delta_bytes();
+    }
     static void BeforeAdmission(ChunkStore& store, const std::function<void()>* hook) {
         store.secondary_indexes_->before_admission_for_tests.store(hook, std::memory_order_release);
     }
@@ -297,7 +301,16 @@ void KeysKeepValueOrder() {
     const std::string long_value = "abcdef", short_value = "abc";
     AppendVarIndexKey(std::span(reinterpret_cast<const std::uint8_t*>(long_value.data()), long_value.size()), 3U, &cut);
     AppendVarIndexKey(std::span(reinterpret_cast<const std::uint8_t*>(short_value.data()), short_value.size()), 0U, &whole);
-    assert(cut == whole);
+    assert((cut == Bytes{'a', 'b', 'c', 0U, 0U, 0U, 0U, 0U}));
+    assert(std::equal(whole.begin(), whole.end(), cut.begin()));
+    assert(IsPrefixIndexKey(cut, 3U));
+    cut.back() = 1U;
+    assert(!IsPrefixIndexKey(cut, 3U));
+    const Bytes zeros(kMaxIndexKeyBytes + 1U, 0U);
+    Bytes escaped;
+    AppendVarIndexKey(zeros, kMaxIndexKeyBytes, &escaped);
+    assert(escaped.size() == kMaxEncodedIndexKeyBytes && IsPrefixIndexKey(escaped, kMaxIndexKeyBytes));
+    assert(escaped[escaped.size() - 3U] == 0xFFU && escaped.back() == 0U);
 
     RequireIndexableColumn(Make(5U, "b", ColumnKind::kBytes, 300U), 16U);
     RequireIndexableColumn(Make(4U, "t", ColumnKind::kText, 256U), 0U);
@@ -343,7 +356,7 @@ void EntriesSkipNullNanAndAbsentBlocks() {
     // bytes cannot be NULL: block 4 has the empty value, which sorts first.
     const auto b = entries("b", 1U);
     assert(b.size() == 2U && b[0].block == 4U && b[1].block == 1U);
-    assert((b[1].key == Bytes{'z', 0U, 0U}));
+    assert((b[1].key == Bytes{'z', 0U, 0U, 0U}));
     assert(ChunkIndexEntries(layout, 0U, 0U, coord, {}, {}, ChunkVars{}).empty());
 }
 
@@ -845,13 +858,15 @@ struct TableFixture {
 
 constexpr std::string_view kIndexTable =
     "CREATE TABLE t (n u16, expires u64) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal'";
+constexpr std::string_view kPrefixTable =
+    "CREATE TABLE t (n u16, label text(300) NULL, data bytes(300)) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal'";
 
 IndexManifest CheckTableRun(const std::filesystem::path& root, ChunkStore& store,
     const std::vector<ChunkCoord>& coords, const std::vector<std::uint16_t>& keys) {
     const auto manifest = ReadStoreManifest(root);
     assert(manifest && manifest->indexes.size() == 1U);
     const auto& definition = manifest->indexes.front();
-    const auto col = RequireFixedIndexColumn(manifest->schema, definition.column_id);
+    const auto col = RequireIndexColumn(manifest->schema, definition);
     const auto path = TableIndexDirectory(root, manifest->store_id, definition.id);
     SecondaryIndex index(path, store.geometry().layout(), col, TableIndexIdentity(*manifest, definition), true);
     const IndexChunkSource source{
@@ -1060,7 +1075,7 @@ void FlushKeepsUntouchedCoverageGeneration() {
     model.Write(layout, updated);
     const auto& second = model.chunks.at(updated).state;
     auto spill = index.PrepareRun(second.version, 1U, [&](const auto& visit) {
-        visit(updated, second.presence_bitmap, second.payload);
+        visit(updated, second.presence_bitmap, second.payload, second.vars);
     });
     spill.Publish();
     index.Flush();
@@ -1093,6 +1108,42 @@ void PrivateBuildChecksCancellationDuringMerge() {
 
 void PutTestField(Bytes& bytes, std::size_t at, std::uint64_t value, std::size_t width) {
     for (std::size_t i = 0U; i < width; ++i) bytes.at(at + i) = static_cast<std::uint8_t>(value >> (i * 8U));
+}
+
+void PrefixBuildBorrowsChunkInBatches() {
+    test::ScopedTempDir directory("chunkdb-prefix-build-batches");
+    constexpr std::size_t blocks = 8192U;
+    constexpr std::size_t blob_bytes = 512U * 1024U;
+    auto schema = Schema();
+    schema.columns[3].nullable = false;
+    schema.columns[4].type.size = blob_bytes;
+    const ChunkLayout layout(schema, blocks, 1U << 20U);
+    ChunkState state{.version = 7U, .payload = Bytes(layout.payload_bytes()), .presence_bitmap = Bytes(blocks / 8U, 0xFFU)};
+    state.vars.Assign({4U, 0U}, Bytes{'a', 'b'});
+    state.vars.Assign({4U, 4096U}, Bytes{'c', 'd'});
+    state.vars.Assign({5U, 0U}, Bytes(blob_bytes, 0xAAU));
+    const ChunkCoord coord{1, 2};
+    std::size_t borrows = 0U;
+    std::size_t copies = 0U;
+    const IndexChunkSource source{
+        .for_each = [&](const auto& visit) { visit(coord, state.version, true); },
+        .read = [&](const auto&) { ++copies; return state; },
+        .read_prefix = [&](const ChunkCoord& requested, std::uint64_t revision, const auto& visit) {
+            assert(requested == coord && revision == state.version);
+            ++borrows;
+            const auto files = Files(directory.path());
+            visit(state.presence_bitmap, state.vars);
+            assert(files == Files(directory.path()));  // Spill files are produced after this borrow ends.
+        },
+    };
+    SecondaryIndex index(directory.path(), layout, ColumnIndex(layout, "t"), Identity(4U, 1U), false, 1U);
+    index.Rebuild(source);
+    assert(copies == 0U && borrows == 3U);
+    const auto entries = Effective(index);
+    assert(entries.size() == blocks);
+    assert((entries[blocks - 2U].key == Bytes{'a', 0U, 0U, 0U} && entries[blocks - 2U].block == 0U));
+    assert((entries.back().key == Bytes{'c', 0U, 0U, 0U} && entries.back().block == 4096U));
+    assert(index.Verify(source).empty());
 }
 
 void MarkSparse(const std::filesystem::path& path) {
@@ -1228,6 +1279,134 @@ void TableWritesAndRecovery() {
         assert(lease);
         (void)CheckTableRun(root, lease->store(), coords, {10U});
     }
+}
+
+void PrefixIndexMaintenance() {
+    test::ScopedTempDir directory("chunkdb-prefix-index-maintenance");
+    const auto root = directory.path() / "tables" / "t";
+    const auto options_have = [&](std::uint16_t type) {
+        const auto bytes = LoadFile(StoreManifestPath(root));
+        for (std::size_t at = 68U, end = at + ReadLe32(bytes, 64U); at < end; at += 4U + ReadLe16(bytes, at + 2U))
+            if (ReadLe16(bytes, at) == type) return true;
+        return false;
+    };
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE ";
+    constexpr std::string_view one = "%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:4\r\n:0\r\n:9\r\n";
+    const auto check_lookup = [&](TableFixture& fixture) {
+        assert(fixture.Run(lookup + "label = ''").starts_with(one));
+        assert(fixture.Run(lookup + "data = x'0000ff'").starts_with(one));
+        assert(fixture.Run(lookup + "label = 'abcdef'").starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
+    };
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kPrefixTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, label = 'abcdef', data = x'000001'").starts_with(":"));
+        assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        assert(options_have(kOptionSecondaryIndexes) && !options_have(kOptionPrefixIndexes));
+        assert(fixture.Run("CREATE INDEX by_label ON t (label PREFIX 256)") == "+OK\r\n");
+        assert(fixture.Run("CREATE INDEX by_data ON t (data PREFIX 2)") == "+OK\r\n");
+        assert(!options_have(kOptionSecondaryIndexes) && options_have(kOptionPrefixIndexes));
+        const auto definitions = ReadStoreManifest(root)->indexes;
+        assert(definitions.size() == 3U && definitions[0].prefix == 0U && definitions[1].prefix == 256U &&
+            definitions[2].prefix == 2U);
+        assert(fixture.Run("DESCRIBE t").find("$6\r\nprefix\r\n:256\r\n") != std::string::npos);
+        assert(fixture.Run(lookup + "label = 'abcdef'").find(":7\r\n") != std::string::npos);
+        assert(fixture.Run("ALTER TABLE t RENAME COLUMN label TO renamed").find("drop index 'by_label'") != std::string::npos);
+
+        auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        const auto layers = SecondaryIndex::ManifestPath(root / "indexes" / "3");
+        const auto before = LoadFile(layers);
+        TableIndexTestAccess::SetStagingBudget(store, 1U);
+        assert(fixture.Run("BEGIN") == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 4 0 IN t n = 9, label = '', data = x'0000ff'") == "_\r\n");
+        assert(fixture.Run("DELETE BLOCK 0 0 FROM t") == "_\r\n");
+        assert(!fixture.Run("COMMIT").starts_with("-ERR"));
+        assert(LoadFile(layers) == before);
+        check_lookup(fixture);  // The committed spill is readable before it is listed.
+        store.CheckpointForTests(0, 0);
+        store.CheckpointForTests(1, 0);
+        assert(LoadFile(layers) != before);
+    }
+    {
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(directory.path(), findings).errors == 0U);
+    }
+    // Missing derived layers rebuild from the recovered bytes and text.
+    for (const auto* slot : {"2", "3"})
+        assert(std::filesystem::remove(SecondaryIndex::ManifestPath(root / "indexes" / slot)));
+    TableFixture reopened(directory.path());
+    check_lookup(reopened);
+    assert(reopened.Run("DROP INDEX by_label ON t") == "+OK\r\n");
+    assert(reopened.Run("DROP INDEX by_data ON t") == "+OK\r\n");
+    assert(options_have(kOptionSecondaryIndexes) && !options_have(kOptionPrefixIndexes));
+    assert(reopened.Run(lookup + "n = 9").starts_with(one));
+}
+
+void NullablePrefixIndexStagesOnlyStoredValues() {
+    test::ScopedTempDir directory("chunkdb-nullable-prefix-index-staging");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run("CREATE TABLE t (n u16, label text(300) NULL, data bytes(300)) CHUNK 512 x 256 "
+        "WITH durability_mode = 'fsync-wal', checkpoint_updates = 1000") == "+OK\r\n");
+    {
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        auto state = store.ReadChunkState(0, 0);
+        std::fill(state.presence_bitmap.begin(), state.presence_bitmap.end(), 0xFFU);
+        store.SetBlockInState(state, 0, 0, {{"data", BytesValue{.bytes = {1U}}}});
+        assert(store.WriteChunkState(0, 0, std::move(state), std::nullopt).ok);
+    }
+    assert(fixture.Run("CREATE INDEX by_label ON t (label PREFIX 256)") == "+OK\r\n");
+    const auto lease = fixture.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    const auto slot = directory.path() / "tables" / "t" / "indexes" / "1";
+    const auto files = Files(slot);
+    const auto manifest = LoadFile(SecondaryIndex::ManifestPath(slot));
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 1").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 2").starts_with(":"));
+    const auto width = IndexPrefixKeyBytes(256U);
+    assert(TableIndexTestAccess::DeltaBytes(store) <= SecondaryIndex::StageBytes(0U, width));
+    assert(fixture.Run("SET BLOCK 0 0 IN t label = ''").starts_with(":"));
+    assert(TableIndexTestAccess::DeltaBytes(store) <= SecondaryIndex::StageBytes(1U, width));
+    assert(Files(slot) == files && LoadFile(SecondaryIndex::ManifestPath(slot)) == manifest);
+    assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE label = ''").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+}
+
+void RecoverNoncanonicalPrefixKey() {
+    test::ScopedTempDir directory("chunkdb-prefix-index-key-recovery");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kPrefixTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t label = 'a'").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 1 0 IN t label = 'b'").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX by_label ON t (label PREFIX 3)") == "+OK\r\n");
+    const auto slot = directory.path() / "tables" / "t" / "indexes" / "1";
+    const auto manifest_path = SecondaryIndex::ManifestPath(slot);
+    auto manifest = ParseIndexManifest(LoadFile(manifest_path));
+    assert(manifest.runs.size() == 1U);
+    const auto run = SecondaryIndex::RunPath(slot, manifest.runs.front().generation);
+    auto bytes = LoadFile(run);
+    const auto block = static_cast<std::size_t>(ReadLe64(bytes, bytes.size() - 44U + 8U));
+    const auto width = IndexPrefixKeyBytes(3U);
+    const auto entry_bytes = 2U + width + 2U * 8U + 12U;
+    assert(ReadLe32(bytes, block) == 2U && ReadLe32(bytes, block + 4U) == 2U * entry_bytes);
+    const auto second = block + 8U + entry_bytes;
+    assert(bytes.at(second + 2U) == 'b' && bytes.at(second + 2U + width - 1U) == 0U);
+    bytes.at(second + 2U + width - 1U) = 1U;  // Only the second key's padding changes.
+    const auto block_crc = block + 8U + 2U * entry_bytes;
+    PutTestField(bytes, block_crc, Crc32(bytes.data() + block, block_crc - block), 4U);
+    manifest.runs.front().sha256 = crypto::Sha256Of(bytes);
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS label WHERE label = 'b'";
+    const auto expected = fixture.Run(lookup);
+    assert(expected.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:1\r\n:0\r\n$1\r\nb\r\n"));
+    AtomicWrite(run, bytes, true, true);
+    AtomicWrite(manifest_path, SerializeIndexManifest(manifest), true, true);
+    assert(fixture.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(fixture.Run("RECOVER TABLE t") == "+OK\r\n");
+    assert(fixture.Run(lookup) == expected);
+    assert(!std::filesystem::exists(run));
 }
 
 void IndexedLookupDamageAndRecovery() {
@@ -1427,7 +1606,7 @@ void IndexedWritesReserveBeforeEncoding() {
     auto lease = fixture.catalog->Require("t")->Acquire();
     assert(lease);
     auto& store = lease->store();
-    TableIndexTestAccess::SetStagingBudget(store, SecondaryIndex::FixedStageBytes(1U, 2U) + 1U);
+    TableIndexTestAccess::SetStagingBudget(store, SecondaryIndex::StageBytes(1U, 2U) + 1U);
     const auto before = LoadFile(manifest);
     assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
     assert(LoadFile(manifest) == before);
@@ -1469,7 +1648,7 @@ void IndexedWritesReserveBeforeEncoding() {
     assert(reopened);
     auto& both = reopened->store();
     TableIndexTestAccess::SetStagingBudget(both,
-        SecondaryIndex::FixedStageBytes(1U, 2U) + SecondaryIndex::FixedStageBytes(1U, 8U) - 1U);
+        SecondaryIndex::StageBytes(1U, 2U) + SecondaryIndex::StageBytes(1U, 8U) - 1U);
     const auto second_path = root / "indexes" / "2";
     const auto second_manifest = SecondaryIndex::ManifestPath(second_path);
     const auto first_index_before = LoadFile(manifest);
@@ -1514,8 +1693,8 @@ void SpillRunStreamsSortedEntries() {
     index.Flush();
     const auto generation = index.manifest_generation();
     auto prepared = index.PrepareRun(state.version, 2U, [&](const auto& visit) {
-        visit(erased, {}, {});
-        visit(coord, state.presence_bitmap, state.payload);
+        visit(erased, {}, {}, ChunkVars{});
+        visit(coord, state.presence_bitmap, state.payload, state.vars);
     });
     std::uint64_t covered = 0U;
     assert(index.Covered(erased, &covered) && covered == 1U);
@@ -1849,20 +2028,32 @@ int TableManifestCrashChild(const std::filesystem::path& root, std::string_view 
     return 1;
 }
 
-int TableSpillCrashChild(const std::filesystem::path& root, bool before_wal) {
+int PrefixBuildCrashChild(const std::filesystem::path& root, bool published) {
     TableFixture fixture(root);
-    assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
-    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
-    assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    assert(fixture.Run(std::string(kPrefixTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, label = 'abc'").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 1 0 IN t n = 8, label = 'abd'").starts_with(":"));
+    txn_test::ScopedEnv crash(published ? "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE" :
+        "CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE", "1");
+    (void)fixture.Run("CREATE INDEX by_label ON t (label PREFIX 2)");
+    return 1;
+}
+
+int TableSpillCrashChild(const std::filesystem::path& root, bool before_wal, bool prefix) {
+    TableFixture fixture(root);
+    assert(fixture.Run(std::string(prefix ? kPrefixTable : kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    assert(fixture.Run(prefix ? "SET BLOCK 0 0 IN t label = 'abc-old'" : "SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run(prefix ? "CREATE INDEX by_label ON t (label PREFIX 3)" : "CREATE INDEX by_n ON t (n)") == "+OK\r\n");
     const auto lease = fixture.catalog->Require("t")->Acquire();
     assert(lease);
     TableIndexTestAccess::SetStagingBudget(lease->store(), 1U);
+    const auto* update = prefix ? "SET BLOCK 0 0 IN t label = 'abd-new'" : "SET BLOCK 0 0 IN t n = 9";
     if (before_wal) {
         txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE", "1");
-        (void)fixture.Run("SET BLOCK 0 0 IN t n = 9");
+        (void)fixture.Run(update);
         return 1;
     }
-    assert(fixture.Run("SET BLOCK 0 0 IN t n = 9").starts_with(":"));
+    assert(fixture.Run(update).starts_with(":"));
     ExitAbruptly(86);  // The WAL is synced, while the staged run is still unlisted.
 }
 
@@ -2036,16 +2227,40 @@ void TableCrashBoundaries(const char* executable) {
     }
 }
 
+void PrefixBuildCrashBoundaries(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    for (const bool published : {false, true}) {
+        test::ScopedTempDir directory("chunkdb-prefix-build-crash");
+        assert(CrashChild(executable, directory.path(), published ? "prefix-published" : "prefix-building") == 86);
+        const auto root = directory.path() / "tables" / "t";
+        const auto slot = root / "indexes" / "1";
+        const auto layers = ParseIndexManifest(LoadFile(SecondaryIndex::ManifestPath(slot)));
+        assert(layers.identity.prefix == 2U && !layers.runs.empty());
+        assert(layers.state == (published ? IndexState::kReady : IndexState::kBuilding));
+        assert(ReadStoreManifest(root)->indexes.size() == (published ? 1U : 0U));
+        TableFixture fixture(directory.path());
+        if (!published) {
+            assert(fixture.catalog->Require("t")->Info().indexes.empty());
+            assert(!std::filesystem::exists(slot));
+            assert(fixture.Run("CREATE INDEX by_label ON t (label PREFIX 2)") == "+OK\r\n");
+        }
+        const auto reply = fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE label = 'abd'");
+        assert(reply.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:1\r\n:0\r\n:8\r\n"));
+    }
+}
+
 void TableSpillCrashBoundaries(const char* executable) {
     if (!kFailpointsCompiled) return;
-    for (const bool before_wal : {true, false}) {
+    for (const std::string_view point : {"spill-before-wal", "spill-after-wal", "prefix-spill-before-wal", "prefix-spill-after-wal"}) {
+        const bool before_wal = point.ends_with("before-wal");
+        const bool prefix = point.starts_with("prefix-");
         test::ScopedTempDir directory("chunkdb-index-spill-crash");
-        assert(CrashChild(executable, directory.path(), before_wal ? "spill-before-wal" : "spill-after-wal") == 86);
+        assert(CrashChild(executable, directory.path(), point.data()) == 86);
         const auto root = directory.path() / "tables" / "t";
         const auto path = root / "indexes" / "1";
         const auto manifest_path = SecondaryIndex::ManifestPath(path);
         const auto before = ParseIndexManifest(LoadFile(manifest_path));
-        assert(before.runs.size() == 1U);
+        assert(before.runs.size() == 1U && before.identity.prefix == (prefix ? 3U : 0U));
         const auto unlisted = Files(path);
         const auto is_spill = [](const auto& file) { return file.string().starts_with("spill-"); };
         assert(std::any_of(unlisted.begin(), unlisted.end(), is_spill) == before_wal);
@@ -2054,13 +2269,22 @@ void TableSpillCrashBoundaries(const char* executable) {
         const auto orphan = SecondaryIndex::RunPath(path, before.generation + 1U);
         assert(std::filesystem::exists(orphan));
         TableFixture fixture(directory.path());
-        const auto lease = fixture.catalog->Require("t")->Acquire();
-        assert(lease);
-        lease->store().CheckpointForTests(0, 0);
-        (void)CheckTableRun(root, lease->store(), {{0, 0}}, {before_wal ? std::uint16_t{7U} : std::uint16_t{9U}});
+        if (prefix) {
+            const std::string retained = before_wal ? "abc-old" : "abd-new";
+            const std::string discarded = before_wal ? "abd-new" : "abc-old";
+            const std::string lookup = "GET BLOCKS FROM t COLUMNS label WHERE label = '";
+            assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS label") == "*1\r\n$7\r\n" + retained + "\r\n");
+            assert(fixture.Run(lookup + retained + "'").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:0\r\n:0\r\n$7\r\n" + retained + "\r\n"));
+            assert(fixture.Run(lookup + discarded + "'").starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
+        }
         assert(!std::filesystem::exists(orphan));
         const auto recovered = Files(path);
         assert(std::none_of(recovered.begin(), recovered.end(), is_spill));
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        lease->store().CheckpointForTests(0, 0);
+        if (!prefix)
+            (void)CheckTableRun(root, lease->store(), {{0, 0}}, {before_wal ? std::uint16_t{7U} : std::uint16_t{9U}});
     }
 }
 
@@ -2146,8 +2370,10 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--crash") {
         const std::string_view point(argv[3]);
         if (point == "table-build" || point == "table-checkpoint") return TableCrashChildBody(argv[2], point == "table-build");
-        if (point == "spill-before-wal" || point == "spill-after-wal")
-            return TableSpillCrashChild(argv[2], point == "spill-before-wal");
+        if (point == "prefix-building" || point == "prefix-published")
+            return PrefixBuildCrashChild(argv[2], point == "prefix-published");
+        if (point.starts_with("spill-") || point.starts_with("prefix-spill-"))
+            return TableSpillCrashChild(argv[2], point.ends_with("before-wal"), point.starts_with("prefix-"));
         if (point.starts_with("index-directory-"))
             return TableIndexDirectoryCrashChild(argv[2], point);
         if (point.starts_with("before-sync-") || point.starts_with("after-sync-"))
@@ -2157,6 +2383,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash-boundaries") {
         CrashBoundaries(argv[0]);
         TableCrashBoundaries(argv[0]);
+        PrefixBuildCrashBoundaries(argv[0]);
         TableSpillCrashBoundaries(argv[0]);
         TableIndexDirectoryCrashBoundaries(argv[0]);
         TableManifestCrashBoundaries(argv[0]);
@@ -2169,8 +2396,12 @@ int main(int argc, char** argv) {
     VerificationSkipsWalOnlyReplacements();
     FlushKeepsUntouchedCoverageGeneration();
     PrivateBuildChecksCancellationDuringMerge();
+    PrefixBuildBorrowsChunkInBatches();
     RejectMalformedRunExtents();
     TableWritesAndRecovery();
+    PrefixIndexMaintenance();
+    NullablePrefixIndexStagesOnlyStoredValues();
+    RecoverNoncanonicalPrefixKey();
     IndexedLookupDamageAndRecovery();
     IndexedLookupCandidateBounds();
     IndexedLookupTransientOpenFailure();

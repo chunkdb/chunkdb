@@ -28,9 +28,8 @@ namespace chunkdb {
 
 inline constexpr std::string_view kIndexesDirectoryName = "indexes";
 inline constexpr std::string_view kIndexOwnerFile = "owner";
-// The most bytes of a value a key holds: a text or bytes column with a
-// larger max needs a PREFIX, a wider bits(N) column cannot be indexed.
-inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;
+inline constexpr std::size_t IndexPrefixKeyBytes(std::uint32_t prefix) noexcept { return 2U * prefix + 2U; }
+inline constexpr std::size_t kMaxEncodedIndexKeyBytes = IndexPrefixKeyBytes(kMaxIndexKeyBytes);
 // Runs above this many are merged into one.
 inline constexpr std::size_t kMaxIndexRuns = 8U;
 // No open snapshot: entries removed at any revision can be dropped.
@@ -59,9 +58,10 @@ struct IndexEntry {
 // which has no entry.
 [[nodiscard]] bool AppendFixedIndexKey(const Column& column, const std::uint8_t* value, std::vector<std::uint8_t>* key);
 // Appends the key of a text or bytes value, cut to `prefix` bytes when it is
-// not zero: each 0x00 becomes 0x00 0xFF and 0x00 0x00 ends the value, so a
-// shorter value sorts first.
+// not zero. Each 0x00 becomes 0x00 0xFF and 0x00 0x00 ends the value. A
+// prefix key is then zero-padded to IndexPrefixKeyBytes(prefix).
 void AppendVarIndexKey(std::span<const std::uint8_t> value, std::uint32_t prefix, std::vector<std::uint8_t>* key);
+[[nodiscard]] bool IsPrefixIndexKey(std::span<const std::uint8_t> key, std::uint32_t prefix) noexcept;
 // The entries of one chunk state for the column at `column_index` of
 // `layout`, ordered: one per present block with a value, none for NULL, NaN
 // or an absent block. A text or bytes column that cannot be NULL holds the
@@ -130,6 +130,8 @@ struct IndexRunChunk {
 // index lists, with its revision and whether it is populated, and the
 // current state of a chunk.
 struct IndexChunkSource {
+    using ReadPrefixChunk = std::function<void(const ChunkCoord&, std::uint64_t,
+        const std::function<void(std::span<const std::uint8_t>, const ChunkVars&)>&)>;
     std::function<void(const std::function<void(const ChunkCoord&, std::uint64_t, bool)>&)> for_each{};
     std::function<ChunkState(const ChunkCoord&)> read{};
     // A table retains the raw revisions of empty chunks so an index run
@@ -137,6 +139,9 @@ struct IndexChunkSource {
     bool retain_empty_revisions = false;
     // Checkpoint revisions for offline verification, before WAL reconciliation.
     std::function<void(const std::function<void(const ChunkCoord&, std::uint64_t)>&)> checkpoints{};
+    // A private build can borrow the presence and VARS of a stable revision
+    // for one callback. The borrow ends before any sorting or spill I/O.
+    ReadPrefixChunk read_prefix{};
 };
 
 // The layers of one index: a resident delta or a committed unlisted run,
@@ -172,12 +177,15 @@ class SecondaryIndex {
     // work. The owner serializes publication with every layer operation.
     [[nodiscard]] PreparedChunk PrepareChunk(const ChunkCoord& coord, std::uint64_t revision,
         std::vector<IndexEntry> entries);
-    // Upper bound for the resident storage requested by one fixed-width
+    // Upper bound for the resident storage requested by one chunk
     // replacement, including its preparation and coverage nodes.
-    [[nodiscard]] static std::size_t FixedStageBytes(std::size_t present, std::size_t key_bytes) noexcept;
+    [[nodiscard]] static std::size_t StageBytes(std::size_t entries, std::size_t key_bytes) noexcept;
+    // Nullable prefix columns have an entry only where VARS stores that column.
+    [[nodiscard]] std::size_t StagingEntries(std::size_t present, const ChunkVars& vars) const noexcept;
+    [[nodiscard]] std::size_t key_bytes() const noexcept { return key_bytes_; }
 
-    using FixedChunks = std::function<void(const std::function<void(const ChunkCoord&,
-        std::span<const std::uint8_t>, std::span<const std::uint8_t>)>&)>;
+    using ChunkStates = std::function<void(const std::function<void(const ChunkCoord&,
+        std::span<const std::uint8_t>, std::span<const std::uint8_t>, const ChunkVars&)>&)>;
     class PreparedRun {
       public:
         void Publish() noexcept;
@@ -191,16 +199,16 @@ class SecondaryIndex {
         File file_{};
         IndexRunRef ref_{};
     };
-    // An oversized fixed-width replacement is sorted in bounded batches,
+    // An oversized replacement is sorted in bounded batches,
     // then written as one unlisted run. The chunks must be in coordinate
     // order. The caller serializes preparation against other layer changes.
-    [[nodiscard]] PreparedRun PrepareRun(std::uint64_t revision, std::size_t chunk_count, const FixedChunks& chunks);
-    // Visits at most limit distinct positions in a fixed-width key range.
+    [[nodiscard]] PreparedRun PrepareRun(std::uint64_t revision, std::size_t chunk_count, const ChunkStates& chunks);
+    // Visits at most limit distinct positions in a key range.
     // Returns true if the range was exhausted, false when the visitor or the
     // candidate bound stopped the read. The owner holds the layer lock.
-    [[nodiscard]] bool VisitFixedRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
+    [[nodiscard]] bool VisitRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
         const std::function<bool(const IndexEntry&, bool effective)>& visit, const IndexChunkWindow* window = nullptr) const;
-    [[nodiscard]] static std::size_t FixedVisitCaptureBytes(std::size_t limit) noexcept;
+    [[nodiscard]] static std::size_t VisitCaptureBytes(std::size_t limit, std::size_t key_bytes) noexcept;
 
     [[nodiscard]] bool has_pending_run() const noexcept { return pending_run_.has_value(); }
 
@@ -284,6 +292,9 @@ class SecondaryIndex {
     void PublishManifest(IndexManifest next);
     using RunChunks = std::function<void(const std::function<void(const IndexRunChunk&)>&)>;
     using RunEntries = std::function<void(const std::function<void(const IndexEntry&)>&)>;
+    using CollectedChunks = std::function<void(const std::function<void(const IndexRunChunk&)>&,
+        const std::function<void(IndexEntry&&)>&)>;
+    [[nodiscard]] PreparedRun PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect);
     [[nodiscard]] IndexRunRef WriteRun(std::uint64_t generation, const std::vector<IndexRunChunk>& chunks,
         const RunEntries& entries) const;
     [[nodiscard]] IndexRunRef WriteRunFile(const std::filesystem::path& path, std::uint64_t generation,
@@ -291,6 +302,8 @@ class SecondaryIndex {
     void FlushPendingRun();
     void RefreshCovers(const IndexChunkSource& source, OpenReport* report);
     void ReplaceFromSource(const ChunkCoord& coord, const ChunkState& state);
+    void ReplaceFromPrefixBuild(const ChunkCoord& coord, std::uint64_t revision,
+        const IndexChunkSource::ReadPrefixChunk& read);
     [[nodiscard]] std::vector<IndexEntry> EntriesOf(const ChunkState& state, const ChunkCoord& coord) const;
     [[nodiscard]] static DeltaChunk MakeDeltaChunk(std::uint64_t revision, std::vector<IndexEntry> entries) noexcept;
     void ResetDelta() noexcept;
@@ -300,6 +313,7 @@ class SecondaryIndex {
     const ChunkLayout& layout_;
     std::size_t column_index_;
     IndexIdentity identity_;
+    std::size_t key_bytes_ = 0U;
     bool read_only_;
     std::size_t rebuild_delta_bytes_ = 0U;
     std::function<void()> check_cancelled_{};

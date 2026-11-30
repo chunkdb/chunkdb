@@ -2,17 +2,16 @@
 
 A secondary index finds blocks by the value of one block column without reading every chunk.
 The internal component implements key encoding, files, layers, recovery and verification against a caller-supplied chunk source.
-Fixed-width index definitions, maintenance, verification and current-state queries are integrated with tables. Variable-width definitions, online builds and snapshot-aware index layers are future work.
+Fixed-width and prefix index definitions, maintenance, verification and current-state queries are integrated with tables.
 Chunk state stays the only source of truth: an index is derived data, every index candidate is checked against the chunk, and a lost or damaged index is rebuilt from chunk state.
 
 ## Statements
 
-`CREATE INDEX [IF NOT EXISTS] name ON t (column)` and `DROP INDEX [IF EXISTS] name ON t` need ADMIN on the table.
+`CREATE INDEX [IF NOT EXISTS] name ON t (column [PREFIX n])` and `DROP INDEX [IF EXISTS] name ON t` need ADMIN on the table.
 An administrator with ADMIN on `*` enables `secondary_indexes` for the directory before creating an index.
-An index covers one fixed-width block column with a key at most 256 bytes. A table holds at most 16 indexes, each named by a unique lowercase identifier of at most 63 bytes.
-DESCRIBE and WATCH CATALOG show the table's index definitions as `indexes: [{name, column, prefix, state}]`. Current entries show null `prefix` and state `ready`. HELLO advertises `secondary_indexes`.
+An index covers one block column. A fixed-width key is at most 256 bytes. Text and bytes columns require `PREFIX n` with `1 <= n <= 256`. A table holds at most 16 indexes, each named by a unique lowercase identifier of at most 63 bytes.
+DESCRIBE and WATCH CATALOG show the table's index definitions as `indexes: [{name, column, prefix, state}]`. The prefix is an integer for text and bytes and null for fixed-width columns. Current entries show state `ready`. HELLO advertises `secondary_indexes`.
 
-Variable-width definitions will use `PREFIX n` for text or bytes with a declared maximum over 256 bytes, where `1 <= n <= 256`.
 The value lookup is `GET BLOCKS FROM t WHERE condition [COLUMNS ...] [LIMIT n] [AFTER 'cursor'] [ALLOW SCAN]`.
 It returns rows `[x, y(, z), values...]` of present blocks. The rectangular form keeps its existing chunk forms and coordinate pagination.
 
@@ -20,10 +19,11 @@ It returns rows `[x, y(, z), values...]` of present blocks. The rectangular form
 
 Top-level AND conjuncts are considered in written order. The first usable comparison of an indexed block column with a literal or bound parameter selects the index. Equality, ordered comparisons, BETWEEN and IN contribute key ranges. Bits support equality, IN and IS NOT NULL. IS NOT NULL can use a non-float index because it contains every non-NULL value. NULL and NaN comparisons have no matches in these ranges. The key bounds use the condition's planned values, including f32 literal rounding. A condition with arithmetic that can raise row-dependent errors uses a scan, so an index cannot skip such errors.
 The whole condition is checked against authoritative chunk state for every surviving candidate.
+Text and bytes use the truncated, bytewise key to find candidates. A strict comparison keeps the boundary key when the operand is at least as long as the prefix. The planner can intersect same-index bounds in a top-level AND, and the full-value condition decides which rows match at either boundary.
 
 A rectangular selector covering at most 16 chunks uses a coordinate scan. Connections opt into explicit scan admission for larger rectangular filters with HELLO option `block_value_lookup=true`. Selectorless filters always require ALLOW SCAN if they cannot use an index. Rectangular LIMIT continues to count requested cells.
 Current indexes cover only the writer's latest committed state. Transactions with ALLOW SCAN read their snapshot and staged writes. Read-only processes with ALLOW SCAN use their existing chunk read path. A missing or unusable index is reported as `INVALID_ARGUMENT reason=no_index` or `reason=index_unavailable`, respectively, when a scan would require permission.
-When a selected index cannot serve a page, ALLOW SCAN permits a fallback before the first indexed page. An indexed continuation requires the same slot and column. A replacement definition with that ordering can continue the cursor.
+When a selected index cannot serve a page, ALLOW SCAN permits a fallback before the first indexed page. An indexed continuation requires the same slot, column and prefix length.
 
 ## Keys and order
 
@@ -34,7 +34,7 @@ Unsigned integers are big-endian at their width; signed integers flip the sign b
 Floats map -0 to +0, then flip the sign bit of a positive value or every bit of a negative one, so key order is numeric order; NaN has no entry.
 bool is one byte; bits(N) is its packed bytes.
 Text and bytes are their bytes with 0x00 written as 0x00 0xFF and the value ended by 0x00 0x00, so a shorter value sorts first and the coordinates that follow cannot change value order; text compares bytewise as in conditions.
-With `PREFIX n` the key is the first n bytes of the value, encoded the same way; a match on the prefix is only a candidate, and the value itself is compared when the candidate is checked.
+With `PREFIX n` the key encodes up to the first n bytes and is padded with zero bytes after the terminator to `2n + 2` bytes. A prefix can end inside a UTF-8 character. The value itself is compared when the candidate is checked.
 A value longer than its prefix still has one entry; values sharing a prefix sort by coordinates.
 
 ## Structure
@@ -53,10 +53,10 @@ SET BLOCK, DELETE BLOCK, SET CHUNK, conditional writes, transaction COMMIT, expi
 They publish the prepared replacements before finishing their producer bounds, while their chunk locks still hold, next to coordinate index publication. The component's `Replace` operation stores a complete replacement in the delta, which takes precedence over older runs. Area writes use the same mutation paths.
 Group commits can stage all members the same way once the group commit path is active.
 A mutation on a table without indexes checks one empty pointer and uses the resulting flush selection at its inline checkpoint. Independently entered checkpoints check for indexes themselves.
-An indexed write uses the number of present blocks and each key's width to reserve resident staging bytes before encoding. It takes per-table admission before chunk locks so WAL stream admission can evict another chunk's cached stream. The gate serializes indexed mutations through their WAL decision and replacement publication. Checkpoints use the independent layer lock.
+An indexed write uses each key's width and the number of present blocks to reserve resident staging bytes before encoding. For nullable prefix columns it counts the indexed column's VARS entries to size the reservation and entry vector. It takes per-table admission before chunk locks so WAL stream admission can evict another chunk's cached stream. The gate serializes indexed mutations through their WAL decision and replacement publication. Checkpoints use the independent layer lock.
 
 The writer flushes resident deltas when their estimated bytes plus a reservation reach 64 MiB per table. If one mutation's reservation reaches that limit on its own, it sorts keys in batches, merges temporary files two at a time and streams one unlisted run per index. Chunk rows and large block indexes also stream. After the WAL decision those runs form the newest layer in memory. By the next indexed mutation or a checkpoint, the writer lists the runs in their manifests and installs their coverage.
-The limit counts resident delta and staging storage. Existing coverage maps, checkpoint and merge workspace, and the chunk states being written are additional. Writer recovery and private fixed-width rebuilds apply the same estimate per index before encoding a chunk.
+The limit counts resident delta and staging storage. Existing coverage maps, checkpoint and merge workspace, and the chunk states being written are additional. Writer recovery and private rebuilds apply the same estimate per index before encoding a chunk. A prefix index budgets its padded key width and reads VARS entries in place when encoding a chunk.
 Coverage records identify runs by stable generation. Ordinary flushes update coverage only for replaced chunks. A merge still scans existing coverage and effective entries and can hold the table's layer lock while it rewrites the whole index.
 Cache eviction on a request thread leaves replayable WAL for indexed victims. A bounded maintenance queue can reload and checkpoint the evicted chunk.
 
@@ -80,13 +80,14 @@ A writer preserves a slot directory with an invalid owner and records a replacem
 An uncovered populated chunk or one with a different revision has its entries recomputed into the delta.
 A previously populated chunk that is now empty or absent is marked as having no entries.
 The comparison walks the source once and reads only populated chunks that need recomputing.
-A missing, unreadable or mismatched manifest, a run whose digest, header, table identity or index identity does not match, or an index in state `building` is rebuilt from the chunk images; the schema version a run records does not decide this (see Build and drop).
+A missing, unreadable or mismatched manifest, a run whose digest, header, table identity or index identity does not match, or an index in state `building` is rebuilt from recovered chunk state. A run with an invalid prefix key also triggers a rebuild. The schema version a run records does not decide this.
 A writer rebuild that produces a run publishes it with a `building` manifest before marking the index `ready`.
 The open report gives the rebuild reason, if any, and counts the chunks recomputed to refresh stale layers.
 
 ## Build and drop
 
 CREATE INDEX uses the exclusive table gate. It walks the coordinate index under shared chunk locks, reports completed and total populated chunks, and checks for cancellation as it goes.
+For a prefix build it borrows the chunk's presence and VARS and captures up to 4096 keys per borrow. It releases the chunk lock before sorting or writing a spill batch.
 It checks cancellation during merge and streamed output. It syncs the built layers, then publishes the definition in `table.manifest`. Cancellation before that decision leaves the definition absent and discards owned build files.
 DROP INDEX syncs the removal from the table manifest first, then deletes the index directory if its checked owner matches the table epoch and index id. A writer also uses the owner record to identify orphan directories.
 An indeterminate manifest sync fences the table and holds its catalog revision unsettled. Index DDL refreshes the catalog under the table’s DDL gate so successive index changes are observed in order.
@@ -97,7 +98,7 @@ That version can continue independently when a statement timeout or cancellation
 
 ## Query reads
 
-Fixed-width runs have a constant entry width and a fixed number of entries per full data block. A seek binary-searches the first entries in checksum-verified data blocks. A page merges the runs with a bounded set of residents from the delta, skipping entries shadowed by newer committed resident or listed layers. It rechecks candidates from an unlisted run and the layers it may shadow against the authoritative value. Candidate discovery copies bounded positions and records the publication counter under the layer lock. Candidate rechecks hold neither the layer lock nor mutation admission. Before a reply is admitted, a short acquisition of mutation admission validates the counter. A publication anywhere in the table invalidates the page, including an insertion that was absent from the copied candidates. The server returns BUSY, without retrying the statement internally.
+Fixed-width column runs and prefix runs have a constant entry width and a fixed number of entries per full data block. A seek binary-searches the first entries in checksum-verified data blocks. A page merges the runs with a bounded set of residents from the delta, skipping entries shadowed by newer committed resident or listed layers. It rechecks candidates from an unlisted run and the layers it may shadow against the authoritative value. Candidate discovery copies bounded positions and records the publication counter under the layer lock. Candidate rechecks hold neither the layer lock nor mutation admission. Before a reply is admitted, a short acquisition of mutation admission validates the counter. A publication anywhere in the table invalidates the page, including an insertion that was absent from the copied candidates. The server returns BUSY, without retrying the statement internally.
 
 A value page examines up to 4096 index positions with up to 64 chunk reads, or up to 4096 block slots across 64 chunks on a scan. If the first row fits without a cursor, bounded lookahead can establish that the page is terminal. A rectangular plan bounds equality and IN seeks by the first and last coordinates of the requested page, including AFTER. It filters chunk and block coordinates within those bounds against the rectangle, examines at most 16,384 positions and admits at most 4096 positions and 64 candidate chunks. A plan that exceeds those bounds needs ALLOW SCAN or returns `INVALID_ARGUMENT reason=index_candidate_limit`. Reply admission covers the candidate buffers and chunk and expression working memory. Index resource exhaustion returns BUSY. Missing or invalid run data discards the page and requests recovery.
 
@@ -113,7 +114,7 @@ No index change is ever a group member, so a group's record and its durability d
 ## Backup, restore and verify
 
 BACKUP copies index definitions with the table manifest. A restored table builds its indexes at open.
-`chunkdb_verify` checks each run's checksums and order and compares ordered entry digests with recovered chunk state where the revisions match. It keeps a digest per chunk and encodes expected keys one chunk at a time.
+`chunkdb_verify` checks each run's checksums and order and compares ordered entry digests with recovered chunk state where the revisions match. It keeps a digest per chunk and encodes expected keys one chunk at a time. For a prefix index it sorts views of the expected prefixes and encodes one key at a time.
 It requires persisted coverage of checkpoint images and retained deletion boundaries. WAL-only revisions with stale or missing coverage are checked by replay. Empty chunk covers keep the producing revision, and a run that leads a checkpoint can demonstrate coverage. A missing index manifest is rebuildable.
 Component crash tests interrupt run publication, manifest publication, merge and rebuild and compare the recovered entries with the supplied chunk source. The table cases also interrupt index slot creation and retirement, then check the reopened table's layers.
 The layer tests exercise retention and pruning across a supplied snapshot revision.
@@ -121,7 +122,7 @@ The layer tests exercise retention and pruning across a supplied snapshot revisi
 ## Limits
 
 Indexes per table: 16.
-Key: 256 bytes before encoding.
+Key: 256 bytes before encoding, with up to 514 bytes per encoded prefix key.
 Estimated delta flush threshold: 67108864 bytes per table.
 Runs per index: 8 before a merge.
 Selectorless GET BLOCKS: LIMIT up to 1024 rows, and the reply within `--max-area-response-bytes`.

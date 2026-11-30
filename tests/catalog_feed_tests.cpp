@@ -530,7 +530,7 @@ void TestIndexChangesAreTableEvents() {
     EngineFixture fixture;
     auto ddl = fixture.Session();
     assert(fixture.Run(*ddl, "ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
-    assert(fixture.Run(*ddl, "CREATE TABLE indexed (n u8) CHUNK 4 x 4") == "+OK\r\n");
+    assert(fixture.Run(*ddl, "CREATE TABLE indexed (n u8, label text(80)) CHUNK 4 x 4") == "+OK\r\n");
     auto watcher = fixture.Watcher();
     (void)NextBytes(*watcher->catalog_watch);
     assert(fixture.Run(*ddl, "CREATE INDEX by_n ON indexed (n)") == "+OK\r\n");
@@ -538,6 +538,7 @@ void TestIndexChangesAreTableEvents() {
     const auto created = CatalogPush(create_bytes);
     assert(created.events.size() == 1U && HasEvent(created, "table", "alter", "indexed"));
     assert(create_bytes.find("$7\r\nindexes\r\n") != std::string::npos);
+    assert(create_bytes.find("$6\r\nprefix\r\n_\r\n") != std::string::npos);
     assert(fixture.Run(*ddl, "CREATE INDEX IF NOT EXISTS by_n ON indexed (n)") == "+OK\r\n");
     assert(!watcher->catalog_watch->Next());
     assert(fixture.Run(*ddl, "DROP INDEX by_n ON indexed") == "+OK\r\n");
@@ -545,6 +546,10 @@ void TestIndexChangesAreTableEvents() {
     const auto dropped = CatalogPush(drop_bytes);
     assert(dropped.events.size() == 1U && HasEvent(dropped, "table", "alter", "indexed"));
     assert(drop_bytes.find("$7\r\nindexes\r\n") == std::string::npos);
+    assert(fixture.Run(*ddl, "CREATE INDEX by_label ON indexed (label PREFIX 7)") == "+OK\r\n");
+    const auto prefix_bytes = NextBytes(*watcher->catalog_watch);
+    assert(HasEvent(CatalogPush(prefix_bytes), "table", "alter", "indexed"));
+    assert(prefix_bytes.find("$6\r\nprefix\r\n:7\r\n") != std::string::npos);
 }
 
 void TestIndexEventsStayInDecisionOrder() {

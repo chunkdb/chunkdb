@@ -618,6 +618,15 @@ class Evaluator {
 
 }  // namespace
 
+std::optional<std::string_view> detail::VarIndexBound(const Program& program, std::uint32_t operand,
+    std::span<const ColumnValue> parameters) {
+    const auto bound = Evaluator(program, Inputs{.parameters = parameters}).ValueOf(operand);
+    if (bound.category == Category::kNull) return std::nullopt;
+    if (bound.category != Category::kText && bound.category != Category::kBytes)
+        throw std::logic_error("a prefix index requires a text or bytes bound");
+    return bound.bytes;
+}
+
 std::optional<detail::IndexBound> detail::FixedIndexBound(const Program& program, std::uint32_t operand,
     std::span<const ColumnValue> parameters, ColumnType type) {
     const auto bound = Evaluator(program, Inputs{.parameters = parameters}).ValueOf(operand);

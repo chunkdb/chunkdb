@@ -1,10 +1,10 @@
 # Secondary indexes
 
-Option 17 of `table.manifest` starts with an unsigned byte count from 1 to 16, then one definition per index.
-A definition contains `id:u32`, `column_id:u32`, a `name_length:u8` and that many ASCII name bytes.
+The index option of `table.manifest` starts with an unsigned byte count from 1 to 16, followed by one definition per index.
+Option 17 stores `id:u32`, `column_id:u32`, `name_length:u8` and that many ASCII name bytes per definition. The column id names a fixed-width block column with an index key at most 256 bytes.
+Option 18 stores `id:u32`, `column_id:u32`, `prefix:u32`, `name_length:u8` and that many ASCII name bytes. A nonzero prefix in 1 through 256 names the number of bytes from a `text` or `bytes` block column. A zero prefix names a fixed-width block column. Option 18 holds all definitions when at least one has a nonzero prefix. Only one index option can appear. After the last prefix index is dropped, remaining fixed-width definitions use option 17.
 The id is in 1 through 16. Names match `[a-z_][a-z0-9_]*` and have at most 63 bytes. Both ids and names are unique within the table.
-The column id names a fixed-width block column with an index key at most 256 bytes.
-ENABLE FEATURE 'secondary_indexes' records incompatibility bit `0x1000` in the root manifest. The option and the same bit appear together in a table manifest and are removed there when its last index is dropped. Chunk-image and WAL headers omit the bit.
+ENABLE FEATURE 'secondary_indexes' records incompatibility bit `0x1000` in the root manifest. The index option and the same bit appear together in a table manifest and are removed there when its last index is dropped. Chunk-image and WAL headers omit the bit.
 The 28-byte ownership record contains `CKXO`, the 16-byte epoch, the index id as a little-endian `u32`, and CRC32 over the first 24 bytes. The writer syncs it in a private directory before atomically publishing the numeric index slot.
 DROP INDEX syncs removal of the definition before renaming the owned slot to a private directory. Both normal cleanup and startup sync the parent before erasing a retired directory's contents or owner. Private directories use `.chunkdb-index-<epoch hex>-<id>-creating` and `.chunkdb-index-<epoch hex>-<id>-removing`. Writer startup resumes creation for defined indexes and retires unlisted slots with matching ownership.
 The default location is `indexes/<id>`. If a defined index's location exists but cannot prove ownership, the writer preserves it and records a new location before creating a replacement. The 44-byte file `indexes/.chunkdb-index-<epoch hex>-<id>-location` contains `CKXL`, the 16-byte table epoch, the slot id as a little-endian `u32`, a nonzero 16-byte location id, and CRC32 over the first 40 bytes. The location id selects `indexes/.chunkdb-index-<epoch hex>-<id>-replacement-<location hex>`. A record pointing to an absent directory is usable and can be followed by a rebuild. DROP retires the selected owned directory and leaves the mapping available for reuse of its slot.
@@ -24,9 +24,12 @@ Integers are little-endian; coordinates are the table's active axes as two's-com
 | block index | block count `u32`, per block its file offset `u64`, reserved zero `u32` and first entry, CRC32 |
 | footer | chunk table, entry blocks and block index offsets `u64`, entry count `u64`, block count `u32`, `CKXE`, CRC32 of the 40 bytes before it |
 
-For fixed-width keys, every full data block has the same byte size. A lookup seeks by that stride and verifies a data block's CRC32 before using its first entry as a separator. Reads use the existing version 1 records.
+With prefix `n`, the key encodes the first `min(n, value byte length)` bytes. Each `00` byte becomes `00 FF`. The sequence ends with `00 00` and is padded with zero bytes to `2n + 2` bytes, at most 514. The prefix can end within a UTF-8 character. Unsigned byte order on the encoded keys preserves unsigned byte order on the truncated values, with a shorter value first when its bytes match the beginning of a longer value. A present block with a non-NULL empty value has an all-zero key. NULL and absent blocks have no entry.
+
+For fixed-width column keys and for prefix keys, every full data block in a run has the same byte size. A lookup seeks by that stride and verifies a data block's CRC32 before using its first entry as a separator. Both kinds use version 1 index manifests and runs. The prefix in their headers matches the table definition and is zero for a fixed-width column.
 
 A manifest larger than 448 bytes or whose epoch, dims, index id, column id or prefix differ from the table's, an index still building, or a listed run whose size, SHA-256, header, footer or chunk table does not check is rebuilt; the recorded schema version does not decide this.
+While hashing a prefix run, admission validates each data block's size and CRC32 and every key's length, escapes, terminator and padding. An invalid key triggers a rebuild.
 The verifier checks each run’s block checksums, block index and order. It requires persisted coverage at or above the revision of each checkpoint image and each retained deletion boundary. It compares ordered entry digests at matching recovered revisions and validates WAL-only state by replay.
 A run is written under a temporary name, synced, renamed and its directory synced before the manifest that lists it replaces the previous one the same way.
 On writer open, the manifest records any higher generation found in an unlisted run before that run is removed.

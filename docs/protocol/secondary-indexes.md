@@ -1,12 +1,12 @@
 # Secondary indexes in the protocol
 
-The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](../reference/tables/secondary-indexes.md#secondary-indexes) for fixed-width block columns.
+The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](../reference/tables/secondary-indexes.md#secondary-indexes). CREATE INDEX takes `(column)` for a fixed-width block column or `(column PREFIX n)` for a text or bytes block column, with `n` in 1 through 256 bytes.
 The `block_value_lookup` feature advertises [block lookups by value](#block-lookups-by-value), ALLOW SCAN, and the corresponding HELLO option.
 An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
 RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
 Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
 
-An indexed table also returns `indexes`, an array of maps with bulk strings `name` and `column`, null `prefix`, and bulk string `state` equal to `ready`.
+An indexed table also returns `indexes`, an array of maps with bulk strings `name` and `column`, `prefix` as an integer for text or bytes and null for fixed-width columns, and bulk string `state` equal to `ready`.
 In WATCH CATALOG both index statements produce a table event with `action=alter` and the updated DESCRIBE map without `revision`.
 When the server cannot confirm the table manifest replacement is durable, index DDL returns `OUTCOME_UNKNOWN stage=index_manifest`. The catalog revision remains unsettled and the table needs recovery.
 A durable definition followed by a reopen failure returns INTERNAL with `reason=index_ddl_committed`. Indexed mutations return INTERNAL with `reason=index_recovery_required` after an index layer fails closed. In both cases RECOVER TABLE reopens the table.
@@ -22,8 +22,8 @@ Table-wide lookups and opted-in rectangular GET BLOCKS WHERE over more than 16 c
 - `reason=index_candidate_limit` means the rectangular index plan exceeded its seek, candidate or chunk-read budget for the requested page. A table-wide lookup returns a continuation at its candidate or chunk-read bound.
 - A malformed cursor or a cursor from another table epoch or block schema version returns INVALID_ARGUMENT. A table-wide page whose first row or framing exceeds `max_area_response_bytes` returns OUT_OF_RANGE with `reason=response_limit`.
 
-ALLOW SCAN grants permission to scan when a usable plan is unavailable. An indexed cursor can resume using a replacement index in the same slot on the same column, within the same table epoch and block schema version. A scan cursor keeps its scan order and requires ALLOW SCAN on every page.
+ALLOW SCAN grants permission to scan when a usable plan is unavailable. An indexed cursor can resume using a replacement index in the same slot on the same column with the same prefix length, within the same table epoch and block schema version. A scan cursor keeps its scan order and requires ALLOW SCAN on every page.
 
 Without the HELLO opt-in or an explicit ALLOW SCAN, existing connections retain coordinate scans for rectangular GET BLOCKS WHERE. Rectangles covering at most 16 chunks use coordinate reads. The rectangular reply shape is unchanged in all modes.
 
-`BUSY reason=index_changed` means an indexed publication overlapped candidate recheck. `BUSY reason=index_resource` means the run could not be read because file or system resources were temporarily exhausted. Retry the same page in either case. `BUSY reason=reply_budget` can also occur before any rows are collected when lookup working memory cannot be admitted.
+`BUSY reason=index_changed` means an indexed publication overlapped candidate recheck. `BUSY reason=index_resource` means the run could not be read because file or system resources were temporarily exhausted. Retry the same page in either case. `BUSY reason=reply_budget` can also occur before any rows are collected when lookup working memory cannot be admitted. Prefix lookups admit their key range storage before constructing the ranges.

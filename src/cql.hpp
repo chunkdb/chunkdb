@@ -341,6 +341,7 @@ struct CreateIndex {
     std::string name{};
     std::string column{};
     bool if_not_exists = false;
+    std::uint32_t prefix = 0U;
 };
 struct DropIndex {
     std::string table{};

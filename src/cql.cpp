@@ -1467,6 +1467,13 @@ class Parser {
                 create.table = Name("a table name");
                 ExpectToken(TokenKind::kOpen, "(");
                 create.column = Name("a block column name");
+                if (Accept("prefix")) {
+                    const auto column = Peek().column;
+                    const auto length = IntegerToken("a prefix length");
+                    if (length.negative || length.magnitude == 0U || length.magnitude > kMaxIndexKeyBytes)
+                        Fail(column, "a prefix length must be between 1 and " + std::to_string(kMaxIndexKeyBytes) + " bytes");
+                    create.prefix = static_cast<std::uint32_t>(length.magnitude);
+                }
                 ExpectToken(TokenKind::kClose, ")");
                 return create;
             }
