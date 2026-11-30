@@ -6,6 +6,8 @@ Seed initialization failure propagates before a map can use its hasher; there is
 Both hashers accept an explicit seed and derive its salts at construction for fixed-input distribution and collision-family checks.
 Equality and coordinate ordering remain exact, and hashes are never persisted.
 
+The large-chunk registry sets its maximum load factor to 0.5 before insertion. It grows its bucket array as entries arrive. Regular-chunk maps retain the standard load policy.
+
 Stores sharing `StoreResources` also share a hard large-chunk container budget.
 For regular-chunk capacity `L`, let `B = max(L - min(EvictionLowerWatermark(L), L), 1)`.
 The container limit is `L + B + 1`, with overflow rejected while constructing the resource pool.
@@ -240,6 +242,25 @@ The branch's fastest lookup row, 61.8 ns/op, comes from pair 1. Its process medi
 
 Across the four pairs, the branch is faster on lookup many and read many in every pair. Write many is 2.4–15.5 ns/op slower on the all-run medians, with a paired median of 8.65 ns/op, about 0.3%. The increase is consistent in the `one-first` subset. Lookup one improves in three pairs and is slower in pair 2 under both window orders. The six windows mix depths, placements and seeds. They cannot isolate the serial mixer's contribution or establish a 19 ns/op residual at zero predecessors. The fastest branch process median remains 10.6 ns/op above the historical 51.5 ns/op target, and its depth is unknown.
 
+#### Second six-window comparison
+
+The same Linux x86-64 Ryzen 5 4600H, GCC 15.2.0 libstdc++ Release, ext4, pinned CPU and six-window command above compared main `0036448d` with `d447a3bd`. Main ran first in pairs 1 and 3. The branch included the process salt cache and diagnostic modes, with its original registry load policy. The command did not enable diagnostics. `profile seed=135` controls the operation sequence. Neither the process or replica coordinate hash seed nor either bucket path was printed. The blank seed column in the process summary reflects the missing field.
+
+| Pair | Build | One median [min, max] (ns/op) | One, many first / one first | Many median (ns/op) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Main | 71.8 [71.3, 77.5] | 71.75 / 72.1 | 238.3 |
+| 1 | Branch | 96.2 [95.9, 97.5] | 96.15 / 96.4 | 233.1 |
+| 2 | Main | 85.2 [84.2, 92.1] | 85.15 / 85.2 | 234.8 |
+| 2 | Branch | 62.4 [61.4, 69.2] | 61.95 / 62.9 | 229.9 |
+| 3 | Main | 72.8 [71.8, 73.1] | 72.8 / 72.9 | 234.7 |
+| 3 | Branch | 63.8 [61.0, 69.3] | 62.15 / 65.6 | 231.1 |
+| 4 | Main | 73.0 [72.5, 90.4] | 73.0 / 73.0 | 241.5 |
+| 4 | Branch | 90.0 [89.7, 105.6] | 89.95 / 90.0 | 226.2 |
+
+All 15-run medians agree with the benchmark summaries. Pooling the 60 segment-median rows per build gives 72.9 and 79.5 ns/op for lookup one. The pooled values compress the two bands. Pair differences for lookup one are +24.4, −22.8, −9.0 and +17.0 ns/op, with a median of +4.0. Lookup many improves in all four pairs by 3.6–15.3 ns/op. The low-band process medians are 71.8–73.0 on main and 62.4–63.8 on the branch, with medians of 72.8 and 63.1. The high band is 12.4 ns/op above the low-band median on main and 26.9–33.1 ns/op above it on the branch. Window order can move a process median by up to 3.45 ns/op here. It leaves the two bands distinct, including for process launches in either order. A seed-dependent chain is consistent with these bands and with the earlier controlled replay. These eight processes cannot be assigned to particular seeds or depths.
+
+Legacy used a deterministic hash for this fixture, so changing the process seed could not create a new legacy bucket path. The earlier populated legacy replica still had two large-map predecessors and one regular-map predecessor. The historical 51.5 ns/op result did not record its bucket paths. A collision is also cheaper to traverse when the successor hash takes the legacy integer path.
+
 #### Remaining lookup costs
 
 1. **Bucket traversal and placement have the strongest evidence for the process bands.** Each map uses `find` under its lock, followed by a copy of the matching shared owner. The seeded hash changes the bucket slot, which entries share a chain, and which node links and cache lines are read. On libstdc++ every predecessor can add a successor hash and bucket check. The earlier seeded and legacy replicas had the same entry counts and 257 and 127 buckets, with the same load factors at each level. The parallel mixer leaves the container, growth policy and insertion order intact. Bucket identity and chain can still differ at equal capacity. The earlier matched-depth replays did not establish a stable placement effect for the two tested seeds.
@@ -255,6 +276,24 @@ taskset -c 2 ./build/chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 
 Within a hasher and layout, both modes use the same `unordered_map` instances and entries through heterogeneous `find`. The live query calls the normal hasher, and the precomputed query reads the same full hash from a volatile slot filled before timing. The hashers still compute stored-node hashes on demand on libstdc++. Both modes use hash reduction, coordinate equality, geometry conversion in the combined stage, the same locks and the same owner copying. The hasher order rotates each run and the first mode alternates. Check the schedule in `query_hash_order` and the depths and ordered predecessors in `query_bucket`. Start with `layout=head` for matched depths. For each stage, `hash=previous-minus-legacy` and `hash=seeded-minus-legacy` report live and precomputed gaps. The `query_hash=paired-saving` rows report the median, minimum and maximum of live gap minus precomputed gap calculated within each run. The precomputed gap can include modulo latency, differing bucket placement or benchmark overhead.
 
 Three more modes probe the first node of the same target-only map using the standard bucket iterator. `modulo-full` reduces the original precomputed hash. `modulo-small` reduces the bucket index itself, a small congruent dividend. `bucket-index` uses that same index directly. Each reads its input from a volatile slot and takes the same locks, checks the exact key and copies the same owners. The benchmark checks that the modulo selects the map's actual bucket. The three modes rotate independently of the hasher's position across runs. `full-minus-small` and `small-minus-index` summarize within-run differences for each hasher. The first estimates the effect of the dividend, and the second estimates the remaining modulus cost in this probe. The seeded-minus-legacy and previous-minus-legacy `bucket-index` rows compare direct probes without query hashing or reduction. The bucket iterator is a diagnostic path with different library code from `find`, so its timings cannot be subtracted directly from the normal `find` timing.
+
+#### Lower registry load and fixed-seed comparison
+
+The registry and per-large-chunk cache both use `std::unordered_map`. In the measured libstdc++ implementation a hit follows the bucket's chain in order and rehashes each successor as needed to check whether it is still in the bucket. The earlier controlled deep chain was in the registry. Lower its growth threshold from 1.0 to 0.5. The inner maps already held 64 entries in 127 buckets in this fixture. Keeping their growth policy avoids growing a bucket array in every large chunk. There is no new work in `find`, no new request-path lock, clock read or syscall, and no eager allocation. Cold insertions pay for a larger registry bucket array and may rehash at different points. At 256 resident large chunks the new threshold needs at least 512 bucket slots. Compared with the measured 257 slots, that is at least about 2 KiB of additional bucket pointers on the measured 64-bit library, with the exact allocation set by its growth policy.
+
+With uniformly distributed independent hashes, the expected number of other registry entries in the target bucket falls from 255/257 to at most 255/512 at this size. This reduces the opportunity for predecessors. Rehashing can put a particular seed at a greater or smaller depth, and a remaining deep chain still pays for traversal. Switching to a different table layout would also change its memory footprint and erase, rehash and iteration behavior. The evidence supports the registry density change. It cannot yet quantify how often the tail affects real request mixes. Repeated access to one target measures sustained hot-key cost for one placement. The `many` lookup improved in all eight six-window pairs and exercises more keys, which shows the hot-key cost and the aggregate can move differently.
+
+On the same Linux Ryzen 5 4600H, GCC 15.2.0 Release fixture, the low band provides a planning estimate of **62–64 ns/op** for favourable paths. A remaining one-predecessor path could fall near the first round's middle band at **74–78 ns/op**. Paths that retain deep chains can still be near **90–97 ns/op** or higher. The run data did not label depths, so those are bands to verify with the command below. A seed that moves from a slow chain to the fast band can recover that traversal cost. The load change adds no mechanism that would bring a head hit down to the historical 51.5 ns/op target.
+
+Use the same fixed list when comparing revisions. This example uses the same Linux, GCC and CPU settings. The mode rebuilds fresh replicas for each timed sample, reuses the one and many sequences, alternates window order, and rotates seed and variant order across runs. It runs in memory with no store and no OS hash seed. `current` uses the built seeded mixer and the registry's current maximum load factor. `previous-load` uses the same mixer with the old threshold. `previous-mixer` uses the serial mixer with the old threshold. The in-process controls compare the two changes independently of any other differences between server builds.
+
+```bash
+seeds=()
+for seed in $(seq 0 31); do seeds+=(--lookup-seed "$seed"); done
+taskset -c 2 ./build/chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 15 "${seeds[@]}"
+```
+
+Match `lookup_seed` rows on the seed to compare both windows and their two bucket paths. Distribution rows give min, median, p90 and max of the per-seed medians for each window and for the one-chunk classes of zero, one and at least two total predecessors. Compare `current` and `previous-load` for how many seeds move to shorter registry chains and how the many-key window changes. Repeat the ordinary six windows for the effect of the larger registry on reads and writes. The ordinary output now gives the process and replica hash seeds for later replay.
 
 #### Next measurement
 

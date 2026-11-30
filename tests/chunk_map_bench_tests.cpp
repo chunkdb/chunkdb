@@ -331,6 +331,17 @@ void TestReplicaHashSeedRequiresBreakdown() {
     assert(Rejected({"--lookup-breakdown", "--replica-hash-seed"}));
 }
 
+void TestLookupSeedSweep() {
+    assert(Parse({}).lookup_seeds.empty());
+    const auto parsed = Parse({"--lookup-seed", "18446744073709551615", "--lookup-seed", "0"});
+    assert((parsed.lookup_seeds == std::vector<std::uint64_t>{UINT64_MAX, 0}));
+    assert(Rejected({"--lookup-seed"}));
+    assert(Rejected({"--lookup-seed", "-1"}));
+    assert(Rejected({"--lookup-seed", "18446744073709551616"}));
+    assert(Rejected({"--lookup-seed", "1", "--lookup-seed", "1"}));
+    assert(Rejected({"--lookup-seed", "1", "--lookup-breakdown"}));
+}
+
 }  // namespace
 
 int main() {
@@ -352,5 +363,6 @@ int main() {
     TestQueryHasherUsesSuppliedCode();
     TestQueryGapSavingsArePaired();
     TestReplicaHashSeedRequiresBreakdown();
+    TestLookupSeedSweep();
     return 0;
 }
