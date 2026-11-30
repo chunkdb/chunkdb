@@ -20,6 +20,8 @@ namespace chunkdb {
 struct BlockIndexPlan {
     std::uint32_t index_id = 0U;
     std::size_t column = 0U;
+    std::uint32_t prefix = 0U;
+    std::size_t key_bytes = 0U;
     std::vector<IndexKeyRange> ranges{};
 };
 
@@ -47,7 +49,7 @@ class BlockFilter {
     [[nodiscard]] bool Matches(const ChunkCoord& coord, std::size_t block, std::span<const std::uint8_t> payload,
         const ChunkVars& vars);
     // Matches must have read this column for the candidate being checked.
-    [[nodiscard]] bool MatchesIndexKey(std::size_t column, const IndexKey& key) const;
+    [[nodiscard]] bool MatchesIndexKey(const BlockIndexPlan& plan, const IndexKey& key) const;
 
     // Clears in `presence` the bit of every present block for which the
     // condition is not TRUE, and returns the blocks that stay. `chunk_columns`

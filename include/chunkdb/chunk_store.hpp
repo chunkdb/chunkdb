@@ -284,14 +284,16 @@ inline constexpr std::uint32_t kAllGeometryFields =
 
 // Settings of a table, recorded in its manifest and changeable after
 // creation (docs/storage-format/table-manifest.md).
-// A table's durable definition. Runs use id and column_id as their identity.
+// A table's durable definition. Runs bind to the id, column id and prefix.
 struct TableIndexDefinition {
     std::string name{};
     std::uint32_t id = 0U;
     std::uint32_t column_id = 0U;
+    std::uint32_t prefix = 0U;
     friend bool operator==(const TableIndexDefinition&, const TableIndexDefinition&) = default;
 };
 inline constexpr std::size_t kMaxTableIndexes = 16U;
+inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;
 class TableSecondaryIndexes;
 class StatementMutex;
 struct StoreManifest;

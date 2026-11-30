@@ -24,7 +24,7 @@ Incorrect magic/version, reserved fields, sizes, checksum, geometry, identity, o
 
 Options use the same TLV layout as the [root manifest](data-directory-manifest.md):
 
-<!-- Next free table manifest option is 18 (17 for index definitions, 7 retired). -->
+<!-- Next free table manifest option is 19 (7 retired). -->
 
 | Type | Value | Default |
 |---|---|---|
@@ -43,7 +43,8 @@ Options use the same TLV layout as the [root manifest](data-directory-manifest.m
 | 14 | follower base revision `u64`, including zero | absent |
 | 15 | name floor `u64`, positive | absent |
 | 16 | immutable 40-byte commit-owner scope | required exactly with `commit_groups` |
-| 17 | secondary index definitions, required with table feature `secondary_indexes` (`0x1000`) | absent (no indexes) |
+| 17 | fixed-width secondary index definitions | absent |
+| 18 | secondary index definitions when at least one has a `PREFIX` | absent |
 
 Catalog tables repeat their directory's exact scope and require its admitted directory context when opened.
 A standalone table uses role 1 with its own `store_id` as the scope's directory identity; opening an isolated catalog table does not infer standalone ownership.
@@ -54,6 +55,7 @@ Types 8 and 9 are written only for explicit table overrides; leaving them absent
 Type 7 is not a known option.
 Type 13 is written only while the table has an `expire_column`; a manifest whose type 13 names no unsigned 64-bit block column, or one a pending narrowing changes, is refused, and so is any change that would write one.
 Type 12 is written only while the table sets a limit; a build without it refuses to open such a table until `ALTER TABLE ... SET max_disk_bytes = 0` removes it.
+The table feature `secondary_indexes` (`0x1000`) requires exactly one of types 17 and 18. See [secondary index definitions](secondary-indexes.md#secondary-indexes) for their layouts.
 
 Type 15 is the name floor: SWAP TABLES, ALTER TABLE ... RENAME TO and RESTORE TABLE write the directory version floor there for an ordinary table, synced before the name changes, when it is higher than the table's name floor.
 A written chunk whose stored revision is below it reports the name floor as its version to clients and to IF VERSION; its stored revision keeps its value, and the table's clock opens strictly above the name floor.

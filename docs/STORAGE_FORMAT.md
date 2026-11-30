@@ -24,7 +24,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="live-wal-recovery"></a>[Live-WAL recovery](storage-format/wal-recovery.md)
 - <a name="revision-and-snapshot-bookkeeping"></a>[Revision and snapshot bookkeeping](storage-format/revision-bookkeeping.md)
 - <a name="coordinate-index-and-tombstones"></a>[Coordinate index and tombstones](storage-format/coordinate-index.md)
-- <a name="secondary-indexes"></a>[Secondary indexes](storage-format/secondary-indexes.md)
+- <a name="secondary-indexes"></a>[Secondary index definitions and key encoding](storage-format/secondary-indexes.md)
 - <a name="conditional-and-transaction-intents"></a>[Conditional and transaction intents](storage-format/transaction-intents.md)
 - <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md)
 - <a name="feed-slots-and-archives"></a>[Feed slots and archives](storage-format/feed-slots.md)

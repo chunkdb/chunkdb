@@ -297,7 +297,16 @@ void KeysKeepValueOrder() {
     const std::string long_value = "abcdef", short_value = "abc";
     AppendVarIndexKey(std::span(reinterpret_cast<const std::uint8_t*>(long_value.data()), long_value.size()), 3U, &cut);
     AppendVarIndexKey(std::span(reinterpret_cast<const std::uint8_t*>(short_value.data()), short_value.size()), 0U, &whole);
-    assert(cut == whole);
+    assert((cut == Bytes{'a', 'b', 'c', 0U, 0U, 0U, 0U, 0U}));
+    assert(std::equal(whole.begin(), whole.end(), cut.begin()));
+    assert(IsPrefixIndexKey(cut, 3U));
+    cut.back() = 1U;
+    assert(!IsPrefixIndexKey(cut, 3U));
+    const Bytes zeros(kMaxIndexKeyBytes + 1U, 0U);
+    Bytes escaped;
+    AppendVarIndexKey(zeros, kMaxIndexKeyBytes, &escaped);
+    assert(escaped.size() == kMaxEncodedIndexKeyBytes && IsPrefixIndexKey(escaped, kMaxIndexKeyBytes));
+    assert(escaped[escaped.size() - 3U] == 0xFFU && escaped.back() == 0U);
 
     RequireIndexableColumn(Make(5U, "b", ColumnKind::kBytes, 300U), 16U);
     RequireIndexableColumn(Make(4U, "t", ColumnKind::kText, 256U), 0U);
@@ -343,7 +352,7 @@ void EntriesSkipNullNanAndAbsentBlocks() {
     // bytes cannot be NULL: block 4 has the empty value, which sorts first.
     const auto b = entries("b", 1U);
     assert(b.size() == 2U && b[0].block == 4U && b[1].block == 1U);
-    assert((b[1].key == Bytes{'z', 0U, 0U}));
+    assert((b[1].key == Bytes{'z', 0U, 0U, 0U}));
     assert(ChunkIndexEntries(layout, 0U, 0U, coord, {}, {}, ChunkVars{}).empty());
 }
 
@@ -845,13 +854,15 @@ struct TableFixture {
 
 constexpr std::string_view kIndexTable =
     "CREATE TABLE t (n u16, expires u64) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal'";
+constexpr std::string_view kPrefixTable =
+    "CREATE TABLE t (n u16, label text(300) NULL, data bytes(300)) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal'";
 
 IndexManifest CheckTableRun(const std::filesystem::path& root, ChunkStore& store,
     const std::vector<ChunkCoord>& coords, const std::vector<std::uint16_t>& keys) {
     const auto manifest = ReadStoreManifest(root);
     assert(manifest && manifest->indexes.size() == 1U);
     const auto& definition = manifest->indexes.front();
-    const auto col = RequireFixedIndexColumn(manifest->schema, definition.column_id);
+    const auto col = RequireIndexColumn(manifest->schema, definition);
     const auto path = TableIndexDirectory(root, manifest->store_id, definition.id);
     SecondaryIndex index(path, store.geometry().layout(), col, TableIndexIdentity(*manifest, definition), true);
     const IndexChunkSource source{
@@ -1060,7 +1071,7 @@ void FlushKeepsUntouchedCoverageGeneration() {
     model.Write(layout, updated);
     const auto& second = model.chunks.at(updated).state;
     auto spill = index.PrepareRun(second.version, 1U, [&](const auto& visit) {
-        visit(updated, second.presence_bitmap, second.payload);
+        visit(updated, second.presence_bitmap, second.payload, second.vars);
     });
     spill.Publish();
     index.Flush();
@@ -1228,6 +1239,69 @@ void TableWritesAndRecovery() {
         assert(lease);
         (void)CheckTableRun(root, lease->store(), coords, {10U});
     }
+}
+
+void PrefixIndexMaintenance() {
+    test::ScopedTempDir directory("chunkdb-prefix-index-maintenance");
+    const auto root = directory.path() / "tables" / "t";
+    const auto options_have = [&](std::uint16_t type) {
+        const auto bytes = LoadFile(StoreManifestPath(root));
+        for (std::size_t at = 68U, end = at + ReadLe32(bytes, 64U); at < end; at += 4U + ReadLe16(bytes, at + 2U))
+            if (ReadLe16(bytes, at) == type) return true;
+        return false;
+    };
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE ";
+    constexpr std::string_view one = "%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:4\r\n:0\r\n:9\r\n";
+    const auto check_lookup = [&](TableFixture& fixture) {
+        assert(fixture.Run(lookup + "label = ''").starts_with(one));
+        assert(fixture.Run(lookup + "data = x'0000ff'").starts_with(one));
+        assert(fixture.Run(lookup + "label = 'abcdef'").starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
+    };
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kPrefixTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, label = 'abcdef', data = x'000001'").starts_with(":"));
+        assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        assert(options_have(kOptionSecondaryIndexes) && !options_have(kOptionPrefixIndexes));
+        assert(fixture.Run("CREATE INDEX by_label ON t (label PREFIX 256)") == "+OK\r\n");
+        assert(fixture.Run("CREATE INDEX by_data ON t (data PREFIX 2)") == "+OK\r\n");
+        assert(!options_have(kOptionSecondaryIndexes) && options_have(kOptionPrefixIndexes));
+        const auto definitions = ReadStoreManifest(root)->indexes;
+        assert(definitions.size() == 3U && definitions[0].prefix == 0U && definitions[1].prefix == 256U &&
+            definitions[2].prefix == 2U);
+        assert(fixture.Run("DESCRIBE t").find("$6\r\nprefix\r\n:256\r\n") != std::string::npos);
+        assert(fixture.Run(lookup + "label = 'abcdef'").find(":7\r\n") != std::string::npos);
+        assert(fixture.Run("ALTER TABLE t RENAME COLUMN label TO renamed").find("drop index 'by_label'") != std::string::npos);
+
+        auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        const auto layers = SecondaryIndex::ManifestPath(root / "indexes" / "3");
+        const auto before = LoadFile(layers);
+        TableIndexTestAccess::SetStagingBudget(store, 1U);
+        assert(fixture.Run("BEGIN") == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 4 0 IN t n = 9, label = '', data = x'0000ff'") == "_\r\n");
+        assert(fixture.Run("DELETE BLOCK 0 0 FROM t") == "_\r\n");
+        assert(!fixture.Run("COMMIT").starts_with("-ERR"));
+        assert(LoadFile(layers) == before);
+        check_lookup(fixture);  // The committed spill is readable before it is listed.
+        store.CheckpointForTests(0, 0);
+        store.CheckpointForTests(1, 0);
+        assert(LoadFile(layers) != before);
+    }
+    {
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(directory.path(), findings).errors == 0U);
+    }
+    // Missing derived layers rebuild from the recovered bytes and text.
+    for (const auto* slot : {"2", "3"})
+        assert(std::filesystem::remove(SecondaryIndex::ManifestPath(root / "indexes" / slot)));
+    TableFixture reopened(directory.path());
+    check_lookup(reopened);
+    assert(reopened.Run("DROP INDEX by_label ON t") == "+OK\r\n");
+    assert(reopened.Run("DROP INDEX by_data ON t") == "+OK\r\n");
+    assert(options_have(kOptionSecondaryIndexes) && !options_have(kOptionPrefixIndexes));
+    assert(reopened.Run(lookup + "n = 9").starts_with(one));
 }
 
 void IndexedLookupDamageAndRecovery() {
@@ -1427,7 +1501,7 @@ void IndexedWritesReserveBeforeEncoding() {
     auto lease = fixture.catalog->Require("t")->Acquire();
     assert(lease);
     auto& store = lease->store();
-    TableIndexTestAccess::SetStagingBudget(store, SecondaryIndex::FixedStageBytes(1U, 2U) + 1U);
+    TableIndexTestAccess::SetStagingBudget(store, SecondaryIndex::StageBytes(1U, 2U) + 1U);
     const auto before = LoadFile(manifest);
     assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
     assert(LoadFile(manifest) == before);
@@ -1469,7 +1543,7 @@ void IndexedWritesReserveBeforeEncoding() {
     assert(reopened);
     auto& both = reopened->store();
     TableIndexTestAccess::SetStagingBudget(both,
-        SecondaryIndex::FixedStageBytes(1U, 2U) + SecondaryIndex::FixedStageBytes(1U, 8U) - 1U);
+        SecondaryIndex::StageBytes(1U, 2U) + SecondaryIndex::StageBytes(1U, 8U) - 1U);
     const auto second_path = root / "indexes" / "2";
     const auto second_manifest = SecondaryIndex::ManifestPath(second_path);
     const auto first_index_before = LoadFile(manifest);
@@ -1514,8 +1588,8 @@ void SpillRunStreamsSortedEntries() {
     index.Flush();
     const auto generation = index.manifest_generation();
     auto prepared = index.PrepareRun(state.version, 2U, [&](const auto& visit) {
-        visit(erased, {}, {});
-        visit(coord, state.presence_bitmap, state.payload);
+        visit(erased, {}, {}, ChunkVars{});
+        visit(coord, state.presence_bitmap, state.payload, state.vars);
     });
     std::uint64_t covered = 0U;
     assert(index.Covered(erased, &covered) && covered == 1U);
@@ -1849,6 +1923,17 @@ int TableManifestCrashChild(const std::filesystem::path& root, std::string_view 
     return 1;
 }
 
+int PrefixBuildCrashChild(const std::filesystem::path& root, bool published) {
+    TableFixture fixture(root);
+    assert(fixture.Run(std::string(kPrefixTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, label = 'abc'").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 1 0 IN t n = 8, label = 'abd'").starts_with(":"));
+    txn_test::ScopedEnv crash(published ? "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE" :
+        "CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE", "1");
+    (void)fixture.Run("CREATE INDEX by_label ON t (label PREFIX 2)");
+    return 1;
+}
+
 int TableSpillCrashChild(const std::filesystem::path& root, bool before_wal) {
     TableFixture fixture(root);
     assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
@@ -2036,6 +2121,28 @@ void TableCrashBoundaries(const char* executable) {
     }
 }
 
+void PrefixBuildCrashBoundaries(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    for (const bool published : {false, true}) {
+        test::ScopedTempDir directory("chunkdb-prefix-build-crash");
+        assert(CrashChild(executable, directory.path(), published ? "prefix-published" : "prefix-building") == 86);
+        const auto root = directory.path() / "tables" / "t";
+        const auto slot = root / "indexes" / "1";
+        const auto layers = ParseIndexManifest(LoadFile(SecondaryIndex::ManifestPath(slot)));
+        assert(layers.identity.prefix == 2U && !layers.runs.empty());
+        assert(layers.state == (published ? IndexState::kReady : IndexState::kBuilding));
+        assert(ReadStoreManifest(root)->indexes.size() == (published ? 1U : 0U));
+        TableFixture fixture(directory.path());
+        if (!published) {
+            assert(fixture.catalog->Require("t")->Info().indexes.empty());
+            assert(!std::filesystem::exists(slot));
+            assert(fixture.Run("CREATE INDEX by_label ON t (label PREFIX 2)") == "+OK\r\n");
+        }
+        const auto reply = fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE label = 'abd'");
+        assert(reply.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:1\r\n:0\r\n:8\r\n"));
+    }
+}
+
 void TableSpillCrashBoundaries(const char* executable) {
     if (!kFailpointsCompiled) return;
     for (const bool before_wal : {true, false}) {
@@ -2146,6 +2253,8 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--crash") {
         const std::string_view point(argv[3]);
         if (point == "table-build" || point == "table-checkpoint") return TableCrashChildBody(argv[2], point == "table-build");
+        if (point == "prefix-building" || point == "prefix-published")
+            return PrefixBuildCrashChild(argv[2], point == "prefix-published");
         if (point == "spill-before-wal" || point == "spill-after-wal")
             return TableSpillCrashChild(argv[2], point == "spill-before-wal");
         if (point.starts_with("index-directory-"))
@@ -2157,6 +2266,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash-boundaries") {
         CrashBoundaries(argv[0]);
         TableCrashBoundaries(argv[0]);
+        PrefixBuildCrashBoundaries(argv[0]);
         TableSpillCrashBoundaries(argv[0]);
         TableIndexDirectoryCrashBoundaries(argv[0]);
         TableManifestCrashBoundaries(argv[0]);
@@ -2171,6 +2281,7 @@ int main(int argc, char** argv) {
     PrivateBuildChecksCancellationDuringMerge();
     RejectMalformedRunExtents();
     TableWritesAndRecovery();
+    PrefixIndexMaintenance();
     IndexedLookupDamageAndRecovery();
     IndexedLookupCandidateBounds();
     IndexedLookupTransientOpenFailure();

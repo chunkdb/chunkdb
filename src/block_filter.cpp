@@ -94,8 +94,25 @@ Op ReverseComparison(Op op) {
     }
 }
 
+std::span<const std::uint8_t> KeyBytes(std::string_view value) {
+    return {reinterpret_cast<const std::uint8_t*>(value.data()), value.size()};
+}
+
 std::optional<IndexKeyRange> RangeForBound(const Program& program, std::uint32_t operand, const Column& column,
-    std::span<const ColumnValue> parameters, Op op) {
+    std::span<const ColumnValue> parameters, Op op, std::uint32_t prefix) {
+    if (prefix != 0U) {
+        const auto bound = expr::detail::VarIndexBound(program, operand, parameters);
+        if (!bound) return std::nullopt;
+        IndexKey key;
+        AppendVarIndexKey(KeyBytes(*bound), prefix, &key);
+        // A full prefix can represent values on either side of the bound.
+        // Only the full-value residual can apply a strict comparison there.
+        const bool shared = bound->size() >= prefix;
+        if (op == Op::kEqual) return IndexKeyRange{.low = key, .high = std::move(key)};
+        if (op == Op::kGreater || op == Op::kGreaterEqual)
+            return IndexKeyRange{.low = std::move(key), .include_low = shared || op == Op::kGreaterEqual};
+        return IndexKeyRange{.high = std::move(key), .include_high = shared || op == Op::kLessEqual};
+    }
     const auto bound = expr::detail::FixedIndexBound(program, operand, parameters, column.type);
     if (!bound || (op == Op::kEqual && bound->order != 0)) return std::nullopt;
     IndexKey key;
@@ -109,15 +126,44 @@ std::optional<IndexKeyRange> RangeForBound(const Program& program, std::uint32_t
         (bound->order == 0 && op == Op::kLessEqual)};
 }
 
+void IntersectRanges(std::vector<IndexKeyRange>& ranges, const IndexKeyRange& other) {
+    for (auto& range : ranges) {
+        if (other.low) {
+            if (!range.low || IndexKeyLess(*range.low, *other.low)) {
+                range.low = other.low;
+                range.include_low = other.include_low;
+            } else if (*range.low == *other.low) range.include_low &= other.include_low;
+        }
+        if (other.high) {
+            if (!range.high || IndexKeyLess(*other.high, *range.high)) {
+                range.high = other.high;
+                range.include_high = other.include_high;
+            } else if (*range.high == *other.high) range.include_high &= other.include_high;
+        }
+    }
+    std::erase_if(ranges, [](const auto& range) {
+        return range.low && range.high && (IndexKeyLess(*range.high, *range.low) ||
+            (*range.high == *range.low && (!range.include_low || !range.include_high)));
+    });
+}
+
 std::optional<BlockIndexPlan> PlanConjunct(const Program& program, std::uint32_t node, const ChunkLayout& layout,
     std::span<const TableIndexDefinition> definitions, std::span<const ColumnValue> parameters) {
     const auto& step = program.steps[node];
     auto op = step.op;
     if (op == Op::kAnd) {
-        for (std::uint32_t slot = 0U; slot < step.count; ++slot)
-            if (auto plan = PlanConjunct(program, Operand(program, step, slot), layout, definitions, parameters))
-                return plan;
-        return std::nullopt;
+        std::optional<BlockIndexPlan> selected;
+        for (std::uint32_t slot = 0U; slot < step.count; ++slot) {
+            auto plan = PlanConjunct(program, Operand(program, step, slot), layout, definitions, parameters);
+            if (!plan) continue;
+            if (!selected) selected = std::move(plan);
+            else if (plan->index_id == selected->index_id) {
+                if (plan->ranges.empty()) selected->ranges.clear();
+                else if (plan->ranges.size() == 1U) IntersectRanges(selected->ranges, plan->ranges.front());
+            }
+            if (selected->prefix == 0U || selected->ranges.empty()) break;
+        }
+        return selected;
     }
 
     const bool comparison = op == Op::kEqual || op == Op::kLess || op == Op::kLessEqual ||
@@ -133,7 +179,6 @@ std::optional<BlockIndexPlan> PlanConjunct(const Program& program, std::uint32_t
     const auto& input = program.steps[column_slot];
     if (input.op != Op::kColumn) return std::nullopt;
     const auto& column = layout.schema().columns[input.slot];
-    if (layout.FixedColumnAt(input.slot) == nullptr) return std::nullopt;
     const auto index = std::find_if(definitions.begin(), definitions.end(),
         [&](const auto& definition) { return definition.column_id == column.id; });
     if (index == definitions.end()) return std::nullopt;
@@ -144,13 +189,19 @@ std::optional<BlockIndexPlan> PlanConjunct(const Program& program, std::uint32_t
     for (std::uint32_t slot = bound_slot; slot < (comparison ? bound_slot + 1U : step.count); ++slot)
         if (!Constant(program, Operand(program, step, slot))) return std::nullopt;
 
-    BlockIndexPlan plan{.index_id = index->id, .column = input.slot};
+    const auto prefix = index->prefix;
+    const auto* fixed = layout.FixedColumnAt(input.slot);
+    BlockIndexPlan plan{.index_id = index->id, .column = input.slot, .prefix = prefix,
+        .key_bytes = fixed ? (fixed->width + 7U) / 8U : IndexPrefixKeyBytes(prefix)};
+    const auto range_for = [&](std::uint32_t slot, Op comparison_op) {
+        return RangeForBound(program, Operand(program, step, slot), column, parameters, comparison_op, prefix);
+    };
     if (comparison) {
-        if (auto range = RangeForBound(program, Operand(program, step, bound_slot), column, parameters, op))
+        if (auto range = range_for(bound_slot, op))
             plan.ranges.push_back(std::move(*range));
     } else if (op == Op::kBetween) {
-        auto low = RangeForBound(program, Operand(program, step, 1U), column, parameters, Op::kGreaterEqual);
-        auto high = RangeForBound(program, Operand(program, step, 2U), column, parameters, Op::kLessEqual);
+        auto low = range_for(1U, Op::kGreaterEqual);
+        auto high = range_for(2U, Op::kLessEqual);
         if (low && high && !IndexKeyLess(*high->high, *low->low)) {
             low->high = std::move(high->high);
             low->include_high = high->include_high;
@@ -158,7 +209,7 @@ std::optional<BlockIndexPlan> PlanConjunct(const Program& program, std::uint32_t
         }
     } else if (op == Op::kIn) {
         for (std::uint32_t slot = 1U; slot < step.count; ++slot) {
-            auto range = RangeForBound(program, Operand(program, step, slot), column, parameters, Op::kEqual);
+            auto range = range_for(slot, Op::kEqual);
             if (range) plan.ranges.push_back(std::move(*range));
         }
         std::sort(plan.ranges.begin(), plan.ranges.end(), [](const auto& a, const auto& b) { return IndexKeyLess(*a.low, *b.low); });
@@ -248,12 +299,18 @@ bool BlockFilter::Matches(const ChunkCoord& coord, std::size_t block, std::span<
     return expr::EvaluateCondition(plan_, inputs);
 }
 
-bool BlockFilter::MatchesIndexKey(std::size_t column, const IndexKey& key) const {
-    const auto& value = block_[column];
+bool BlockFilter::MatchesIndexKey(const BlockIndexPlan& plan, const IndexKey& key) const {
+    const auto& value = block_[plan.column];
     if (std::holds_alternative<std::monostate>(value)) return false;
-    const auto& definition = geometry_.layout().schema().columns[column];
-    const auto bytes = EncodeColumnValue(definition, value);
     IndexKey current;
+    if (plan.prefix != 0U) {
+        const auto* text = std::get_if<std::string>(&value);
+        const auto bytes = text ? KeyBytes(*text) : std::span<const std::uint8_t>(std::get<BytesValue>(value).bytes);
+        AppendVarIndexKey(bytes, plan.prefix, &current);
+        return current == key;
+    }
+    const auto& definition = geometry_.layout().schema().columns[plan.column];
+    const auto bytes = EncodeColumnValue(definition, value);
     return AppendFixedIndexKey(definition, bytes.data(), &current) && current == key;
 }
 

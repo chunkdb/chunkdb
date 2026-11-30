@@ -426,7 +426,7 @@ void VerifySecondaryIndexes(const std::filesystem::path& root, const chunkdb::Ge
                 Report(counters, false, "secondary_index_missing", path, "writer open will rebuild the index");
                 continue;
             }
-            const auto column = chunkdb::RequireFixedIndexColumn(manifest.schema, definition.column_id);
+            const auto column = chunkdb::RequireIndexColumn(manifest.schema, definition);
             chunkdb::SecondaryIndex index(directory, geometry.layout(), column,
                 chunkdb::TableIndexIdentity(manifest, definition), true);
             index.OpenForVerification(source);

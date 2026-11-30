@@ -981,7 +981,10 @@ void TestSecondaryIndexDDL() {
     ExpectReply(f.Run("ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
     assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
     assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
-    ExpectError(f.Run("CREATE INDEX by_name ON world (name)"), "require a fixed-width block column");
+    ExpectError(f.Run("CREATE INDEX by_name ON world (name)"), "require PREFIX");
+    ExpectError(f.Run("CREATE INDEX by_name ON world (name PREFIX 0)"), "prefix length");
+    ExpectError(f.Run("CREATE INDEX by_name ON world (name PREFIX 257)"), "prefix length");
+    ExpectError(f.Run("CREATE INDEX by_id ON world (id PREFIX 1)"), "PREFIX applies only to text and bytes");
     ExpectError(f.Run("CREATE INDEX bad ON world (missing)"), "unknown block column");
     ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");
     const auto describe = f.Run("DESCRIBE world");

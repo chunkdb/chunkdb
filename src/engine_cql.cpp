@@ -435,7 +435,7 @@ BlockIndexPage ReadBlockIndexPage(TableSecondaryIndexes* owner, const BlockIndex
     std::size_t examined = 0U;
     try {
         for (const auto& range : plan.ranges) {
-            if (!index->layers->VisitFixedRange(range, after, seek_limit - examined,
+            if (!index->layers->VisitRange(range, after, seek_limit - examined,
                     [&](const IndexEntry& position, bool effective) {
                         ++examined;
                         if (in_page && !in_page(position)) return true;
@@ -473,16 +473,19 @@ void ValidateBlockIndexPage(const BlockIndexPage& page) {
 struct BlockLookupCursor {
     std::uint32_t index_id = 0U;
     std::uint32_t column_id = 0U;
+    std::uint32_t prefix = 0U;
     IndexEntry position{};
 };
 
 constexpr std::size_t kLookupCursorFixedBytes = StoreId{}.size() + 8U + 4U + 4U + 3U * 8U + 4U;
+// The high half of the slot field binds the ordering of prefix cursors.
+constexpr unsigned kLookupCursorPrefixShift = 16U;
 
 std::string EncodeLookupCursor(const ChunkStore& store, const BlockLookupCursor& cursor) {
     const auto& [x, y, z] = cursor.position.coord;
     std::vector<std::uint8_t> bytes(store.store_id().begin(), store.store_id().end());
     WriteLe64(bytes, store.geometry().layout().schema().version);
-    WriteLe32(bytes, cursor.index_id);
+    WriteLe32(bytes, cursor.index_id | (cursor.prefix << kLookupCursorPrefixShift));
     WriteLe32(bytes, cursor.column_id);
     WriteLe64(bytes, static_cast<std::uint64_t>(x));
     WriteLe64(bytes, static_cast<std::uint64_t>(y));
@@ -494,18 +497,21 @@ std::string EncodeLookupCursor(const ChunkStore& store, const BlockLookupCursor&
 
 BlockLookupCursor DecodeLookupCursor(const ChunkStore& store, std::string_view text) {
     const auto invalid = [] { return std::invalid_argument("invalid GET BLOCKS lookup cursor"); };
-    if (text.size() > (kLookupCursorFixedBytes + kMaxIndexKeyBytes + 2U) / 3U * 4U) throw invalid();
+    if (text.size() > (kLookupCursorFixedBytes + kMaxEncodedIndexKeyBytes + 2U) / 3U * 4U) throw invalid();
     const auto bytes = crypto::Base64Decode(text);
     if (!bytes || bytes->size() < kLookupCursorFixedBytes ||
         !std::equal(store.store_id().begin(), store.store_id().end(), bytes->begin()) ||
         ReadLe64(*bytes, 16U) != store.geometry().layout().schema().version)
         throw invalid();
-    BlockLookupCursor cursor{.index_id = ReadLe32(*bytes, 24U), .column_id = ReadLe32(*bytes, 28U)};
+    const auto slot = ReadLe32(*bytes, 24U);
+    BlockLookupCursor cursor{.index_id = slot & ((1U << kLookupCursorPrefixShift) - 1U),
+        .column_id = ReadLe32(*bytes, 28U), .prefix = slot >> kLookupCursorPrefixShift};
     cursor.position.coord = {std::bit_cast<std::int64_t>(ReadLe64(*bytes, 32U)),
         std::bit_cast<std::int64_t>(ReadLe64(*bytes, 40U)), std::bit_cast<std::int64_t>(ReadLe64(*bytes, 48U))};
     cursor.position.block = ReadLe32(*bytes, 56U);
     cursor.position.key.assign(bytes->begin() + kLookupCursorFixedBytes, bytes->end());
-    if ((cursor.index_id == 0U && (cursor.column_id != 0U || !cursor.position.key.empty())) ||
+    if (cursor.index_id > kMaxTableIndexes || cursor.prefix > kMaxIndexKeyBytes ||
+        (cursor.index_id == 0U && (cursor.column_id != 0U || cursor.prefix != 0U || !cursor.position.key.empty())) ||
         cursor.position.block >= store.geometry().layout().block_count() ||
         (store.geometry().dims() == 2U && cursor.position.coord.z != 0))
         throw invalid();
@@ -752,10 +758,11 @@ std::size_t BlockLookupFilterBytes(const expr::Expression& where,
     return bytes;
 }
 
-std::size_t BlockLookupIndexCaptureBytes(bool rectangular) {
+std::size_t BlockLookupIndexCaptureBytes(bool rectangular, std::size_t key_bytes) {
     const auto examined = rectangular ? kBlockLookupSeekPositions : kBlockLookupCandidates;
-    return SecondaryIndex::FixedVisitCaptureBytes(examined) +
-        kBlockLookupCandidates * (2U * sizeof(BlockIndexCandidate) + kMaxIndexKeyBytes + 128U);
+    const auto width = std::max<std::size_t>(key_bytes, kMaxIndexKeyBytes);
+    return SecondaryIndex::VisitCaptureBytes(examined, width) +
+        kBlockLookupCandidates * (2U * sizeof(BlockIndexCandidate) + width + 128U);
 }
 
 class BlockLookupCapture {
@@ -1045,7 +1052,8 @@ void SetCommitTimeDefault(Column& column) {
             key("column");
             Protocol::AppendBulk(reply, column->name);
             key("prefix");
-            Protocol::AppendNull(reply);
+            if (index.prefix == 0U) Protocol::AppendNull(reply);
+            else Protocol::AppendInteger(reply, static_cast<std::uint64_t>(index.prefix));
             key("state");
             Protocol::AppendBulk(reply, "ready");
         }
@@ -3237,7 +3245,7 @@ std::string CommandEngine::ExecuteStatement(
                                 : std::span<const TableIndexDefinition>{};
                             const auto plan = filter->IndexPlan(definitions);
                             if (plan && session.transaction == nullptr && bounded && store.secondary_indexes_) {
-                                if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(true));
+                                if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(true, plan->key_bytes));
                                 const auto& box = *selection.blocks;
                                 const auto in_page = [&](const IndexEntry& position) {
                                     if (position.coord < window.first || window.last < position.coord ||
@@ -3632,7 +3640,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, create.table, Right::kAdmin);
                     catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
-                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
+                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix);
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropIndex& drop) {
@@ -4649,13 +4657,15 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
     BlockIndexPage index_page;
     const bool scan_cursor = after && after->index_id == 0U;
     if (after && !scan_cursor) {
-        if (!plan || after->index_id != plan->index_id || after->column_id != layout.schema().columns[plan->column].id)
+        if (!plan || after->index_id != plan->index_id || after->prefix != plan->prefix ||
+            after->column_id != layout.schema().columns[plan->column].id)
             return BlockLookupPlanError("index_unavailable", *get.where);
-        if (after->position.key.size() != (layout.FixedColumnAt(plan->column)->width + 7U) / 8U)
+        if (after->position.key.size() != plan->key_bytes ||
+            (plan->prefix != 0U && !IsPrefixIndexKey(after->position.key, plan->prefix)))
             throw std::invalid_argument("invalid GET BLOCKS lookup cursor key");
     }
     if (!scan_cursor && plan && txn == nullptr && store.secondary_indexes_) {
-        if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(false));
+        if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(false, plan->key_bytes));
         index_page = ReadBlockIndexPage(store.secondary_indexes_.get(), *plan, after ? &after->position : nullptr);
     }
     if (!index_page.available() && (!get.allow_scan || (after && !scan_cursor)))
@@ -4673,7 +4683,8 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
         store.ThrowIfDurabilityPoisoned();
         last.index_id = plan->index_id;
         last.column_id = layout.schema().columns[plan->column].id;
-        key_bytes = (layout.FixedColumnAt(plan->column)->width + 7U) / 8U;
+        last.prefix = plan->prefix;
+        key_bytes = plan->key_bytes;
     }
     // The cursor's encoded size depends only on the plan.
     const auto cursor_bytes = (kLookupCursorFixedBytes + key_bytes + 2U) / 3U * 4U;
@@ -4700,7 +4711,7 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
         if (!point || !filter.Matches(position.coord, block, state.payload, state.vars)) return true;
         // A committed unlisted run can shadow an older layer. An old key
         // cannot return a row twice or move its cursor position.
-        if (index_page.available() && !filter.MatchesIndexKey(plan->column, position.key)) return true;
+        if (index_page.available() && !filter.MatchesIndexKey(*plan, position.key)) return true;
         if (terminal_only) {
             first_row_too_large = true;
             return false;

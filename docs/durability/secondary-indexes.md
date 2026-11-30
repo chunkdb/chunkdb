@@ -1,12 +1,13 @@
 # Secondary indexes
 
 CREATE INDEX syncs a private directory's ownership record before publishing the directory under its slot name. It syncs the built index and then publishes the definition with a synced table manifest replacement. DROP INDEX syncs removal of the definition, then renames the owned slot away and syncs its parent before removing its contents and owner.
-A crash before definition publication can leave private build files. Writer startup completes private directory creation for a defined index and cleans up unpublished builds and retired slots. A resumed retirement syncs the parent before erasing any files.
+A crash before definition publication can leave private build files. Writer startup completes private directory creation for a defined index and cleans up unpublished builds and retired slots. CREATE INDEX can be submitted again after an unpublished build. A resumed retirement syncs the parent before erasing any files.
 If publication is interrupted after manifest replacement and before the directory sync, the server attempts that sync before reopening. A failed live directory sync fences the table and returns OUTCOME_UNKNOWN without settling the catalog mark. RECOVER TABLE first syncs the table directory before reopening it. The catalog clock settles when the last unresolved decision recovers, even without a watcher.
 If the synced definition is committed and the table cannot reopen, the server fences the table and returns INTERNAL with `reason=index_ddl_committed`. The committed definition is available for catalog publication.
 Both statements require a single writer.
 
 Chunk mutations stage index entries before their durability decision and publish them while the producing chunk locks are still held. Transaction COMMIT and APPLY publish all their changed chunks' index entries in that same commit.
+Fixed-width and prefix indexes share this publication order. A prefix index derives its keys from the committed text and bytes in chunk state, including VARS recovered from WAL. Its prefix length is part of the durable definition and binds the derived manifest and runs to that definition.
 Large mutations may sync an unlisted index run before deciding the chunk write. The run becomes visible to the index only after the chunk decision. Writer recovery discards unlisted runs and obtains the committed state from the chunks and their WAL.
 Index runs are derived state. A checkpoint publishes index runs and flushes resident deltas before replacing its chunk's replay base. FLUSH WAL syncs chunk WAL.
 Inline eviction keeps the replayable WAL of an indexed victim. Maintenance can reload the chunk and compact it using the normal checkpoint order.

@@ -711,7 +711,7 @@ class TableCatalog {
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
     void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
-        const std::function<void(bool)>& refresh = {});
+        const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
     void DropIndex(std::string_view table, std::string_view name, bool if_exists,
         const std::function<void(bool)>& refresh = {});
     // Changes the table's columns (docs/design/COLUMNS_DESIGN.md): writes the next

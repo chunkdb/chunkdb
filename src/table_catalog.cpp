@@ -2797,7 +2797,7 @@ void TableCatalog::SetOptions(std::string_view name, const TableOptionsUpdate& u
 }
 
 void TableCatalog::CreateIndex(std::string_view table_name, std::string name, std::string_view column, bool if_not_exists,
-    const std::function<void(bool)>& refresh) {
+    const std::function<void(bool)>& refresh, std::uint32_t prefix) {
     RequireWritable("CREATE INDEX");
     if (config_.allow_multiple_processes) throw std::invalid_argument("secondary indexes require a single writer");
     if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
@@ -2822,7 +2822,8 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         [column](const Column& candidate) { return candidate.name == column; });
     if (col == info.schema.columns.end()) throw std::invalid_argument("unknown block column '" + std::string(column) + "'");
     RequireDiskRoom(table.get());
-    (void)RequireFixedIndexColumn(info.schema, col->id);
+    TableIndexDefinition definition{.name = std::move(name), .column_id = col->id, .prefix = prefix};
+    (void)RequireIndexColumn(info.schema, definition);
     if (info.schema.pending && info.schema.pending->column_id == col->id && info.schema.pending->type != col->type)
         throw std::invalid_argument("cannot index a column with a pending type change");
 
@@ -2833,8 +2834,9 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         if (TableIndexSlotAvailable(table->dir_, table->store_id_, id)) break;
     }
     if (id > kMaxTableIndexes) throw std::invalid_argument("no unoccupied index directory is available");
+    definition.id = id;
     RewriteManifest(*table, info.options, [&](StoreManifest* manifest) {
-        manifest->indexes.push_back(TableIndexDefinition{.name = std::move(name), .id = id, .column_id = col->id});
+        manifest->indexes.push_back(std::move(definition));
         manifest->features.incompat |= kFeatureSecondaryIndexes;
     }, nullptr, std::nullopt, &uncertain);
 }

@@ -211,7 +211,8 @@ void RemoveUnlistedIndexes(const std::filesystem::path& root, const StoreManifes
 
 IndexIdentity TableIndexIdentity(const StoreManifest& manifest, const TableIndexDefinition& definition) {
     return {.epoch = manifest.store_id, .dims = manifest.geometry.dims,
-        .index_id = definition.id, .column_id = definition.column_id, .schema_version = manifest.schema.version};
+        .index_id = definition.id, .column_id = definition.column_id, .prefix = definition.prefix,
+        .schema_version = manifest.schema.version};
 }
 
 std::filesystem::path TableIndexDirectory(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id) {
@@ -309,7 +310,7 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
         .retain_empty_revisions = true,
     };
     for (const auto& definition : manifest.indexes) {
-        const auto column = RequireFixedIndexColumn(manifest.schema, definition.column_id);
+        const auto column = RequireIndexColumn(manifest.schema, definition);
         const auto slot = NumericIndexSlot(data_dir_, definition.id);
         const auto path = PrepareIndexLocation(slot, manifest.store_id, definition.id);
         PrepareTableIndexDirectory(path, slot, manifest.store_id, definition.id);
@@ -323,7 +324,8 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
         if (!report.rebuilt.empty())
             LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "rebuilt secondary index",
                 {{"table_dir", data_dir_.string()}, {"index", definition.name}, {"reason", report.rebuilt}});
-        indexes->indexes.push_back({.column = column, .id = definition.id, .layers = std::move(index)});
+        indexes->indexes.push_back({.column = column, .id = definition.id, .prefix = definition.prefix,
+            .layers = std::move(index)});
     }
     secondary_indexes_ = std::move(indexes);
 } catch (const std::runtime_error& error) {
@@ -332,13 +334,14 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
 }
 
 void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
-    const auto column = RequireFixedIndexColumn(geometry_.layout().schema(), definition.column_id);
+    const auto column = RequireIndexColumn(geometry_.layout().schema(), definition);
     const auto slot = NumericIndexSlot(data_dir_, definition.id);
     const auto path = ReadIndexLocation(slot, store_id_, definition.id);
     PrepareTableIndexDirectory(path, slot, store_id_, definition.id);
     SecondaryIndex index(path, geometry_.layout(), column,
         {.epoch = store_id_, .dims = geometry_.dims(), .index_id = definition.id,
-         .column_id = definition.column_id, .schema_version = geometry_.layout().schema().version}, false, kTableIndexStageBytes, CheckStatementCancellation);
+         .column_id = definition.column_id, .prefix = definition.prefix, .schema_version = geometry_.layout().schema().version},
+        false, kTableIndexStageBytes, CheckStatementCancellation);
     const auto total = coordinate_index_->populated_count();
     std::uint64_t done = 0U;
     const auto progress = [&] { ReportStatementProgress({.chunks_done = done, .chunks_total = total}); };
@@ -366,7 +369,7 @@ void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
             auto chunk = GetOrLoadRegularChunk(coord);
             auto lock = LockStatementChunkShared(chunk->mutex);
             return ChunkState{.version = chunk->version, .payload = chunk->payload,
-                .presence_bitmap = chunk->presence_bitmap};
+                .presence_bitmap = chunk->presence_bitmap, .vars = definition.prefix != 0U ? chunk->vars : ChunkVars{}};
         },
         .retain_empty_revisions = true,
     };
