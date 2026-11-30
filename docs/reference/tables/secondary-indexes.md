@@ -24,6 +24,6 @@ One build runs per server and one CREATE INDEX request can wait for it. Further 
 DESCRIBE adds an `indexes` array when the table has indexes.
 Each entry has `name`, `column`, `prefix` (an integer for a prefix index and null for a fixed-width index), and `state` (`building` or `ready`). A building entry includes its chunk counters.
 Publication and removal of a ready index change the committed array in [WATCH CATALOG](../feed/watch-catalog.md#watch-catalog), which emits a table `alter`.
-[GET BLOCKS by value](../blocks/block-value-lookups.md) and [larger rectangular GET BLOCKS filters](../chunks/chunk-statements.md#arguments) can use these indexes.
+[GET BLOCKS by value](../blocks/block-value-lookups.md) and [larger rectangular GET BLOCKS filters](../chunks/chunk-statements.md#arguments) can use these indexes in and out of transactions. Read-only servers can use index definitions loaded when the table opened and refresh their persisted coverage after writer checkpoints.
 
 [Table reference index](../TABLES.md)

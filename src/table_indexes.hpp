@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <exception>
@@ -44,6 +45,8 @@ class IndexLookupBusyError : public std::runtime_error {
     const char* reason_;
 };
 
+[[nodiscard]] bool IndexFileResourceExhausted(const std::error_code& code);
+
 class TableSecondaryIndexes {
   public:
     explicit TableSecondaryIndexes(std::atomic<bool>& recovery) : recovery_required(recovery) {}
@@ -70,11 +73,29 @@ class TableSecondaryIndexes {
     // publication. Resident key encoding and WAL I/O happen outside it.
     std::mutex mutex;
     std::atomic<bool>& recovery_required;
+    // A reader can reopen its cached files after detecting damage. Writer
+    // recovery uses the store-wide fence above.
+    std::atomic<bool> read_only_failed{false};
 #ifdef CHUNKDB_FAILPOINTS
     std::atomic<const std::function<void()>*> before_admission_for_tests{nullptr};
 #endif
     void NoteFailedLayersLocked() noexcept;
     void FlushLocked(bool include_capture = true);
+};
+
+struct ReadOnlyIndexLookup {
+    std::shared_ptr<TableSecondaryIndexes> owner{};
+    std::pair<std::uint64_t, std::uint64_t> generation{};
+    std::optional<std::uint64_t> changes_cursor{};
+};
+
+struct ReadOnlySecondaryIndexes {
+    struct Slot {
+        ReadOnlyIndexLookup admitted{};
+        IndexManifest manifest{};
+    };
+    StatementMutex mutex;
+    std::array<Slot, kMaxTableIndexes> slots{};
 };
 
 struct TableIndexBuild {

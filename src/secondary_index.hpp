@@ -113,7 +113,9 @@ struct IndexManifest {
     IndexState state = IndexState::kBuilding;
     std::uint64_t generation = 0U;
     std::vector<IndexRunRef> runs{};
+    friend bool operator==(const IndexManifest&, const IndexManifest&) = default;
 };
+[[nodiscard]] IndexManifest ReadIndexManifest(const std::filesystem::path& directory);
 [[nodiscard]] std::vector<std::uint8_t> SerializeIndexManifest(const IndexManifest& manifest);
 // Throws std::runtime_error for any damage.
 [[nodiscard]] IndexManifest ParseIndexManifest(std::span<const std::uint8_t> bytes);
@@ -248,6 +250,8 @@ class SecondaryIndex {
     // persisted entries at matching recovered revisions, after this checks
     // every authoritative replay base has durable coverage.
     void OpenForVerification(const IndexChunkSource& source);
+    // Load only the manifest-listed runs, without repair or a resident delta.
+    void OpenPersisted(IndexManifest manifest);
 
     // The delta covers `coord` at `revision` with `entries`, ordered.
     void Replace(const ChunkCoord& coord, std::uint64_t revision, std::vector<IndexEntry> entries);
@@ -293,6 +297,7 @@ class SecondaryIndex {
 
     OpenReport OpenLayers(const IndexChunkSource& source, bool rebuild);
     void LoadOrThrow(bool load_runs);
+    void LoadRuns(IndexManifest manifest, void (*check_cancelled)() = nullptr);
     void RebuildFromSource(const IndexChunkSource& source);
     void RebuildInMemory(const IndexChunkSource& source);
     void RequireWriter() const;

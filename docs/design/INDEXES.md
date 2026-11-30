@@ -22,13 +22,13 @@ The whole condition is checked against authoritative chunk state for every survi
 Text and bytes use the truncated, bytewise key to find candidates. A strict comparison keeps the boundary key when the operand is at least as long as the prefix. The planner can intersect same-index bounds in a top-level AND, and the full-value condition decides which rows match at either boundary.
 
 A rectangular selector covering at most 16 chunks uses a coordinate scan. Connections opt into explicit scan admission for larger rectangular filters with HELLO option `block_value_lookup=true`. Selectorless filters always require ALLOW SCAN if they cannot use an index. Rectangular LIMIT continues to count requested cells.
-Current indexes cover only the writer's latest committed state. Transactions with ALLOW SCAN read their snapshot and staged writes. Read-only processes with ALLOW SCAN use their existing chunk read path. A missing or unusable index is reported as `INVALID_ARGUMENT reason=no_index` or `reason=index_unavailable`, respectively, when a scan would require permission.
+Transactions can use current index entries to narrow a snapshot page. Read-only processes can use validated manifest-listed runs for a stable on-disk cut. A missing or unusable index is reported as `INVALID_ARGUMENT reason=no_index` or `reason=index_unavailable`, respectively, when a scan would require permission.
 When a selected index cannot serve a page, ALLOW SCAN permits a fallback before the first indexed page. An indexed continuation requires the same slot, column and prefix length.
 
 ## Keys and order
 
 An entry is `(key, chunk coordinates, block index)`; entries sort by key bytes, then coordinates ascending by x, y, z, then block index.
-Table-wide index pages follow that order. Scans follow chunk coordinate and local block order. The opaque, quoted AFTER cursor records the plan and last position examined, so a page can advance even when it returns no rows.
+Current-state table-wide index pages follow that order. Scans and transaction pages follow chunk coordinate and local block order. The opaque, quoted AFTER cursor records the plan and last position examined, so a page can advance even when it returns no rows. A transaction's indexed cursor carries the index identity and coordinate position without a key.
 
 Unsigned integers are big-endian at their width; signed integers flip the sign bit, then big-endian.
 Floats map -0 to +0, then flip the sign bit of a positive value or every bit of a negative one, so key order is numeric order; NaN has no entry.
@@ -103,7 +103,17 @@ Fixed-width column runs and prefix runs have a constant entry width and a fixed 
 
 A value page examines up to 4096 index positions with up to 64 chunk reads, or up to 4096 block slots across 64 chunks on a scan. If the first row fits without a cursor, bounded lookahead can establish that the page is terminal. A rectangular plan bounds equality and IN seeks by the first and last coordinates of the requested page, including AFTER. It filters chunk and block coordinates within those bounds against the rectangle, examines at most 16,384 positions and admits at most 4096 positions and 64 candidate chunks. A plan that exceeds those bounds needs ALLOW SCAN or returns `INVALID_ARGUMENT reason=index_candidate_limit`. Reply admission covers the candidate buffers and chunk and expression working memory. Index resource exhaustion returns BUSY. Missing or invalid run data discards the page and requests recovery.
 
-A future snapshot-aware plan can use entries retained by removal revision. A future read-only index plan must establish a stable cut and refresh from `chunkdb.snapshot.changes` before reading the layers.
+### Transaction pages
+
+The planner waits for writes included in the snapshot and uses the same coordinate page as the transaction scan. That page includes coordinates populated now or changed since the snapshot. Table-wide lookups merge a bounded page of coordinates from both kinds of staged writes with that page. Rectangles visit the requested cells and apply the same staged overlays as the scan.
+Under the layer lock, the planner collects candidate block positions and their covering chunk revisions. After releasing the lock, it reads at the transaction's revision and evaluates the full predicate on the candidates. It can narrow a chunk only when coverage matches the producing revision of the snapshot state and the transaction has no staged changes to that chunk. It evaluates the authoritative view directly for a different or unknown producing revision or an unlisted run. The staged view includes the transaction's inserts, edits and deletes. Later writers can remove an old key from the index without hiding it from the snapshot. Matching producing revisions bind the candidate sets to the visible chunk state even if writers publish other changes during the page.
+Table-wide pages keep the scan's order, slot and chunk limits, and read dependencies. If a bounded candidate seek is incomplete, the page evaluates the same bounded block walk with the full predicate. A rectangular lookup that exceeds its seek or candidate limit requires ALLOW SCAN. Read-write transactions keep the same whole-chunk dependencies as the scan. READ ONLY transactions keep no read set.
+
+### Read-only refresh
+
+A read-only process opens and pins the owned slot's manifest-listed runs after checking their identity, extents and checksums. It admits an index only if the effective covered revisions exactly match all written coordinates in the recovered coordinate index, including retained empty revisions. It also rechecks every candidate against the chunk. A stale or leading run can therefore never introduce a row or hide a match.
+Initial admission or a new index manifest checks all coordinate identities. When the manifest is unchanged and the live writer's `chunkdb.snapshot.changes` history still covers the previous admitted cut, it checks only the changed coordinates. Missing history or a writer restart requires a full check. The reader must observe the same stable writer session and generation through admission and candidate recheck. An overlapping publication returns BUSY with `reason=index_changed`.
+The reader checks for a new persisted manifest on each indexed request, so a checkpoint can make a previously stale index usable without reopening the reader. Behind or invalid coverage requires ALLOW SCAN from the first page, and an indexed continuation requires the usable index again. The reader uses the index definitions from its open table and checks the selected definition against the on-disk table manifest. It never builds, repairs or removes index files.
 
 ## Commit groups
 

@@ -1473,7 +1473,7 @@ void IndexedLookupDamageAndRecovery() {
         auto config = TableFixture::Config(directory.path(), 1024U);
         config.access_mode = AccessMode::kReadOnly;
         TableFixture readonly(config);
-        assert(readonly.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+        assert(readonly.Run(lookup) == expected);
         assert(readonly.Run(lookup + " ALLOW SCAN") == expected);
     }
     {
@@ -1495,6 +1495,97 @@ void IndexedLookupDamageAndRecovery() {
         assert(fixture.Run("DELETE BLOCK 1 0 FROM t").starts_with(":"));
         assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
     }
+}
+
+void ReadOnlySecondaryIndexRefreshAndRefusal() {
+    test::ScopedTempDir directory("chunkdb-read-only-secondary-index");
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    TableFixture writer(config);
+    assert(writer.Run("CREATE TABLE t (n u16) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal', "
+        "checkpoint_updates = 1000") == "+OK\r\n");
+    assert(writer.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(writer.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
+    assert(writer.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    const auto lease = writer.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    const auto slot = TableIndexDirectory(directory.path() / "tables" / "t", store.store_id(), 1U);
+    const auto manifest_path = SecondaryIndex::ManifestPath(slot);
+    const auto first_manifest = LoadFile(manifest_path);
+
+    config.access_mode = AccessMode::kReadOnly;
+    TableFixture reader(config);
+    const std::string lookup = "GET BLOCKS FROM t WHERE n = 7";
+    const std::string scan = "GET BLOCKS FROM t WHERE NOT (NOT (n = 7)) ALLOW SCAN";
+    const std::string rectangle = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
+    const auto first = reader.Run(lookup + " LIMIT 1");
+    const auto cursor_at = first.find("$5\r\nafter\r\n$");
+    assert(cursor_at != std::string::npos);
+    const auto cursor_start = first.find("\r\n", cursor_at + 12U) + 2U;
+    const auto cursor = first.substr(cursor_start, first.size() - cursor_start - 2U);
+    const auto initial = reader.Run(lookup);
+    assert(initial.starts_with("%3\r\n$4\r\nrows\r\n*2\r\n") && initial == reader.Run(scan));
+    assert(reader.Run(rectangle) == writer.Run(rectangle));
+    assert(reader.Run("GET BLOCKS FROM t WHERE n IS NULL").find("reason=no_index") != std::string::npos);
+    assert(reader.Run("SET BLOCK 0 0 IN t n = 8").starts_with("-ERR"));
+
+    assert(writer.Run("DELETE BLOCK 0 0 FROM t").starts_with(":"));
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(writer.Run("SET BLOCK 8 0 IN t n = 7").starts_with(":"));
+    assert(LoadFile(manifest_path) == first_manifest);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(reader.Run(rectangle).find("reason=index_unavailable") != std::string::npos);
+    const auto current = reader.Run(scan);
+    assert(current != initial && current == reader.Run(lookup + " ALLOW SCAN"));
+    assert(reader.Run(rectangle + " ALLOW SCAN") == writer.Run(rectangle));
+    assert(reader.Run(lookup + " ALLOW SCAN AFTER '" + cursor + "'").find("reason=index_unavailable") != std::string::npos);
+
+    store.CheckpointForTests(0, 0);
+    const auto new_manifest = LoadFile(manifest_path);
+    assert(new_manifest != first_manifest);
+    assert(reader.Run(lookup) == current && reader.Run(rectangle) == writer.Run(rectangle));
+
+    // Race another writer publication against candidate recheck on the open reader.
+    struct Interleave final : CommandEngineTestHook {
+        explicit Interleave(TableFixture& writer) : writer(writer) {}
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kBeforeIndexedBlockRecheck)
+                assert(writer.Run("SET BLOCK 12 0 IN t n = 7").starts_with(":"));
+        }
+        TableFixture& writer;
+    } interleave(writer);
+    reader.engine.SetHookForTests(&interleave);
+    assert(reader.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
+    reader.engine.SetHookForTests(nullptr);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    store.CheckpointForTests(3, 0);
+    const auto latest = reader.Run(lookup);
+    assert(latest.starts_with("%3\r\n$4\r\nrows\r\n*3\r\n") && latest == reader.Run(scan));
+
+    std::map<std::filesystem::path, std::vector<std::uint8_t>> original;
+    for (const auto& file : Files(slot)) original.emplace(file, LoadFile(slot / file));
+    const auto ready = ParseIndexManifest(original.at("manifest"));
+    auto building = ready;
+    building.state = IndexState::kBuilding;
+    AtomicWrite(manifest_path, SerializeIndexManifest(building), true, true);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(reader.Run(lookup + " ALLOW SCAN") == latest);
+    assert(LoadFile(manifest_path) == SerializeIndexManifest(building));
+    assert(std::filesystem::remove(manifest_path));
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(!std::filesystem::exists(manifest_path));
+    assert(!ready.runs.empty());
+    const auto run = SecondaryIndex::RunPath(slot, ready.runs.front().generation);
+    auto damaged = original.at(run.filename());
+    damaged.front() ^= 1U;
+    AtomicWrite(run, damaged, true, true);
+    AtomicWrite(manifest_path, original.at("manifest"), true, true);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(reader.Run(lookup + " ALLOW SCAN") == latest && LoadFile(run) == damaged);
+    AtomicWrite(run, original.at(run.filename()), true, true);
+    assert(reader.Run(lookup) == latest);
+    assert(Files(slot).size() == original.size());
+    for (const auto& [file, bytes] : original) assert(LoadFile(slot / file) == bytes);
 }
 
 void IndexedLookupTransientOpenFailure() {
@@ -2224,13 +2315,15 @@ void OnlineIndexBuildKeepsTransactionSnapshot() {
     assert(fixture.engine.Execute(writer, "HELLO 3\r\n").starts_with("%"));
     assert(fixture.engine.Execute(writer, "SET BLOCK 0 0 IN t n = 9\r\n").starts_with(":"));
     assert(fixture.engine.Execute(writer, "SET BLOCK 8 0 IN t n = 7\r\n").starts_with(":"));
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    assert(fixture.Run(lookup).starts_with("-ERR INVALID_ARGUMENT reason=no_index "));
     assert(fixture.engine.Execute(writer, "CREATE INDEX idx ON t (n)\r\n") == "+OK\r\n");
 
-    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
-    assert(fixture.Run(lookup).find("reason=index_unavailable") != std::string::npos);
-    assert(fixture.Run(lookup + " ALLOW SCAN").starts_with(
-        "%3\r\n$4\r\nrows\r\n*2\r\n*3\r\n:0\r\n:0\r\n:7\r\n*3\r\n:4\r\n:0\r\n:7\r\n"));
-    assert(fixture.engine.Execute(writer, lookup + "\r\n").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:8\r\n:0\r\n:7\r\n"));
+    const std::string terminal = "$4\r\nmore\r\n#f\r\n$5\r\nafter\r\n_\r\n";
+    const auto snapshot = "%3\r\n$4\r\nrows\r\n*2\r\n*3\r\n:0\r\n:0\r\n:7\r\n*3\r\n:4\r\n:0\r\n:7\r\n" + terminal;
+    assert(fixture.Run(lookup) == snapshot);
+    assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE NOT (NOT (n = 7)) ALLOW SCAN") == snapshot);
+    assert(fixture.engine.Execute(writer, lookup + "\r\n") == "%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:8\r\n:0\r\n:7\r\n" + terminal);
     assert(fixture.Run("ROLLBACK") == "+OK\r\n");
 }
 
@@ -2885,6 +2978,9 @@ int main(int argc, char** argv) {
         run("IndexedLookupTransientOpenFailure", IndexedLookupTransientOpenFailure);
         run("IndexedLookupConcurrentPublication", IndexedLookupConcurrentPublication);
         run("IndexedLookupChunkReadBound", IndexedLookupChunkReadBound);
+    }
+    if (all || group == "read_only") {
+        run("ReadOnlySecondaryIndexRefreshAndRefusal", ReadOnlySecondaryIndexRefreshAndRefusal);
     }
     if (all || group == "writes") {
         run("UpgradePreservesForeignIndexDirectories", UpgradePreservesForeignIndexDirectories);

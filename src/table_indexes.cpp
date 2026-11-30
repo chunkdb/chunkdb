@@ -13,6 +13,7 @@
 #include "chunkdb/logging.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "snapshot_generation.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -49,21 +50,23 @@ std::vector<std::uint8_t> IndexOwner(const StoreId& epoch, std::uint32_t id) {
     return bytes;
 }
 
-bool HasIndexOwner(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) {
-    try {
-        if (!DirectoryPresent(path.parent_path()) || !DirectoryPresent(path)) return false;
-        const auto owner = path / kIndexOwnerFile;
-        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(owner))) return false;
-        SharedFileInput input(owner);
-        const auto expected = IndexOwner(epoch, id);
-        std::array<std::uint8_t, 28> bytes{};
-        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        return input && std::equal(bytes.begin(), bytes.end(), expected.begin(), expected.end()) &&
-            input.peek() == std::char_traits<char>::eof() && !input.bad();
-    } catch (const std::runtime_error&) {
-        // A path that cannot prove its ownership is left alone.
-        return false;
-    }
+bool CheckIndexOwner(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) {
+    if (!DirectoryPresent(path.parent_path()) || !DirectoryPresent(path)) return false;
+    const auto owner = path / kIndexOwnerFile;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(owner))) return false;
+    SharedFileInput input(owner);
+    const auto expected = IndexOwner(epoch, id);
+    std::array<std::uint8_t, 28> bytes{};
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return input && std::equal(bytes.begin(), bytes.end(), expected.begin(), expected.end()) &&
+        input.peek() == std::char_traits<char>::eof() && !input.bad();
+}
+
+bool HasIndexOwner(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) try {
+    return CheckIndexOwner(path, epoch, id);
+} catch (const std::runtime_error&) {
+    // A path that cannot prove its ownership is left alone.
+    return false;
 }
 
 std::filesystem::path NumericIndexSlot(const std::filesystem::path& root, std::uint32_t id) {
@@ -301,9 +304,11 @@ void InvalidateTableIndexes(const std::filesystem::path& root, const StoreManife
 void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
     if (!manifest.indexes.empty())
         index_definitions_ = std::make_shared<const std::vector<TableIndexDefinition>>(manifest.indexes);
-    // Read-only and shared-access opens use coordinate reads. The layers
-    // below belong to the exclusive writer.
-    if (access_mode_ == AccessMode::kReadOnly || allow_multiple_processes_) return;
+    if (access_mode_ == AccessMode::kReadOnly) {
+        if (!manifest.indexes.empty()) read_only_secondary_indexes_ = std::make_unique<ReadOnlySecondaryIndexes>();
+        return;
+    }
+    if (allow_multiple_processes_) return;
     if (!manifest.indexes.empty()) SyncDirectoryPath(data_dir_);
     RemoveUnlistedIndexes(data_dir_, manifest);
     if (manifest.indexes.empty()) return;
@@ -351,6 +356,133 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
 } catch (const std::runtime_error& error) {
     if (manifest.indexes.empty()) throw;
     throw IndexRecoveryError(error.what());
+}
+
+bool IndexFileResourceExhausted(const std::error_code& code) {
+#ifdef _WIN32
+    if (code.category() == std::system_category() &&
+        (code.value() == ERROR_TOO_MANY_OPEN_FILES || code.value() == ERROR_NOT_ENOUGH_MEMORY ||
+            code.value() == ERROR_OUTOFMEMORY || code.value() == ERROR_NO_SYSTEM_RESOURCES))
+        return true;
+#endif
+    return code == std::errc::too_many_files_open || code == std::errc::too_many_files_open_in_system ||
+        code == std::errc::not_enough_memory || code == std::errc::no_buffer_space ||
+        code == std::errc::resource_unavailable_try_again;
+}
+
+void ChunkStore::ValidateReadOnlyIndex(const ReadOnlyIndexLookup& lookup) const {
+    const auto generation = StableSnapshotGeneration(snapshot_generation_path_, snapshot_generation_record_seen_);
+    if (!generation || *generation != lookup.generation)
+        throw IndexLookupBusyError("the table changed during the read-only index lookup; retry the page", "index_changed");
+    if (lookup.owner && lookup.owner->read_only_failed.load(std::memory_order_acquire))
+        throw IndexLookupBusyError("the read-only index changed during the lookup; retry the page", "index_changed");
+}
+
+ReadOnlyIndexLookup ChunkStore::OpenReadOnlyIndex(std::uint32_t id) {
+    if (!read_only_secondary_indexes_) return {};
+    const std::lock_guard refresh(read_only_secondary_indexes_->mutex);
+    CheckStatementCancellation();
+    const auto generation = StableSnapshotGeneration(snapshot_generation_path_, snapshot_generation_record_seen_);
+    if (!generation)
+        throw IndexLookupBusyError("the table is publishing changes; retry the page", "index_changed");
+    ReadOnlyIndexLookup lookup{.generation = *generation};
+    const auto table = ReadStoreManifest(data_dir_);
+    if (!table || table->store_id != store_id_ || table->schema.version != geometry_.layout().schema().version)
+        return {};
+    const auto definition = std::ranges::find(table->indexes, id, &TableIndexDefinition::id);
+    if (definition == table->indexes.end() ||
+        std::find(index_definitions_->begin(), index_definitions_->end(), *definition) == index_definitions_->end())
+        return {};
+
+    auto& slot = read_only_secondary_indexes_->slots.at(id - 1U);
+    const auto unavailable = [&] {
+        slot = {};
+        return ReadOnlyIndexLookup{};
+    };
+    IndexManifest manifest;
+    bool same = false;
+    try {
+        const auto path = TableIndexDirectory(data_dir_, store_id_, id);
+        if (!CheckIndexOwner(path, store_id_, id)) return unavailable();
+        manifest = ReadIndexManifest(path);
+        same = slot.admitted.owner && !slot.admitted.owner->read_only_failed.load(std::memory_order_acquire) &&
+            slot.manifest == manifest &&
+            slot.admitted.owner->indexes.front().layers->directory() == path;
+        if (same) {
+            for (const auto& run : manifest.runs)
+                if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(
+                        SecondaryIndex::RunPath(path, run.generation)))) return unavailable();
+            lookup.owner = slot.admitted.owner;
+        } else {
+            const auto column = RequireIndexColumn(table->schema, *definition);
+            auto layers = std::make_unique<SecondaryIndex>(path, geometry_.layout(), column,
+                TableIndexIdentity(*table, *definition), true);
+            layers->OpenPersisted(manifest);
+            lookup.owner = std::make_shared<TableSecondaryIndexes>(secondary_index_recovery_required_);
+            lookup.owner->indexes.push_back({.column = column, .id = id, .prefix = definition->prefix,
+                .layers = std::move(layers)});
+        }
+    } catch (const StatementStoppedError&) {
+        throw;
+    } catch (const std::system_error& error) {
+        if (IndexFileResourceExhausted(error.code()))
+            throw IndexLookupBusyError("index file resources are temporarily exhausted", "index_resource");
+        ValidateReadOnlyIndex(lookup);
+        return unavailable();
+    } catch (const std::runtime_error&) {
+        ValidateReadOnlyIndex(lookup);
+        return unavailable();
+    }
+    if (same && slot.admitted.generation == *generation) {
+        ValidateReadOnlyIndex(lookup);
+        return slot.admitted;
+    }
+
+    std::shared_ptr<ChunkCoordinateIndex> coordinates;
+    try {
+        coordinates = CoordinateIndexForScan();
+    } catch (const std::runtime_error&) {
+        CheckStatementCancellation();
+        ValidateReadOnlyIndex(lookup);
+        throw;
+    }
+    const auto changes = ReadSnapshotCoordinateChanges(data_dir_, *generation,
+        same && slot.admitted.generation.first == generation->first ? slot.admitted.changes_cursor : std::nullopt);
+    const auto& layers = *lookup.owner->indexes.front().layers;
+    const auto covered = [&](const ChunkCoord& coord, std::uint64_t revision) {
+        std::uint64_t producing = 0U;
+        return revision == 0U || (layers.Covered(coord, &producing) && producing == revision);
+    };
+    bool complete = true;
+    if (same && changes.complete) {
+        for (const auto& coord : changes.coordinates) {
+            CheckStatementCancellation();
+            if (!(complete = covered(coord, coordinates->CurrentRevision(coord)))) break;
+        }
+    } else {
+        bool have_cursor = false;
+        ChunkCoord cursor{};
+        for (;;) {
+            CheckStatementCancellation();
+            const auto page = coordinates->CurrentIdentities(have_cursor, cursor);
+            if (page.empty()) break;
+            complete = std::all_of(page.begin(), page.end(), [&](const auto& chunk) {
+                return covered(chunk.coord, chunk.revision);
+            });
+            if (!complete) break;
+            cursor = page.back().coord;
+            have_cursor = true;
+        }
+    }
+    ValidateReadOnlyIndex(lookup);
+    if (!complete) {
+        if (!same) return unavailable();
+        return {};
+    }
+    lookup.changes_cursor = changes.cursor;
+    slot.manifest = std::move(manifest);
+    slot.admitted = lookup;
+    return lookup;
 }
 
 TableSecondaryIndexes::Index PrepareTableIndexBuild(

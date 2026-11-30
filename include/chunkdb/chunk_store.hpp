@@ -296,6 +296,8 @@ struct TableIndexDefinition {
 inline constexpr std::size_t kMaxTableIndexes = 16U;
 inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;
 class TableSecondaryIndexes;
+struct ReadOnlySecondaryIndexes;
+struct ReadOnlyIndexLookup;
 struct TableIndexBuild;
 class StatementMutex;
 struct StoreManifest;
@@ -2076,6 +2078,8 @@ class ChunkStore {
     void PrepareCoordinateIndex();
     void InitializeCoordinateIndex();
     void InitializeSecondaryIndexes(const StoreManifest& manifest);
+    [[nodiscard]] ReadOnlyIndexLookup OpenReadOnlyIndex(std::uint32_t id);
+    void ValidateReadOnlyIndex(const ReadOnlyIndexLookup& lookup) const;
     using IndexCheckpoint = void (*)(ChunkStore&);
     static void SkipSecondaryIndexFlush(ChunkStore&) noexcept {}
     static void FlushSecondaryIndexes(ChunkStore& store);
@@ -2091,6 +2095,7 @@ class ChunkStore {
     // or remove the layer owner with ordinary admission paused.
     std::atomic<bool> secondary_index_recovery_required_{false};
     std::unique_ptr<TableSecondaryIndexes> secondary_indexes_{};
+    std::unique_ptr<ReadOnlySecondaryIndexes> read_only_secondary_indexes_{};
     std::shared_ptr<const std::vector<TableIndexDefinition>> index_definitions_{};
 
     [[nodiscard]] std::shared_ptr<ChunkCoordinateIndex> CoordinateIndexForScan(bool only_if_idle = false);

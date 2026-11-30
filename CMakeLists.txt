@@ -585,7 +585,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_secondary_index_test PRIVATE chunkdb_core chunkdb_tools)
     target_include_directories(chunkdb_secondary_index_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     # Give the seeded layer models, large spill, and online cases separate smoke budgets.
-    foreach(group IN ITEMS component layers_2d layers_3d lookup writes spill online)
+    foreach(group IN ITEMS component layers_2d layers_3d lookup read_only writes spill online)
         add_test(NAME secondary_index_${group} COMMAND chunkdb_secondary_index_test --group ${group})
         set_tests_properties(secondary_index_${group} PROPERTIES TIMEOUT 60 LABELS "smoke")
     endforeach()

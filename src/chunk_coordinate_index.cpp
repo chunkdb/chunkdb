@@ -797,6 +797,13 @@ std::vector<RecoveredCoordinateIdentity> ChunkCoordinateIndex::CurrentIdentities
     return page;
 }
 
+std::uint64_t ChunkCoordinateIndex::CurrentRevision(const ChunkCoord& coord) const {
+    Check();
+    std::lock_guard lock(mutex_);
+    const auto at = coordinates_.find(coord);
+    return at == coordinates_.end() ? 0U : at->second.revision.load(std::memory_order_acquire);
+}
+
 std::optional<ChunkCoord> ChunkCoordinateIndex::LastIdentity() const {
     Check();
     std::lock_guard lock(mutex_);

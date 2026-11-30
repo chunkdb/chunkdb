@@ -145,7 +145,7 @@ IndexEntry ReadEntry(Reader& reader, std::uint8_t dims) {
 }
 
 // Digest the same open file that supplies the header and entries.
-crypto::Sha256Digest FileDigest(std::istream& input, std::uint64_t* bytes) {
+crypto::Sha256Digest FileDigest(std::istream& input, std::uint64_t* bytes, void (*check_cancelled)()) {
     input.clear();
     input.seekg(0, std::ios::beg);
     if (!input) throw std::runtime_error("index run cannot be read for its digest");
@@ -153,6 +153,7 @@ crypto::Sha256Digest FileDigest(std::istream& input, std::uint64_t* bytes) {
     std::array<char, 64U * 1024U> buffer{};
     *bytes = 0U;
     while (input.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || input.gcount() > 0) {
+        if (check_cancelled) check_cancelled();
         const auto count = static_cast<std::size_t>(input.gcount());
         digest.Update(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), count));
         *bytes += count;
@@ -214,11 +215,12 @@ class RunReader {
         block_index_end_ = size - kRunFooterBytes;
     }
 
-    void ForEachChunk(const std::function<void(const IndexRunChunk&)>& visit) {
+    void ForEachChunk(const std::function<void(const IndexRunChunk&)>& visit, void (*check_cancelled)() = nullptr) {
         std::optional<ChunkCoord> previous;
         std::uint32_t checksum = 0U;
         std::uint64_t at = chunks_at_;
         while (at < blocks_at_ - 4U) {
+            if (check_cancelled) check_cancelled();
             const auto count = std::min(blocks_at_ - 4U - at, kBlockBytes / row_bytes() * row_bytes());
             const auto table = ReadRange(input_, at, count, "index run chunk table");
             checksum = Crc32Extend(checksum, table.data(), table.size());
@@ -257,10 +259,10 @@ class RunReader {
         }
         return false;
     }
-    [[nodiscard]] bool MatchesDigest(const IndexRunRef& ref) {
-        if (prefix_ != 0U) return MatchesPrefixDigest(ref);
+    [[nodiscard]] bool MatchesDigest(const IndexRunRef& ref, void (*check_cancelled)() = nullptr) {
+        if (prefix_ != 0U) return MatchesPrefixDigest(ref, check_cancelled);
         std::uint64_t bytes = 0U;
-        return FileDigest(input_, &bytes) == ref.sha256 && bytes == ref.bytes;
+        return FileDigest(input_, &bytes, check_cancelled) == ref.sha256 && bytes == ref.bytes;
     }
 
     // Full blocks of fixed-width keys have one stride. Seek on the first
@@ -316,7 +318,7 @@ class RunReader {
     }
 
     // Each block of the block index names an entry block and its first entry.
-    void CheckBlockIndex() {
+    void CheckBlockIndex(void (*check_cancelled)() = nullptr) {
         std::uint64_t at = block_index_at_;
         std::uint32_t checksum = 0U;
         const auto take = [&](std::uint64_t size) {
@@ -332,6 +334,7 @@ class RunReader {
         if (index_header.U32() != block_count_) throw std::runtime_error("index run block index has another number of blocks");
         std::uint64_t block_at = blocks_at_;
         for (std::uint32_t i = 0U; i < block_count_; ++i) {
+            if (check_cancelled) check_cancelled();
             const auto head = take(14U);
             Reader index(head, "index run block index");
             if (index.U64() != block_at || index.U32() != 0U)
@@ -359,10 +362,11 @@ class RunReader {
   private:
     [[nodiscard]] std::uint64_t row_bytes() const noexcept { return dims_ * 8U + 12U; }
 
-    [[nodiscard]] bool MatchesPrefixDigest(const IndexRunRef& ref) {
+    [[nodiscard]] bool MatchesPrefixDigest(const IndexRunRef& ref, void (*check_cancelled)()) {
         crypto::Sha256 digest;
         const auto hash_range = [&](std::uint64_t at, std::uint64_t end) {
             for (; at < end;) {
+                if (check_cancelled) check_cancelled();
                 const auto bytes = std::min<std::uint64_t>(kBlockBytes, end - at);
                 digest.Update(ReadRange(input_, at, bytes, "index run digest"));
                 at += bytes;
@@ -374,6 +378,7 @@ class RunReader {
         std::uint64_t remaining = entry_count_;
         std::uint64_t at = blocks_at_;
         for (std::uint32_t i = 0U; i < block_count_; ++i) {
+            if (check_cancelled) check_cancelled();
             const auto [count, body] = BlockSize(at);
             if (count != std::min(per_block, remaining) || body != count * entry_bytes)
                 throw std::runtime_error("prefix index data block has another size");
@@ -827,19 +832,25 @@ void SecondaryIndex::Clear() noexcept {
     run_inputs_.clear();
 }
 
-void SecondaryIndex::LoadOrThrow(bool load_runs) {
-    Clear();
-    const auto path = ManifestPath(directory_);
+IndexManifest ReadIndexManifest(const std::filesystem::path& directory) {
     std::optional<std::vector<std::uint8_t>> image;
     try {
-        image = ReadOptionalRegularFile(path, kMaxManifestBytes, "index manifest");
+        image = ReadOptionalRegularFile(SecondaryIndex::ManifestPath(directory), kMaxManifestBytes, "index manifest");
     } catch (const FileSizeLimitError&) {
         throw FileSizeLimitError("index manifest is larger than any manifest");
     }
     if (!image) throw std::runtime_error("the index has no manifest");
-    auto manifest = ParseIndexManifest(*image);
+    return ParseIndexManifest(*image);
+}
+
+void SecondaryIndex::LoadOrThrow(bool load_runs) {
+    Clear();
+    auto manifest = ReadIndexManifest(directory_);
     issued_ = std::max(issued_, manifest.generation);
-    if (!load_runs) return;
+    if (load_runs) LoadRuns(std::move(manifest));
+}
+
+void SecondaryIndex::LoadRuns(IndexManifest manifest, void (*check_cancelled)()) {
     const auto& identity = manifest.identity;
     if (identity.epoch != identity_.epoch || identity.dims != identity_.dims || identity.index_id != identity_.index_id ||
         identity.column_id != identity_.column_id || identity.prefix != identity_.prefix)
@@ -850,15 +861,15 @@ void SecondaryIndex::LoadOrThrow(bool load_runs) {
         auto pinned = read_only_ ? std::make_unique<SharedFileInput>(path) : nullptr;
         RunReader reader(path, identity_, run.generation, run.bytes, pinned.get());
         // Reject impossible block extents before hashing a potentially huge file.
-        reader.CheckBlockIndex();
+        reader.CheckBlockIndex(check_cancelled);
         // A flipped byte anywhere in a run is found here, not by a later read.
-        if (!reader.MatchesDigest(run))
+        if (!reader.MatchesDigest(run, check_cancelled))
             throw std::runtime_error("index run does not match the digest its manifest lists");
         if (read_only_) run_inputs_.push_back(std::move(pinned));
         // Runs are newest first, so the first layer to cover a chunk wins.
         reader.ForEachChunk([&](const IndexRunChunk& chunk) {
             covers_.try_emplace(chunk.coord, Cover{run.generation, chunk.revision});
-        });
+        }, check_cancelled);
         run_entries_.push_back(reader.entry_count());
     }
     manifest.identity.schema_version = identity_.schema_version;
@@ -1137,6 +1148,15 @@ void SecondaryIndex::OpenForVerification(const IndexChunkSource& source) {
                 ") revision " + std::to_string(revision));
     });
     verification_open_ = true;
+}
+
+void SecondaryIndex::OpenPersisted(IndexManifest manifest) {
+    FenceOnFailure fence{.failed = failed_};
+    Clear();
+    if (manifest.state != IndexState::kReady) throw std::runtime_error("the index was still building");
+    LoadRuns(std::move(manifest), CheckStatementCancellation);
+    failed_ = false;
+    fence.complete = true;
 }
 
 SecondaryIndex::DeltaChunk SecondaryIndex::MakeDeltaChunk(

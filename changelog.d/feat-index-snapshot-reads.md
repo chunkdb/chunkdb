@@ -1,0 +1,1 @@
+- Use secondary indexes for transactional GET BLOCKS WHERE and refresh persisted indexes on read-only servers after writer checkpoints (#147)
