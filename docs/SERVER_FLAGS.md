@@ -11,11 +11,11 @@ Numeric flags take decimal digits within their documented bounds and the range o
 | `--host` | `127.0.0.1` | Bind address. |
 | `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. |
 | `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`. Sets address, port and TLS at this point in argument order. The port defaults to 4242 within the URI and 0 picks a free port. Credentials are refused and the path is ignored. Enclose IPv6 literals in brackets, as in `chunk://[::1]:4242/`. |
-| `--workers` | CPU thread count, or 4 | Concurrent statement execution. I/O pollers handle handshakes, incomplete requests, and stalled output. A worker can keep the connection it just answered until more input arrives, the idle deadline expires, or the server wakes it to yield or close. |
+| `--workers` | CPU thread count, or 4 | Concurrent execution of ordinary statements. I/O pollers handle handshakes, incomplete requests, and stalled output. A worker can keep the connection it just answered until more input arrives, the idle deadline expires, or the server wakes it to yield or close. |
 | `--client-io-timeout-ms` | `5000` | 1–86400000 ms each for the PROXY header, the TLS handshake, HELLO and AUTH with all their parameter frames (after those two), each later request line (from its first byte), frame header (from the end of the line or the previous frame) and frame body, kept or drained (from the end of its header), not counting a wait for the server's input credit, which receives `BUSY reason=input_budget` and closes after this interval; reply writes close after this interval without output progress, and a slot watch sending any frame above its feed share is closed when no byte of its output is written for this long, where on TLS each completed record of up to 16 KiB counts. |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
 | `--statement-timeout-ms` | `0` | 0–86400000 ms from complete request admission through queue wait and cancellable execution; zero disables it and HELLO may override it. |
-| `--max-pending-clients` | `1024` | Complete statements queued for a worker. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
+| `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
 | `--max-handshakes-per-ip` | `64` | Concurrent connections from an IPv4 address or IPv6 /64 that have yet to authenticate. Excess connections receive BUSY and close. `0` disables the limit. |
 | `--max-line-bytes` | `65536` | Request and frame header line limit including the terminator. Before authentication those lines and the `client_name` payload take at most 8192 bytes, or this limit when smaller. Other parameter payloads have their own bounds. |
 | `--max-unparsed-parameter-bytes` | `1048576` | Payload bytes drained after a statement cannot parse or its parameter types cannot resolve; excess closes with PROTOCOL. |
@@ -39,6 +39,7 @@ Raise --max-handshakes-per-ip when many clients share a network address and conn
 
 On Linux and macOS, startup can lower the WAL stream and worker queue limits based on `RLIMIT_NOFILE`.
 The worker queue limit counts statements. Open sockets count against the operating system's descriptor limit.
+[CREATE INDEX](reference/tables/secondary-indexes.md#secondary-indexes) uses a dedicated worker and a separate queue with one waiting slot.
 When the listener runs out of descriptors, it logs a warning and waits 250 ms before trying to accept again.
 The next failure after a successful accept is logged again.
 On Windows, the listening address and port are bound for exclusive use.

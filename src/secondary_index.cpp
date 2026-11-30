@@ -821,6 +821,8 @@ void SecondaryIndex::Clear() noexcept {
     pending_run_.reset();
     verification_open_ = false;
     covers_.clear();
+    base_covers_.clear();
+    building_online_ = false;
     run_entries_.clear();
     run_inputs_.clear();
 }
@@ -1044,6 +1046,52 @@ void SecondaryIndex::Rebuild(const IndexChunkSource& source) {
     (void)OpenLayers(source, true);
 }
 
+std::uint64_t SecondaryIndex::BeginOnlineBuild() {
+    const auto base = NextGeneration();
+    SetState(IndexState::kBuilding);
+    building_online_ = true;
+    return base;
+}
+
+SecondaryIndex::BuildBase SecondaryIndex::ExportBuildBase(
+    const std::filesystem::path& destination, std::uint64_t generation) {
+    if (manifest_.runs.empty()) return {};
+    if (manifest_.runs.size() != 1U || !delta_.empty() || pending_run_)
+        throw std::logic_error("online index base was not compacted");
+    const auto& source = manifest_.runs.front();
+    RunReader reader(RunPath(directory_, source.generation), identity_, source.generation, source.bytes);
+    const auto run = WriteRunFile(RunPath(destination, generation), generation, true, covers_.size(),
+        [&](const auto& emit) { reader.ForEachChunk(emit); },
+        [&](const auto& emit) {
+            RunReader entries(RunPath(directory_, source.generation), identity_, source.generation, source.bytes);
+            for (IndexEntry entry; entries.Next(&entry);) emit(entry);
+        });
+    for (auto& [coord, cover] : covers_) {
+        (void)coord;
+        CheckCancelled();
+        cover.generation = generation;
+    }
+    return {.run = run, .entries = reader.entry_count(), .covers = std::move(covers_)};
+}
+
+void SecondaryIndex::PublishBuildBase(BuildBase& base) {
+    if (!building_online_) throw std::logic_error("index has no online build");
+    auto next = manifest_;
+    // A pending run precedes the base and can be flushed later. Leave its
+    // generation unlisted until that flush, and keep generation monotonic.
+    next.generation = NextGeneration();
+    next.state = IndexState::kReady;
+    if (base.run.generation != 0U) {
+        next.runs.push_back(base.run);
+        run_entries_.reserve(kMaxIndexRuns);
+    }
+    PublishManifest(std::move(next));
+    if (base.run.generation != 0U) run_entries_.push_back(base.entries);
+    base_covers_.swap(base.covers);
+    building_online_ = false;
+    failed_ = false;
+}
+
 void SecondaryIndex::RebuildFromSource(const IndexChunkSource& source) {
     std::uint64_t generation = manifest_.generation;
     {
@@ -1145,6 +1193,14 @@ void SecondaryIndex::Forget(const ChunkCoord& coord) {
     PrepareChunk(coord, 0U, {}).Publish();
 }
 
+const SecondaryIndex::Cover* SecondaryIndex::FindCover(const ChunkCoord& coord) const {
+    const auto live = covers_.find(coord);
+    if (live != covers_.end()) return &live->second;
+    if (base_covers_.empty()) return nullptr;
+    const auto base = base_covers_.find(coord);
+    return base == base_covers_.end() ? nullptr : &base->second;
+}
+
 bool SecondaryIndex::Covered(const ChunkCoord& coord, std::uint64_t* revision) const {
     RequireUsable();
     if (pending_run_) {
@@ -1152,9 +1208,9 @@ bool SecondaryIndex::Covered(const ChunkCoord& coord, std::uint64_t* revision) c
         RunReader reader(RunPath(directory_, run.generation), identity_, run.generation, run.bytes);
         if (reader.Covers(coord, revision)) return true;
     }
-    const auto at = covers_.find(coord);
-    if (at == covers_.end()) return false;
-    *revision = at->second.revision;
+    const auto* cover = FindCover(coord);
+    if (!cover) return false;
+    *revision = cover->revision;
     return true;
 }
 
@@ -1340,9 +1396,10 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
 
 SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect) {
     RequireWriter();
+    if (building_online_) throw std::logic_error("online capture stages only resident replacements");
     if (!delta_.empty() || pending_run_)
         throw std::logic_error("flush the previous index replacements before staging a run");
-    if (manifest_.runs.size() == kMaxIndexRuns) Merge();
+    if (manifest_.runs.size() == RunLimit()) Merge();
     const auto generation = NextGeneration();
     PreparedRun prepared;
     prepared.index_ = this;
@@ -1372,7 +1429,10 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chun
             bool has_second = right.Next(&second);
             std::size_t emitted = 0U;
             while (has_first || has_second) {
-                if (emitted++ % kBlockEntries == 0U) CheckStatementCancellation();
+                if (emitted++ % kBlockEntries == 0U) {
+                    CheckStatementCancellation();
+                    CheckCancelled();
+                }
                 if (has_first && (!has_second || IndexEntryLess(first, second))) {
                     emit(first);
                     has_first = left.Next(&first);
@@ -1408,6 +1468,7 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chun
             batch.push_back(std::move(entry));
             if (batch.size() == kSpillBatchEntries) {
                 CheckStatementCancellation();
+                CheckCancelled();
                 spill_batch();
             }
         });
@@ -1422,7 +1483,10 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chun
         RunReader stream(*sorted.file, identity_, generation, sorted.bytes);
         std::size_t emitted = 0U;
         for (IndexEntry entry; stream.Next(&entry);) {
-            if (emitted++ % kBlockEntries == 0U) CheckStatementCancellation();
+            if (emitted++ % kBlockEntries == 0U) {
+                CheckStatementCancellation();
+                CheckCancelled();
+            }
             emit(entry);
         }
     });
@@ -1474,7 +1538,7 @@ void SecondaryIndex::FlushPendingRun() {
         updates.emplace(chunk.coord, Cover{ref.generation, chunk.revision});
     });
     auto next = manifest_;
-    next.generation = ref.generation;
+    next.generation = std::max(next.generation, ref.generation);
     next.runs.insert(next.runs.begin(), ref);
     run_entries_.reserve(run_entries_.size() + 1U);
     PublishManifest(std::move(next));
@@ -1496,7 +1560,7 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
     }
     if (delta_.empty()) return;
     // One more run would exceed what a manifest lists: merge instead.
-    if (manifest_.runs.size() >= kMaxIndexRuns) {
+    if (manifest_.runs.size() >= RunLimit()) {
         Merge(oldest_snapshot);
         return;
     }
@@ -1531,11 +1595,12 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
     ResetDelta();
     failed_ = false;
     const bool large = run_entries_.size() > 1U && run_entries_.front() * 4U >= run_entries_.back();
-    if (large) Merge(oldest_snapshot);
+    if (large && !building_online_) Merge(oldest_snapshot);
 }
 
 void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     RequireWriter();
+    if (building_online_) throw std::logic_error("online capture cannot merge");
     if (pending_run_) FlushPendingRun();
     if (manifest_.runs.size() <= 1U && delta_.empty()) return;
     const auto previous = manifest_.runs;
@@ -1544,6 +1609,10 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     for (const auto& [coord, cover] : covers_) {
         CheckCancelled();
         if (cover.revision != 0U) counts.emplace(coord, 0U);
+    }
+    for (const auto& [coord, cover] : base_covers_) {
+        CheckCancelled();
+        if (cover.revision != 0U && !covers_.contains(coord)) counts.emplace(coord, 0U);
     }
     ForEach([&](const IndexEntry& entry) {
         if (Kept(entry, oldest_snapshot)) ++counts[entry.coord];
@@ -1554,7 +1623,7 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     std::uint64_t total = 0U;
     for (const auto& [coord, count] : counts) {
         CheckCancelled();
-        chunks.push_back({coord, covers_.at(coord).revision, count});
+        chunks.push_back({coord, FindCover(coord)->revision, count});
         total += count;
     }
     const auto ref = WriteRun(generation, chunks, [&](const std::function<void(const IndexEntry&)>& emit) {
@@ -1570,6 +1639,8 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     PublishManifest(std::move(next));
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE");
     ResetDelta();
+    covers_.merge(base_covers_);
+    base_covers_.clear();
     for (auto at = covers_.begin(); at != covers_.end();) {
         if (at->second.revision == 0U) at = covers_.erase(at);
         else (at++)->second.generation = generation;
@@ -1673,10 +1744,10 @@ bool SecondaryIndex::VisitRange(const IndexKeyRange& range, const IndexEntry* af
             if (delta_next == delta.size()) return false;
             stream.head = *delta[delta_next++];
         }
-        const auto cover = covers_.find(stream.head.coord);
+        const auto* cover = FindCover(stream.head.coord);
         stream.effective = stream.head.removed == 0U &&
             ((pending_run_ && stream.generation == pending_run_->generation) ||
-                (cover != covers_.end() && stream.generation == cover->second.generation));
+                (cover && stream.generation == cover->generation));
         return true;
     };
     const auto later = [&](std::size_t a, std::size_t b) { return IndexEntryLess(streams[b].head, streams[a].head); };
@@ -1754,8 +1825,8 @@ void SecondaryIndex::ForEach(const std::function<bool(const IndexEntry&)>& visit
                 std::uint64_t ignored = 0U;
                 if (streams.back().run->Covers(stream.head.coord, &ignored)) continue;
             }
-            const auto cover = covers_.find(stream.head.coord);
-            if (cover != covers_.end() && cover->second.generation == stream.generation) return true;
+            const auto* cover = FindCover(stream.head.coord);
+            if (cover && cover->generation == stream.generation) return true;
         }
     };
     const auto later = [&](std::size_t a, std::size_t b) { return IndexEntryLess(streams[b].head, streams[a].head); };

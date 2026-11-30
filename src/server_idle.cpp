@@ -42,8 +42,10 @@ bool DelayedLoginReply(const ServerConnection& connection) {
     return connection.phase == ServerConnection::Phase::kReply &&
         connection.session.reply_not_before != std::chrono::steady_clock::time_point{};
 }
-bool ControlRequest(std::string_view line) {
+bool ControlRequest(std::string_view line, bool& index_build) {
     const auto verb = cql::lexer::TakeRequestWord(line);
+    index_build = Protocol::CommandEquals(verb, "CREATE") &&
+        Protocol::CommandEquals(cql::lexer::TakeRequestWord(line), "INDEX");
     return Protocol::CommandEquals(verb, "HELLO") || Protocol::CommandEquals(verb, "AUTH") ||
         Protocol::CommandEquals(verb, "CANCEL") || Protocol::CommandEquals(verb, "KILL") ||
         (Protocol::CommandEquals(verb, "SHOW") &&
@@ -417,7 +419,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         if (connection.session.greeted) RestartPieceDeadline(connection, now());
         connection.payload = server_.engine_->PlanPayloadWithSyntaxCache(
             connection.session, connection.request_line, block_syntax_budget_);
-        connection.control_request = !connection.session.greeted || ControlRequest(connection.request_line);
+        connection.control_request = !connection.session.greeted ||
+            ControlRequest(connection.request_line, connection.index_build_request);
         if (!connection.control_request && !data_line_credit_->Owns(connection.line_credit)) {
             auto credit = data_line_credit_->TryAcquire(server_.config_.max_line_bytes + 4096U);
             if (!credit) {
@@ -429,8 +432,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
             connection.line_credit = std::move(credit);
         }
     }
-    // Reserved controls return to their I/O owner even inside a buffered pipeline.
-    if (worker && connection.control_request) return true;
+    // The I/O owner routes reserved controls and builds to their executors.
+    if (worker && (connection.control_request || connection.index_build_request)) return true;
     const auto& plan = connection.payload;
     const bool discard = plan.plan == CommandEngine::PayloadPlan::kDiscard;
     // Before login, kept frames are charged by the lengths their headers give,
@@ -1000,6 +1003,7 @@ void IdleIo::ResetRequest(ServerConnection& connection, bool keep) {
     connection.framing_started = false;
     connection.payload_rejection.clear();
     connection.payload = {};
+    connection.index_build_request = false;
 }
 
 void IdleIo::ReleaseKept(ServerConnection& connection) {
@@ -1185,7 +1189,12 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
     } else if (connection->phase == Phase::kReady) {
         // Out of this thread's wait before another thread can own or close the socket.
         poller_.Remove(connection->io_token);
-        if (server_.DispatchClient(connection)) connection.reset();
+        if (connection->index_build_request) {
+            if (server_.DispatchIndexBuild(connection)) connection.reset();
+            else if (const auto stop = connection->record->statement->Complete()) ReplyStopped(*connection, *stop);
+            else Reply(*connection, Protocol::Error("BUSY", "the index build executor is full",
+                {{"reason", "index_build_capacity"}}));
+        } else if (server_.DispatchClient(connection)) connection.reset();
     } else if (connection->phase == Phase::kInput &&
         (connection->session.Watching())) {
         poller_.Remove(connection->io_token);

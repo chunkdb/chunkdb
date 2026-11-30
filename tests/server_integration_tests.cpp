@@ -41,6 +41,7 @@
 #include "../src/server_socket.hpp"
 #include "../src/server_idle.hpp"
 #include "../src/statement_control.hpp"
+#include "../src/table_indexes.hpp"
 #include "../src/user_registry.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 
@@ -2170,6 +2171,48 @@ void TestBufferedRequestsRetainWorker() {
     assert(client.ReadLine() == "+PONG\r\n");
     assert(client.ReadLine() == "+PONG\r\n");
     assert(hook.turns.load() == 1U);
+}
+
+void TestOnlineIndexBuildLeavesSingleWorkerAvailable() {
+    auto config = BaseServerConfig();
+    config.worker_threads = 1U;
+    ServerHarness harness("online-index-one-worker", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient creator("127.0.0.1", harness.port);
+    creator.Hello();
+    RawClient other("127.0.0.1", harness.port);
+    other.Hello();
+    other.SendLine("ENABLE FEATURE 'secondary_indexes'");
+    assert(other.ReadLine() == "+OK\r\n");
+    other.SendLine("CREATE TABLE t (n u16) CHUNK 4 x 4");
+    assert(other.ReadLine() == "+OK\r\n");
+    other.SendLine("SET BLOCK 0 0 IN t n = 7");
+    (void)ReadVersion(other);
+
+    std::mutex mutex;
+    std::condition_variable_any cancelled;
+    std::promise<void> scanned;
+    auto reached = scanned.get_future();
+    const chunkdb::IndexBuildTestHook hook = [&](chunkdb::IndexBuildTestPoint point, std::stop_token stop) {
+        if (point != chunkdb::IndexBuildTestPoint::kAfterChunk) return;
+        scanned.set_value();
+        std::unique_lock lock(mutex);
+        (void)cancelled.wait(lock, stop, [] { return false; });
+    };
+    chunkdb::SetIndexBuildHookForTests(&hook);
+    creator.SendBytes("PING\r\nCREATE INDEX idx ON t (n)\r\nPING\r\n");
+    assert(creator.ReadLine() == "+PONG\r\n");
+    assert(reached.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    other.SendLine("GET BLOCK 0 0 FROM t COLUMNS n");
+    assert(other.ReadLine() == "*1\r\n" && other.ReadLine() == ":7\r\n");
+    other.SendLine("SET BLOCK 4 0 IN t n = 9");
+    (void)ReadVersion(other);
+    other.SendLine("DROP INDEX idx ON t");
+    assert(other.ReadLine() == "+OK\r\n");
+    assert(creator.ReadLine().starts_with("-ERR INVALID_ARGUMENT reason=index_build_cancelled "));
+    assert(creator.ReadLine() == "+PONG\r\n");
+    chunkdb::SetIndexBuildHookForTests(nullptr);
+    assert(harness.catalog->Require("t")->Info().indexes.empty());
 }
 
 class IdleDispatchFailureHook : public chunkdb::FeedDeliveryTestHook {
@@ -10321,6 +10364,7 @@ int main(int argc, char** argv) {
         run("TestExpiredQueueRetainsTransportOwner", TestExpiredQueueRetainsTransportOwner);
         run("TestStopDoesNotCloseQueuedReplyOwner", TestStopDoesNotCloseQueuedReplyOwner);
         run("TestBufferedRequestsRetainWorker", TestBufferedRequestsRetainWorker);
+        run("TestOnlineIndexBuildLeavesSingleWorkerAvailable", TestOnlineIndexBuildLeavesSingleWorkerAvailable);
         run("TestKilledBufferedStatementCannotPublish", TestKilledBufferedStatementCannotPublish);
         run("TestProgressiveChunkReplyOwnsSnapshot", [] { TestProgressiveReplyOwnsSnapshot<RawClient>(false, false); });
         run("TestProgressiveAreaReplyOwnsSnapshot", [] { TestProgressiveReplyOwnsSnapshot<RawClient>(false, true); });
