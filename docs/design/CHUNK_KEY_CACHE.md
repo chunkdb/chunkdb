@@ -1,9 +1,9 @@
 # Coordinate hashing and large-chunk admission
 
 Both coordinate hashers use the same nonlinear mixing function over all three signed axes, including a zero third axis.
-A process seed is obtained once from the existing operating-system random source and captured by default-constructed hashers.
+A process seed is obtained once from the existing operating-system random source. Three distinct axis salts are derived once from that seed and copied into each default-constructed hash functor.
 Seed initialization failure propagates before a map can use its hasher; there is no predictable fallback seed or random work during lookup.
-The mixing function accepts a seed explicitly so distribution and collision-family checks can use fixed inputs.
+Both hashers accept an explicit seed and derive its salts at construction for fixed-input distribution and collision-family checks.
 Equality and coordinate ordering remain exact, and hashes are never persisted.
 
 Stores sharing `StoreResources` also share a hard large-chunk container budget.
@@ -57,7 +57,7 @@ Each bit flip also finds the thread's existing feed producer in the thread-local
 The one-chunk lookup increase of 51.5 to 111.5 ns appears in the replica, which excludes the store's locks beyond the two map locks, load and eviction bookkeeping, and WAL work. The one-chunk read moves from 134.5 to 205.8 ns and the write from 1,831.5 to 1,899.5 ns. Their similar absolute increases are consistent with a shared lookup cost, and the write already spends more time on other work. The paired request-rate budgets measure the full workload, so their near-flat result can coexist with a regression on this one repeated key.
 
 1. **Bucket-chain depth is the leading candidate for the process-to-process spread.** A seed changes the bucket index and the target's predecessors at both levels. On the measured GCC/libstdc++ implementation, these fast, `noexcept` hashers use uncached node hashes. For a successful lookup, libstdc++ hashes the query to select a bucket, then hashes the successor key to check the bucket boundary after each rejected node. The combined hit therefore does two query hashes plus one hash, bucket reduction, node traversal and comparison per predecessor across the two maps. The earlier cached-node-hash experiment fits this mechanism, and its many-side slowdown shows why the tradeoff needs both sides measured. The registry has more entries than the inner map, which alone says nothing about the origin's depth in either. [Hashers](../../include/chunkdb/types.hpp#L59), [registry map](../../include/chunkdb/chunk_store.hpp#L1927), [regular map](../../include/chunkdb/chunk_store.hpp#L1651).
-2. **Mandatory mixing contributes a fixed cost even at the head of both buckets.** Each hash has three serial finalizer calls, including for a zero third axis, with two multiplications and three shift/XOR steps per call. The two query hashes alone total 12 source-level multiplications per hit. The instruction sequence in the source has no seed-dependent branch or memory access, so it does not explain a different number of operations between processes. [Mixer](../../include/chunkdb/types.hpp#L43).
+2. **Mandatory mixing contributes a fixed cost even at the head of both buckets.** On a4417503, each hash had three serial finalizer calls, including for a zero third axis, with two multiplications and three shift/XOR steps per call. The two query hashes alone total 12 source-level multiplications per hit. The mixer uses the same operations for every seed.
 3. **Comparison paths and placement can contribute at equal depth.** A predecessor whose `x` differs from the target fails immediately. With matching `x`, equality examines `y` and, when it matches too, `z`. Bucket and node addresses can also change cache-line reuse and conflicts. OS scheduling and process layout can move all stages together. [Coordinate equality](../../include/chunkdb/types.hpp#L13).
 
 Run the following in at least three fresh processes, with `EXT4_BENCH_DIR` set to the benchmark's ext4 parent. Use the same Release compiler, lock mode and failpoint setting across comparisons. Both historical output files report `failpoints=on`.
@@ -71,7 +71,7 @@ taskset -c 2 ./build/chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 
 - For the arithmetic itself, compare both `coord_hash` summaries with `coord_control`, and check their spread across seeds. The three loops perform the same volatile coordinate loads, volatile result store and read, and checksum accumulation. The control returns the loaded `x` value. These are throughput estimates. The isolated stage medians cannot reconstruct the combined latency.
 - For placement, compare the same map and hasher at different bucket indices with stable hash timing and matched ordered equality paths. Use the ordered `keys` to match the first differing axis at each position, or match the exact keys where possible. A repeatable residual localized to one map supports placement. Broad shifts suggest process noise, and a residual alone cannot establish cache misses.
 
-To replay a seeded replica, set `REPLICA_HASH_SEED` to its reported decimal `replica_hash_seed`. In a replay run the read and write windows still use the engine's reported `coordinate_hash_seed`. Compare replayed map timings and bucket rows with the original replica.
+To replay a seeded replica with the same mixer revision, set `REPLICA_HASH_SEED` to its reported decimal `replica_hash_seed`. In a replay run the read and write windows still use the engine's reported `coordinate_hash_seed`. Compare replayed map timings and bucket rows with the original replica.
 
 ```sh
 taskset -c 2 ./build/chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 15 --data-dir "$EXT4_BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
@@ -150,14 +150,114 @@ The many-minus-one rows are medians of paired run differences. The original one-
 - **The largest observed swing across seeds tracks the large-map chain.** With three large-map predecessors, process 2 takes 73.6 ns/op for that stage, up 21.7–26.5 ns/op from the two processes with one predecessor. The regular map has zero predecessors and takes 34.0 ns/op in all three. The combined seeded full lookup rises by 32.6–33.6 ns/op in process 2. The full and target-only fixtures differ by 12.1, 45.6 and 12.9 ns/op for the combined lookup. These differences include both traversal and layout changes. Every rejected node exits equality at `x`, and libstdc++ also hashes a successor and reduces its hash to check the bucket boundary.
 - **A roughly 21 ns/op gap persists in the target-only fixtures.** At zero predecessors in both maps, seeded minus legacy is 10.7–11.5 ns/op for large lookup, 8.4–9.2 ns/op for regular lookup and 20.9–21.2 ns/op for the combined lookup. This matched-depth gap is close to the 20.3–21.3 ns/op regression seen in the original command. The arithmetic loop is 3.8 ns/hash above its control for seeded and 0.1 ns/hash for legacy, identical across the three processes at the reported precision. These loops measure throughput. They cannot tell how much of the roughly 21 ns gap is on the lookup's dependent hash and bucket-selection path, and their medians cannot be added to recover combined latency.
 - **Depth and occupancy alone cannot explain the regression.** The legacy full fixture reaches 52.2 ns/op with two large and one regular predecessor. Its depth pair differs from every seeded full row, so only the head layouts provide a matched-depth seeded/legacy comparison. Seeded regular lookup is the same at zero predecessors with one or two occupants. The stable hash-loop and head medians rule out a large seed-dependent change in measured hash throughput as the main source of the observed spread. The repeated-key lookup gap is present in the replica, outside the store's read and write work.
-- **Placement remains unresolved.** Processes 1 and 3 match in depth and first differing axis, with different predecessor keys, bucket positions and occupancies. Their large lookup medians differ by 4.8 ns/op and their combined medians by 1.0 ns/op. Each seed was observed in one process, so a stable seed effect and ordinary process variation remain indistinguishable. Three breakdown processes also leave the frequency and cost of deep chains uncertain. The original command's three similar one-side medians are close to the seeded head results, but their bucket paths were unrecorded.
+- **The first sample confounds placement with process variation.** Processes 1 and 3 match in depth and first differing axis, with different predecessor keys, bucket positions and occupancies. Their large lookup medians differ by 4.8 ns/op and their combined medians by 1.0 ns/op. Each seed was observed in one process. The original command's three similar one-side medians are close to the seeded head results, and that command omits the bucket paths.
+
+#### Seed replays on main at a4417503
+
+Linux x86-64, AMD Ryzen 5 4600H, GCC 15.2.0 with libstdc++, Release, ext4, pinned to one CPU. Each fresh process used the command below. The fixture, warm-up, profile seed and run count match the first measurement. The replay argument changes the replica's seed. Engine reads and writes use a separate OS seed and do not enter the paired lookup comparison.
+
+```sh
+taskset -c 2 ./build/chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 15 --data-dir "$EXT4_BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
+```
+
+Four adjacent process pairs replayed process 1's seed (`5112720426223292363`, A) and process 3's seed (`9473890466481957045`, B). All bucket rows, including the ordered predecessor keys, reproduced the original paths for their seed. Both seeded full layouts have one large and zero regular predecessors. The large predecessor differs from the target first at `x` in both. The regular lookup and the fresh head layouts provide controls.
+
+Each cell in a pair column is B minus A at the reported precision, in ns/op, using the median of 15 runs from each process. The order columns give the median paired difference for the two pairs in each order. The 95% percentile interval enumerates all 256 ordered resamples of four whole pairs with replacement, taking the median paired difference for each resample. At this sample size the interval endpoints coincide with the observed range. A zero-width interval means the four reported differences tied.
+
+| Lookups (ns/op) | Pair 1 A→B | Pair 2 B→A | Pair 3 A→B | Pair 4 B→A | Median | Range and 95% interval | A first | B first |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Seeded full, large | −0.1 | 0.9 | 0.3 | 0.3 | 0.3 | [−0.1, 0.9] | 0.10 | 0.60 |
+| Seeded full, regular | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | [0.0, 0.0] | 0.00 | 0.00 |
+| Seeded full, combined | −0.1 | −0.3 | 1.4 | −0.3 | −0.2 | [−0.3, 1.4] | 0.65 | −0.30 |
+| Seeded head, large | 0.0 | −0.1 | 0.0 | −0.2 | −0.05 | [−0.2, 0.0] | 0.00 | −0.15 |
+| Seeded head, regular | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | [0.0, 0.0] | 0.00 | 0.00 |
+| Seeded head, combined | 0.1 | 0.1 | 0.1 | −0.1 | 0.1 | [−0.1, 0.1] | 0.10 | 0.00 |
+| Legacy full, large | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | [0.0, 0.0] | 0.00 | 0.00 |
+| Legacy full, regular | 0.1 | 0.4 | −0.1 | −0.1 | 0.0 | [−0.1, 0.4] | 0.00 | 0.15 |
+| Legacy full, combined | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | [0.0, 0.0] | 0.00 | 0.00 |
+| Legacy head, large | 0.0 | 0.0 | −0.1 | −0.1 | −0.05 | [−0.1, 0.0] | −0.05 | −0.05 |
+| Legacy head, regular | 0.1 | −0.1 | −0.3 | 0.4 | 0.0 | [−0.3, 0.4] | −0.10 | 0.15 |
+| Legacy head, combined | 0.0 | 0.2 | 0.1 | −0.1 | 0.05 | [−0.1, 0.2] | 0.05 | 0.05 |
+| Ordinary one-chunk lookup pair | 0.0 | −0.4 | 0.8 | −0.1 | −0.05 | [−0.4, 0.8] | 0.40 | −0.25 |
+
+The original 4.8 ns/op large-stage difference does not reproduce as a stable placement effect. Both seeds' large medians are near 47 ns/op in three pairs and jump together to 51.1 and 52.0 ns/op in pair 2. That pair also contains B's 70.0 ns/op large-stage and 119.8 ns/op combined-stage maxima, against minima of 46.7 and 83.9. A's largest regular-stage maximum is 53.7 ns/op in pair 1 with a median of 34.0. The ordinary one-chunk lookup peaks at 121.1 ns/op in pair 3 despite that process's 86.2 ns/op median. The reduction includes these runs. Isolated seeded and legacy hash medians stay at 6.5 and 2.8 ns/op. The control is 2.7 ns/op except for B in pair 3 at 2.4. The order-group differences are small and have opposite directions for large and combined lookup. These replays support ordinary process/run variation for the original matched-depth spread. A smaller placement effect is possible at this resolution, and the record has no hardware counter measurements to attribute it to cache misses.
+
+The deep seed (`6453775615100427814`) was replayed in two more fresh processes. The populated large bucket is index 47 of 257 in all three processes, with four occupants and three predecessors in the same order. The populated regular bucket is index 33 of 127 and contains only the target. The fresh replicas have the same bucket indices and counts, and one occupant per bucket. Subtract the fresh replica's median from the populated replica's median and divide by the three additional large-map predecessors for an average cost over this chain. All timings below are in ns/op.
+
+| Process | Large full / head | Large Δ / per predecessor | Regular full / head | Combined full / head | Combined Δ / per predecessor |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original process 2 | 73.6 / 37.3 | 36.3 / 12.1 | 34.0 / 34.0 | 118.3 / 72.7 | 45.6 / 15.2 |
+| Deep replay 1 | 78.2 / 37.3 | 40.9 / 13.6 | 34.0 / 34.0 | 118.7 / 72.3 | 46.4 / 15.5 |
+| Deep replay 2 | 73.5 / 37.4 | 36.1 / 12.0 | 34.0 / 34.0 | 118.7 / 72.7 | 46.0 / 15.3 |
+
+The repeatable ~46 ns/op end-to-end penalty works out to about 15 ns per large-map predecessor for this fixture. The isolated large stage attributes about 12–14 ns to each on average, and the regular stage is flat. Independent stage medians do not sum to the combined result. The full-versus-fresh delta includes changes in allocation and occupancy, so a same-map relink is still needed to isolate traversal from layout. The earlier 105.8 ns/op head-combined maximum was isolated. Seeded head-combined run medians span 71.3–73.2 ns/op in the two deep-seed replays and 71.3–76.6 ns/op across all ten replays.
+
+#### Six-window comparison of the parallel mixer
+
+Linux x86-64, AMD Ryzen 5 4600H, GCC 15.2.0 with libstdc++, Release, ext4, CPU 2 pinned. Main `0036448d` and the parallel-mixer branch `bdcf7f06` each ran in four fresh processes. Main ran first in pairs 1 and 3 and the branch ran first in pairs 2 and 4. All processes reported `shared-mutex`, failpoints on and relaxed durability. This measurement predates the follow-up that caches the derived process salts.
+
+```sh
+taskset -c 2 ./build/chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 15 --data-dir "$EXT4_BENCH_DIR"
+```
+
+Each cell gives the median over **all 15 runs / 8 `many-first` runs / 7 `one-first` runs**, in ns/op. These are medians of the `ns_per_op` field, which itself is the segment median for a run. The separate `window_mean_ns_per_op` field includes stalls and is excluded from this reduction. The order labels describe the two sides of each metric inside a run.
+
+| Pair | Build | Lookup one | Lookup many | Read one | Read many | Write one | Write many |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Main | 72.8 / 72.8 / 72.2 | 242.8 / 242.5 / 242.8 | 207.8 / 206.05 / 208.4 | 659.3 / 655.5 / 664.3 | 1968.8 / 1968.35 / 1971.2 | 2680.8 / 2682 / 2672.1 |
+| 1 | Branch | 62.1 / 62 / 62.3 | 222.3 / 221.95 / 222.3 | 192.5 / 194.05 / 192.1 | 648.5 / 653.65 / 644.3 | 1936.8 / 1935.5 / 1937.6 | 2684.5 / 2679.8 / 2686 |
+| 2 | Main | 72.6 / 72.6 / 72.8 | 238.4 / 240.35 / 235.5 | 207.3 / 206.9 / 207.3 | 658.4 / 658.35 / 658.4 | 1959.2 / 1958.8 / 1959.8 | 2678.1 / 2682.65 / 2673.7 |
+| 2 | Branch | 90.3 / 91.9 / 89.9 | 226.8 / 225.65 / 226.8 | 220.3 / 219.95 / 220.3 | 653.6 / 651.85 / 653.6 | 1998.4 / 1998.75 / 1998.4 | 2680.5 / 2680.3 / 2680.5 |
+| 3 | Main | 94.1 / 97.5 / 93.7 | 239.6 / 242 / 239.2 | 234.8 / 235.25 / 234.8 | 656.8 / 655.75 / 662.5 | 2006.5 / 2007.75 / 2006.5 | 2676.9 / 2683.3 / 2674.5 |
+| 3 | Branch | 74.2 / 75.65 / 74.1 | 229.7 / 229.95 / 229.7 | 205.9 / 205.55 / 208.4 | 650.4 / 649.6 / 653.6 | 1970.2 / 1971.2 / 1965.2 | 2692.4 / 2693.8 / 2687.4 |
+| 4 | Main | 106 / 106 / 106 | 238.3 / 243.75 / 234.9 | 235.5 / 234.25 / 236.9 | 657.4 / 655.6 / 658.2 | 2017.3 / 2017.25 / 2017.4 | 2684.2 / 2685.3 / 2675.9 |
+| 4 | Branch | 75.9 / 75.8 / 76 | 232.6 / 234.45 / 228.8 | 204.9 / 204.65 / 205.8 | 647 / 646.25 / 651.1 | 2009.6 / 2005.4 / 2010.9 | 2697.8 / 2700.5 / 2694.1 |
+
+Subtract the main process median from the branch process median within each pair and window order. The last two columns give the medians grouped by process launch order. The pair is the sample unit. The range is the minimum and maximum of the four paired differences, and two pairs per launch order give limited evidence for an order effect.
+
+| Window (ns/op) | Window order | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Median | Range | Main process first | Branch process first |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lookup one | All | −10.7 | 17.7 | −19.9 | −30.1 | −15.3 | [−30.1, 17.7] | −15.3 | −6.2 |
+| Lookup one | Many first | −10.8 | 19.3 | −21.85 | −30.2 | −16.33 | [−30.2, 19.3] | −16.33 | −5.45 |
+| Lookup one | One first | −9.9 | 17.1 | −19.6 | −30 | −14.75 | [−30, 17.1] | −14.75 | −6.45 |
+| Lookup many | All | −20.5 | −11.6 | −9.9 | −5.7 | −10.75 | [−20.5, −5.7] | −15.2 | −8.65 |
+| Lookup many | Many first | −20.55 | −14.7 | −12.05 | −9.3 | −13.38 | [−20.55, −9.3] | −16.3 | −12 |
+| Lookup many | One first | −20.5 | −8.7 | −9.5 | −6.1 | −9.1 | [−20.5, −6.1] | −15 | −7.4 |
+| Read one | All | −15.3 | 13 | −28.9 | −30.6 | −22.1 | [−30.6, 13] | −22.1 | −8.8 |
+| Read one | Many first | −12 | 13.05 | −29.7 | −29.6 | −20.8 | [−29.7, 13.05] | −20.85 | −8.28 |
+| Read one | One first | −16.3 | 13 | −26.4 | −31.1 | −21.35 | [−31.1, 13] | −21.35 | −9.05 |
+| Read many | All | −10.8 | −4.8 | −6.4 | −10.4 | −8.4 | [−10.8, −4.8] | −8.6 | −7.6 |
+| Read many | Many first | −1.85 | −6.5 | −6.15 | −9.35 | −6.33 | [−9.35, −1.85] | −4 | −7.93 |
+| Read many | One first | −20 | −4.8 | −8.9 | −7.1 | −8 | [−20, −4.8] | −14.45 | −5.95 |
+| Write one | All | −32 | 39.2 | −36.3 | −7.7 | −19.85 | [−36.3, 39.2] | −34.15 | 15.75 |
+| Write one | Many first | −32.85 | 39.95 | −36.55 | −11.85 | −22.35 | [−36.55, 39.95] | −34.7 | 14.05 |
+| Write one | One first | −33.6 | 38.6 | −41.3 | −6.5 | −20.05 | [−41.3, 38.6] | −37.45 | 16.05 |
+| Write many | All | 3.7 | 2.4 | 15.5 | 13.6 | 8.65 | [2.4, 15.5] | 9.6 | 8 |
+| Write many | Many first | −2.2 | −2.35 | 10.5 | 15.2 | 4.15 | [−2.35, 15.2] | 4.15 | 6.43 |
+| Write many | One first | 13.9 | 6.8 | 12.9 | 18.2 | 13.4 | [6.8, 18.2] | 13.4 | 12.5 |
+
+The branch's fastest lookup row, 61.8 ns/op, comes from pair 1. Its process median is 62.1, with order medians of 62.0 and 62.3. Both orders recur in the middle band (pairs 3 and 4, 73.8–78.1 ns/op) and the slow band (pair 2, 89.8–94.0 ns/op). The gap between the fastest row and the pooled branch median of 75.8 ns/op is primarily between processes. Each process reuses one OS seed while building fresh maps every run. A different bucket chain or placement is consistent with the process bands and earlier seed replays. The six-window command recorded neither seeds nor bucket paths, so the bands cannot be assigned a depth or tied to cache misses.
+
+Across the four pairs, the branch is faster on lookup many and read many in every pair. Write many is 2.4–15.5 ns/op slower on the all-run medians, with a paired median of 8.65 ns/op, about 0.3%. The increase is consistent in the `one-first` subset. Lookup one improves in three pairs and is slower in pair 2 under both window orders. The six windows mix depths, placements and seeds. They cannot isolate the serial mixer's contribution or establish a 19 ns/op residual at zero predecessors. The fastest branch process median remains 10.6 ns/op above the historical 51.5 ns/op target, and its depth is unknown.
+
+#### Remaining lookup costs
+
+1. **Bucket traversal and placement have the strongest evidence for the process bands.** Each map uses `find` under its lock, followed by a copy of the matching shared owner. The seeded hash changes the bucket slot, which entries share a chain, and which node links and cache lines are read. On libstdc++ every predecessor can add a successor hash and bucket check. The earlier seeded and legacy replicas had the same entry counts and 257 and 127 buckets, with the same load factors at each level. The parallel mixer leaves the container, growth policy and insertion order intact. Bucket identity and chain can still differ at equal capacity. The earlier matched-depth replays did not establish a stable placement effect for the two tested seeds.
+2. **At zero predecessors, test query hashing and the bucket reduction operand separately.** The stateful functor is stored in the map object. The old seeded functor reads one word and runs three dependent finalizers. The parallel mixer reads three salts and runs independent finalizers, rotates and XORs. Legacy uses integer hashes, shifts and XOR, with a zero-`z` fast path and no seed loads. Default seeded maps copy salts at construction. Lookups follow no added store pointer or process seed indirection. Both hashers use the same coordinate comparisons and runtime bucket modulus on libstdc++. Legacy supplies zero for the origin. Seeded hashing generally supplies a wide dividend and a different bucket index. Operand-dependent division latency is possible before the first bucket load. The ordinary timings are insufficient to distinguish that latency from hashing or memory stalls.
+3. **Map object and node placement can still matter at the head.** The stateful functor grows the map header relative to legacy, changing the offsets of metadata such as the bucket array pointer and count. The two maps are members of the store and of the large chunk. The normal object and shared-pointer indirections exist for both hashers. Different bucket slots, metadata addresses or allocator placement can put the same logical hit on different cache lines. Source inspection establishes the access shape. It cannot determine which lines miss or which branches mispredict. The hot target repeats, and the code uses the same equality checks and no explicit prefetch for either hasher. [Replica lookups](../../bench/chunk_map_bench.cpp), [coordinate hashers](../../include/chunkdb/types.hpp), [store lookups](../../src/chunk_cache.cpp), [map members](../../include/chunkdb/chunk_store.hpp).
+
+The opt-in query-hash mode runs the following command for each seed. `hash=previous` uses the a4417503 seeded mixer, `hash=seeded` uses the candidate, and `hash=legacy` uses the pre-seeding XOR. The previous control can replay the recorded seeds after the production hash changes.
+
+```sh
+taskset -c 2 ./build/chunkdb_chunk_map_bench --chunks 16384 --ops 204800 --runs 15 --data-dir "$EXT4_BENCH_DIR" --lookup-breakdown --lookup-query-hash --replica-hash-seed "$REPLICA_HASH_SEED"
+```
+
+Within a hasher and layout, both modes use the same `unordered_map` instances and entries through heterogeneous `find`. The live query calls the normal hasher, and the precomputed query reads the same full hash from a volatile slot filled before timing. The hashers still compute stored-node hashes on demand on libstdc++. Both modes use hash reduction, coordinate equality, geometry conversion in the combined stage, the same locks and the same owner copying. The hasher order rotates each run and the first mode alternates. Check the schedule in `query_hash_order` and the depths and ordered predecessors in `query_bucket`. Start with `layout=head` for matched depths. For each stage, `hash=previous-minus-legacy` and `hash=seeded-minus-legacy` report live and precomputed gaps. The `query_hash=paired-saving` rows report the median, minimum and maximum of live gap minus precomputed gap calculated within each run. The precomputed gap can include modulo latency, differing bucket placement or benchmark overhead.
+
+Three more modes probe the first node of the same target-only map using the standard bucket iterator. `modulo-full` reduces the original precomputed hash. `modulo-small` reduces the bucket index itself, a small congruent dividend. `bucket-index` uses that same index directly. Each reads its input from a volatile slot and takes the same locks, checks the exact key and copies the same owners. The benchmark checks that the modulo selects the map's actual bucket. The three modes rotate independently of the hasher's position across runs. `full-minus-small` and `small-minus-index` summarize within-run differences for each hasher. The first estimates the effect of the dividend, and the second estimates the remaining modulus cost in this probe. The seeded-minus-legacy and previous-minus-legacy `bucket-index` rows compare direct probes without query hashing or reduction. The bucket iterator is a diagnostic path with different library code from `find`, so its timings cannot be subtracted directly from the normal `find` timing.
 
 #### Next measurement
 
-In process 2, the seeded combined lookup took 118.3 ns/op in the populated replica and 72.7 ns/op in a fresh replica holding only the target. To estimate the cost of predecessors in the populated maps, replay that seed and time the full replica before and after moving the existing target node to the front of its large-map bucket outside the timed window. Keep the map contents, node addresses, bucket counts and seed fixed. Before timing each layout, inspect the ordered bucket chains. Verify that the target's bucket retains its index and occupants, that its chain changes only by moving the target to the front, and that the regular-map path is unchanged. The earlier node-hash caching experiment lost the many-chunk gain.
+Run the query-hash command in fresh processes with the seed override omitted first. Match each ordinary one-chunk lookup row to its `lookup_bucket` lines using the run number. Replay a fast and a slow process by their printed replica seeds in alternating order. Check whether the bands track large and regular predecessor counts. For the fixed-cost test, compare `previous`, `seeded` and `legacy` at `layout=head` in the same processes. If the live gap collapses with precomputation, query hashing and its salt loads account for the difference. If the precomputed gap persists and `full-minus-small` is sizable on the same bucket head, the dividend is a contributor. If a gap persists with `bucket-index` and tracks equal-depth seeds, investigate map placement and sample cache misses and branch misses in the lookup windows. The direct probes hold the slot and node fixed within a hasher. A gap across hashers can still include object layout and library code. Repeat the six windows to check the small write-many increase before adopting another production change.
 
-Replay the seeds from processes 1 and 3 with the `--replica-hash-seed` command above in pairs of fresh processes, alternating which seed runs first. For each pair and each lookup stage, subtract the median for the first recorded seed from the median for the third recorded seed. Report the paired differences, their median and a 95% bootstrap confidence interval based on resampling whole process pairs. Use the individual timing extrema to flag outliers. A repeatable difference localized to the large map at matched depth would support placement. Count cache misses in that stage to test whether they track the difference. Compare the seed from process 2 with another seed that has three large-map predecessors, zero regular-map predecessors and the same ordered first differing axes. A full-map seed with zero predecessors at both levels adds another control. More fresh, unforced seeds would estimate how often deep chains occur and sample cases where the regular map has predecessors.
-
-To isolate the query-hash cost, measure live and precomputed query hashes for both seeded and legacy hashers in the same harness at matched depth, starting with zero predecessors. For each hasher, both modes must use the same hash values, bucket probe, equality, locks and owner copies. Leave successor hashing in place when measuring deeper paths. Report the live and precomputed seeded-minus-legacy gaps. The reduction in the gap is the difference between the two hashers' precomputation savings, and the remaining gap measures what query precomputation leaves in the current fixture.
-
-For a production candidate, repeat the original six windows against a matched current-main build and the historical baseline, and check both coordinate types against the #134 collision families. The lookup target remains 51.5 ns/op on `one`, with the many-chunk gain checked in the same run set.
+For an isolated traversal measurement, time the deep populated replica before and after relinking the target node to the front of the large-map bucket outside the timed window. Compare the ordered bucket chains and preserve the bucket index, occupants, node addresses and regular-map path. A second matched deep seed, a populated seed with both targets at the head, and more unforced seeds would show how well the current estimate generalizes. Cache-miss counts can test any placement difference that repeats in a larger sample.

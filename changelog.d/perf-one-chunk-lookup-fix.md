@@ -1,0 +1,2 @@
+- Shorten the coordinate hash dependency chain on cached chunk lookups and reuse the process-derived hash salts when creating maps. (#324)
+- Extend the chunk-map benchmark with per-run bucket paths and controls for bucket reduction. (#324)
