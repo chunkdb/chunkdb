@@ -1,54 +1,47 @@
 #pragma once
 
-#include <cstdio>
-#include <cstdlib>
 #include <shared_mutex>
 
 #ifdef CHUNKDB_CHECK_SHARED_MUTEX_OWNERS
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #endif
 
 #if defined(__MINGW32__) && defined(__GLIBCXX__) && _GLIBCXX_USE_PTHREAD_RWLOCK_T && \
     defined(PTHREAD_RWLOCK_INITIALIZER)
-#include <pthread.h>
-#include <system_error>
-#include <type_traits>
+#pragma push_macro("NOMINMAX")
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <sdkddkver.h>
+#include <windef.h>
+#include <synchapi.h>
+#pragma pop_macro("NOMINMAX")
 #endif
 
 namespace chunkdb::detail {
 
 #if defined(__MINGW32__) && defined(__GLIBCXX__) && _GLIBCXX_USE_PTHREAD_RWLOCK_T && \
     defined(PTHREAD_RWLOCK_INITIALIZER)
-// libstdc++ leaves this rwlock at the winpthreads static initializer. Replace
-// the sentinel before publication so a contender cannot see it mid-init.
-class PlatformSharedMutex : private std::shared_mutex {
+// The winpthreads rwlock can race during lazy initialization. An SRW lock
+// starts in its unlocked state and needs no teardown, even if never acquired.
+class PlatformSharedMutex {
   public:
-    PlatformSharedMutex() {
-        if (const int error = pthread_rwlock_init(NativeLock(), nullptr); error != 0) {
-            throw std::system_error(error, std::generic_category(), "pthread_rwlock_init");
-        }
-    }
+    constexpr PlatformSharedMutex() noexcept = default;
+    PlatformSharedMutex(const PlatformSharedMutex&) = delete;
+    PlatformSharedMutex& operator=(const PlatformSharedMutex&) = delete;
 
-    ~PlatformSharedMutex() {
-        // In the static-initializer branch libstdc++ supplies no teardown.
-        static_assert(std::is_trivially_destructible_v<std::shared_mutex>,
-                      "libstdc++ must leave this rwlock's destruction to the wrapper");
-        if (const int error = pthread_rwlock_destroy(NativeLock()); error != 0) {
-            std::fprintf(stderr, "pthread_rwlock_destroy failed: %d\n", error);
-            std::fflush(stderr);
-            std::abort();
-        }
-    }
-
-    using std::shared_mutex::lock;
-    using std::shared_mutex::try_lock;
-    using std::shared_mutex::unlock;
-    using std::shared_mutex::lock_shared;
-    using std::shared_mutex::try_lock_shared;
-    using std::shared_mutex::unlock_shared;
+    void lock() noexcept { ::AcquireSRWLockExclusive(&lock_); }
+    bool try_lock() noexcept { return ::TryAcquireSRWLockExclusive(&lock_) != 0; }
+    void unlock() noexcept { ::ReleaseSRWLockExclusive(&lock_); }
+    void lock_shared() noexcept { ::AcquireSRWLockShared(&lock_); }
+    bool try_lock_shared() noexcept { return ::TryAcquireSRWLockShared(&lock_) != 0; }
+    void unlock_shared() noexcept { ::ReleaseSRWLockShared(&lock_); }
 
   private:
-    pthread_rwlock_t* NativeLock() { return static_cast<pthread_rwlock_t*>(native_handle()); }
+    friend struct SharedMutexTestAccess;
+    SRWLOCK lock_ = SRWLOCK_INIT;
 };
 #else
 using PlatformSharedMutex = std::shared_mutex;
@@ -91,6 +84,8 @@ class CheckedSharedMutex {
     void unlock_shared() { mutex_.unlock_shared(); }
 
   private:
+    friend struct SharedMutexTestAccess;
+
     void CheckNotExclusiveOwner(const char* operation) const {
         // Use the address of this thread's token as its identity. The mutex
         // synchronizes normal access. The atomic lets contenders inspect the

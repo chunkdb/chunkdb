@@ -14,9 +14,10 @@ While the table has feed slots, a load records the WAL prefix under the checkpoi
 Eviction removes the victim under the large-chunk lock only if no one used it after the flush, bumping the removal counter the no-cache read checks just before; until then a load of the victim gets the same cached object.
 
 The catalog directory, store registry and WAL boundary sync completion use `CheckedSharedMutex`.
-When MinGW libstdc++ selects a pthread read-write lock with a static initializer, the wrapper explicitly initializes it on the creating thread and destroys it at teardown in every build configuration.
-This avoids the winpthreads lazy initialization window in which a concurrent reader can see a null lock handle and receive `EINVAL`.
+When MinGW libstdc++ selects a pthread read-write lock with a static initializer, the wrapper uses `SRWLOCK_INIT` to initialize a Windows SRW lock in place in every build configuration.
+This avoids the winpthreads lazy initialization window in which a concurrent reader can see a null lock handle and receive `EINVAL`. An SRW lock requires no teardown.
 Store registration already acquires the registry lock exclusively before a new store becomes available to workers.
+A new store's WAL boundary mutex can see its first shared acquisitions from concurrent transactions.
 Debug and default unconfigured builds additionally check exclusive ownership.
 An acquisition by the exclusive owner names the mutex and operation before aborting at the ownership check.
 

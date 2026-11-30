@@ -669,8 +669,11 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_shared_mutex_first_use_test tests/shared_mutex_first_use_tests.cpp)
     target_link_libraries(chunkdb_shared_mutex_first_use_test PRIVATE chunkdb_core)
+    add_test(NAME shared_mutex_native_init COMMAND chunkdb_shared_mutex_first_use_test --native)
+    set_tests_properties(shared_mutex_native_init PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME shared_mutex_first_use COMMAND chunkdb_shared_mutex_first_use_test --mutex)
     add_test(NAME store_eviction_first_use COMMAND chunkdb_shared_mutex_first_use_test --eviction)
+    add_test(NAME wal_boundary_mutex_first_use COMMAND chunkdb_shared_mutex_first_use_test --wal-boundary)
 
     add_executable(chunkdb_durability_kill_recovery_test tests/durability_kill_recovery_test.cpp)
     target_link_libraries(chunkdb_durability_kill_recovery_test PRIVATE chunkdb_core)
@@ -1775,7 +1778,9 @@ if(CHUNKDB_BUILD_TESTS)
         txn_kill
         txn_concurrency
         txn_shared_mutex_reentry
+        shared_mutex_native_init
         shared_mutex_first_use
+        wal_boundary_mutex_first_use
         docs_check
         alter_column
         schema_check

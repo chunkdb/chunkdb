@@ -890,10 +890,6 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     // syncs it does not wait for.
     const auto forgotten = ForgetUnsynced({image_path, wal_path}, {directory, data_dir_});
     try {
-        PauseWalBoundarySyncForTests();
-#ifdef CHUNKDB_FAILPOINTS
-        bool inject_failure = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BOUNDARY_SYNC_FAIL_ONCE");
-#endif
         const auto exists = [](const std::filesystem::path& path) {
             std::error_code ec;
             const bool present = std::filesystem::exists(path, ec);
@@ -903,7 +899,11 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
             }
             return present;
         };
+        if constexpr (kFailpointsCompiled) PauseWalBoundarySyncForTests();
         sync_boundary([&] {
+#ifdef CHUNKDB_FAILPOINTS
+            bool inject_failure = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BOUNDARY_SYNC_FAIL_ONCE");
+#endif
             if (exists(image_path)) {
 #ifdef CHUNKDB_FAILPOINTS
                 SyncFilePath(image_path, std::exchange(inject_failure, false));
