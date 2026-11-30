@@ -55,8 +55,7 @@ bool ControlRequest(std::string_view line, bool& index_build) {
 
 void RecordTimedWrite(const ServerConnection& connection, int result) {
     const auto& timing = connection.request_timing;
-    if (result > 0 && timing && timing->active && timing->active->built != RequestTimingClock::time_point{})
-        timing->Written(RequestTimingClock::now());
+    if (result > 0 && timing) timing->Written();
 }
 
 void LogTransportTimeout(SocketHandle socket, std::string_view peer, const ConnectionTermination& termination) {

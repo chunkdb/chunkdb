@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -17,7 +18,7 @@ namespace chunkdb {
 using RequestTimingClock = std::chrono::steady_clock;
 
 struct ServerRequestSample {
-    RequestTimingClock::time_point input{}, parsed{}, executing{}, built{}, written{};
+    std::optional<RequestTimingClock::time_point> input{}, parsed{}, executing{}, built{}, written{};
     bool polled = false;
 };
 
@@ -26,12 +27,12 @@ struct ServerRequestSample {
 class RequestTimingConnection {
   public:
     RequestTimingConnection(std::size_t client, std::size_t requests, std::size_t every)
-        : client_(client), every_(every), count_(requests / every) { finished_.reserve(count_); }
+        : client_(client), every_(every), samples_(requests / every) {}
 
-    [[nodiscard]] std::size_t count() const noexcept { return count_; }
+    [[nodiscard]] std::size_t count() const noexcept { return samples_.size(); }
     [[nodiscard]] bool Samples(std::size_t index) const noexcept {
         const auto group = index / every_;
-        if (group >= count_) return false;
+        if (group >= count()) return false;
         // Pick one offset per full group without aliasing a repeating request mix.
         auto offset = (std::uint64_t{group} + std::uint64_t{client_} * 0x9e3779b97f4a7c15ULL);
         offset = (offset ^ (offset >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -39,47 +40,98 @@ class RequestTimingConnection {
         return index % every_ == (offset ^ (offset >> 31)) % every_;
     }
 
+    [[nodiscard]] std::size_t SampleSlot(std::size_t index) const noexcept { return index / every_; }
+
     void ObserveInput(RequestTimingClock::time_point at, bool polled) noexcept {
-        if (!input_) {
-            input_ = at;
-            polled_ = polled;
-        }
+        if (!Samples(next_)) return;
+        auto& slot = samples_[SampleSlot(next_)];
+        if (slot.value.input) return;
+        slot.value.input = at;
+        slot.value.polled = polled;
+        slot.Publish(Stage::kInput);
     }
 
-    void Parsed() {
-        if (Samples(next_++) && input_)
-            active = ServerRequestSample{.input = *input_, .parsed = RequestTimingClock::now(), .polled = polled_};
-        input_.reset();
+    void Parsed() noexcept {
+        const auto index = next_++;
+        active_ = Samples(index) ? &samples_[SampleSlot(index)] : nullptr;
+        if (!active_) return;
+        active_->value.parsed = RequestTimingClock::now();
+        active_->Publish(Stage::kParsed);
     }
 
-    void Written(RequestTimingClock::time_point at) {
-        active->written = at;
+    void ExecutionStarted() noexcept {
+        if (!active_) return;
+        active_->value.executing = RequestTimingClock::now();
+        active_->Publish(Stage::kExecuting);
+    }
+
+    void ReplyBuilt() noexcept {
+        if (!active_) return;
+        active_->value.built = RequestTimingClock::now();
+        active_->Publish(Stage::kBuilt);
+    }
+
+    void Written() {
+        if (!active_ || !active_->value.built) return;
+        active_->value.written = RequestTimingClock::now();
+        active_->Publish(Stage::kWritten);
+        active_ = nullptr;
         {
             std::lock_guard lock(mutex_);
-            finished_.push_back(*active);
+            ++written_;
         }
-        active.reset();
         ready_.notify_one();
     }
 
     std::vector<ServerRequestSample> Take(std::chrono::milliseconds timeout) {
-        std::unique_lock lock(mutex_);
-        // The peer can receive the last reply before send returns here.
-        if (!ready_.wait_for(lock, timeout, [&] { return finished_.size() == count_; }))
-            throw std::runtime_error("missing server request timing samples");
-        return std::move(finished_);
+        {
+            std::unique_lock lock(mutex_);
+            // The peer can receive the last reply before send returns here.
+            if (!ready_.wait_for(lock, timeout, [&] { return written_ == count(); }))
+                throw std::runtime_error("missing server request timing samples");
+        }
+        return Snapshot();
     }
 
-    std::optional<ServerRequestSample> active{};
+    // A failed client can leave a server owner still parsing or executing.
+    // Copy only timestamps that owner has published, and never wait for them.
+    [[nodiscard]] std::vector<ServerRequestSample> Snapshot() const {
+        std::vector<ServerRequestSample> result;
+        result.reserve(count());
+        for (const auto& slot : samples_) result.push_back(slot.Read());
+        return result;
+    }
 
   private:
-    const std::size_t client_, every_, count_;
+    enum class Stage { kNone, kInput, kParsed, kExecuting, kBuilt, kWritten };
+    struct Slot {
+        ServerRequestSample value{};
+        std::atomic<Stage> through{Stage::kNone};
+
+        void Publish(Stage stage) noexcept { through.store(stage, std::memory_order_release); }
+        [[nodiscard]] ServerRequestSample Read() const {
+            const auto stage = through.load(std::memory_order_acquire);
+            ServerRequestSample sample;
+            // Each field has one writer and becomes immutable when published.
+            if (stage >= Stage::kInput) {
+                sample.input = value.input;
+                sample.polled = value.polled;
+            }
+            if (stage >= Stage::kParsed) sample.parsed = value.parsed;
+            if (stage >= Stage::kExecuting) sample.executing = value.executing;
+            if (stage >= Stage::kBuilt) sample.built = value.built;
+            if (stage >= Stage::kWritten) sample.written = value.written;
+            return sample;
+        }
+    };
+
+    const std::size_t client_, every_;
+    std::vector<Slot> samples_;
     std::size_t next_ = 0U;
-    std::optional<RequestTimingClock::time_point> input_{};
-    bool polled_ = false;
+    Slot* active_ = nullptr;
     std::mutex mutex_;
     std::condition_variable ready_;
-    std::vector<ServerRequestSample> finished_;
+    std::size_t written_ = 0U;
 };
 
 class ServerRequestTiming {

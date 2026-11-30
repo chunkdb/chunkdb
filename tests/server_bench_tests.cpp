@@ -34,6 +34,7 @@
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
 #include "server_bench_watch_clock.hpp"
+#include "slot_watch.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -315,7 +316,7 @@ void TestRequestTiming() {
     assert(report.request_timing_every == 2U && report.results.size() == 3U);
     for (const auto& result : report.results) {
         assert(result.completed_requests == 11U && result.max_in_flight == 1U);
-        assert(result.request_stages.size() == 9U);
+        assert(result.request_stages.size() == 11U);
         const auto& poll = result.request_stages[0];
         const auto& recv = result.request_stages[1];
         assert(poll.name == "server_poll_ready_to_parsed" && recv.name == "server_recv_return_to_parsed");
@@ -329,9 +330,102 @@ void TestRequestTiming() {
                 assert(stage.samples == 5U); // floor(6 / 2) + floor(5 / 2) paired samples.
         }
         assert(result.request_stages[6].samples == poll.samples && result.request_stages[7].samples == recv.samples);
+        const auto& first_byte = result.request_stages[5];
+        const auto& validation = result.request_stages[9];
+        const auto& full = result.request_stages[10];
+        assert(validation.name == "client_first_byte_to_validation" && full.name == "client_send_to_validation");
+        assert(full.p50_us >= first_byte.p50_us && full.p50_us >= validation.p50_us);
+        assert(full.p99_us >= first_byte.p99_us && full.p99_us >= validation.p99_us);
     }
     assert(RenderJsonReport(report).find("\"client_send_to_first_byte\":{\"samples\":5,\"p50_us\":") != std::string::npos);
     assert(RenderHumanReport(report).find("server_execution samples=5 p50_us=") != std::string::npos);
+}
+
+void TestRequestTimingOnTimeout() {
+    using namespace chunkdb::server_bench;
+    struct StallSecondPong final : chunkdb::FeedDeliveryTestHook {
+        explicit StallSecondPong(bool send_prefix) : send_prefix(send_prefix) {}
+
+        void Run(Point, std::size_t) override {}
+
+        std::size_t ReplyWriteLimit(std::uint64_t id, std::size_t offset, std::size_t offered) override {
+            std::lock_guard lock(mutex);
+            if (offset == 0U && offered == std::string_view("+PONG\r\n").size() && ++pongs == 2U) {
+                stalled = id;
+                if (send_prefix) return 1U;
+            }
+            return offered;
+        }
+
+        std::optional<int> PlainReplySendError(std::uint64_t id, int) override {
+            std::unique_lock lock(mutex);
+            if (send_prefix || stalled != id) return std::nullopt;
+            WaitForClient(lock);
+#ifdef _WIN32
+            return WSAEWOULDBLOCK;
+#else
+            return EWOULDBLOCK;
+#endif
+        }
+
+        bool HoldReplyWrite(std::uint64_t id) override {
+            std::unique_lock lock(mutex);
+            if (!send_prefix || stalled != id) return false;
+            WaitForClient(lock);
+            return true;
+        }
+
+        void ClientFinished() {
+            {
+                std::lock_guard lock(mutex);
+                finished = true;
+            }
+            changed.notify_all();
+        }
+
+        void WaitForClient(std::unique_lock<std::mutex>& lock) {
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return finished; }));
+        }
+
+        const bool send_prefix;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::uint64_t stalled = 0U;
+        std::size_t pongs = 0U;
+        bool finished = false;
+    };
+
+    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping",
+        "--clients", "1", "--server-workers", "1", "--requests", "2", "--request-timing", "1", "--system-stats",
+        "--io-timeout-ms", "1000", "--log-level", "error"});
+    for (const bool send_prefix : {false, true}) {
+        StallSecondPong hook(send_prefix);
+        const detail::WorkerLauncher launcher = [&](detail::WorkerGroup, std::stop_token, std::function<void()> worker) {
+            return std::jthread([&hook, worker = std::move(worker)] {
+                worker();
+                hook.ClientFinished();
+            });
+        };
+        std::string message;
+        try {
+            (void)detail::RunWithWatchClock(args, [](std::size_t) { return std::chrono::steady_clock::now(); },
+                launcher, &hook);
+        } catch (const std::runtime_error& error) {
+            message = error.what();
+        }
+        assert(message.starts_with("scenario=ping failed: recv while reading line timed out\nSystem: window_s="));
+        assert(message.find("server_execution samples=2 p50_us=") != std::string::npos);
+        assert(message.find("client_send_to_validation samples=1 p50_us=") != std::string::npos);
+        assert(message.find("client_first_byte_to_validation samples=1 p50_us=") != std::string::npos);
+        assert(message.find(send_prefix ? "client_send_to_first_byte samples=2 p50_us="
+                                        : "client_send_to_first_byte samples=1 p50_us=") != std::string::npos);
+        const auto at = message.find("Incomplete request timing client=0 request=1 client_send_us=0");
+        assert(at != std::string::npos);
+        const auto incomplete = std::string_view(message).substr(at);
+        assert(incomplete.find("server_reply_built_us=") != std::string_view::npos);
+        assert((incomplete.find("server_write_return_us=") != std::string_view::npos) == send_prefix);
+        assert((incomplete.find("client_first_byte_us=") != std::string_view::npos) == send_prefix);
+    }
 }
 
 void TestRequestTimingArguments() {
@@ -2051,6 +2145,7 @@ int main(int argc, char** argv) {
     TestSpawnGeometryWithWideBlockWrites();
     TestPipelineBurst();
     TestRequestTiming();
+    TestRequestTimingOnTimeout();
     TestRequestTimingArguments();
     TestIoTimeoutValidation();
     TestBenchmarkReceiveTimeout();

@@ -164,8 +164,7 @@ bool ChunkServer::HandleClient(
                         std::chrono::steady_clock::now() >= prefix->deadline)) return false;
                 }
                 if constexpr (Measure) {
-                    if (const auto& timing = connection->request_timing; timing && timing->active)
-                        timing->active->executing = RequestTimingClock::now();
+                    if (const auto& timing = connection->request_timing) timing->ExecutionStarted();
                 }
                 connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
                     engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
@@ -174,8 +173,7 @@ bool ChunkServer::HandleClient(
                     engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
                         &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
                 if constexpr (Measure) {
-                    if (const auto& timing = connection->request_timing; timing && timing->active)
-                        timing->active->built = RequestTimingClock::now();
+                    if (const auto& timing = connection->request_timing) timing->ReplyBuilt();
                 }
                 connection->payload.parsed_block.reset();
                 if (close_on_stream_error) return false;

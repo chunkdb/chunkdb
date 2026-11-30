@@ -1,1 +1,2 @@
 - Report sampled client and server latency stages in the spawned depth-one benchmark and read sequential replies without a request queue. (#138)
+- Report sampled latency through full reply validation and preserve completed stages and partial request timestamps when a benchmark client fails. (#144)
