@@ -11,7 +11,7 @@ Numeric flags take decimal digits within their documented bounds and the range o
 | `--host` | `127.0.0.1` | Bind address. |
 | `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. |
 | `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`. Sets address, port and TLS at this point in argument order. The port defaults to 4242 within the URI and 0 picks a free port. Credentials are refused and the path is ignored. Enclose IPv6 literals in brackets, as in `chunk://[::1]:4242/`. |
-| `--workers` | CPU thread count, or 4 | Concurrent statement execution; idle input, partial frames, TLS, authentication and output wait on I/O pollers, except that a worker with no queued request waits for the next request of the connection it answered. |
+| `--workers` | CPU thread count, or 4 | Concurrent statement execution. I/O pollers handle handshakes, incomplete requests, and stalled output. A worker can keep the connection it just answered until more input arrives, the idle deadline expires, or the server wakes it to yield or close. |
 | `--client-io-timeout-ms` | `5000` | 1–86400000 ms each for the PROXY header, the TLS handshake, HELLO and AUTH with all their parameter frames (after those two), each later request line (from its first byte), frame header (from the end of the line or the previous frame) and frame body, kept or drained (from the end of its header), not counting a wait for the server's input credit, which receives `BUSY reason=input_budget` and closes after this interval; reply writes close after this interval without output progress, and a slot watch sending any frame above its feed share is closed when no byte of its output is written for this long, where on TLS each completed record of up to 16 KiB counts. |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
 | `--statement-timeout-ms` | `0` | 0–86400000 ms from complete request admission through queue wait and cancellable execution; zero disables it and HELLO may override it. |
@@ -99,6 +99,8 @@ These events are recorded:
 |---|---|
 | `login` | A login succeeds or fails. |
 | `create_table`, `alter_table`, `drop_table`, `recover_table` | Schema statements and RECOVER TABLE; ALTER TABLE ... RENAME TO names both tables as `a,b`. |
+| `create_index`, `drop_index` | Secondary index definition changes. |
+| `promote_table`, `compact_tombstones` | PROMOTE TABLE and COMPACT TOMBSTONES. |
 | `create_user`, `alter_user`, `drop_user`, `grant`, `revoke` | User and right statements. |
 | `backup` | BACKUP TO or BACKUP STREAM. BACKUP STREAM records `change="stream"`. |
 | `restore_table`, `swap_tables` | RESTORE TABLE, with the new table, and SWAP TABLES, with both tables as `a,b`. |
@@ -157,10 +159,10 @@ Chunks in use and chunks with an unrepaired WAL are skipped during eviction.
 
 ## Disk space
 
-`--min-free-disk-bytes` keeps the disk from filling: while the file system of `--data-dir` has fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower answer `DISK_FULL reason=min_free_disk` and change nothing.
+`--min-free-disk-bytes` is a sampled write admission threshold for the file system of `--data-dir`. When the latest sample finds fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, CREATE INDEX, PROMOTE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower can answer `DISK_FULL reason=min_free_disk` before mutation.
 Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transaction before its COMMIT still run.
-The table option `max_disk_bytes` does the same for one table: once its files take at least that many bytes, its SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes and APPLY that advances the table answer `DISK_FULL reason=max_disk_bytes`; see [Tables](reference/tables/options.md#options).
-Writes check the result of the last sample, taken at startup and every `--disk-check-ms` by one background thread, so writes between two samples can pass the floor or the limit.
+The table option `max_disk_bytes` is a sampled threshold for one table. When its latest sample finds at least that many bytes in the table's files, SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes, CREATE INDEX, PROMOTE TABLE and APPLY that advances the table can answer `DISK_FULL reason=max_disk_bytes`. See [Table options](reference/tables/options.md#options).
+The server samples at startup and every `--disk-check-ms` on a background thread. Writes between samples can cross either threshold or exhaust the file system's free space.
 A sample lists the files of each table with `max_disk_bytes`, so it reads more with more files; raise `--disk-check-ms` for tables with many chunks.
 Refusals end when a successful sample shows sufficient free space or table use below its limit.
 ALTER TABLE ... SET max_disk_bytes requests a sample immediately.
@@ -176,7 +178,7 @@ See [Durability](durability/disk-full.md#disk-full) for writes that meet a full 
 | `--archive-dir` | unset | Copies every table's sealed WAL segments, manifests, users file and migrations ledger to this directory, which must not contain or lie in `--data-dir`. |
 | `--archive-command` | unset | Instead of `--archive-dir`, runs this command through the system shell for each file: `%p` is its local path, `%f` its name in the archive, `%%` a `%`; exit status 0 means archived. |
 | `--archive-interval-ms` | `60000` | 100 to 86400000; how often the server attempts a seal and ships its files. |
-| `--archive-retention-ms` | `0` | With `--archive-dir`, how long seal records and the segments they reference are kept; a segment stays while any kept record lists it, and `0` keeps everything. |
+| `--archive-retention-ms` | `0` | 0–9223372036854775807 ms. With `--archive-dir`, the newest seal in the current chain older than this age is the pruning boundary. Earlier seals are eligible for pruning, and a segment stays while any retained seal lists it. Zero disables pruning. A positive value is refused with `--archive-command`. |
 
 The two archive flags exclude each other, and `--read-only` refuses them.
 A pass also runs when the server starts and at clean shutdown; see [WAL archive](durability/wal-archive.md#wal-archive) for what a seal record guarantees.
@@ -197,7 +199,7 @@ An archive command gets up to 30 seconds per invocation, and a clean shutdown gi
 It takes no writer lock, so it can run next to the server that writes the directory.
 It runs no recovery, checkpoints or maintenance, and reserves no revisions.
 It leaves the users file and its permissions as they are, and logs a warning when the file is not owner-only.
-GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work.
+GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work. Table-wide GET BLOCKS WHERE requires ALLOW SCAN because a read-only server does not serve secondary index lookups.
 COMMIT, ROLLBACK, UNWATCH and ACK answer as they do when nothing is open, because no transaction or watch can start.
 Every other statement answers `INVALID_ARGUMENT reason=invalid_argument <statement> is not available: the server opened its data directory read-only`, including WATCH, BEGIN, FLUSH WAL and BACKUP.
 
@@ -213,7 +215,7 @@ Until then, a table the writer dropped returns an error, and in a table it alter
 
 A directory whose last writer stopped without closing it needs recovery, which only a writer runs.
 `--read-only` refuses such a directory with a message saying so; start the server once without `--read-only` to recover it.
-It also refuses a directory with a pending Windows swap until a writer finishes it.
+It also refuses a directory with a pending guarded swap or promotion until a writer finishes it.
 The same refusal appears while a writer is recovering a table or finishing a migration; try again once it has.
 With `--auth scram` the directory must already have users, because `--read-only` does not create the first administrator.
 
@@ -223,7 +225,7 @@ With `--auth scram` the directory must already have users, because `--read-only`
 |---|---|---|
 | `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Transaction lifetime from BEGIN, also for BEGIN READ ONLY. Expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
 | `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, rectangular GET BLOCKS or AGGREGATE, including empty cells and cells visited by a page. |
-| `--max-area-response-bytes` | `67108864` | Complete encoded GET AREA, GET BLOCKS or AGGREGATE reply, including metadata, page headers and cursor. Also bounds RETURNING. |
+| `--max-area-response-bytes` | `67108864` | Byte limit for GET AREA, every GET BLOCKS form, AGGREGATE and RETURNING rows, including framing. GET BLOCK and SCAN CHUNKS have separate fixed limits. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
 | `--txn-max-read-chunks` | `8192` | Distinct table and chunk-coordinate pairs read by one transaction. BEGIN READ ONLY keeps no read set and has no such limit. |
 | `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state, block observations and edits, and block commit staging for one transaction. |

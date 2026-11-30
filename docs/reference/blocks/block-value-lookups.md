@@ -6,9 +6,24 @@ GET BLOCKS FROM table WHERE condition [COLUMNS column, ...] [LIMIT n] [AFTER 'cu
 
 The statement requires READ. Check HELLO for `block_value_lookup` before sending it. It returns a page of rows `[x, y(, z), values...]` for present blocks with coordinates in the signed 64-bit range. Values follow COLUMNS or table schema order. Options may appear in any order, once each.
 
-```cql
-CREATE INDEX by_kind ON terrain (kind)
-GET BLOCKS FROM terrain WHERE kind = 1 AND height > 10 COLUMNS height LIMIT 100
+Run this example as an administrator on a writer where `lookup_demo` is unused. The output shows versions from a fresh data directory.
+
+```cql docs-check
+ENABLE FEATURE 'secondary_indexes'
+CREATE TABLE lookup_demo (height i16, label text(16)) CHUNK 2 x 2
+SET BLOCK 0 0 IN lookup_demo height = 12, label = 'apple'
+SET BLOCK 2 0 IN lookup_demo height = 8, label = 'apricot'
+CREATE INDEX by_label ON lookup_demo (label PREFIX 2)
+--json GET BLOCKS FROM lookup_demo WHERE label = 'apple' COLUMNS height LIMIT 100
+```
+
+```output
+OK
+OK
+1
+2
+OK
+{"rows":[[0,0,12]],"more":false,"after":null}
 ```
 
 Put the preferred indexed comparison first in a top-level AND. The first usable conjunct chooses one [secondary index](../tables/secondary-indexes.md#secondary-indexes). A bare block column compared with a literal or binary parameter by `=`, `<`, `<=`, `>` or `>=` qualifies on either side. A bare column also qualifies with BETWEEN, IN, or IS NOT NULL. Bool and bits columns support equality, IN and IS NOT NULL. IS NOT NULL on a float column needs a scan or another usable conjunct because it can match NaN. Null or NaN operands cannot match equality or an ordered comparison. The server checks the complete condition on candidates, including other AND terms and any nested OR.

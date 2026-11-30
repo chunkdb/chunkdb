@@ -25,7 +25,7 @@ A table's chunk geometry determines which blocks belong together.
 
 ALTER can wait for running table statements before publishing a schema change.
 A failure leaving the table unavailable fences it until RECOVER TABLE or a writer restart.
-Named migrations record one repeatable metadata change and completion together.
+Named migrations record one or more metadata steps and their completion together.
 
 WATCH streams committed changes in revision order; slot watches deliver only durable changes.
 A multi-table backup takes one common cut and records each copied table's completed revision.

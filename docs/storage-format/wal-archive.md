@@ -13,11 +13,11 @@ A start also removes staged entries it does not recognize and names starting wit
 
 A seal record:
 
-1. `CKAS`, format `5:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
+1. `CKAS`, format `u16` (4 without time certification, 5 with it), zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
 2. Users file name and ledger file name, each length `u8` and name, empty when absent; table count `u32`.
 3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`, the file entries, then the retained deletion floor `u64`. A newly sealed table records its current floor. Other entries write zero.
 4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`, then SHA-256 of the whole file (32 bytes).
-5. The publisher records a 32-byte SHA-256 coverage digest over the preceding bytes, followed by a CRC32 over the record including the coverage digest. The coverage digest commits each file inventory to this seal and its predecessor. A reader checks both values.
+5. The publisher records a 32-byte SHA-256 coverage digest over the preceding bytes, followed by a CRC32 over the record including the coverage digest. This covers the listed file digests and the predecessor's capture time. A reader checks both values.
 
 A table name and a known epoch each appear at most once; after a failed rename, a second fenced name for the same epoch carries no epoch, position or file list.
 Metadata names use their exact writer spelling and bind to the file bytes by SHA-256. A table inventory accepts canonical WAL segment names, base descriptor names, pinned image names (`C_<coordinates>.<first>.chk`) and content-named table manifests. An image base of a segment used for restore must match its descriptor's identity, length and SHA-256.
@@ -30,9 +30,9 @@ Format 5 uses the same layout as 4 and gives a positive time bound B in a sealed
 `retention` is a local CKBP version 1 record. Its paths name seals, segments, descriptors and pinned images awaiting removal in the bound destination. It records no tables and stores zero lengths and checksums.
 `time-floor` is local to the chain. Its 16 bytes are `CKVR`, a nonzero Unix millisecond floor `u64`, and a CRC32 `u32` over the first 12 bytes. The writer syncs the floor before staging any seal that relies on it. A continuing time archive refuses startup if the file is missing or damaged, or if the floor is below the published chain floor or a staged seal's bound.
 Starting with archiving enables directory incompatibility bit `0x800` (`wal_archive`). `ENABLE FEATURE 'wal_archive_time'` sets directory bit `0x4000`. A subsequent start with archiving uses time certificates. Both bits remain set when the current chain ends.
-`last` is a local format-3 seal record with the file lists and detached entries omitted. Format 3 omits file digests, deletion floors and the seal coverage digest. The original format-3 archiver did not ship pinned images. Exact-seal restore accepts format 3 using its file CRCs and replay boundaries. Revision restore requires format 4 or newer, and time restore requires format 5, starting at the backup anchor. Revision and time selection also check the subsequent seal records of that chain.
+`last` is a local format-3 seal record with the file lists and detached entries omitted. Format 3 omits file digests, deletion floors and the seal coverage digest. The original format-3 archiver did not ship pinned images. Exact-seal restore accepts formats 3, 4, and 5. With format 3 it uses the recorded file CRCs and replay boundaries. Revision restore requires format 4 or 5, and time restore requires format 5, starting at the backup anchor. Revision and time selection also check the subsequent seal records of that chain.
 
-Retention takes k, the newest record captured before now minus `--archive-retention-ms`, and considers older records oldest first.
+Retention takes k, the newest record in the current chain captured before the new seal's capture time minus `--archive-retention-ms`, and considers earlier records oldest first.
 If an older segment still needs protection for an unavailable table or an epoch present only in the newest catalog, the new record re-lists its segment, descriptor and pinned image when listed before the older record can be pruned.
 If those files were listed by a format-3 seal, retention keeps that seal and its successor chain while it still needs to preserve the files.
 For a table sealed both at k and now, an older record containing a segment above k's seal point still holds the pruning boundary.

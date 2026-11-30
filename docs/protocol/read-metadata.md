@@ -15,8 +15,10 @@ The frontier includes terminal reservation gaps but never crosses an unfinished 
 | BLOCK WITH VERSION | `[chunk_version, row_or_null]`. |
 | BLOCK WITH SCHEMA | `[schema_version, row_or_null]`. |
 | BLOCK with both | `[chunk_version, schema_version, row_or_null]`, regardless of clause order. |
-| AREA or BLOCKS | An array of `[coordinates..., form]` rows. LIMIT or AFTER returns a map with `chunks`, `more`, `after`, in that order. |
-| AREA or BLOCKS WITH SCHEMA | `[schema_version, result]`, with the same array or page map. |
+| AREA or BLOCKS with TO | An array of `[coordinates..., form]` rows. LIMIT or AFTER returns a map with `chunks`, `more`, `after`, in that order. |
+| AREA or BLOCKS with TO and WITH SCHEMA | `[schema_version, result]`, with the same array or page map. |
+
+See [point-list reads](block-batches.md) and [lookups by value](secondary-indexes.md#block-lookups-by-value) for the other GET BLOCKS replies.
 
 Versions and rows share the chunk read or transaction snapshot boundary; schemas remain pinned by the table lease.
 Transaction-private modified chunks have null versions until committed.
