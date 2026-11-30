@@ -29,6 +29,7 @@ With prefix `n`, the key encodes the first `min(n, value byte length)` bytes. Ea
 For fixed-width column keys and for prefix keys, every full data block in a run has the same byte size. A lookup seeks by that stride and verifies a data block's CRC32 before using its first entry as a separator. Both kinds use version 1 index manifests and runs. The prefix in their headers matches the table definition and is zero for a fixed-width column.
 
 A manifest larger than 448 bytes or whose epoch, dims, index id, column id or prefix differ from the table's, an index still building, or a listed run whose size, SHA-256, header, footer or chunk table does not check is rebuilt; the recorded schema version does not decide this.
+While hashing a prefix run, admission validates each data block's size and CRC32 and every key's length, escapes, terminator and padding. An invalid key triggers a rebuild.
 The verifier checks each run’s block checksums, block index and order. It requires persisted coverage at or above the revision of each checkpoint image and each retained deletion boundary. It compares ordered entry digests at matching recovered revisions and validates WAL-only state by replay.
 A run is written under a temporary name, synced, renamed and its directory synced before the manifest that lists it replaces the previous one the same way.
 On writer open, the manifest records any higher generation found in an unlisted run before that run is removed.

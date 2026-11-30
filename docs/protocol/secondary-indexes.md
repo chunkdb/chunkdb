@@ -26,4 +26,4 @@ ALLOW SCAN grants permission to scan when a usable plan is unavailable. An index
 
 Without the HELLO opt-in or an explicit ALLOW SCAN, existing connections retain coordinate scans for rectangular GET BLOCKS WHERE. Rectangles covering at most 16 chunks use coordinate reads. The rectangular reply shape is unchanged in all modes.
 
-`BUSY reason=index_changed` means an indexed publication overlapped candidate recheck. `BUSY reason=index_resource` means the run could not be read because file or system resources were temporarily exhausted. Retry the same page in either case. `BUSY reason=reply_budget` can also occur before any rows are collected when lookup working memory cannot be admitted.
+`BUSY reason=index_changed` means an indexed publication overlapped candidate recheck. `BUSY reason=index_resource` means the run could not be read because file or system resources were temporarily exhausted. Retry the same page in either case. `BUSY reason=reply_budget` can also occur before any rows are collected when lookup working memory cannot be admitted. Prefix lookups admit their key range storage before constructing the ranges.

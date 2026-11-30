@@ -33,6 +33,7 @@ constexpr std::size_t kRunFooterBytes = 44U;
 // An entry block holds at most this many entries or about this many bytes.
 constexpr std::size_t kBlockEntries = 512U;
 constexpr std::size_t kBlockBytes = 64U * 1024U;
+constexpr std::uint32_t kSpillBatchEntries = 4096U;
 constexpr std::size_t kMaxEntryBytes = 2U + kMaxEncodedIndexKeyBytes + 3U * 8U + 12U;
 constexpr std::size_t kMaxBlockBody = kBlockBytes - 1U + kMaxEntryBytes;
 constexpr std::string_view kManifestName = "manifest";
@@ -42,6 +43,10 @@ constexpr std::string_view kRunPrefix = "run-";
 
 bool BlockFull(std::size_t entries, std::size_t bytes) noexcept {
     return entries == kBlockEntries || bytes >= kBlockBytes;
+}
+
+std::uint64_t FixedEntriesPerBlock(std::uint64_t entry_bytes) noexcept {
+    return std::min<std::uint64_t>(kBlockEntries, (kBlockBytes + entry_bytes - 1U) / entry_bytes);
 }
 
 struct FenceOnFailure {
@@ -253,6 +258,7 @@ class RunReader {
         return false;
     }
     [[nodiscard]] bool MatchesDigest(const IndexRunRef& ref) {
+        if (prefix_ != 0U) return MatchesPrefixDigest(ref);
         std::uint64_t bytes = 0U;
         return FileDigest(input_, &bytes) == ref.sha256 && bytes == ref.bytes;
     }
@@ -262,8 +268,7 @@ class RunReader {
     template <typename Before>
     void SeekFixed(std::size_t key_bytes, const Before& before) {
         fixed_entry_bytes_ = 2U + key_bytes + row_bytes();
-        fixed_entries_per_block_ = std::min<std::uint64_t>(
-            kBlockEntries, (kBlockBytes + fixed_entry_bytes_ - 1U) / fixed_entry_bytes_);
+        fixed_entries_per_block_ = FixedEntriesPerBlock(fixed_entry_bytes_);
         const auto blocks = entry_count_ == 0U ? 0U : 1U + (entry_count_ - 1U) / fixed_entries_per_block_;
         const auto data_bytes = block_index_at_ - blocks_at_;
         if (blocks != block_count_ || blocks * 12U > data_bytes ||
@@ -336,8 +341,6 @@ class RunReader {
             const auto [entries, body] = BlockSize(block_at);
             (void)entries;
             const auto first = take(key + row_bytes());
-            if (prefix_ != 0U && !IsPrefixIndexKey(std::span(first).first(key), prefix_))
-                throw std::runtime_error("index run block index has an invalid prefix key");
             const std::size_t first_bytes = 2U + first.size();
             if (first_bytes > body) throw std::runtime_error("index run first entry is truncated");
             const auto actual = ReadRange(input_, block_at + 8U, first_bytes, "index run first entry");
@@ -356,6 +359,49 @@ class RunReader {
   private:
     [[nodiscard]] std::uint64_t row_bytes() const noexcept { return dims_ * 8U + 12U; }
 
+    [[nodiscard]] bool MatchesPrefixDigest(const IndexRunRef& ref) {
+        crypto::Sha256 digest;
+        const auto hash_range = [&](std::uint64_t at, std::uint64_t end) {
+            for (; at < end;) {
+                const auto bytes = std::min<std::uint64_t>(kBlockBytes, end - at);
+                digest.Update(ReadRange(input_, at, bytes, "index run digest"));
+                at += bytes;
+            }
+        };
+        hash_range(0U, blocks_at_);
+        const auto entry_bytes = 2U + IndexPrefixKeyBytes(prefix_) + row_bytes();
+        const auto per_block = FixedEntriesPerBlock(entry_bytes);
+        std::uint64_t remaining = entry_count_;
+        std::uint64_t at = blocks_at_;
+        for (std::uint32_t i = 0U; i < block_count_; ++i) {
+            const auto [count, body] = BlockSize(at);
+            if (count != std::min(per_block, remaining) || body != count * entry_bytes)
+                throw std::runtime_error("prefix index data block has another size");
+            const auto bytes = ReadCheckedDataBlock(at, body);
+            Reader entries(std::span<const std::uint8_t>(bytes).subspan(8U, body), "prefix index data block");
+            for (std::uint32_t entry = 0U; entry < count; ++entry) {
+                const auto key = entries.Bytes(entries.U16());
+                if (!IsPrefixIndexKey(key, prefix_)) throw std::runtime_error("index run entry has an invalid prefix key");
+                (void)entries.Bytes(row_bytes());
+            }
+            digest.Update(bytes);
+            at += bytes.size();
+            remaining -= count;
+        }
+        if (at != block_index_at_ || remaining != 0U)
+            throw std::runtime_error("prefix index run has inconsistent block extents");
+        hash_range(at, ref.bytes);
+        return digest.Finish() == ref.sha256 && input_.Size() == ref.bytes;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> ReadCheckedDataBlock(std::uint64_t at, std::size_t body) {
+        const std::size_t payload_end = 8U + body;
+        auto block = ReadRange(input_, at, payload_end + 4U, "index run block");
+        Reader crc{std::span<const std::uint8_t>(block).subspan(payload_end), "index run block"};
+        RequireCrc(std::span(block).first(payload_end), crc.U32(), "index run block");
+        return block;
+    }
+
     [[nodiscard]] std::pair<std::vector<std::uint8_t>, std::uint32_t> ReadDataBlock() {
         const auto [count, body] = BlockSize(offset_);
         if (fixed_entry_bytes_ != 0U) {
@@ -364,11 +410,7 @@ class RunReader {
             if (count != expected || body != count * fixed_entry_bytes_)
                 throw std::runtime_error("fixed-width index data block has another size");
         }
-        const std::size_t payload_end = 8U + body;
-        auto block = ReadRange(input_, offset_, payload_end + 4U, "index run block");
-        Reader crc{std::span<const std::uint8_t>(block).subspan(payload_end), "index run block"};
-        RequireCrc(std::span(block).first(payload_end), crc.U32(), "index run block");
-        return {std::move(block), count};
+        return {ReadCheckedDataBlock(offset_, body), count};
     }
 
     void RequireKey(const IndexEntry& entry) const {
@@ -602,14 +644,16 @@ void VisitFixedIndexEntries(const ChunkLayout& layout, std::size_t column_index,
 
 template <typename Visit>
 void VisitVarIndexValues(const ChunkLayout& layout, const Column& column, std::span<const std::uint8_t> presence,
-    const ChunkVars& vars, const Visit& visit) {
+    const ChunkVars& vars, const Visit& visit, std::uint32_t first = 0U,
+    std::uint32_t last = std::numeric_limits<std::uint32_t>::max()) {
     if (presence.empty()) return;
-    auto at = vars.lower_bound({.column_id = column.id});
+    last = std::min(last, static_cast<std::uint32_t>(layout.block_count()));
+    auto at = vars.lower_bound({.column_id = column.id, .block_index = first});
     // Stop at the next column. Pull values in block order without copying the VARS entries.
     const auto next = [&]() -> std::optional<ChunkVars::Entry> {
         if (at == vars.end()) return std::nullopt;
         const auto value = *at;
-        if (value.key.column_id != column.id) return std::nullopt;
+        if (value.key.column_id != column.id || value.key.block_index >= last) return std::nullopt;
         ++at;
         return value;
     };
@@ -621,7 +665,7 @@ void VisitVarIndexValues(const ChunkLayout& layout, const Column& column, std::s
         }
         return;
     }
-    for (std::uint32_t block = 0U; block < layout.block_count(); ++block) {
+    for (std::uint32_t block = first; block < last; ++block) {
         std::span<const std::uint8_t> bytes;
         if (value && value->key.block_index == block) {
             bytes = value->value;
@@ -631,6 +675,18 @@ void VisitVarIndexValues(const ChunkLayout& layout, const Column& column, std::s
     }
 }
 
+template <typename Visit>
+void VisitVarIndexEntries(const ChunkLayout& layout, const Column& column, std::uint32_t prefix,
+    const ChunkCoord& coord, std::span<const std::uint8_t> presence, const ChunkVars& vars, const Visit& visit,
+    std::uint32_t first = 0U, std::uint32_t last = std::numeric_limits<std::uint32_t>::max()) {
+    VisitVarIndexValues(layout, column, presence, vars,
+        [&](std::uint32_t block, std::span<const std::uint8_t> bytes) {
+            IndexEntry entry{.coord = coord, .block = block};
+            AppendVarIndexKey(bytes, prefix, &entry.key);
+            visit(std::move(entry));
+        }, first, last);
+}
+
 void VisitIndexEntries(const ChunkLayout& layout, std::size_t column_index, std::uint32_t prefix,
     const ChunkCoord& coord, std::span<const std::uint8_t> presence, std::span<const std::uint8_t> payload,
     const ChunkVars& vars, const std::function<void(IndexEntry&&)>& visit) {
@@ -638,12 +694,7 @@ void VisitIndexEntries(const ChunkLayout& layout, std::size_t column_index, std:
         VisitFixedIndexEntries(layout, column_index, coord, presence, payload, visit);
         return;
     }
-    VisitVarIndexValues(layout, layout.schema().columns.at(column_index), presence, vars,
-        [&](std::uint32_t block, std::span<const std::uint8_t> bytes) {
-            IndexEntry entry{.coord = coord, .block = block};
-            AppendVarIndexKey(bytes, prefix, &entry.key);
-            visit(std::move(entry));
-        });
+    VisitVarIndexEntries(layout, layout.schema().columns.at(column_index), prefix, coord, presence, vars, visit);
 }
 
 }  // namespace
@@ -881,8 +932,8 @@ std::vector<IndexEntry> SecondaryIndex::EntriesOf(const ChunkState& state, const
 
 void SecondaryIndex::ReplaceFromSource(const ChunkCoord& coord, const ChunkState& state) {
     if (!read_only_ && rebuild_delta_bytes_ != 0U && key_bytes_ != 0U) {
-        const auto present = PresentBlockCount(state.presence_bitmap);
-        const auto bytes = StageBytes(present, key_bytes_);
+        const auto entries = StagingEntries(PresentBlockCount(state.presence_bitmap), state.vars);
+        const auto bytes = StageBytes(entries, key_bytes_);
         if (bytes >= rebuild_delta_bytes_ || delta_bytes_ >= rebuild_delta_bytes_ - bytes) Flush();
         if (bytes >= rebuild_delta_bytes_) {
             auto prepared = PrepareRun(state.version, 1U, [&](const auto& visit) {
@@ -893,10 +944,58 @@ void SecondaryIndex::ReplaceFromSource(const ChunkCoord& coord, const ChunkState
             return;
         }
         Replace(coord, state.version, ChunkIndexEntries(layout_, column_index_, identity_.prefix, coord,
-            state.presence_bitmap, state.payload, state.vars, present));
+            state.presence_bitmap, state.payload, state.vars, entries));
         return;
     }
     Replace(coord, state.version, EntriesOf(state, coord));
+}
+
+void SecondaryIndex::ReplaceFromPrefixBuild(const ChunkCoord& coord, std::uint64_t revision,
+    const IndexChunkSource::ReadPrefixChunk& read) {
+    std::size_t entries = 0U;
+    read(coord, revision, [&](std::span<const std::uint8_t> presence, const ChunkVars& vars) {
+        entries = StagingEntries(PresentBlockCount(presence), vars);
+    });
+    const auto bytes = StageBytes(entries, key_bytes_);
+    const auto budget = rebuild_delta_bytes_;
+    const bool spill = budget != 0U && bytes >= budget;
+    if (budget != 0U && (spill || delta_bytes_ >= budget - bytes)) Flush();
+    const auto& column = layout_.schema().columns[column_index_];
+    const auto collect = [&](std::vector<IndexEntry>& batch, std::uint32_t first, std::uint32_t last) {
+        CheckCancelled();
+        read(coord, revision, [&](std::span<const std::uint8_t> presence, const ChunkVars& vars) {
+            VisitVarIndexEntries(layout_, column, identity_.prefix, coord, presence, vars,
+                [&](IndexEntry&& entry) { batch.push_back(std::move(entry)); }, first, last);
+        });
+    };
+    const auto blocks = static_cast<std::uint32_t>(layout_.block_count());
+    if (spill) {
+        auto prepared = PrepareCollectedRun(1U, [&](const auto& emit, const auto& append) {
+            std::vector<IndexEntry> batch;
+            batch.reserve(kSpillBatchEntries);
+            std::uint32_t count = 0U;
+            for (std::uint32_t first = 0U; first < blocks; first += kSpillBatchEntries) {
+                collect(batch, first, std::min(blocks, first + kSpillBatchEntries));
+                count += static_cast<std::uint32_t>(batch.size());
+                for (auto& entry : batch) append(std::move(entry));
+                batch.clear();
+            }
+            emit({coord, revision, count});
+        });
+        prepared.Publish();
+        Flush();
+        return;
+    }
+    std::vector<IndexEntry> resident;
+    resident.reserve(entries);
+    if (entries > kSpillBatchEntries) {
+        for (std::uint32_t first = 0U; first < blocks; first += kSpillBatchEntries)
+            collect(resident, first, std::min(blocks, first + kSpillBatchEntries));
+    } else if (entries != 0U) {
+        collect(resident, 0U, blocks);
+    }
+    std::sort(resident.begin(), resident.end(), IndexEntryLess);
+    Replace(coord, revision, std::move(resident));
 }
 
 void SecondaryIndex::RefreshCovers(const IndexChunkSource& source, OpenReport* report) {
@@ -962,7 +1061,9 @@ void SecondaryIndex::RebuildFromSource(const IndexChunkSource& source) {
     manifest_ = IndexManifest{.identity = identity_, .state = IndexState::kBuilding, .generation = issued_};
     source.for_each([&](const ChunkCoord& coord, std::uint64_t revision, bool populated) {
         CheckCancelled();
-        if (populated) {
+        if (populated && source.read_prefix) {
+            ReplaceFromPrefixBuild(coord, revision, source.read_prefix);
+        } else if (populated) {
             const auto state = source.read(coord);
             if (!state.presence_bitmap.empty()) ReplaceFromSource(coord, state);
         } else if (source.retain_empty_revisions && revision != 0U) {
@@ -998,10 +1099,15 @@ SecondaryIndex::DeltaChunk SecondaryIndex::MakeDeltaChunk(
     return {.revision = revision, .entries = std::move(entries), .bytes = bytes};
 }
 
-std::size_t SecondaryIndex::StageBytes(std::size_t present, std::size_t key_bytes) noexcept {
+std::size_t SecondaryIndex::StageBytes(std::size_t entries, std::size_t key_bytes) noexcept {
     // Account for the batch slot, both tree nodes and allocator overhead.
     constexpr std::size_t nodes = 2U * sizeof(ChunkCoord) + sizeof(DeltaChunk) + sizeof(Cover) + 12U * sizeof(void*);
-    return sizeof(PreparedChunk) + nodes + present * (sizeof(IndexEntry) + key_bytes + 2U * sizeof(void*));
+    return sizeof(PreparedChunk) + nodes + entries * (sizeof(IndexEntry) + key_bytes + 2U * sizeof(void*));
+}
+
+std::size_t SecondaryIndex::StagingEntries(std::size_t present, const ChunkVars& vars) const noexcept {
+    if (identity_.prefix == 0U || !layout_.schema().columns[column_index_].nullable) return present;
+    return std::min(present, vars.ColumnEntryCount(identity_.column_id));
 }
 
 SecondaryIndex::PreparedChunk SecondaryIndex::PrepareChunk(
@@ -1214,6 +1320,25 @@ void SecondaryIndex::PreparedRun::RemoveFile::operator()(std::filesystem::path* 
 
 SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
     std::uint64_t revision, std::size_t chunk_count, const ChunkStates& chunks) {
+    return PrepareCollectedRun(chunk_count, [&](const auto& emit, const auto& append) {
+        std::optional<ChunkCoord> previous;
+        chunks([&](const ChunkCoord& coord, std::span<const std::uint8_t> presence,
+                   std::span<const std::uint8_t> payload, const ChunkVars& vars) {
+            CheckStatementCancellation();
+            if (previous && !(*previous < coord))
+                throw std::logic_error("index staging chunks must be in coordinate order");
+            previous = coord;
+            std::uint32_t count = 0U;
+            VisitIndexEntries(layout_, column_index_, identity_.prefix, coord, presence, payload, vars, [&](IndexEntry&& entry) {
+                ++count;
+                append(std::move(entry));
+            });
+            emit({coord, revision, count});
+        });
+    });
+}
+
+SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect) {
     RequireWriter();
     if (!delta_.empty() || pending_run_)
         throw std::logic_error("flush the previous index replacements before staging a run");
@@ -1225,7 +1350,6 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
 
     // Binary merging gives a bounded number of spill files and keeps each
     // merge to two streamed inputs. None of the spill files are published.
-    constexpr std::size_t batch_entries = 4096U;
     struct Spill {
         PreparedRun::File file{};
         std::uint64_t bytes = 0U;
@@ -1260,7 +1384,7 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
         });
     };
     std::vector<IndexEntry> batch;
-    batch.reserve(batch_entries);
+    batch.reserve(kSpillBatchEntries);
     const auto spill_batch = [&] {
         std::sort(batch.begin(), batch.end(), IndexEntryLess);
         auto next = spill_run([&](const auto& emit) {
@@ -1280,23 +1404,12 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
 
     Spill sorted;
     prepared.ref_ = WriteRunFile(*prepared.file_, generation, true, chunk_count, [&](const auto& emit) {
-        std::optional<ChunkCoord> previous;
-        chunks([&](const ChunkCoord& coord, std::span<const std::uint8_t> presence,
-                   std::span<const std::uint8_t> payload, const ChunkVars& vars) {
-            CheckStatementCancellation();
-            if (previous && !(*previous < coord))
-                throw std::logic_error("index staging chunks must be in coordinate order");
-            previous = coord;
-            std::uint32_t count = 0U;
-            VisitIndexEntries(layout_, column_index_, identity_.prefix, coord, presence, payload, vars, [&](IndexEntry&& entry) {
-                ++count;
-                batch.push_back(std::move(entry));
-                if (batch.size() == batch_entries) {
-                    CheckStatementCancellation();
-                    spill_batch();
-                }
-            });
-            emit({coord, revision, count});
+        collect(emit, [&](IndexEntry&& entry) {
+            batch.push_back(std::move(entry));
+            if (batch.size() == kSpillBatchEntries) {
+                CheckStatementCancellation();
+                spill_batch();
+            }
         });
         if (!batch.empty()) spill_batch();
         for (auto& level : levels) {
@@ -1759,7 +1872,7 @@ std::vector<std::string> SecondaryIndex::Verify(const IndexChunkSource& source) 
                 std::uint32_t block = 0U;
             };
             std::vector<ValuePosition> values;
-            values.reserve(PresentBlockCount(state.presence_bitmap));
+            values.reserve(StagingEntries(PresentBlockCount(state.presence_bitmap), state.vars));
             VisitVarIndexValues(layout_, layout_.schema().columns[column_index_], state.presence_bitmap, state.vars,
                 [&](std::uint32_t block, std::span<const std::uint8_t> bytes) {
                     values.push_back({.bytes = bytes.first(std::min<std::size_t>(bytes.size(), identity_.prefix)), .block = block});

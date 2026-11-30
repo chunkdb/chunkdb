@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -44,7 +45,9 @@ class BlockFilter {
     // milliseconds.
     void Bind(std::vector<ColumnValue> parameters, std::uint64_t now_ms);
 
-    [[nodiscard]] std::optional<BlockIndexPlan> IndexPlan(std::span<const TableIndexDefinition> definitions) const;
+    // Admit prefix range storage before constructing any prefix endpoints.
+    [[nodiscard]] std::optional<BlockIndexPlan> IndexPlan(std::span<const TableIndexDefinition> definitions,
+        const std::function<void(std::size_t)>& reserve_ranges = {}) const;
     void PrepareChunk(const ChunkColumnState* chunk_columns);
     [[nodiscard]] bool Matches(const ChunkCoord& coord, std::size_t block, std::span<const std::uint8_t> payload,
         const ChunkVars& vars);

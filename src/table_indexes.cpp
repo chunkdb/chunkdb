@@ -346,7 +346,7 @@ void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
     std::uint64_t done = 0U;
     const auto progress = [&] { ReportStatementProgress({.chunks_done = done, .chunks_total = total}); };
     progress();
-    const IndexChunkSource source{
+    IndexChunkSource source{
         .for_each = [&](const auto& visit) {
             bool have_cursor = false;
             ChunkCoord cursor{};
@@ -369,10 +369,24 @@ void ChunkStore::BuildSecondaryIndex(const TableIndexDefinition& definition) {
             auto chunk = GetOrLoadRegularChunk(coord);
             auto lock = LockStatementChunkShared(chunk->mutex);
             return ChunkState{.version = chunk->version, .payload = chunk->payload,
-                .presence_bitmap = chunk->presence_bitmap, .vars = definition.prefix != 0U ? chunk->vars : ChunkVars{}};
+                .presence_bitmap = chunk->presence_bitmap};
         },
         .retain_empty_revisions = true,
     };
+    if (definition.prefix != 0U) {
+        source.read_prefix = [this, chunk = std::shared_ptr<RegularChunk>{}, current = ChunkCoord{}](
+                                 const ChunkCoord& coord, std::uint64_t revision, const auto& visit) mutable {
+            // Keep the same chunk alive across batches without keeping its lock.
+            if (!chunk || current != coord) {
+                chunk.reset();
+                chunk = GetOrLoadRegularChunk(coord);
+                current = coord;
+            }
+            auto lock = LockStatementChunkShared(chunk->mutex);
+            if (chunk->version != revision) throw std::runtime_error("chunk revision changed during prefix index build");
+            visit(chunk->presence_bitmap, chunk->vars);
+        };
+    }
     // A recycled slot may have an orphaned run from a dropped definition.
     // Rebuild always replaces it before the new definition can be admitted.
     index.Rebuild(source);

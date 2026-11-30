@@ -3243,7 +3243,8 @@ std::string CommandEngine::ExecuteStatement(
                             const auto definitions = store.index_definitions_
                                 ? std::span<const TableIndexDefinition>(*store.index_definitions_)
                                 : std::span<const TableIndexDefinition>{};
-                            const auto plan = filter->IndexPlan(definitions);
+                            const auto plan = filter->IndexPlan(definitions,
+                                [&](std::size_t bytes) { lookup_capture.Add(bytes); });
                             if (plan && session.transaction == nullptr && bounded && store.secondary_indexes_) {
                                 if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(true, plan->key_bytes));
                                 const auto& box = *selection.blocks;
@@ -4653,7 +4654,7 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
 
     const auto definitions = store.index_definitions_
         ? std::span<const TableIndexDefinition>(*store.index_definitions_) : std::span<const TableIndexDefinition>{};
-    const auto plan = filter.IndexPlan(definitions);
+    const auto plan = filter.IndexPlan(definitions, [&](std::size_t bytes) { lookup_capture.Add(bytes); });
     BlockIndexPage index_page;
     const bool scan_cursor = after && after->index_id == 0U;
     if (after && !scan_cursor) {

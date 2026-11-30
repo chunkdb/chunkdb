@@ -748,6 +748,30 @@ void TestLookupCaptureBudget() {
     assert(requested > 1024U * 1024U);
 }
 
+void TestPrefixRangePlanCaptureBudget() {
+    Fixture f;
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE t (marker u8, data bytes(300)) CHUNK 4 x 4");
+    f.Ok("CREATE INDEX by_data ON t (data PREFIX 256)");
+    std::string condition = " WHERE data IN (x''";
+    for (std::size_t i = 1U; i < 250U; ++i) condition += ", x''";
+    condition += ')';
+    constexpr std::size_t budget = 220U * 1024U;
+    for (const auto* selector : {"GET BLOCKS FROM t COLUMNS marker", "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS marker"}) {
+        std::vector<std::size_t> charges;
+        const std::function<void(std::size_t)> reserve = [&](std::size_t bytes) {
+            charges.push_back(bytes);
+            if (bytes > budget) throw ReplyAdmissionError("test budget exceeded");
+        };
+        Error(f.engine->Execute(f.session, selector + condition + "\r\n", {}, nullptr, &reserve),
+            "BUSY", "reason=reply_budget");
+        // Admit the expression first, then reject the endpoint storage. Run
+        // reader and candidate admission would already exceed one MiB.
+        assert(charges.size() == 2U && charges[0] < budget);
+        assert(charges[1] > budget && charges[1] < 1024U * 1024U);
+    }
+}
+
 void TestLookupTerminalRow() {
     QueryLimits limits;
     limits.max_area_response_bytes = 200U;
@@ -822,6 +846,7 @@ int main() {
     TestLookupTypedKeys();
     TestLookupResponseBound();
     TestLookupCaptureBudget();
+    TestPrefixRangePlanCaptureBudget();
     TestLookupTerminalRow();
     return 0;
 }

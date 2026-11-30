@@ -113,7 +113,7 @@ void SetBlockPresent(
         [](std::uint8_t byte) { return byte != 0U; });
 }
 
-std::size_t PresentBlockCount(const std::vector<std::uint8_t>& presence_bitmap) noexcept {
+std::size_t PresentBlockCount(std::span<const std::uint8_t> presence_bitmap) noexcept {
     std::size_t count = 0U;
     for (const auto byte : presence_bitmap) count += std::popcount(byte);
     return count;

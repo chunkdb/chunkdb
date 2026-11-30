@@ -53,7 +53,7 @@ SET BLOCK, DELETE BLOCK, SET CHUNK, conditional writes, transaction COMMIT, expi
 They publish the prepared replacements before finishing their producer bounds, while their chunk locks still hold, next to coordinate index publication. The component's `Replace` operation stores a complete replacement in the delta, which takes precedence over older runs. Area writes use the same mutation paths.
 Group commits can stage all members the same way once the group commit path is active.
 A mutation on a table without indexes checks one empty pointer and uses the resulting flush selection at its inline checkpoint. Independently entered checkpoints check for indexes themselves.
-An indexed write uses the number of present blocks and each key's width to reserve resident staging bytes before encoding. It takes per-table admission before chunk locks so WAL stream admission can evict another chunk's cached stream. The gate serializes indexed mutations through their WAL decision and replacement publication. Checkpoints use the independent layer lock.
+An indexed write uses each key's width and the number of present blocks to reserve resident staging bytes before encoding. For nullable prefix columns it counts the indexed column's VARS entries to size the reservation and entry vector. It takes per-table admission before chunk locks so WAL stream admission can evict another chunk's cached stream. The gate serializes indexed mutations through their WAL decision and replacement publication. Checkpoints use the independent layer lock.
 
 The writer flushes resident deltas when their estimated bytes plus a reservation reach 64 MiB per table. If one mutation's reservation reaches that limit on its own, it sorts keys in batches, merges temporary files two at a time and streams one unlisted run per index. Chunk rows and large block indexes also stream. After the WAL decision those runs form the newest layer in memory. By the next indexed mutation or a checkpoint, the writer lists the runs in their manifests and installs their coverage.
 The limit counts resident delta and staging storage. Existing coverage maps, checkpoint and merge workspace, and the chunk states being written are additional. Writer recovery and private rebuilds apply the same estimate per index before encoding a chunk. A prefix index budgets its padded key width and reads VARS entries in place when encoding a chunk.
@@ -80,13 +80,14 @@ A writer preserves a slot directory with an invalid owner and records a replacem
 An uncovered populated chunk or one with a different revision has its entries recomputed into the delta.
 A previously populated chunk that is now empty or absent is marked as having no entries.
 The comparison walks the source once and reads only populated chunks that need recomputing.
-A missing, unreadable or mismatched manifest, a run whose digest, header, table identity or index identity does not match, or an index in state `building` is rebuilt from the chunk images; the schema version a run records does not decide this (see Build and drop).
+A missing, unreadable or mismatched manifest, a run whose digest, header, table identity or index identity does not match, or an index in state `building` is rebuilt from recovered chunk state. A run with an invalid prefix key also triggers a rebuild. The schema version a run records does not decide this.
 A writer rebuild that produces a run publishes it with a `building` manifest before marking the index `ready`.
 The open report gives the rebuild reason, if any, and counts the chunks recomputed to refresh stale layers.
 
 ## Build and drop
 
 CREATE INDEX uses the exclusive table gate. It walks the coordinate index under shared chunk locks, reports completed and total populated chunks, and checks for cancellation as it goes.
+For a prefix build it borrows the chunk's presence and VARS and captures up to 4096 keys per borrow. It releases the chunk lock before sorting or writing a spill batch.
 It checks cancellation during merge and streamed output. It syncs the built layers, then publishes the definition in `table.manifest`. Cancellation before that decision leaves the definition absent and discards owned build files.
 DROP INDEX syncs the removal from the table manifest first, then deletes the index directory if its checked owner matches the table epoch and index id. A writer also uses the owner record to identify orphan directories.
 An indeterminate manifest sync fences the table and holds its catalog revision unsettled. Index DDL refreshes the catalog under the table’s DDL gate so successive index changes are observed in order.

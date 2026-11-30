@@ -89,6 +89,13 @@ std::size_t ChunkVars::LowerBound(VarKey key) const noexcept {
     return static_cast<std::size_t>(it - offsets_.begin());
 }
 
+std::size_t ChunkVars::ColumnEntryCount(std::uint32_t column_id) const noexcept {
+    const auto first = LowerBound({.column_id = column_id});
+    const auto end = column_id == std::numeric_limits<std::uint32_t>::max() ? size() :
+        LowerBound({.column_id = column_id + 1U});
+    return end - first;
+}
+
 ChunkVars::Entry ChunkVars::entry(std::size_t index) const {
     const std::uint32_t offset = offsets_.at(index);
     return Entry{

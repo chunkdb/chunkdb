@@ -982,8 +982,9 @@ void TestSecondaryIndexDDL() {
     assert((chunkdb::ReadDataDirManifest(f.dir.path())->features.incompat & chunkdb::kFeatureSecondaryIndexes) != 0U);
     assert((chunkdb::ReadStoreManifest(manifest_path)->features.incompat & chunkdb::kFeatureSecondaryIndexes) == 0U);
     ExpectError(f.Run("CREATE INDEX by_name ON world (name)"), "require PREFIX");
-    ExpectError(f.Run("CREATE INDEX by_name ON world (name PREFIX 0)"), "prefix length");
-    ExpectError(f.Run("CREATE INDEX by_name ON world (name PREFIX 257)"), "prefix length");
+    for (const auto* length : {"-1", "0", "257"})
+        ExpectError(f.Run(std::string("CREATE INDEX by_name ON world (name PREFIX ") + length + ")"),
+            "SYNTAX a prefix length must be between 1 and 256 bytes");
     ExpectError(f.Run("CREATE INDEX by_id ON world (id PREFIX 1)"), "PREFIX applies only to text and bytes");
     ExpectError(f.Run("CREATE INDEX bad ON world (missing)"), "unknown block column");
     ExpectReply(f.Run("CREATE INDEX by_id ON world (id)"), "+OK\r\n");

@@ -148,13 +148,15 @@ void IntersectRanges(std::vector<IndexKeyRange>& ranges, const IndexKeyRange& ot
 }
 
 std::optional<BlockIndexPlan> PlanConjunct(const Program& program, std::uint32_t node, const ChunkLayout& layout,
-    std::span<const TableIndexDefinition> definitions, std::span<const ColumnValue> parameters) {
+    std::span<const TableIndexDefinition> definitions, std::span<const ColumnValue> parameters,
+    const std::function<void(std::size_t)>& reserve_ranges, bool& reserved_prefix) {
     const auto& step = program.steps[node];
     auto op = step.op;
     if (op == Op::kAnd) {
         std::optional<BlockIndexPlan> selected;
         for (std::uint32_t slot = 0U; slot < step.count; ++slot) {
-            auto plan = PlanConjunct(program, Operand(program, step, slot), layout, definitions, parameters);
+            auto plan = PlanConjunct(program, Operand(program, step, slot), layout, definitions, parameters,
+                reserve_ranges, reserved_prefix);
             if (!plan) continue;
             if (!selected) selected = std::move(plan);
             else if (plan->index_id == selected->index_id) {
@@ -190,6 +192,15 @@ std::optional<BlockIndexPlan> PlanConjunct(const Program& program, std::uint32_t
         if (!Constant(program, Operand(program, step, slot))) return std::nullopt;
 
     const auto prefix = index->prefix;
+    if (prefix != 0U && reserve_ranges && !reserved_prefix) {
+        const auto widest = std::max_element(definitions.begin(), definitions.end(),
+            [](const auto& a, const auto& b) { return a.prefix < b.prefix; })->prefix;
+        // IN can retain two keys per item before deduplication. Allow for
+        // the range vectors growing while AND keeps earlier ranges alive.
+        const auto range_bytes = 4U * sizeof(IndexKeyRange) + 2U * (IndexPrefixKeyBytes(widest) + 2U * sizeof(void*));
+        reserve_ranges(program.steps.size() * range_bytes);
+        reserved_prefix = true;
+    }
     const auto* fixed = layout.FixedColumnAt(input.slot);
     BlockIndexPlan plan{.index_id = index->id, .column = input.slot, .prefix = prefix,
         .key_bytes = fixed ? (fixed->width + 7U) / 8U : IndexPrefixKeyBytes(prefix)};
@@ -243,9 +254,12 @@ void BlockFilter::Bind(std::vector<ColumnValue> parameters, std::uint64_t now_ms
     now_ms_ = now_ms;
 }
 
-std::optional<BlockIndexPlan> BlockFilter::IndexPlan(std::span<const TableIndexDefinition> definitions) const {
+std::optional<BlockIndexPlan> BlockFilter::IndexPlan(std::span<const TableIndexDefinition> definitions,
+    const std::function<void(std::size_t)>& reserve_ranges) const {
     if (definitions.empty() || !CanSkipRows(plan_.program())) return std::nullopt;
-    return PlanConjunct(plan_.program(), plan_.program().root, geometry_.layout(), definitions, parameters_);
+    bool reserved_prefix = false;
+    return PlanConjunct(plan_.program(), plan_.program().root, geometry_.layout(), definitions, parameters_,
+        reserve_ranges, reserved_prefix);
 }
 
 std::optional<ChunkCoord> LookupBlockPoint(const Geometry& geometry, const ChunkCoord& coord, std::size_t block) {

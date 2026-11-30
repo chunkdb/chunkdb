@@ -1469,8 +1469,10 @@ class Parser {
                 create.column = Name("a block column name");
                 if (Accept("prefix")) {
                     const auto column = Peek().column;
-                    create.prefix = static_cast<std::uint32_t>(Unsigned("a prefix length", kMaxIndexKeyBytes));
-                    if (create.prefix == 0U) Fail(column, "a prefix length must be between 1 and 256 bytes");
+                    const auto length = IntegerToken("a prefix length");
+                    if (length.negative || length.magnitude == 0U || length.magnitude > kMaxIndexKeyBytes)
+                        Fail(column, "a prefix length must be between 1 and " + std::to_string(kMaxIndexKeyBytes) + " bytes");
+                    create.prefix = static_cast<std::uint32_t>(length.magnitude);
                 }
                 ExpectToken(TokenKind::kClose, ")");
                 return create;
