@@ -73,7 +73,7 @@ REPLICATION permits [WATCH table REPLICATION](reference/feed/watch-replication.m
 | SHOW TABLE STATS | READ on the table, or MONITOR |
 | WATCH SLOT on a slot another user owns | READ on the table and ADMIN on all tables |
 | SET BLOCK, DELETE BLOCK, SET CHUNK | WRITE on the table |
-| ALTER TABLE, DROP TABLE, RECOVER TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT, CREATE INDEX, DROP INDEX | ADMIN on the table |
+| ALTER TABLE, DROP TABLE, RECOVER TABLE, PROMOTE TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT, CREATE INDEX, DROP INDEX | ADMIN on the table |
 | CREATE TABLE | ADMIN on the name, on a matching prefix, or on all tables; WITH follower also needs REPLICATION |
 | APPLY | REPLICATION |
 | WATCH table REPLICATION | REPLICATION on `*` for the life of the watch |

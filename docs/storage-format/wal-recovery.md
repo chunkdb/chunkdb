@@ -14,7 +14,7 @@ Accepted frames are atomic even when their bodies are large; a discarded frame c
 
 Repair truncates to the accepted boundary and syncs it; when backup hard links pin the inode, destructive truncation uses a synced replacement inode.
 Archived WALs are closed segments and require complete valid framing throughout; the live trailing-append policy does not apply to them.
-Persisted revisions survive eviction and restart; a missing chunk artifact gets a fresh revision when loaded.
+Persisted revisions survive eviction and restart. A never-written coordinate gets a revision on its first committed write. An empty coordinate with a retained tombstone keeps the tombstone's revision.
 The store clock reserves ranges of 65536 tokens durably before issuing tokens and advances past any recovered revision at or above its ceiling.
 When half a range is left below the ceiling, a separate thread writes the next ceiling with the same syncs; writers below the ceiling do not wait for it, and no token of the new range is issued before its write completes.
 A writer that reaches the ceiling waits until a durable range has a token it can use.

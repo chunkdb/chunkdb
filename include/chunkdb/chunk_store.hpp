@@ -52,6 +52,11 @@ struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
 
+namespace detail {
+// Keep the shared registry's bucket chains short as large chunks accumulate.
+inline constexpr float kLargeChunkRegistryMaxLoadFactor = 0.5F;
+}  // namespace detail
+
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
 // MinGW winpthreads shared_mutex has shown unstable lock assertions under high contention
@@ -1465,6 +1470,7 @@ class ChunkStore {
     friend struct UnsyncedTestAccess;
     friend class WalArchiver;
     friend struct TableIndexTestAccess;
+    friend struct LargeChunkCacheTestAccess;
 
     struct ArchiveSeal {
         // Every frame at or below it is in a sealed segment.

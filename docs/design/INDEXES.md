@@ -95,6 +95,8 @@ DROP INDEX of a ready definition syncs the removal from the table manifest first
 An indeterminate manifest sync fences the table and holds its catalog revision unsettled. Index DDL refreshes the catalog under the table’s DDL gate so successive index changes are observed in order.
 ALTER TABLE that drops, renames or changes the type of an indexed column is refused while the index exists, naming it. Other schema changes keep the index.
 
+A build designed to continue after its caller stops waiting could first persist a definition in state `building` and have writers maintain it while the scan catches up. Writer reopen could then resume the published incomplete build.
+
 ## Query reads
 
 Fixed-width column runs and prefix runs have a constant entry width and a fixed number of entries per full data block. A seek binary-searches the first entries in checksum-verified data blocks. A page merges the runs with a bounded set of residents from the delta, skipping entries shadowed by newer committed resident or listed layers. It rechecks candidates from an unlisted run and the layers it may shadow against the authoritative value. Candidate discovery copies bounded positions and records the publication counter under the layer lock. Candidate rechecks hold neither the layer lock nor mutation admission. Before a reply is admitted, a short acquisition of mutation admission validates the counter. A publication anywhere in the table invalidates the page, including an insertion that was absent from the copied candidates. The server returns BUSY, without retrying the statement internally.

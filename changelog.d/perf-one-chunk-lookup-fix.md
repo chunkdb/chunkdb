@@ -1,0 +1,3 @@
+- Shorten the coordinate hash dependency chain on cached chunk lookups and reuse the process-derived hash salts when creating maps. (#324)
+- Extend the chunk-map benchmark with per-run bucket paths and controls for bucket reduction. (#324)
+- Use a lower load factor for the large-chunk registry and report lookup timing distributions across fixed benchmark seeds. (#324)

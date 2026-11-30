@@ -14,7 +14,7 @@ Each column is encoded in this order:
 | default, only with bit 2 | length `u32`, then bytes: fixed value takes `ceil(width/8)` with unused bits zero; text is UTF-8; variable defaults fit the declared maximum |
 
 Bit 3 is valid only on a block column of kind unsigned, size 64, not nullable, with bit 2 and an 8-byte zero default; writes replace that zero with the commit time.
-At least one column is fixed-width; the sum of fixed widths per block is at most 65535 bits.
+The block domain needs at least one fixed-width column. Each domain has at most 65535 fixed-width bits per row.
 Columns keep their IDs through renames and type changes; dropped IDs are not reused.
 
 ## Column kinds
@@ -49,7 +49,7 @@ A step is `change_count:u32` (1–2048), then that many changes. Each change sta
 | 8 | drop check (block columns only) | `position:u32` (index in the check list), encoded check |
 
 A check is `name_length:u8`, a name under the column-name rule, `expression_length:u32` (at most 16384) and the condition's UTF-8 text.
-Both domains have the same revision; at every step exactly one domain changes columns and the other records that marker.
+Both domains have the same revision. Each step changes one domain's columns or the block domain's checks. The other domain records the marker.
 
 For column changes, position identifies the slot in the applicable column list.
 Translating across an attribute change, a column that becomes nullable sets validity for every present block and stores empty text and bytes values as entries; one that stops being nullable drops validity and the entries of empty values.

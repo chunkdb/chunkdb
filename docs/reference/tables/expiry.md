@@ -3,7 +3,26 @@
 With `expire_column = c`, the server deletes each block on a primary table whose column `c` holds a time t with 0 < t <= now, in Unix milliseconds.
 A follower receives these deletes through [APPLY](../feed/apply.md#apply).
 NULL and 0 never expire; for a time to live, write `expires = NOW() + ttl_ms`.
-Reads do not filter: an expired block stays visible until its deletion, so test `expires > NOW()` in WHERE when that matters.
+An expired block stays visible until the sweep deletes it. This table-wide lookup uses ALLOW SCAN because its OR condition needs a scan. The example leaves expiry disabled so the query can test a stored expired value.
+
+```cql docs-check
+CREATE TABLE expiry_demo (kind u8, expires u64 NULL) CHUNK 2 x 2
+SET BLOCK 0 0 IN expiry_demo kind = 1, expires = NULL
+SET BLOCK 1 0 IN expiry_demo kind = 2, expires = 0
+SET BLOCK 0 1 IN expiry_demo kind = 3, expires = 1
+SET BLOCK 1 1 IN expiry_demo kind = 4, expires = 18446744073709551615
+--json GET BLOCKS FROM expiry_demo WHERE expires IS NULL OR expires = 0 OR expires > NOW() COLUMNS kind ALLOW SCAN
+```
+
+```output
+OK
+1
+2
+3
+4
+{"rows":[[0,0,1],[1,0,2],[1,1,4]],"more":false,"after":null}
+```
+
 The shared maintenance workers sweep each such table, one sweep at a time, the next starting about a second after the previous one ended.
 A sweep reads every populated chunk in coordinate order, at most 64 chunks per worker turn, and other tables' work runs between its turns.
 Each chunk with expired blocks is one ordinary commit, decided under its chunk lock, so a write that moves the time ahead first keeps its block.

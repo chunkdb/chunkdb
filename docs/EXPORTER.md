@@ -6,7 +6,7 @@ It ships beside `chunkdb_server` in the release archives and the Docker image.
 
 ## Set up
 
-Create a user with the MONITOR right, which reads metrics and status and nothing else:
+Create a user with MONITOR to read server metrics and status:
 
 ```sh
 chunk-cli --uri "$CHUNKDB_URI" --new-password-file monitor.password "CREATE USER monitor PASSWORD"
@@ -45,7 +45,7 @@ scrape_configs:
 | `--tls-ca-file` | system certificates | Certificates that verify a `chunks://` server; the certificate must name the URI's host. |
 | `--no-channel-binding` | off | Do not bind the login to its TLS connection; needed only when something between the exporter and the server ends TLS. |
 | `--timeout-ms` | `5000` | 1–600000 ms for one scrape: connecting, logging in and reading SHOW METRICS. |
-| `--log-level` | `info` | `debug`, `info`, `warn` or `error`. |
+| `--log-level` | `info` | `info`, `warn` or `error`. |
 
 SIGTERM or SIGINT stops the exporter.
 
