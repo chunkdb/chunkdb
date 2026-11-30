@@ -42,6 +42,8 @@ struct Args {
     std::size_t clients = 50;
     std::size_t pipeline = 1;
     bool pipeline_burst = false;
+    // Spawned depth-one benchmark: one timing sample per N requests per client.
+    std::size_t request_timing_every = 0U;
     std::size_t requests = 5000;
     std::vector<Scenario> tests;
     std::size_t keyspace = 512;
@@ -115,6 +117,13 @@ struct WatcherResult {
     double slot_create_ms = 0.0;
 };
 
+struct RequestStageResult {
+    std::string name;
+    std::size_t samples = 0U;
+    double p50_us = 0.0;
+    double p99_us = 0.0;
+};
+
 struct ScenarioResult {
     std::string name;
     std::size_t completed_requests = 0;
@@ -156,6 +165,7 @@ struct ScenarioResult {
     double latency_p99_ms = 0.0;
     double latency_max_ms = 0.0;
     std::vector<std::pair<double, double>> percentiles_ms;
+    std::vector<RequestStageResult> request_stages{};
     std::size_t payload_bytes = 0;
     std::string payload_label;
     std::size_t max_in_flight = 0;
@@ -171,6 +181,7 @@ struct BenchmarkReport {
     std::size_t requested_clients = 0;
     std::size_t active_clients = 0;
     std::size_t pipeline = 0;
+    std::size_t request_timing_every = 0U;
     bool pipeline_burst = false;
     std::size_t io_timeout_ms = 5000;
     std::size_t requests = 0;

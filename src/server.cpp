@@ -645,6 +645,12 @@ void ChunkServer::IndexBuildWorkerLoop(WorkerState& worker) {
 }
 
 void ChunkServer::WorkerLoop(std::size_t worker_index) {
+    if (config_.request_timing) RunWorker<true>(worker_index);
+    else RunWorker<false>(worker_index);
+}
+
+template <bool Measure>
+void ChunkServer::RunWorker(std::size_t worker_index) {
     const auto trace = [&](FeedDeliveryTestHook::Point point) {
         if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
             hook->Run(point, worker_index);
@@ -754,7 +760,7 @@ void ChunkServer::WorkerLoop(std::size_t worker_index) {
         }
         auto& current = *connection;
         trace(FeedDeliveryTestHook::Point::kBeforeWorkerHandle);
-        const bool handed_off = HandleClient(client_socket, connection, holding.worker);
+        const bool handed_off = HandleClient<Measure>(client_socket, connection, holding.worker);
         trace(FeedDeliveryTestHook::Point::kAfterWorkerHandle);
         if (!handed_off) {
             trace(FeedDeliveryTestHook::Point::kBeforeWorkerClose);

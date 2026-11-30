@@ -86,21 +86,26 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     friend class ChunkServer;
     friend struct FeedDeliveryTestAccess;
     friend struct IdleTransportTestAccess;
-    void Run();
+    template <bool Measure> void Run();
+    void ClaimTiming(ServerConnection& connection);
     bool Initialize(ServerConnection& connection);
+    template <bool Measure = false>
     bool Progress(ServerConnection& connection);
     bool Read(ServerConnection& connection);
     bool ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook);
     // A gathering worker can already own the record mutex for a complete,
     // frame-free PING that needs neither admission nor deadline registration.
+    template <bool Measure = false>
     bool Parse(ServerConnection& connection, bool worker = false, bool record_locked = false);
     // keep: the writing worker may take another request before handoff, so
     // its ordinary reply reservation, data line credit and buffers stay.
     // now: a clock reading the caller took just before, for the held-back
     // time and the idle deadline of a finished reply.
+    template <bool Measure = false>
     bool Write(ServerConnection& connection, bool keep = false,
         std::optional<std::chrono::steady_clock::time_point> now = std::nullopt);
-    bool WriteBuffer(ServerConnection& connection);
+    template <bool Measure = false> bool WriteBuffer(ServerConnection& connection);
+    template <bool Measure = false>
     bool WriteBuffer(const ServerConnection& connection, std::string_view bytes, std::size_t& offset,
         int& write_size, short& wait);
     void ArmPipelineReply(const std::shared_ptr<ServerConnection>& connection,
@@ -123,6 +128,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     void ReplyTerminalInputError(ServerConnection& connection, std::string response);
     void RestartPieceDeadline(ServerConnection& connection, std::chrono::steady_clock::time_point now);
     // One connection's step on this thread; its failure closes only it.
+    template <bool Measure = false>
     void Serve(std::shared_ptr<ServerConnection>& connection, bool first_service);
     void Abandon(std::shared_ptr<ServerConnection>& connection, const std::exception& error);
     void PumpCredits();

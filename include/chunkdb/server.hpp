@@ -27,6 +27,7 @@ class FeedIo;
 class IdleIo;
 struct WorkerState;
 class StatementControl;
+class ServerRequestTiming;
 struct FeedDeliveryTestHook;
 
 // The lowest TLS version a chunks:// listener accepts.
@@ -62,6 +63,8 @@ struct ServerConfig {
     std::string tls_cert_path;
     std::string tls_key_path;
     TlsMinVersion tls_min_version = TlsMinVersion::k1_2;
+    // In-process benchmark instrumentation, selected when the owners start.
+    std::shared_ptr<ServerRequestTiming> request_timing{};
 };
 
 class ChunkServer {
@@ -177,8 +180,10 @@ class ChunkServer {
     void StartWorkers();
     void JoinWorkers();
     void WorkerLoop(std::size_t worker_index);
+    template <bool Measure> void RunWorker(std::size_t worker_index);
     void IndexBuildWorkerLoop(WorkerState& worker);
 
+    template <bool Measure = false>
     bool HandleClient(
 #ifdef _WIN32
         std::uintptr_t client_socket

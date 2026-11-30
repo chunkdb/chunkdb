@@ -6,6 +6,7 @@
 #include "proxy_protocol.hpp"
 #include "server_deadlines.hpp"
 #include "server_feed.hpp"
+#include "server_request_timing.hpp"
 #include "server_tls.hpp"
 #include "source_address.hpp"
 
@@ -52,6 +53,12 @@ bool ControlRequest(std::string_view line, bool& index_build) {
          Protocol::CommandEquals(cql::lexer::TakeRequestWord(line), "CONNECTIONS"));
 }
 
+void RecordTimedWrite(const ServerConnection& connection, int result) {
+    const auto& timing = connection.request_timing;
+    if (result > 0 && timing && timing->active && timing->active->built != RequestTimingClock::time_point{})
+        timing->Written(RequestTimingClock::now());
+}
+
 void LogTransportTimeout(SocketHandle socket, std::string_view peer, const ConnectionTermination& termination) {
     LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
         {"phase", termination.phase}, {"reason", termination.reason}, {"error", termination.error},
@@ -83,7 +90,10 @@ void IdleIo::Start() {
     // cannot take what logged-in connections read and control with.
     login_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
     login_line_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
-    thread_ = std::thread([this] { Run(); });
+    thread_ = std::thread([this] {
+        if (server_.config_.request_timing) Run<true>();
+        else Run<false>();
+    });
 }
 void IdleIo::Stop() { Wake(); if (thread_.joinable()) thread_.join(); }
 void IdleIo::Wake() noexcept { poller_.Wake(); }
@@ -390,11 +400,25 @@ bool IdleIo::ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook)
     return true;
 }
 
+void IdleIo::ClaimTiming(ServerConnection& connection) {
+    if (!connection.timing_checked && connection.session.greeted) {
+        connection.request_timing = server_.config_.request_timing->Claim(connection.session.connection_id);
+        connection.timing_checked = true;
+    }
+}
+
+template <bool Measure>
 bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked) {
     // Parsing does not wait, so one clock reading serves every deadline this
     // call starts: that of the read that buffered the bytes, or one taken
     // when first needed.
     auto at = std::exchange(connection.received_at, std::nullopt);
+    if constexpr (Measure) {
+        if (at && !connection.pending.empty()) {
+            ClaimTiming(connection);
+            if (connection.request_timing) connection.request_timing->ObserveInput(*at, false);
+        }
+    }
     const auto now = [&at] {
         if (!at) at = std::chrono::steady_clock::now();
         return *at;
@@ -527,6 +551,10 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         connection.frames.reset();
     }
     connection.input_deadline.reset();
+    if constexpr (Measure) {
+        if (!connection.control_request && !connection.index_build_request && connection.request_timing)
+            connection.request_timing->Parsed();
+    }
     if (auto refused = server_.engine_->AdmitUserStatement(connection.session, connection.request_line)) {
         Reply(connection, std::move(*refused));
         connection.worker_admission_refusal = worker;
@@ -718,13 +746,15 @@ void IdleIo::ReleasePipelineReply(const std::shared_ptr<PipelineReply>& reply) {
     reply->unregistered.wait(lock, [&] { return reply->registered_token == 0U; });
 }
 
+template <bool Measure>
 bool IdleIo::WriteBuffer(ServerConnection& connection) {
     if (connection.response_offset != connection.response.size() && !connection.reply_credit)
         throw std::logic_error("reply write requires reserved output credit");
-    return WriteBuffer(connection, connection.response, connection.response_offset,
+    return WriteBuffer<Measure>(connection, connection.response, connection.response_offset,
         connection.response_write_size, connection.io_wait);
 }
 
+template <bool Measure>
 bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view bytes, std::size_t& offset,
     int& write_size, short& wait) {
 #ifndef CHUNKDB_WITH_OPENSSL
@@ -753,6 +783,7 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
             if (write_size == 0) write_size = take(16384U);
             ERR_clear_error();
             written = SSL_write(connection.tls, bytes.data() + offset, write_size);
+            if constexpr (Measure) RecordTimedWrite(connection, written);
             if (written <= 0) {
                 const auto error = SSL_get_error(connection.tls, written);
                 if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) return false;
@@ -777,6 +808,7 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
                                                : std::nullopt;
             written = send_error ? -1 : static_cast<int>(send(connection.socket,
                 bytes.data() + offset, offered, send_flags));
+            if constexpr (Measure) RecordTimedWrite(connection, written);
             if (written < 0) {
                 const auto error = send_error ? *send_error : CurrentSocketErrorCode();
                 if (WouldBlock(error)) {
@@ -911,6 +943,7 @@ void IdleIo::StreamBackup(ServerConnection& connection, SocketPoller& poller,
     registration.finished = true;
 }
 
+template <bool Measure>
 bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::chrono::steady_clock::time_point> now) {
     const auto clock = [&now] { return now ? *now : std::chrono::steady_clock::now(); };
     const bool check_deadline = connection.response_replies > 1U || connection.worker_admission_refusal;
@@ -944,7 +977,7 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
         if (connection.reply_continuation->done()) connection.reply_continuation.reset();
     }
     const auto offset = connection.response_offset;
-    if (!WriteBuffer(connection)) return false;
+    if (!WriteBuffer<Measure>(connection)) return false;
     if (connection.response_offset != connection.response.size() || connection.reply_continuation) {
         if (connection.response_offset != offset)
             connection.output_deadline = std::chrono::steady_clock::now() +
@@ -1031,6 +1064,7 @@ void IdleIo::ReleaseKept(ServerConnection& connection) {
     }
 }
 
+template <bool Measure>
 bool IdleIo::Progress(ServerConnection& connection) {
     using Phase = ServerConnection::Phase;
     if (connection.phase == Phase::kStarting && !Initialize(connection)) return false;
@@ -1103,7 +1137,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
         connection.idle_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(
             server_.config_.client_io_timeout_ms, server_.config_.idle_connection_timeout_ms));
     }
-    if (connection.phase == Phase::kReply) return Write(connection);
+    if (connection.phase == Phase::kReply) return Write<Measure>(connection);
     if (connection.phase != Phase::kInput) return true;
     // Lines read with WATCH belong to the watch stream: Serve hands them to the feed reader.
     if (connection.session.Watching()) return true;
@@ -1114,13 +1148,14 @@ bool IdleIo::Progress(ServerConnection& connection) {
         connection.waiting_line_credit = false;
         connection.read_ready = true;
     }
-    if (!Parse(connection) || connection.phase != Phase::kInput) return true;
+    if (!Parse<Measure>(connection) || connection.phase != Phase::kInput) return true;
     if (!connection.read_ready) return true;
     connection.read_ready = false;
     const auto alive = Read(connection);
-    return alive && Parse(connection);
+    return alive && Parse<Measure>(connection);
 }
 
+template <bool Measure>
 void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_service) {
     using Phase = ServerConnection::Phase;
     bool alive = true;
@@ -1141,7 +1176,7 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
                 connection->request_line.empty() && !connection->session.Watching() &&
                 std::chrono::steady_clock::now() >= connection->idle_deadline)
                 connection->read_ready = true;
-            alive = Progress(*connection);
+            alive = Progress<Measure>(*connection);
         }
     } catch (const std::invalid_argument& error) {
         alive = RejectProtocol(*connection, error);
@@ -1238,6 +1273,7 @@ void IdleIo::Abandon(std::shared_ptr<ServerConnection>& connection, const std::e
         "connection closed after an internal error", {{"error", error.what()}});
 }
 
+template <bool Measure>
 void IdleIo::Run() {
     using Clock = std::chrono::steady_clock;
     using Phase = ServerConnection::Phase;
@@ -1489,7 +1525,7 @@ void IdleIo::Run() {
                 // Closed while its stopped statement was answered.
                 if (connection->socket == kInvalidSocket) connection.reset();
                 else {
-                    try { Serve(connection, std::exchange(found->second.first_service, false)); }
+                    try { Serve<Measure>(connection, std::exchange(found->second.first_service, false)); }
                     catch (const std::exception& error) { Abandon(connection, error); }
                 }
                 if (connection) {
@@ -1528,6 +1564,8 @@ void IdleIo::Run() {
             if (!immediate.empty()) timeout = 0;
             if (!server_.running_.load()) break;
             (void)poller_.Wait(timeout, ready);
+            [[maybe_unused]] Clock::time_point reported_at{};
+            if constexpr (Measure) if (!ready.empty()) reported_at = Clock::now();
             for (const auto& reported : ready) {
                 const auto found = clients.find(reported.token);
                 if (found == clients.end()) {
@@ -1537,7 +1575,14 @@ void IdleIo::Run() {
                     continue;
                 }
                 // A writable reply is not input: Write runs in its phase regardless.
-                if (found->second.connection->phase != Phase::kReply) found->second.connection->read_ready = true;
+                auto& connection = *found->second.connection;
+                if (connection.phase != Phase::kReply) connection.read_ready = true;
+                if constexpr (Measure) {
+                    if (connection.phase == Phase::kInput && (reported.events & POLLIN) != 0) {
+                        ClaimTiming(connection);
+                        if (connection.request_timing) connection.request_timing->ObserveInput(reported_at, true);
+                    }
+                }
                 serve.push_back(reported.token);
             }
         }
@@ -1576,4 +1621,14 @@ void IdleIo::Run() {
         pipeline_releases_ = std::move(reply->next_release);
     }
 }
+
+// The worker and transport tests call these from other translation units.
+template bool IdleIo::Parse<false>(ServerConnection&, bool, bool);
+template bool IdleIo::Parse<true>(ServerConnection&, bool, bool);
+template bool IdleIo::Write<false>(ServerConnection&, bool, std::optional<RequestTimingClock::time_point>);
+template bool IdleIo::Write<true>(ServerConnection&, bool, std::optional<RequestTimingClock::time_point>);
+template bool IdleIo::Progress<false>(ServerConnection&);
+template bool IdleIo::WriteBuffer<false>(ServerConnection&);
+template void IdleIo::Serve<false>(std::shared_ptr<ServerConnection>&, bool);
+
 }  // namespace chunkdb
