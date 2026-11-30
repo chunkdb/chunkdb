@@ -18,6 +18,7 @@
 #include "feed_test_utils.hpp"
 #include "store_manifest.hpp"
 #include "table_expiry.hpp"
+#include "test_utils.hpp"
 #include "typed_chunk_form.hpp"
 
 namespace {
@@ -137,7 +138,7 @@ struct Fixture {
             config.expiry_interval = std::chrono::milliseconds{0};
             return std::make_shared<TableCatalog>(config);
         }()),
-        engine({.require_auth = false}, catalog) {
+        engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog) {
         assert(Run("HELLO 3").find("replication_watch") != std::string::npos);
     }
     std::string Run(std::string_view line, std::span<const std::optional<std::string>> arguments = {}) {
@@ -241,12 +242,16 @@ void TransactionsAndSchema() {
     auto replica = table->SubscribeFeed(Replication());
     auto ordinary = table->SubscribeFeed();
     f.Ok("BEGIN");
-    (void)f.Run("SET BLOCK 0 0 -1 IN t n = 1");
-    (void)f.Run("SET BLOCK 0 0 2 IN t n = 2");
-    assert(f.Run("COMMIT").front() != '-');
+    const auto first = f.Run("SET BLOCK 0 0 -1 IN t n = 1");
+    test::RequireReply(first == "_\r\n", first, "null after staging the first SET BLOCK");
+    const auto second = f.Run("SET BLOCK 0 0 2 IN t n = 2");
+    test::RequireReply(second == "_\r\n", second, "null after staging the second SET BLOCK");
+    const auto reply = f.Run("COMMIT");
+    test::RequireReply(reply.starts_with(':') || reply.starts_with('('), reply, "a COMMIT revision");
+    const auto commit_revision = Unsigned(Parse(reply));
     const auto commit = feed_test::Next(*replica);
     const auto decoded = ReadCommit(*commit, 3U);
-    assert(decoded.items[6].items.size() == 2U);
+    assert(commit->position.revision == commit_revision && decoded.items[6].items.size() == 2U);
     const auto changed = feed_test::Next(*ordinary);
     assert(changed->kind == FeedEntry::Kind::kChange && changed->position == commit->position);
 

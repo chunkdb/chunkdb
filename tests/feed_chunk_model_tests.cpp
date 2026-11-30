@@ -9,6 +9,7 @@
 #include "feed_protocol.hpp"
 #include "feed_test_utils.hpp"
 #include "sectioned_chunk_form.hpp"
+#include "test_utils.hpp"
 #include "typed_chunk_form.hpp"
 
 namespace {
@@ -215,12 +216,12 @@ void ArchiveDeliversChangeWhoseFrameFitsTheBudget() {
 void ArchiveFilterMatchesTheWatchFilter() {
     test::ScopedTempDir directory("chunkdb-archive-filter");
     auto catalog = std::make_shared<TableCatalog>(feed_test::Config(directory.path()));
-    CommandEngine engine({.require_auth = false}, catalog);
+    CommandEngine engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
     SessionState session;
     (void)engine.Execute(session, "HELLO 3\r\n");
     const auto run = [&](const std::string& statement) {
         const auto reply = engine.Execute(session, statement + "\r\n");
-        assert(reply[0] != '-');
+        test::RequireReply(!reply.empty() && !reply.starts_with('-'), reply, "success for " + statement);
     };
     run("CREATE TABLE t (n u8, label text(128) NULL) CHUNK 4 x 4 CHUNK COLUMNS (owner u8 NULL)");
     const auto table = catalog->Find("t");
