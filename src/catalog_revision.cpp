@@ -133,6 +133,11 @@ std::uint64_t CatalogClock::revision() const {
     return revision_;
 }
 
+bool CatalogClock::HasRunning() const {
+    std::lock_guard lock(mutex_);
+    return running_ != 0U;
+}
+
 void CatalogClock::Write(std::uint64_t revision, bool in_progress, const CatalogRevisionDigest& current) {
     // A mark keeps the last digest, since a start moves past it anyway.
     const auto digest = in_progress ? recorded_digest_ : current;

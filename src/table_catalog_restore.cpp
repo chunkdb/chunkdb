@@ -13,6 +13,7 @@
 #include "backup_directory.hpp"
 #include "checkpoint.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "catalog_apply.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/file_layout.hpp"
@@ -147,6 +148,7 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     TableRestoreResult result;
     result.name = request.name;
     StoreManifest manifest;
+    std::shared_lock<BackupMaintenanceGate> topology;
     std::shared_lock<BackupMaintenanceGate> metadata;
     std::unique_lock operations(operations_mutex_, std::defer_lock);
     TableOptions options;
@@ -162,6 +164,9 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
             throw FeatureAdmissionError("feature_disabled", "table_lineage",
                 "restore requires table_lineage on the backed-up table; enable it on the source and create another backup");
+        // Copying can call back into this catalog. Enter topology admission
+        // only after the last callback and before any other admission gate.
+        topology = LockTopologyShared(request.cancelled);
         // Keep the destination owner stable from the staged rewrite through publication.
         if (!feature_metadata_gate_.lock_shared(request.cancelled)) throw std::runtime_error("backup cancelled");
         metadata = std::shared_lock(feature_metadata_gate_, std::adopt_lock);
@@ -217,6 +222,7 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         require_name();
         RequireUnusedEpoch(result.epoch);
         undo_fence = PrepareFence(nullptr, request.name, kFenceRestore, result.epoch);
+        undo_fence.mapped().topology_unresolved = true;
         entry = PrepareServed(request.name);
         // The copied chunks keep their versions, which may equal versions a
         // table dropped or renamed away under this name gave: they report the
@@ -297,6 +303,7 @@ TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop
 TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop_token cancelled,
     const std::function<void(const TablePromotionResult&)>& before_publish) {
     RequireWritable("PROMOTE TABLE");
+    auto topology = LockTopologyShared(cancelled);
     RequireValidTableName(name);
     if (!process_lock_) throw std::invalid_argument("PROMOTE TABLE requires the exclusive writer lock");
     if (!feature_metadata_gate_.lock_shared(cancelled)) throw std::runtime_error("PROMOTE TABLE cancelled");
@@ -433,6 +440,7 @@ TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop
     } catch (const std::exception&) {
         if (recovery_required) {
             fence.mapped().reason = kFenceSwapPending;
+            fence.mapped().topology_unresolved = true;
             throw unknown;
         }
         fence.mapped().pending_epoch.reset();
@@ -519,6 +527,12 @@ std::optional<FeedSlotRecords> RequireSlotResync(const std::filesystem::path& di
 }  // namespace
 
 void TableCatalog::SwapTables(std::string_view first, std::string_view second, std::stop_token cancelled) {
+    auto topology = LockTopologyShared(cancelled);
+    SwapAdmitted(first, second, cancelled, std::nullopt);
+}
+
+void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
+    std::optional<std::pair<StoreId, StoreId>> follower_epochs) {
     RequireWritable("SWAP TABLES");
     RequireValidTableName(first);
     RequireValidTableName(second);
@@ -538,6 +552,11 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     const std::array<std::shared_ptr<Table>, 2U> tables{Require(names[0]), Require(names[1])};
     std::unique_lock ddl_first(tables[0]->ddl_mutex_);
     std::unique_lock ddl_second(tables[1]->ddl_mutex_);
+    if (follower_epochs) {
+        if (first != names[0]) std::swap(follower_epochs->first, follower_epochs->second);
+        RequireCatalogFollower(*tables[0], follower_epochs->first);
+        RequireCatalogFollower(*tables[1], follower_epochs->second);
+    }
     const std::array<TableOptions, 2U> options{tables[0]->Info().options, tables[1]->Info().options};
     std::array<std::shared_ptr<ChunkStore>, 2U> stores;
     ScopeExit serving([&] {
@@ -661,6 +680,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
     if (failure && swap_recovery_required) {
         for (std::size_t i = 0; i < stores.size(); ++i) {
             fences[i].mapped().reason = kFenceSwapPending;
+            fences[i].mapped().topology_unresolved = true;
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
         try {
@@ -735,6 +755,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
             {{"tables", names[0] + "," + names[1]}, {"error", error.what()}});
         for (std::size_t i = 0; i < stores.size(); ++i) {
             tables[i]->watch_end_cause_.store(FeedEndCause::kSwapped, std::memory_order_release);
+            fences[i].mapped().topology_unresolved = true;
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
         throw;
@@ -765,6 +786,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
             tables[i]->EndExclusive(nullptr, options[i]);
         } else {
             fences[i].mapped().reason = kFenceSwapReopen;
+            fences[i].mapped().topology_unresolved = true;
             FenceTable(*tables[i], options[i], std::move(fences[i]));
         }
     }
@@ -788,6 +810,12 @@ constexpr const char* kFenceRenameRefusedReopen = "a refused rename could not re
 }  // namespace
 
 void TableCatalog::RenameTable(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled) {
+    auto topology = LockTopologyShared(cancelled);
+    RenameAdmitted(name, new_name, users, cancelled, std::nullopt);
+}
+
+void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users,
+    std::stop_token cancelled, std::optional<StoreId> follower_epoch) {
     RequireWritable("ALTER TABLE ... RENAME TO");
     RequireValidTableName(name);
     RequireNewTableName(new_name);
@@ -801,6 +829,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     std::shared_lock backup_metadata(backup_metadata_gate_, std::adopt_lock);
     const auto table = Require(from);
     std::lock_guard ddl(table->ddl_mutex_);
+    if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
     const TableOptions options = table->Info().options;
     auto store = table->BeginExclusive(/*closing=*/false, cancelled);
     if (!store) {
@@ -837,7 +866,19 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     };
     // Made now, so that fencing and publishing do not allocate.
     auto fence = PrepareFence(table, to, kFenceRenameUnknown);
+    fence.mapped().topology_unresolved = true;
     auto old_fence = PrepareFence(table, from, kFenceRenameRefusedReopen);
+    const auto fence_names = [&] {
+        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
+        old_fence.mapped().reason = kFenceRenameUnknown;
+        old_fence.mapped().topology_unresolved = true;
+        old_fence.mapped().epoch.reset();
+        {
+            std::unique_lock lock(tables_mutex_);
+            fenced_.insert(std::move(old_fence));
+        }
+        FenceTable(*table, options, std::move(fence));
+    };
     auto entry = PrepareServed(to);
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
     std::atomic<bool> name_floor_sync_failed{false};
@@ -849,7 +890,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
     // dropped with the journal when the rename does not happen. Inside
     // catalog admission, so a statement creating or granting either name
     // follows the whole rename.
-    const auto grants = PrepareGrantJournal(users, *table, /*rename=*/true, to, [&](Users& next) {
+    const auto grants = follower_epoch ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/true, to, [&](Users& next) {
         bool changed = false;
         for (auto& [_, user] : next.users) {
             const auto granted = user.grants.find(from);
@@ -898,19 +939,20 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
         failure = std::current_exception();
     }
     if (moved || failure) {
+        std::error_code old_ec, new_ec;
+        const bool old_present = !move_attempted || std::filesystem::exists(old_dir, old_ec);
+        const bool new_present = move_attempted && std::filesystem::exists(new_dir, new_ec);
         if (grants) {
-            if (!move_attempted) {
-                // A failed floor write left the directory at the old name.
-                DiscardGrantJournal(*grants);
-            } else {
-                // Discard only when the move provably did not happen. If its
-                // outcome is unknown, the restart decides it by the directory.
-                std::error_code old_ec, new_ec;
-                const bool old_present = std::filesystem::exists(old_dir, old_ec);
-                const bool new_present = std::filesystem::exists(new_dir, new_ec);
-                if (!old_ec && !new_ec && old_present && !new_present) DiscardGrantJournal(*grants);
-                else migration_health_->failed.store(true, std::memory_order_release);
-            }
+            // Discard only when the move provably did not happen.
+            if (!old_ec && !new_ec && old_present && !new_present) DiscardGrantJournal(*grants);
+            else migration_health_->failed.store(true, std::memory_order_release);
+        }
+        if (move_attempted && (old_ec || new_ec || !old_present)) {
+            // A move failure can report after the rename became visible.
+            // Hold catalog deltas until the namespace is recovered.
+            fence_names();
+            if (failure) std::rethrow_exception(failure);
+            throw std::runtime_error("cannot confirm rename of table '" + from + "' to '" + to + "': " + moved.message());
         }
         if (uncertain_floor || name_floor_sync_failed.load(std::memory_order_acquire)) {
             old_fence.mapped().reason = kFenceNameFloorUnknown;
@@ -945,15 +987,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
         // directory holds. A grant journal waits for the restart that decides
         // it by the directory, and the catalog refuses statements until then.
         if (grants) migration_health_->failed.store(true, std::memory_order_release);
-        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
-        old_fence.mapped().reason = kFenceRenameUnknown;
-        old_fence.mapped().epoch.reset();
-        {
-            std::unique_lock lock(tables_mutex_);
-            // A node insert does not allocate.
-            fenced_.insert(std::move(old_fence));
-        }
-        FenceTable(*table, options, std::move(fence));
+        fence_names();
         LogMessage(LogLevel::kError, LogComponent::kStore,
             grants ? "renamed table could not be made durable; the catalog refuses statements until a restart"
                    : "renamed table could not be made durable; both names are fenced until RECOVER TABLE or a restart",

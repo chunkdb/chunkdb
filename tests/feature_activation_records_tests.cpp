@@ -206,7 +206,7 @@ void RuntimeAdmissionAndRecovery() {
         assert(Tree(dir.path()) == before);
         assert(engine.Execute(session, "ENABLE FEATURE 'feed_slots'\r\n") == "+OK\r\n");
         assert(engine.Execute(session, "CREATE SLOT 'slot' ON alpha\r\n") == "+OK\r\n");
-        assert(engine.Execute(session, "SHOW STATUS\r\n").starts_with("%7\r\n"));
+        assert(engine.Execute(session, "SHOW STATUS\r\n").starts_with("%8\r\n"));
     }
     WriteFeatureActivationJournal(dir.path(), journal);
     config.access_mode = AccessMode::kReadOnly;

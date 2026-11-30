@@ -6,17 +6,18 @@ The reply is `{epoch, revision}`: the catalog epoch, and the catalog revision th
 Without `AFTER`, the first push is a catalog snapshot with one `create` per available visible table, user and slot.
 Each catalog statement that reaches its decision takes the next revision when it ends, including one that then changed nothing or failed.
 A statement refused or cancelled before its decision takes no statement revision.
-An event carries what a statement changed, under its revision; it can also carry changes of statements that ended at the same time.
+An event carries what a statement changed, under its revision. When statements overlap, the feed waits for them to settle and can publish their combined changes at a later revision.
 When no visible change is pending, `[progress, epoch, revision]` advances the watch to the latest known revision.
 A progress push or a later visible change can advance past several revisions that changed nothing the watch can see.
-An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, whole]`, with `txn` null. `whole` is true when a snapshot includes every table identity. Changes and snapshots with unread table identities carry false. A snapshot captures name-to-epoch membership together, including when a rename races the read. `user` names the user whose statement sent the event, and is null in snapshots and for watches without MANAGES USERS.
+An event is `[catalog, epoch, revision, commit_time_ms, user, events, txn, whole, marker]`, with `txn` null. `whole` is true for a complete table topology snapshot. The appended bulk string `marker` is `snapshot` for complete table topology, `delta` for changes, or `incomplete` when there is an overlapping decision, an unread table identity, or a namespace change awaiting recovery. A snapshot captures table names and epochs together. Temporarily unreadable slots can be absent and appear in a later event. `user` names the user whose statement sent the event and is null in snapshots, combined refreshes and watches without MANAGES USERS.
 Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` (`create`, `alter` or `drop`), `name`, `table` (the table of a slot, null otherwise) and `data`, the object after the change, null for `drop`.
-A table's `data` is its committed DESCRIBE map without `revision`. Changes to columns, CHECK constraints, ready indexes and options appear as `alter`. An index enters the table record when CREATE INDEX publishes its definition. DROP INDEX removes the committed definition.
+A table's `data` is its committed DESCRIBE map without `revision`. Changes to columns, CHECK constraints, ready indexes and options appear as `alter`. An index enters the table record when CREATE INDEX publishes its definition. DROP INDEX removes the committed definition. Above schema version 1, the map also carries the published `block_schema` and `chunk_schema` bulk strings with the complete [manifest schema histories](../../storage-format/schema-history.md). These exclude pending narrowing and CHECK changes.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
 A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including `area`, `areas` and `channels`.
 Resuming a catalog position saved before `channels` was added sends a resync and a fresh catalog snapshot.
 Changes to a slot's position, lag or loss state leave its catalog record as it was.
-RENAME TO appears as `drop` of the old name and `create` of the new one, SWAP TABLES as `alter` of both names.
+RENAME TO appears as `drop` of the old name and `create` of the new one, SWAP TABLES as `alter` of both names. A combined refresh can report replacement at the same name as an `alter` with a new epoch.
+An unresolved namespace change holds deltas until RECOVER TABLE or writer restart settles it.
 A table that cannot be read without waiting, such as one ALTER TABLE is reopening or one that is fenced, keeps its published records; its changes follow in a later event.
 The server keeps at most `--feed-buffer-bytes` (default 67108864) of catalog events for all catalog watches together; a table's `feed_buffer_bytes` does not apply.
 A watch further behind receives `[resync, epoch, revision, null, null]` and then a fresh catalog snapshot.

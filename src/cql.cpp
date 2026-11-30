@@ -441,6 +441,12 @@ class Parser {
         return parsed;
     }
 
+    [[nodiscard]] ColumnType ColumnTypeOnly() {
+        const auto type = Type();
+        if (Peek().kind != TokenKind::kEnd) Fail(Peek().column, "expected the end of the column type");
+        return type;
+    }
+
   private:
     // Tokens are read as the parser reaches them, so the first error in the
     // line is the one reported. Earlier tokens stay in place.
@@ -1727,6 +1733,10 @@ class Parser {
                 return ShowTableStats{.table = Name("a table name")};
             }
             if (Accept("status")) return ShowStatus{};
+            if (Accept("applied")) {
+                Expect("catalog");
+                return ShowAppliedCatalog{};
+            }
             if (Accept("migrations")) return ShowMigrations{};
             if (Accept("slots")) {
                 ShowSlots show;
@@ -1794,10 +1804,20 @@ class Parser {
             return swap;
         }
         if (Accept("apply")) {
+            const auto kind = Accept("catalog") ? Apply::Kind::kCatalog :
+                Accept("group") ? Apply::Kind::kGroup : Apply::Kind::kTable;
             const std::size_t column = Peek().column;
             const Literal push = Value(true);
             if (!std::holds_alternative<Parameter>(push)) Fail(column, "the push is sent as a parameter ($1)");
-            return Apply{.push = std::get<Parameter>(push)};
+            if (kind == Apply::Kind::kGroup) {
+                if (std::get<Parameter>(push).index != 1U) Fail(column, "APPLY GROUP starts with $1");
+                for (std::size_t index = 2U; Peek().kind == TokenKind::kParameter; ++index) {
+                    const auto at = Peek().column;
+                    if (std::get<Parameter>(Value(true)).index != index)
+                        Fail(at, "APPLY GROUP parameters must be in order without gaps or duplicates");
+                }
+            }
+            return Apply{.push = std::get<Parameter>(push), .kind = kind};
         }
         if (Accept("compact")) {
             Expect("tombstones");
@@ -2007,6 +2027,10 @@ std::size_t CountParameterTokens(std::string_view line) noexcept {
 
 Parsed Parse(std::string_view line) {
     return Parser(line).Statement();
+}
+
+ColumnType ParseColumnType(std::string_view text) {
+    return Parser(text).ColumnTypeOnly();
 }
 
 std::vector<Statement> ParseMigrationSteps(std::string_view text, std::vector<std::string>* step_texts) {

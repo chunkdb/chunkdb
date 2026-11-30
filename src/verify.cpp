@@ -27,6 +27,7 @@
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_revision.hpp"
+#include "catalog_apply.hpp"
 #include "feature_flags.hpp"
 #include "feature_activation_records.hpp"
 #include "feed_archive.hpp"
@@ -1329,6 +1330,15 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             } catch (const std::exception& error) {
                 // The next catalog statement or catalog watch replaces it with a new epoch.
                 Report(counters, false, "catalog_revision_invalid", entry.path(), error.what());
+            }
+            continue;
+        }
+        if (name == chunkdb::kAppliedCatalogFileName) {
+            ++counters->checked;
+            try {
+                (void)chunkdb::ReadAppliedCatalog(data_dir);
+            } catch (const std::exception& error) {
+                Report(counters, true, "applied_catalog_invalid", entry.path(), error.what());
             }
             continue;
         }

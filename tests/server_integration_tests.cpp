@@ -3765,6 +3765,27 @@ void TestParameterFrameSum() {
     for (const char* value : {"a", "b", "c", "d", "e"}) assert(client.ReadBulkText() == value);
 }
 
+void TestApplyGroupParameterDiscard() {
+    ServerHarness harness("apply-group-discard", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+    RawClient small("127.0.0.1", harness.port);
+    small.Hello();
+    small.SendBytes("APPLY GROUP $1 $2\r\n" + Frame("one") + Frame("two") + "PING\r\n");
+    assert(small.ReadLine() == "-ERR INVALID_ARGUMENT reason=invalid_argument APPLY GROUP requires commit group replication, which is not available yet\r\n");
+    assert(small.ReadLine() == "+PONG\r\n");
+
+    RawClient oversized("127.0.0.1", harness.port);
+    oversized.Hello();
+    constexpr std::size_t bytes = 700U * 1024U;
+    oversized.SendLine("APPLY GROUP $1 $2");
+    oversized.SendBytes(Frame(std::string(bytes, 'x')));
+    // Each length fits the budget on its own. The second header makes the
+    // aggregate exceed it, so the server closes without draining that body.
+    oversized.SendBytes("$" + std::to_string(bytes) + "\r\n");
+    assert(oversized.ReadLine() == "-ERR PROTOCOL reason=parameter_framing unparsed parameter bytes exceed the configured limit\r\n");
+    assert(oversized.WaitForClose(std::chrono::seconds(5)));
+}
+
 // A request line cut off by the end of the stream is not executed: the
 // client may have been interrupted in the middle of it ("DROP TABLE t" of
 // "DROP TABLE t2").
@@ -8441,7 +8462,7 @@ void TestWatchReplication() {
 
 // The event of a catalog push for `kind` and `name`, or null.
 const FeedReply* CatalogEvent(const FeedReply& push, std::string_view kind, std::string_view name) {
-    assert(push.type == '>' && push.items.size() == 8U && push.items[0].value == "catalog");
+    assert(push.type == '>' && push.items.size() == 9U && push.items[0].value == "catalog");
     assert(push.items[3].type == ':' && push.items[5].type == '*' && push.items[6].type == '_');
     for (const auto& event : push.items[5].items)
         if (FeedMap(event, "kind").value == kind && FeedMap(event, "name").value == name) return &event;
@@ -8535,7 +8556,8 @@ void TestWatchCatalog() {
     const auto epoch = FeedStart(start).substr(0, 32U);
     const auto whole = ReadFeedReply(full);
     assert(whole.items[1].value == epoch && whole.items[4].type == '_');
-    assert(whole.items[7].type == '#' && whole.items[7].value == "t");
+    assert(whole.items.size() == 9U && whole.items[7].type == '#' && whole.items[7].value == "t");
+    assert(whole.items[8].type == '$' && whole.items[8].value == "snapshot");
     const auto* table = CatalogEvent(whole, "table", "default");
     assert(table != nullptr && FeedMap(*table, "action").value == "create" && FeedMap(*table, "table").type == '_');
     assert(CatalogEvent(whole, "user", kAdminUser) != nullptr && CatalogEvent(whole, "user", "mon") != nullptr);
@@ -8550,7 +8572,8 @@ void TestWatchCatalog() {
     admin.SendLine("CREATE TABLE cat_t (n u8) CHUNK 4 x 4"); assert(admin.ReadLine() == "+OK\r\n");
     const auto created = ReadCatalogPush(full);
     assert(created.items[1].value == epoch && created.items[4].value == kAdminUser);
-    assert(created.items[7].type == '#' && created.items[7].value == "f");
+    assert(created.items.size() == 9U && created.items[7].type == '#' && created.items[7].value == "f");
+    assert(created.items[8].type == '$' && created.items[8].value == "delta");
     const auto created_revision = std::stoull(created.items[2].value);
     table = CatalogEvent(created, "table", "cat_t");
     assert(table != nullptr && FeedMap(*table, "action").value == "create");
@@ -10627,6 +10650,7 @@ int main(int argc, char** argv) {
         run("TestBlockBatchRoundTrips", TestBlockBatchRoundTrips);
         run("TestSmallBlockBatchUnderLargeReplyLimit", TestSmallBlockBatchUnderLargeReplyLimit);
         run("TestKillWithGatheredReply", TestKillWithGatheredReply);
+        run("TestApplyGroupParameterDiscard", TestApplyGroupParameterDiscard);
     }
     std::cerr << passed << '/' << total << " integration cases passed\n";
     if (total == 0) return 2;

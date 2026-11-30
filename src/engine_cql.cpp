@@ -967,8 +967,9 @@ void SetCommitTimeDefault(Column& column) {
         if (info.geometry.dims == 3U) Protocol::AppendInteger(reply, third);
     };
     const auto& checks = info.schema.checks;
-    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U) +
-        (info.indexes.empty() && !info.building_index ? 0U : 1U));
+    const bool history = !revision && info.schema.version > 1U;
+    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) +
+        (checks.empty() ? 0U : 1U) + (info.indexes.empty() && !info.building_index ? 0U : 1U) + (history ? 2U : 0U));
     key("table");
     Protocol::AppendBulk(reply, info.name);
     key("version");
@@ -1065,6 +1066,15 @@ void SetCommitTimeDefault(Column& column) {
         };
         for (const auto& index : info.indexes) append(index, false);
         if (info.building_index) append(*info.building_index, true);
+    }
+    if (history) {
+        const auto append = [&](std::string_view field, const std::vector<std::uint8_t>& bytes) {
+            key(field);
+            Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        };
+        // A pending narrowing or CHECK is not an upstream schema version.
+        append("block_schema", EncodeTableSchema(info.schema.pending ? WithoutPendingNarrowing(info.schema) : info.schema));
+        append("chunk_schema", EncodeChunkSchema(info.chunk_schema));
     }
     if (fenced != nullptr) {
         key("fenced");
@@ -1177,6 +1187,10 @@ void AppendSlotFilters(std::string& reply, const FeedSlot& slot) {
 [[nodiscard]] std::optional<CatalogScope> CatalogScopeOf(const cql::Statement& statement) {
     const auto tables = [](std::vector<std::string> names) { return CatalogScope{.tables = std::move(names), .all_tables = false}; };
     return std::visit(Overloaded{
+        [&](const cql::Apply& apply) -> std::optional<CatalogScope> {
+            if (apply.kind == cql::Apply::Kind::kCatalog) return CatalogScope{.tables = {}, .all_tables = true};
+            return std::nullopt;
+        },
         [&](const cql::CreateTable& create) -> std::optional<CatalogScope> { return tables({create.table}); },
         [&](const cql::AlterTable& alter) -> std::optional<CatalogScope> {
             auto scope = tables({alter.table});
@@ -1372,6 +1386,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ShowUsers>(statement) || std::holds_alternative<cql::ShowSlots>(statement) ||
            std::holds_alternative<cql::ShowMigrations>(statement) || std::holds_alternative<cql::ShowMetrics>(statement) ||
            std::holds_alternative<cql::ShowStatus>(statement) ||
+           std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
            std::holds_alternative<cql::ReloadTls>(statement) || std::holds_alternative<cql::Ping>(statement) ||
            std::holds_alternative<cql::Commit>(statement) || std::holds_alternative<cql::Rollback>(statement) ||
            std::holds_alternative<cql::Unwatch>(statement) || std::holds_alternative<cql::Ack>(statement);
@@ -1430,6 +1445,16 @@ void RequireLocalWrites(const ChunkStore& store, std::string_view table, std::st
 
 [[nodiscard]] std::string ApplyReply(bool applied) {
     return Protocol::SimpleString(applied ? "applied" : "skipped");
+}
+
+constexpr std::string_view kApplyGroupUnavailable = "APPLY GROUP requires commit group replication, which is not available yet";
+
+void AppendAppliedPosition(std::string& reply, const FeedPosition& position) {
+    Protocol::AppendMapHeader(reply, 2U);
+    Protocol::AppendBulk(reply, "epoch");
+    Protocol::AppendBulk(reply, StoreIdHex(position.epoch));
+    Protocol::AppendBulk(reply, "revision");
+    Protocol::AppendInteger(reply, position.revision);
 }
 
 [[nodiscard]] std::string ApplySchemaMismatch(std::uint64_t current, std::uint64_t actual, const std::string& table) {
@@ -1643,6 +1668,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ShowMetrics&) { info.verb = "SHOW METRICS"; },
             [&](const cql::ReloadTls&) { info.verb = "RELOAD TLS"; info.audit_event = "reload_tls"; },
             [&](const cql::ShowStatus&) { info.verb = "SHOW STATUS"; },
+            [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
             [&](const cql::ShowConnections&) { info.verb = "SHOW CONNECTIONS"; },
             [&](const cql::Cancel& cancel) {
                 info.verb = "CANCEL"; info.audit_event = "cancel"; info.target_connection = cancel.id;
@@ -1695,7 +1721,11 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
                 info.migration = migrate.name;
             },
             [&](const cql::ShowMigrations&) { info.verb = "SHOW MIGRATIONS"; },
-            [&](const cql::Apply&) { info.verb = "APPLY"; },
+            [&](const cql::Apply& apply) {
+                info.verb = apply.kind == cql::Apply::Kind::kCatalog ? "APPLY CATALOG" :
+                    apply.kind == cql::Apply::Kind::kGroup ? "APPLY GROUP" : "APPLY";
+                if (apply.kind == cql::Apply::Kind::kCatalog) info.audit_event = "apply_catalog";
+            },
         },
         statement);
 }
@@ -1923,6 +1953,7 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
                 CatalogValue{.full = SlotRecord(slot, true), .limited = SlotRecord(slot, false)});
         }
     }
+    state.topology_unresolved = catalog_->CatalogTopologyUnresolved();
     if (config_.users) {
         for (const auto& [name, user] : config_.users->Snapshot().users) {
             std::string record;
@@ -2166,10 +2197,12 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         request.plan = PayloadPlan::kParameters;
         return request;
     }
-    if (std::holds_alternative<cql::Apply>(parsed.statement)) {
+    if (const auto* apply = std::get_if<cql::Apply>(&parsed.statement)) {
         // Only REPLICATION sends a push that large.
         if (!HasServerRight(session, ServerRight::kReplication))
             return reject(ErrorReply(PermissionDeniedError("REPLICATION")));
+        if (apply->kind == cql::Apply::Kind::kGroup)
+            return reject(Protocol::Error("INVALID_ARGUMENT", kApplyGroupUnavailable));
         request.parameter_limits = {catalog_->feed_buffer_bytes()};
         request.plan = PayloadPlan::kParameters;
         return request;
@@ -3890,6 +3923,16 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::Apply& apply) {
                     command_class = MetricsRegistry::CommandClass::kChunkWrite;
                     RequireReplication(session);
+                    if (apply.kind == cql::Apply::Kind::kGroup)
+                        return Protocol::Error("INVALID_ARGUMENT", kApplyGroupUnavailable);
+                    if (apply.kind == cql::Apply::Kind::kCatalog) {
+                        command_class = MetricsRegistry::CommandClass::kAdmin;
+                        const auto& frame = parameters[apply.push.index - 1U];
+                        if (!frame) throw std::invalid_argument("the catalog push cannot be NULL");
+                        std::string reply;
+                        AppendAppliedPosition(reply, catalog_->ApplyCatalog(*frame));
+                        return reply;
+                    }
                     return ApplyPush(*catalog_, [this](const StoreId& epoch) { return TableOfEpoch(epoch); },
                         parameters[apply.push.index - 1U]);
                 },
@@ -4334,7 +4377,7 @@ std::string CommandEngine::ExecuteStatement(
                         [](const auto& table) { return table.features.has_value(); }));
                     // The archive key is there only while WAL archiving is on.
                     const auto archive = catalog_->ArchiveStatus();
-                    Protocol::AppendMapHeader(reply, archive ? 8U : 7U);
+                    Protocol::AppendMapHeader(reply, archive ? 9U : 8U);
                     Protocol::AppendBulk(reply, "version"); Protocol::AppendBulk(reply, config_.server_version);
                     Protocol::AppendBulk(reply, "uptime_ms"); Protocol::AppendInteger(reply, static_cast<std::uint64_t>(uptime.count()));
                     Protocol::AppendBulk(reply, "read_only"); Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
@@ -4382,6 +4425,18 @@ std::string CommandEngine::ExecuteStatement(
                             Protocol::AppendBulk(reply, "time_bound_ms"); Protocol::AppendInteger(reply, table.time_bound_ms);
                         }
                     }
+                    Protocol::AppendBulk(reply, "applied_catalog");
+                    if (const auto position = catalog_->AppliedCatalog()) AppendAppliedPosition(reply, *position);
+                    else Protocol::AppendNull(reply);
+                    return reply;
+                },
+                [&](const cql::ShowAppliedCatalog&) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireReplication(session);
+                    const auto position = catalog_->AppliedCatalog();
+                    std::string reply;
+                    if (position) AppendAppliedPosition(reply, *position);
+                    else Protocol::AppendNull(reply);
                     return reply;
                 },
                 [&](const cql::ShowMetrics&) {

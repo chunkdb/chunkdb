@@ -41,7 +41,7 @@ Other pushes on the same stream:
 
 ## WATCH CATALOG marker
 
-The eighth element, `whole`, marks a catalog snapshot with complete table membership. The reader captures the name-to-table mapping under one catalog lock, so a concurrent rename never omits the table's epoch. Changes and snapshots with unread table identities carry false. APPLY CATALOG can use the marker to drop followers whose epoch is absent. The field is appended so older clients can ignore it.
+The eighth element, `whole`, is true for a catalog snapshot with complete table membership. The reader captures the name-to-table mapping under one catalog lock, so a concurrent rename never omits the table’s epoch. The ninth element distinguishes `snapshot`, `delta`, and `incomplete`. Only `snapshot` permits APPLY CATALOG to drop followers whose epochs are absent. Slot records may temporarily be absent. APPLY CATALOG requires the string marker to distinguish incomplete snapshots from deltas.
 
 ## Capture
 

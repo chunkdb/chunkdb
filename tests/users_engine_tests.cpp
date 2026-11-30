@@ -389,7 +389,7 @@ void TestServerRights() {
 
     // MONITOR: status statements over every table, without data or changes.
     assert(server.Run(mon, "SHOW METRICS").rfind("-ERR", 0) != 0);
-    assert(server.Run(mon, "SHOW STATUS").starts_with("%7\r\n"));
+    assert(server.Run(mon, "SHOW STATUS").starts_with("%8\r\n"));
     assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%22\r\n"));
     ExpectError(server.Run(mon, "SHOW TABLE STATS absent"), "NO_TABLE");
     const auto slots = server.Run(mon, "SHOW SLOTS");
@@ -457,8 +457,19 @@ void TestServerRights() {
     ExpectError(server.Run(rep, "SHOW METRICS"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "BACKUP TO 'b2'"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "GET BLOCK 0 0 FROM world"), "NO_TABLE");
-    for (auto* session : {&admin, &mon, &bk})
+    const std::string epoch(32U, 'a');
+    const std::string catalog = ">8\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n:1\r\n:1\r\n_\r\n*0\r\n_\r\n$8\r\nsnapshot\r\n";
+    for (auto* session : {&admin, &mon, &bk}) {
         ExpectError(server.Run(*session, "APPLY $1", {std::string("_\r\n")}), "PERMISSION_DENIED REPLICATION");
+        ExpectError(server.Run(*session, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
+        ExpectError(server.Run(*session, "SHOW APPLIED CATALOG"), "PERMISSION_DENIED REPLICATION");
+    }
+    ExpectReply(server.Run(rep, "SHOW APPLIED CATALOG"), "_\r\n");
+    const auto position = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n";
+    ExpectReply(server.Run(rep, "APPLY CATALOG $1", {catalog}), position);
+    auto reconnected = server.LoggedIn("rep", "pw");
+    ExpectReply(server.Run(reconnected, "SHOW APPLIED CATALOG"), position);
+    ExpectError(server.Run(reconnected, "SHOW STATUS"), "PERMISSION_DENIED MONITOR or ADMIN on *");
     ExpectError(server.Run(rep, "APPLY $1", {std::string("_\r\n")}), "INVALID_ARGUMENT");
     const std::string follower = "CREATE TABLE copy (bits bits(4)) CHUNK 4 x 4 WITH follower = '" + std::string(32U, 'b') + "'";
     ExpectError(server.Run(admin, follower), "PERMISSION_DENIED REPLICATION");
@@ -584,6 +595,63 @@ void TestRenameTableGrants() {
     assert(server.Run(bot, "SET BLOCK 0 0 IN archive bits = b'1010'").rfind(":", 0) == 0);
     ExpectError(server.Run(bot, "GET BLOCK 0 0 FROM logs"), "NO_TABLE");
     ExpectError(server.Run(carol, "ALTER TABLE archive RENAME TO logs"), "PERMISSION_DENIED ADMIN on logs");
+}
+
+void TestFailedDropFinishesGrantCleanup() {
+    Server server;
+    auto admin = server.LoggedIn("admin", "secret");
+    ExpectReply(server.Run(admin, "CREATE USER reader VERIFIER $1", {VerifierText("pw")}), "+OK\r\n");
+    auto reader = server.LoggedIn("reader", "pw");
+    const auto create = "CREATE TABLE t (bits bits(4)) CHUNK 2 x 2";
+    ExpectReply(server.Run(admin, create), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT READ ON t TO reader"), "+OK\r\n");
+    ExpectReply(server.Run(reader, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_SYNC_FAIL_ONCE", "1");
+        ExpectError(server.Run(admin, "DROP TABLE t"), "INTERNAL");
+    }
+    const auto pending = server.dir.path() / "chunkdb.migration.pending";
+    assert(std::filesystem::exists(pending) && server.users->Find("reader")->grants.contains("t"));
+    const auto restart = "INTERNAL " + std::string(chunkdb::kMigrationRecoveryRequiredMessage);
+    ExpectError(server.Run(admin, "RECOVER TABLE t"), restart);
+    ExpectError(server.Run(admin, create), restart);
+
+    server.engine.reset();
+    server.users.reset();
+    server.catalog.reset();
+    chunkdb::CatalogConfig config;
+    config.data_dir = server.dir.path();
+    server.catalog = std::make_shared<chunkdb::TableCatalog>(config);
+    const auto saved = chunkdb::ReadUsersFile(server.dir.path());
+    assert(!std::filesystem::exists(pending) && saved && !saved->users.at("reader").grants.contains("t"));
+    server.users = std::make_shared<chunkdb::UserRegistry>(server.dir.path(), std::nullopt, std::array<std::uint8_t, 32>{7});
+    server.engine = std::make_unique<CommandEngine>(chunkdb::EngineConfig{.require_auth = true, .users = server.users}, server.catalog);
+    auto next_admin = server.LoggedIn("admin", "secret");
+    auto next_reader = server.LoggedIn("reader", "pw");
+    ExpectReply(server.Run(next_admin, create), "+OK\r\n");
+    ExpectError(server.Run(next_reader, "GET BLOCK 0 0 FROM t"), "NO_TABLE");
+}
+
+void TestCatalogKeepsGrantsWithLocalNames() {
+    Server server;
+    auto admin = server.LoggedIn("admin", "secret");
+    ExpectReply(server.Run(admin, "GRANT REPLICATION ON * TO admin"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "CREATE USER reader VERIFIER $1", {VerifierText("pw")}), "+OK\r\n");
+    const std::string epoch(32U, 'a');
+    ExpectReply(server.Run(admin, "CREATE TABLE t (bits bits(4)) CHUNK 2 x 2 WITH follower = '" + epoch + "'"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT READ ON t TO reader"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT READ ON moved TO reader"), "+OK\r\n");
+    const std::string header = ">9\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n";
+    const auto snapshot = header + ":1\r\n:1\r\n_\r\n*1\r\n"
+        "%5\r\n$4\r\nkind\r\n$5\r\ntable\r\n$6\r\naction\r\n$6\r\ncreate\r\n$4\r\nname\r\n$5\r\nmoved\r\n$5\r\ntable\r\n_\r\n"
+        "$4\r\ndata\r\n%3\r\n$5\r\ntable\r\n$5\r\nmoved\r\n$5\r\nepoch\r\n$32\r\n" + epoch +
+        "\r\n$7\r\nversion\r\n:1\r\n_\r\n#t\r\n$8\r\nsnapshot\r\n";
+    assert(server.Run(admin, "APPLY CATALOG $1", {snapshot}).starts_with("%2\r\n"));
+    assert(!server.catalog->Find("t") && server.catalog->Require("moved")->follower());
+    assert(server.users->Find("reader")->grants.contains("t"));
+    const auto empty = header + ":2\r\n:1\r\n_\r\n*0\r\n_\r\n#t\r\n$8\r\nsnapshot\r\n";
+    assert(server.Run(admin, "APPLY CATALOG $1", {empty}).starts_with("%2\r\n"));
+    assert(!server.catalog->Find("moved") && server.users->Find("reader")->grants.contains("moved"));
 }
 
 // Runs `at_journal` once the grant journal of a rename or drop of `table` is
@@ -1467,5 +1535,7 @@ int main(int argc, char** argv) {
     TestWithoutUsers();
     TestTableGrantsWithAuthenticationDisabled();
     TestReadOnly();
+    TestFailedDropFinishesGrantCleanup();
+    TestCatalogKeepsGrantsWithLocalNames();
     return 0;
 }

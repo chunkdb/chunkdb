@@ -27,9 +27,14 @@ class Reader {
         value.type = bytes_[at_++];
         switch (value.type) {
             case '>':
-            case '*': {
+            case '*':
+            case '%': {
                 if (depth == 0U) Bad("it nests too deeply");
-                const auto count = Count(Line());
+                auto count = Count(Line());
+                if (value.type == '%') {
+                    if (count > values_left_ / 2U) Bad("a map has too many entries");
+                    count *= 2U;
+                }
                 // Every element takes at least three bytes ("_\r\n").
                 if (count > (bytes_.size() - at_) / 3U || count > values_left_) Bad("an array is longer than the push");
                 // Grown as elements arrive: a declared count reserves little.
@@ -47,7 +52,12 @@ class Reader {
                 return value;
             }
             case '+':
+            case ',':
                 value.text = Line();
+                return value;
+            case '#':
+                value.text = Line();
+                if (value.text != "t" && value.text != "f") Bad("a boolean is not #t or #f");
                 return value;
             case ':': {
                 const auto line = Line();

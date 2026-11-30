@@ -14,5 +14,5 @@ A durable slot retains changes until your acknowledged position is saved.
 - <a name="member-groups"></a>[Member groups](feed/member-groups.md)
 - <a name="watch-replication"></a>[WATCH REPLICATION](feed/watch-replication.md)
 - <a name="watch-catalog"></a>[WATCH CATALOG](feed/watch-catalog.md)
-- <a name="apply"></a>[APPLY](feed/apply.md)
+- <a name="apply"></a>[APPLY](feed/apply.md) · <a name="apply-catalog"></a>[APPLY CATALOG](feed/apply.md#apply-catalog)
 - [Slot takeover](feed/slot-takeover.md)
