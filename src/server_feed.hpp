@@ -72,9 +72,8 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     bool killed_statement_reply = false;
     // A statement its worker parsed, started and published; it runs next.
     std::shared_ptr<StatementControl> started_statement;
-    // Set while the worker that keeps this connection has it blocking with
-    // kWorkerReceiveWaitMs receive and send timeouts; those are set once.
-    bool worker_blocking = false, worker_timeouts = false;
+    // Only the POSIX worker receive uses blocking mode. Its timeout is set once.
+    bool worker_blocking = false, worker_recv_timeout = false;
     // The client's address and "[address]:port": the socket's peer, or the
     // source a PROXY header carried. Set when the connection starts.
     std::string peer_address;

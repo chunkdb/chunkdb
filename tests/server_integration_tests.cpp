@@ -51,6 +51,7 @@
 #else
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -85,10 +86,13 @@ std::shared_ptr<ServerByteBudget> FeedDeliveryTestAccess::BlockSyntaxBudget(Chun
     return {};
 }
 std::shared_ptr<ConnectionRecord> FeedDeliveryTestAccess::Record(ChunkServer& server, std::uint64_t id) {
+    return TransportConnection(server, id)->record;
+}
+std::shared_ptr<ServerConnection> FeedDeliveryTestAccess::TransportConnection(ChunkServer& server, std::uint64_t id) {
     std::lock_guard lock(server.connections_mutex_);
     const auto connection = server.connections_.at(id).lock();
     assert(connection);
-    return connection->record;
+    return connection;
 }
 std::size_t FeedDeliveryTestAccess::FillActiveClientSendQueue(ChunkServer& server, int bytes) {
     std::lock_guard lock(server.active_clients_mutex_);
@@ -109,25 +113,50 @@ std::size_t FeedDeliveryTestAccess::FillActiveClientSendQueue(ChunkServer& serve
 #endif
     assert(getsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&actual), &length) == 0);
     assert(actual > 0);
+#ifndef _WIN32
+    const int original_flags = fcntl(socket, F_GETFL, 0);
+    if (original_flags < 0) throw std::runtime_error("reading the filler socket flags failed: " + server_detail::SocketErrorText());
+#endif
     std::string error;
-    assert(server_detail::SetSocketNonBlocking(socket, true, &error));
-    const std::vector<char> filler(16U * 1024U * 1024U, 'x');
+    if (!server_detail::SetSocketNonBlocking(socket, true, &error))
+        throw std::runtime_error("configuring the filler socket failed: " + error);
+
+    // Use bounded stream writes on a nonblocking descriptor. A single huge
+    // send can hit a kernel resource limit before the send queue is full.
+    std::array<char, 4096U> filler{};
+    filler.fill('x');
+    const auto offered = std::min(filler.size(), static_cast<std::size_t>(actual));
+    constexpr std::size_t kMaxFillBytes = 64U * 1024U * 1024U;
     std::size_t filled = 0U;
     bool blocked = false;
-    while (filled < 4U * filler.size()) {
-        const auto sent = send(socket, filler.data(), static_cast<int>(filler.size()), 0);
+    std::optional<int> send_error;
+    while (filled < kMaxFillBytes) {
+        const auto count = std::min(offered, kMaxFillBytes - filled);
+        const auto sent = send(socket, filler.data(), static_cast<int>(count), 0);
         if (sent > 0) { filled += static_cast<std::size_t>(sent); continue; }
+        if (sent == 0) break;
         const auto code = server_detail::CurrentSocketErrorCode();
-        if (sent < 0 && server_detail::IsSocketInterruptedError(code)) continue;
+        if (server_detail::IsSocketInterruptedError(code)) continue;
 #ifdef _WIN32
-        blocked = sent < 0 && code == WSAEWOULDBLOCK;
+        blocked = code == WSAEWOULDBLOCK;
 #else
-        blocked = sent < 0 && (code == EAGAIN || code == EWOULDBLOCK);
+        blocked = code == EAGAIN || code == EWOULDBLOCK;
 #endif
-        assert(blocked);
+        if (!blocked) send_error = code;
         break;
     }
-    assert(blocked && filled > 0U);
+#ifndef _WIN32
+    // The retained POSIX worker must still exercise its ordinary send on
+    // a blocking descriptor when the hook returns.
+    if ((original_flags & O_NONBLOCK) == 0 && !server_detail::SetSocketNonBlocking(socket, false, &error))
+        throw std::runtime_error("restoring the filler socket mode failed: " + error);
+#endif
+    if (!blocked || filled == 0U) {
+        std::string failure = "send queue prefill did not establish backpressure after " + std::to_string(filled) + " bytes";
+        if (send_error) failure += ", " + server_detail::FormatSocketError(*send_error);
+        std::cerr << failure << '\n';
+        throw std::runtime_error(failure);
+    }
     std::cout << "steady reader: send_buffer=" << actual << " prefilled=" << filled << '\n' << std::flush;
     return filled;
 }
@@ -376,8 +405,8 @@ std::string FailedLoginReply(Client& client, const std::string& user, const std:
 
 class RawClient {
   public:
-    RawClient(std::string host, std::uint16_t port)
-        : host_(std::move(host)), port_(port), socket_(Connect(host_, port_)) {}
+    RawClient(std::string host, std::uint16_t port, int initial_receive_bytes = 0)
+        : host_(std::move(host)), port_(port), socket_(Connect(host_, port_, initial_receive_bytes)) {}
 
     ~RawClient() {
         if (socket_ != kInvalidSocket) {
@@ -824,7 +853,7 @@ class RawClient {
             std::to_string(port_) + " request=" + std::to_string(request_number_) + " command=\"" + last_request_ + "\"";
     }
 
-    static SocketHandle Connect(const std::string& host, std::uint16_t port) {
+    static SocketHandle Connect(const std::string& host, std::uint16_t port, int initial_receive_bytes) {
 #ifdef _WIN32
         (void)EnsureWinsockRuntime();
 #endif
@@ -848,7 +877,9 @@ class RawClient {
 
             SetSocketTimeouts(socket);
 
-            if (::connect(socket, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) {
+            const bool buffer_set = initial_receive_bytes == 0 || setsockopt(socket, SOL_SOCKET, SO_RCVBUF,
+                reinterpret_cast<const char*>(&initial_receive_bytes), sizeof(initial_receive_bytes)) == 0;
+            if (buffer_set && ::connect(socket, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) {
                 break;
             }
 
@@ -2612,86 +2643,47 @@ void TestIdleDispatchRespectsQueueCredit() {
     for (const auto& client : idle) assert(client->ReadLine() == "+PONG\r\n");
 }
 
-// Observes a worker waiting for the next request of a connection it answered.
-class WorkerIdleWaitHook : public chunkdb::FeedDeliveryTestHook {
+// Synchronizes with a worker just before it publishes an idle handoff.
+class WorkerHandoffHook : public chunkdb::FeedDeliveryTestHook {
   public:
     void Run(Point point, std::size_t value) override {
         std::unique_lock lock(mutex_);
-        if (point == Point::kBeforeWorkerIdleWait) {
-            ++waits_[value];
-            if (value == hold_idle_ && !idle_held_) {
-                idle_held_ = true;
+        if (point == Point::kBeforeWorkerIdleHandoff) {
+            ++handoffs_[value];
+            if (value == hold_handoff_ && !handoff_held_) {
+                handoff_held_ = true;
                 changed_.notify_all();
-                changed_.wait(lock, [&] { return idle_released_; });
+                changed_.wait(lock, [&] { return handoff_released_; });
             }
         }
-        if (point == Point::kBeforeWorkerReceive) {
-            ++receives_[value];
-            if (value == hold_receive_ && !receive_held_) {
-                receive_held_ = true;
-                changed_.notify_all();
-                changed_.wait(lock, [&] { return receive_released_; });
-            }
+        if (point == Point::kBeforeWorkerReceive && value == hold_receive_ && !receive_held_) {
+            receive_held_ = true;
+            changed_.notify_all();
+            changed_.wait(lock, [&] { return receive_released_; });
         }
-        if (point == Point::kBeforeReplyBufferWrite && value >= 65536U) large_write_ = true;
+        if (point == Point::kBeforeInputDeadlineService && value == hold_deadline_) {
+            deadline_held_ = true;
+            changed_.notify_all();
+            changed_.wait(lock, [&] { return deadline_released_; });
+        }
         if (point == Point::kAfterStatementQueued) ++queued_[value];
         if (point == Point::kAfterRunningStopPublication) ++stop_publications_;
-        if (point == Point::kBeforeWorkerClose) worker_closed_ = true;
-        if (point == Point::kAfterWorkerHandle && hold_after_handle_ && !after_handle_held_) {
-            after_handle_held_ = true;
-            changed_.notify_all();
-            changed_.wait(lock, [&] { return idle_released_; });
-        }
-        if (point == Point::kBeforeBufferedStatementPublication && hold_publication_ && !held_) {
-            held_ = true;
-            changed_.notify_all();
-            changed_.wait(lock, [&] { return released_; });
-        }
-        // Stop holds the active client lock here; a worker reaches its close
-        // trace without it.
-        if (point == Point::kBeforeClientShutdown && !shutdown_seen_) {
-            shutdown_seen_ = true;
-            closed_before_shutdown_ = changed_.wait_for(lock, std::chrono::seconds(10), [&] { return worker_closed_; });
-        }
         changed_.notify_all();
     }
-    void WaitFor(std::uint64_t id, std::size_t count = 1U) {
-        std::unique_lock lock(mutex_);
-        assert(changed_.wait_for(lock, std::chrono::seconds(10), [&] { return waits_[id] >= count; }));
-    }
-    std::size_t Waits(std::uint64_t id) { std::lock_guard lock(mutex_); return waits_[id]; }
-    void HoldPublication() { std::lock_guard lock(mutex_); hold_publication_ = true; }
-    void WaitHeld() {
-        std::unique_lock lock(mutex_);
-        assert(changed_.wait_for(lock, std::chrono::seconds(10), [&] { return held_; }));
-    }
-    // Closed by its worker before any client socket was shut down, if one was.
-    bool ClosedBeforeShutdown() {
-        std::lock_guard lock(mutex_);
-        return shutdown_seen_ ? closed_before_shutdown_ : worker_closed_;
-    }
-    // Holds the worker after its registration and its KILL check, just
-    // before it polls: from there only its wake reports a yield, KILL or stop.
-    // Holds the worker just before its bounded receive on id.
+    void HoldHandoff(std::uint64_t id) { std::lock_guard lock(mutex_); hold_handoff_ = id; }
+    void WaitHandoff(std::uint64_t id) { Wait([&] { return handoffs_[id] != 0U; }); }
+    void WaitHandoffHeld() { Wait([&] { return handoff_held_; }); }
+    void ReleaseHandoff() { { std::lock_guard lock(mutex_); handoff_released_ = true; } changed_.notify_all(); }
     void HoldReceive(std::uint64_t id) { std::lock_guard lock(mutex_); hold_receive_ = id; }
     void WaitReceiveHeld() { Wait([&] { return receive_held_; }); }
     void ReleaseReceive() { { std::lock_guard lock(mutex_); receive_released_ = true; } changed_.notify_all(); }
-    void WaitReceive(std::uint64_t id) { Wait([&] { return receives_[id] >= 1U; }); }
-    void WaitLargeWrite() { Wait([&] { return large_write_; }); }
-    void HoldIdleWait(std::uint64_t id) { std::lock_guard lock(mutex_); hold_idle_ = id; }
-    // Holds the next worker that returns from a connection, before it waits for another.
-    void HoldAfterHandle() { std::lock_guard lock(mutex_); hold_after_handle_ = true; }
-    void WaitAfterHandleHeld() { Wait([&] { return after_handle_held_; }); }
-    void WaitIdleHeld() { Wait([&] { return idle_held_; }); }
-    void ReleaseIdleWait() { { std::lock_guard lock(mutex_); idle_released_ = true; } changed_.notify_all(); }
-    void WaitQueued(std::uint64_t id) { Wait([&] { return queued_[id] >= 1U; }); }
+    void HoldDeadline(std::uint64_t id) { std::lock_guard lock(mutex_); hold_deadline_ = id; }
+    void WaitDeadlineHeld() { Wait([&] { return deadline_held_; }); }
+    void ReleaseDeadline() { { std::lock_guard lock(mutex_); deadline_released_ = true; } changed_.notify_all(); }
+    void WaitQueued(std::uint64_t id) { Wait([&] { return queued_[id] != 0U; }); }
     std::size_t Queued(std::uint64_t id) { std::lock_guard lock(mutex_); return queued_[id]; }
-    // Stop and the accept loop each publish the stop and wake waiting workers.
-    void WaitStopPublished(std::size_t count) { Wait([&] { return stop_publications_ >= count; }); }
-    void Release() {
-        { std::lock_guard lock(mutex_); released_ = true; idle_released_ = true; receive_released_ = true; }
-        changed_.notify_all();
-    }
+    void WaitStopPublished() { Wait([&] { return stop_publications_ != 0U; }); }
+    void Release() { ReleaseHandoff(); ReleaseReceive(); ReleaseDeadline(); }
   private:
     template <typename Predicate> void Wait(Predicate predicate) {
         std::unique_lock lock(mutex_);
@@ -2699,19 +2691,16 @@ class WorkerIdleWaitHook : public chunkdb::FeedDeliveryTestHook {
     }
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::unordered_map<std::uint64_t, std::size_t> waits_, queued_;
-    std::uint64_t hold_idle_ = 0U;
-    std::unordered_map<std::uint64_t, std::size_t> receives_;
-    std::uint64_t hold_receive_ = 0U;
-    bool receive_held_ = false, receive_released_ = false, large_write_ = false;
+    std::unordered_map<std::uint64_t, std::size_t> handoffs_, queued_;
+    std::uint64_t hold_handoff_ = 0U, hold_receive_ = 0U;
+    std::uint64_t hold_deadline_ = 0U;
     std::size_t stop_publications_ = 0U;
-    bool idle_held_ = false, idle_released_ = false;
-    bool hold_after_handle_ = false, after_handle_held_ = false;
-    bool worker_closed_ = false, shutdown_seen_ = false, closed_before_shutdown_ = false;
-    bool hold_publication_ = false, held_ = false, released_ = false;
+    bool handoff_held_ = false, handoff_released_ = false;
+    bool receive_held_ = false, receive_released_ = false;
+    bool deadline_held_ = false, deadline_released_ = false;
 };
 
-chunkdb::ServerConfig OneWaitingWorkerConfig() {
+chunkdb::ServerConfig OneWorkerConfig() {
     auto config = BaseServerConfig();
     config.worker_threads = 1U;
     config.idle_connection_timeout_ms = 120000U; // Longer than every wait below.
@@ -2724,42 +2713,18 @@ std::uint64_t HelloId(RawClient& client) {
     return std::stoull(ReadHelloReply(client).at("connection_id"));
 }
 
-// A request queued for the only worker takes it from the idle connection
-// that worker waits on; that connection keeps working through the I/O thread.
-void TestWaitingWorkerYieldsToQueuedRequest() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("waiting-worker-yields", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    RawClient first("127.0.0.1", harness.port);
-    const auto first_id = HelloId(first);
-    RawClient second("127.0.0.1", harness.port);
-    const auto second_id = HelloId(second);
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
-    constexpr std::size_t kLongLine = 60000U;
-    first.SendLine("PING" + std::string(kLongLine, ' ')); assert(first.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(first_id);
-    // The worker keeps the connection with the buffer of its last line.
-    assert(chunkdb::FeedDeliveryTestAccess::RequestLineCapacity(*harness.server, first_id).value() >= kLongLine);
-    second.SendLine("PING"); assert(second.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(second_id);
-    first.SendLine("PING"); assert(first.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(first_id, 2U);
-    second.SendLine("PING"); assert(second.ReadLine() == "+PONG\r\n");
-}
-
-// KILL closes an idle connection that a worker waits on without waiting for
-// the idle deadline, and frees that worker.
-void TestKillClosesWaitingWorkerConnection() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("kill-waiting-worker", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
+// KILL closes a parked connection before its idle deadline.
+void TestKillClosesParkedConnection() {
+    WorkerHandoffHook hook;
+    ServerHarness harness("kill-parked-connection", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
     RawClient target("127.0.0.1", harness.port);
     const auto id = HelloId(target);
     RawClient controller("127.0.0.1", harness.port);
     controller.SetReadDeadline(std::chrono::seconds(10)); controller.Hello();
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     target.SendLine("PING"); assert(target.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id);
+    hook.WaitHandoff(id);
     controller.SendLine("KILL CONNECTION " + std::to_string(id));
     assert(controller.ReadReply().ends_with("#t\r\n"));
     assert(target.WaitForClose(std::chrono::seconds(5)));
@@ -2767,12 +2732,12 @@ void TestKillClosesWaitingWorkerConnection() {
     controller.SendLine("PING"); assert(controller.ReadLine() == "+PONG\r\n");
 }
 
-// The idle deadline still closes a connection while a worker waits on it.
-void TestWaitingWorkerKeepsIdleDeadline() {
-    WorkerIdleWaitHook hook;
-    auto config = OneWaitingWorkerConfig();
+// The original idle deadline still closes the connection after handoff.
+void TestIdleHandoffKeepsIdleDeadline() {
+    WorkerHandoffHook hook;
+    auto config = OneWorkerConfig();
     config.idle_connection_timeout_ms = 300U;
-    ServerHarness harness("waiting-worker-idle-deadline", BaseStoreConfig(),
+    ServerHarness harness("idle-handoff-deadline", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
     RawClient client("127.0.0.1", harness.port);
     const auto id = HelloId(client);
@@ -2780,7 +2745,7 @@ void TestWaitingWorkerKeepsIdleDeadline() {
     // The idle deadline starts when the reply is written, after this.
     const auto sent = std::chrono::steady_clock::now();
     client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id);
+    hook.WaitHandoff(id);
     assert(client.WaitForClose(std::chrono::seconds(10)));
     assert(std::chrono::steady_clock::now() - sent >= std::chrono::milliseconds(300));
     RawClient next("127.0.0.1", harness.port);
@@ -2788,42 +2753,108 @@ void TestWaitingWorkerKeepsIdleDeadline() {
     next.SendLine("PING"); assert(next.ReadLine() == "+PONG\r\n");
 }
 
-// Part of a request returns the connection to the I/O thread, whose request
-// line deadline closes it; the worker serves other connections meanwhile.
-void TestPartialInputLeavesWaitingWorker() {
-    WorkerIdleWaitHook hook;
-    auto config = OneWaitingWorkerConfig();
-    config.client_io_timeout_ms = 300U;
-    ServerHarness harness("waiting-worker-partial-input", BaseStoreConfig(),
+// A timer-only wake closes a registered idle socket even when a write
+// becomes readable before the reactor serves the deadline.
+void TestRegisteredIdleDeadlineRejectsLateWrite() {
+    WorkerHandoffHook hook;
+    auto config = OneWorkerConfig();
+    config.idle_connection_timeout_ms = 1000U;
+    ServerHarness harness("registered-idle-deadline", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
+    RawClient client("127.0.0.1", harness.port);
+    const auto id = HelloId(client);
+    hook.HoldDeadline(id);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
+    hook.WaitHandoff(id);
+    hook.WaitDeadlineHeld();
+    const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*harness.server, id);
+    assert(!connection->input_deadline && !connection->read_ready);
+    client.SendLine("SET BLOCK 0 0 IN default bits = b'1000'");
+    assert(chunkdb::server_detail::WaitForSocketReady(connection->socket, true, false, std::chrono::seconds(5), nullptr) ==
+        chunkdb::server_detail::SocketWaitResult::kReady);
+    hook.ReleaseDeadline();
+    assert(client.WaitForClose(std::chrono::seconds(5)) && client.Received().empty());
+    assert(hook.Queued(id) == 1U);
+    const auto lease = harness.catalog->Require("default")->Acquire();
+    assert(lease && !lease->store().GetBlock(0, 0));
+}
+
+#ifndef _WIN32
+// Preserve the deadline started by a partial read on the kept worker.
+void TestPartialInputExpiresAfterIdleHandoff() {
+    struct PartialInputHook final : WorkerHandoffHook {
+        chunkdb::ChunkServer* server = nullptr;
+        std::uint64_t id = 0U;
+        std::atomic<bool> observed_read{false};
+        std::thread::id receiver{};
+        std::promise<Clock::time_point> received_deadline, expired_deadline;
+
+        Clock::time_point InputDeadline() const {
+            const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*server, id);
+            assert(connection->input_deadline);
+            return *connection->input_deadline;
+        }
+        void Run(Point point, std::size_t value) override {
+            if (point == Point::kBeforeWorkerReceive && value == id) receiver = std::this_thread::get_id();
+            WorkerHandoffHook::Run(point, value);
+            if (point == Point::kAfterClientRead && value == 2U && !observed_read.exchange(true)) {
+                assert(std::this_thread::get_id() == receiver);
+                received_deadline.set_value(InputDeadline());
+            }
+            if (point == Point::kBeforeInputDeadlineService && value == id)
+                expired_deadline.set_value(InputDeadline());
+        }
+    } hook;
+    ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
+    auto config = OneWorkerConfig();
+    config.client_io_timeout_ms = 2000U;
+    ServerHarness harness("idle-handoff-partial-input", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient slow("127.0.0.1", harness.port);
     const auto id = HelloId(slow);
     RawClient other("127.0.0.1", harness.port);
     (void)HelloId(other);
+    hook.server = harness.server.get();
+    hook.id = id;
+    hook.HoldReceive(id);
+    auto received_deadline = hook.received_deadline.get_future();
+    auto expired_deadline = hook.expired_deadline.get_future();
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     slow.SendLine("PING"); assert(slow.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id);
+    hook.WaitReceiveHeld();
     slow.SendBytes("PI");
+    const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*harness.server, id);
+    assert(chunkdb::server_detail::WaitForSocketReady(connection->socket, true, false, std::chrono::seconds(5), nullptr) ==
+        chunkdb::server_detail::SocketWaitResult::kReady);
+    hook.ReleaseReceive();
+    assert(received_deadline.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    other.SendLine("PING"); assert(other.ReadLine() == "+PONG\r\n");
+    assert(expired_deadline.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    assert(expired_deadline.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    assert(expired_deadline.get() == received_deadline.get());
     assert(slow.WaitForClose(std::chrono::seconds(10)));
     assert(slow.Received().empty());
-    assert(hook.Waits(id) == 1U);
-    other.SendLine("PING"); assert(other.ReadLine() == "+PONG\r\n");
+    assert(hook.Queued(id) == 1U);
+    assert(logs.WaitContains("request line deadline exceeded", std::chrono::seconds(5)));
 }
+#endif
 
-// Stop wakes a worker waiting on an idle connection before it shuts the
-// client sockets down.
-void TestStopWakesWaitingWorker() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("stop-waiting-worker", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
+// Shutdown closes an idle connection after its worker has handed it off.
+void TestStopClosesParkedConnection() {
+    WorkerHandoffHook hook;
+    ServerHarness harness("stop-parked-connection", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
     RawClient client("127.0.0.1", harness.port);
     const auto id = HelloId(client);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id);
+    hook.WaitHandoff(id);
     harness.server->Stop();
     harness.JoinStopped();
-    assert(hook.ClosedBeforeShutdown());
+    assert(!chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, id));
     assert(client.WaitForClose(std::chrono::seconds(5)));
 }
 
@@ -2865,98 +2896,93 @@ void TestStopDuringPooledWalBarrier() {
     harness.catalog->WalBarrier();
 }
 
-// A request queued while the only worker is between its registration and
-// its poll still takes that worker: the yield wake must survive until the poll.
-void TestYieldInsideIdleWaitWindow() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("yield-idle-wait-window", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
+// A queued request can take the worker after it publishes an idle handoff.
+void TestQueuedRequestDuringIdleHandoff() {
+    WorkerHandoffHook hook;
+    ServerHarness harness("queue-during-idle-handoff", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient first("127.0.0.1", harness.port);
     const auto first_id = HelloId(first);
     RawClient second("127.0.0.1", harness.port);
     const auto second_id = HelloId(second);
-    hook.HoldIdleWait(first_id);
+    hook.HoldHandoff(first_id);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     first.SendLine("PING"); assert(first.ReadLine() == "+PONG\r\n");
-    hook.WaitIdleHeld();
+    hook.WaitHandoffHeld();
     second.SendLine("PING");
     hook.WaitQueued(second_id);
-    hook.ReleaseIdleWait();
+    hook.ReleaseHandoff();
     assert(second.ReadLine() == "+PONG\r\n");
     first.SendLine("PING"); assert(first.ReadLine() == "+PONG\r\n");
 }
 
-// A KILL between the waiting worker's KILL check and its poll still closes
-// the connection at once.
-void TestKillInsideIdleWaitWindow() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("kill-idle-wait-window", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
+// A KILL published while ownership is in transit is seen at adoption.
+void TestKillDuringIdleHandoff() {
+    WorkerHandoffHook hook;
+    ServerHarness harness("kill-during-idle-handoff", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient target("127.0.0.1", harness.port);
     const auto id = HelloId(target);
     RawClient controller("127.0.0.1", harness.port);
     controller.SetReadDeadline(std::chrono::seconds(10)); controller.Hello();
-    hook.HoldIdleWait(id);
+    hook.HoldHandoff(id);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     target.SendLine("PING"); assert(target.ReadLine() == "+PONG\r\n");
-    hook.WaitIdleHeld();
+    hook.WaitHandoffHeld();
     controller.SendLine("KILL CONNECTION " + std::to_string(id));
     assert(controller.ReadReply().ends_with("#t\r\n"));
-    hook.ReleaseIdleWait();
+    hook.ReleaseHandoff();
     assert(target.WaitForClose(std::chrono::seconds(5)));
     controller.SendLine("PING"); assert(controller.ReadLine() == "+PONG\r\n");
 }
 
-// Stop published while the waiting worker is just before its poll still
-// returns the connection before the client sockets are shut down.
-void TestStopInsideIdleWaitWindow() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("stop-idle-wait-window", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
+// Stop during handoff still closes the socket and retires its record.
+void TestStopDuringIdleHandoff() {
+    WorkerHandoffHook hook;
+    ServerHarness harness("stop-during-idle-handoff", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient client("127.0.0.1", harness.port);
     const auto id = HelloId(client);
-    hook.HoldIdleWait(id);
+    hook.HoldHandoff(id);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
-    hook.WaitIdleHeld();
+    hook.WaitHandoffHeld();
     auto stopping = std::async(std::launch::async, [&] { harness.server->Stop(); });
-    // Both stop publications precede the poll, so neither wake can stand in
-    // for the other.
-    hook.WaitStopPublished(2U);
-    hook.ReleaseIdleWait();
+    hook.WaitStopPublished();
+    hook.ReleaseHandoff();
     assert(stopping.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
     stopping.get();
     harness.JoinStopped();
-    assert(hook.ClosedBeforeShutdown());
+    assert(!chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, id));
     assert(client.WaitForClose(std::chrono::seconds(5)));
 }
 
-// A request that arrived while the worker was held before its poll is
-// served after the idle deadline passes, as the I/O thread would serve it.
+// Readable input wins over the idle deadline when the I/O owner adopts
+// a connection after the deadline fell due.
 void TestRequestAtIdleDeadlineIsServed() {
-    WorkerIdleWaitHook hook;
-    auto config = OneWaitingWorkerConfig();
+    WorkerHandoffHook hook;
+    auto config = OneWorkerConfig();
     config.idle_connection_timeout_ms = 300U;
     ServerHarness harness("request-at-idle-deadline", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient client("127.0.0.1", harness.port);
     const auto id = HelloId(client);
-    hook.HoldIdleWait(id);
+    hook.HoldHandoff(id);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
     // The reply was written, and its idle deadline set, before it was read.
     const auto expired = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
-    hook.WaitIdleHeld();
+    hook.WaitHandoffHeld();
     client.SendLine("PING");
     std::mutex deadline_mutex;
     std::condition_variable deadline_wait;
     std::unique_lock deadline_lock(deadline_mutex);
     (void)deadline_wait.wait_until(deadline_lock, expired, [] { return false; });
-    hook.ReleaseIdleWait();
+    hook.ReleaseHandoff();
     assert(client.ReadLine() == "+PONG\r\n");
 }
 
@@ -2981,15 +3007,15 @@ class PreparedMigrationPause : public chunkdb::MigrationTestHook {
     bool entered_ = false, released_ = false;
 };
 
-// A statement that the waiting worker read is published to CANCEL: cancelled
-// before its decision, it applies nothing and the connection stays usable.
-void TestCancelStatementReadByWaitingWorker() {
-    WorkerIdleWaitHook hook;
+// A statement dispatched after an idle handoff is cancellable before its
+// decision and leaves its connection usable.
+void TestCancelStatementAfterIdleHandoff() {
+    WorkerHandoffHook hook;
     PreparedMigrationPause pause;
-    ServerHarness harness("cancel-waiting-worker-read", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
+    ServerHarness harness("cancel-after-idle-handoff", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
     struct Release {
-        ServerHarness& harness; PreparedMigrationPause& pause; WorkerIdleWaitHook& hook;
+        ServerHarness& harness; PreparedMigrationPause& pause; WorkerHandoffHook& hook;
         ~Release() { pause.Release(); hook.Release(); harness.catalog->SetMigrationTestHook(nullptr); }
     } release{harness, pause, hook};
     RawClient target("127.0.0.1", harness.port);
@@ -2998,12 +3024,12 @@ void TestCancelStatementReadByWaitingWorker() {
     controller.SetReadDeadline(std::chrono::seconds(10)); controller.Hello();
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     target.SendLine("PING"); assert(target.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id);
+    hook.WaitHandoff(id);
     harness.catalog->SetMigrationTestHook(&pause);
     const auto queued = hook.Queued(id);
     target.SendLine("MIGRATE 'add_light' ALTER TABLE default ADD COLUMN light u8 NULL");
     pause.Wait();
-    assert(hook.Queued(id) == queued); // Read by the waiting worker, never queued.
+    assert(hook.Queued(id) == queued + 1U);
     controller.SendLine("CANCEL " + std::to_string(id));
     assert(controller.ReadReply().ends_with("#t\r\n"));
     pause.Release();
@@ -3013,88 +3039,24 @@ void TestCancelStatementReadByWaitingWorker() {
     assert(target.ReadLine() == "+applied\r\n");
 }
 
-// After a pipelined burst the worker keeps waiting on its connection: the
-// next request is read by that worker, not queued by the I/O thread.
-void TestPipelinedBurstKeepsWaitingWorker() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("pipelined-burst-waiting-worker", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
+// A quiet connection that hands back its worker returns its whole ordinary
+// output reservation and releases the buffer for its last request line.
+void TestIdleHandoffReturnsKeptCredits() {
+    WorkerHandoffHook hook;
+    ServerHarness harness("idle-handoff-returns-credits", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
     RawClient client("127.0.0.1", harness.port);
     const auto id = HelloId(client);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
-    client.SendBytes("PING\r\nPING\r\n");
-    assert(client.ReadLine() == "+PONG\r\n");
-    assert(client.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id);
-    const auto queued = hook.Queued(id);
-    client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id, 2U);
-    assert(hook.Queued(id) == queued);
-}
-
-
-// A worker that has handed its connection back counts as free before it waits
-// again: a request queued meanwhile is left to it, and no worker waiting on
-// another connection is asked to yield.
-void TestReturningWorkerTakesQueuedRequest() {
-    WorkerIdleWaitHook hook;
-    auto config = OneWaitingWorkerConfig();
-    config.worker_threads = 2U;
-    ServerHarness harness("returning-worker-takes-request", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, config);
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
-    RawClient kept("127.0.0.1", harness.port);
-    const auto kept_id = HelloId(kept);
-    RawClient returned("127.0.0.1", harness.port);
-    const auto returned_id = HelloId(returned);
-    RawClient queued("127.0.0.1", harness.port);
-    const auto queued_id = HelloId(queued);
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
-    kept.SendLine("PING"); assert(kept.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(kept_id);
-    returned.SendLine("PING"); assert(returned.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(returned_id);
-    hook.HoldAfterHandle();
-    returned.SendBytes("PI"); // Part of a line: its worker hands the connection back.
-    hook.WaitAfterHandleHeld();
-    const auto kept_queued = hook.Queued(kept_id);
-    queued.SendLine("PING");
-    hook.WaitQueued(queued_id);
-    hook.ReleaseIdleWait();
-    assert(queued.ReadLine() == "+PONG\r\n");
-    kept.SendLine("PING"); assert(kept.ReadLine() == "+PONG\r\n");
-    assert(hook.Queued(kept_id) == kept_queued);
-    returned.SendBytes("NG\r\n"); assert(returned.ReadLine() == "+PONG\r\n");
-}
-
-// A waiting worker keeps its connection's ordinary reply reservation only
-// while it waits: a connection that yields its worker returns it.
-void TestYieldReturnsKeptReplyCredit() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("yield-returns-kept-credit", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    RawClient first("127.0.0.1", harness.port);
-    const auto first_id = HelloId(first);
-    RawClient second("127.0.0.1", harness.port);
-    const auto second_id = HelloId(second);
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     constexpr std::size_t kLongLine = 60000U;
-    first.SendLine("PING" + std::string(kLongLine, ' ')); assert(first.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(first_id);
-    // The worker keeps the connection with the buffer of its last line.
-    assert(chunkdb::FeedDeliveryTestAccess::RequestLineCapacity(*harness.server, first_id).value() >= kLongLine);
-    // Only the waiting connection holds output credit now.
-    constexpr std::size_t kPool = 2147483648ULL, kOrdinary = 65536U;
-    assert(!chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool));
-    assert(chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool - kOrdinary));
-    second.SendLine("PING"); assert(second.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(second_id);
-    // The first connection returned its reservation when it yielded the worker.
-    assert(chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool - kOrdinary));
-    assert(!chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool - kOrdinary + 1U));
-    // It gave back the line buffer together with the line credit.
-    assert(chunkdb::FeedDeliveryTestAccess::RequestLineCapacity(*harness.server, first_id).value() < kLongLine);
-    first.SendLine("PING"); assert(first.ReadLine() == "+PONG\r\n");
+    client.SendLine("PING" + std::string(kLongLine, ' '));
+    assert(client.ReadLine() == "+PONG\r\n");
+    hook.WaitHandoff(id);
+    constexpr std::size_t kPool = 2147483648ULL;
+    assert(chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool));
+    assert(chunkdb::FeedDeliveryTestAccess::RequestLineCapacity(*harness.server, id).value() < kLongLine);
+    client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
+    assert(hook.Queued(id) == 2U);
 }
 
 // An idle greeted connection holds no request line credit: with lines this
@@ -3116,14 +3078,14 @@ void TestIdleConnectionsHoldNoLineCredit() {
     }
 }
 
-#ifndef _WIN32 // Windows workers wait only on the poller.
+#ifndef _WIN32 // Only POSIX workers use the bounded receive.
 // A request queued while the only worker is inside its bounded receive gets
 // that worker once the receive ends; no wake reaches the receive.
 void TestQueuedRequestTakesWorkerAfterReceive() {
-    WorkerIdleWaitHook hook;
+    WorkerHandoffHook hook;
     ServerHarness harness("queued-after-receive", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient first("127.0.0.1", harness.port);
     const auto first_id = HelloId(first);
     RawClient second("127.0.0.1", harness.port);
@@ -3142,10 +3104,10 @@ void TestQueuedRequestTakesWorkerAfterReceive() {
 // KILL of a connection whose worker is inside its bounded receive closes it
 // when that receive ends.
 void TestKillDuringWorkerReceive() {
-    WorkerIdleWaitHook hook;
+    WorkerHandoffHook hook;
     ServerHarness harness("kill-during-receive", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient target("127.0.0.1", harness.port);
     const auto id = HelloId(target);
     RawClient controller("127.0.0.1", harness.port);
@@ -3164,10 +3126,10 @@ void TestKillDuringWorkerReceive() {
 // Stop published while the worker is inside its bounded receive returns the
 // connection when that receive ends, before the client sockets are shut down.
 void TestStopDuringWorkerReceive() {
-    WorkerIdleWaitHook hook;
+    WorkerHandoffHook hook;
     ServerHarness harness("stop-during-receive", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
     RawClient client("127.0.0.1", harness.port);
     const auto id = HelloId(client);
     hook.HoldReceive(id);
@@ -3175,140 +3137,180 @@ void TestStopDuringWorkerReceive() {
     client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
     hook.WaitReceiveHeld();
     auto stopping = std::async(std::launch::async, [&] { harness.server->Stop(); });
-    hook.WaitStopPublished(1U);
+    hook.WaitStopPublished();
     hook.ReleaseReceive();
     assert(stopping.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
     stopping.get();
     harness.JoinStopped();
-    assert(hook.ClosedBeforeShutdown());
+    assert(!chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, id));
     assert(client.WaitForClose(std::chrono::seconds(5)));
 }
 
-// A client socket whose 1024-byte receive buffer is set before it connects,
-// so the window it advertises stays that small; it sends and never reads.
-struct StalledSocket {
-    int fd = -1;
-    explicit StalledSocket(std::uint16_t port) {
-        fd = socket(AF_INET, SOCK_STREAM, 0);
-        assert(fd >= 0);
-        const int small = 1024;
-        assert(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0);
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_port = htons(port);
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        assert(connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-    }
-    ~StalledSocket() { if (fd >= 0) close(fd); }
-    void Send(std::string_view bytes) const {
-        assert(send(fd, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size()));
-    }
-    // Reads one whole reply, however the transport splits it.
-    std::string ReadReply() const {
-        std::string reply;
-        while (!Complete(reply)) {
-            char buffer[4096];
-            const auto read = recv(fd, buffer, sizeof(buffer), 0);
-            assert(read > 0);
-            reply.append(buffer, static_cast<std::size_t>(read));
-        }
-        return reply;
-    }
-    // True when `reply` holds exactly one protocol value with all its members.
-    static bool Complete(std::string_view reply) {
-        std::size_t at = 0U;
-        return Skip(reply, at) && at == reply.size();
-    }
-    static bool Skip(std::string_view reply, std::size_t& at) {
-        const auto end = reply.find("\r\n", at);
-        if (end == std::string_view::npos) return false;
-        const char type = reply[at];
-        const auto line = std::string(reply.substr(at + 1U, end - at - 1U));
-        at = end + 2U;
-        if (type == '$' || type == '=' || type == '!') {
-            const auto bytes = std::stoull(line) + 2U;
-            if (reply.size() - at < bytes) return false;
-            at += bytes;
-            return true;
-        }
-        if (type != '*' && type != '%' && type != '~' && type != '>') return true;
-        auto members = std::stoull(line);
-        if (type == '%') members *= 2U;
-        for (; members != 0U; --members)
-            if (!Skip(reply, at)) return false;
-        return true;
-    }
-    std::uint64_t Hello() const {
-        Send("HELLO 3\r\n");
-        const auto reply = ReadReply();
-        const auto at = reply.find("connection_id\r\n:");
-        assert(at != std::string::npos);
-        return std::stoull(reply.substr(at + 16U));
-    }
-};
-
-// A client that stops reading a large reply begun by the worker that kept its
-// connection holds that worker for one bounded send at most, and the I/O
-// thread that takes the reply over still serves other connections.
-void TestStalledReaderLeavesWorkerAfterReceive() {
-    WorkerIdleWaitHook hook;
-    auto store_cfg = BaseStoreConfig();
-    store_cfg.geometry.chunk_width_blocks = 512;
-    store_cfg.geometry.chunk_height_blocks = 512;
-    store_cfg.geometry.block_bits = 32;
-    ServerHarness harness("stalled-reader-after-receive", store_cfg,
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    {
-        auto lease = harness.catalog->Find("default")->Acquire();
-        lease->store().SetBlockBits(0, 0, std::string(32, '0'));
-    }
-    StalledSocket stalled(harness.port);
-    const auto id = stalled.Hello();
-    RawClient other("127.0.0.1", harness.port);
-    (void)HelloId(other);
+// Only the brief POSIX receive needs a blocking socket. Its timeout is
+// installed once, and the socket is nonblocking again at handoff.
+void TestHandedBackSocketIsNonblocking() {
+    WorkerHandoffHook hook;
+    auto config = OneWorkerConfig();
+    ServerHarness harness("handed-back-nonblocking", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
+    RawClient client("127.0.0.1", harness.port);
+    const auto id = HelloId(client);
+    hook.HoldReceive(id);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
-    stalled.Send("PING\r\n");
-    assert(stalled.ReadReply() == "+PONG\r\n");
-    hook.WaitReceive(id);
-    // Smaller than one 65536-byte reply piece, so the first send cannot finish.
-    assert(chunkdb::FeedDeliveryTestAccess::SetSendBuffer(*harness.server, id, 4096));
-    stalled.Send("GET CHUNK 0 0 FROM default\r\n"); // About 1 MiB, never read.
-    hook.WaitLargeWrite();
-    other.SendLine("PING"); assert(other.ReadLine() == "+PONG\r\n");
-    RawClient late("127.0.0.1", harness.port);
-    (void)HelloId(late);
-    late.SendLine("PING"); assert(late.ReadLine() == "+PONG\r\n");
+    client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
+    hook.WaitReceiveHeld();
+    const auto kept = chunkdb::FeedDeliveryTestAccess::SocketNonBlocking(*harness.server, id);
+    const auto timeouts = chunkdb::FeedDeliveryTestAccess::SocketTimeouts(*harness.server, id);
+    assert(kept && !*kept);
+    assert(timeouts && timeouts->first == static_cast<long>(chunkdb::kWorkerReceiveWaitMs) &&
+        timeouts->second == static_cast<long>(config.client_io_timeout_ms));
+    hook.ReleaseReceive();
+    hook.WaitHandoff(id);
+    const auto returned = chunkdb::FeedDeliveryTestAccess::SocketNonBlocking(*harness.server, id);
+    assert(returned && *returned);
+    client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
+    assert(hook.Queued(id) == 2U);
+}
+
+void TestRetainedWorkerSendUsesDontWait() {
+    struct SendHook final : WorkerHandoffHook {
+        chunkdb::ChunkServer* server = nullptr;
+        std::uint64_t id = 0U;
+        std::atomic<bool> armed{false};
+        std::atomic<std::size_t> attempts{0U};
+        std::thread::id first_writer{};
+
+        std::size_t ClientReadChunk(std::uint64_t connection, std::span<char> buffer, std::size_t received) override {
+            if (connection != id || !armed.load()) return received;
+            assert(received == 1U && buffer.front() == '~');
+            return std::string_view("PING\r\n").copy(buffer.data(), buffer.size());
+        }
+        std::optional<int> PlainReplySendError(std::uint64_t connection, int flags) override {
+            if (connection != id || !armed.load()) return std::nullopt;
+            const auto nonblocking = chunkdb::FeedDeliveryTestAccess::SocketNonBlocking(*server, id);
+            assert(nonblocking && (flags & MSG_DONTWAIT) != 0);
+            if (attempts.fetch_add(1U) == 0U) {
+                assert(!*nonblocking);
+                first_writer = std::this_thread::get_id();
+                return EAGAIN;
+            }
+            assert(*nonblocking && std::this_thread::get_id() != first_writer);
+            return std::nullopt;
+        }
+    } hook;
+    ServerHarness harness("retained-worker-send", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
+    RawClient client("127.0.0.1", harness.port);
+    hook.id = HelloId(client);
+    hook.server = harness.server.get();
+    hook.HoldReceive(hook.id);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
+    hook.WaitReceiveHeld();
+    hook.armed.store(true);
+    client.SendBytes("~");
+    const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*harness.server, hook.id);
+    assert(chunkdb::server_detail::WaitForSocketReady(connection->socket, true, false, std::chrono::seconds(5), nullptr) ==
+        chunkdb::server_detail::SocketWaitResult::kReady);
+    hook.ReleaseReceive();
+    assert(client.ReadLine() == "+PONG\r\n");
+    assert(hook.Queued(hook.id) == 1U && hook.attempts.load() == 2U);
 }
 #endif
 
-// A connection that its worker kept with a blocking socket goes back to the
-// I/O thread nonblocking.
-void TestHandedBackSocketIsNonblocking() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("handed-back-nonblocking", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    RawClient first("127.0.0.1", harness.port);
-    const auto first_id = HelloId(first);
-    RawClient second("127.0.0.1", harness.port);
-    const auto second_id = HelloId(second);
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
-    first.SendLine("PING"); assert(first.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(first_id); // Past its bounded receive, waiting on the poller.
-    const auto kept = chunkdb::FeedDeliveryTestAccess::SocketNonBlocking(*harness.server, first_id);
-    const auto timeouts = chunkdb::FeedDeliveryTestAccess::SocketTimeouts(*harness.server, first_id);
-    second.SendLine("PING"); assert(second.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(second_id);
-    const auto returned = chunkdb::FeedDeliveryTestAccess::SocketNonBlocking(*harness.server, first_id);
-#ifdef _WIN32
-    (void)kept; (void)timeouts; // Windows workers wait only on the poller.
-#else
-    assert(kept && !*kept); // Plain POSIX sockets wait with a blocking receive.
-    // Its receive and each of its sends are bounded while the worker keeps it.
-    assert(timeouts && timeouts->first == static_cast<long>(chunkdb::kWorkerReceiveWaitMs) &&
-        timeouts->second == static_cast<long>(chunkdb::kWorkerReceiveWaitMs));
+// Write one real reply byte, then withhold further socket readiness. The
+// deadline and its teardown still run through the shared I/O owner.
+template <typename Client>
+void TestStalledReplyReleasesWorker(bool tls) {
+    struct StalledReplyHook final : WorkerHandoffHook {
+        chunkdb::ChunkServer* server = nullptr;
+        std::uint64_t slow_id = 0U;
+        std::atomic<bool> armed{false}, first_byte_written{false}, holding{false}, pong_while_held{false};
+        std::promise<void> stalled;
+
+        std::size_t ReplyWriteLimit(std::uint64_t id, std::size_t, std::size_t offered) override {
+            return id == slow_id && armed.load() ? 1U : offered;
+        }
+        bool HoldReplyWrite(std::uint64_t id) override {
+            if (id != slow_id || !first_byte_written.load()) return false;
+            if (!holding.exchange(true)) stalled.set_value();
+            return true;
+        }
+        void Run(Point point, std::size_t value) override {
+            WorkerHandoffHook::Run(point, value);
+            if (point != Point::kAfterReplyBufferWrite || !armed.load()) return;
+            // The other client is greeted before arming and submits no work
+            // until the slow reply has written its one byte and handed off.
+            if (!holding.load()) {
+                assert(value == 1U);
+                first_byte_written.store(true);
+            } else if (value == 7U) {
+                pong_while_held.store(chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*server, slow_id));
+            }
+        }
+    } hook;
+    ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
+    auto store = BaseStoreConfig();
+    store.geometry.chunk_width_blocks = 512U;
+    store.geometry.chunk_height_blocks = 512U;
+    store.geometry.block_bits = 128U;
+    auto config = OneWorkerConfig();
+    config.tls_enabled = tls;
+    config.client_io_timeout_ms = 5000U;
+    ServerHarness harness(tls ? "stalled-reply-tls" : "stalled-reply-plain", store,
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
+    {
+        auto lease = harness.catalog->Find("default")->Acquire();
+        lease->store().SetBlockBits(0, 0, "1" + std::string(127U, '0'));
+    }
+    Client other("127.0.0.1", harness.port);
+    other.SetReadDeadline(std::chrono::seconds(10));
+    other.SendLine("HELLO 3");
+    const auto other_id = std::stoull(ReadHelloReply(other).at("connection_id"));
+    Client slow("127.0.0.1", harness.port);
+    slow.SetReadDeadline(std::chrono::seconds(10));
+    slow.SendLine("HELLO 3");
+    const auto slow_id = std::stoull(ReadHelloReply(slow).at("connection_id"));
+    hook.server = harness.server.get();
+    hook.slow_id = slow_id;
+    auto stalled = hook.stalled.get_future();
+#ifndef _WIN32
+    if (!tls) hook.HoldReceive(slow_id);
 #endif
-    if (returned) assert(*returned);
-    first.SendLine("PING"); assert(first.ReadLine() == "+PONG\r\n");
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    slow.SendLine("PING"); assert(slow.ReadLine() == "+PONG\r\n");
+#ifndef _WIN32
+    if (!tls) hook.WaitReceiveHeld();
+    else
+#endif
+        hook.WaitHandoff(slow_id);
+    hook.armed.store(true);
+    slow.SendLine("GET CHUNK 0 0 FROM default");
+    hook.ReleaseReceive();
+    if (stalled.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+        throw std::runtime_error("large reply did not hand off with pending output\n" + logs.Text());
+    constexpr std::size_t kPool = 2147483648ULL;
+    assert(!chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool));
+#ifdef _WIN32
+    assert(hook.Queued(slow_id) == 2U);
+#else
+    if (tls) assert(hook.Queued(slow_id) == 2U);
+#endif
+    other.SendLine("PING"); assert(other.ReadLine() == "+PONG\r\n");
+    // Check ownership at the server's send. The client thread can receive
+    // the PONG after the reactor has processed the slow reply's deadline.
+    hook.WaitHandoff(other_id);
+    if (!hook.pong_while_held.load())
+        throw std::runtime_error("the slow reply was no longer owned when the server sent PONG\n" + logs.Text());
+    if (!logs.WaitContains("reply progress deadline exceeded after 1 of 65536 bytes", std::chrono::seconds(15)))
+        throw std::runtime_error("stalled reply did not report its write deadline\n" + logs.Text());
+    // This control runs on the shared owner after it closes the stalled socket.
+    other.SendLine("SHOW CONNECTIONS"); assert(other.ReadReply().starts_with('*'));
+    assert(!chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, slow_id));
+    assert(chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool));
 }
 
 // Holds the only worker after it hands a connection back until the I/O
@@ -3352,7 +3354,7 @@ class RefusedDispatchHook : public chunkdb::FeedDeliveryTestHook {
 
 void TestRefusedDispatchWakesAfterPop() {
     RefusedDispatchHook hook;
-    auto config = OneWaitingWorkerConfig();
+    auto config = OneWorkerConfig();
     config.max_pending_clients = 1U;
     ServerHarness harness("refused-dispatch-pop", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
@@ -3372,38 +3374,6 @@ void TestRefusedDispatchWakesAfterPop() {
     assert(queued.ReadLine() == "+PONG\r\n");
     assert(refused.ReadLine() == "+PONG\r\n");
     assert(hook.RefusedAgain());
-}
-
-// A statement read by a waiting worker keeps its statement timeout, applies
-// nothing when it expires, and leaves the connection usable.
-void TestWaitingWorkerStatementTimesOut() {
-    WorkerIdleWaitHook hook;
-    ServerHarness harness("waiting-worker-statement-timeout", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, OneWaitingWorkerConfig());
-    struct Release { WorkerIdleWaitHook& hook; ~Release() { hook.Release(); } } release{hook};
-    RawClient target("127.0.0.1", harness.port);
-    target.SetReadDeadline(std::chrono::seconds(10));
-    target.SendLine("HELLO 3 WITH statement_timeout_ms=200");
-    const auto id = std::stoull(ReadHelloReply(target).at("connection_id"));
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
-    target.SendLine("PING"); assert(target.ReadLine() == "+PONG\r\n");
-    hook.WaitFor(id);
-    hook.HoldPublication();
-    target.SendLine("SET BLOCK 0 0 IN default bits = b'1000'");
-    hook.WaitHeld();
-    // Admission preceded the hold, so its deadline has passed 300 ms later.
-    const auto expired = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-    std::mutex deadline_mutex;
-    std::condition_variable deadline_wait;
-    std::unique_lock deadline_lock(deadline_mutex);
-    (void)deadline_wait.wait_until(deadline_lock, expired, [] { return false; });
-    hook.Release();
-    assert(target.ReadLine().starts_with("-ERR TIMEOUT applied=false"));
-    {
-        auto lease = harness.catalog->Require("default")->Acquire();
-        assert(!lease->store().GetBlock(0, 0));
-    }
-    target.SendLine("PING"); assert(target.ReadLine() == "+PONG\r\n");
 }
 
 template <typename Client>
@@ -4485,6 +4455,82 @@ struct PipelinePause {
     const std::function<void(std::string_view)> report = chunkdb::test::FeedPhaseWatchdog::Reporter();
 };
 
+// The quiet handoff has happened before the client starts its framed write.
+// Each piece is consumed separately and the reply crosses writer ownership
+// after its first byte. The frame, statement and following reply stay ordered.
+template <typename Client>
+void TestBytewiseRequestAfterIdleHandoff(bool tls) {
+    PipelineIoObserver observer;
+    std::promise<void> handoff;
+    std::atomic<bool> signaled{false}, split_output{false};
+    std::atomic<std::size_t> queued{0U}, reply_attempts{0U};
+    auto config = OneWorkerConfig();
+    config.tls_enabled = tls;
+    ServerHarness harness(tls ? "bytewise-handoff-tls" : "bytewise-handoff-plain", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    Client client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    auto parked = handoff.get_future();
+    observer.on_event = [&, id](auto point, std::size_t value) {
+        if (value != id) return;
+        if (point == PipelineIoObserver::Point::kBeforeWorkerIdleHandoff && !signaled.exchange(true))
+            handoff.set_value();
+        if (point == PipelineIoObserver::Point::kAfterStatementQueued) ++queued;
+    };
+    observer.write_limit = [&, id](std::uint64_t connection, std::size_t, std::size_t offered) {
+        if (connection != id || !split_output.load()) return offered;
+        ++reply_attempts;
+        return std::size_t{1};
+    };
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
+    assert(parked.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    split_output.store(true);
+
+    const std::string prefix = "SET BLOCK 0 0 IN default bits = $1\r\n$1\r\n";
+    const std::string write = prefix + "\x01\r\n";
+    for (std::size_t offset = 0U; offset < write.size(); ++offset) {
+        observer.SendChunk(client, id, write.substr(offset, 1U));
+        observer.WaitForOffset(offset + 1U);
+        if (offset + 1U == prefix.size()) {
+            Client other("127.0.0.1", harness.port);
+            other.SetReadDeadline(std::chrono::seconds(10)); other.Hello();
+            other.SendLine("PING"); assert(other.ReadLine() == "+PONG\r\n");
+            assert(queued.load() == 1U);
+        }
+    }
+    const auto version = client.ReadLine();
+    assert(version.starts_with(':') && version.ends_with("\r\n") && std::stoull(version.substr(1U)) > 0U);
+    assert(queued.load() == 2U && reply_attempts.load() >= version.size());
+    client.SendLine("GET BLOCK 0 0 FROM default");
+    assert(client.ReadReply() == BitsReply("\x01"));
+}
+
+void TestBufferedWorkerStatementTimesOut() {
+    PipelineIoObserver observer;
+    PipelinePause publication("buffered statement publication");
+    ServerHarness harness("buffered-worker-statement-timeout", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, OneWorkerConfig());
+    struct Release { PipelinePause& pause; ~Release() { pause.Release(); } } release{publication};
+    RawClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3 WITH statement_timeout_ms=200");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    observer.on_event = [&, id](auto point, std::size_t value) {
+        if (point == PipelineIoObserver::Point::kBeforeBufferedStatementPublication && value == id) publication.Hold();
+    };
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    observer.SendChunk(client, id, "PING\r\nSET BLOCK 0 0 IN default bits = b'1000'\r\n");
+    assert(client.ReadLine() == "+PONG\r\n");
+    publication.Wait();
+    publication.ExpireAfter(std::chrono::milliseconds(300));
+    publication.Release();
+    assert(client.ReadLine().starts_with("-ERR TIMEOUT applied=false"));
+    client.SendLine("GET BLOCK 0 0 FROM default"); assert(client.ReadLine() == "_\r\n");
+}
+
 template <typename Client> void TestPipelinedReplyGathering(bool tls) {
     PipelineIoObserver observer;
     auto config = BaseServerConfig();
@@ -4837,8 +4883,7 @@ void TestReclaimRegisteredDeferredPipeline() {
         PipelinePause& registered;
         ~Release() { executing.Release(); registered.Release(); }
     } release{executing, registered};
-    RawClient slow("127.0.0.1", harness.port);
-    slow.SetReceiveBuffer(4096U);
+    RawClient slow("127.0.0.1", harness.port, 4096);
     const auto id = HelloId(slow);
     observer.write_limit = [id](auto connection, auto offset, auto offered) {
         return connection == id && offset == 0U && offered == 3U ? 1U : offered;
@@ -9029,11 +9074,6 @@ class PolledPartialInputHook : public ShutdownTraceHook {
             { std::lock_guard lock(mutex_); returned_ = true; }
             changed_.notify_all();
         }
-        // The worker that read the partial line has handed it to the I/O thread.
-        if (point == Point::kAfterWorkerHandle) {
-            { std::lock_guard lock(mutex_); if (returned_) handed_back_ = true; }
-            changed_.notify_all();
-        }
         if (point != Point::kBeforeClientRead || ordinal < 2U) return;
         bool block = false;
         {
@@ -9061,18 +9101,12 @@ class PolledPartialInputHook : public ShutdownTraceHook {
         if (!changed_.wait_for(lock, std::chrono::seconds(10), [&] { return returned_; }))
             throw std::runtime_error("partial-input-poll: nonblocking read did not return");
     }
-    void WaitHandedBack() {
-        std::unique_lock lock(mutex_);
-        if (!changed_.wait_for(lock, std::chrono::seconds(10), [&] { return handed_back_; }))
-            throw std::runtime_error("partial-input-poll: worker did not hand the partial input back");
-    }
   private:
     ScopedWindowsHandle release_;
     std::mutex mutex_;
     std::condition_variable changed_;
     DWORD thread_id_ = 0U;
     bool returned_ = false;
-    bool handed_back_ = false;
 };
 
 void TestStopPolledPartialInputWindows() {
@@ -9092,13 +9126,10 @@ void TestStopPolledPartialInputWindows() {
     client.SetReadDeadline(std::chrono::seconds(15));
     client.Hello();
     client.SendLine("PING"); assert(client.ReadLine() == "+PONG\r\n");
-    // The worker that answered PING waits for the next request and reads the
-    // partial one; it returns the connection to the I/O thread's poller
-    // instead of entering a blocking receive.
+    // After PING the I/O thread reads and holds the partial line.
     client.SendBytes("PI");
     chunkdb::test::FeedPhaseWatchdog::Phase("partial-input-poll: confirm ongoing partial-line recv");
     hook.WaitPolledRead();
-    hook.WaitHandedBack();
     chunkdb::test::FeedPhaseWatchdog::Phase("harness: single Stop with ongoing recv");
     harness.server->Stop();
     harness.JoinStopped(); // Keep client alive; no second Stop or disconnect.
@@ -9211,8 +9242,6 @@ void TestPolledInputOwnershipWindows(bool run_error = false) {
     client.SendBytes("PI");
     chunkdb::test::FeedPhaseWatchdog::Phase("partial-input-poll: confirm partial input returned to polling");
     hook.WaitPolledRead();
-    // The worker read it; Stop must find the connection with the I/O thread.
-    hook.WaitHandedBack();
     // Freeze the idle owner before Stop publishes running=false, so this
     // fixture observes the native shutdown path rather than an earlier close.
     hook.ArmIdleScan();
@@ -10330,29 +10359,30 @@ int main(int argc, char** argv) {
         run("TestIdleDispatchFailureClosesItsConnection", TestIdleDispatchFailureClosesItsConnection);
         run("TestClientReadFailureClosesItsConnection", TestClientReadFailureClosesItsConnection);
         run("TestIdleDispatchRespectsQueueCredit", TestIdleDispatchRespectsQueueCredit);
-        run("TestWaitingWorkerYieldsToQueuedRequest", TestWaitingWorkerYieldsToQueuedRequest);
-        run("TestKillClosesWaitingWorkerConnection", TestKillClosesWaitingWorkerConnection);
-        run("TestWaitingWorkerKeepsIdleDeadline", TestWaitingWorkerKeepsIdleDeadline);
-        run("TestPartialInputLeavesWaitingWorker", TestPartialInputLeavesWaitingWorker);
-        run("TestStopWakesWaitingWorker", TestStopWakesWaitingWorker);
+        run("TestKillClosesParkedConnection", TestKillClosesParkedConnection);
+        run("TestIdleHandoffKeepsIdleDeadline", TestIdleHandoffKeepsIdleDeadline);
+        run("TestRegisteredIdleDeadlineRejectsLateWrite", TestRegisteredIdleDeadlineRejectsLateWrite);
+        run("TestStopClosesParkedConnection", TestStopClosesParkedConnection);
         run("TestStopDuringPooledWalBarrier", TestStopDuringPooledWalBarrier);
-        run("TestYieldInsideIdleWaitWindow", TestYieldInsideIdleWaitWindow);
-        run("TestKillInsideIdleWaitWindow", TestKillInsideIdleWaitWindow);
-        run("TestStopInsideIdleWaitWindow", TestStopInsideIdleWaitWindow);
+        run("TestQueuedRequestDuringIdleHandoff", TestQueuedRequestDuringIdleHandoff);
+        run("TestKillDuringIdleHandoff", TestKillDuringIdleHandoff);
+        run("TestStopDuringIdleHandoff", TestStopDuringIdleHandoff);
         run("TestRequestAtIdleDeadlineIsServed", TestRequestAtIdleDeadlineIsServed);
-        run("TestCancelStatementReadByWaitingWorker", TestCancelStatementReadByWaitingWorker);
-        run("TestPipelinedBurstKeepsWaitingWorker", TestPipelinedBurstKeepsWaitingWorker);
-        run("TestReturningWorkerTakesQueuedRequest", TestReturningWorkerTakesQueuedRequest);
-        run("TestYieldReturnsKeptReplyCredit", TestYieldReturnsKeptReplyCredit);
+        run("TestCancelStatementAfterIdleHandoff", TestCancelStatementAfterIdleHandoff);
+        run("TestIdleHandoffReturnsKeptCredits", TestIdleHandoffReturnsKeptCredits);
         run("TestIdleConnectionsHoldNoLineCredit", TestIdleConnectionsHoldNoLineCredit);
 #ifndef _WIN32
+        run("TestPartialInputExpiresAfterIdleHandoff", TestPartialInputExpiresAfterIdleHandoff);
         run("TestQueuedRequestTakesWorkerAfterReceive", TestQueuedRequestTakesWorkerAfterReceive);
         run("TestKillDuringWorkerReceive", TestKillDuringWorkerReceive);
         run("TestStopDuringWorkerReceive", TestStopDuringWorkerReceive);
-        run("TestStalledReaderLeavesWorkerAfterReceive", TestStalledReaderLeavesWorkerAfterReceive);
-#endif
         run("TestHandedBackSocketIsNonblocking", TestHandedBackSocketIsNonblocking);
-        run("TestWaitingWorkerStatementTimesOut", TestWaitingWorkerStatementTimesOut);
+        run("TestRetainedWorkerSendUsesDontWait", TestRetainedWorkerSendUsesDontWait);
+#endif
+        run("TestStalledReplyReleasesWorker", [] { TestStalledReplyReleasesWorker<RawClient>(false); });
+#ifdef CHUNKDB_WITH_OPENSSL
+        run("TestStalledTlsReplyReleasesWorker", [] { TestStalledReplyReleasesWorker<TlsClient>(true); });
+#endif
         run("TestRefusedDispatchWakesAfterPop", TestRefusedDispatchWakesAfterPop);
         run("TestQueuedCancellationConsumesUserRate", TestQueuedCancellationConsumesUserRate);
         run("TestConnectionListingTrimsStatementWhitespace", TestConnectionListingTrimsStatementWhitespace);
@@ -10518,9 +10548,12 @@ int main(int argc, char** argv) {
         run("TestTablesOverProtocol", TestTablesOverProtocol);
         run("TestTableCommandsRequireAuth", TestTableCommandsRequireAuth);
         run("TestReadRelatedChunksAtOneCut", TestReadRelatedChunksAtOneCut);
+        run("TestBytewiseRequestAfterIdleHandoff", [] { TestBytewiseRequestAfterIdleHandoff<RawClient>(false); });
+        run("TestBufferedWorkerStatementTimesOut", TestBufferedWorkerStatementTimesOut);
         run("TestPipelinedReplyGathering", [] { TestPipelinedReplyGathering<RawClient>(false); });
         run("TestPipelinedDataReplyGathering", [] { TestPipelinedDataReplyGathering<RawClient>(false); });
 #ifdef CHUNKDB_WITH_OPENSSL
+        run("TestBytewiseTlsRequestAfterIdleHandoff", [] { TestBytewiseRequestAfterIdleHandoff<TlsClient>(true); });
         run("TestPipelinedReplyGatheringTls", [] { TestPipelinedReplyGathering<TlsClient>(true); });
         run("TestPipelinedDataReplyGatheringTls", [] { TestPipelinedDataReplyGathering<TlsClient>(true); });
         run("TestPipelinedDataFlushWhileExecutingTls", [] { TestPipelinedDataFlushWhileExecuting<TlsClient>(true, false); });

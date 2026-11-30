@@ -6,7 +6,7 @@
 #include "server_idle.hpp"
 
 #include <algorithm>
-#include <climits>
+#include <optional>
 
 namespace chunkdb {
 using namespace server_detail;
@@ -40,7 +40,7 @@ bool ChunkServer::HandleClient(
 #else
     int client_socket
 #endif
-    , const std::shared_ptr<ServerConnection>& connection, WorkerWait& wait, bool keep_connection) {
+    , const std::shared_ptr<ServerConnection>& connection, WorkerState& worker, bool keep_connection) {
     (void)client_socket;
     if (connection->phase != ServerConnection::Phase::kReady)
         throw std::logic_error("statement worker requires a complete request");
@@ -52,9 +52,8 @@ bool ChunkServer::HandleClient(
     // the previous reply before admitting another command in those modes.
     const bool gather = keep_connection && !engine_->config_.require_auth && engine_->config_.slow_statement_ms == 0U &&
         session.hello_options.statement_timeout_ms.value_or(config_.statement_timeout_ms) == 0U;
-    // A connection handed back is the I/O thread's to dispatch: return what
-    // its waiting worker kept, and free the worker first, so that dispatch
-    // counts it.
+    // A connection handed back is the I/O thread's to dispatch. Release idle
+    // credits and count the worker as free before publishing the handoff.
     const auto park = [&] {
         // The I/O thread needs its nonblocking socket back.
         if (connection->worker_blocking) {
@@ -67,7 +66,11 @@ bool ChunkServer::HandleClient(
             connection->worker_blocking = false;
         }
         io->ReleaseKept(*connection);
-        FreeWorker(wait);
+        FreeWorker(worker);
+        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire);
+            hook && connection->phase == ServerConnection::Phase::kInput && !connection->input_deadline &&
+            connection->pending.empty() && connection->request_line.empty() && !session.Watching())
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerIdleHandoff, session.connection_id);
         return ParkClient(connection);
     };
     std::shared_ptr<PipelineReply> prefix;
@@ -139,7 +142,7 @@ bool ChunkServer::HandleClient(
                 ScopedStatementControl context(control.get());
                 bool close_on_stream_error = false;
                 const auto stream_backup = [&](const auto& produce) {
-                    io->StreamBackup(*connection, wait, control, produce, close_on_stream_error);
+                    io->StreamBackup(*connection, worker.backup_poller, control, produce, close_on_stream_error);
                 };
                 struct Transport final : BackupStreamTransport {
                     explicit Transport(const decltype(stream_backup)& stream) : stream(stream) {}
@@ -248,21 +251,18 @@ bool ChunkServer::HandleClient(
                 if (!io->Write(*connection, true, replied)) return false;
                 if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
             }
-            // The first wait after a reply is the bounded receive, then the poller.
-            bool receive = true;
-            while (connection->pending.empty()) {
-                const auto brief = receive ? AwaitReceive(*connection, replied) : std::nullopt;
-                receive = false;
-                const auto next = brief ? *brief : AwaitNextRequest(wait, *connection);
+            // Take buffered TLS input or the one bounded plain receive. If
+            // neither provides bytes, the shared I/O owner waits for input.
+            if (connection->pending.empty()) {
+                const auto next = PrepareWorkerReceive(*connection, replied);
                 if (next == NextRequest::kClose) return false;
-                if (next == NextRequest::kReturn) return park();
+                // read_ready can also have marked buffered lines just consumed
+                // by the parser. It cannot authorize a blocking plain receive.
+                const bool read = next == NextRequest::kRead || (connection->tls && connection->read_ready);
                 connection->read_ready = false;
-                const bool alive = io->Read(*connection);
-                if (!alive) return false;
-                // Nothing arrived: keep waiting, unless part of a TLS record, a TLS
-                // write or credit is waited for, which the I/O owner times.
-                if (connection->pending.empty() && (connection->input_deadline || connection->io_wait != POLLIN ||
-                    connection->waiting_line_credit || connection->waiting_credit)) return park();
+                if (!read) return park();
+                if (!io->Read(*connection)) return false;
+                if (connection->pending.empty()) return !connection->record->killed.load() && park();
             }
             try { (void)io->Parse(*connection, true, record_lock.owns_lock()); }
             catch (const std::runtime_error& error) {
@@ -304,44 +304,40 @@ bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection
     return false;
 }
 
-// The worker that wrote a reply first waits with one receive bounded by
-// kWorkerReceiveWaitMs, the single system call main's worker makes, while no
-// queued request needs it. A request queued meanwhile, KILL and stop take
-// effect when that receive returns; no wake reaches it.
-std::optional<ChunkServer::NextRequest> ChunkServer::AwaitReceive(
+// A queued request, KILL or stop arriving during the receive takes effect
+// when it returns. No wake reaches the receive.
+ChunkServer::NextRequest ChunkServer::PrepareWorkerReceive(
     ServerConnection& connection, std::chrono::steady_clock::time_point replied) {
 #ifdef _WIN32
     // A Windows socket is indeterminate after a receive times out.
     (void)connection;
     (void)replied;
-    return std::nullopt;
+    return NextRequest::kReturn;
 #else
-    // OpenSSL keeps record state across reads; its nonblocking reads stay with the poller.
-    if (connection.tls) return std::nullopt;
-    // The reply was sent after `replied` by one send that waits at most
-    // kWorkerReceiveWaitMs, so the receive ends by the idle deadline when
-    // twice that bound remained at `replied`.
-    if (connection.idle_deadline - replied <= std::chrono::milliseconds(2 * kWorkerReceiveWaitMs)) return std::nullopt;
+    if (connection.tls) return NextRequest::kReturn;
+    // Use the same clock reading as the writer. Leave room for the receive
+    // and timer rounding before the idle deadline.
+    if (connection.idle_deadline - replied <= std::chrono::milliseconds(2 * kWorkerReceiveWaitMs))
+        return NextRequest::kReturn;
     // A request queued after this check waits for the receive like one
     // queued during it, so the published shortage needs no mutex here.
     if (!running_.load() || workers_short_.load(std::memory_order_acquire)) return NextRequest::kReturn;
     if (connection.record->killed.load()) return NextRequest::kClose;
     std::string error;
-    if (!connection.worker_timeouts) {
-        // Set once per connection; a nonblocking socket ignores them.
-        if (!ConfigureSocketRecvTimeout(connection.socket, kWorkerReceiveWaitMs, &error) ||
-            !ConfigureSocketSendTimeout(connection.socket, kWorkerReceiveWaitMs, &error)) {
+    if (!connection.worker_recv_timeout) {
+        // Set once per connection; a nonblocking socket ignores it.
+        if (!ConfigureSocketRecvTimeout(connection.socket, kWorkerReceiveWaitMs, &error)) {
             LogMessage(LogLevel::kWarn, LogComponent::kServer,
-                "worker receive timeouts unavailable; waiting on the poller", {{"error", error}});
-            return std::nullopt;
+                "worker receive timeout unavailable; returning to the I/O owner", {{"error", error}});
+            return NextRequest::kReturn;
         }
-        connection.worker_timeouts = true;
+        connection.worker_recv_timeout = true;
     }
     if (!connection.worker_blocking) {
         if (!SetSocketNonBlocking(connection.socket, false, &error)) {
             LogMessage(LogLevel::kWarn, LogComponent::kServer,
-                "worker blocking receive unavailable; waiting on the poller", {{"error", error}});
-            return std::nullopt;
+                "worker blocking receive unavailable; returning to the I/O owner", {{"error", error}});
+            return NextRequest::kReturn;
         }
         connection.worker_blocking = true;
     }
@@ -352,94 +348,15 @@ std::optional<ChunkServer::NextRequest> ChunkServer::AwaitReceive(
 #endif
 }
 
-// The worker that wrote a reply keeps its idle connection while no queued
-// request needs a worker, so the next request needs no hand-off. A queued
-// request, KILL, shutdown and the idle deadline return or close it first.
-ChunkServer::NextRequest ChunkServer::AwaitNextRequest(WorkerWait& wait, ServerConnection& connection) {
-    using Clock = std::chrono::steady_clock;
-    if (wait.failed) return NextRequest::kReturn;
-    // Decrypted bytes may already wait inside the TLS session.
-    if (connection.read_ready) return NextRequest::kRead;
-    const auto stop_waiting = [&](const std::runtime_error& error) {
-        wait.failed = true;
-        LogMessage(LogLevel::kError, LogComponent::kServer,
-            "statement worker returns idle connections to the I/O thread", {{"error", error.what()}});
-        return NextRequest::kReturn;
-    };
-    for (;;) {
-        // Drain before the scan below, so a wake published after it is kept.
-        try { wait.poller.DrainWake(); }
-        catch (const std::runtime_error& error) { return stop_waiting(error); }
-        struct Registration {
-            ChunkServer& server;
-            WorkerWait& wait;
-            bool registered = false;
-            bool yielded = false;
-            void Leave() noexcept {
-                if (!std::exchange(registered, false)) return;
-                std::lock_guard lock(server.pending_clients_mutex_);
-                wait.waiting = false;
-                wait.connection = nullptr;
-                yielded = std::exchange(wait.yield, false);
-                if (yielded) {
-                    --server.yielding_workers_;
-                    server.PublishWorkerShortageLocked();
-                }
-            }
-            ~Registration() { Leave(); }
-        } registration{*this, wait};
-        {
-            std::lock_guard lock(pending_clients_mutex_);
-            // Queued requests that free workers will take need no yield.
-            if (!running_.load() || pending_clients_.size() > free_workers_ + yielding_workers_)
-                return NextRequest::kReturn;
-            wait.waiting = true;
-            wait.connection = &connection;
-            registration.registered = true;
-        }
-        // A KILL published before the registration sent no wake; one after it did.
-        bool ready = false;
-        if (!connection.record->killed.load()) {
-            // From here on only the wake reports a yield, KILL or stop.
-            if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerIdleWait, connection.session.connection_id);
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                connection.idle_deadline - Clock::now()).count();
-            SocketInterest interest{connection.socket, POLLIN, 0};
-            try {
-                ready = wait.poller.Wait(std::span(&interest, 1U),
-                    static_cast<int>(std::clamp<std::int64_t>(remaining, 0, INT_MAX))) && interest.ready != 0;
-            } catch (const std::runtime_error& error) {
-                registration.Leave();
-                return stop_waiting(error);
-            }
-        }
-        registration.Leave();
-        if (connection.record->killed.load()) return NextRequest::kClose;
-        if (registration.yielded || !running_.load() || Clock::now() >= connection.idle_deadline) {
-            // A request that arrived by then is the I/O thread's to read, as if it had polled.
-            connection.read_ready = ready;
-            return NextRequest::kReturn;
-        }
-        if (ready) return NextRequest::kRead;
-    }
-}
-
-void ChunkServer::FreeWorker(WorkerWait& wait) noexcept {
+void ChunkServer::FreeWorker(WorkerState& worker) noexcept {
     std::lock_guard lock(pending_clients_mutex_);
-    if (!std::exchange(wait.holding, false)) return;
+    if (!std::exchange(worker.holding, false)) return;
     ++free_workers_;
     PublishWorkerShortageLocked();
 }
 
 void ChunkServer::PublishWorkerShortageLocked() noexcept {
-    workers_short_.store(pending_clients_.size() > free_workers_ + yielding_workers_, std::memory_order_release);
-}
-
-void ChunkServer::WakeWaitingWorker(const ServerConnection& connection) {
-    std::lock_guard lock(pending_clients_mutex_);
-    for (const auto& wait : worker_waits_)
-        if (wait->waiting && wait->connection == &connection) wait->poller.Wake();
+    workers_short_.store(pending_clients_.size() > free_workers_, std::memory_order_release);
 }
 
 bool ChunkServer::DispatchClient(const std::shared_ptr<ServerConnection>& connection) {
@@ -461,22 +378,6 @@ bool ChunkServer::DispatchClient(const std::shared_ptr<ServerConnection>& connec
             connection->worker_queued = true;
             if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kAfterStatementQueued, connection->session.connection_id);
-            // A worker waiting on an idle connection returns it when no free
-            // worker or yielding one remains for this request. The search starts
-            // after the last worker asked, so no one connection always loses its
-            // worker first.
-            if (pending_clients_.size() > free_workers_ + yielding_workers_) {
-                for (std::size_t k = 0U; k < worker_waits_.size(); ++k) {
-                    const auto index = (next_yield_ + k) % worker_waits_.size();
-                    auto& wait = *worker_waits_[index];
-                    if (!wait.waiting || wait.yield) continue;
-                    wait.yield = true;
-                    ++yielding_workers_;
-                    next_yield_ = index + 1U;
-                    wait.poller.Wake();
-                    break;
-                }
-            }
             PublishWorkerShortageLocked();
             pending_clients_cv_.notify_one();
             engine_->metrics()->SetPendingConnections(pending_clients_.size());

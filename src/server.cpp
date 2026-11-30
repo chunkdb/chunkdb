@@ -184,17 +184,17 @@ void ChunkServer::StartWorkers() {
             if (auto feed = weak.lock()) feed->WakePoll();
         });
     {
-        std::vector<std::shared_ptr<WorkerWait>> waits;
-        for (std::size_t i = 0; i < config_.worker_threads; ++i) waits.push_back(std::make_shared<WorkerWait>());
+        std::vector<std::shared_ptr<WorkerState>> states;
+        for (std::size_t i = 0; i < config_.worker_threads; ++i) states.push_back(std::make_shared<WorkerState>());
         std::lock_guard lock(pending_clients_mutex_);
-        worker_waits_ = std::move(waits);
+        worker_states_ = std::move(states);
         free_workers_ = config_.worker_threads;
         PublishWorkerShortageLocked();
     }
     io->Start();
     idle->Start();
-    auto index_wait = std::make_shared<WorkerWait>();
-    index_build_worker_ = std::thread([this, index_wait] { IndexBuildWorkerLoop(*index_wait); });
+    auto index_worker = std::make_shared<WorkerState>();
+    index_build_worker_ = std::thread([this, index_worker] { IndexBuildWorkerLoop(*index_worker); });
     workers_.reserve(config_.worker_threads);
     for (std::size_t i = 0; i < config_.worker_threads; ++i) {
         workers_.emplace_back(&ChunkServer::WorkerLoop, this, i);
@@ -216,7 +216,7 @@ void ChunkServer::JoinWorkers() {
         }
     }
     workers_.clear();
-    { std::lock_guard lock(pending_clients_mutex_); worker_waits_.clear(); }
+    { std::lock_guard lock(pending_clients_mutex_); worker_states_.clear(); }
     users_changed_.reset();
     { std::lock_guard lock(lifecycle_mutex_); feed_io_.reset(); idle_io_.reset(); }
 }
@@ -516,7 +516,6 @@ bool ChunkServer::StopRunning() {
         // worker can miss the notification between a false predicate and wait.
         std::lock_guard lock(pending_clients_mutex_);
         was_running = running_.exchange(false);
-        for (const auto& wait : worker_waits_) if (wait->waiting) wait->poller.Wake();
     }
     if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterRunningStopPublication, was_running ? 1U : 0U);
@@ -629,7 +628,7 @@ bool ChunkServer::DispatchIndexBuild(const std::shared_ptr<ServerConnection>& co
     return true;
 }
 
-void ChunkServer::IndexBuildWorkerLoop(WorkerWait& wait) {
+void ChunkServer::IndexBuildWorkerLoop(WorkerState& worker) {
     for (;;) {
         PendingClient client;
         {
@@ -640,7 +639,7 @@ void ChunkServer::IndexBuildWorkerLoop(WorkerWait& wait) {
             pending_index_build_.reset();
         }
         // A queued stop belongs to the I/O thread, as for ordinary workers.
-        if (client.statement->Start() && !HandleClient(client.socket, client.resumed, wait, /*keep_connection=*/false))
+        if (client.statement->Start() && !HandleClient(client.socket, client.resumed, worker, /*keep_connection=*/false))
             CloseClient(*client.resumed);
     }
 }
@@ -695,7 +694,7 @@ void ChunkServer::WorkerLoop(std::size_t worker_index) {
                 connection = pending_client.resumed;
                 statement = pending_client.statement;
                 // Holding a connection until it closes or goes back to the I/O thread.
-                worker_waits_[worker_index]->holding = true;
+                worker_states_[worker_index]->holding = true;
                 --free_workers_;
                 break;
             }
@@ -718,9 +717,9 @@ void ChunkServer::WorkerLoop(std::size_t worker_index) {
         // However this iteration ends, the worker then holds no connection.
         struct Holding {
             ChunkServer& server;
-            WorkerWait& wait;
-            ~Holding() { server.FreeWorker(wait); }
-        } holding{*this, *worker_waits_[worker_index]};
+            WorkerState& worker;
+            ~Holding() { server.FreeWorker(worker); }
+        } holding{*this, *worker_states_[worker_index]};
         if (statement) {
             if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeStatementStart, connection->session.connection_id);
@@ -755,7 +754,7 @@ void ChunkServer::WorkerLoop(std::size_t worker_index) {
         }
         auto& current = *connection;
         trace(FeedDeliveryTestHook::Point::kBeforeWorkerHandle);
-        const bool handed_off = HandleClient(client_socket, connection, *worker_waits_[worker_index]);
+        const bool handed_off = HandleClient(client_socket, connection, holding.worker);
         trace(FeedDeliveryTestHook::Point::kAfterWorkerHandle);
         if (!handed_off) {
             trace(FeedDeliveryTestHook::Point::kBeforeWorkerClose);
