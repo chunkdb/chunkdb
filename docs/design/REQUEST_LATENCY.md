@@ -101,10 +101,40 @@ The new `client_send_syscalls` and `client_send_return_to_validation` intervals 
 
 ## Receive spin experiment
 
-Use the same build, load and seed for four runs with timing disabled and `--report-cpu`. Start with both bounds at zero, then try `--server-recv-spin-us 80`, `--client-recv-spin-us 80` and both. Repeat with `--request-timing 64` to see which intervals moved. For the logged 6f07028b workload use keyspace 512 and its five-scenario order. For budget validation use keyspace 2048 and the command above.
-
 The server flag `--worker-recv-spin-us` is opt-in on plaintext POSIX connections. Two reads within the bound qualify a kept connection to spin before the next receive. The worker uses zero-timeout readiness probes and the ordinary parser and budgets. A hit uses a single nonblocking receive. Expiry goes through the existing bounded blocking receive and idle handoff. Slow reads and handoff clear the streak. A worker shortage, stop, or KILL interrupts the spin between probes, with a second shortage check before proceeding on readiness. A warm connection that already has buffered input also yields at the ordinary reply boundary when another request needs a worker. The shared idle poller, TLS and watch owners use their usual waits. An open transaction uses the existing receive path. The benchmark client similarly trains on the first receive using the post-send timestamp, then spins before reading its next first byte. It applies the normal socket timeout if the spin misses.
 
 The default is zero because spinning consumes CPU while waiting and can compete with useful work or raise tail latency when the machine is busy. Disabled server requests use the existing wait variant with no spin polling, checks, or clocks. Enabled waiting pays for each zero-timeout poll and monotonic clock read. The benchmark measures each spin window using its owner's user-plus-kernel thread CPU clock. It reports probes, attempts, readiness, yields, fallbacks and total CPU seconds for the whole spawned server lifetime, including setup and teardown, and per scenario for measured benchmark clients. Run a single scenario when comparing server spin CPU by workload. The counters exclude the blocking fallback and time descheduled. CPU timing itself costs two additional thread clock reads per measured spin window.
 
-For a bound of 80 µs with frequent hits and spare runnable CPU, use a provisional combined first-byte p50 target of 50–60 µs for SET and 44–54 µs for GET on the four-client workload. Savings in the client send reduce send-start latency and may appear only partially in the legacy distribution. The hit rate, p99 impact, CPU cost and actual latency delta need the off/on comparison.
+### Linux loopback results at 3a3df608
+
+Linux, AMD Ryzen 5 4600H (6 cores, 12 hardware threads), GCC 15.2, clean Release build with failpoints enabled. The benchmark spawned the server in the same process and used plaintext TCP over loopback. Four settings ran in three interleaved rounds with request-stage timing disabled. All 12 runs completed 200,000 requests per scenario. Each table cell is the median of the three runs for that metric.
+
+```sh
+chunkdb_server_bench --server-mode spawn --port 0 --tests set,get,world \
+  --durability-mode relaxed --clients 4 --server-workers 4 --pipeline 1 \
+  --requests 200000 --keyspace 512 --seed 1337 --io-timeout-ms 5000 \
+  --system-stats --report-cpu --output json
+```
+
+Append the two bounds from the table as `--server-recv-spin-us` and `--client-recv-spin-us`. This matches the keyspace in the earlier timing runs. The relaxed budget profile uses 2048.
+
+| Scenario | Server / client bound (µs) | Requests/s | p50 (µs) | p99 (µs) | Process CPU (s) | Client CPU (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SET | 0 / 0 | 57,402 | 48.5 | 102.2 | 13.56 | 5.31 |
+| SET | 50 / 0 | 67,084 | 39.4 | 101.5 | 16.42 | 5.05 |
+| SET | 50 / 50 | 73,401 | 33.5 | 115.5 | 19.76 | 9.50 |
+| SET | 200 / 200 | 75,285 | 31.0 | 96.4 | 19.80 | 9.86 |
+| GET | 0 / 0 | 65,345 | 42.9 | 69.3 | 11.88 | 5.16 |
+| GET | 50 / 0 | 75,599 | 34.7 | 61.8 | 15.08 | 4.97 |
+| GET | 50 / 50 | 86,324 | 28.1 | 50.9 | 17.50 | 8.72 |
+| GET | 200 / 200 | 85,578 | 29.0 | 45.0 | 17.70 | 8.84 |
+| WORLD | 0 / 0 | 57,386 | 48.4 | 103.4 | 13.61 | 5.40 |
+| WORLD | 50 / 0 | 66,669 | 39.5 | 95.3 | 16.58 | 5.12 |
+| WORLD | 50 / 50 | 73,632 | 33.9 | 95.3 | 19.92 | 9.53 |
+| WORLD | 200 / 200 | 73,073 | 32.9 | 86.5 | 20.44 | 10.20 |
+
+`cpu_s` measures the whole benchmark process, including the server and clients. `client_cpu_s` measures the benchmark client threads. Subtracting client CPU within each run and then taking the median gives 38–50% higher non-client process CPU with the 50 µs server-only bound. That residual includes background threads. The median CPU spent specifically in server spin windows across the full three-scenario run, including setup and teardown, was 12.93 s for 50 / 0, 10.33 s for 50 / 50 and 10.41 s for 200 / 200.
+
+A 50 µs server-only bound increased throughput by 15.7–16.9%, reduced p50 by 8.2–9.1 µs and increased process CPU by 21.1–27.0% for the same request count. Spinning at 50 µs on both ends increased throughput by 27.9–32.1% over off. SET p99 rose from 102.2 to 115.5 µs at that setting. Increasing both bounds to 200 µs raised SET throughput by 2.6% and reduced GET and WORLD throughput by 0.9% and 0.8% relative to 50 / 50. Median p99 fell for all three workloads at 200 / 200, and median process CPU rose slightly.
+
+The default remains zero. Before considering a change, compare off and on with more server workers than physical cores, many idle connections alongside active clients, TLS, and a real network between client and server. Record throughput, p50/p99 and CPU per fixed request count in each case. The TLS comparison checks the behavior of the existing TLS path, which does not use the worker spin.

@@ -1,4 +1,4 @@
 - Report sampled client and server latency stages in the spawned depth-one benchmark and read sequential replies without a request queue. (#138)
-- Report sampled latency through full reply validation and preserve completed stages and partial request timestamps when a benchmark client fails. (#144)
-- Add opt-in adaptive receive spinning for plaintext POSIX workers and benchmark clients, report its thread CPU cost, and split sampled send costs from reply preparation. (#138)
+- Report sampled send costs and latency through full reply validation, and preserve completed stages and partial request timestamps when a benchmark client fails. (#144)
+- Add adaptive receive spinning for plaintext POSIX workers and benchmark clients, off by default. With a 50 µs server-only bound, four-client Linux loopback throughput rose 16–17% and p50 fell 8–9 µs, with 21–27% more total benchmark CPU for the same request count. (#138)
 - Keep short CQL statements' tokens on the stack to avoid parser deque allocations for ordinary point requests. (#138)
