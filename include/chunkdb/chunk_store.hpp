@@ -34,6 +34,7 @@
 #include "chunkdb/chunk_vars.hpp"
 #include "chunkdb/backup_gate.hpp"
 #include "chunkdb/area_selector.hpp"
+#include "chunkdb/detail/flat_chunk_registry.hpp"
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunkdb/server_defaults.hpp"
@@ -51,11 +52,6 @@ struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
-
-namespace detail {
-// Keep the shared registry's bucket chains short as large chunks accumulate.
-inline constexpr float kLargeChunkRegistryMaxLoadFactor = 0.5F;
-}  // namespace detail
 
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
@@ -1671,7 +1667,7 @@ class ChunkStore {
             : reservation(std::move(reservation)), mutex(wait) {}
         LargeChunkReservation reservation;
         CacheMutex mutex;
-        std::unordered_map<ChunkCoord, std::shared_ptr<RegularChunk>, ChunkCoordHash> chunks;
+        detail::FlatChunkRegistry<ChunkCoord, RegularChunk, ChunkCoordHash> chunks;
         // Set under `mutex` when this container is dropped from
         // `large_chunks_` because it went empty. A thread that fetched this
         // object before the removal and then blocked on `mutex` must not
@@ -1952,7 +1948,7 @@ class ChunkStore {
 
     mutable CacheLockWait cache_lock_wait_;
     mutable CacheMutex large_chunks_mutex_{cache_lock_wait_};
-    std::unordered_map<LargeChunkCoord, std::shared_ptr<LargeChunk>, LargeChunkCoordHash> large_chunks_;
+    detail::FlatChunkRegistry<LargeChunkCoord, LargeChunk, LargeChunkCoordHash> large_chunks_;
     std::vector<LargeChunkCoord> eviction_large_chunk_ring_;
     // The last RegularChunk handed out per coordinate. If a fresh load finds
     // the previous instance still alive, two objects for one chunk exist at

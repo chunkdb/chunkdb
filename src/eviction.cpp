@@ -350,7 +350,7 @@ bool ChunkStore::TryEvictCandidate(
     }
 
     regular_chunk.reset();
-    large_chunk->chunks.erase(it);
+    large_chunk->chunks.erase_at(it);
     if (removed != nullptr) {
         *removed += 1;
     }
@@ -428,7 +428,7 @@ void ChunkStore::FinishEvictedChunks(
         }
         if (erase_large_chunk) {
             RemoveLargeChunkFromEvictionRing(it->first);
-            large_chunks_.erase(it);
+            large_chunks_.erase_at(it);
         }
     }
 }
