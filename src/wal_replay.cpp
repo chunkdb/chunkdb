@@ -961,13 +961,18 @@ void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const Com
 }
 
 void ValidateCommitGroupWalMember(const CommitGroupMember& member, const CommitGroupWalFrame& frame) {
+    if (const auto* reason = CommitGroupWalMemberMismatch(member, frame)) throw std::runtime_error(reason);
+}
+
+const char* CommitGroupWalMemberMismatch(const CommitGroupMember& member, const CommitGroupWalFrame& frame) noexcept {
     if (member.kind != CommitGroupMemberKind::kChanged || frame.table_epoch != member.table_epoch ||
         frame.dims != member.dims || frame.coord != member.coord)
-        throw std::runtime_error("commit group WAL member context differs from decision");
+        return "commit group WAL member context differs from decision";
     if (frame.revision != member.revision || frame.commit_time_ms != member.commit_time_ms ||
         frame.schema_version != member.schema_version || frame.offset != member.frame_offset ||
         frame.bytes != member.frame_bytes || frame.sha256 != member.frame_sha256)
-        throw std::runtime_error("commit group WAL member identity or exact frame differs from decision");
+        return "commit group WAL member identity or exact frame differs from decision";
+    return nullptr;
 }
 
 WalReplayResult wal_detail::ReplayFromSource(

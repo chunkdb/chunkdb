@@ -22,6 +22,7 @@ class CommitOwnerDirectoryContext;
 class CommitOwnerBootstrap;
 class CommitOwnerStoreAdmission;
 struct CommitOwnerBootstrapDecision;
+struct CommitGroupRecoveryMember;
 struct CommitGroupRecoveryNativeProofs;
 
 struct CommitOwnerRootArtifact {
@@ -142,7 +143,10 @@ class CommitOwnerArtifactIo {
         std::string_view table, const CommitGroupMember& member) const;
     // Replay a changed member in private scratch. The caller binds the exact
     // journal decision and requires every member's proof before its own replay.
-    void VerifyRecoveryMemberReplay(std::string_view table, const CommitGroupDecision& decision, std::size_t ordinal) const;
+    void VerifyRecoveryMemberReplay(std::string_view table, const CommitGroupRecoveryMember& member,
+        std::uint64_t member_count, const CommitGroupWalFrameVisitor& require_earlier) const;
+    void ScanObservationWalGroups(std::string_view table, const CommitOwnerObservation& capsule,
+        const CommitGroupWalFrameVisitor& visit) const;
     void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,
         const CommitGroupWalFrameVisitor& require_group) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(

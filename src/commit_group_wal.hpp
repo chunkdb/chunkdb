@@ -85,5 +85,7 @@ using CommitGroupLiveWalVisitor = std::function<void(const CommitGroupLiveWal&)>
 void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const CommitGroupWalFrame& frame);
 // The caller has already selected the decision's ordinal by group ID and count.
 void ValidateCommitGroupWalMember(const CommitGroupMember& member, const CommitGroupWalFrame& frame);
+// Null for an exact match, otherwise the same reason used by validation.
+[[nodiscard]] const char* CommitGroupWalMemberMismatch(const CommitGroupMember& member, const CommitGroupWalFrame& frame) noexcept;
 
 }  // namespace chunkdb

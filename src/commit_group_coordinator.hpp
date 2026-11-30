@@ -107,8 +107,8 @@ class CommitGroupCoordinator {
     // returns none. Native producing-state admission belongs to replay.
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
 
-    // Also checks the selected native source. A WAL prefix can depend on one
-    // earlier certified synced group with all its changed members live in the
+    // Also checks the selected native source. WAL dependency replay requires
+    // earlier certified decisions whose changed members are all live in the
     // same table. A catalog caller supplies the managed name for the epoch.
     [[nodiscard]] std::optional<CommitOwnerObservation> VerifyRecoveryObservation(
         std::string_view table, const CommitOwnerMemberKey& key) const;
@@ -130,8 +130,9 @@ class CommitGroupCoordinator {
   private:
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(
         const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
-    void VerifyObservationGroup(std::string_view table, const CommitOwnerRootArtifact& owner,
-        std::uint64_t observation_offset, const crypto::Sha256Digest& journal_binding, const CommitGroupWalFrame& frame) const;
+    void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
+        const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
+        const crypto::Sha256Digest& journal_binding) const;
     [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,

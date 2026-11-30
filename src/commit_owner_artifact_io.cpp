@@ -1796,21 +1796,52 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     return proofs;
 }
 
-void CommitOwnerArtifactIo::VerifyRecoveryMemberReplay(
-    std::string_view table, const CommitGroupDecision& decision, std::size_t ordinal) const {
-    const auto& member = decision.members.at(ordinal);
+void CommitOwnerArtifactIo::VerifyRecoveryMemberReplay(std::string_view table, const CommitGroupRecoveryMember& evidence,
+    std::uint64_t member_count, const CommitGroupWalFrameVisitor& require_earlier) const {
+    const auto& member = evidence.expected;
     bool seen = false;
     impl_->WithRecoveryProofTable(table, {member.table_epoch, member.dims, member.coord},
         [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
             RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
             (void)CheckRollbackProofs(native_table, label, manifest, geometry, member, [&](const CommitGroupWalFrame& frame) {
-                if (frame.group.id != decision.id || frame.group.member_ordinal != ordinal)
-                    Damage("recovery member prefix contains an unadmitted earlier GROUP frame");
-                ValidateCommitGroupWalMember(decision, frame);
+                if (frame.group.id != evidence.group) {
+                    require_earlier(frame);
+                    return;
+                }
+                if (frame.group.member_ordinal != evidence.ordinal || frame.group.member_count != member_count)
+                    Damage("recovery member frame count or ordinal differs from decision");
+                ValidateCommitGroupWalMember(member, frame);
                 seen = true;
             });
             if (!seen) Damage("missing exact recovery member from replay");
             RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
+        });
+}
+
+void CommitOwnerArtifactIo::ScanObservationWalGroups(std::string_view table, const CommitOwnerObservation& capsule,
+    const CommitGroupWalFrameVisitor& visit) const {
+    const auto& key = capsule.member.coverage;
+    const auto& prefix = std::get<CommitOwnerObservationWal>(capsule.source).prefix;
+    impl_->WithRecoveryProofTable(table, key,
+        [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
+            const auto path = ChunkWalPath(label, geometry, key.coord);
+            const auto directory = path.parent_path();
+            const auto large_name = directory.filename().string();
+            const auto large = OpenChild(native_table, large_name, true, false, false, false, directory);
+            const auto leaf = path.filename().string();
+            const auto wal = OpenChild(large, leaf, false, false, false, false, path);
+            const auto measured = Extent(wal);
+            if (measured < prefix.bytes) Damage("observation WAL is shorter than its prefix");
+            NativeFileInput buffer(wal, prefix.bytes);
+            std::istream input(&buffer);
+            input.exceptions(std::ios_base::badbit);
+            const auto scan = ScanCommitGroupWal(input, prefix.bytes, geometry, key.coord, key.table_epoch, manifest.features, visit);
+            if (scan.end != CommitGroupWalEnd::kComplete || scan.complete_bytes != prefix.bytes)
+                Damage("observation WAL does not end at a complete boundary");
+            if (scan.complete_sha256 != prefix.sha256) Damage("observation WAL prefix digest differs");
+            RequireChildBinding(large, wal, leaf, false, path);
+            RequireProofBytes(wal, measured, prefix.bytes, prefix.sha256);
+            RequireChildBinding(native_table, large, large_name, true, directory);
         });
 }
 

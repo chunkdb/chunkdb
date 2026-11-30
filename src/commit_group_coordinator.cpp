@@ -164,38 +164,6 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::VerifyRecoveryObse
     return FindRecoveryObservation(key, table);
 }
 
-void CommitGroupCoordinator::VerifyObservationGroup(std::string_view table, const CommitOwnerRootArtifact& owner,
-    std::uint64_t observation_offset, const crypto::Sha256Digest& journal_binding, const CommitGroupWalFrame& frame) const {
-    std::optional<CommitGroupDecision> dependency;
-    crypto::Sha256Digest binding{};
-    (void)AdmitJournalSelection(owner.value, [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
-        if (record.group != frame.group.id || record.kind != CommitRecordKind::kDecision) return;
-        const auto& decision = std::get<CommitGroupDecision>(value);
-        if (record.offset >= observation_offset) Fail("observation WAL group decision is not earlier than the observation");
-        if (!certified || decision.durability != CommitGroupDurability::kSynced)
-            Fail("observation WAL group needs a certified synced decision");
-        ValidateCommitGroupWalMember(decision, frame);
-        if (decision.versions.size() != 1U || std::any_of(decision.members.begin(), decision.members.end(), [&](const auto& member) {
-                return member.kind != CommitGroupMemberKind::kChanged || member.table_epoch != frame.table_epoch;
-            })) Fail("observation WAL group needs all changed members in its table");
-        dependency = decision;
-    }, &binding);
-    if (binding != journal_binding) Fail("selected journal changed during observation group admission");
-    if (!dependency) Fail("WAL group frame requires directory admission: missing earlier decision");
-
-    std::size_t live = 0U;
-    const auto inventory = DiscoverLiveWals([&](const CommitGroupWalFrame& member) {
-        if (member.group.id != dependency->id) return;
-        ValidateCommitGroupWalMember(*dependency, member);
-        ++live;
-    }, [](const auto&) {});
-    if (inventory.owner != owner.reference) Fail("canonical owner changed during observation group admission");
-    if (live != dependency->members.size()) Fail("observation WAL group has missing live members");
-    for (std::size_t ordinal = 0U; ordinal < dependency->members.size(); ++ordinal)
-        io_.VerifyRecoveryMemberReplay(table, *dependency, ordinal);
-    ValidateLiveWalInventory(inventory);
-}
-
 std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObservation(
     const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const {
     if (!writable_) Fail("recovery observation requires the exclusive writer");
@@ -207,9 +175,15 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
         if (!source || source->kind != CommitRecordKind::kDecision || source->context != owner->value.reference_context)
             Fail("observation requires a decision in the selected journal generation");
         bool found = false;
+        bool synced = false;
+        std::optional<CommitJournalRecord> certified_receipt;
         crypto::Sha256Digest binding{};
         const auto journal = AdmitJournalSelection(owner->value, [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
-            if (record.offset != source->offset) return;
+            if (record.offset != source->offset) {
+                if (certified && record.group == selected->group.group_id && record.kind == CommitRecordKind::kReceipt)
+                    certified_receipt = record;
+                return;
+            }
             const auto* decision = std::get_if<CommitGroupDecision>(&value);
             if (!certified || !decision || record.bytes != source->bytes || record.sha256 != source->sha256)
                 Fail("observation source differs from the certified decision");
@@ -222,16 +196,23 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
             ValidateCommitOwnerGroupBinding(selected->group, {decision->directory_id, decision->id, record.sha256,
                 decision->durability, decision->members.size(), static_cast<std::uint64_t>(observed)});
             ValidateCommitOwnerMemberBinding(selected->member, key, selected->member.coverage, *decision, record.sha256);
+            synced = decision->durability == CommitGroupDurability::kSynced;
             found = true;
         }, &binding);
         if (!found) Fail("observation source is absent from the certified journal");
         if (proof_table && selected->capsule) {
-            bool verified_group = false;
-            io_.VerifyObservationSource(*proof_table, *selected->capsule, [&](const CommitGroupWalFrame& frame) {
-                if (verified_group) Fail("observation WAL prefix requires chained group admission");
-                VerifyObservationGroup(*proof_table, *owner, source->offset, binding, frame);
-                verified_group = true;
-            });
+            // Zero admits surviving state for an unsettled observation. No
+            // journal cutoff means the asserted durability needs coverage.
+            std::optional<std::uint64_t> durable_before;
+            const auto& receipt = selected->group.receipt;
+            if (receipt && (!certified_receipt || receipt->context != journal.journal.value.context ||
+                    receipt->offset != certified_receipt->offset || receipt->bytes != certified_receipt->bytes ||
+                    receipt->sha256 != certified_receipt->sha256))
+                Fail("observation receipt differs from the certified journal");
+            if (synced) durable_before = source->offset;
+            else if (certified_receipt) durable_before = certified_receipt->offset;
+            else if (selected->group.durability == CommitOwnerDurabilityProof::kUnsettled) durable_before = 0U;
+            VerifyObservationPrefix(*proof_table, *owner, *selected->capsule, source->offset, durable_before, binding);
         }
 #ifdef CHUNKDB_FAILPOINTS
         if (observation_journal_recheck_observer) observation_journal_recheck_observer();
