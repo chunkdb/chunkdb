@@ -730,6 +730,10 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
     const auto remaining = bytes.size() - offset;
     if (remaining != 0U) {
         auto* write_hook = server_.delivery_test_hook_.load(std::memory_order_acquire);
+        if (write_hook && write_hook->HoldReplyWrite(connection.session.connection_id)) {
+            wait = 0;
+            return true;
+        }
         if (write_hook) write_hook->Run(FeedDeliveryTestHook::Point::kBeforeReplyBufferWrite, bytes.size());
         const auto take = [&](std::size_t limit) {
             auto offered = std::min(remaining, limit);

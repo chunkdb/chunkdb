@@ -50,6 +50,7 @@
 #else
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -111,25 +112,50 @@ std::size_t FeedDeliveryTestAccess::FillActiveClientSendQueue(ChunkServer& serve
 #endif
     assert(getsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&actual), &length) == 0);
     assert(actual > 0);
+#ifndef _WIN32
+    const int original_flags = fcntl(socket, F_GETFL, 0);
+    if (original_flags < 0) throw std::runtime_error("reading the filler socket flags failed: " + server_detail::SocketErrorText());
+#endif
     std::string error;
-    assert(server_detail::SetSocketNonBlocking(socket, true, &error));
-    const std::vector<char> filler(16U * 1024U * 1024U, 'x');
+    if (!server_detail::SetSocketNonBlocking(socket, true, &error))
+        throw std::runtime_error("configuring the filler socket failed: " + error);
+
+    // Use bounded stream writes on a nonblocking descriptor. A single huge
+    // send can hit a kernel resource limit before the send queue is full.
+    std::array<char, 4096U> filler{};
+    filler.fill('x');
+    const auto offered = std::min(filler.size(), static_cast<std::size_t>(actual));
+    constexpr std::size_t kMaxFillBytes = 64U * 1024U * 1024U;
     std::size_t filled = 0U;
     bool blocked = false;
-    while (filled < 4U * filler.size()) {
-        const auto sent = send(socket, filler.data(), static_cast<int>(filler.size()), 0);
+    std::optional<int> send_error;
+    while (filled < kMaxFillBytes) {
+        const auto count = std::min(offered, kMaxFillBytes - filled);
+        const auto sent = send(socket, filler.data(), static_cast<int>(count), 0);
         if (sent > 0) { filled += static_cast<std::size_t>(sent); continue; }
+        if (sent == 0) break;
         const auto code = server_detail::CurrentSocketErrorCode();
-        if (sent < 0 && server_detail::IsSocketInterruptedError(code)) continue;
+        if (server_detail::IsSocketInterruptedError(code)) continue;
 #ifdef _WIN32
-        blocked = sent < 0 && code == WSAEWOULDBLOCK;
+        blocked = code == WSAEWOULDBLOCK;
 #else
-        blocked = sent < 0 && (code == EAGAIN || code == EWOULDBLOCK);
+        blocked = code == EAGAIN || code == EWOULDBLOCK;
 #endif
-        assert(blocked);
+        if (!blocked) send_error = code;
         break;
     }
-    assert(blocked && filled > 0U);
+#ifndef _WIN32
+    // The retained POSIX worker must still exercise its ordinary send on
+    // a blocking descriptor when the hook returns.
+    if ((original_flags & O_NONBLOCK) == 0 && !server_detail::SetSocketNonBlocking(socket, false, &error))
+        throw std::runtime_error("restoring the filler socket mode failed: " + error);
+#endif
+    if (!blocked || filled == 0U) {
+        std::string failure = "send queue prefill did not establish backpressure after " + std::to_string(filled) + " bytes";
+        if (send_error) failure += ", " + server_detail::FormatSocketError(*send_error);
+        std::cerr << failure << '\n';
+        throw std::runtime_error(failure);
+    }
     std::cout << "steady reader: send_buffer=" << actual << " prefilled=" << filled << '\n' << std::flush;
     return filled;
 }
@@ -378,8 +404,8 @@ std::string FailedLoginReply(Client& client, const std::string& user, const std:
 
 class RawClient {
   public:
-    RawClient(std::string host, std::uint16_t port)
-        : host_(std::move(host)), port_(port), socket_(Connect(host_, port_)) {}
+    RawClient(std::string host, std::uint16_t port, int initial_receive_bytes = 0)
+        : host_(std::move(host)), port_(port), socket_(Connect(host_, port_, initial_receive_bytes)) {}
 
     ~RawClient() {
         if (socket_ != kInvalidSocket) {
@@ -826,7 +852,7 @@ class RawClient {
             std::to_string(port_) + " request=" + std::to_string(request_number_) + " command=\"" + last_request_ + "\"";
     }
 
-    static SocketHandle Connect(const std::string& host, std::uint16_t port) {
+    static SocketHandle Connect(const std::string& host, std::uint16_t port, int initial_receive_bytes) {
 #ifdef _WIN32
         (void)EnsureWinsockRuntime();
 #endif
@@ -850,7 +876,9 @@ class RawClient {
 
             SetSocketTimeouts(socket);
 
-            if (::connect(socket, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) {
+            const bool buffer_set = initial_receive_bytes == 0 || setsockopt(socket, SOL_SOCKET, SO_RCVBUF,
+                reinterpret_cast<const char*>(&initial_receive_bytes), sizeof(initial_receive_bytes)) == 0;
+            if (buffer_set && ::connect(socket, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) {
                 break;
             }
 
@@ -2595,9 +2623,6 @@ class WorkerHandoffHook : public chunkdb::FeedDeliveryTestHook {
             changed_.notify_all();
             changed_.wait(lock, [&] { return deadline_released_; });
         }
-        if (point == Point::kBeforeReplyBufferWrite && value >= 65536U) large_write_ = true;
-        if (large_write_ && (point == Point::kAfterReplyBufferWrite || point == Point::kAfterBlockedReplyWrite))
-            large_write_attempted_ = true;
         if (point == Point::kAfterStatementQueued) ++queued_[value];
         if (point == Point::kAfterRunningStopPublication) ++stop_publications_;
         changed_.notify_all();
@@ -2612,7 +2637,6 @@ class WorkerHandoffHook : public chunkdb::FeedDeliveryTestHook {
     void HoldDeadline(std::uint64_t id) { std::lock_guard lock(mutex_); hold_deadline_ = id; }
     void WaitDeadlineHeld() { Wait([&] { return deadline_held_; }); }
     void ReleaseDeadline() { { std::lock_guard lock(mutex_); deadline_released_ = true; } changed_.notify_all(); }
-    void WaitLargeWrite() { Wait([&] { return large_write_attempted_; }); }
     void WaitQueued(std::uint64_t id) { Wait([&] { return queued_[id] != 0U; }); }
     std::size_t Queued(std::uint64_t id) { std::lock_guard lock(mutex_); return queued_[id]; }
     void WaitStopPublished() { Wait([&] { return stop_publications_ != 0U; }); }
@@ -2631,7 +2655,6 @@ class WorkerHandoffHook : public chunkdb::FeedDeliveryTestHook {
     bool handoff_held_ = false, handoff_released_ = false;
     bool receive_held_ = false, receive_released_ = false;
     bool deadline_held_ = false, deadline_released_ = false;
-    bool large_write_ = false, large_write_attempted_ = false;
 };
 
 chunkdb::ServerConfig OneWorkerConfig() {
@@ -3154,11 +3177,37 @@ void TestRetainedWorkerSendUsesDontWait() {
 }
 #endif
 
-// Drive the normal writer into backpressure while one worker serves other
-// statements. Stop reading until the I/O owner's write deadline closes it.
+// Write one real reply byte, then withhold further socket readiness. The
+// deadline and its teardown still run through the shared I/O owner.
 template <typename Client>
 void TestStalledReplyReleasesWorker(bool tls) {
-    WorkerHandoffHook hook;
+    struct StalledReplyHook final : WorkerHandoffHook {
+        chunkdb::ChunkServer* server = nullptr;
+        std::uint64_t slow_id = 0U;
+        std::atomic<bool> armed{false}, first_byte_written{false}, holding{false}, pong_while_held{false};
+        std::promise<void> stalled;
+
+        std::size_t ReplyWriteLimit(std::uint64_t id, std::size_t, std::size_t offered) override {
+            return id == slow_id && armed.load() ? 1U : offered;
+        }
+        bool HoldReplyWrite(std::uint64_t id) override {
+            if (id != slow_id || !first_byte_written.load()) return false;
+            if (!holding.exchange(true)) stalled.set_value();
+            return true;
+        }
+        void Run(Point point, std::size_t value) override {
+            WorkerHandoffHook::Run(point, value);
+            if (point != Point::kAfterReplyBufferWrite || !armed.load()) return;
+            // The other client is greeted before arming and submits no work
+            // until the slow reply has written its one byte and handed off.
+            if (!holding.load()) {
+                assert(value == 1U);
+                first_byte_written.store(true);
+            } else if (value == 7U) {
+                pong_while_held.store(chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*server, slow_id));
+            }
+        }
+    } hook;
     ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
     auto store = BaseStoreConfig();
     store.geometry.chunk_width_blocks = 512U;
@@ -3174,25 +3223,32 @@ void TestStalledReplyReleasesWorker(bool tls) {
         auto lease = harness.catalog->Find("default")->Acquire();
         lease->store().SetBlockBits(0, 0, "1" + std::string(127U, '0'));
     }
+    Client other("127.0.0.1", harness.port);
+    other.SetReadDeadline(std::chrono::seconds(10));
+    other.SendLine("HELLO 3");
+    const auto other_id = std::stoull(ReadHelloReply(other).at("connection_id"));
     Client slow("127.0.0.1", harness.port);
     slow.SetReadDeadline(std::chrono::seconds(10));
     slow.SendLine("HELLO 3");
     const auto slow_id = std::stoull(ReadHelloReply(slow).at("connection_id"));
+    hook.server = harness.server.get();
+    hook.slow_id = slow_id;
+    auto stalled = hook.stalled.get_future();
 #ifndef _WIN32
     if (!tls) hook.HoldReceive(slow_id);
 #endif
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     slow.SendLine("PING"); assert(slow.ReadLine() == "+PONG\r\n");
 #ifndef _WIN32
-    if (!tls) hook.WaitReceiveHeld(); // Issue the next request on a kept blocking socket.
+    if (!tls) hook.WaitReceiveHeld();
     else
 #endif
         hook.WaitHandoff(slow_id);
-    slow.SmallReceiveBuffer();
-    assert(chunkdb::FeedDeliveryTestAccess::SetSendBuffer(*harness.server, slow_id, 4096));
+    hook.armed.store(true);
     slow.SendLine("GET CHUNK 0 0 FROM default");
     hook.ReleaseReceive();
-    hook.WaitLargeWrite();
+    if (stalled.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+        throw std::runtime_error("large reply did not hand off with pending output\n" + logs.Text());
     constexpr std::size_t kPool = 2147483648ULL;
     assert(!chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool));
 #ifdef _WIN32
@@ -3200,16 +3256,17 @@ void TestStalledReplyReleasesWorker(bool tls) {
 #else
     if (tls) assert(hook.Queued(slow_id) == 2U);
 #endif
-    Client other("127.0.0.1", harness.port);
-    other.SetReadDeadline(std::chrono::seconds(10));
-    other.SendLine("HELLO 3");
-    const auto other_id = std::stoull(ReadHelloReply(other).at("connection_id"));
     other.SendLine("PING"); assert(other.ReadLine() == "+PONG\r\n");
-    constexpr std::string_view deadline = "reply progress deadline exceeded";
-    assert(!logs.Contains(deadline));
-    assert(logs.WaitContains(deadline, std::chrono::seconds(15)));
-    assert(slow.WaitForClose(std::chrono::seconds(10)));
+    // Check ownership at the server's send. The client thread can receive
+    // the PONG after the reactor has processed the slow reply's deadline.
     hook.WaitHandoff(other_id);
+    if (!hook.pong_while_held.load())
+        throw std::runtime_error("the slow reply was no longer owned when the server sent PONG\n" + logs.Text());
+    if (!logs.WaitContains("reply progress deadline exceeded after 1 of 65536 bytes", std::chrono::seconds(15)))
+        throw std::runtime_error("stalled reply did not report its write deadline\n" + logs.Text());
+    // This control runs on the shared owner after it closes the stalled socket.
+    other.SendLine("SHOW CONNECTIONS"); assert(other.ReadReply().starts_with('*'));
+    assert(!chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, slow_id));
     assert(chunkdb::FeedDeliveryTestAccess::ReserveReplyCredit(*harness.server, kPool));
 }
 
@@ -4783,8 +4840,7 @@ void TestReclaimRegisteredDeferredPipeline() {
         PipelinePause& registered;
         ~Release() { executing.Release(); registered.Release(); }
     } release{executing, registered};
-    RawClient slow("127.0.0.1", harness.port);
-    slow.SetReceiveBuffer(4096U);
+    RawClient slow("127.0.0.1", harness.port, 4096);
     const auto id = HelloId(slow);
     observer.write_limit = [id](auto connection, auto offset, auto offered) {
         return connection == id && offset == 0U && offered == 3U ? 1U : offered;

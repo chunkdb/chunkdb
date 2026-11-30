@@ -103,17 +103,6 @@ std::optional<std::pair<long, long>> FeedDeliveryTestAccess::SocketTimeouts(Chun
     return std::make_pair(*receive, *send);
 #endif
 }
-bool FeedDeliveryTestAccess::SetSendBuffer(ChunkServer& server, std::uint64_t id, int bytes) {
-    std::shared_ptr<ServerConnection> connection;
-    {
-        std::lock_guard lock(server.connections_mutex_);
-        const auto found = server.connections_.find(id);
-        if (found != server.connections_.end()) connection = found->second.lock();
-    }
-    if (!connection || connection->socket == kInvalidSocket) return false;
-    return setsockopt(connection->socket, SOL_SOCKET, SO_SNDBUF,
-        reinterpret_cast<const char*>(&bytes), sizeof(bytes)) == 0;
-}
 void FeedDeliveryTestAccess::WakeTransport(ChunkServer& server) {
     if (auto io = server.IdleIoHandle()) io->Wake();
 }
