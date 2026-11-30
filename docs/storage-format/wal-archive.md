@@ -13,11 +13,11 @@ A start also removes staged entries it does not recognize and names starting wit
 
 A seal record:
 
-1. `CKAS`, format `5:u16`, zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
+1. `CKAS`, format `u16` (4 without time certification, 5 with it), zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
 2. Users file name and ledger file name, each length `u8` and name, empty when absent; table count `u32`.
 3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`, the file entries, then the retained deletion floor `u64`. A newly sealed table records its current floor. Other entries write zero.
 4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`, then SHA-256 of the whole file (32 bytes).
-5. The publisher records a 32-byte SHA-256 coverage digest over the preceding bytes, followed by a CRC32 over the record including the coverage digest. The coverage digest commits each file inventory to this seal and its predecessor. A reader checks both values.
+5. The publisher records a 32-byte SHA-256 coverage digest over the preceding bytes, followed by a CRC32 over the record including the coverage digest. This covers the listed file digests and the predecessor's capture time. A reader checks both values.
 
 A table name and a known epoch each appear at most once; after a failed rename, a second fenced name for the same epoch carries no epoch, position or file list.
 Metadata names use their exact writer spelling and bind to the file bytes by SHA-256. A table inventory accepts canonical WAL segment names, base descriptor names, pinned image names (`C_<coordinates>.<first>.chk`) and content-named table manifests. An image base of a segment used for restore must match its descriptor's identity, length and SHA-256.

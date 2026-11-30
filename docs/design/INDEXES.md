@@ -93,8 +93,7 @@ DROP INDEX syncs the removal from the table manifest first, then deletes the ind
 An indeterminate manifest sync fences the table and holds its catalog revision unsettled. Index DDL refreshes the catalog under the table’s DDL gate so successive index changes are observed in order.
 ALTER TABLE that drops, renames or changes the type of an indexed column is refused while the index exists, naming it. Other schema changes keep the index.
 
-An online build can publish the definition in state `building` first and have writers maintain it while a background scan catches up.
-That version can continue independently when a statement timeout or cancellation ends the caller's wait, and re-open can restart a published incomplete build.
+An online build would need to publish a definition in state `building` first and have writers maintain it while a background scan catches up. Such a build could continue after the caller's wait ends and resume a published incomplete build on reopen.
 
 ## Query reads
 

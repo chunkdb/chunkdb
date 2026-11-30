@@ -1,0 +1,1 @@
+- Align the server guides, CQL examples, and protocol and storage references with current query, administration, and recovery behavior. (#151)

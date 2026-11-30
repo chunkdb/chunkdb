@@ -21,7 +21,7 @@ ALTER TABLE table SET option = value
 ALTER TABLE table RENAME TO name
 DROP TABLE [IF EXISTS] table
 RECOVER TABLE table
-CHECK TABLE table [CHUNK cx cy | AREA cx0 cy0 TO cx1 cy1 | AREA AROUND cx cy RADIUS r]
+CHECK TABLE table [CHUNK cx cy [cz] | AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1] | AREA AROUND cx cy [cz] RADIUS r]
 SWAP TABLES table, table
 SHOW TABLES
 DESCRIBE table
@@ -77,6 +77,7 @@ CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `
 - DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by any of `checks`, `indexes`, and `fenced` in that order. Each check has `name` and `expression`. Each column map has `id`, `name`, `type`, `null`, `required`, and `default`. `default` is null for an omitted default and the string `COMMIT_TIME` for DEFAULT COMMIT_TIME.
   The options map has `durability_mode`, `checkpoint_updates`, `checkpoint_wal_bytes`, `wal_group_commit_updates`, `checkpoint_compression`, `var_max_chunk_bytes`, `feed_buffer_bytes`, and `slot_max_bytes`, followed by any of `follower` (true), `expire_column` and `max_disk_bytes`.
 - SHOW STATUS returns `version` (HELLO's `server_version`), `uptime_ms`, `read_only`, `directory`, `tables`, `fenced`, and `activation_pending`. The `directory` map contains `enabled`, `compat`, `ro_compat`, and `incompat`. Each `tables` entry has `name`, `state`, `reason`, and those same four feature fields, `role` (`primary` or `follower`), and `epoch`. Each `fenced` entry has `name` and `reason`.
+  Table states are `ok`, `fenced`, and `frozen`. The last state means a fence stopped the slot frontier. The separate `fenced` array lists tables whose feature metadata is unavailable.
   With `--archive-dir` or `--archive-command`, SHOW STATUS appends `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name`, seal `revision` and `time_bound_ms`). A positive time bound certifies WAL commit times strictly below it. Zero means the seal certifies only the revision.
 - PROMOTE TABLE returns `table`, the new `epoch`, the previous `parent_epoch`, and the `fork_revision` through which the follower had applied.
 

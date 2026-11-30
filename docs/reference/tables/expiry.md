@@ -3,7 +3,7 @@
 With `expire_column = c`, the server deletes each block on a primary table whose column `c` holds a time t with 0 < t <= now, in Unix milliseconds.
 A follower receives these deletes through [APPLY](../feed/apply.md#apply).
 NULL and 0 never expire; for a time to live, write `expires = NOW() + ttl_ms`.
-Reads do not filter: an expired block stays visible until its deletion, so test `expires > NOW()` in WHERE when that matters.
+An expired block stays visible until the sweep deletes it. To read all unexpired blocks when the expiry column is named `expires`, use `WHERE expires IS NULL OR expires = 0 OR expires > NOW()`.
 The shared maintenance workers sweep each such table, one sweep at a time, the next starting about a second after the previous one ended.
 A sweep reads every populated chunk in coordinate order, at most 64 chunks per worker turn, and other tables' work runs between its turns.
 Each chunk with expired blocks is one ordinary commit, decided under its chunk lock, so a write that moves the time ahead first keeps its block.
