@@ -1,7 +1,11 @@
 #include "fuzz_common.hpp"
 #include "chunk_store_internal.hpp"
+#include "commit_group_wal.hpp"
 #include "feature_flags.hpp"
 #include "wal_replay.hpp"
+
+#include <sstream>
+#include <string>
 
 namespace {
 using chunkdb::fuzz::Bytes;
@@ -15,6 +19,12 @@ void Parse(const Bytes& bytes, const chunkdb::Geometry& geometry) {
         (void)chunkdb::ReplayWal(bytes, geometry, chunkdb::fuzz::kCoord,
             chunkdb::fuzz::kId, chunkdb::kKnownFeatures, 0U, 1U,
             &payload, &presence, &vars, &boundaries);
+    });
+    chunkdb::fuzz::Rejectable([&] {
+        // The commit group owner scans the same frames without replaying them.
+        std::istringstream input(std::string(bytes.begin(), bytes.end()), std::ios::binary);
+        (void)chunkdb::ScanCommitGroupWal(input, bytes.size(), geometry, chunkdb::fuzz::kCoord,
+            chunkdb::fuzz::kId, chunkdb::kKnownFeatures, [](const chunkdb::CommitGroupWalFrame&) {});
     });
 #else
     chunkdb::fuzz::Rejectable([&] {

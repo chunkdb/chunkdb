@@ -240,13 +240,21 @@ Use a compiler with those runtimes (Linux Clang if the macOS toolchain lacks lib
 | --- | --- |
 | `request` | Request line buffer, parameter frames with their total byte bound, SCRAM messages. |
 | `cql` | CQL lexer and parser. |
-| `wal` | WAL header and frame replay. |
+| `wal` | WAL header and frame replay with the TAG, SCHEMA, USER, GROUP, MESSAGE and WRITE_TAG fields, and the commit group frame scan. |
 | `image` | Chunk image parser. |
 | `chunk_form` | Chunk form decoder (`SET CHUNK`). |
-| `manifest` | Store (table) manifest and data directory manifest. |
+| `manifest` | Store (table) manifest, data directory manifest and catalog revision record. |
 | `slots` | Change feed slot records. |
-| `migrations` | Migration ledger and journal. |
+| `migrations` | Migration ledger, pending migration journal and pending feature activation decision. |
 | `backup` | Backup marker record. |
+| `users` | Users file, validated and decoded. |
+| `index_manifest` | Secondary index manifest. |
+| `txn_intent` | Transaction intent record, from bytes and from a stream. |
+| `wal_archive` | WAL archive seal record and chain file. |
+| `coordinate_index` | Coordinate index shard log, inventory and count file, with two and three axes. |
+| `commit_group` | Commit group decision, receipt and seal records, journal header, journal inventory and ID inventory. |
+| `commit_owner` | Commit owner scope, root, pages, tree keys, member, coverage, group, observation and edge values, counter record. |
+| `replication` | Replication push decoder and reader (`APPLY`). |
 
 ```bash
 scripts/ci/fuzz.sh 60 [TARGET...]
@@ -256,6 +264,7 @@ The script builds `build/fuzz` and runs each target for the given seconds.
 It starts from seeds written by `chunkdb_fuzz_seeds` with the production serializers, the corpus kept in `build/fuzz/fuzz/corpus`, and `fuzz/regression`.
 Metadata harnesses test both the raw input and a copy with its outer CRC repaired.
 Storage harnesses also repair WAL header and frame checksums or the image directory checksum.
+The archive, coordinate index and commit harnesses repair the inner checksums, digests and stated extents of their formats the same way.
 The request harness feeds fragments to the same `PendingLineBuffer` and `ParameterFrameDecoder` that the server uses.
 
 CI runs every target for 30 seconds on each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
@@ -263,7 +272,7 @@ A failing run uploads the crash inputs as an artifact.
 
 To keep a crash as a regression, fix the bug and copy the input to `fuzz/regression/NAME/`.
 Every normal test build replays those files and the generated seeds through the same entry points without libFuzzer (`ctest -R fuzz_replay`).
-The same build requires the positive chunk form seeds to decode (`ctest -R fuzz_seed_check`), so they keep reaching the section decoders.
+The same build requires the positive seeds to decode (`ctest -R fuzz_seed_check`), so they keep reaching the decoders behind the checksums.
 Reproduce a finding with `build/fuzz/fuzz/bin/chunkdb_fuzz_NAME PATH_TO_INPUT`.
 
 ## Checked documentation examples

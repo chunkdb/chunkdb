@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -54,5 +55,32 @@ inline void Put32(Bytes& bytes, std::size_t offset, std::uint32_t value) {
 }
 inline void RepairTrailingCrc(Bytes& bytes) {
     if (bytes.size() >= 4) Put32(bytes, bytes.size() - 4, Crc32(bytes.data(), bytes.size() - 4));
+}
+// A second identity, for formats that bind two.
+inline constexpr StoreId kOtherId{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+// Some decoders refuse a declared size with std::length_error.
+template <typename Function> void RejectableSized(Function&& function) {
+    try { Rejectable(function); }
+    catch (const std::length_error&) {}
+}
+inline void Put64(Bytes& bytes, std::size_t offset, std::uint64_t value) {
+    for (unsigned i = 0; i < 8; ++i) bytes[offset + i] = static_cast<std::uint8_t>(value >> (8U * i));
+}
+// The CRC stored at `at` over the bytes before it.
+inline void RepairCrcAt(Bytes& bytes, std::size_t at) {
+    if (at <= bytes.size() && bytes.size() - at >= 4U) Put32(bytes, at, Crc32(bytes.data(), at));
+}
+inline bool HasMagic(const Bytes& bytes, std::string_view magic) {
+    return bytes.size() >= magic.size() && std::equal(magic.begin(), magic.end(), bytes.begin());
+}
+// Coordinate index shapes: two and three axes.
+inline constexpr unsigned kIndexModelCount = 2;
+inline const Geometry& IndexModel(unsigned index) {
+    static const std::array<Geometry, kIndexModelCount> models{
+        Geometry({2, 2, 4, 4, 8}), Geometry({2, 2, 4, 4, 8, 3, 2, 2})};
+    return models[index % models.size()];
+}
+inline ChunkCoord IndexCoord(unsigned index) {
+    return index % kIndexModelCount == 0U ? ChunkCoord{-3, 7} : ChunkCoord{-3, 7, 5};
 }
 }  // namespace chunkdb::fuzz

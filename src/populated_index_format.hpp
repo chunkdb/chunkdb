@@ -42,6 +42,9 @@ inline constexpr std::string_view kChunkCountExtension = ".count";
 [[nodiscard]] bool ParseChunkCountPath(const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* coord);
 [[nodiscard]] ChunkIndexRecord ReadChunkCountRecord(const std::filesystem::path& path,
     const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
+// The same record from a stream at its first byte; the stream must end after it.
+[[nodiscard]] ChunkIndexRecord ReadChunkCountRecord(std::istream& input,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeChunkIndexHeader(const ChunkIndexHeader& header);
 [[nodiscard]] ChunkIndexHeader ParseChunkIndexHeader(
