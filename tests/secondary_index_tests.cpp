@@ -2100,20 +2100,20 @@ void OnlineIndexBuildDrainsInFlightCheckpoint() {
     assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
     assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
     auto* store = &fixture.catalog->Require("t")->Acquire()->store();
-    std::latch scanned(1), publish(1), borrowed(1), before_drain(1), checkpoint(1);
+    std::latch scanned(1), publish(1), contended(1);
     const IndexBuildTestHook hook = [&](IndexBuildTestPoint point, std::stop_token) {
         if (point == IndexBuildTestPoint::kAfterScan) {
             scanned.count_down();
             publish.wait();
         }
-        if (point == IndexBuildTestPoint::kBeforeEvictionDrain) before_drain.count_down();
+        if (point == IndexBuildTestPoint::kEvictionDrainContended) contended.count_down();
     };
     SetIndexBuildHookForTests(&hook);
-    std::promise<void> decision;
-    auto entered = decision.get_future();
     auto create = std::async(std::launch::async, [&] {
         bool decided = false;
-        const ScopedDecisionHook decide([&] { decision.set_value(); }, decided);
+        const ScopedDecisionHook decide([] {
+            assert(false && "CREATE INDEX reached its publication decision while the checkpoint could still cancel it");
+        }, decided);
         try {
             fixture.catalog->CreateIndex("t", "idx", "n", false);
             return std::string{};
@@ -2123,24 +2123,17 @@ void OnlineIndexBuildDrainsInFlightCheckpoint() {
     });
     scanned.wait();
     assert(fixture.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
-    std::thread eviction([&] {
-        TableIndexTestAccess::WithEvictionRegistry(*store, [&] {
-            borrowed.count_down();
-            checkpoint.wait();
-            const txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", "1");
-            bool failed = false;
-            try { store->CheckpointForTests(1, 0); }
-            catch (const std::runtime_error&) { failed = true; }
-            assert(failed);
-        });
+    TableIndexTestAccess::WithEvictionRegistry(*store, [&] {
+        publish.count_down();
+        // The builder tried the exclusive lock while this simulated
+        // eviction pass held it shared. Fail the checkpoint before releasing it.
+        contended.wait();
+        const txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", "1");
+        bool failed = false;
+        try { store->CheckpointForTests(1, 0); }
+        catch (const std::runtime_error&) { failed = true; }
+        assert(failed);
     });
-    borrowed.wait();
-    publish.count_down();
-    before_drain.wait();
-    const auto before_checkpoint = entered.wait_for(std::chrono::milliseconds(250));
-    checkpoint.count_down();
-    eviction.join();
-    assert(before_checkpoint == std::future_status::timeout);
     assert(create.get() == "index_build_cancelled");
     SetIndexBuildHookForTests(nullptr);
     assert(!fixture.catalog->Fence("t"));
@@ -2860,7 +2853,11 @@ int main(int argc, char** argv) {
         ran = true;
         std::fprintf(stderr, "RUN %s\n", name);
         std::fflush(stderr);
+        const auto started = std::chrono::steady_clock::now();
         test();
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started);
+        std::fprintf(stderr, "PASS %s (%.3f s)\n", name, elapsed.count());
+        std::fflush(stderr);
     };
     if (all || group == "component") {
         run("KeysKeepValueOrder", KeysKeepValueOrder);
