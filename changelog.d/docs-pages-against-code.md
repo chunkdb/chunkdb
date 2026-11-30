@@ -1,2 +1,4 @@
 - Align the guides and references with current server behavior, including online index builds, connection limits, feed projections, and restore rules. (#151)
-- Show the supported log levels in exporter help. (#151)
+- Show the supported log levels and optional URI credentials in exporter help. (#151)
+- Require consumers to resync from the parent epoch when an offline area restore discards chunk state. (#151)
+- Correct the event-journal baseline, derived-table acknowledgement, and exporter timeout guidance. (#151)

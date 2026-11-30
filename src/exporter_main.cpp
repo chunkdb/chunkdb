@@ -55,9 +55,9 @@ std::pair<std::string, std::uint16_t> ParseHostPort(const std::string& value, co
 
 void PrintUsage() {
     std::cout
-        << "Usage: chunkdb_exporter --uri <chunk[s]://user@host:port/> --password-file <path> [options]\n"
-        << "  --uri <uri>                 The server; chunks:// for TLS. A user without a password.\n"
-        << "  --password-file <path>      First line: the password of the URI's user (MONITOR right).\n"
+        << "Usage: chunkdb_exporter --uri <chunk[s]://[user@]host:port/> [--password-file <path>] [options]\n"
+        << "  --uri <uri>                 The server. Use chunks:// for TLS. Omit the user with --auth none.\n"
+        << "  --password-file <path>      Required only when the URI names a user. First line: their password.\n"
         << "  --listen <host:port>        Where GET /metrics is served (" << kDefaultListen << ").\n"
         << "  --allow-remote              Allow --listen on an address that is not loopback.\n"
         << "  --tls-ca-file <path>        Certificates that verify the server; the system's otherwise.\n"

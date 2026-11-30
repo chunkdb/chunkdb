@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `0x1` | `feed_slots` | Tables: slots, feed archive, writer identity and collection records. | Before the feature was enabled. |
 | `0x2` | `migrations` | Directory: migration ledger and redo decisions. | Before the feature was enabled. |
-| `0x4` | `table_lineage` | Tables: parent epoch and fork revision. | Before the feature was enabled. |
+| `0x4` | `table_lineage` | Tables: parent epoch, fork revision and the partial-restore marker. | Before the feature was enabled for a binary without lineage support. A binary that lacks the partial-restore marker needs a backup from before the marked area restore. |
 | `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before slots using multi-area or channel filters were created for a binary that lacks support for those filters. |
 | `0x10` | `feature_activation` | Directory: checked activation decisions. | Before the feature was enabled. |
 | `0x20` | `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | A reader must support bit `0x20` to open the current layout. |

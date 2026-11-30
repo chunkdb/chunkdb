@@ -219,6 +219,7 @@ Primary tables with `expire_column` start expiry sweeps when the writer server s
 
 `--area cx0 cy0 TO cx1 cy1` restores only the chunks in that range, with a third coordinate on each side for a three-dimensional table.
 The restored table has no data, tombstones or other chunk identities outside the area.
+If the area discards any chunk files or coordinate-index records, the restore marks the cut as ineligible for resume. A watch started with AFTER from the parent epoch receives `resync`, even at the exact backup cut. Rebuild consumer state from the restored table and remove chunks missing from the new baseline. Rebuild after a partial restore made by an older version even if the watch accepts the old position.
 A transaction or a multi-chunk follower APPLY commits all its chunks at one revision. An area that holds only some of them splits that commit, and restore refuses it and names the revisions.
 `--allow-split` restores such an area anyway and prints the split revisions.
 Restore finds them in the revisions the backed-up images and WAL frames still hold, so a commit an image has since absorbed is not found.
@@ -244,7 +245,7 @@ BACKUP TO 'without-damage' SKIP DAMAGED
 ```
 
 The reply's `skipped` list and the backup's completion record name each chunk left out; `chunkdb_verify` reports each as warning `backup_chunk_skipped`.
-An ordinary restore of that backup has no data for those chunks.
+An ordinary restore of that backup has no data for those chunks. Rebuild consumer state for each table with skipped chunks after restoring it.
 
 A damaged chunk can keep the server from starting.
 Stop the server and set the chunk aside:

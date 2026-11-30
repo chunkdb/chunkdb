@@ -63,11 +63,11 @@ Each response appends `chunkdb_up`: 1 with the server's metrics, or 0 alone with
 The exporter logs the reason when scrapes start failing and when they work again.
 Scrapes that arrive while one runs share its result.
 SHOW METRICS can still report `chunkdb_table_fenced` and applicable expiry samples for a table whose serving statistics cannot be read. See [SHOW METRICS](reference/server/metrics.md).
-Resolving the URI's host does not observe `--timeout-ms`. A scrape still waiting on DNS when the listener deadline expires answers `503` with `chunkdb_up 0`. Stopping the exporter waits for the lookup.
+Resolving the URI's host does not observe `--timeout-ms`. When the listener times out while DNS is still running, it replies `503` with `chunkdb_up 0`. Stopping the exporter waits for the lookup.
 
 `HEAD /metrics` returns the headers of `GET /metrics`.
 Other paths get `404`, other methods `405` with `Allow: GET, HEAD`, and a malformed request `400`.
-A request line and headers must arrive within the listener timeout (`--timeout-ms` plus 1000 ms) and fit in 8192 bytes, or the reply is `408` or `431`. The same listener timeout applies while waiting for a scrape result.
+The listener replies `431` if it reads 8192 bytes without completing the headers. It uses a best-effort timeout of `--timeout-ms` plus 1000 ms for reading headers and for waiting for a scrape result. It replies `408` when its timeout check finds headers still pending and `503` when it finds a scrape still pending. A ready read or completed scrape can be handled first.
 The listener holds at most 16 connections; a slow client delays no other one.
 
 ## Metrics

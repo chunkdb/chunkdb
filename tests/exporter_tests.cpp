@@ -283,7 +283,10 @@ void TestFlags(const std::string& exporter) {
     {
         Process process(exporter, {"--help"}, log);
         assert(process.Wait() == 0);
-        assert(ReadFile(log).find("--log-level <level>         info, warn or error (info).") != std::string::npos);
+        const auto help = ReadFile(log);
+        assert(help.find("--uri <chunk[s]://[user@]host:port/> [--password-file <path>] [options]") != std::string::npos);
+        assert(help.find("Required only when the URI names a user.") != std::string::npos);
+        assert(help.find("--log-level <level>         info, warn or error (info).") != std::string::npos);
     }
     for (const char* level : {"info", "warn", "error"}) {
         Process process(exporter, {"--log-level", level, "--help"}, log);
@@ -297,6 +300,8 @@ void TestFlags(const std::string& exporter) {
     refused({}, 2, "--uri is required");
     refused({"--uri", "chunk://m:pw@127.0.0.1:4242/"}, 2, "must not carry a password");
     refused({"--uri", "chunk://m@127.0.0.1:4242/"}, 2, "--password-file is required");
+    refused({"--uri", "chunk://127.0.0.1:4242/", "--listen", "127.0.0.1"}, 2, "invalid --listen");
+    refused({"--uri", "chunk://127.0.0.1:4242/", "--password-file", password.string()}, 2, "--password-file needs a user");
     refused({"--uri", "chunk://m@127.0.0.1:4242/", "--password-file", (dir.path() / "missing").string()}, 2,
             "cannot open the password file");
     refused({"--uri", "chunk://m@127.0.0.1:4242/", "--password-file", password.string(), "--listen", "127.0.0.1"}, 2,

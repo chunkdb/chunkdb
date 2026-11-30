@@ -219,8 +219,9 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     options.column_ids = slot.filters.column_ids;
     options.no_before = slot.filters.no_before; options.chunks = slot.filters.chunks;
     options.channels = slot.filters.channels;
-    if (options.after && table->lineage() && options.after->epoch == table->lineage()->parent_epoch &&
-        options.after->revision == table->lineage()->fork_revision) options.after->epoch = table->store_id();
+    if (const auto& lineage = table->lineage(); options.after && lineage && !lineage->partial_restore &&
+        options.after->epoch == lineage->parent_epoch && options.after->revision == lineage->fork_revision)
+        options.after->epoch = table->store_id();
     auto start = slot.position;
     // Without AFTER the saved position decides; a restore or swap moved it, so
     // the consumer's state is not at it.
