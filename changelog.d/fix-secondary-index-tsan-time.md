@@ -1,0 +1,1 @@
+- Split secondary index smoke tests into separate CTest runs with full workloads and per-case timeout diagnostics (#130)

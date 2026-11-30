@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -470,147 +471,145 @@ void MalformedRunNamesDoNotReserveGenerations() {
 
 // Open builds, reopening recomputes only what changed, flushes stay bounded
 // and merge, damage or another epoch rebuilds, and verify checks it all.
-void LayersFollowChunkState() {
-    for (const std::uint8_t dims : {std::uint8_t{2U}, std::uint8_t{3U}}) {
-        for (const auto& [name, prefix] : {std::pair<std::string, std::uint32_t>{"u", 0U}, {"f", 0U}, {"b", 4U}}) {
-            test::ScopedTempDir directory("chunkdb-secondary-index");
-            const ChunkLayout layout(Schema(), kBlocks, 1U << 20U);
-            const auto column = ColumnIndex(layout, name);
-            const auto identity = Identity(layout.schema().columns[column].id, prefix, 1U, dims);
-            const auto path = directory.path() / std::string(kIndexesDirectoryName) / "1";
-            Model model;
-            Populate(layout, model, dims);
-            const auto open = [&](const IndexIdentity& with) {
-                auto index = std::make_unique<SecondaryIndex>(path, layout, column, with);
-                const auto report = index->Open(model.Source());
-                return std::make_pair(std::move(index), report);
-            };
-            {
-                auto [index, report] = open(identity);
-                assert(!report.rebuilt.empty() && index->state() == IndexState::kReady && index->runs() == 1U);
-                assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
-                assert(index->Verify(model.Source()).empty());
-            }
-            {
-                auto [index, report] = open(identity);
-                assert(report.rebuilt.empty() && report.recomputed == 0U && index->delta_chunks() == 0U);
-                assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
-            }
-            // Chunks written, emptied or gone since the runs: only they are recomputed.
-            std::size_t changed = 0U;
-            for (auto at = model.chunks.begin(); at != model.chunks.end(); ++at, ++changed) {
-                if (changed == 20U) break;
-                model.Write(layout, at->first);
-            }
-            std::vector<ChunkCoord> coords;
-            for (const auto& [coord, chunk] : model.chunks) coords.push_back(coord);
-            for (std::size_t i = 0U; i < 5U; ++i) model.Empty(coords[100U + i]);
-            for (std::size_t i = 0U; i < 3U; ++i) model.chunks.erase(coords[200U + i]);
-            {
-                auto [index, report] = open(identity);
-                assert(report.rebuilt.empty() && report.recomputed == 28U);
-                assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
-                assert(index->Verify(model.Source()).empty());
-                // Each flush adds a run; merges keep them bounded.
-                for (std::size_t round = 0U; round < 3U * kMaxIndexRuns; ++round) {
-                    const auto& coord = coords[round % 50U];
-                    model.Write(layout, coord);
-                    const auto& chunk = model.chunks.at(coord);
-                    if (chunk.populated)
-                        index->Replace(coord, chunk.revision, ChunkIndexEntries(layout, column, prefix, coord,
-                            chunk.state.presence_bitmap, chunk.state.payload, chunk.state.vars));
-                    else index->Forget(coord);
-                    index->Flush();
-                    assert(index->runs() <= kMaxIndexRuns && index->delta_chunks() == 0U);
-                    assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
-                }
-                assert(index->Verify(model.Source()).empty());
-            }
-            {
-                auto [index, report] = open(identity);
-                assert(report.rebuilt.empty() && report.recomputed == 0U);
+void LayersFollowChunkState(std::uint8_t dims) {
+    for (const auto& [name, prefix] : {std::pair<std::string, std::uint32_t>{"u", 0U}, {"f", 0U}, {"b", 4U}}) {
+        test::ScopedTempDir directory("chunkdb-secondary-index");
+        const ChunkLayout layout(Schema(), kBlocks, 1U << 20U);
+        const auto column = ColumnIndex(layout, name);
+        const auto identity = Identity(layout.schema().columns[column].id, prefix, 1U, dims);
+        const auto path = directory.path() / std::string(kIndexesDirectoryName) / "1";
+        Model model;
+        Populate(layout, model, dims);
+        const auto open = [&](const IndexIdentity& with) {
+            auto index = std::make_unique<SecondaryIndex>(path, layout, column, with);
+            const auto report = index->Open(model.Source());
+            return std::make_pair(std::move(index), report);
+        };
+        {
+            auto [index, report] = open(identity);
+            assert(!report.rebuilt.empty() && index->state() == IndexState::kReady && index->runs() == 1U);
+            assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
+            assert(index->Verify(model.Source()).empty());
+        }
+        {
+            auto [index, report] = open(identity);
+            assert(report.rebuilt.empty() && report.recomputed == 0U && index->delta_chunks() == 0U);
+            assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
+        }
+        // Chunks written, emptied or gone since the runs: only they are recomputed.
+        std::size_t changed = 0U;
+        for (auto at = model.chunks.begin(); at != model.chunks.end(); ++at, ++changed) {
+            if (changed == 20U) break;
+            model.Write(layout, at->first);
+        }
+        std::vector<ChunkCoord> coords;
+        for (const auto& [coord, chunk] : model.chunks) coords.push_back(coord);
+        for (std::size_t i = 0U; i < 5U; ++i) model.Empty(coords[100U + i]);
+        for (std::size_t i = 0U; i < 3U; ++i) model.chunks.erase(coords[200U + i]);
+        {
+            auto [index, report] = open(identity);
+            assert(report.rebuilt.empty() && report.recomputed == 28U);
+            assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
+            assert(index->Verify(model.Source()).empty());
+            // Each flush adds a run; merges keep them bounded.
+            for (std::size_t round = 0U; round < 3U * kMaxIndexRuns; ++round) {
+                const auto& coord = coords[round % 50U];
+                model.Write(layout, coord);
+                const auto& chunk = model.chunks.at(coord);
+                if (chunk.populated)
+                    index->Replace(coord, chunk.revision, ChunkIndexEntries(layout, column, prefix, coord,
+                        chunk.state.presence_bitmap, chunk.state.payload, chunk.state.vars));
+                else index->Forget(coord);
+                index->Flush();
+                assert(index->runs() <= kMaxIndexRuns && index->delta_chunks() == 0U);
                 assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
             }
-            // Files the manifest does not list are removed.
-            { std::ofstream(path / "run-999999") << "x"; std::ofstream(path / "stray") << "x"; }
-            {
-                auto [index, report] = open(identity);
-                assert(report.rebuilt.empty());
-                for (const auto& file : Files(path)) assert(file != "run-999999" && file != "stray");
+            assert(index->Verify(model.Source()).empty());
+        }
+        {
+            auto [index, report] = open(identity);
+            assert(report.rebuilt.empty() && report.recomputed == 0U);
+            assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
+        }
+        // Files the manifest does not list are removed.
+        { std::ofstream(path / "run-999999") << "x"; std::ofstream(path / "stray") << "x"; }
+        {
+            auto [index, report] = open(identity);
+            assert(report.rebuilt.empty());
+            for (const auto& file : Files(path)) assert(file != "run-999999" && file != "stray");
+        }
+        // A run whose chunk table is damaged, or that is truncated, is rebuilt.
+        const auto run = [&] {
+            for (const auto& file : Files(path))
+                if (file.string().starts_with("run-")) return path / file;
+            return path;
+        };
+        FlipByte(run(), 70U);
+        {
+            auto [index, report] = open(identity);
+            assert(!report.rebuilt.empty());
+            assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
+        }
+        std::filesystem::resize_file(run(), std::filesystem::file_size(run()) - 1U);
+        {
+            auto [index, report] = open(identity);
+            assert(!report.rebuilt.empty() && index->Verify(model.Source()).empty());
+        }
+        // A flipped entry byte fails the run's digest at open, which rebuilds;
+        // flushes and merges then keep working.
+        FlipByte(run(), std::filesystem::file_size(run()) / 2U);
+        {
+            auto [index, report] = open(identity);
+            assert(!report.rebuilt.empty());
+            for (std::size_t round = 0U; round < kMaxIndexRuns + 2U; ++round) {
+                const auto& coord = coords[round];
+                model.Write(layout, coord);
+                const auto& chunk = model.chunks.at(coord);
+                if (chunk.populated)
+                    index->Replace(coord, chunk.revision, ChunkIndexEntries(layout, column, prefix, coord,
+                        chunk.state.presence_bitmap, chunk.state.payload, chunk.state.vars));
+                else index->Forget(coord);
+                index->Flush();
             }
-            // A run whose chunk table is damaged, or that is truncated, is rebuilt.
-            const auto run = [&] {
-                for (const auto& file : Files(path))
-                    if (file.string().starts_with("run-")) return path / file;
-                return path;
-            };
-            FlipByte(run(), 70U);
-            {
-                auto [index, report] = open(identity);
-                assert(!report.rebuilt.empty());
-                assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
-            }
-            std::filesystem::resize_file(run(), std::filesystem::file_size(run()) - 1U);
-            {
-                auto [index, report] = open(identity);
-                assert(!report.rebuilt.empty() && index->Verify(model.Source()).empty());
-            }
-            // A flipped entry byte fails the run's digest at open, which rebuilds;
-            // flushes and merges then keep working.
-            FlipByte(run(), std::filesystem::file_size(run()) / 2U);
-            {
-                auto [index, report] = open(identity);
-                assert(!report.rebuilt.empty());
-                for (std::size_t round = 0U; round < kMaxIndexRuns + 2U; ++round) {
-                    const auto& coord = coords[round];
-                    model.Write(layout, coord);
-                    const auto& chunk = model.chunks.at(coord);
-                    if (chunk.populated)
-                        index->Replace(coord, chunk.revision, ChunkIndexEntries(layout, column, prefix, coord,
-                            chunk.state.presence_bitmap, chunk.state.payload, chunk.state.vars));
-                    else index->Forget(coord);
-                    index->Flush();
-                }
-                assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
-                assert(index->Verify(model.Source()).empty());
-            }
-            // A read-only index writes and removes nothing, and recomputes in memory.
-            { std::ofstream(path / "run-999998") << "x"; }
-            {
-                const auto before = Files(path);
-                SecondaryIndex reader(path, layout, column, identity, true);
-                const auto report = reader.Open(model.Source());
-                assert(report.rebuilt.empty() && Files(path) == before);
-                assert(Same(Effective(reader), Expected(layout, column, prefix, model)));
-                bool refused = false;
-                try { reader.Flush(); } catch (const std::logic_error&) { refused = true; }
-                assert(refused);
-                std::filesystem::rename(SecondaryIndex::ManifestPath(path), path / "kept");
-                SecondaryIndex fresh(path, layout, column, identity, true);
-                assert(!fresh.Open(model.Source()).rebuilt.empty());
-                assert(!std::filesystem::exists(SecondaryIndex::ManifestPath(path)));
-                assert(Same(Effective(fresh), Expected(layout, column, prefix, model)));
-                std::filesystem::rename(path / "kept", SecondaryIndex::ManifestPath(path));
-            }
-            // A manifest larger than any manifest is refused before it is read.
-            {
-                std::ofstream(SecondaryIndex::ManifestPath(path), std::ios::binary | std::ios::trunc)
-                    << std::string(1000U, 'x');
-                auto [index, report] = open(identity);
-                assert(report.rebuilt == "index manifest is larger than any manifest");
-                assert(index->Verify(model.Source()).empty());
-            }
-            // Another table epoch, or a missing manifest, rebuilds.
-            {
-                auto [index, report] = open(Identity(identity.column_id, prefix, 2U, dims));
-                assert(!report.rebuilt.empty() && index->Verify(model.Source()).empty());
-            }
-            std::filesystem::remove(SecondaryIndex::ManifestPath(path));
-            {
-                auto [index, report] = open(Identity(identity.column_id, prefix, 2U, dims));
-                assert(!report.rebuilt.empty() && index->runs() == 1U);
-                assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
-            }
+            assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
+            assert(index->Verify(model.Source()).empty());
+        }
+        // A read-only index writes and removes nothing, and recomputes in memory.
+        { std::ofstream(path / "run-999998") << "x"; }
+        {
+            const auto before = Files(path);
+            SecondaryIndex reader(path, layout, column, identity, true);
+            const auto report = reader.Open(model.Source());
+            assert(report.rebuilt.empty() && Files(path) == before);
+            assert(Same(Effective(reader), Expected(layout, column, prefix, model)));
+            bool refused = false;
+            try { reader.Flush(); } catch (const std::logic_error&) { refused = true; }
+            assert(refused);
+            std::filesystem::rename(SecondaryIndex::ManifestPath(path), path / "kept");
+            SecondaryIndex fresh(path, layout, column, identity, true);
+            assert(!fresh.Open(model.Source()).rebuilt.empty());
+            assert(!std::filesystem::exists(SecondaryIndex::ManifestPath(path)));
+            assert(Same(Effective(fresh), Expected(layout, column, prefix, model)));
+            std::filesystem::rename(path / "kept", SecondaryIndex::ManifestPath(path));
+        }
+        // A manifest larger than any manifest is refused before it is read.
+        {
+            std::ofstream(SecondaryIndex::ManifestPath(path), std::ios::binary | std::ios::trunc)
+                << std::string(1000U, 'x');
+            auto [index, report] = open(identity);
+            assert(report.rebuilt == "index manifest is larger than any manifest");
+            assert(index->Verify(model.Source()).empty());
+        }
+        // Another table epoch, or a missing manifest, rebuilds.
+        {
+            auto [index, report] = open(Identity(identity.column_id, prefix, 2U, dims));
+            assert(!report.rebuilt.empty() && index->Verify(model.Source()).empty());
+        }
+        std::filesystem::remove(SecondaryIndex::ManifestPath(path));
+        {
+            auto [index, report] = open(Identity(identity.column_id, prefix, 2U, dims));
+            assert(!report.rebuilt.empty() && index->runs() == 1U);
+            assert(Same(Effective(*index), Expected(layout, column, prefix, model)));
         }
     }
 }
@@ -2849,53 +2848,86 @@ int main(int argc, char** argv) {
         OnlineBuildCrashBoundaries(argv[0]);
         return 0;
     }
-    UpgradePreservesForeignIndexDirectories();
-    DamagedIndexOwnerRebuildsInAnotherLocation();
-    VerifyRejectsMissingCheckpointCoverage();
-    VerifyRejectsMissingTombstoneCoverage();
-    VerificationSkipsWalOnlyReplacements();
-    FlushKeepsUntouchedCoverageGeneration();
-    PrivateBuildChecksCancellationDuringMerge();
-    PrefixBuildBorrowsChunkInBatches();
-    RejectMalformedRunExtents();
-    TableWritesAndRecovery();
-    PrefixIndexMaintenance();
-    NullablePrefixIndexStagesOnlyStoredValues();
-    RecoverNoncanonicalPrefixKey();
-    IndexedLookupDamageAndRecovery();
-    IndexedLookupCandidateBounds();
-    IndexedLookupTransientOpenFailure();
-    IndexedLookupConcurrentPublication();
-    IndexedLookupChunkReadBound();
-    IndexedWritesReserveBeforeEncoding();
-    SpillRunStreamsSortedEntries();
-    ChunkBlockBatchesMaintainIndexes();
-    InlineCheckpointUsesMutationIndexSelection();
-    IndexedWritersAdmitBeforeTakingChunkLocks();
-    RecoverFailedIndexCheckpoint();
-    IndexDdlReportsCommittedWhenReopenFails();
-    OnlineIndexBuildCapturesWrites();
-    DropCancelsOnlineIndexBuild();
-    DropCancelsColdIndexLoad();
-    OnlineIndexBuildCaptureLimits();
-    OnlineIndexBuildDrainsInFlightCheckpoint();
-    CatalogHealthDuringIndexBuild();
-    OnlineIndexBuildFencesFailedMaintenanceRestart();
-    IndexBuildPreservesForeignWorkspace();
-    OnlineIndexBuildKeepsTransactionSnapshot();
-    RecoverUncertainOnlineIndexDefinition();
-    TableStatsCountOwnedIndexFiles();
-    InlineEvictionKeepsIndexedWalForMaintenance();
-    BackupKeepsDefinitionsAndRestoreRebuildsRuns();
-    KeysKeepValueOrder();
-    IndexEntriesSortByKeyCoordAndBlock();
-    EntriesSkipNullNanAndAbsentBlocks();
-    ManifestRoundTripAndDamage();
-    MalformedRunNamesDoNotReserveGenerations();
-    LayersFollowChunkState();
-    RemovedEntriesFollowSnapshots();
-    ReinsertedEntriesVerifyAcrossSnapshots();
-    ReadOnlyRunsSurviveWriterMerge();
-    FailedPublicationFailsClosed();
-    TransientManifestReplacement();
+
+    if (argc != 1 && (argc != 3 || std::string_view(argv[1]) != "--group")) {
+        std::fputs("expected --group <name>\n", stderr);
+        return 2;
+    }
+    const bool all = argc == 1;
+    const std::string_view group = all ? "" : argv[2];
+    bool ran = false;
+    const auto run = [&](const char* name, auto test) {
+        ran = true;
+        std::fprintf(stderr, "RUN %s\n", name);
+        std::fflush(stderr);
+        test();
+    };
+    if (all || group == "component") {
+        run("KeysKeepValueOrder", KeysKeepValueOrder);
+        run("IndexEntriesSortByKeyCoordAndBlock", IndexEntriesSortByKeyCoordAndBlock);
+        run("EntriesSkipNullNanAndAbsentBlocks", EntriesSkipNullNanAndAbsentBlocks);
+        run("ManifestRoundTripAndDamage", ManifestRoundTripAndDamage);
+        run("MalformedRunNamesDoNotReserveGenerations", MalformedRunNamesDoNotReserveGenerations);
+        run("PrivateBuildChecksCancellationDuringMerge", PrivateBuildChecksCancellationDuringMerge);
+        run("PrefixBuildBorrowsChunkInBatches", PrefixBuildBorrowsChunkInBatches);
+        run("RemovedEntriesFollowSnapshots", RemovedEntriesFollowSnapshots);
+        run("ReinsertedEntriesVerifyAcrossSnapshots", ReinsertedEntriesVerifyAcrossSnapshots);
+        run("ReadOnlyRunsSurviveWriterMerge", ReadOnlyRunsSurviveWriterMerge);
+        run("FailedPublicationFailsClosed", FailedPublicationFailsClosed);
+        run("TransientManifestReplacement", TransientManifestReplacement);
+    }
+    if (all || group == "layers_2d") {
+        run("LayersFollowChunkState (2D)", [] { LayersFollowChunkState(2U); });
+    }
+    if (all || group == "layers_3d") {
+        run("LayersFollowChunkState (3D)", [] { LayersFollowChunkState(3U); });
+    }
+    if (all || group == "lookup") {
+        run("IndexedLookupDamageAndRecovery", IndexedLookupDamageAndRecovery);
+        run("IndexedLookupCandidateBounds", IndexedLookupCandidateBounds);
+        run("IndexedLookupTransientOpenFailure", IndexedLookupTransientOpenFailure);
+        run("IndexedLookupConcurrentPublication", IndexedLookupConcurrentPublication);
+        run("IndexedLookupChunkReadBound", IndexedLookupChunkReadBound);
+    }
+    if (all || group == "writes") {
+        run("UpgradePreservesForeignIndexDirectories", UpgradePreservesForeignIndexDirectories);
+        run("DamagedIndexOwnerRebuildsInAnotherLocation", DamagedIndexOwnerRebuildsInAnotherLocation);
+        run("VerifyRejectsMissingCheckpointCoverage", VerifyRejectsMissingCheckpointCoverage);
+        run("VerifyRejectsMissingTombstoneCoverage", VerifyRejectsMissingTombstoneCoverage);
+        run("VerificationSkipsWalOnlyReplacements", VerificationSkipsWalOnlyReplacements);
+        run("FlushKeepsUntouchedCoverageGeneration", FlushKeepsUntouchedCoverageGeneration);
+        run("RejectMalformedRunExtents", RejectMalformedRunExtents);
+        run("TableWritesAndRecovery", TableWritesAndRecovery);
+        run("PrefixIndexMaintenance", PrefixIndexMaintenance);
+        run("NullablePrefixIndexStagesOnlyStoredValues", NullablePrefixIndexStagesOnlyStoredValues);
+        run("RecoverNoncanonicalPrefixKey", RecoverNoncanonicalPrefixKey);
+        run("IndexedWritesReserveBeforeEncoding", IndexedWritesReserveBeforeEncoding);
+        run("ChunkBlockBatchesMaintainIndexes", ChunkBlockBatchesMaintainIndexes);
+        run("InlineCheckpointUsesMutationIndexSelection", InlineCheckpointUsesMutationIndexSelection);
+        run("IndexedWritersAdmitBeforeTakingChunkLocks", IndexedWritersAdmitBeforeTakingChunkLocks);
+        run("RecoverFailedIndexCheckpoint", RecoverFailedIndexCheckpoint);
+        run("IndexDdlReportsCommittedWhenReopenFails", IndexDdlReportsCommittedWhenReopenFails);
+        run("TableStatsCountOwnedIndexFiles", TableStatsCountOwnedIndexFiles);
+        run("InlineEvictionKeepsIndexedWalForMaintenance", InlineEvictionKeepsIndexedWalForMaintenance);
+        run("BackupKeepsDefinitionsAndRestoreRebuildsRuns", BackupKeepsDefinitionsAndRestoreRebuildsRuns);
+    }
+    if (all || group == "spill") {
+        run("SpillRunStreamsSortedEntries", SpillRunStreamsSortedEntries);
+    }
+    if (all || group == "online") {
+        run("OnlineIndexBuildCapturesWrites", OnlineIndexBuildCapturesWrites);
+        run("DropCancelsOnlineIndexBuild", DropCancelsOnlineIndexBuild);
+        run("DropCancelsColdIndexLoad", DropCancelsColdIndexLoad);
+        run("OnlineIndexBuildCaptureLimits", OnlineIndexBuildCaptureLimits);
+        run("OnlineIndexBuildDrainsInFlightCheckpoint", OnlineIndexBuildDrainsInFlightCheckpoint);
+        run("CatalogHealthDuringIndexBuild", CatalogHealthDuringIndexBuild);
+        run("OnlineIndexBuildFencesFailedMaintenanceRestart", OnlineIndexBuildFencesFailedMaintenanceRestart);
+        run("IndexBuildPreservesForeignWorkspace", IndexBuildPreservesForeignWorkspace);
+        run("OnlineIndexBuildKeepsTransactionSnapshot", OnlineIndexBuildKeepsTransactionSnapshot);
+        run("RecoverUncertainOnlineIndexDefinition", RecoverUncertainOnlineIndexDefinition);
+    }
+    if (!ran) {
+        std::fprintf(stderr, "unknown test group: %s\n", argv[2]);
+        return 2;
+    }
 }

@@ -511,7 +511,6 @@ if(CHUNKDB_BUILD_TESTS)
         populated_index_format
         read_only_index_refresh
         rollback_preflight
-        secondary_index
         sectioned_chunk_form
         shared_file_input
         table_chunk_columns
@@ -582,7 +581,16 @@ if(CHUNKDB_BUILD_TESTS)
         target_link_options(chunkdb_typed_chunk_form_size_test PRIVATE -static-libstdc++ -static-libgcc)
     endif()
 
-    target_link_libraries(chunkdb_secondary_index_test PRIVATE chunkdb_tools)
+    add_executable(chunkdb_secondary_index_test tests/secondary_index_tests.cpp)
+    target_link_libraries(chunkdb_secondary_index_test PRIVATE chunkdb_core chunkdb_tools)
+    target_include_directories(chunkdb_secondary_index_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME secondary_index COMMAND chunkdb_secondary_index_test --group component)
+    set_tests_properties(secondary_index PROPERTIES TIMEOUT 60 LABELS "smoke")
+    # Give the seeded layer models, large spill, and online cases separate smoke budgets.
+    foreach(group IN ITEMS layers_2d layers_3d lookup writes spill online)
+        add_test(NAME secondary_index_${group} COMMAND chunkdb_secondary_index_test --group ${group})
+        set_tests_properties(secondary_index_${group} PROPERTIES TIMEOUT 60 LABELS "smoke")
+    endforeach()
 
     # Its crash children verify the recovered directory.
     target_link_libraries(chunkdb_table_tombstones_test PRIVATE chunkdb_tools)
@@ -1790,7 +1798,6 @@ if(CHUNKDB_BUILD_TESTS)
         maintenance_pool
         admin_rebuild_version_clock
         replication_apply
-        secondary_index
         expiry
         wal_archive
         feed_replication
