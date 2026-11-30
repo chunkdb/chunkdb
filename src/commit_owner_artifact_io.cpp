@@ -29,6 +29,8 @@
 #include "commit_owner_bootstrap.hpp"
 #include "populated_index_format.hpp"
 #include "table_swap_guard.hpp"
+#include "txn_history.hpp"
+#include "wal_replay.hpp"
 
 #ifdef _WIN32
 #include "windows_relative_io.hpp"
@@ -815,19 +817,19 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
 }
 
 std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, const std::filesystem::path& label,
-    const Native& large, const std::filesystem::path& large_path, const Geometry& geometry, const CommitGroupMember& member) {
+    const Native& large, const std::filesystem::path& large_path, const Geometry& geometry, const CommitOwnerCoverageKey& key) {
     const auto name = std::string(kChunkIndexFileName);
     const auto inventory_path = label / name;
     const auto inventory = OpenChild(table, name, false, false, false, true, inventory_path);
     if (!inventory) Damage("missing rollback coordinate inventory");
     const auto inventory_bytes = Extent(inventory);
     const auto inventory_digest = HashNativeBytes(inventory, inventory_bytes);
-    const auto large_coord = geometry.ChunkToLarge(member.coord);
+    const auto large_coord = geometry.ChunkToLarge(key.coord);
     std::optional<IndexInventoryEntry> shard;
     NativeFileInput inventory_buffer(inventory, inventory_bytes);
     std::istream inventory_input(&inventory_buffer);
     inventory_input.exceptions(std::ios_base::badbit);
-    const auto header = ReadIndexInventory(inventory_input, inventory_bytes, geometry, member.table_epoch,
+    const auto header = ReadIndexInventory(inventory_input, inventory_bytes, geometry, key.table_epoch,
         [&](const IndexInventoryEntry& entry) { if (entry.coord == large_coord) shard = entry; });
     if (header.compaction_pending) Damage("pending coordinate compaction needs recovery before rollback proof admission");
 
@@ -844,7 +846,7 @@ std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, 
         NativeFileInput buffer(log, cut);
         std::istream input(&buffer);
         input.exceptions(std::ios_base::badbit);
-        boundary = ReadChunkIndexEmptyBoundary(input, cut, geometry, member.table_epoch, member.coord);
+        boundary = ReadChunkIndexEmptyBoundary(input, cut, geometry, key.table_epoch, key.coord);
         if (boundary && boundary->kind == ChunkIndexKind::kForget && boundary->revision > header.retained_deletion_floor)
             Damage("rollback coordinate forget record exceeds the retained deletion floor");
         RequireChildBinding(large, log, name, false, log_path);
@@ -855,7 +857,7 @@ std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, 
     return boundary;
 }
 
-void CheckImageProof(const Native& image, const std::filesystem::path& path, const Geometry& geometry,
+[[nodiscard]] ChunkStateImage ReadImageProof(const Native& image, const std::filesystem::path& path, const Geometry& geometry,
     const CommitOwnerCoverageKey& key, FeatureFlags features, const CommitOwnerImageBase& expected, std::string_view purpose) {
     if (!image) Damage("missing " + std::string(purpose));
     const auto bytes = Extent(image);
@@ -865,9 +867,10 @@ void CheckImageProof(const Native& image, const std::filesystem::path& path, con
     input.exceptions(std::ios_base::badbit);
     const auto raw = ReadChunkImageStream(input, bytes, path, geometry, key.coord, key.table_epoch, features);
     if (crypto::Sha256Of(raw) != expected.image.sha256) Damage(std::string(purpose) + " digest differs");
-    const auto checked = ParseChunkImage(raw, geometry, key.coord, key.table_epoch, features);
+    auto checked = ParseChunkImage(raw, geometry, key.coord, key.table_epoch, features);
     if (CommitOwnerIdentity{checked.revision, checked.commit_time_ms, checked.schema_version} != expected.identity)
         Damage(std::string(purpose) + " producing identity differs");
+    return checked;
 }
 
 CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const std::filesystem::path& label,
@@ -886,12 +889,13 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
     Native image;
     if (large) image = OpenChild(large, image_name, false, false, false, true, image_path);
     if (base.kind == CommitRollbackBaseKind::kImage) {
-        CheckImageProof(image, image_path, geometry, {member.table_epoch, member.dims, member.coord}, manifest.features,
+        (void)ReadImageProof(image, image_path, geometry, {member.table_epoch, member.dims, member.coord}, manifest.features,
             {{base.revision, base.commit_time_ms, base.schema_version},
                 {CommitOwnerNativeKind::kImage, base.image_bytes, base.image_sha256}}, "rollback image anchor");
     } else {
         if (image) Damage("empty rollback anchor conflicts with a canonical image");
-        const auto boundary = ReadCommittedEmptyBoundary(table, label, large, large_path, geometry, member);
+        const auto boundary = ReadCommittedEmptyBoundary(table, label, large, large_path, geometry,
+            {member.table_epoch, member.dims, member.coord});
         if (base.kind == CommitRollbackBaseKind::kNeverWritten) {
             if (boundary) Damage("never-written rollback anchor conflicts with a committed empty boundary");
         } else {
@@ -938,6 +942,99 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
     return proofs;
 }
 
+[[nodiscard]] ChunkIndexRecord ReadObservationRetained(const Geometry& geometry, const CommitOwnerCoverageKey& key,
+    const CommitOwnerRetainedProof& source) {
+    // The capsule owns its historical copy independently of the live index.
+    const auto large = geometry.ChunkToLarge(key.coord);
+    const auto coord_bytes = 8U * geometry.dims();
+    (void)ParseChunkIndexHeader(std::span(source.log_header).first(28U + coord_bytes), geometry, key.table_epoch, large);
+    const auto record = ParseChunkIndexRecord(std::span(source.record).first(36U + coord_bytes), geometry, large);
+    if (record.kind != ChunkIndexKind::kDeleted || record.coord != key.coord)
+        Damage("observation retained record differs from the producing identity");
+    if (record.schema_version > geometry.layout().schema().version)
+        Damage("observation retained record schema is newer than the table");
+    (void)geometry.LayoutAt(record.schema_version);
+    if (geometry.has_chunk_column_history()) (void)geometry.ChunkColumnsLayoutAt(record.schema_version);
+    return record;
+}
+
+void RequireNoObservationWalIntents(const Native& table, const std::filesystem::path& label,
+    const Geometry& geometry, const ChunkCoord& coord) {
+    const auto intent_path = ConditionalIntentPath(label, geometry, coord);
+    const auto directory = intent_path.parent_path();
+    const auto leaf = directory.filename().string();
+    const auto intents = OpenChild(table, leaf, true, false, false, true, directory);
+    if (!intents) return;
+    if (OpenChild(intents, intent_path.filename().string(), false, false, false, true, intent_path, true))
+        Damage("conditional intent needs recovery before observation WAL admission");
+    // A selected transaction intent may own a cut for this coordinate.
+    VisitNativeChildren(intents, [](std::string_view name) {
+        return IsTxnIntentArtifactName(name) && name.find(".tmp.") == std::string_view::npos;
+    }, [](const std::string&, bool, bool) { Damage("transaction intent needs recovery before observation WAL admission"); });
+    RequireChildBinding(table, intents, leaf, true, directory);
+}
+
+void CheckObservationWal(const Native& table, const std::filesystem::path& label, const StoreManifest& manifest,
+    const Geometry& geometry, const CommitOwnerCoverageKey& key, const CommitOwnerIdentity& expected,
+    const CommitOwnerObservationWal& source) {
+    RequireNoObservationWalIntents(table, label, geometry, key.coord);
+    const auto wal_path = ChunkWalPath(label, geometry, key.coord);
+    const auto directory = wal_path.parent_path();
+    const auto large_name = directory.filename().string();
+    const auto large = OpenChild(table, large_name, true, false, false, true, directory);
+    if (!large) Damage("missing observation WAL");
+    const auto wal_name = wal_path.filename().string();
+    const auto wal = OpenChild(large, wal_name, false, false, false, true, wal_path);
+    if (!wal) Damage("missing observation WAL");
+    const auto measured = Extent(wal);
+    if (measured < source.prefix.bytes) Damage("observation WAL is shorter than its prefix");
+
+    const auto image_path = ChunkDataPath(label, geometry, key.coord);
+    const auto image_name = image_path.filename().string();
+    const auto image = OpenChild(large, image_name, false, false, false, true, image_path);
+    const auto* image_base = std::get_if<CommitOwnerImageBase>(&source.base);
+    ChunkState state;
+    std::uint64_t schema = 0U;
+    if (image_base) {
+        auto base = ReadImageProof(image, image_path, geometry, key, manifest.features, *image_base, "observation WAL base image");
+        schema = base.schema_version;
+        state = {.version = base.revision, .payload = std::move(base.payload), .presence_bitmap = std::move(base.presence_bitmap),
+            .vars = std::move(base.vars), .written = true, .commit_time_ms = base.commit_time_ms,
+            .chunk_columns = std::move(base.chunk_columns)};
+    } else {
+        if (image) Damage("empty observation WAL base conflicts with a canonical image");
+        if (const auto* retained = std::get_if<CommitOwnerRetainedProof>(&source.base)) {
+            const auto record = ReadObservationRetained(geometry, key, *retained);
+            (void)ApplyRetainedEmptyBase(geometry, record, state.version, state.commit_time_ms, schema,
+                state.payload, state.presence_bitmap, state.vars, state.chunk_columns);
+            state.written = true;
+        }
+    }
+
+    NativeFileInput buffer(wal, source.prefix.bytes);
+    std::istream input(&buffer);
+    input.exceptions(std::ios_base::badbit);
+    const auto replay = ReplayWalPrefixForEvidence(input, source.prefix.bytes, geometry, key.coord,
+        key.table_epoch, manifest.features, std::move(state), schema);
+    if (replay.sha256 != source.prefix.sha256) Damage("observation WAL prefix digest differs");
+    if (CommitOwnerIdentity{replay.revision, replay.commit_time_ms, replay.schema_version} != expected)
+        Damage("observation WAL producing identity differs");
+
+    if (image_base) {
+        RequireChildBinding(large, image, image_name, false, image_path);
+        RequireProofBytes(image, image_base->image.bytes, image_base->image.bytes, image_base->image.sha256);
+    } else if (OpenChild(large, image_name, false, false, false, true, image_path)) {
+        Damage("canonical image appeared during empty observation WAL admission");
+    }
+    if (std::holds_alternative<CommitOwnerNeverWrittenBase>(source.base) &&
+        ReadCommittedEmptyBoundary(table, label, large, directory, geometry, key))
+        Damage("never-written observation WAL base conflicts with a committed empty boundary");
+    RequireChildBinding(large, wal, wal_name, false, wal_path);
+    RequireProofBytes(wal, measured, source.prefix.bytes, source.prefix.sha256);
+    RequireChildBinding(table, large, large_name, true, directory);
+    RequireNoObservationWalIntents(table, label, geometry, key.coord);
+}
+
 void CheckObservationSource(const Native& table, const std::filesystem::path& label, const StoreManifest& manifest,
     const Geometry& geometry, const CommitOwnerObservation& capsule) {
     const auto& member = capsule.member;
@@ -951,27 +1048,19 @@ void CheckObservationSource(const Native& table, const std::filesystem::path& la
         const auto large = OpenChild(table, large_name, true, false, false, true, directory);
         if (!large) Damage("missing observation image");
         const auto image = OpenChild(large, name, false, false, false, true, path);
-        CheckImageProof(image, path, geometry, key, manifest.features, {expected, *source}, "observation image");
+        (void)ReadImageProof(image, path, geometry, key, manifest.features, {expected, *source}, "observation image");
         RequireChildBinding(large, image, name, false, path);
         RequireProofBytes(image, source->bytes, source->bytes, source->sha256);
         RequireChildBinding(table, large, large_name, true, directory);
         return;
     }
-    const auto* source = std::get_if<CommitOwnerRetainedProof>(&capsule.source);
-    if (!source) Damage("observation WAL source needs group-aware replay");
-    // The capsule owns its historical copy. Decode it with the exact table's
-    // native geometry rather than borrowing a possibly superseded index.
-    const auto large = geometry.ChunkToLarge(key.coord);
-    const auto coord_bytes = 8U * geometry.dims();
-    (void)ParseChunkIndexHeader(std::span(source->log_header).first(28U + coord_bytes), geometry, key.table_epoch, large);
-    const auto record = ParseChunkIndexRecord(std::span(source->record).first(36U + coord_bytes), geometry, large);
-    if (record.kind != ChunkIndexKind::kDeleted || record.coord != key.coord ||
-        CommitOwnerIdentity{record.revision, record.commit_time_ms, record.schema_version} != expected)
-        Damage("observation retained record differs from the producing identity");
-    if (record.schema_version > geometry.layout().schema().version)
-        Damage("observation retained record schema is newer than the table");
-    (void)geometry.LayoutAt(record.schema_version);
-    if (geometry.has_chunk_column_history()) (void)geometry.ChunkColumnsLayoutAt(record.schema_version);
+    if (const auto* source = std::get_if<CommitOwnerRetainedProof>(&capsule.source)) {
+        const auto record = ReadObservationRetained(geometry, key, *source);
+        if (CommitOwnerIdentity{record.revision, record.commit_time_ms, record.schema_version} != expected)
+            Damage("observation retained record differs from the producing identity");
+        return;
+    }
+    CheckObservationWal(table, label, manifest, geometry, key, expected, std::get<CommitOwnerObservationWal>(capsule.source));
 }
 
 class ObservationTrees {

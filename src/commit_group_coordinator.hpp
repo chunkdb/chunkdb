@@ -107,8 +107,8 @@ class CommitGroupCoordinator {
     // returns none. Native producing-state admission belongs to replay.
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
 
-    // Also admits the selected image or retained-empty source. A catalog
-    // caller supplies the managed table name for the capsule's epoch.
+    // Also checks the selected image, retained-empty source, or ordinary WAL
+    // prefix. A catalog caller supplies the managed table name for the epoch.
     [[nodiscard]] std::optional<CommitOwnerObservation> VerifyRecoveryObservation(
         std::string_view table, const CommitOwnerMemberKey& key) const;
 

@@ -9,6 +9,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "chunkdb/change_feed.hpp"
+#include "crypto.hpp"
 
 namespace chunkdb {
 
@@ -92,6 +93,18 @@ void ValidateWalPrefix(std::istream& input, std::uint64_t prefix_bytes, const Ge
 void ValidateWalPrefix(std::istream& input, std::uint64_t prefix_bytes, const Geometry& geometry,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     ChunkState state, std::uint64_t schema_version, const ChunkIndexRecord* retained);
+
+struct WalPrefixEvidence {
+    std::uint64_t revision = 0U, commit_time_ms = 0U, schema_version = 0U;
+    crypto::Sha256Digest sha256{};
+};
+
+// Replay an exact ordinary prefix over a checked base in private scratch.
+// Reports its producing identity before any upgrade to the current schema and
+// hashes exactly the bytes consumed. GROUP frames require separate admission.
+[[nodiscard]] WalPrefixEvidence ReplayWalPrefixForEvidence(std::istream& input, std::uint64_t prefix_bytes,
+    const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
+    ChunkState state, std::uint64_t schema_version);
 
 // Replays the frames of a WAL onto `payload`, `presence_bitmap` and `vars`
 // (the chunk's state from its image, whose revision is `base_revision`; 0
