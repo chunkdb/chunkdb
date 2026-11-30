@@ -58,22 +58,18 @@ int CurrentSocketErrorCode();
 
 std::string FormatSocketError(int code);
 
-bool IsSocketTimeoutError(int code);
-
 bool IsSocketInterruptedError(int code);
 
 bool IsSocketPeerCloseError(int code);
-
-ConnectionTermination MakeSocketTermination(
-    std::string_view phase,
-    int socket_error_code,
-    bool log_peer_close);
 
 void LogConnectionTermination(const ConnectionTermination& termination);
 
 ConnectionTermination MakePhaseDeadlineTermination(
     std::string_view phase,
     std::string_view detail);
+
+// A streamed reply may have more buffers after this one.
+ConnectionTermination MakeWriteDeadlineTermination(std::size_t written, std::size_t size);
 
 void CloseSocket(SocketHandle socket_fd);
 
@@ -125,6 +121,21 @@ bool ConfigureSocketSendTimeout(
 SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port);
 // The local port a bound socket listens on; throws when the system cannot say.
 std::uint16_t ListenSocketPort(SocketHandle socket_fd);
+
+// A listening socket can stay readable after accept fails (for example,
+// when the process is out of descriptors). Wait outside the socket poll
+// until the deadline. A successful accept ends the failure episode.
+class AcceptBackoff {
+  public:
+    using Clock = std::chrono::steady_clock;
+
+    [[nodiscard]] bool OnError(int code, std::string_view message);
+    void OnAccepted() noexcept { until_ = Clock::time_point::min(); }
+    [[nodiscard]] Clock::time_point until() const noexcept { return until_; }
+
+  private:
+    Clock::time_point until_ = Clock::time_point::min();
+};
 
 }  // namespace server_detail
 }  // namespace chunkdb

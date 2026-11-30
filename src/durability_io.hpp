@@ -1,31 +1,84 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
 namespace chunkdb {
+
+[[nodiscard]] std::system_error BuildErrnoError(
+    std::string_view action, const std::filesystem::path& path, int error);
+#ifdef _WIN32
+[[nodiscard]] std::system_error BuildWin32Error(
+    std::string_view action, const std::filesystem::path& path, unsigned long error);
+#endif
 
 // A file or directory sync (fsync, fdatasync, F_FULLFSYNC, FlushFileBuffers)
 // that failed. The kernel may already have dropped the dirty pages, so a
 // later sync of the same file can succeed without making them durable.
 class SyncFailedError : public std::system_error {
   public:
-    explicit SyncFailedError(const std::system_error& error) : std::system_error(error) {}
+    explicit SyncFailedError(const std::system_error& error, bool fenced_table = false)
+        : std::system_error(error), fenced_table_(fenced_table) {}
+    [[nodiscard]] bool fenced_table() const noexcept { return fenced_table_; }
+
+  private:
+    bool fenced_table_;
+};
+
+// Owned by one writable store (or one closed SWAP participant). Only
+// concurrent attempts on the same native object wait for the device sync.
+class DurabilitySyncState {
+  public:
+    explicit DurabilitySyncState(std::atomic<bool>& fence) : fence_(fence) {}
+
+    class Active;
+
+  private:
+    friend class ScopedDurabilitySync;
+    std::atomic<bool>& fence_;
+    std::mutex mutex_;
+    std::condition_variable completed_;
+    Active* active_ = nullptr;
+    std::size_t waiters_ = 0U;
+};
+
+// Binds path syncs to their open store. Barrier workers inherit the scope.
+class ScopedDurabilitySync {
+  public:
+    explicit ScopedDurabilitySync(DurabilitySyncState* state) noexcept;
+    ~ScopedDurabilitySync();
+    ScopedDurabilitySync(const ScopedDurabilitySync&) = delete;
+    ScopedDurabilitySync& operator=(const ScopedDurabilitySync&) = delete;
+
+    static DurabilitySyncState* Current() noexcept;
+    static void Check();
+    static void Fail() noexcept;
+
+  private:
+    DurabilitySyncState* previous_;
 };
 
 // Sync the already admitted native generation without reopening its path.
 // Labels are diagnostic and observer values, never I/O instructions.
+// Copy callers can suppress test observer notifications for staging syncs.
 #ifdef _WIN32
-void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label);
+void SyncOwnerFileHandle(void* handle, const std::filesystem::path& label, bool notify_observer = true);
 void SyncOwnerDirectoryHandle(void* handle, const std::filesystem::path& label);
 #else
-void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label);
-void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label);
+// Use fsync on POSIX filesystems where the caller also needs file metadata.
+void SyncOwnerFileDescriptor(int fd, const std::filesystem::path& label,
+    bool sync_metadata = false, bool notify_observer = true);
+void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label, bool notify_observer = true);
 #endif
 
 using AtomicFileSink = std::function<void(std::span<const std::uint8_t>)>;
@@ -63,6 +116,10 @@ std::error_code MovePathNoReplace(
 std::error_code MoveDirectoryNoReplace(
     const std::filesystem::path& from,
     const std::filesystem::path& to);
+// Detects different devices or volumes before a directory move. The move
+// can still be refused, for example at a bind mount of the same device.
+void RequireSameRenameFilesystem(
+    const std::filesystem::path& directory, const std::filesystem::path& target_parent);
 
 // Exchanges two existing directory entries in one atomic step: after a crash
 // both names hold their old entries or both hold the other's. Returns

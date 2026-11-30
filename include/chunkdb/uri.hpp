@@ -6,7 +6,7 @@
 namespace chunkdb {
 
 // chunk[s]://[user[:password]@]host[:port][/table]; the user and password
-// are percent-decoded.
+// are percent-decoded. An IPv6 URI host is bracketed and stored without brackets.
 struct ConnectionUri {
     bool secure = false;
     std::string user;

@@ -14,6 +14,8 @@
 
 namespace chunkdb {
 
+inline constexpr std::size_t kSnapshotGenerationRecordSize = 16U;
+
 // A durable writer session plus its volatile mapped bracket. Both parts
 // must match around an artifact collection to exclude writer-restart ABA.
 using SnapshotGenerationObservation = std::pair<std::uint64_t, std::uint64_t>;

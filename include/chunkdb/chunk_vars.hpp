@@ -91,7 +91,10 @@ class ChunkVars {
     // The entries in ascending key order: `for (const auto entry : vars)`.
     [[nodiscard]] Iterator begin() const noexcept { return Iterator(this, 0); }
     [[nodiscard]] Iterator end() const noexcept { return Iterator(this, offsets_.size()); }
+    // The first entry with a key at or above `key`.
+    [[nodiscard]] Iterator lower_bound(VarKey key) const noexcept { return Iterator(this, LowerBound(key)); }
     [[nodiscard]] Entry entry(std::size_t index) const;
+    [[nodiscard]] std::size_t ColumnEntryCount(std::uint32_t column_id) const noexcept;
 
     // The value at `key`; valid until this ChunkVars changes.
     [[nodiscard]] std::optional<std::span<const std::uint8_t>> Find(VarKey key) const noexcept;

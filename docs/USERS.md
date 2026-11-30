@@ -28,7 +28,7 @@ chunk-cli --uri "$CHUNKDB_URI" "ALTER USER admin PASSWORD"
 ```
 
 The CLI prompts twice and computes the password verifier locally.
-See [User statements](reference/USER_STATEMENTS.md) for creation, password files, and conditional forms.
+See [User statements](reference/users/user-statements.md) for creation, password files, and conditional forms.
 
 ## Rotate a password
 
@@ -62,18 +62,21 @@ GRANT and REVOKE wait for a running DROP TABLE or RENAME TO, so each applies bef
 MONITOR, BACKUP and REPLICATION are server rights, granted with `ON *`, for example `GRANT MONITOR ON * TO metrics`.
 They give no table rights and no user management.
 MONITOR reads server status: SHOW METRICS, SHOW STATUS, SHOW CONNECTIONS of every user, SHOW TABLE STATS and SHOW SLOTS on every table, and WATCH CATALOG.
+MONITOR also runs CHECK TABLE on every table.
 BACKUP permits BACKUP TO and BACKUP STREAM. It also permits RESTORE TABLE under a name the user has ADMIN on. A backup may hold any table, and the restored table falls under the grants that match its new name.
-REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and creates follower tables with CREATE TABLE ... WITH follower, together with the right CREATE TABLE needs.
+REPLICATION runs [APPLY](reference/feed/apply.md#apply) into every follower table and creates follower tables with CREATE TABLE ... WITH follower, together with the right CREATE TABLE needs.
+REPLICATION permits [WATCH table REPLICATION](reference/feed/watch-replication.md#watch-replication) for any table.
 
 | Statement | Required right |
 | --- | --- |
-| GET BLOCK, GET CHUNK, GET AREA, SCAN CHUNKS, AGGREGATE, DESCRIBE, WATCH | READ on the table |
+| GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, ordinary WATCH | READ on the table |
 | SHOW TABLE STATS | READ on the table, or MONITOR |
 | WATCH SLOT on a slot another user owns | READ on the table and ADMIN on all tables |
 | SET BLOCK, DELETE BLOCK, SET CHUNK | WRITE on the table |
-| ALTER TABLE, DROP TABLE, RECOVER TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT | ADMIN on the table |
+| ALTER TABLE, DROP TABLE, RECOVER TABLE, PROMOTE TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT, CREATE INDEX, DROP INDEX | ADMIN on the table |
 | CREATE TABLE | ADMIN on the name, on a matching prefix, or on all tables; WITH follower also needs REPLICATION |
 | APPLY | REPLICATION |
+| WATCH table REPLICATION | REPLICATION on `*` for the life of the watch |
 | SWAP TABLES | ADMIN on both tables |
 | ALTER TABLE ... RENAME TO | ADMIN on the table, and on the new name, a matching prefix, or all tables |
 | SHOW METRICS, SHOW STATUS | MONITOR, or ADMIN on all tables |
@@ -81,22 +84,24 @@ REPLICATION runs [APPLY](reference/FEED.md#apply) into every follower table and 
 | RELOAD TLS, ENABLE FEATURE | ADMIN on all tables |
 | FLUSH WAL | WRITE on at least one table or prefix |
 | SHOW TABLES | None; results include accessible tables only |
-| SHOW SLOTS | None; results include accessible tables only, or every table with MONITOR |
+| SHOW SLOTS | None for an unscoped listing, which includes accessible tables only. SHOW SLOTS ON needs READ on that table. MONITOR can list slots on any table. |
 | SHOW CONNECTIONS | None; results include your own connections, or every connection with MONITOR or ADMIN on all tables |
-| CANCEL, KILL CONNECTION | None for your own connections; ADMIN on all tables for every connection |
-| SHOW MIGRATIONS | None; results include records on tables with ADMIN, and GRANT and REVOKE records with MANAGES USERS; applying users show with MANAGES USERS |
-| ACK | An open slot watch |
+| CANCEL, KILL CONNECTION | None for your own connections. ADMIN on `*` can control any connection. Missing or unauthorized targets return false. |
+| SHOW MIGRATIONS | None. Every step of a returned record must be within your rights. MANAGES USERS also reveals who applied it. |
+| ACK, UNWATCH, WATCH AREA | ACK requires a slot watch, UNWATCH an open watch, and WATCH AREA an open table watch without a slot. |
 | PING | None |
 | User management, SHOW USERS, GRANT, REVOKE | MANAGES USERS |
 | BACKUP TO, BACKUP STREAM | BACKUP, or MANAGES USERS |
 | RESTORE TABLE | MANAGES USERS, ADMIN on all tables, or BACKUP and ADMIN on the new name |
 | MIGRATE | The inner statement's rights |
+| CHECK TABLE | ADMIN on the table, or MONITOR |
 
 Changing your own password is the exception to the user-management requirement.
-A table with no rights for your user appears absent with NO_TABLE.
+A table with no rights for your user appears absent with NO_TABLE in statements that require an existing table. CREATE TABLE, the destination of RENAME TO, and RESTORE TABLE check the right to use the name and can return PERMISSION_DENIED even when that name is absent.
 Missing rights otherwise produce PERMISSION_DENIED.
 Rights changes affect existing connections immediately.
-An open watch whose user loses READ on its table ends as soon as the change is applied: the server sends NO_TABLE best-effort and closes the connection.
+An ordinary table watch, including a slot watch, ends when its user loses READ on the table. The server sends NO_TABLE best-effort and closes the connection.
+A replication watch continues through changes to table READ. Losing REPLICATION on `*` ends it with a best-effort PERMISSION_DENIED and closes the connection.
 A watch of a slot its user does not own ends the same way when that user loses ADMIN on `*`.
 Pushes not yet written to the socket are dropped; a push already partly written, or a socket that cannot take more, closes the connection without the error.
 An ACK the server processes after the change is applied is refused; one processed at the same moment may still be accepted.
@@ -134,6 +139,6 @@ Failure to obtain operating-system randomness is an error.
 Passwords use exact UTF-8 bytes without normalization.
 The last user with MANAGES USERS cannot lose that permission or be dropped.
 
-`--auth none` disables user authentication and grants every connection all rights.
-Use it only for local development.
+`--auth none` disables user authentication and bypasses rights checks. User management, GRANT, REVOKE and SHOW USERS require `--auth scram` and return INVALID_ARGUMENT without a user registry.
+Use `--auth none` only for local development.
 For a forgotten password, follow [Reset a forgotten password](PASSWORD_RESET.md).

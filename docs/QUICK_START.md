@@ -97,7 +97,7 @@ Press Ctrl-C to stop it.
 
 ## If a step fails
 
-- `The container name "/chunkdb-quickstart" is already in use`: remove the old container with `docker rm -f chunkdb-quickstart` and start again; the volume is kept, so the start prints no `Generated password` line (see below).
+- `The container name "/chunkdb-quickstart" is already in use`: reuse the existing container with `docker start chunkdb-quickstart`. To recreate it on the same Docker host and keep its volume, reuse its [hostname](DOCKER.md#data-and-health).
 - `port is already allocated`: run `docker rm -f chunkdb-quickstart`, which removes the container that did not start, then publish another host port, such as `-p 127.0.0.1:4243:4242`, and use that port in `CHUNKDB_URI`.
 - No `Generated password` line: the volume keeps the users of an earlier run. Use that password or [reset it](PASSWORD_RESET.md); to start empty, run `docker rm -f chunkdb-quickstart` and `docker volume rm chunkdb-quickstart-data`, which deletes the stored data.
 - `connection refused` or `connection reset`: wait until the health command prints `healthy`.
@@ -106,5 +106,5 @@ Press Ctrl-C to stop it.
 ## Next steps
 
 Build a small world from code with the [Go](https://github.com/chunkdb/chunkdb-go/tree/main/examples/world), [Node.js](https://github.com/chunkdb/chunkdb-js/blob/main/examples/world.ts), or [chunk-cli](https://github.com/chunkdb/chunk-cli/blob/main/examples/world.sh) world example.
-Create tables at application startup with [MIGRATE](reference/MIGRATIONS.md), which skips a step it has already applied.
+Create tables at application startup with [MIGRATE](reference/migrations/migrate.md), which skips a step it has already applied.
 See also the [Blocks reference](reference/BLOCKS.md), [Change feed](CHANGE_FEED.md), and [Users and rights](USERS.md).

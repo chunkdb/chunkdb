@@ -31,6 +31,10 @@ The script uses `chunkdb:stand`, optional ccache already in that image, and
 `PARALLEL_JOBS` (default 6). Each cache admits one run at a time; explicit CTest
 arguments replace the default CI smoke selection.
 
+From the build directory, rerun every secondary index smoke group with
+`ctest -L '^smoke$' -R '^secondary_index_' --no-tests=error`. Add `--verbose`
+to see the case names and timings that the TSan shards log.
+
 Run the quick gate with `CHUNKDB_WERROR=ON`. `quick.sh` defaults it to `OFF`,
 but every `Build and Test` CI job (Linux, macOS, Windows, and both TLS jobs)
 runs the quick gate with `CHUNKDB_WERROR=ON`, so a local run without it does
@@ -128,8 +132,12 @@ not an aggregate deadline for a complete reply or DNS/connect.
 
 Build both benchmarks with the reporting changes before comparing them. The
 tool records each binary's build-stamped source commit, clean/modified state,
-Release/Debug configuration and benchmark-source fingerprint. The JSON includes
-raw samples, exact commands and binary hashes; save it with the Markdown.
+Release/Debug configuration, benchmark-source fingerprint, chunk lock mode,
+compiled-in failpoint status and commit-time mode. Ordinary comparisons require
+matching geometry, build type, chunk lock mode, failpoint settings and commit-time
+mode. Noise controls require complete raw samples with the same current build
+metadata. The JSON includes raw samples, exact commands and binary hashes.
+Save it with the Markdown.
 Each benchmark process's stdout, stderr, exit status and UTC start/end are
 saved before parsing, in `FILE.runs/` next to `--json FILE` (otherwise in a new
 directory under the temporary directory, printed at start).
@@ -179,11 +187,11 @@ The variant is for benchmark comparisons on fresh data only: its commit times ar
 cmake -S . -B build-constant-time -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BENCH_CONSTANT_COMMIT_TIME=ON
 cmake --build build-constant-time --target chunkdb_server_bench
 build/chunkdb_budget_compare build-constant-time build \
-  --window-id WINDOW --noise-reference noise.json \
-  --markdown commit-time.md --json commit-time.json
+  --commit-time-experiment --window-id WINDOW --noise-reference build/noise.json \
+  --markdown build/commit-time.md --json build/commit-time.json
 ```
 
-The constant build is the before side, so the reported change is the cost of commit-time bookkeeping.
+The experiment requires the constant build on the before side and the wall-clock build on the after side. Build both from the same clean source commit and keep measurement output in the build directory. Both binaries must report the same benchmark source fingerprint and other build settings. If either side uses WATCH, use `--watch-both` so both sides run the same workload.
 
 ### Feed subscribers
 
@@ -248,7 +256,7 @@ The script builds `build/fuzz` and runs each target for the given seconds.
 It starts from seeds written by `chunkdb_fuzz_seeds` with the production serializers, the corpus kept in `build/fuzz/fuzz/corpus`, and `fuzz/regression`.
 Metadata harnesses test both the raw input and a copy with its outer CRC repaired.
 Storage harnesses also repair WAL header and frame checksums or the image directory checksum.
-The request harness runs the server's own `ReadParameterFrames`.
+The request harness feeds fragments to the same `PendingLineBuffer` and `ParameterFrameDecoder` that the server uses.
 
 CI runs every target for 30 seconds on each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
 A failing run uploads the crash inputs as an artifact.
@@ -269,9 +277,21 @@ build/chunkdb_docs_check walkthrough --server build/chunkdb_server --cli /path/t
 build/chunkdb_docs_check links
 ```
 
+Put feature details in the relevant topic under `docs/protocol/`, `docs/storage-format/`,
+`docs/durability/`, `docs/compatibility/`, `docs/cql/`, or the statement family under
+`docs/reference/`. Give a new subject its own page and link it from the nearest related
+topic. Keep index entries for topic navigation in their existing order. Link directly to
+the topic in new references and preserve the named anchors on the indexes for old links.
+
+Keep shared registries to one entry per line. Insert HELLO capability names, error codes
+and connection-closing reasons in alphabetical order. Insert format numbers in numeric
+order. Put feature-specific explanations and errors on the feature's topic page. Keep
+fields whose order describes the wire or disk layout in format order.
+
 Mark CLI shell input with `cql docs-check`, followed immediately by an `output` fence.
 The checker runs each page against a fresh authenticated data directory.
-Examples on the same page share its tables and named shell connections.
+Examples on the same page share its tables and named shell connections. Keep examples
+that depend on each other's setup on one page.
 Use `session=first` and `session=second` on input fences for two-connection scenarios.
 
 ~~~markdown
@@ -289,6 +309,7 @@ A checked watch must be followed by one checked SET BLOCK, which provides its co
 Use `sh docs-check-replay` when a slot already retains one change; the checker consumes it and stops the watcher.
 The walkthrough check then reuses one server for Quick start, README, blocks, migrations, and feed examples.
 Shell examples receive CHUNKDB_URI, CHUNKDB_PASSWORD, and a writable EXAMPLE_DIR.
+EXAMPLE_SERVER is the path to the built server used for the checks.
 The checker strips shell prompts while retaining all reply and error text.
 
 Only named volatile fields are normalized: generated passwords, server versions, epochs, and event or migration timestamps.

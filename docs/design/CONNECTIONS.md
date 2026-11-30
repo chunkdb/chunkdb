@@ -14,13 +14,11 @@ The heap holds only the earliest deadline for each connection, and the portable 
 A connection waiting for nothing on its socket (queued for a worker, waiting for credit, or holding a delayed login reply) leaves the poller until its interest returns.
 The socket is removed from the readiness poller before a handoff to a worker or the feed owner.
 A statement worker receives a fully framed request and returns the resulting output continuation.
-The worker that wrote a reply waits for that connection's next request while no queued request needs a worker; a queued request, KILL, shutdown and the idle deadline return or close the connection, and incomplete input returns it to the I/O owner.
-On a plain POSIX socket that wait starts with one blocking receive bounded by 2 ms, the single system call per request that main's worker makes; the socket stays blocking with 2 ms receive and send timeouts, set once, while the worker keeps the connection, and is nonblocking again before the I/O owner gets it back.
-No wake reaches that receive: when every worker waits on a quiet connection, a queued request waits at most 2 ms plus the kernel's timer rounding, or for the one statement such a worker has just received, and KILL and shutdown take effect within the same bound; on main a connection without a worker waits without bound.
-After the bound the worker waits on its poller, which a yield, KILL or shutdown wakes at once, so a client pausing longer than 2 ms between requests costs one timed-out receive and a poller wait.
-A send from a worker that keeps the connection blocks for at most 2 ms, and an unfinished reply continues on the I/O owner.
-TLS connections and Windows wait only on the poller: OpenSSL keeps record state across reads that a timed-out blocking read would have to resume, and a Windows socket is indeterminate after a receive times out.
 Buffered complete requests retain their worker while bounded input and output credit remains available.
+After a reply, a plain POSIX worker may make one blocking receive with a 2 ms socket timeout while no queued request needs it. It keeps the socket in that mode only while it owns the connection. KILL, shutdown and queued work published after the receive starts can take effect when it returns, subject to kernel timer rounding or the one statement just received.
+On an empty receive, or when more bytes or credit are needed, the worker returns the socket to `IdleIo` in nonblocking mode. TLS and Windows hand off without the blocking receive. On the first service of a quiet worker handoff whose idle deadline is already due, `IdleIo` probes for input before closing. After registration it uses the readiness reported by the poll, so a timer-only wake closes an idle connection even if bytes arrive before deadline service.
+Worker sends are nonblocking, including on POSIX sockets kept for a brief receive. An unfinished ordinary reply continues on `IdleIo` with its cursor, output credit and progress deadline.
+For [gathered point replies](REQUEST_IO.md#reply-gathering), `IdleIo` can temporarily write an earlier output prefix while the worker admits or runs a statement. The worker keeps session ownership and does no socket I/O during the loan. The prefix lock serializes write attempts, transport failure, and permission to start the successor. The worker acquires that lock with the connection record unlocked. Reclamation names the specific registration and can wait for the I/O owner to remove it before the worker can use or close the socket. A decision-entered reply drains before another request starts.
 Ownership transfers publish state before waking the receiving owner.
 Returned credit wakes the I/O owner only after a refused reservation.
 A worker wakes the I/O owner after taking a queued request only when a dispatch was refused for queue space since the previous one.
@@ -46,7 +44,7 @@ The wait suspends the request's frame deadline, which restarts when its credit i
 Removing a cancelled or closed waiter immediately pumps its successor even when the removed waiter held no credit.
 Reserving a complete request prevents multiple incomplete bodies from exhausting all credit while each waits for another frame.
 Credits remain charged while a worker owns the parameters and are released once on completion, refusal or final close.
-A worker waiting for its connection's next request keeps that connection's data line credit and ordinary 65536-byte reply reservation, and returns both when it hands the connection back with no reply or line in progress.
+A worker keeps the connection's data line credit and ordinary 65536-byte reply reservation for buffered requests or the brief receive. It returns both when it hands the connection back with no reply or line in progress.
 Request-line buffers obey their negotiated line bound and a separate aggregate byte bound; reserved control capacity remains available while data framing is paused.
 Unclassified request lines use reserved line credit, so data-only credit cannot prevent receiving a new HELLO or control line.
 Lines read before login use a separate 16777216-byte line reserve, so unfinished logins cannot take the line credit of logged-in connections.
@@ -84,6 +82,7 @@ Cancelling one request never carries over to the next request on that connection
 `--statement-timeout-ms` defaults to zero, which disables the timeout.
 HELLO `statement_timeout_ms` overrides the default, including explicit zero.
 Its checked monotonic interval starts when a complete request is admitted and includes queue wait.
+An unprocessed statement deadline stays in the I/O poll timeout calculation even if it expires after the cancellation scan.
 Handshake, partial-input and output deadlines remain independent transport deadlines.
 Large replies validate their total bound before their first byte and encode bounded continuations after releasing storage locks.
 A reply continuation owns immutable chunk state, schema and projection until its final byte; no borrowed mutable storage spans survive lock release.
@@ -92,11 +91,11 @@ A lost connection after a commit can still leave the outcome unknown to its clie
 
 ## Clock reads
 
-A monotonic clock read can cost more than a microsecond where the kernel has no fast clock source, so the steady-state request path takes no more of them than main's worker.
+A monotonic clock read can cost more than a microsecond where the kernel has no fast clock source. These counts apply to the retained-worker path on plain POSIX, with a complete request arriving within the bounded receive.
 The read that buffers a request's first bytes takes one, and the Parse that follows it starts the line and frame deadlines and the statement admission time from it, since parsing does not wait.
-The worker takes one more after execution; it starts the output deadline, checks a held-back time and, when the first send finishes the reply, starts the idle deadline, which can therefore begin up to that send's 2 ms bound early.
-The bounded receive uses the same reading and needs twice the 2 ms bound left before the idle deadline, because that send waits at most 2 ms.
-Only a held-back reply, an unfinished reply's progress deadline and the I/O owner's tracking of a statement deadline add reads.
+The worker takes one more after execution. It starts the output deadline and, when the first nonblocking send finishes the reply, starts the idle deadline from that same reading.
+The bounded receive uses that reading and leaves room for twice its configured 2 ms interval before the idle deadline, including kernel timer rounding.
+Checking an in-flight frame on read readiness, a held-back reply, an unfinished reply's progress deadline, and the I/O owner's tracking of a statement deadline can add reads.
 For a request on a kept plain connection that arrives whole within the bounded receive, the transport reads the clock this often; execution adds the same two reads (start time and reply metrics) on both, and a configured slow-statement log one more.
 
 | Request | main | before (2f010ef3) | now |
@@ -107,7 +106,7 @@ For a request on a kept plain connection that arrives whole within the bounded r
 
 Main reads once when the line's first bytes arrive, once per frame header, body and terminator, once for the write deadline and once before its first send.
 Before, the worker read once for the first bytes, once when the line ended, once when frames ended, once for the output deadline, once when the reply finished and once before the bounded receive.
-A request that arrives in several reads, waits on the poller or uses TLS reads the clock at each wait as before.
+Requests on the shared I/O owner use its normal readiness and deadline bookkeeping. See [request I/O costs](REQUEST_IO.md#costs).
 
 ## Session controls
 
@@ -146,8 +145,8 @@ Backup, restore, migrations, verification and offline password reset use that sa
 Deterministic ownership hooks cover worker release, cancellation/decision arbitration, output authorization and descriptor teardown.
 Regression tests prove both sides of every cancellation boundary and reopen durable state after failure.
 Raw and TLS tests fill statement workers while new HELLO and control requests complete, exercise partial records and pipelined parameters, and close idle transactions on shutdown.
-Waiting-worker tests cover a queued request taking the worker, KILL, shutdown, the idle deadline, partial input and statement timeouts.
-Receive tests hold the worker just before its bounded receive while a request is queued, the connection is killed or the server stops, and check the socket mode and timeouts a connection carries while kept and after it is handed back.
+Idle handoff tests cover a queued request, cancellation, KILL, shutdown, an already-due idle deadline with readable input, partial lines and returned credit. Buffered statement tests cover timeouts before publication.
+Plain POSIX tests hold the worker just before its bounded receive while a request is queued, the connection is killed or the server stops. They also check socket mode and timeouts before and after handoff. Plain and TLS tests send a framed request byte by byte and limit each reply write to one byte. Handoff tests withhold readiness after a real reply byte and check that a second connection can get its reply before the slow connection's output deadline. The bounded TLS BIO test exercises record backpressure and retry state.
 Large-reply tests check exact framing, bounded encoded buffers, limit refusal before output and progress deadlines.
 Paused output races concurrent writes and ALTER to prove a fixed reply snapshot and bound.
 KILL and shutdown tests cover idle transactions and each COMMIT decision phase, verifying history and slot release without undoing a committed decision.

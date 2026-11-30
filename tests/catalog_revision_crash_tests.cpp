@@ -2,12 +2,16 @@
 // start after a crash between the statement's mark and its revision takes a
 // new revision, so a consumer at the old one rebuilds; a start after the
 // revision was recorded keeps it, and a consumer there continues.
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -16,8 +20,9 @@
 #include "migrations_test_utils.hpp"
 #include "../src/catalog_feed.hpp"
 #include "../src/catalog_revision.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/chunk_store_internal.hpp"
-#include "../src/slot_watch.hpp"
+#include "../src/feed_slot_records.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/verify.hpp"
 
@@ -123,6 +128,56 @@ void CrashAfterAuthModeChange(const std::string& executable) {
     assert(whole && whole->bytes->find("$7\r\ncrash_t\r\n") != std::string::npos);
 }
 
+void GrantRecoveryInvalidatesDropRevision() {
+    test::ScopedTempDir dir("chunkdb-catalog-grant-recovery");
+#ifdef _WIN32
+    const auto catalog_path = dir.path();
+#else
+    const auto data = dir.path() / "data";
+    const auto catalog_path = dir.path() / "alias";
+    std::filesystem::create_directory(data);
+    std::filesystem::create_directory_symlink(data.filename(), catalog_path);
+#endif
+    // The catalog resolves the alias before passing the path to the observer.
+    const auto root = std::filesystem::canonical(catalog_path);
+    const auto original = root / "tables" / "doomed";
+    {
+        Engine seed(root, true);
+        Reply(seed.Run("CREATE TABLE doomed (n u8) CHUNK 4 x 4"), "+OK\r\n");
+        seed.users->Grant("admin", "doomed", Right::kWrite);
+    }
+    std::string position;
+    {
+        // Authentication is disabled, so the startup digest covers no users.
+        // With no active watch, the failed DROP can leave a settled revision
+        // on disk even though the table is fenced and the journal is pending.
+        Engine e(catalog_path);
+        {
+            struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset_observer;
+            SetDirectorySyncObserverForTests([&](const auto& path) {
+                if (path == original.parent_path() && !std::filesystem::exists(original))
+                    throw std::runtime_error("injected DROP interruption before syncing .chunkdb.dropped");
+            });
+            Error(e.Run("DROP TABLE doomed"), "INTERNAL");
+        }
+        assert(!e.catalog->Find("doomed") && e.catalog->Fence("doomed"));
+        const auto revision = *ReadCatalogRevision(root);
+        assert(!revision.in_progress);
+        position = StoreIdHex(revision.epoch) + " " + std::to_string(revision.revision);
+    }
+    const auto journal = ReadMigrationJournal(root);
+    assert(journal && journal->catalog_operation && journal->directory_action == MigrationDirectoryAction::kDrop);
+    // Restore the source directory to model a restart that did not retain the move.
+    std::filesystem::rename(root / ".chunkdb.dropped" / journal->operation_name, original);
+    Engine reopened(root);
+    assert(reopened.catalog->Find("doomed") && !ReadMigrationJournal(root));
+    assert(reopened.Run("WATCH CATALOG AFTER " + position).starts_with("%2\r\n"));
+    const auto first = reopened.session.catalog_watch->Next();
+    assert(first && first->bytes->find("$6\r\nresync\r\n") != std::string::npos);
+    const auto whole = reopened.session.catalog_watch->Next();
+    assert(whole && whole->bytes->find("$6\r\ndoomed\r\n") != std::string::npos);
+}
+
 // chunkdb_verify reads the record, and reports a damaged one as a warning: the
 // next writer start replaces it.
 void VerifyRecord() {
@@ -152,32 +207,47 @@ void VerifyRecord() {
     assert(ReadCatalogRevision(dir.path()).has_value());
 }
 
-// Only an attach that records a slot's owner changes the catalog: it takes one
-// revision, and an attach that records nothing leaves the clock alone.
+// A first authenticated attach takes one catalog revision to record the owner.
+// A later attach to another partition of the same slot leaves the clock alone.
 void SlotOwnerRevision() {
     test::ScopedTempDir dir("chunkdb-catalog-slot-owner");
     {
         // Without users a slot records no owner.
         Engine open(dir.path(), false);
         Reply(open.Run("CREATE TABLE realm (n u8) CHUNK 4 x 4"), "+OK\r\n");
-        Reply(open.Run("CREATE SLOT 'a' ON realm"), "+OK\r\n");
+        Reply(open.Run("CREATE SLOT 'a' ON realm PARTITIONS 2"), "+OK\r\n");
         Reply(open.Run("CREATE SLOT 'b' ON realm"), "+OK\r\n");
     }
     Engine e(dir.path(), true);
-    e.users->Create("reader", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
-    e.users->Grant("reader", "realm", Right::kRead);
-    const auto revision = [&] { return ReadCatalogRevision(dir.path())->revision; };
+    const auto verifier = scram::FormatVerifier(scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations));
+    Reply(e.Run("CREATE USER reader VERIFIER '" + verifier + "'"), "+OK\r\n");
+    Reply(e.Run("GRANT READ ON realm TO reader"), "+OK\r\n");
+    // The setup statements have recorded the authenticated catalog before measuring WATCH.
+    const auto revision = [&] {
+        const auto record = ReadCatalogRevision(dir.path()).value();
+        assert(!record.in_progress);
+        return record.revision;
+    };
+    const auto epoch = e.catalog->Require("realm")->store_id();
+    const auto slots_path = dir.path() / "tables" / "realm";
+    const auto owner = [&](std::string_view name) {
+        const auto records = ReadFeedSlotRecords(slots_path, epoch).value();
+        const auto slot = std::find_if(records.slots.begin(), records.slots.end(),
+            [&](const auto& entry) { return entry.name == name; });
+        assert(slot != records.slots.end());
+        return slot->owner;
+    };
     const auto before = revision();
-    // ADMIN on * records nobody.
+    assert(!owner("a") && !owner("b"));
+    // ADMIN on * also binds an ownerless slot on first attach.
     assert(e.Run("WATCH realm SLOT 'b'").rfind("%2\r\n", 0) == 0);
-    assert(revision() == before);
-    SessionState reader;
-    assert(test::LoginOnEngine(*e.engine, reader, "reader", "pw").rfind("%", 0) == 0);
-    assert(e.engine->Execute(reader, "WATCH realm SLOT 'a'\r\n").rfind("%2\r\n", 0) == 0);
-    assert(reader.slot_watch && reader.slot_watch->owner() == "reader");
-    // Starting with users after a start without them also moved the revision on.
-    assert(revision() > before);
-    assert(!ReadCatalogRevision(dir.path())->in_progress);
+    assert(e.session.slot_watch && owner("b") == "admin" && revision() == before + 1U);
+    for (const auto partition : {0U, 1U}) {
+        SessionState reader;
+        assert(test::LoginOnEngine(*e.engine, reader, "reader", "pw").rfind("%", 0) == 0);
+        assert(e.engine->Execute(reader, "WATCH realm SLOT 'a' PARTITION " + std::to_string(partition)).rfind("%2\r\n", 0) == 0);
+        assert(reader.slot_watch && owner("a") == "reader" && revision() == before + 2U);
+    }
 }
 
 // Users change at a start without a statement: a server started with users
@@ -229,5 +299,6 @@ int main(int argc, char** argv) {
     VerifyRecord();
     SlotOwnerRevision();
     UsersAcrossStarts();
+    GrantRecoveryInvalidatesDropRevision();
     std::cout << "catalog revision crash cases: " << std::size(kPoints) << '\n';
 }

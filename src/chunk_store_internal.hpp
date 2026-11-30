@@ -8,6 +8,7 @@
 #include <functional>
 #include <istream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -44,6 +45,8 @@ struct ChunkIndexRecord;
 void ValidateRollbackWalBoundary(const std::filesystem::path& data_dir, const Geometry& geometry,
     const StoreId& table_id, FeatureFlags features, const ChunkCoord& coord, std::uint64_t boundary,
     const ChunkIndexRecord* retained = nullptr);
+void ValidateRollbackArchiveAliases(const std::filesystem::path& data_dir, const Geometry& geometry,
+    const std::map<ChunkCoord, std::uint64_t>& cuts);
 
 struct StartupRecoveryScan {
     std::uint64_t wal_files = 0;
@@ -57,7 +60,7 @@ struct StartupRecoveryScan {
 
 inline constexpr std::size_t kWalMagicSize = 8;
 
-// Chunk image (docs/STORAGE_FORMAT.md Section 3): a fixed header, a directory
+// Chunk image (docs/storage-format/checkpoint-images.md): a fixed header, a directory
 // of sections, a header CRC over both, then the section bodies.
 inline constexpr std::size_t kImageMagicSize = 8;
 inline constexpr std::uint8_t kImageMagic[kImageMagicSize] = {'C', 'H', 'K', 'I', 'M', 'A', 'G', 'E'};
@@ -80,12 +83,13 @@ inline constexpr std::uint16_t kImageSectionVars = 3U;
 inline constexpr std::uint16_t kImageSectionSchema = 4U;
 inline constexpr std::uint16_t kImageSectionChunkColumns = 5U;
 inline constexpr std::uint16_t kImageSectionFlagZrle = 1U;
-// WAL (docs/STORAGE_FORMAT.md Section 4): a checksummed file header, then an
+// WAL (docs/storage-format/delta-logs.md): a checksummed file header, then an
 // append-only sequence of frames, one per mutation.
 inline constexpr std::uint8_t kWalMagic[kWalMagicSize] = {'C', 'H', 'K', 'W', 'A', 'L', 'O', 'G'};
 inline constexpr std::uint16_t kWalFormatVersion = 2;
-// magic, version u16, reserved u16, three u32 feature sets, store id,
-// chunk_x, chunk_y, header CRC.
+// The 2D header has magic, version u16, reserved u16, dimensions and three
+// reserved bytes, three u32 feature sets, store id, x and y, then its CRC.
+// A 3D header adds z before the CRC. Use ChunkWalHeaderBytes for either size.
 inline constexpr std::size_t kWalHeaderSize = 64U;
 inline constexpr std::uint64_t kMaxChunkImageFileBytes = 256ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint64_t kMaxChunkImageRawBytes = 256ULL * 1024ULL * 1024ULL;
@@ -127,6 +131,7 @@ inline constexpr std::uint16_t kWalTlvGroup = 4U;
 // then the payload; at most one per frame and one frame per commit, and only
 // in tables with the `messages` feature.
 inline constexpr std::uint16_t kWalTlvMessage = 5U;
+inline constexpr std::uint16_t kWalTlvWriteTag = 6U;
 inline constexpr std::uint64_t kWriterHeartbeatIntervalMs = 250;
 inline constexpr std::uint64_t kWriterStaleThresholdMs = 5000;
 inline constexpr std::uint64_t kAtomicTmpCurrentPidCleanupMinAgeMs = 500;
@@ -171,7 +176,7 @@ void MaskUnusedPayloadBits(const Geometry& geometry, std::vector<std::uint8_t>* 
 [[nodiscard]] bool BlockPresent(std::span<const std::uint8_t> presence_bitmap, std::size_t block_index);
 void SetBlockPresent(std::vector<std::uint8_t>* presence_bitmap, std::size_t block_index, bool present);
 [[nodiscard]] bool ChunkPresent(const std::vector<std::uint8_t>& presence_bitmap) noexcept;
-[[nodiscard]] std::size_t PresentBlockCount(const std::vector<std::uint8_t>& presence_bitmap) noexcept;
+[[nodiscard]] std::size_t PresentBlockCount(std::span<const std::uint8_t> presence_bitmap) noexcept;
 [[nodiscard]] bool ChunkPopulated(const Geometry& geometry, const std::vector<std::uint8_t>& presence_bitmap,
     const ChunkColumnState* chunk_columns) noexcept;
 // Same test over borrowed bytes, such as a retained transaction state view.
@@ -232,11 +237,16 @@ struct VersionClockWaitTestHook {
 // Crash failpoints and crash test children end through it while other
 // threads still run.
 [[noreturn]] void ExitAbruptly(int code) noexcept;
-[[nodiscard]] bool TryParseInt64(const std::string& text, std::int64_t* out);
-[[nodiscard]] bool TryParseUint64(const std::string& text, std::uint64_t* out);
+inline void CrashAtFailpoint(const char* key) noexcept {
+    if (kFailpointsCompiled && key != nullptr && ConsumeFailpointEnv(key)) ExitAbruptly(86);
+}
 [[nodiscard]] bool IsProcessAlive(std::int64_t pid);
 
-[[nodiscard]] std::vector<std::uint8_t> LoadFile(const std::filesystem::path& path);
+[[nodiscard]] std::vector<std::uint8_t> LoadFile(
+    const std::filesystem::path& path, std::uint64_t limit = std::numeric_limits<std::uint64_t>::max());
+inline constexpr std::size_t kVersionClockRecordSize = 16U;
+inline constexpr std::size_t kInitializedMarkerRecordSize = 16U;
+inline constexpr std::size_t kRollbackIntentRecordSize = 16U;
 // `chunkdb.version`: magic "CKVR", little-endian u64 exclusive ceiling,
 // then CRC32 over the preceding 12 bytes (16 bytes total).
 [[nodiscard]] std::vector<std::uint8_t> SerializeVersionClockRecord(
@@ -255,6 +265,12 @@ enum class ConditionalIntentState {
     kRollback,
     kCommitted,
 };
+struct ConditionalIntentRecord {
+    ConditionalIntentState state = ConditionalIntentState::kRollback;
+    std::uint64_t wal_boundary = 0U;
+};
+[[nodiscard]] std::vector<std::uint8_t> ReadConditionalIntentBytes(const std::filesystem::path& path);
+[[nodiscard]] ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path);
 [[nodiscard]] bool TryParseConditionalIntent(
     const std::vector<std::uint8_t>& bytes,
     ConditionalIntentState* out_state,
@@ -281,12 +297,10 @@ inline constexpr std::string_view kConditionalIntentDirName = ".chunkdb.intents"
 inline constexpr std::string_view kProcessLockDirName = ".chunkdb.lock";
 [[nodiscard]] std::filesystem::path ConditionalIntentDirectory(
     const std::filesystem::path& data_dir);
-[[nodiscard]] std::filesystem::path ConditionalIntentPathForWal(
+[[nodiscard]] std::filesystem::path ConditionalIntentPath(
     const std::filesystem::path& data_dir,
-    const std::filesystem::path& wal_path);
-[[nodiscard]] std::filesystem::path WalPathForConditionalIntent(
-    const std::filesystem::path& data_dir,
-    const std::filesystem::path& intent_path);
+    const Geometry& geometry,
+    const ChunkCoord& coord);
 
 // Serializes a chunk image. With zrle compression each section is stored
 // compressed; the section CRCs cover the raw bytes either way. Non-empty
@@ -346,6 +360,25 @@ bool ApplyRetainedEmptyBase(const Geometry& geometry, const ChunkIndexRecord& bo
     const FeatureFlags& store_features);
 // Validates the measured file and complete directory from the same open file
 // before allocating any section body.
+// Value lookups reserve their working state at admission and use this scope
+// for transient storage buffers whose size is known only after reading a
+// header. Ordinary reads have no active capture.
+class ScopedChunkReadCapture {
+  public:
+    explicit ScopedChunkReadCapture(const std::function<void(std::size_t)>* reserve) noexcept
+        : previous_(current_) { current_ = reserve; }
+    ~ScopedChunkReadCapture() { current_ = previous_; }
+    ScopedChunkReadCapture(const ScopedChunkReadCapture&) = delete;
+    ScopedChunkReadCapture& operator=(const ScopedChunkReadCapture&) = delete;
+    static void Grow(std::size_t bytes) {
+        if (current_ != nullptr) (*current_)(bytes);
+    }
+    [[nodiscard]] static bool Active() noexcept { return current_ != nullptr; }
+  private:
+    inline static thread_local const std::function<void(std::size_t)>* current_ = nullptr;
+    const std::function<void(std::size_t)>* previous_;
+};
+
 [[nodiscard]] std::vector<std::uint8_t> LoadChunkImageFile(
     const std::filesystem::path& path, const Geometry& geometry, ChunkCoord coord,
     const StoreId& store_id, FeatureFlags store_features);
@@ -363,13 +396,18 @@ bool ApplyRetainedEmptyBase(const Geometry& geometry, const ChunkIndexRecord& bo
     std::size_t block_index,
     std::vector<std::uint8_t>* scratch = nullptr);
 
+// Like DecodeBlockColumns, but decode the specified columns and leave NULL
+// in all other schema slots.
+[[nodiscard]] std::vector<ColumnValue> DecodeBlockSlots(const ChunkLayout& layout, std::span<const std::uint8_t> payload,
+    const ChunkVars& vars, std::size_t block_index, std::span<const std::size_t> slots);
+
 // Read-only stores cannot persist the deterministic clock and use an opaque
 // process-local random token instead. Read-write stores use NextChunkVersion.
 [[nodiscard]] std::uint64_t NewChunkVersionToken();
 
 // The absolute coordinate of block `local` of chunk `chunk` on one axis of
 // `width` blocks, or std::nullopt when it lies outside int64; it is then
-// told as the pair [chunk, local] (docs/PROTOCOL.md).
+// told as the pair [chunk, local] (docs/protocol/watch-and-durable-slots.md).
 [[nodiscard]] inline std::optional<std::int64_t> BlockCoordinate(std::int64_t chunk, std::uint32_t width, std::size_t local) {
     const auto factor = static_cast<std::uint64_t>(width);
     const auto offset = static_cast<std::uint64_t>(local);

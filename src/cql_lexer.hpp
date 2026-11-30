@@ -11,6 +11,23 @@
 // expression parser (expr.cpp).
 namespace chunkdb::cql::lexer {
 
+[[nodiscard]] inline constexpr bool IsHorizontalSpace(char c) noexcept {
+    return c == ' ' || c == '\t';
+}
+
+// A cheap word split for request dispatch and labels. CR/LF ends the line.
+// The CQL parser still validates the request.
+[[nodiscard]] inline std::string_view TakeRequestWord(std::string_view& line) noexcept {
+    std::size_t first = 0;
+    while (first < line.size() && IsHorizontalSpace(line[first])) ++first;
+    line.remove_prefix(first);
+    std::size_t end = 0;
+    while (end < line.size() && !IsHorizontalSpace(line[end]) && line[end] != '\r' && line[end] != '\n') ++end;
+    const auto word = line.substr(0, end);
+    line.remove_prefix(end);
+    return word;
+}
+
 enum class TokenKind {
     kWord,
     kInteger,

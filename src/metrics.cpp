@@ -330,8 +330,8 @@ std::string MetricsRegistry::RenderPrometheus(
         "Accepted client connections waiting for a worker.",
         pending_connections_.load(std::memory_order_relaxed));
 
-    out += "# HELP chunkdb_connections_rejected_total Connections rejected because the "
-           "pending queue was full.\n";
+    out += "# HELP chunkdb_connections_rejected_total Connections rejected for an invalid "
+           "PROXY header or exceeding the per-address handshake limit.\n";
     out += "# TYPE chunkdb_connections_rejected_total counter\n";
     AppendCounter(
         &out, "chunkdb_connections_rejected_total", "",
@@ -381,7 +381,7 @@ std::string MetricsRegistry::RenderPrometheus(
         {"chunkdb_checkpoints_total", "counter", "Chunk checkpoints written.",
          &StoreRuntimeStats::checkpoints},
         {"chunkdb_background_checkpoints_total", "counter",
-         "Checkpoints completed by the background maintenance thread.",
+         "Checkpoints completed by background maintenance.",
          &StoreRuntimeStats::background_checkpoints},
         {"chunkdb_background_checkpoint_failures_total", "counter",
          "Background checkpoint attempts that failed.",
@@ -424,6 +424,34 @@ std::string MetricsRegistry::RenderPrometheus(
         out += "\n";
         for (std::size_t i = 0; i < tables.size(); ++i) {
             AppendCounter(&out, family.name, table_labels[i], tables[i].stats.*family.value);
+        }
+    }
+
+    const struct TableGauge {
+        const char* name;
+        const char* help;
+        std::optional<std::uint64_t> TableRuntimeStats::*value;
+    } table_gauges[] = {
+        {"chunkdb_table_present_blocks", "Present block positions.", &TableRuntimeStats::present_blocks},
+        {"chunkdb_table_image_bytes", "Bytes of live chunk images.", &TableRuntimeStats::image_bytes},
+        {"chunkdb_table_wal_bytes", "Bytes of live chunk WAL files.", &TableRuntimeStats::wal_bytes},
+        {"chunkdb_table_archive_bytes", "Bytes under the local feed archive directory.", &TableRuntimeStats::archive_bytes},
+        {"chunkdb_table_index_bytes", "Bytes of coordinate and secondary index files.", &TableRuntimeStats::index_bytes},
+        {"chunkdb_table_wal_archive_bytes", "Bytes of locally visible continuous archive WAL segments.", &TableRuntimeStats::wal_archive_bytes},
+        {"chunkdb_table_cache_bytes", "Estimated charged bytes of cached chunks.", &TableRuntimeStats::cache_bytes},
+        {"chunkdb_table_feed_bytes", "Bytes buffered by the live change feed.", &TableRuntimeStats::feed_bytes},
+        {"chunkdb_table_open_transactions", "Open transaction snapshots of the table.", &TableRuntimeStats::open_transactions},
+    };
+    for (const auto& gauge : table_gauges) {
+        out += "# HELP ";
+        out += gauge.name;
+        out += " ";
+        out += gauge.help;
+        out += "\n# TYPE ";
+        out += gauge.name;
+        out += " gauge\n";
+        for (std::size_t i = 0; i < tables.size(); ++i) {
+            if (const auto value = tables[i].*gauge.value) AppendCounter(&out, gauge.name, table_labels[i], *value);
         }
     }
 

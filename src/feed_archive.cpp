@@ -1,8 +1,8 @@
 #include "feed_archive.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
-#include <charconv>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -12,23 +12,17 @@
 #include <system_error>
 #include <utility>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "feed_protocol.hpp"
 #include "feed_prefix.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "feature_flags.hpp"
+#include "shared_file_input.hpp"
 #include "snapshot_generation.hpp"
 #include "txn_history.hpp"
+#include "txn_intent_format.hpp"
 #include "wal_replay.hpp"
 #include "typed_chunk_form.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -36,131 +30,24 @@
 namespace chunkdb {
 namespace {
 
-// Short-lived native handles allow checkpoint to rename the same live WAL.
-// In particular, Windows requires delete sharing even for read-only opens.
-class ReadFile {
-  public:
-    explicit ReadFile(const std::filesystem::path& path) : path_(path) {
-#ifdef _WIN32
-        file_ = CreateFileW(path.c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file_ == INVALID_HANDLE_VALUE) Fail("open");
-#else
-        file_ = open(path.c_str(), O_RDONLY);
-        if (file_ < 0) Fail("open");
-#endif
+std::vector<std::uint8_t> ReadFeedBaseImage(SharedFileHandle& file, const std::filesystem::path& path,
+    const Geometry& geometry, ChunkCoord coord,
+    const StoreId& epoch, FeatureFlags features) {
+    const auto size = file.Size();
+    const auto prefix = file.ReadAt(0U, 12U);
+    if (prefix.size() != 12U || ReadLe16(prefix, 10U) > kImageMaxSections)
+        throw std::runtime_error("feed image directory is truncated or oversized");
+    const auto header_size = ChunkImageHeaderBytes(geometry.dims(), ReadLe16(prefix, 10U));
+    const auto header = file.ReadAt(0U, header_size);
+    try {
+        (void)ParseChunkImageHeader(header, size,
+            {.dims = geometry.dims(), .epoch = epoch, .coord = coord, .admitted_features = features},
+            {.max_file_bytes = kMaxChunkImageFileBytes, .max_section_stored_bytes = kMaxChunkImageFileBytes,
+                .max_section_raw_bytes = kMaxChunkImageRawBytes, .max_total_raw_bytes = kMaxChunkImageRawBytes});
+    } catch (const std::invalid_argument& error) {
+        throw std::runtime_error(error.what());
     }
-    ~ReadFile() {
-#ifdef _WIN32
-        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-#else
-        if (file_ >= 0) close(file_);
-#endif
-    }
-    ReadFile(const ReadFile&) = delete;
-    ReadFile& operator=(const ReadFile&) = delete;
-    std::uint64_t Size() const {
-#ifdef _WIN32
-        LARGE_INTEGER size;
-        if (!GetFileSizeEx(file_, &size) || size.QuadPart < 0) Fail("stat");
-        return static_cast<std::uint64_t>(size.QuadPart);
-#else
-        struct stat status {};
-        if (fstat(file_, &status) != 0 || status.st_size < 0) Fail("stat");
-        return static_cast<std::uint64_t>(status.st_size);
-#endif
-    }
-    std::vector<std::uint8_t> At(std::uint64_t offset, std::size_t count) {
-        std::vector<std::uint8_t> bytes(count);
-        std::size_t used = 0;
-        while (used < count) {
-#ifdef _WIN32
-            if (offset + used > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max())) Fail("seek");
-            LARGE_INTEGER position;
-            position.QuadPart = static_cast<LONGLONG>(offset + used);
-            if (!SetFilePointerEx(file_, position, nullptr, FILE_BEGIN)) Fail("seek");
-            DWORD read = 0;
-            const auto requested = static_cast<DWORD>(std::min<std::size_t>(count - used, MAXDWORD));
-            if (!::ReadFile(file_, bytes.data() + used, requested, &read, nullptr)) Fail("read");
-            if (read == 0U) break;
-            used += read;
-#else
-            if (offset + used > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) Fail("seek");
-            const auto read = pread(file_, bytes.data() + used, count - used, static_cast<off_t>(offset + used));
-            if (read < 0) {
-                if (errno == EINTR) continue;
-                Fail("read");
-            }
-            if (read == 0) break;
-            used += static_cast<std::size_t>(read);
-#endif
-        }
-        bytes.resize(used);
-        return bytes;
-    }
-    std::vector<std::uint8_t> Image(const Geometry& geometry, ChunkCoord coord,
-        const StoreId& epoch, FeatureFlags features) {
-        const auto size = Size();
-        const auto prefix = At(0U, 12U);
-        if (prefix.size() != 12U || ReadLe16(prefix, 10U) > kImageMaxSections)
-            throw std::runtime_error("feed image directory is truncated or oversized");
-        const auto header_size = ChunkImageHeaderBytes(geometry.dims(), ReadLe16(prefix, 10U));
-        const auto header = At(0U, header_size);
-        try {
-            (void)ParseChunkImageHeader(header, size,
-                {.dims = geometry.dims(), .epoch = epoch, .coord = coord, .admitted_features = features},
-                {.max_file_bytes = kMaxChunkImageFileBytes, .max_section_stored_bytes = kMaxChunkImageFileBytes,
-                    .max_section_raw_bytes = kMaxChunkImageRawBytes, .max_total_raw_bytes = kMaxChunkImageRawBytes});
-        } catch (const std::invalid_argument& error) {
-            throw std::runtime_error(error.what());
-        }
-        auto bytes = At(0U, static_cast<std::size_t>(size));
-        if (bytes.size() != size) throw std::runtime_error("feed image is truncated");
-        return bytes;
-    }
-  private:
-    [[noreturn]] void Fail(std::string_view operation) const {
-#ifdef _WIN32
-        const std::error_code error(static_cast<int>(GetLastError()), std::system_category());
-#else
-        const std::error_code error(errno, std::generic_category());
-#endif
-        throw std::system_error(error, "feed archive cannot " + std::string(operation) + " " + path_.string());
-    }
-    std::filesystem::path path_;
-#ifdef _WIN32
-    HANDLE file_ = INVALID_HANDLE_VALUE;
-#else
-    int file_ = -1;
-#endif
-};
-
-template <typename T>
-bool Number(std::string_view text, T* value) {
-    if (text.empty()) return false;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), *value);
-    return ec == std::errc{} && end == text.data() + text.size();
-}
-
-struct ArchiveName {
-    ChunkCoord coord;
-    std::uint64_t first = 0;
-    std::uint64_t last = 0;
-};
-
-std::optional<ArchiveName> ParseArchiveName(std::string_view name, std::uint8_t dims) {
-    if (!name.ends_with(".wal")) return std::nullopt;
-    name.remove_suffix(4U);
-    const auto dot = name.find('.');
-    if (dot == std::string_view::npos) return std::nullopt;
-    const auto dash = name.find('-', dot + 1U);
-    ArchiveName result;
-    if (dash == std::string_view::npos || !ParseChunkFileStem(name.substr(0U, dot), dims, &result.coord) ||
-        !Number(name.substr(dot + 1U, dash - dot - 1U), &result.first) ||
-        !Number(name.substr(dash + 1U), &result.last) || result.first == 0U || result.last < result.first)
-        throw std::runtime_error("invalid feed archive name " + std::string(name));
-    return result;
+    return ReadMeasuredFile(file, size, path);
 }
 
 std::optional<std::int64_t> Absolute(std::int64_t chunk, std::uint32_t width, std::size_t local) {
@@ -203,14 +90,14 @@ struct Cursor {
 bool HasOriginalBase(const std::filesystem::path& path, ChunkCoord coord, const StoreId& epoch,
                      FeatureFlags features, std::uint64_t first, std::uint8_t dims) {
     if (!std::filesystem::exists(path)) return false;
-    ReadFile file(path);
+    SharedFileHandle file(path);
     const auto fixed_size = ChunkImageFixedHeaderBytes(dims);
-    const auto fixed = file.At(0U, fixed_size);
+    const auto fixed = file.ReadAt(0U, fixed_size);
     if (fixed.size() != fixed_size || std::memcmp(fixed.data(), kImageMagic, kImageMagicSize) != 0 ||
         ReadLe16(fixed, 8U) != kImageFormatVersion || ReadLe16(fixed, 10U) > kImageMaxSections)
         throw std::runtime_error("feed archive current image header is invalid");
     const auto directory_end = fixed_size + static_cast<std::size_t>(ReadLe16(fixed, 10U)) * kImageSectionEntrySize;
-    const auto header = file.At(0U, directory_end + 4U);
+    const auto header = file.ReadAt(0U, directory_end + 4U);
     try {
         const auto checked = ParseChunkImageHeader(header, file.Size(),
             ChunkFileContext{.dims = dims, .epoch = epoch, .coord = coord, .admitted_features = features},
@@ -226,23 +113,15 @@ bool HasOriginalBase(const std::filesystem::path& path, ChunkCoord coord, const 
 
 }  // namespace
 
-std::vector<std::uint8_t> ReadFeedSnapshotFile(const std::filesystem::path& path) {
-    ReadFile file(path);
-    const auto size = file.Size();
-    if (size > std::numeric_limits<std::size_t>::max())
-        throw std::runtime_error("feed snapshot file is too large: " + path.string());
-    return file.At(0U, static_cast<std::size_t>(size));
-}
-
 std::optional<ArchiveBaseDescriptor> ReadFeedArchiveBaseDescriptor(
     const std::filesystem::path& path, const Geometry& geometry, const StoreId& epoch,
     ChunkCoord coord, std::uint64_t first) {
     try {
-        ReadFile file(path);
+        SharedFileHandle file(path);
         const auto length = ArchiveBaseDescriptorBytes(geometry.dims());
         if (file.Size() != length) throw std::runtime_error("feed archive base descriptor has wrong length");
         try {
-            auto descriptor = ParseArchiveBaseDescriptor(file.At(0U, length), geometry.dims(), epoch,
+            auto descriptor = ParseArchiveBaseDescriptor(ReadMeasuredFile(file, length, path), geometry.dims(), epoch,
                 coord, first, kMaxChunkImageFileBytes);
             (void)geometry.LayoutAt(descriptor.base_schema);
             return descriptor;
@@ -258,8 +137,8 @@ std::optional<ArchiveBaseDescriptor> ReadFeedArchiveBaseDescriptor(
 ChunkStateImage ReadPinnedFeedArchiveBase(const std::filesystem::path& path,
     const Geometry& geometry, const StoreId& epoch, ChunkCoord coord, FeatureFlags features,
     const ArchiveBaseDescriptor& descriptor) {
-    ReadFile file(path);
-    const auto bytes = file.Image(geometry, coord, epoch, features);
+    SharedFileHandle file(path);
+    const auto bytes = ReadFeedBaseImage(file, path, geometry, coord, epoch, features);
     auto image = ParseChunkImage(bytes, geometry, coord, epoch, features);
     ValidatePinnedArchiveBaseImage(descriptor,
         {.dims = geometry.dims(), .epoch = epoch, .coord = coord, .revision = image.revision,
@@ -269,6 +148,16 @@ ChunkStateImage ReadPinnedFeedArchiveBase(const std::filesystem::path& path,
 }
 
 struct FeedArchiveReader::Impl {
+    struct OpenWal {
+        std::unique_ptr<SharedFileHandle> live{};
+        SharedFileHandle* file = nullptr;
+        bool still_live = false;
+    };
+    struct CachedWal {
+        const Cursor* cursor = nullptr;
+        std::unique_ptr<SharedFileHandle> file{};
+    };
+
     std::filesystem::path root;
     Geometry geometry;
     StoreId epoch;
@@ -277,12 +166,16 @@ struct FeedArchiveReader::Impl {
     std::uint64_t through;
     std::shared_ptr<void> pin;
     std::vector<Cursor> cursors;
+    // Only immutable generations are retained, up to four per reader.
+    std::array<CachedWal, 4U> archived_wals{};
+    std::size_t next_archive_eviction = 0U;
     bool usable = true;
     bool started = false;
     bool chunk_forms = false;
     // A slot watch's filters: each change keeps only what the watch sends
     // (FilterFeedEntry, ChunkFeedEntry), and frames carry what it sends.
     std::optional<FeedSlotFilters> filter;
+    std::vector<std::uint64_t> partition_floors{};
     // A slot watch refuses a change whose frame would exceed its table
     // budget; other readers keep every change.
     std::size_t entry_budget = std::numeric_limits<std::size_t>::max();
@@ -304,33 +197,46 @@ struct FeedArchiveReader::Impl {
         if ((generation.second & 1U) != 0U) throw std::runtime_error("feed archive snapshot is being modified");
         ChunkCoordinateIndex retained_index(root, geometry, epoch, true);
 
-        std::vector<std::vector<std::uint8_t>> transactions;
         const auto intent_dir = ConditionalIntentDirectory(root);
+        std::map<ChunkCoord, std::uint64_t> rollback_cuts;
+        const auto admit_cut = [&](const ChunkCoord& coord, std::uint64_t boundary) {
+            const auto [at, inserted] = rollback_cuts.emplace(coord, boundary);
+            if (!inserted && at->second != boundary)
+                throw std::runtime_error("conflicting pending rollback boundaries for one chunk");
+        };
         if (std::filesystem::exists(intent_dir)) for (const auto& item : std::filesystem::directory_iterator(intent_dir)) {
             const auto name = item.path().filename().string();
-            if (IsTxnIntentFileName(name)) {
-                auto bytes = LoadRecoveryTxnIntent(item.path(), geometry.dims(), epoch);
+            if (IsTxnIntentArtifactName(name)) {
+                if (name.find(".tmp.") != std::string::npos) continue;
                 TxnIntent intent;
-                if (!TryParseTxnIntent(bytes, &intent, geometry.dims(), epoch)) throw std::runtime_error("malformed feed transaction intent");
-                if (intent.state == TxnIntentState::kRollback) through = std::min(through, intent.version - 1U);
-                transactions.push_back(std::move(bytes));
+                if (!IsTxnIntentFileName(name) ||
+                    !TryParseTxnIntent(LoadRecoveryTxnIntent(item.path(), geometry.dims(), epoch), &intent, geometry.dims(), epoch) ||
+                    TxnIntentPath(root, intent.version).filename() != item.path().filename())
+                    throw std::runtime_error("invalid feed transaction intent: " + item.path().string());
+                if (intent.state != TxnIntentState::kRollback) continue;
+                through = std::min(through, intent.version - 1U);
+                for (const auto& member : intent.entries) admit_cut(member.coord, member.wal_boundary);
             } else if (name.ends_with(".rollback")) {
-                ConditionalIntentState state;
-                std::uint64_t size = 0U;
-                if (!TryParseConditionalIntent(LoadFile(item.path()), &state, &size))
-                    throw std::runtime_error("feed archive contains a malformed conditional intent");
-                if (state == ConditionalIntentState::kRollback && size != 0U &&
-                    !std::filesystem::exists(WalPathForConditionalIntent(root, item.path())))
-                    throw std::runtime_error("feed archive is missing a conditional WAL");
+                ChunkCoord coord;
+                if (!ParseConditionalIntentFileName(name, geometry, &coord))
+                    throw std::runtime_error("invalid conditional intent name: " + item.path().string());
+                const auto [state, boundary] = ReadConditionalIntent(item.path());
+                if (state == ConditionalIntentState::kRollback) admit_cut(coord, boundary);
             }
         }
-        // Validate even an intent whose chunk has no WAL in the listing.
-        (void)TxnRollbackBoundaryForChunk(transactions, {}, geometry, epoch);
+        // Every committed prefix is checked before any revision can be sent,
+        // including cuts beyond the requested frontier or without a live cursor.
+        for (const auto& [coord, boundary] : rollback_cuts) {
+            const auto retained = retained_index.EmptyBoundary(coord);
+            ValidateRollbackWalBoundary(root, geometry, epoch, features, coord, boundary,
+                retained ? &*retained : nullptr);
+        }
 
+        ValidateRollbackArchiveAliases(root, geometry, rollback_cuts);
         const auto archives = root / kFeedArchiveDirName;
         if (std::filesystem::exists(archives)) for (const auto& item : std::filesystem::directory_iterator(archives)) {
             if (!item.is_regular_file()) continue;
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (!name || name->last <= from.revision || name->first > through) continue;
             Cursor cursor;
             cursor.coord = name->coord;
@@ -360,18 +266,13 @@ struct FeedArchiveReader::Impl {
                 if (!ParseChunkFileStem(std::string_view(filename).substr(0U, filename.size() - 4U), geometry.dims(), &cursor.coord)) continue;
                 cursor.path = item.path();
                 cursor.limit = std::filesystem::file_size(cursor.path);
-                auto boundary = TxnRollbackBoundaryForChunk(transactions, cursor.coord, geometry, epoch);
-                const auto intent_path = ConditionalIntentPathForWal(root, cursor.path);
-                if (std::filesystem::exists(intent_path)) {
-                    ConditionalIntentState state;
-                    std::uint64_t size = 0;
-                    if (!TryParseConditionalIntent(LoadFile(intent_path), &state, &size))
-                        throw std::runtime_error("feed archive contains a malformed conditional intent");
-                    if (state == ConditionalIntentState::kRollback) boundary = std::min(boundary.value_or(size), size);
-                }
-                if (boundary) {
-                    if (cursor.limit < *boundary) throw std::runtime_error("feed archive WAL is shorter than its intent boundary");
-                    cursor.limit = *boundary;
+                if (const auto cut = rollback_cuts.find(cursor.coord); cut != rollback_cuts.end()) {
+                    LargeChunkCoord large_coord;
+                    if (!ParseLargeChunkName(large_name, geometry.dims(), &large_coord) ||
+                        large_coord != geometry.ChunkToLarge(cursor.coord))
+                        throw std::runtime_error("feed archive rollback WAL is in the wrong directory");
+                    if (cursor.limit < cut->second) throw std::runtime_error("feed archive WAL is shorter than its intent boundary");
+                    cursor.limit = cut->second;
                 }
                 Initialize(cursor);
                 if (cursor.done || cursor.next > through) continue;
@@ -389,15 +290,6 @@ struct FeedArchiveReader::Impl {
                 }
             }
         }
-        // Missing WALs named by nonzero rollback boundaries are damage.
-        for (const auto& bytes : transactions) {
-            TxnIntent intent;
-            if (!TryParseTxnIntent(bytes, &intent, geometry.dims(), epoch)) throw std::runtime_error("malformed feed transaction intent");
-            if (intent.state != TxnIntentState::kRollback) continue;
-            for (const auto& entry : intent.entries) if (entry.wal_boundary != 0U &&
-                !std::filesystem::exists(ChunkWalPath(root, geometry, entry.coord)))
-                throw std::runtime_error("feed archive is missing a transaction WAL");
-        }
         if (ReadSnapshotGenerationForScan(generation_path, generation_required) != generation)
             throw std::runtime_error("feed archive snapshot changed while it was captured");
     }
@@ -406,7 +298,7 @@ struct FeedArchiveReader::Impl {
         const auto directory = root / kFeedArchiveDirName;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
             if (!item.is_regular_file()) continue;
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (!name || name->last <= position.revision || name->first > through) continue;
             Cursor cursor;
             cursor.coord = name->coord;
@@ -459,22 +351,22 @@ struct FeedArchiveReader::Impl {
         if (cursor.last != 0U && !cursor.movable) return cursor.path;
         const auto directory = root / kFeedArchiveDirName;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
-            const auto name = ParseArchiveName(item.path().filename().string(), geometry.dims());
+            const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
             if (name && name->coord == cursor.coord && name->first == cursor.first) return item.path();
         }
         return cursor.path;
     }
 
-    std::pair<std::filesystem::path, std::unique_ptr<ReadFile>> Open(const Cursor& cursor) const {
+    std::pair<std::filesystem::path, std::unique_ptr<SharedFileHandle>> OpenByName(const Cursor& cursor) const {
         auto path = Resolve(cursor);
-        std::unique_ptr<ReadFile> file;
-        try { file = std::make_unique<ReadFile>(path); }
+        std::unique_ptr<SharedFileHandle> file;
+        try { file = std::make_unique<SharedFileHandle>(path); }
         catch (const std::system_error& error) {
             if (error.code() != std::errc::no_such_file_or_directory || (cursor.last != 0U && !cursor.movable)) throw;
             const auto archived = Resolve(cursor);
             if (archived == path) throw;
             path = archived;
-            file = std::make_unique<ReadFile>(path);
+            file = std::make_unique<SharedFileHandle>(path);
         }
         if (cursor.movable && path == cursor.path) {
             // Opening a reused live name implies the old segment was already
@@ -485,19 +377,44 @@ struct FeedArchiveReader::Impl {
             const auto archived = Resolve(cursor);
             if (archived != path) {
                 path = archived;
-                file = std::make_unique<ReadFile>(path);
+                file = std::make_unique<SharedFileHandle>(path);
             }
         }
         return {std::move(path), std::move(file)};
     }
 
+    OpenWal Open(const Cursor& cursor) {
+        for (const auto& cached : archived_wals)
+            if (cached.cursor == &cursor) return {.file = cached.file.get()};
+        auto [path, file] = OpenByName(cursor);
+        auto* handle = file.get();
+        if (path == cursor.path && (cursor.last == 0U || cursor.movable))
+            return {.live = std::move(file), .file = handle, .still_live = true};
+
+        // The only opens during capture are of live cursors with first == 0.
+        // Immutable cursors are opened after the cursor vector is complete.
+        auto empty = std::find_if(archived_wals.begin(), archived_wals.end(),
+            [](const auto& cached) { return cached.cursor == nullptr; });
+        if (empty == archived_wals.end()) {
+            empty = archived_wals.begin() + static_cast<std::ptrdiff_t>(next_archive_eviction);
+            next_archive_eviction = (next_archive_eviction + 1U) % archived_wals.size();
+        }
+        *empty = {&cursor, std::move(file)};
+        return {.file = handle};
+    }
+
+    void ReleaseArchive(const Cursor& cursor) noexcept {
+        for (auto& cached : archived_wals)
+            if (cached.cursor == &cursor) { cached = {}; return; }
+    }
+
     void Initialize(Cursor& cursor) {
         cursor.initialized = true;
-        auto [path, file] = Open(cursor);
-        (void)path;
+        auto opened = Open(cursor);
+        auto& file = *opened.file;
         const auto header_size = ChunkWalHeaderBytes(geometry.dims());
         cursor.offset = header_size;
-        const auto header = file->At(0U, static_cast<std::size_t>(std::min<std::uint64_t>(cursor.limit, header_size)));
+        const auto header = file.ReadAt(0U, static_cast<std::size_t>(std::min<std::uint64_t>(cursor.limit, header_size)));
         if (header.size() < header_size) {
             if (cursor.completed_prefix || cursor.last != 0U) throw std::runtime_error("completed feed WAL prefix has a partial header");
             const auto expected = BuildWalHeader(cursor.coord, epoch, features, geometry.dims());
@@ -505,18 +422,21 @@ struct FeedArchiveReader::Impl {
             if (!zero && !std::equal(header.begin(), header.end(), expected.begin()))
                 throw std::runtime_error("feed archive has a damaged partial WAL header");
             cursor.done = true;
+            ReleaseArchive(cursor);
             return;
         }
         ValidateWalHeader(header, cursor.coord, epoch, features, geometry.dims());
-        Peek(cursor, *file);
+        Peek(cursor, file);
         if (!cursor.done) {
             if (cursor.first != 0U && cursor.first != cursor.next)
                 throw std::runtime_error("feed archive first revision disagrees with its name");
             cursor.first = cursor.next;
+        } else {
+            ReleaseArchive(cursor);
         }
     }
 
-    void Peek(Cursor& cursor, ReadFile& file) {
+    void Peek(Cursor& cursor, SharedFileHandle& file) {
         cursor.next = 0U;
         if (cursor.offset >= cursor.limit) {
             if (cursor.last != 0U && cursor.previous != cursor.last)
@@ -525,7 +445,7 @@ struct FeedArchiveReader::Impl {
             return;
         }
         const auto remaining = cursor.limit - cursor.offset;
-        const auto fixed = file.At(cursor.offset, static_cast<std::size_t>(std::min<std::uint64_t>(remaining, kWalFrameFixedHeaderSize)));
+        const auto fixed = file.ReadAt(cursor.offset, static_cast<std::size_t>(std::min<std::uint64_t>(remaining, kWalFrameFixedHeaderSize)));
         if (fixed.size() < kWalFrameFixedHeaderSize) {
             if (cursor.completed_prefix || cursor.last != 0U) throw std::runtime_error("completed feed WAL prefix has a partial frame header");
             cursor.done = true; return;
@@ -537,7 +457,7 @@ struct FeedArchiveReader::Impl {
             if (cursor.completed_prefix || cursor.last != 0U) throw std::runtime_error("completed feed WAL prefix ends inside a frame header");
             cursor.done = true; return;
         }
-        const auto header = file.At(cursor.offset, header_size);
+        const auto header = file.ReadAt(cursor.offset, header_size);
         if (header.size() != header_size) throw std::runtime_error("feed archive WAL shortened while reading");
         if (ReadLe32(header, header_size - 4U) != Crc32(header.data() + kWalFrameMagicSize, header_size - 8U))
             throw std::runtime_error("feed archive frame header checksum mismatch");
@@ -598,11 +518,12 @@ struct FeedArchiveReader::Impl {
         if (!still_live) throw std::runtime_error("feed archive base descriptor is missing");
         std::optional<ChunkStateImage> image;
         try {
-            ReadFile file(current);
+            SharedFileHandle file(current);
             // A descriptor is durable before replacing this filename. Check
             // after opening, before parsing a possibly newer schema's image.
             if (const auto descriptor = read_descriptor()) { use_descriptor(*descriptor); return; }
-            image = ParseChunkImage(file.Image(geometry, cursor.coord, epoch, features), geometry, cursor.coord, epoch, features);
+            const auto bytes = ReadFeedBaseImage(file, current, geometry, cursor.coord, epoch, features);
+            image = ParseChunkImage(bytes, geometry, cursor.coord, epoch, features);
         } catch (const std::system_error& error) {
             if (error.code() != std::errc::no_such_file_or_directory) throw;
         }
@@ -622,17 +543,21 @@ struct FeedArchiveReader::Impl {
         use_empty(first_schema, 0U, 0U);
     }
 
+    bool MatchesChannel(const std::optional<FeedMessage>& message) const {
+        return !filter || filter->channels.empty() || (message && FeedChannelHolds(filter->channels, message->channel));
+    }
+
     bool Apply(Cursor& cursor, FeedEntry* entry, std::size_t* frame_bytes, std::optional<FeedMessage>& message) {
         if (!cursor.initialized) {
             Initialize(cursor);
             if (cursor.done) return false;
         }
-        auto [path, file] = Open(cursor);
-        const auto bytes = file->At(cursor.offset, cursor.frame_size);
+        auto opened = Open(cursor);
+        const auto bytes = opened.file->ReadAt(cursor.offset, cursor.frame_size);
         if (bytes.size() != cursor.frame_size) throw std::runtime_error("feed archive WAL shortened while reading");
         auto info = InspectFeedFrame(bytes, geometry, features);
         if (info.revision != cursor.next) throw std::runtime_error("feed archive WAL changed identity");
-        LoadBase(cursor, info.schema_version, path == cursor.path && (cursor.last == 0U || cursor.movable));
+        LoadBase(cursor, info.schema_version, opened.still_live);
         if (info.schema_version < cursor.schema_version) throw std::runtime_error("feed archive schema versions do not increase");
         while (cursor.schema_version < info.schema_version) {
             BringChunkColumnsToSchema(geometry, cursor.state.written ? cursor.schema_version : 0U,
@@ -646,18 +571,30 @@ struct FeedArchiveReader::Impl {
             throw std::runtime_error("feed archive collection frame would delete present blocks");
         (void)ReplayFeedFrame(bytes, geometry, &cursor.state, features);
         if (entry && !info.gc) {
-            if (entry->schema_version != 0U && (entry->schema_version != info.schema_version ||
+            const bool first = entry->schema_version == 0U;
+            if (!first && (entry->schema_version != info.schema_version ||
                 entry->commit_time_ms != info.commit_time_ms || entry->user != info.user))
                 throw std::runtime_error("frames of an archived feed change disagree");
             entry->schema_version = info.schema_version;
             entry->commit_time_ms = info.commit_time_ms;
             entry->user = info.user;
             entry->dims = geometry.dims();
+            if (info.tag) {
+                if (entry->tag) throw std::runtime_error("an archived feed change carries more than one write tag");
+                entry->tag = std::make_shared<const std::string>(std::move(*info.tag));
+            }
             if (info.message) {
                 // One frame of a commit carries its message.
                 if (message) throw std::runtime_error("an archived feed change carries more than one message");
+                if (filter && !filter->channels.empty() && !first)
+                    throw std::runtime_error("an archived feed message is not on the first frame");
                 message = std::move(info.message);
+                entry->message_chunk = cursor.coord;
             }
+        }
+        // Slot cursors are in coordinate order and the first frame carries
+        // the message. Decide before collecting or budgeting any output.
+        if (entry && !info.gc && MatchesChannel(message)) {
             const auto& layout = geometry.LayoutAt(info.schema_version);
             std::optional<Geometry> historical_geometry;
             if (info.schema_version != geometry.layout().schema().version) {
@@ -668,9 +605,9 @@ struct FeedArchiveReader::Impl {
             const auto& frame_geometry = historical_geometry ? *historical_geometry : geometry;
             const auto& chunk_schema = frame_geometry.chunk_schema();
             const auto dims = geometry.dims();
-            // A filtered watch receives nothing of a chunk outside its area,
-            // and only the projected columns of its blocks.
-            const bool kept = !filter || FeedAreaHolds(filter->areas, dims, cursor.coord);
+            // Only items this watch can send count toward its frame budget.
+            const bool kept = (!filter || FeedAreaHolds(filter->areas, dims, cursor.coord)) &&
+                FeedSlotPartitionIncludes(partition_floors, cursor.coord, info.revision);
             const bool no_before = filter && filter->no_before;
             std::vector<std::size_t> selected;
             if (filter && filter->column_ids) selected = FeedProjectionIndexes(layout.schema().columns, *filter->column_ids);
@@ -735,8 +672,11 @@ struct FeedArchiveReader::Impl {
         }
         cursor.previous = info.revision;
         cursor.offset += cursor.frame_size;
-        Peek(cursor, *file);
-        if (cursor.done) cursor.state = {};
+        Peek(cursor, *opened.file);
+        if (cursor.done) {
+            cursor.state = {};
+            ReleaseArchive(cursor);
+        }
         return true;
     }
 
@@ -760,7 +700,10 @@ struct FeedArchiveReader::Impl {
             }
             if (filter && chunk_forms) entry->kind = FeedEntry::Kind::kChunks;
             // A filtered watch sends nothing of a change that keeps nothing.
-            const bool sent = !filter || FeedEntryKept(*entry, !filter->areas.empty(), message.has_value());
+            const bool owns_message = entry->message_chunk &&
+                FeedSlotPartitionIncludes(partition_floors, *entry->message_chunk, revision);
+            const bool sent = MatchesChannel(message) &&
+                (!filter || FeedEntryKept(*entry, !filter->areas.empty(), owns_message));
             if (sent && message) {
                 // AREA applies to the whole revision: a different chunk can
                 // keep a change whose MESSAGE was on an excluded chunk.
@@ -799,9 +742,10 @@ void FeedArchiveReader::EnableChunkForms(std::size_t budget) {
     impl_->chunk_forms = true;
     impl_->entry_budget = budget;
 }
-void FeedArchiveReader::Filter(const FeedSlotFilters& filters) {
+void FeedArchiveReader::Filter(const FeedSlotFilters& filters, const std::vector<std::uint64_t>& partition_floors) {
     if (!impl_ || impl_->started) throw std::logic_error("feed filters must be set before archive reading");
     impl_->filter = filters;
+    impl_->partition_floors = partition_floors;
     if (filters.chunks) impl_->chunk_forms = true;
 }
 void FeedArchiveReader::SetEntryBudget(std::size_t budget) {

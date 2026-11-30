@@ -1,0 +1,21 @@
+# Transaction inputs and writes
+
+A transaction may read several tables and write one. COMMIT validates recorded reads from other tables under shared chunk locks held through publication of the write table. DESCRIBE's snapshot revision adds no chunk read dependency. A validation conflict occurs before the writer publishes the intent covering its changed chunks.
+
+The writer prepares rebased block edits under the chunk locks before publishing the rollback intent and installs the prepared edits after publishing the committed intent. COMMIT uses synced transaction intents. The commit-group owner remains INACTIVE and startup replay refuses GROUP frames. See [Commit group storage](../storage-format/commit-group-owner.md#commit-group-owner).
+
+COMMIT makes its own writes durable. Earlier relaxed writes that supplied inputs can still be lost. To preserve the inputs as well, coordinate with the input writers and run FLUSH WAL after their writes and before BEGIN, keeping the inputs stable until the snapshot is captured. Synced durability on the input tables also protects those writes.
+
+COMMIT of a read-only transaction checks the snapshots it used. The writes it observed retain their original durability guarantees.
+
+DROP TABLE, SWAP TABLES and RENAME TO wait for COMMIT's leases. If the catalog change wins admission first, a transaction that used the changed table conflicts at COMMIT. See [Transactions](../TRANSACTIONS.md).
+
+## Commit-group recovery discovery
+
+Internal discovery checks the selected journal and matches live WAL frames against directory decisions without changing either. It checks the full journal and WAL bytes around the scan, including interrupted tails. A same-length rewrite with an unchanged modification time invalidates the observation. Changed input bytes, ambiguous later framing, or a scratch I/O failure stop discovery. Journal certification covers journal bytes. Whole-group durability and repair also require evidence from the member artifacts. See [Group recovery design](../design/COMMIT_GROUP_RECOVERY.md#first-use-and-complete-discovery).
+
+When a damaged length leaves the next boundary uncertain, discovery checks the disputed bytes for complete later records. A candidate wholly inside the available portion of a delimited binary value can coexist with an interrupted append. See [Live-WAL recovery](../storage-format/wal-recovery.md) and [Commit group owner](../storage-format/commit-group-owner.md).
+
+Native proof checking requires a certified pre-group WAL prefix to end at a complete frame boundary or at the end of the checked file header. A torn suffix above that boundary can coexist with a valid certificate. A WAL shorter than the certificate fails the proof.
+An empty rollback anchor requires a checked coordinate inventory and an absent canonical image. A retained deletion supplies its original producing identity through the committed coordinate-log cut. Unpublished index bytes confer no durability.
+Observation lookup binds selected metadata to an exact certified journal decision under the ACTIVE owner. Native verification admits an exact image or an owned retained deletion and reopens the selected journal before returning. A WAL-backed observation requires group-aware replay to establish its producing state. See [Native rollback and observation proofs](../design/COMMIT_GROUP_RECOVERY.md#relaxed-anchors-and-dependency-settlement).

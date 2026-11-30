@@ -10,6 +10,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
+#include "slot_watch.hpp"
 #include "test_utils.hpp"
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
@@ -117,6 +118,25 @@ void BoundedReopen(bool independent) {
         std::cerr << "recovery allocated a single " << allocation::largest << " byte buffer\n";
     assert(allocation::largest < 2U * 1024U * 1024U);
     assert(Crc32(LoadFile(fixture.archive)) == fixture.original_crc);
+}
+
+void IdleSlotStepDoesNotCopyFilters() {
+    test::ScopedTempDir dir("chunkdb-slot-status-allocation");
+    TableCatalog catalog(feed_test::Config(dir.path()));
+    auto table = feed_test::CreateDefault(catalog);
+    FeedSlotFilters filters;
+    for (std::size_t i = 0U; i < kMaxFeedChannels; ++i)
+        filters.channels.push_back(std::string(60U, 'a') + std::to_string(i));
+    (void)table->CreateFeedSlot("consumer", false, filters);
+    auto slot = SlotWatch::Create(table, "consumer", {.progress_interval = std::chrono::hours(1)});
+    assert(slot->Activate());
+    allocation::largest = 0U;
+    allocation::measuring = true;
+    const bool changed = slot->WorkStep();
+    allocation::measuring = false;
+    assert(!changed && allocation::largest < kMaxFeedChannels * sizeof(std::string));
+    slot->Cancel();
+    assert(slot->WorkStep());
 }
 
 void RefusedAliasPreservesBothNames(bool corrupt) {
@@ -283,5 +303,6 @@ int main(int argc, char** argv) {
     MultipleArchivesAdmittedBeforeCleanup(false); MultipleArchivesAdmittedBeforeCleanup(true);
     InteriorFirstFrameDamage();
     PartialExtentMatchesReplayPolicy();
-    std::cout << "9 bounded archive alias recovery groups passed\n";
+    IdleSlotStepDoesNotCopyFilters();
+    std::cout << "10 bounded feed allocation and archive recovery groups passed\n";
 }

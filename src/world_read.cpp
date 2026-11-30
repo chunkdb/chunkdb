@@ -7,7 +7,6 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -146,28 +145,21 @@ bool ChunkStore::ReadPopulatedChunkStateNoCache(
                 TouchChunk(loaded);
                 return finish_snapshot_read();
             }
-            auto lock = LockStatementChunkShared(loaded->mutex);
-            if (!include_cached(*loaded)) {
-                return false;
+            {
+                auto lock = LockStatementChunkShared(loaded->mutex);
+                if (!include_cached(*loaded)) {
+                    return false;
+                }
+                if (out != nullptr) copy_cached(*loaded, out);
             }
-            if (out != nullptr) {
-                copy_cached(*loaded, out);
-                TouchChunk(loaded);
-            }
+            // The reference still pins the instance against eviction.
+            if (out != nullptr) TouchChunk(loaded);
             return true;
         }
 
         PauseCacheForTests(CachePausePoint::kNoCacheReadBeforeDisk, chunk_coord);
 
         const auto eviction_removals_before = eviction_removals_.load(std::memory_order_acquire);
-        // Holds this attempt between the checks that bracket its disk read,
-        // so a test can load or evict the chunk inside it; re-arming the
-        // failpoint holds the next attempt too.
-        if (const auto hold =
-                ConsumeFailpointDelayMs("CHUNKDB_FAILPOINT_NOCACHE_READ_DISK_HOLD_MS_ONCE");
-            hold.count() > 0) {
-            std::this_thread::sleep_for(hold);
-        }
         std::string vars_problem;
         if (snapshot != nullptr) {
             // `chunk_coord` may be the target's own coordinate: only the state
@@ -547,12 +539,14 @@ void ChunkStore::AppendPopulatedChunkRangeEntry(
 
 ChunkAreaPage ChunkStore::VisitChunkArea(
     const ChunkAreaSelector& selector, std::optional<ChunkCoord> after, std::size_t limit,
-    const ChunkAreaVisitor& visitor, bool with_vars, const TxnSnapshot* snapshot, const TxnAreaRead& txn_read) {
+    const ChunkAreaVisitor& visitor, bool with_vars, const TxnSnapshot* snapshot, const TxnAreaRead& txn_read,
+    const std::function<bool(const ChunkCoord&)>& may_match) {
     if (selector.dims != geometry_.dims()) throw std::invalid_argument("area dimensions must match the table");
     if (limit == 0U || limit > query_limits_.max_area_chunks)
         throw std::invalid_argument("area page limit is outside the configured chunk bound");
     if (!visitor) throw std::invalid_argument("area page visitor is missing");
-    if (snapshot != nullptr) RequireOwnTxnSnapshot(*snapshot);
+    // A terminal cursor or a page served from staged writes may never read history.
+    if (snapshot != nullptr) RequireRegisteredTxnSnapshot(*snapshot);
     const detail::AreaCursor cursor(selector);
     if (after && !cursor.Contains(*after)) throw std::invalid_argument("area cursor is outside its selector");
     auto current = after ? cursor.Next(*after) : std::optional{cursor.First()};
@@ -571,7 +565,7 @@ ChunkAreaPage ChunkStore::VisitChunkArea(
                     .vars = with_vars ? own->vars : ChunkVars{}, .commit_time_ms = own->commit_time_ms,
                     .chunk_columns = own->chunk_columns});
             }
-        } else if (AreaChunkMayBePopulated(index.get(), *current, snapshot)) {
+        } else if ((!may_match || may_match(*current)) && AreaChunkMayBePopulated(index.get(), *current, snapshot)) {
             ChunkRangeEntry candidate; candidate.coord = *current;
             if (ReadPopulatedChunkStateNoCache(*current, &candidate, with_vars, snapshot))
                 entry.emplace(std::move(candidate));

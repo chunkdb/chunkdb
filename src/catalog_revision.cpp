@@ -7,10 +7,12 @@
 #include <string>
 #include <utility>
 
+#include "shared_file_input.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/logging.hpp"
+#include "durability_io.hpp"
 #include "store_manifest.hpp"
 
 namespace chunkdb {
@@ -64,17 +66,12 @@ CatalogRevisionRecord DecodeCatalogRevision(const std::vector<std::uint8_t>& byt
 
 std::optional<CatalogRevisionRecord> ReadCatalogRevision(const std::filesystem::path& data_dir) {
     const auto path = data_dir / std::string(kCatalogRevisionFileName);
-    std::error_code error;
-    const auto status = std::filesystem::symlink_status(path, error);
-    if (error == std::errc::no_such_file_or_directory || (!error && status.type() == std::filesystem::file_type::not_found))
-        return std::nullopt;
-    if (error) throw std::runtime_error("cannot inspect " + path.string() + ": " + error.message());
-    if (status.type() != std::filesystem::file_type::regular)
-        throw std::runtime_error(path.string() + " is not a regular file");
     try {
-        return DecodeCatalogRevision(LoadFile(path));
-    } catch (const std::exception& decode) {
-        throw std::runtime_error("catalog revision record " + path.string() + " is not usable (" + decode.what() + ")");
+        const auto bytes = ReadOptionalRegularFile(path, kCatalogRevisionFileSize, "catalog revision record");
+        if (!bytes) return std::nullopt;
+        return DecodeCatalogRevision(*bytes);
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error("catalog revision record " + path.string() + " is not usable (" + error.what() + ")");
     }
 }
 
@@ -145,6 +142,9 @@ void CatalogClock::Write(std::uint64_t revision, bool in_progress, const Catalog
     recorded_.reset();
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CATALOG_REVISION_WRITE_FAIL_ONCE"))
         throw std::runtime_error("injected catalog revision write failure");
+    // The decision hook can run inside a table's sync scope. A failed
+    // catalog mark belongs to this clock, whose next attempt writes it anew.
+    const ScopedDurabilitySync sync_scope(nullptr);
     AtomicWrite(data_dir_ / std::string(kCatalogRevisionFileName),
         EncodeCatalogRevision(CatalogRevisionRecord{.epoch = epoch_, .revision = revision, .in_progress = in_progress, .digest = digest}),
         /*fsync_file=*/true, /*fsync_directory=*/true, /*out_replaced=*/nullptr, /*after_rename_failpoint=*/nullptr,
@@ -152,8 +152,8 @@ void CatalogClock::Write(std::uint64_t revision, bool in_progress, const Catalog
     marked_ = in_progress;
     recorded_ = revision;
     recorded_digest_ = digest;
-    if (in_progress && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_CATALOG_AFTER_MARK_ONCE")) ExitAbruptly(86);
-    if (!in_progress && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_CATALOG_AFTER_REVISION_ONCE")) ExitAbruptly(86);
+    if (in_progress) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_CATALOG_AFTER_MARK_ONCE");
+    if (!in_progress) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_CATALOG_AFTER_REVISION_ONCE");
 }
 
 void CatalogClock::Begin() {

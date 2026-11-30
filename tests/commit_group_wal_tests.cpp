@@ -539,6 +539,25 @@ void ReplayStillRefusesGroupFrames() {
     assert(replay.tail_truncated_or_corrupt && !replay.stopped_at_crash_tail && replay.stop_reason == "frame_group_unresolved");
     assert(state.presence_bitmap.front() == 0U);
 }
+
+void DiscoveryAcceptsTaggedUngroupedFrames() {
+    const auto geometry = MakeGeometry();
+    const std::string tag("a\0b", 3U);
+    Bytes tagged;
+    WalFrameBuilder writer(&tagged, 1U, {}, {}, false, nullptr, &tag);
+    const std::uint8_t value = 8U;
+    writer.AppendSpan(0U, &value, 1U);
+    (void)writer.Finish(1U, 10U);
+    auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    Append(wal, tagged);
+    const auto group_offset = wal.size();
+    Append(wal, Frame(2U, WalGroupRef{kGroup, 1U, 0U}));
+    constexpr FeatureFlags features{.incompat = kGrouped.incompat | kFeatureWriteTags};
+    const auto found = Scan(wal, geometry, features);
+    assert(found.scan.end == CommitGroupWalEnd::kComplete && found.scan.complete_bytes == wal.size());
+    assert(found.frames.size() == 1U && found.frames.front().offset == group_offset);
+    RejectWith("tlv_write_tag_without_feature", [&] { (void)Scan(wal, geometry); });
+}
 }  // namespace
 
 int main() {
@@ -553,4 +572,5 @@ int main() {
     DiscoveryDoesNotMaterializeSpans();
     ValidationOnlyRecordChecks();
     ReplayStillRefusesGroupFrames();
+    DiscoveryAcceptsTaggedUngroupedFrames();
 }

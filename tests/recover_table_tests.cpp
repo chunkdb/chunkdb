@@ -140,6 +140,12 @@ void WhileFenced(Engine& e, const std::string& state) {
     assert(e.Run("SET BLOCK 1 1 IN other v=6").front() == ':');
     assert(e.Run("GET BLOCK 0 0 FROM other").find(":5\r\n") != std::string::npos);
     assert(e.Run("SHOW TABLES").find("realm") != std::string::npos);
+    if (state == "feed") {
+        assert(e.catalog->Find("realm"));
+        SessionState login;
+        const auto hello = test::LoginOnEngine(*e.engine, login, "admin", "admin-password");
+        assert(hello.find("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nunknown\r\n") != std::string::npos);
+    }
     // SHOW STATUS names it with its reason, while the other table serves.
     const auto status = e.Run("SHOW STATUS");
     assert(status.rfind("%7\r\n$7\r\nversion\r\n", 0U) == 0U && status.find("$7\r\nenabled\r\n_\r\n") == std::string::npos);
@@ -404,7 +410,7 @@ void WatchesEnd() {
         Seed(e, "reopen");
         auto feed = e.catalog->Find("realm")->SubscribeFeed();
         Fence(e, "reopen");
-        Same(end_reply(*feed), "-ERR INTERNAL reason=internal watched table is fenced; watch it again after RECOVER TABLE\r\n");
+        Same(end_reply(*feed), "-ERR INTERNAL reason=watch_feed_failed watched table is fenced; watch it again after RECOVER TABLE\r\n");
     }
     test::ScopedTempDir dir("chunkdb-recover-table-watch-recovered");
     Engine e(dir.path(), true);
@@ -417,12 +423,11 @@ void WatchesEnd() {
     slot->Activate();
     Fence(e, "snapshot");
     Reply(e.Run("RECOVER TABLE realm"), "+OK\r\n");
-    const std::string recovered = "-ERR INTERNAL reason=internal watched table was recovered; watch it again to resume\r\n";
-    Same(end_reply(*feed), recovered);
+    Same(end_reply(*feed), "-ERR INTERNAL reason=watch_feed_failed watched table was recovered; watch it again to resume\r\n");
     for (int i = 0; i < 1000 && !slot->Finished(); ++i) slot->WorkStep();
     std::string last;
     while (auto output = slot->Take(1U << 20U)) last = *output->bytes;
-    Same(last, recovered);
+    Same(last, "-ERR INTERNAL reason=slot_watch_failed watched table was recovered; watch it again to resume\r\n");
     slot.reset();
     // The slot keeps its position on the recovered table.
     assert(e.catalog->Find("realm")->ListFeedSlots().front().name == "consumer");
@@ -502,6 +507,27 @@ void FrozenSlotFrontier() {
     Reply(Metric(e, "chunkdb_table_fenced{table=\"realm\"}"), "0");
 }
 
+void RetriedFlushWalRequiresRecovery() {
+    test::ScopedTempDir dir("chunkdb-recover-flush-wal");
+    Engine e(dir.path(), true);
+    Reply(e.Run("CREATE TABLE other (v u16) CHUNK 2 x 2 WITH durability_mode = 'relaxed'"), "+OK\r\n");
+    assert(e.Run("SET BLOCK 0 0 IN other v=5").front() == ':');
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_BARRIER_FILE_SYNC_FAIL_ONCE", "1");
+        const auto failed = e.Run("FLUSH WAL");
+        Error(failed, "OUTCOME_UNKNOWN");
+        assert(failed.find("stage=barrier_sync") != std::string::npos);
+        assert(failed.find("table=other") != std::string::npos);
+    }
+    Error(e.Run("FLUSH WAL"), "INTERNAL");
+    assert(e.catalog->Fence("other"));
+    assert(e.Run("GET BLOCK 0 0 FROM other").find(":5\r\n") != std::string::npos);
+    Error(e.Run("SET BLOCK 0 0 IN other v=9"), "INTERNAL");
+    Reply(e.Run("RECOVER TABLE other"), "+OK\r\n");
+    assert(e.Run("SET BLOCK 0 0 IN other v=9").front() == ':');
+    Reply(e.Run("FLUSH WAL"), "+OK\r\n");
+}
+
 void FailedRecoveryStaysFenced() {
     test::ScopedTempDir dir("chunkdb-recover-table-failure");
     Engine e(dir.path(), true);
@@ -557,6 +583,9 @@ void RefusedRecovery() {
         txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
         Error(e.Run("MIGRATE 'pending' ALTER TABLE realm ADD COLUMN later u8 NULL"), "OUTCOME_UNKNOWN stage=migration_completion");
     }
+    SessionState login;
+    const auto hello = test::LoginOnEngine(*e.engine, login, "admin", "admin-password");
+    assert(hello.find("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nunknown\r\n") != std::string::npos);
     Reply(e.Run("RECOVER TABLE realm"), "-ERR INTERNAL reason=internal " + std::string(kMigrationRecoveryRequiredMessage) + "\r\n");
     bool refused = false;
     try { e.catalog->RecoverTable("realm"); } catch (const MigrationRecoveryRequiredError&) { refused = true; }
@@ -603,6 +632,7 @@ int main(int argc, char** argv) {
     for (const auto& [name, run] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"excludes commands", ExcludesCommands}, {"concurrent recovery", ConcurrentRecovery},
              {"option mismatch", OptionMismatchKeepsStore}, {"backup during recovery", BackupDuringRecovery},
+             {"retried FLUSH WAL", RetriedFlushWalRequiresRecovery},
              {"watches end", WatchesEnd}, {"leftover filter", LeftoverFilter},
              {"applied migration", AppliedMigrationWhileFenced}, {"frozen slot frontier", FrozenSlotFrontier},
              {"failed recovery", FailedRecoveryStaysFenced},

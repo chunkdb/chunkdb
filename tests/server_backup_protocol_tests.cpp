@@ -7,10 +7,13 @@
 #include "chunkdb/logging.hpp"
 #include "server_slots_test_utils.hpp"
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
+#include "chunk_store_internal.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "verify.hpp"
 #include "slot_watch.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -23,9 +26,9 @@ std::string Backup(const std::filesystem::path& path) {
 }
 class CopyPause : public BackupTestHook {
   public:
-    explicit CopyPause(Point point = Point::kBeforeCopy) : point_(point) {}
-    void Run(Point point, std::string_view, std::uint64_t) override {
-        if (point != point_) return;
+    explicit CopyPause(Point point = Point::kBeforeCopy, std::string_view table = {}) : point_(point), table_(table) {}
+    void Run(Point point, std::string_view table, std::uint64_t) override {
+        if (point != point_ || (!table_.empty() && table != table_)) return;
         std::unique_lock lock(mutex_);
         if (entered_) return;
         entered_ = true; cv_.notify_all();
@@ -39,6 +42,7 @@ class CopyPause : public BackupTestHook {
     void Release() { std::lock_guard lock(mutex_); released_ = true; cv_.notify_all(); }
   private:
     Point point_;
+    std::string_view table_;
     std::mutex mutex_; std::condition_variable cv_;
     bool entered_ = false, released_ = false;
 };
@@ -103,7 +107,7 @@ void SaveStream(const std::filesystem::path& file, const std::vector<std::string
 }
 
 void StreamRoundTrip(bool tls) {
-    CopyPause pause;
+    CopyPause pause(BackupTestHook::Point::kAfterCut, "other");
     Harness harness(tls, false);
     auto writer = harness.Connect();
     writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2");
@@ -111,14 +115,16 @@ void StreamRoundTrip(bool tls) {
     writer->Send("SET BLOCK 0 0 IN t n = 7, data = $1\r\n$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
     const auto cut = Number(writer->Read());
     writer->Ok("CREATE TABLE other (n u8) CHUNK 2 x 2");
-    (void)writer->Command("SET BLOCK -1 2 IN other n = 42");
+    const auto other_cut = Number(writer->Command("SET BLOCK -1 2 IN other n = 42"));
     auto reader = harness.Connect();
     harness.catalog->SetBackupHookForTests(&pause);
     reader->Line("BACKUP STREAM");
     pause.Wait();
     Error(writer->Command("BACKUP STREAM"), "BUSY");
+    // Both writes follow the cut, although t's files have yet to be linked.
+    const auto other_after = Number(writer->Command("SET BLOCK -1 2 IN other n = 43"));
     const auto after = Number(writer->Command("SET BLOCK 0 0 IN t n = 8"));
-    assert(after > cut);
+    assert(after > cut && other_after > other_cut);
     pause.Release();
     const auto fragments = ReadBackupStream(*reader);
     assert(reader->Command("PING").value == "PONG");
@@ -149,7 +155,10 @@ void StreamRoundTrip(bool tls) {
         expected.emplace_back(std::uint64_t{7U});
         expected.emplace_back(BytesValue{std::vector<std::uint8_t>(payload.begin(), payload.end())});
         assert(lease->store().GetBlock(0, 0) == expected);
-        auto other = catalog.Find("other")->Acquire();
+        auto other_table = catalog.Find("other");
+        assert(other_table->lineage() && other_table->lineage()->fork_revision >= other_cut &&
+            other_table->lineage()->fork_revision < other_after);
+        auto other = other_table->Acquire();
         std::vector<ColumnValue> expected_other;
         expected_other.emplace_back(std::uint64_t{42U});
         assert(other->store().GetBlock(-1, 2) == expected_other);
@@ -213,6 +222,19 @@ class StreamPause : public CommandEngineTestHook {
 };
 
 enum class StopStream { kCancel, kKill, kDisconnect, kTimeout };
+
+void BufferedPipelineRefusesBackupStream() {
+    // TLS sends both short requests in one record, so the second line is
+    // already buffered when the worker starts the first.
+    Harness harness(true, false);
+    auto client = harness.Connect();
+    client->Send("BACKUP STREAM\r\nPING\r\n");
+    const auto reply = client->Read();
+    assert(reply.type == '-' && reply.value == "ERR INVALID_ARGUMENT reason=backup_stream_pipeline "
+        "BACKUP STREAM requires a connection without pipelined input");
+    Closed(*client);
+}
+
 void StreamStopped(bool tls, StopStream stop) {
     StreamPause pause;
     Harness harness(tls, false);
@@ -261,17 +283,65 @@ void StreamStopped(bool tls, StopStream stop) {
     (void)ReadBackupStream(*admin);
 }
 
+void SlowStreamProducerDoesNotSpendWriteDeadline() {
+    constexpr auto io_timeout = 1000ms;
+    struct Pause : CommandEngineTestHook {
+        explicit Pause(std::chrono::milliseconds timeout) : delay(timeout + 100ms) {}
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kAfterBackupStreamProgress || ++reports != 2U) return;
+            // The previous data buffer has been sent. Hold the producer here
+            // longer than the socket interval while the client keeps reading.
+            std::mutex mutex;
+            std::condition_variable_any changed;
+            std::unique_lock lock(mutex);
+            (void)changed.wait_for(lock, StatementStopToken(), delay, [] { return false; });
+            paused.store(true);
+        }
+        const std::chrono::milliseconds delay;
+        std::size_t reports = 0U;
+        std::atomic<bool> paused{false};
+    } pause(io_timeout);
+    Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, io_timeout);
+    auto reader = harness.Connect();
+    reader->Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    (void)reader->Command("SET BLOCK 0 0 IN t n = 1");
+    harness.engine().SetHookForTests(&pause);
+    reader->Line("BACKUP STREAM");
+    (void)ReadBackupStream(*reader);
+    harness.engine().SetHookForTests(nullptr);
+    assert(pause.paused.load());
+    assert(reader->Command("PING").value == "PONG");
+}
+
 void StreamOutputDeadline() {
-    struct DeadlineLog {
+    struct DeadlineLog : FeedDeliveryTestHook {
         DeadlineLog() {
             SetLogLevel(LogLevel::kWarn);
             SetLogSinkForTests([this](const std::string& line) {
-                if (line.find("reply progress deadline exceeded") != std::string::npos) seen.store(true);
+                if (line.find("phase=write reason=timeout") == std::string::npos) return;
+                std::lock_guard lock(mutex);
+                const auto expected = "reply progress deadline exceeded after " + std::to_string(offset) +
+                    " of " + std::to_string(size) + " bytes in the current reply buffer";
+                if (blocked && size > offset && line.find(expected) != std::string::npos) seen.store(true);
             });
         }
         ~DeadlineLog() { ResetLogSinkForTests(); SetLogLevel(previous); }
+        void Run(Point point, std::size_t bytes) override {
+            if (point == Point::kBeforeReplyBufferWrite) {
+                std::lock_guard lock(mutex);
+                size = bytes;
+                blocked = false;
+            } else if (point == Point::kAfterBlockedReplyWrite) {
+                std::lock_guard lock(mutex);
+                offset = bytes;
+                blocked = true;
+            }
+        }
         const LogLevel previous = GetLogLevel();
         std::atomic<bool> seen{false};
+        std::mutex mutex;
+        std::size_t size = 0U, offset = 0U;
+        bool blocked = false;
     } log;
     AbortNotice notice;
     Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
@@ -286,12 +356,14 @@ void StreamOutputDeadline() {
     Client slow(harness.port, false);
     slow.SetReceiveBuffer(1024);
     slow.Hello();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &log);
     harness.engine().SetHookForTests(&notice);
     slow.Line("BACKUP STREAM");
     assert(slow.Read().value == "BACKUP STREAM");
     // Leave the peer open and do not drain its receive buffer.
     notice.Wait();
     harness.engine().SetHookForTests(nullptr);
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
     assert(log.seen.load() && std::filesystem::is_empty(harness.directory.path() / kBackupStagingName));
     assert(admin->Command("PING").value == "PONG");
 }
@@ -310,6 +382,12 @@ void CopyAndResync(bool tls) {
     harness.catalog->SetBackupHookForTests(&pause);
     client->Line(Backup(backup.filename()));
     pause.Wait();
+    const auto connections = writer->Command("SHOW CONNECTIONS");
+    const auto copying = std::find_if(connections.items.begin(), connections.items.end(), [](const auto& item) {
+        return Field(item, "statement").value == "BACKUP";
+    });
+    assert(copying != connections.items.end() && Field(*copying, "state").value == "running");
+    assert(Field(*copying, "progress").type == '_');
     // Copy is held after the pin phase, and both data writes and DDL finish.
     const auto after = Number(writer->Command("SET BLOCK 0 0 IN t n = 8"));
     writer->Ok("ALTER TABLE t ADD COLUMN extra u16 DEFAULT 9");
@@ -474,6 +552,87 @@ void TargetPolicy(bool tls) {
     const auto error = disabled.Execute(session, Backup("disabled"));
     assert(error.starts_with("-ERR INVALID_ARGUMENT") && error.find("--backup-dir") != std::string::npos);
 }
+
+void DiskFullDuringBackupAndRestore() {
+    struct DiskFullLog {
+        const LogLevel previous = GetLogLevel();
+        std::atomic<bool> replacement_paths{false};
+        std::atomic<bool> restore_path{false};
+        DiskFullLog() {
+            SetLogLevel(LogLevel::kError);
+            SetLogSinkForTests([this](const std::string& line) {
+                constexpr std::string_view manifest = "table.manifest";
+                const auto first_manifest = line.find(manifest);
+                if (line.find("backup ran out of space") != std::string::npos &&
+                    line.find(kBackupStagingName) != std::string::npos &&
+                    line.find("table.manifest.tmp.") != std::string::npos &&
+                    first_manifest != std::string::npos &&
+                    line.find(manifest, first_manifest + manifest.size()) != std::string::npos)
+                    replacement_paths.store(true, std::memory_order_release);
+                if (line.find("table restore failed") != std::string::npos &&
+                    line.find(".chunkdb.staging") != std::string::npos &&
+                    line.find("backup copy write failed") != std::string::npos)
+                    restore_path.store(true, std::memory_order_release);
+            });
+        }
+        ~DiskFullLog() { ResetLogSinkForTests(); SetLogLevel(previous); }
+    } log;
+    test::ScopedTempDir destinations("chunkdb-backup-disk-full");
+    Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, destinations.path());
+    auto client = harness.Connect();
+    client->Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    (void)client->Command("SET BLOCK 0 0 IN t n = 7");
+    struct FullAtBoundary final : BackupTestHook {
+        Point boundary;
+        const char* failpoint;
+        const std::filesystem::path destination;
+        std::optional<txn_test::ScopedEnv> full;
+        std::atomic<bool> armed{false};
+        FullAtBoundary(Point boundary, const char* failpoint, const std::filesystem::path& destination)
+            : boundary(boundary), failpoint(failpoint), destination(destination) {}
+        void Run(Point point, std::string_view, std::uint64_t) override {
+            if (point != boundary || full.has_value()) return;
+            assert(LoadFile(destination / kBackupIncompleteName) ==
+                (std::vector<std::uint8_t>{'C', 'K', 'B', 'I'}));
+            full.emplace(failpoint, "1");
+            armed.store(true, std::memory_order_release);
+        }
+    };
+    using Point = BackupTestHook::Point;
+    struct Failure {
+        const char* name;
+        const char* failpoint;
+        Point boundary;
+    };
+    for (const auto& [name, failpoint, boundary] : {
+             Failure{"write-full", "CHUNKDB_FAILPOINT_BACKUP_WRITE_DISK_FULL_ONCE", Point::kBeforeCopyCreate},
+             Failure{"sync-full", "CHUNKDB_FAILPOINT_OWNER_FILE_SYNC_DISK_FULL_ONCE", Point::kBeforeCopyCreate},
+             Failure{"replace-full", "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE", Point::kAfterFlush}}) {
+        const auto destination = destinations.path() / name;
+        FullAtBoundary failure(boundary, failpoint, destination);
+        harness.catalog->SetBackupHookForTests(&failure);
+        const auto error = client->Command(Backup(name));
+        harness.catalog->SetBackupHookForTests(nullptr);
+        Error(error, "DISK_FULL");
+        assert(error.value.find("reason=disk_full") != std::string::npos);
+        assert(failure.armed.load(std::memory_order_acquire));
+        assert(LoadFile(destination / kBackupIncompleteName) ==
+            (std::vector<std::uint8_t>{'C', 'K', 'B', 'I'}));
+        assert(!std::filesystem::exists(destination / kBackupMarkerName));
+    }
+    assert(log.replacement_paths.load(std::memory_order_acquire));
+    assert(client->Command(Backup("complete")).type == '%');
+    {
+        txn_test::ScopedEnv full("CHUNKDB_FAILPOINT_BACKUP_WRITE_DISK_FULL_ONCE", "1");
+        const auto error = client->Command("RESTORE TABLE t FROM 'complete' AS recovered");
+        Error(error, "DISK_FULL");
+        assert(error.value.find("reason=disk_full") != std::string::npos);
+        assert(!harness.catalog->Find("recovered"));
+        assert(log.restore_path.load(std::memory_order_acquire));
+    }
+    assert(client->Command("RESTORE TABLE t FROM 'complete' AS recovered").type == '%');
+    assert(Number(client->Command("GET BLOCK 0 0 FROM recovered").items.at(0)) == 7U);
+}
 // DROP TABLE sent while a backup lists and pins its tables waits for it: the
 // backup holds the table, and the drop then removes it.
 void DropDuringListingAndPin(bool tls) {
@@ -483,7 +642,10 @@ void DropDuringListingAndPin(bool tls) {
     auto writer = harness.Connect(); writer->Ok("CREATE TABLE a (n u8) CHUNK 2 x 2");
     auto backup = harness.Connect(); harness.catalog->SetBackupHookForTests(&pause);
     backup->Line(Backup("snapshot")); pause.Wait();
-    writer->Line("DROP TABLE a"); pause.Release();
+    writer->Line("DROP TABLE a");
+    // Before pinning a multi-table cut, the backup holds feature admission exclusively.
+    BackupTestAccess::WaitFeatureMetadataReader(*harness.catalog);
+    pause.Release();
     const auto response = backup->Read(); harness.catalog->SetBackupHookForTests(nullptr);
     const auto dropped = writer->Read();
     assert(dropped.type == '+' && dropped.value == "OK");
@@ -541,7 +703,12 @@ void RestoreStatement() {
     Error(admin->Command(restore), "TABLE_EXISTS");
     Error(admin->Command("RESTORE TABLE absent FROM " + Quoted("it's-snap") + " AS other"), "INVALID_ARGUMENT");
     Error(admin->Command("RESTORE TABLE t FROM '../escape' AS other"), "INVALID_ARGUMENT");
-    Error(admin->Command("RESTORE TABLE t FROM 'missing' AS other"), "INTERNAL");
+    const auto missing = admin->Command("RESTORE TABLE t FROM 'missing' AS other");
+    assert(missing.type == '-' &&
+        missing.value == "ERR INVALID_ARGUMENT reason=invalid_argument backup 'missing' does not exist under --backup-dir");
+    std::filesystem::create_directory(destinations.path() / "no-marker");
+    Error(admin->Command("RESTORE TABLE t FROM 'no-marker' AS other"), "INTERNAL");
+    assert(harness.catalog->Find("other") == nullptr);
     admin->Ok("BEGIN");
     Error(admin->Command(restore + " AS other"), "INVALID_ARGUMENT");
     admin->Ok("ROLLBACK");
@@ -552,8 +719,19 @@ void RestoreStatement() {
     const auto verifier = scram::FormatVerifier(test::PrepareLoginVerifier("pw", salt, scram::kMinIterations));
     admin->Ok("CREATE USER operator VERIFIER '" + verifier + "'");
     admin->Ok("GRANT ADMIN ON t TO operator");
+    admin->Ok("GRANT READ ON by_table_admin TO operator");
     Client user(harness.port, false); user.Login("operator", "pw");
-    Error(user.Command(restore + " AS by_table_admin"), "PERMISSION_DENIED");
+    {
+        const auto denied = user.Command(restore + " AS by_table_admin");
+        assert(denied.type == '-' && denied.value == "ERR PERMISSION_DENIED reason=permission_denied "
+            "right=MANAGES%20USERS%20or%20ADMIN%20on%20*%20or%20(BACKUP%20and%20ADMIN%20on%20table) table=by_table_admin "
+            "BACKUP, MANAGES USERS or ADMIN on *; ask an administrator to grant this right");
+        admin->Ok("GRANT BACKUP ON * TO operator");
+        const auto missing_admin = user.Command(restore + " AS by_table_admin");
+        assert(missing_admin.type == '-' && missing_admin.value == "ERR PERMISSION_DENIED reason=permission_denied "
+            "right=ADMIN table=by_table_admin ADMIN on by_table_admin; ask an administrator to grant this right");
+        admin->Ok("REVOKE BACKUP ON * FROM operator");
+    }
     admin->Ok("GRANT ADMIN ON * TO operator");
     assert(user.Command(restore + " AS by_admin").type == '%');
     admin->Ok("REVOKE ADMIN ON * FROM operator");
@@ -766,6 +944,7 @@ int main() {
     RenameStatement();
     std::cout << "restore, swap and rename protocol groups passed\n";
     StreamStopped(false, StopStream::kTimeout);
+    SlowStreamProducerDoesNotSpendWriteDeadline();
     StreamOutputDeadline();
     for (const bool tls : {false, true}) {
 #ifndef CHUNKDB_WITH_OPENSSL
@@ -777,9 +956,11 @@ int main() {
         StreamStopped(tls, StopStream::kKill);
         StreamStopped(tls, StopStream::kDisconnect);
         if (!tls) Disconnect(false, false, true);
+        if (tls) BufferedPipelineRefusesBackupStream();
 #ifdef CHUNKDB_WITH_OPENSSL
         if (tls) Disconnect(true, true);
 #endif
         std::cout << (tls ? "TLS" : "plain") << " backup protocol groups passed\n";
     }
+    DiskFullDuringBackupAndRestore();
 }

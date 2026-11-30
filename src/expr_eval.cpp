@@ -618,6 +618,52 @@ class Evaluator {
 
 }  // namespace
 
+std::optional<std::string_view> detail::VarIndexBound(const Program& program, std::uint32_t operand,
+    std::span<const ColumnValue> parameters) {
+    const auto bound = Evaluator(program, Inputs{.parameters = parameters}).ValueOf(operand);
+    if (bound.category == Category::kNull) return std::nullopt;
+    if (bound.category != Category::kText && bound.category != Category::kBytes)
+        throw std::logic_error("a prefix index requires a text or bytes bound");
+    return bound.bytes;
+}
+
+std::optional<detail::IndexBound> detail::FixedIndexBound(const Program& program, std::uint32_t operand,
+    std::span<const ColumnValue> parameters, ColumnType type) {
+    const auto bound = Evaluator(program, Inputs{.parameters = parameters}).ValueOf(operand);
+    if (bound.category == Category::kNull || (bound.category == Category::kFloat && std::isnan(bound.number)))
+        return std::nullopt;
+    ColumnValue value;
+    switch (type.kind) {
+        case ColumnKind::kUnsigned:
+        case ColumnKind::kSigned: {
+            const bool sign = type.kind == ColumnKind::kSigned;
+            const auto extent = static_cast<Int>(1) << (sign ? type.size - 1U : type.size);
+            const auto low = sign ? -extent : 0;
+            const auto high = extent - 1;
+            const auto integer = Compare(Value{.category = Category::kInt, .integer = low}, bound) == Order::kGreater ? low
+                : Compare(Value{.category = Category::kInt, .integer = high}, bound) == Order::kLess ? high
+                : bound.category == Category::kInt ? bound.integer : static_cast<Int>(bound.number);
+            if (sign) value = static_cast<std::int64_t>(integer);
+            else value = static_cast<std::uint64_t>(integer);
+            break;
+        }
+        case ColumnKind::kFloat32: {
+            const auto number = ToDouble(bound);
+            constexpr auto max = static_cast<double>(std::numeric_limits<float>::max());
+            value = std::abs(number) > max ? (number < 0.0 ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity()) : static_cast<float>(number);
+            break;
+        }
+        case ColumnKind::kFloat64: value = ToDouble(bound); break;
+        case ColumnKind::kBool: value = bound.boolean; break;
+        case ColumnKind::kBits: value = BitsValue{.digits = std::string(bound.bytes)}; break;
+        default: throw std::logic_error("a fixed-width index requires a fixed-width bound");
+    }
+    Value represented;
+    if (!Load(value, type, &represented)) throw std::logic_error("invalid planned index bound");
+    const auto order = Compare(represented, bound);
+    return IndexBound{.value = std::move(value), .order = order == Order::kLess ? -1 : order == Order::kGreater ? 1 : 0};
+}
+
 bool EvaluateCondition(const ConditionPlan& plan, const Inputs& inputs) {
     const Program& program = plan.program();
     return Evaluator(program, inputs).TruthOf(program.root) == Truth::kTrue;

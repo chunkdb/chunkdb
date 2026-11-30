@@ -13,6 +13,15 @@ Eviction flushes and checkpoints a victim under its chunk lock alone, so loads o
 While the table has feed slots, a load records the WAL prefix under the checkpoint publish lock, which a checkpoint holds across its syncs, so a load of a sibling still waits for that step.
 Eviction removes the victim under the large-chunk lock only if no one used it after the flush, bumping the removal counter the no-cache read checks just before; until then a load of the victim gets the same cached object.
 
+The catalog directory, store registry and WAL boundary sync completion use `CheckedSharedMutex`.
+When MinGW libstdc++ selects a pthread read-write lock with a static initializer, the wrapper uses `SRWLOCK_INIT` to initialize a Windows SRW lock in place in every build configuration.
+Its implementation includes the Windows SDK privately so the SDK macros stay out of engine headers.
+This avoids the winpthreads lazy initialization window in which a concurrent reader can see a null lock handle and receive `EINVAL`. An SRW lock requires no teardown.
+Store registration already acquires the registry lock exclusively before a new store becomes available to workers.
+A new store's WAL boundary mutex can see its first shared acquisitions from concurrent transactions.
+Debug and default unconfigured builds additionally check exclusive ownership.
+An acquisition by the exclusive owner names the mutex and operation before aborting at the ownership check.
+
 ## Metadata and durability
 
 DDL and migrations share table-before-catalog admission and recheck catalog health after waiting; named migrations also enter the backup metadata gate.
@@ -24,7 +33,7 @@ RECOVER TABLE enters the backup metadata gate like named migrations, then takes 
 
 Mapped snapshot generations bracket persisted transitions; read-only processes never repair state and accept only unchanged writer sessions and even counters.
 Required sync errors propagate or fence the store; Windows capability failures do not silently weaken the durability contract.
-See [storage](../STORAGE_FORMAT.md) for rollback and commit records.
+See [storage](../storage-format/transaction-intents.md) for rollback and commit records.
 
 ## Producer order and feed
 

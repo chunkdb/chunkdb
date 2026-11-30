@@ -1,14 +1,18 @@
 #pragma once
 #include "chunkdb/server.hpp"
-#include "server_io.hpp"
+#include "request_framing.hpp"
+#include "server_deadlines.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 #include "statement_control.hpp"
 #include "slot_watch.hpp"
 #include <deque>
+#include <map>
 #include <type_traits>
+#include <utility>
 struct ssl_st;
 namespace chunkdb {
+struct PipelineReply;
 struct ConnectionRecord {
     std::mutex mutex;
     std::uint64_t incarnation = 0U;
@@ -47,23 +51,29 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::unique_ptr<server_detail::ParameterFrameDecoder> frames;
     std::vector<std::optional<std::string>> parameters;
     std::size_t response_offset = 0U;
+    std::size_t response_replies = 1U; // Logical replies in the current output buffer.
+    std::shared_ptr<PipelineReply> response_prefix{}; // A batch, possibly followed by a standalone reply.
+    bool worker_admission_refusal = false; // Check its deadline when the I/O owner takes it back.
     int response_write_size = 0;
     std::unique_ptr<ReplyContinuation> reply_continuation;
     std::shared_ptr<server_detail::ConnectionByteBudget::Credit> line_credit, payload_credit;
     std::shared_ptr<server_detail::ConnectionByteBudget::Credit> reply_credit;
     std::size_t reply_credit_bytes = 0U;
     bool waiting_credit = false, waiting_line_credit = false, control_request = false, framing_started = false;
+    bool index_build_request = false;
     std::size_t payload_credit_bytes = 0U;
     std::shared_ptr<ConnectionRecord> record = std::make_shared<ConnectionRecord>();
     // The I/O thread's poller token while it owns the connection; that thread alone uses it.
     std::uint64_t io_token = 0U;
     bool worker_queued = false;
     bool irreversible_reply = false;
+    // The socket owner is sending the bounded refusal for a KILL that won
+    // before the statement's decision. This reply always closes the socket.
+    bool killed_statement_reply = false;
     // A statement its worker parsed, started and published; it runs next.
     std::shared_ptr<StatementControl> started_statement;
-    // Set while the worker that keeps this connection has it blocking with
-    // kWorkerReceiveWaitMs receive and send timeouts; those are set once.
-    bool worker_blocking = false, worker_timeouts = false;
+    // Only the POSIX worker receive uses blocking mode. Its timeout is set once.
+    bool worker_blocking = false, worker_recv_timeout = false;
     // The client's address and "[address]:port": the socket's peer, or the
     // source a PROXY header carried. Set when the connection starts.
     std::string peer_address;
@@ -71,10 +81,10 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
 };
 static_assert(std::is_nothrow_move_constructible_v<ServerConnection>);
 static_assert(std::is_nothrow_move_assignable_v<ServerConnection>);
-class FeedIo : public std::enable_shared_from_this<FeedIo> {
+class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::Notifier {
   public:
     explicit FeedIo(ChunkServer& server);
-    ~FeedIo();
+    ~FeedIo() override;
     void Start();
     void Stop();
     void Wake() noexcept;
@@ -82,8 +92,9 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     // a change that only the poll loop acts on, such as a rights change.
     void WakePoll() noexcept;
     bool Add(std::shared_ptr<ServerConnection> connection);
-    bool RegisterSlot(std::shared_ptr<SlotWatch> state);
+    std::unique_ptr<SlotWatchReservation> ReserveSlot();
   private:
+    class ReservedSlot;
     friend struct FeedDeliveryTestAccess;
     friend struct AckDeadlineIoTestAccess;
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
@@ -99,12 +110,16 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
         bool close_immediate = false;
         bool closing = false; // Wait for the slot worker to release its claim before closing the socket.
         bool right_lost = false;
+        bool read_again = true, pull_again = false, write_blocked = false;
         std::size_t share = 0U, buffer_bytes = 0U;
         std::chrono::steady_clock::time_point next_progress{};
-        // Queued frames charged to the slot excess pool, and when this queue
-        // last made write progress while holding them.
+        // The deadline covers every member frame and manual excess-pool frames.
         std::size_t excess_frames = 0U;
-        std::chrono::steady_clock::time_point excess_progress{};
+        std::optional<std::chrono::steady_clock::time_point> write_progress{};
+        [[nodiscard]] bool IsMember() const {
+            const auto& slot = connection->session.slot_watch;
+            return slot && !slot->member_generation().empty();
+        }
         // An ordinary CHUNKS watch with unsent output merges its next pushes
         // here; `held` is a push read after them that waits for their frame.
         FeedChunksMerge merge;
@@ -113,7 +128,15 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
         std::shared_ptr<const std::string> area_reply{};
     };
     void Run();
+    // Returns true while the I/O owner still owns this socket.
+    bool Serve(Watch& watch, std::uint64_t token, short ready);
+    bool CloseWatch(Watch& watch, std::uint64_t token);
+    bool RemoveInterest(Watch& watch, std::uint64_t token);
+    short Interest(const Watch& watch) const;
+    server_detail::ConnectionDeadlines::TimePoint Deadline(const Watch& watch) const;
     void WakeCatchUp() noexcept;
+    void WakeSlotSocket(SlotWatch& slot) noexcept override;
+    void WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) noexcept override;
     void CatchUp();
     void Pull(Watch& watch, std::size_t share);
     void Read(Watch& watch);
@@ -124,26 +147,41 @@ class FeedIo : public std::enable_shared_from_this<FeedIo> {
     void ReleaseOutput(Watch& watch, const std::shared_ptr<SlotWatch>& slot);
     // Request cleanup without blocking I/O; ready only after the slot claim is released.
     bool ReadyToEnd(Watch& watch);
-    // Marks a watch dead when its excess-pool output made no write progress for the client I/O timeout;
-    // never while a closing watch waits for the worker.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> WriteDeadline(const Watch& watch) const;
+    // Marks a watch dead when deadline-covered output made no write progress for the client I/O timeout;
+    // never while cleanup or rebalance prevents the socket from writing.
     bool ExpireStalledWrite(Watch& watch, std::chrono::steady_clock::time_point now);
     void Reject(Watch& watch, std::string message);
     // Whether the user still has READ on the watched table: one atomic load
     // while the users are unchanged. A lost right ends the watch once.
     bool Permitted(Watch& watch);
     ChunkServer& server_;
-    server_detail::SocketPoller poller_;
+    server_detail::ReadinessPoller poller_;
+    std::atomic<bool> io_scan_{false};
     std::mutex mutex_;
     std::vector<std::shared_ptr<ServerConnection>> incoming_;
     std::thread thread_;
     std::mutex catchup_mutex_;
     std::condition_variable catchup_cv_;
-    bool catchup_stop_ = false, catchup_wake_ = false;
-    // Every subscription notifies through Wake. Only registered slot watches
-    // need the catch-up worker, and one signal covers its whole next scan.
+    bool catchup_stop_ = false, catchup_wake_ = false, catchup_pending_ = false;
+    // Shared source publications wake both owners. Slot output and released
+    // credit signal the watches that can use them.
     std::atomic<std::size_t> slot_count_{0};
     std::atomic<bool> catchup_signaled_{false};
-    std::vector<std::shared_ptr<SlotWatch>> slots_;
+    struct SlotWork {
+        std::shared_ptr<SlotWatch> state{};
+        std::optional<server_detail::ConnectionDeadlines::Entry> deadline{};
+        bool pending = false;
+    };
+    struct SlotTableWork {
+        std::size_t watches = 0U;
+        bool credit = false;
+        bool pool_turn = false;
+    };
+    std::map<std::uint64_t, SlotWork> slots_;
+    std::map<const Table*, SlotTableWork> slot_tables_;
+    std::size_t reserved_slots_ = 0U; // Reservations own both nodes until publication.
+    std::uint64_t next_slot_token_ = 0U;
     std::thread catchup_thread_;
 };
 }

@@ -37,6 +37,7 @@ using LogSink = std::function<void(const std::string&)>;
 void SetLogLevel(LogLevel level) noexcept;
 [[nodiscard]] LogLevel GetLogLevel() noexcept;
 
+void SetLogSink(LogSink sink);
 void SetLogSinkForTests(LogSink sink);
 void ResetLogSinkForTests();
 
@@ -45,6 +46,11 @@ void LogMessage(
     LogComponent component,
     std::string_view message,
     std::initializer_list<LogField> fields = {});
+
+// Bounded handoff for a producer that must keep moving even if the log sink
+// blocks. Drops newer lines when full and reports drops when the sink resumes.
+void DeferLogMessage(LogLevel level, LogComponent component, std::string_view message,
+                     std::initializer_list<LogField> fields = {}) noexcept;
 
 // Writes buffered log output now. INFO lines are not flushed one by one; a
 // line a reader waits for, such as the server's ready line, is followed by

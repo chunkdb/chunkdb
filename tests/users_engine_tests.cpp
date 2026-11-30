@@ -124,7 +124,7 @@ struct Server {
         const std::string server_first = first.substr(7, first.size() - 9);
         const auto final_message = chunkdb::scram::FinishClientLogin(login, password, server_first, binding_data);
         const std::string reply = Run(session, "AUTH $1", Parameters{final_message.message});
-        if (reply.rfind("%14\r\n", 0) == 0) {
+        if (reply.rfind("%15\r\n", 0) == 0) {
             assert(Contains(
                 reply,
                 "$16\r\nserver_signature\r\n$" + std::to_string(final_message.server_signature.size()) + "\r\n" +
@@ -136,7 +136,7 @@ struct Server {
     SessionState LoggedIn(const std::string& user, const std::string& password) {
         SessionState session;
         const std::string reply = Login(session, user, password);
-        assert(reply.rfind("%14\r\n", 0) == 0 && session.greeted && session.user == user);
+        assert(reply.rfind("%15\r\n", 0) == 0 && session.greeted && session.user == user);
         return session;
     }
 };
@@ -263,7 +263,7 @@ void TestUserLimitStatementsAndAdmissionHook() {
     server.users->Create("bot", chunkdb::scram::MakeVerifier("secret", std::vector<std::uint8_t>(16U, 7U), chunkdb::scram::kMinIterations), false);
     server.users->Grant("bot", "default", chunkdb::Right::kAdmin);
     const auto stale = server.Run(bot, "GET BLOCK 0 0 FROM default");
-    assert(stale.starts_with("-ERR NO_TABLE ") || stale.starts_with("-ERR AUTH_REQUIRED "));
+    assert(stale.starts_with("-ERR AUTH_REQUIRED reason=user_dropped ") && bot.close_after_reply);
     auto replacement = server.LoggedIn("bot", "secret");
     assert(replacement.user_incarnation > old_incarnation);
     ExpectReply(server.Run(replacement, "GET BLOCK 0 0 FROM default"), "_\r\n");
@@ -309,6 +309,17 @@ void TestRights() {
     assert(server.Run(bot, "SET BLOCK 0 0 IN world bits = b'1010'").rfind(":", 0) == 0);
     assert(server.Run(bot, "DELETE BLOCK 0 0 FROM world").rfind(":", 0) == 0);
     ExpectReply(server.Run(bot, "FLUSH WAL"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "PERMISSION_DENIED ADMIN on world");
+    ExpectError(server.Run(bot, "DROP INDEX IF EXISTS by_bits ON world"), "PERMISSION_DENIED ADMIN on world");
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON world TO bot"), "+OK\r\n");
+    ExpectError(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "feature_disabled");
+    ExpectError(server.Run(bot, "ENABLE FEATURE 'secondary_indexes'"), "PERMISSION_DENIED ADMIN on *");
+    ExpectReply(server.Run(admin, "ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    ExpectReply(server.Run(bot, "CREATE INDEX by_bits ON world (bits)"), "+OK\r\n");
+    assert(Contains(server.Run(bot, "DESCRIBE world"), "$7\r\nby_bits\r\n"));
+    ExpectReply(server.Run(admin, "DROP INDEX by_bits ON world"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE ADMIN ON world FROM bot"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT WRITE ON world TO bot"), "+OK\r\n");
     ExpectError(server.Run(bot, "ALTER TABLE world ADD COLUMN extra u8 NULL"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "DROP TABLE world"), "PERMISSION_DENIED ADMIN on world");
     ExpectError(server.Run(bot, "CREATE TABLE mine (bits bits(4)) CHUNK 4 x 4"), "PERMISSION_DENIED ADMIN on mine");
@@ -379,7 +390,7 @@ void TestServerRights() {
     // MONITOR: status statements over every table, without data or changes.
     assert(server.Run(mon, "SHOW METRICS").rfind("-ERR", 0) != 0);
     assert(server.Run(mon, "SHOW STATUS").starts_with("%7\r\n"));
-    assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%19\r\n"));
+    assert(server.Run(mon, "SHOW TABLE STATS world").starts_with("%22\r\n"));
     ExpectError(server.Run(mon, "SHOW TABLE STATS absent"), "NO_TABLE");
     const auto slots = server.Run(mon, "SHOW SLOTS");
     assert(slots.starts_with("*1\r\n") && Contains(slots, "consumer"));
@@ -442,7 +453,7 @@ void TestServerRights() {
     ExpectError(server.Run(mon, "RESTORE TABLE world FROM 'b1' AS world_other"),
                 "PERMISSION_DENIED BACKUP, MANAGES USERS or ADMIN on *");
 
-    // REPLICATION: APPLY and follower tables, without table rights.
+    // REPLICATION: APPLY, follower tables, and replication watches, without table rights.
     ExpectError(server.Run(rep, "SHOW METRICS"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "BACKUP TO 'b2'"), "PERMISSION_DENIED");
     ExpectError(server.Run(rep, "GET BLOCK 0 0 FROM world"), "NO_TABLE");
@@ -452,6 +463,19 @@ void TestServerRights() {
     const std::string follower = "CREATE TABLE copy (bits bits(4)) CHUNK 4 x 4 WITH follower = '" + std::string(32U, 'b') + "'";
     ExpectError(server.Run(admin, follower), "PERMISSION_DENIED REPLICATION");
     ExpectError(server.Run(rep, follower), "PERMISSION_DENIED ADMIN on copy");
+    assert(server.Run(rep, "WATCH world REPLICATION").starts_with("%2\r\n"));
+    assert(rep.watch_right && rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kHeld);
+    ExpectReply(server.Run(admin, "GRANT READ ON world TO rep"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE READ ON world FROM rep"), "+OK\r\n");
+    assert(rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kHeld);
+    auto promote_session = server.LoggedIn("rep", "pw");
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON copy TO rep"), "+OK\r\n");
+    ExpectReply(server.Run(promote_session, follower), "+OK\r\n");
+    ExpectReply(server.Run(admin, "REVOKE ADMIN ON copy FROM rep"), "+OK\r\n");
+    ExpectError(server.Run(promote_session, "PROMOTE TABLE copy"), "PERMISSION_DENIED ADMIN on copy");
+    ExpectError(server.Run(promote_session, "SET BLOCK 0 0 IN copy bits = b'1000'"), "INVALID_ARGUMENT reason=follower ");
+    assert(server.Run(admin, "PROMOTE TABLE copy").starts_with("%4\r\n"));
+    assert(server.Run(promote_session, "SET BLOCK 0 0 IN copy bits = b'1000'").front() == ':');
     const auto users = server.Run(admin, "SHOW USERS");
     assert(Contains(users, "$13\r\nserver_rights\r\n*1\r\n$7\r\nMONITOR\r\n"));
     assert(Contains(users, "$13\r\nserver_rights\r\n*1\r\n$6\r\nBACKUP\r\n"));
@@ -467,6 +491,8 @@ void TestServerRights() {
     ExpectError(server.Run(mon, "SHOW TABLE STATS world"), "NO_TABLE");
     ExpectReply(server.Run(mon, "SHOW SLOTS"), "*0\r\n");
     assert(chunkdb::ReadUsersFile(server.dir.path())->users.at("mon").server_rights == 0U);
+    ExpectReply(server.Run(admin, "REVOKE REPLICATION ON * FROM rep"), "+OK\r\n");
+    assert(rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kNoRight);
 }
 
 // GRANT ... ON prefix*: every table whose name starts with the prefix, also
@@ -560,19 +586,21 @@ void TestRenameTableGrants() {
     ExpectError(server.Run(carol, "ALTER TABLE archive RENAME TO logs"), "PERMISSION_DENIED ADMIN on logs");
 }
 
-// Runs `at_forget` on the second users change of this thread's rename: the
-// removal of the old name's grants, after they were copied to the new name.
-struct PauseRenameGrants final : chunkdb::MigrationTestHook {
-    std::atomic<int> calls{0};
-    std::function<void()> at_forget;
-    void Run(Point point, std::string_view) override {
-        if (point == Point::kBeforeUserUpdate && ++calls == 2) at_forget();
+// Runs `at_journal` once the grant journal of a rename or drop of `table` is
+// written, while the statement holds catalog admission.
+struct PauseAtGrantJournal final : chunkdb::MigrationTestHook {
+    std::string table;
+    std::function<void()> at_journal;
+    void Run(Point point, std::string_view name) override {
+        if (point == Point::kPrepared && name == table) at_journal();
     }
 };
 
-// RENAME TO takes back grants whose copy has an unknown outcome, leaves no
-// grants on the old name of a table it renamed but could not open, and a
-// REVOKE waits for the whole rename.
+// RENAME TO whose grant journal cannot be written keeps the table and its
+// grants; one renamed but not opened has its grants on the new name only; a
+// REVOKE waits for the whole rename. DROP TABLE removes the grants with the
+// table, and one whose journal cannot be written keeps both. Failed grant
+// publication after a durable rename fences the catalog until restart.
 void TestRenameGrantFailures() {
     Server server;
     SessionState admin = server.LoggedIn("admin", "secret");
@@ -581,33 +609,75 @@ void TestRenameGrantFailures() {
     ExpectReply(server.Run(admin, "CREATE USER bot VERIFIER $1", Parameters{VerifierText("pw")}), "+OK\r\n");
     ExpectReply(server.Run(admin, "GRANT WRITE ON logs TO bot"), "+OK\r\n");
     const auto grants = [&] { return server.users->Find("bot")->grants; };
+    const auto pending = server.dir.path() / "chunkdb.migration.pending";
     {
-        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        ExpectError(server.Run(admin, "ALTER TABLE logs RENAME TO archive"), "OUTCOME_UNKNOWN");
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_MIGRATION_DECISION_SYNC_FAIL_ONCE", "1");
+        ExpectError(server.Run(admin, "ALTER TABLE logs RENAME TO archive"), "INTERNAL");
     }
     assert(server.catalog->Find("logs") != nullptr && server.catalog->Find("archive") == nullptr);
     assert(grants().at("logs") == chunkdb::Right::kWrite && !grants().contains("archive"));
+    assert(!std::filesystem::exists(pending));
     {
         chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_RENAME_TABLE_OPEN_FAIL_ONCE", "1");
         ExpectError(server.Run(admin, "ALTER TABLE logs RENAME TO archive"), "INTERNAL");
     }
     assert(!grants().contains("logs") && grants().at("archive") == chunkdb::Right::kWrite);
+    assert(!std::filesystem::exists(pending));
     ExpectReply(server.Run(admin, "RECOVER TABLE archive"), "+OK\r\n");
 
-    PauseRenameGrants hook;
+    PauseAtGrantJournal hook;
+    hook.table = "archive";
     bool revoked_inside = false;
     std::future<std::string> revoke;
-    hook.at_forget = [&] {
+    hook.at_journal = [&] {
         revoke = std::async(std::launch::async, [&] { return server.Run(other_admin, "REVOKE WRITE ON archive FROM bot"); });
         revoked_inside = revoke.wait_for(std::chrono::milliseconds(300)) == std::future_status::ready;
     };
-    server.users->SetMigrationTestHook(&hook);
+    server.catalog->SetMigrationTestHook(&hook);
     ExpectReply(server.Run(admin, "ALTER TABLE archive RENAME TO store"), "+OK\r\n");
     ExpectReply(revoke.get(), "+OK\r\n");
-    server.users->SetMigrationTestHook(nullptr);
+    server.catalog->SetMigrationTestHook(nullptr);
     assert(!revoked_inside);
     // The REVOKE came after the rename, when the old name had no grants.
     assert(grants().size() == 1U && grants().at("store") == chunkdb::Right::kWrite);
+
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_MIGRATION_DECISION_SYNC_FAIL_ONCE", "1");
+        ExpectError(server.Run(admin, "DROP TABLE store"), "INTERNAL");
+    }
+    assert(server.catalog->Find("store") != nullptr && grants().at("store") == chunkdb::Right::kWrite);
+    assert(!std::filesystem::exists(pending));
+    ExpectReply(server.Run(admin, "DROP TABLE store"), "+OK\r\n");
+    assert(server.catalog->Find("store") == nullptr && grants().empty() && !std::filesystem::exists(pending));
+    // A table created again under the name inherits no grant.
+    ExpectReply(server.Run(admin, "CREATE TABLE store (bits bits(4)) CHUNK 4 x 4"), "+OK\r\n");
+    assert(grants().empty());
+
+    // The move has committed when publishing the new grants fails.
+    ExpectReply(server.Run(admin, "GRANT WRITE ON store TO bot"), "+OK\r\n");
+    const auto epoch = server.catalog->Require("store")->store_id();
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_CATALOG_GRANTS_WRITE_FAIL_ONCE", "1");
+        ExpectError(server.Run(admin, "ALTER TABLE store RENAME TO final"), "INTERNAL");
+    }
+    assert(!std::filesystem::exists(server.dir.path() / "tables" / "store"));
+    assert(std::filesystem::is_directory(server.dir.path() / "tables" / "final"));
+    assert(std::filesystem::exists(pending));
+    assert(!grants().contains("store") && grants().at("final") == chunkdb::Right::kWrite);
+    ExpectError(server.Run(admin, "CREATE TABLE store (bits bits(4)) CHUNK 4 x 4"),
+                "INTERNAL " + std::string(chunkdb::kMigrationRecoveryRequiredMessage));
+    server.engine.reset();
+    server.users.reset();
+    server.catalog.reset();
+    chunkdb::CatalogConfig config;
+    config.data_dir = server.dir.path();
+    chunkdb::TableCatalog recovered(config);
+    assert(!std::filesystem::exists(pending) && recovered.Find("store") == nullptr);
+    assert(recovered.Require("final")->store_id() == epoch);
+    const auto users = chunkdb::ReadUsersFile(config.data_dir);
+    assert(users.has_value());
+    const auto& recovered_grants = users->users.at("bot").grants;
+    assert(!recovered_grants.contains("store") && recovered_grants.at("final") == chunkdb::Right::kWrite);
 }
 
 // A rename moves only the grants on the table's own name: prefix grants
@@ -815,7 +885,7 @@ void TestStaleLoginAfterBindingRequirementChange() {
     }
 }
 
-// Logins bound to their TLS connection (docs/PROTOCOL.md): both binding
+// Logins bound to their TLS connection (docs/protocol/transport-and-greeting.md): both binding
 // types, a login made on another connection, and what a connection cannot
 // give.
 void TestChannelBinding() {
@@ -828,7 +898,7 @@ void TestChannelBinding() {
          {std::pair{chunkdb::scram::kTlsExporter, exporter}, std::pair{chunkdb::scram::kTlsServerEndPoint, end_point}}) {
         SessionState bound = TlsSession(exporter, end_point);
         const std::string reply = server.Login(bound, "admin", "secret", type, data);
-        assert(reply.rfind("%14\r\n", 0) == 0 && bound.greeted && bound.user == "admin");
+        assert(reply.rfind("%15\r\n", 0) == 0 && bound.greeted && bound.user == "admin");
         assert(Contains(reply, "$17\r\nstatement_timeout\r\n$15\r\nchannel_binding\r\n"));
 
         // The right password, bound to the connection of whoever relays it.
@@ -848,7 +918,7 @@ void TestChannelBinding() {
 
     // A login that is not bound stays possible unless something requires it.
     SessionState unbound = TlsSession(exporter, end_point);
-    assert(server.Login(unbound, "admin", "secret").rfind("%14\r\n", 0) == 0);
+    assert(server.Login(unbound, "admin", "secret").rfind("%15\r\n", 0) == 0);
 
     // A client that could bind but was told the server cannot: refused on
     // TLS, where this server can, and an ordinary login without TLS.
@@ -868,7 +938,7 @@ void TestChannelBinding() {
     ExpectError(
         server.Login(tls12, "admin", "secret", chunkdb::scram::kTlsExporter, exporter),
         "INVALID_ARGUMENT tls-exporter channel binding needs TLS 1.3");
-    assert(server.Login(tls12, "admin", "secret", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%14\r\n", 0) == 0);
+    assert(server.Login(tls12, "admin", "secret", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%15\r\n", 0) == 0);
     SessionState no_hash = TlsSession(exporter, {});
     ExpectError(
         server.Login(no_hash, "admin", "secret", chunkdb::scram::kTlsServerEndPoint, end_point),
@@ -896,7 +966,7 @@ void TestRequiredChannelBinding() {
         SessionState plain;
         ExpectError(strict.Login(plain, "admin", "secret"), "AUTH_REQUIRED reason=channel_binding");
         SessionState bound = TlsSession(exporter, end_point);
-        assert(strict.Login(bound, "admin", "secret", chunkdb::scram::kTlsExporter, exporter).rfind("%14\r\n", 0) == 0);
+        assert(strict.Login(bound, "admin", "secret", chunkdb::scram::kTlsExporter, exporter).rfind("%15\r\n", 0) == 0);
     }
 
     Server server;
@@ -917,7 +987,7 @@ void TestRequiredChannelBinding() {
     ExpectReply(server.Login(plain, "bot", "hunter2"), kWrongLogin);
     assert(!unbound.greeted && !plain.greeted);
     SessionState bound = TlsSession(exporter, end_point);
-    assert(server.Login(bound, "bot", "hunter2", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%14\r\n", 0) == 0);
+    assert(server.Login(bound, "bot", "hunter2", chunkdb::scram::kTlsServerEndPoint, end_point).rfind("%15\r\n", 0) == 0);
 
     // At the user's connection limit, which `bound` reaches, an unbound login
     // with the right password still fails like a wrong one, and a login
@@ -937,7 +1007,7 @@ void TestRequiredChannelBinding() {
     ExpectError(server.Run(bound, "ALTER USER bot NO REQUIRE CHANNEL BINDING"), "PERMISSION_DENIED MANAGES USERS");
     ExpectReply(server.Run(admin, "ALTER USER bot NO REQUIRE CHANNEL BINDING"), "+OK\r\n");
     SessionState relaxed;
-    assert(server.Login(relaxed, "bot", "hunter2").rfind("%14\r\n", 0) == 0);
+    assert(server.Login(relaxed, "bot", "hunter2").rfind("%15\r\n", 0) == 0);
     ExpectReply(server.Run(admin, "ALTER USER bot REQUIRE CHANNEL BINDING"), "+OK\r\n");
     SessionState again;
     ExpectReply(server.Login(again, "bot", "hunter2"), kWrongLogin);
@@ -962,14 +1032,14 @@ void TestCredentialsChangedDuringLogin() {
         const auto final_message =
             chunkdb::scram::FinishClientLogin(login, password, first.substr(7, first.size() - 9));
         const std::string reply = server.Run(session, "AUTH $1", Parameters{final_message.message});
-        assert(session.greeted == (reply.rfind("%14\r\n", 0) == 0));
+        assert(session.greeted == (reply.rfind("%15\r\n", 0) == 0));
         return reply;
     };
 
     // A change that leaves the credentials alone does not stop the login.
     assert(login_around("hunter2", [&] {
         ExpectReply(server.Run(admin, "GRANT READ ON default TO bot"), "+OK\r\n");
-    }).rfind("%14\r\n", 0) == 0);
+    }).rfind("%15\r\n", 0) == 0);
 
     // A new verifier: the old password no longer logs in.
     ExpectReply(login_around("hunter2", [&] {
@@ -1100,11 +1170,11 @@ void TestTwoVerifiersDuringLogin() {
         change();
         const auto final_message = chunkdb::scram::FinishClientLogin(login, password, first.substr(7, first.size() - 9));
         const std::string reply = server.Run(session, "AUTH $1", Parameters{final_message.message});
-        assert(session.greeted == (reply.rfind("%14\r\n", 0) == 0));
+        assert(session.greeted == (reply.rfind("%15\r\n", 0) == 0));
         return std::make_pair(reply, session.failed_auth_attempts);
     };
     const auto added = login_around("old", [&] { server.users->AddVerifier("bot", verifier("new")); });
-    assert(added.first.rfind("%14\r\n", 0) == 0 && added.second == 0U);
+    assert(added.first.rfind("%15\r\n", 0) == 0 && added.second == 0U);
     const auto removed = login_around("old", [&] { server.users->DropOldVerifier("bot"); });
     ExpectReply(removed.first, kWrongLogin);
     assert(removed.second == 1U);
@@ -1119,12 +1189,32 @@ void TestTwoVerifiersDuringLogin() {
 void TestWithoutUsers() {
     Server server(false);
     SessionState session;
-    assert(server.Run(session, "HELLO 3").rfind("%14\r\n", 0) == 0);
+    assert(server.Run(session, "HELLO 3").rfind("%15\r\n", 0) == 0);
     assert(Contains(server.Run(session, "SHOW TABLES"), "default"));
     ExpectReply(server.Run(session, "GET BLOCK 0 0 FROM default"), "_\r\n");
     ExpectError(server.Run(session, "CREATE USER bot VERIFIER $1", Parameters{VerifierText("x")}), "runs without users");
     SessionState named;
     ExpectError(server.Run(named, "HELLO 3 USER bot $1", Parameters{std::string("n,,n=bot,r=abc")}), "runs without users");
+}
+
+void TestTableGrantsWithAuthenticationDisabled() {
+    Server server(false);
+    {
+        chunkdb::UserRegistry users(server.dir.path(),
+            std::make_pair(std::string("admin"), chunkdb::scram::ParseVerifier(VerifierText("secret"))),
+            std::array<std::uint8_t, 32>{7});
+        users.Grant("admin", "default", chunkdb::Right::kWrite);
+    }
+    SessionState session;
+    assert(server.Run(session, "HELLO 3").starts_with("%"));
+    ExpectError(server.Run(session, "SHOW USERS"), "runs without users");
+    ExpectReply(server.Run(session, "ALTER TABLE default RENAME TO renamed"), "+OK\r\n");
+    const auto renamed = chunkdb::ReadUsersFile(server.dir.path());
+    assert(renamed && !renamed->users.at("admin").grants.contains("default"));
+    assert(renamed->users.at("admin").grants.at("renamed") == chunkdb::Right::kWrite);
+    ExpectReply(server.Run(session, "DROP TABLE renamed"), "+OK\r\n");
+    const auto dropped = chunkdb::ReadUsersFile(server.dir.path());
+    assert(dropped && !dropped->users.at("admin").grants.contains("renamed"));
 }
 
 // A data directory opened read-only: user and right statements are refused
@@ -1179,6 +1269,7 @@ void TestReadOnly() {
     refused(bot, "ALTER USER bot VERIFIER $1", Parameters{VerifierText("y")});
     refused(admin, "ALTER USER bot MANAGES USERS");
     refused(admin, "DROP USER bot");
+    refused(admin, "PROMOTE TABLE default");
     // A user without the right gets the same answer.
     refused(bot, "DROP USER admin");
     ExpectError(server.Run(admin, "GRANT READ ON default TO bot"),
@@ -1289,7 +1380,8 @@ void TestSessionControls() {
     ExpectReply(server.Run(admin, "KILL CONNECTION 71"), "%1\r\n$6\r\nkilled\r\n#f\r\n");
     assert(!admin.close_after_reply);
     callbacks->kill = [&](const auto&, std::uint64_t id) { assert(id == bot.connection_id); return true; };
-    ExpectReply(server.Run(bot, "KILL CONNECTION " + std::to_string(bot.connection_id)), "%1\r\n$6\r\nkilled\r\n#t\r\n");
+    ExpectReply(server.Run(bot, "KILL CONNECTION " + std::to_string(bot.connection_id)),
+        "%2\r\n$6\r\nkilled\r\n#t\r\n$6\r\nreason\r\n$9\r\nself_kill\r\n");
     assert(bot.close_after_reply);
     bot.close_after_reply = false;
     callbacks->enumerate = [&](const auto& access, const auto& visitor) {
@@ -1373,6 +1465,7 @@ int main(int argc, char** argv) {
     TestTwoVerifiers();
     TestTwoVerifiersDuringLogin();
     TestWithoutUsers();
+    TestTableGrantsWithAuthenticationDisabled();
     TestReadOnly();
     return 0;
 }

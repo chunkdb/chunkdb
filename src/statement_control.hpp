@@ -44,6 +44,10 @@ class StatementControl {
     [[nodiscard]] Phase phase() const;
     [[nodiscard]] bool decision_entered() const;
     [[nodiscard]] std::optional<Clock::time_point> deadline() const noexcept { return deadline_; }
+    // I/O can reuse its monotonic clock sample for all ordinary timers.
+    [[nodiscard]] Clock::time_point DeadlineNow(Clock::time_point sampled_now) const noexcept {
+        return now_ == &Clock::now ? sampled_now : now_();
+    }
     [[nodiscard]] std::stop_token StopToken();
     // The statement's latest progress, for SHOW CONNECTIONS; std::nullopt
     // until it reports one and again once it completes.

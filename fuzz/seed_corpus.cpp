@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
                 model, SerializeChunkImage(geometry, fuzz::kCoord, payload, presence,
                     compression, 42U, 1727786400123ULL, fuzz::kId));
         }
-        auto wal = BuildWalHeader(fuzz::kCoord, fuzz::kId, kKnownFeatures);
+        auto wal = BuildWalHeader(fuzz::kCoord, fuzz::kId, kTableBaselineFeatures);
         ModelFixture("wal", name + "-header", model, wal);
         auto state = BuildChunkStateBytes(geometry, payload, presence);
         WalFrameBuilder frame(&wal, 1U, Text("fixture"), "admin");
@@ -72,14 +72,18 @@ int main(int argc, char** argv) {
     }
     // Equivalent to manifest, slot-record and migration-record unit fixtures.
     const auto& geometry = fuzz::Model(1U);
-    StoreManifest manifest{kKnownFeatures, geometry.config(), fuzz::kId,
+    StoreManifest manifest{kTableBaselineFeatures, geometry.config(), fuzz::kId,
         EncodeTableOptions(TableOptions{}), geometry.layout().schema()};
-    // The commit_groups bit in kKnownFeatures requires the owner scope it binds.
+    // The commit_groups bit requires the owner scope it binds.
     const CommitOwnerScope owner{fuzz::kId, {17U}, CommitOwnerRole::kCatalog};
     manifest.commit_owner = owner;
     const auto before = SerializeStoreManifest(manifest);
     Fixture("manifest", "table", before);
-    Fixture("manifest", "directory", SerializeDataDirManifest({kKnownFeatures, fuzz::kId, {}, owner}));
+    Fixture("manifest", "directory", SerializeDataDirManifest({kDefaultFeatures, fuzz::kId, {}, owner}));
+    auto indexed = manifest;
+    indexed.features.incompat |= kFeatureSecondaryIndexes;
+    indexed.indexes.push_back({.name = "by_value", .id = 1U, .column_id = manifest.schema.columns.front().id});
+    Fixture("manifest", "indexed-table", SerializeStoreManifest(indexed));
     Fixture("slots", "active-lost", SerializeFeedSlotRecords(
         {fuzz::kId, 987U, {{"consumer_1", 123U, false}, {"lost", 456U, true}}}));
     Fixture("slots", "owned-filtered", SerializeFeedSlotRecords({fuzz::kId, 987U,
@@ -101,7 +105,9 @@ int main(int argc, char** argv) {
         {std::string(kMigrationsFileName), std::nullopt, ledger}};
     Fixture("migrations", "journal", EncodeMigrationJournal(journal));
     Fixture("backup", "marker", SerializeBackupRecord({123U,
-        {{"default", fuzz::kId, 3U}}, {{"chunkdb.manifest", 44U, 0U}, {"chunkdb.users", 100U, 1U}}}));
+        {{"default", fuzz::kId, 3U}}, {{"chunkdb.manifest", 44U, 0U}, {"chunkdb.users", 100U, 1U}}, {}}));
+    Fixture("backup", "marker_skipped", SerializeBackupRecord({123U, {{"default", fuzz::kId, 3U}},
+        {{"chunkdb.manifest", 44U, 0U}}, {{"default", 3U, ChunkCoord{-1, 2, 3}, "wal_damaged", {}, {}}}}));
     // Request examples from the parser and server's framing/login fixtures.
     unsigned index = 0U;
     // Statements from the CQL reference pages and the parser tests.

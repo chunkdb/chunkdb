@@ -115,10 +115,8 @@ Later access to a table uses that original cut rather than taking a new snapshot
 Tables created after the cut cannot silently join that transaction.
 Only touched table identities are required to remain valid at commit.
 
-Snapshot registration briefly drains existing table mutation admission in stable table order and then captures the vector under the directory publication gate.
-This admission pause keeps the same store owner and leaves feed senders attached; it does not use the DDL path that stops or replaces a store.
-It registers history before producers resume, so a completed cut never relies on a discarded before-state.
-Metadata admission excludes concurrent multi-table lease acquisition while that ordered drain runs.
+Session capture registers candidate snapshots and verifies a common completed boundary without draining ordinary table admission. It records an unavailable entry when a table cannot certify that cut.
+Active group publication will also require a directory gate to keep a vector from straddling publication of its member revisions.
 No directory publication gate is held while waiting for table leases to drain.
 Ordinary single-table writes use their existing table admission and do not acquire the directory gate.
 Snapshot registration cost is measured separately from the unused single-write path.
@@ -191,10 +189,11 @@ The inventory and pending reservations obey the byte bound even when old seals r
 Inventory replacement keeps the old checked generation until the new generation and its publication are durable.
 Every separately named new inventory object and its parent directory are synced before publishing a reference to that generation.
 
-A tag is at most 256 bytes and an explicit tag overrides the HELLO default.
-BEGIN captures the session default, and explicit tags on BEGIN or successful transactional writes must agree byte-for-byte for the entire group.
-The first explicit tag can replace the captured default; a conflicting explicit tag refuses that statement without changing private data or the chosen group tag.
-The checked group decision owns the tag and catch-up obtains it from the retained group seal.
+A tag is at most 256 bytes. An explicit tag on a standalone write or BEGIN overrides the HELLO default.
+BEGIN fixes the transaction's tag. An explicit tag on a later write must match the chosen tag byte-for-byte, including whether a tag is present.
+A conflicting explicit tag refuses the statement without changing private data or the chosen group tag.
+The grouped-write design puts the tag in the checked group decision and catch-up obtains it from the retained group seal.
+The current ungrouped write and single-table intent paths store tags in the [WRITE_TAG WAL TLV](../storage-format/wal-frames.md#frames-and-records).
 Admission, rollback, uncertain outcomes, crash recovery and split restore receive independent failure tests.
 
 ## Failure and acceptance checks

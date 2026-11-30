@@ -1,13 +1,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -31,7 +29,9 @@
 #include "server_socket.hpp"
 #include "audit_log.hpp"
 #include "crypto.hpp"
+#include "decimal.hpp"
 #include "scram.hpp"
+#include "secret_file.hpp"
 #include "user_registry.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/uri.hpp"
@@ -59,59 +59,8 @@ void OnHangup(int) {
 }
 #endif
 
-// 0 asks the system for a free port, which the ready line names.
-std::uint16_t ParsePort(const std::string& value) {
-    std::size_t consumed = 0;
-    const int port = std::stoi(value, &consumed, 10);
-    if (consumed != value.size() || port < 0 || port > 65535) {
-        throw std::invalid_argument("invalid port: " + value);
-    }
-    return static_cast<std::uint16_t>(port);
-}
-
-// A decimal integer from `min` to `max`; the largest size_t means no upper
-// bound.
-std::size_t ParseBounded(const std::string& value, const char* flag, std::size_t min, std::size_t max) {
-    std::size_t parsed = 0;
-    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
-    if (result.ec != std::errc() || result.ptr != value.data() + value.size() || parsed < min || parsed > max) {
-        const std::string expected = max == std::numeric_limits<std::size_t>::max()
-            ? std::to_string(min) + " or more"
-            : std::to_string(min) + " to " + std::to_string(max);
-        throw std::invalid_argument(std::string("invalid ") + flag + ": " + value + " (expected " + expected + ")");
-    }
-    return parsed;
-}
-
-std::size_t ParseSize(const std::string& value, const char* field_name) {
-    std::size_t consumed = 0;
-    const unsigned long long parsed = std::stoull(value, &consumed, 10);
-    if (consumed != value.size() || parsed == 0) {
-        throw std::invalid_argument(std::string("invalid ") + field_name + ": " + value);
-    }
-    return static_cast<std::size_t>(parsed);
-}
-
-// The first line of a file holding a secret (a password), without its line
-// ending.
-std::string ReadSecretFile(const std::string& path, const char* what) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::invalid_argument(std::string("failed to open ") + what + " file: " + path);
-    }
-    std::string secret;
-    std::getline(input, secret);
-    if (!secret.empty() && secret.back() == '\r') {
-        secret.pop_back();
-    }
-    if (secret.empty()) {
-        throw std::invalid_argument(std::string(what) + " file is empty: " + path);
-    }
-    return secret;
-}
-
 bool IsLoopbackBindAddress(const std::string& host) {
-    return host == "localhost" || host == "::1" || host == "[::1]" ||
+    return host == "localhost" || host == "::1" ||
            host == "127.0.0.1" || host.rfind("127.", 0) == 0;
 }
 
@@ -182,6 +131,14 @@ void PrintUsage() {
         << "      statements that change anything are refused.\n"
         << "  --backup-dir <path>\n"
         << "      BACKUP destinations must be relative to this directory; unset disables BACKUP.\n"
+        << "  --archive-dir <path>\n"
+        << "  --archive-command <command>\n"
+        << "      Copy every sealed WAL segment to this directory, or run the command for\n"
+        << "      each file with %p its local path and %f its archive name.\n"
+        << "  --archive-interval-ms <n>\n"
+        << "      How often every table is sealed and shipped (default 60000).\n"
+        << "  --archive-retention-ms <n>\n"
+        << "      How long --archive-dir keeps seal records and segments (default 0, all).\n"
         << "  --durability <relaxed|fsync-wal|fsync-checkpoint>\n"
         << "  --checkpoint-updates <n>\n"
         << "  --checkpoint-wal-bytes <n>\n"
@@ -210,6 +167,7 @@ int main(int argc, char** argv) {
     try {
         chunkdb::ServerConfig server_config;
         chunkdb::StoreConfig store_config;
+        chunkdb::WalArchiveConfig wal_archive;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
@@ -234,6 +192,12 @@ int main(int argc, char** argv) {
         std::optional<std::string> admin_password_file;
         server_config.worker_threads = fallback_worker_count ? 4 : static_cast<std::size_t>(hw_threads);
 
+        constexpr std::size_t kDayMs = 86400000U;
+        constexpr auto kMaxIntervalMs = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+        // The server-wide byte budgets use at most 2^60 to leave room for arithmetic.
+        constexpr auto kMaxByteBudget = static_cast<std::size_t>(std::min<std::uint64_t>(
+            std::numeric_limits<std::size_t>::max(), std::uint64_t{1} << 60U));
+
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             auto require_value = [&](const char* name) -> std::string {
@@ -244,119 +208,85 @@ int main(int argc, char** argv) {
                 return argv[i];
             };
 
+            const auto number = [&](std::size_t min = 1U,
+                                    std::size_t max = std::numeric_limits<std::size_t>::max()) {
+                return chunkdb::ParseBounded(require_value(arg.c_str()), arg, min, max);
+            };
             if (arg == "--host") {
                 server_config.host = require_value("--host");
             } else if (arg == "--port") {
-                server_config.port = ParsePort(require_value("--port"));
+                server_config.port = static_cast<std::uint16_t>(number(0U, 65535U));
             } else if (arg == "--workers") {
-                server_config.worker_threads = ParseSize(require_value("--workers"), "workers");
+                server_config.worker_threads = number();
                 workers_overridden = true;
             } else if (arg == "--client-io-timeout-ms") {
-                server_config.client_io_timeout_ms =
-                    ParseSize(require_value("--client-io-timeout-ms"), "client-io-timeout-ms");
+                server_config.client_io_timeout_ms = number(1U, kDayMs);
             } else if (arg == "--idle-connection-timeout-ms") {
-                server_config.idle_connection_timeout_ms =
-                    ParseSize(require_value("--idle-connection-timeout-ms"), "idle-connection-timeout-ms");
+                server_config.idle_connection_timeout_ms = number(1U, kDayMs);
             } else if (arg == "--statement-timeout-ms") {
-                server_config.statement_timeout_ms =
-                    ParseBounded(require_value("--statement-timeout-ms"), "--statement-timeout-ms", 0U, 86400000U);
+                server_config.statement_timeout_ms = number(0U, chunkdb::kMaxStatementTimeoutMs);
             } else if (arg == "--max-pending-clients") {
-                server_config.max_pending_clients =
-                    ParseSize(require_value("--max-pending-clients"), "max-pending-clients");
+                server_config.max_pending_clients = number();
             } else if (arg == "--feed-buffer-bytes") {
-                server_config.feed_buffer_bytes = ParseSize(require_value("--feed-buffer-bytes"), "feed-buffer-bytes");
+                server_config.feed_buffer_bytes = number();
             } else if (arg == "--tcp-keepalive-ms") {
-                const auto value = require_value("--tcp-keepalive-ms");
-                std::uint64_t parsed = 0U;
-                const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
-                if (result.ec != std::errc() || result.ptr != value.data() + value.size() || parsed == 0U ||
-                    parsed > chunkdb::server_detail::kMaxTcpKeepaliveMs)
-                    throw std::invalid_argument("invalid --tcp-keepalive-ms: " + value);
-                server_config.tcp_keepalive_ms = static_cast<std::size_t>(parsed);
+                server_config.tcp_keepalive_ms = number(1U, chunkdb::server_detail::kMaxTcpKeepaliveMs);
             } else if (arg == "--feed-progress-ms") {
-                const auto value = require_value("--feed-progress-ms");
-                std::uint64_t parsed = 0U;
-                const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
-                if (result.ec != std::errc() || result.ptr != value.data() + value.size() || parsed == 0U ||
-                    parsed > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
-                    throw std::invalid_argument("invalid --feed-progress-ms: " + value);
-                server_config.feed_progress_ms = static_cast<std::size_t>(parsed);
+                server_config.feed_progress_ms = number(1U, kMaxIntervalMs);
             } else if (arg == "--feed-linger-ms") {
-                const auto value = require_value("--feed-linger-ms");
-                std::uint64_t parsed = 0U;
-                const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
-                if (result.ec != std::errc() || result.ptr != value.data() + value.size() ||
-                    parsed > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
-                    throw std::invalid_argument("invalid --feed-linger-ms: " + value);
-                server_config.feed_linger_ms = static_cast<std::size_t>(parsed);
+                server_config.feed_linger_ms = number(0U, kMaxIntervalMs);
             } else if (arg == "--max-watches") {
-                server_config.max_watches = ParseSize(require_value("--max-watches"), "max-watches");
-            } else if (arg == "--slot-max-bytes" || arg == "--slot-sync-ms") {
-                const auto value = require_value(arg.c_str());
-                std::size_t parsed = 0;
-                const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
-                if (result.ec != std::errc() || result.ptr != value.data() + value.size() || parsed == 0U ||
-                    (arg == "--slot-sync-ms" && parsed > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))) {
-                    throw std::invalid_argument("invalid " + arg + ": " + value);
-                }
-                if (arg == "--slot-max-bytes") store_config.slot_max_bytes = parsed;
-                else store_config.slot_sync_interval = std::chrono::milliseconds(parsed);
+                server_config.max_watches = number();
+            } else if (arg == "--slot-max-bytes") {
+                store_config.slot_max_bytes = number();
+            } else if (arg == "--slot-sync-ms") {
+                store_config.slot_sync_interval = std::chrono::milliseconds(number(1U, kMaxIntervalMs));
             } else if (arg == "--max-handshakes-per-ip") {
-                server_config.max_handshakes_per_ip = ParseBounded(require_value("--max-handshakes-per-ip"),
-                    "--max-handshakes-per-ip", 0U, std::numeric_limits<std::size_t>::max());
+                server_config.max_handshakes_per_ip = number(0U);
             } else if (arg == "--max-line-bytes") {
-                server_config.max_line_bytes =
-                    ParseSize(require_value("--max-line-bytes"), "max-line-bytes");
+                server_config.max_line_bytes = number(1U, std::numeric_limits<std::size_t>::max() - 4096U);
             } else if (arg == "--max-unparsed-parameter-bytes") {
-                server_config.max_unparsed_parameter_bytes =
-                    ParseSize(require_value("--max-unparsed-parameter-bytes"), "max-unparsed-parameter-bytes");
+                server_config.max_unparsed_parameter_bytes = number();
             } else if (arg == "--max-area-chunks" || arg == "--max-area-response-bytes" ||
                        arg == "--txn-max-written-chunks" || arg == "--txn-max-read-chunks") {
-                const auto value = require_value(arg.c_str());
-                std::size_t parsed = 0U;
-                const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
-                if (result.ec != std::errc() || result.ptr != value.data() + value.size() || parsed == 0U)
-                    throw std::invalid_argument("invalid " + arg + ": " + value);
+                const auto parsed = number();
                 if (arg == "--max-area-chunks") store_config.query_limits.max_area_chunks = parsed;
                 else if (arg == "--max-area-response-bytes") store_config.query_limits.max_area_response_bytes = parsed;
                 else if (arg == "--txn-max-written-chunks") store_config.query_limits.txn_max_written_chunks = parsed;
                 else store_config.query_limits.txn_max_read_chunks = parsed;
             } else if (arg == "--txn-max-duration-ms") {
-                engine_config.txn_max_duration = std::chrono::milliseconds(
-                    ParseSize(require_value("--txn-max-duration-ms"), "txn-max-duration-ms"));
+                using MillisecondsRep = std::chrono::milliseconds::rep;
+                const auto duration = chunkdb::ParseBounded<std::uint64_t>(
+                    require_value(arg.c_str()), arg, 1U, chunkdb::kMaxTxnDuration.count());
+                engine_config.txn_max_duration = std::chrono::milliseconds(static_cast<MillisecondsRep>(duration));
             } else if (arg == "--txn-max-bytes") {
-                engine_config.txn_max_bytes = ParseSize(require_value("--txn-max-bytes"), "txn-max-bytes");
+                engine_config.txn_max_bytes = number();
             } else if (arg == "--txn-total-bytes") {
-                engine_config.txn_total_bytes = ParseSize(require_value("--txn-total-bytes"), "txn-total-bytes");
+                engine_config.txn_total_bytes = number();
             } else if (arg == "--cache-max-bytes" || arg == "--feed-total-bytes" ||
                        arg == "--txn-history-total-bytes" || arg == "--min-free-disk-bytes") {
-                // Zero turns a limit off; 2^60 bounds the arithmetic around it.
-                const auto parsed = ParseBounded(require_value(arg.c_str()), arg.c_str(), 0U, std::size_t{1} << 60U);
+                const auto parsed = number(0U, kMaxByteBudget);
                 if (arg == "--cache-max-bytes") store_config.byte_limits.cache_max_bytes = parsed;
                 else if (arg == "--feed-total-bytes") store_config.byte_limits.feed_total_bytes = parsed;
                 else if (arg == "--txn-history-total-bytes") store_config.byte_limits.txn_history_total_bytes = parsed;
                 else min_free_disk_bytes = parsed;
             } else if (arg == "--disk-check-ms") {
-                disk_check_ms = ParseBounded(require_value("--disk-check-ms"), "--disk-check-ms", 1U, 86400000U);
+                disk_check_ms = number(1U, kDayMs);
             } else if (arg == "--txn-history-bytes") {
-                store_config.txn_history_bytes = ParseSize(require_value("--txn-history-bytes"), "txn-history-bytes");
+                store_config.txn_history_bytes = number();
             } else if (arg == "--log-level") {
                 log_level = chunkdb::ParseLogLevel(require_value("--log-level"));
             } else if (arg == "--audit-log") {
                 audit_log_path = require_value("--audit-log");
                 if (audit_log_path->empty()) throw std::invalid_argument("--audit-log must not be empty");
             } else if (arg == "--slow-statement-ms") {
-                engine_config.slow_statement_ms =
-                    ParseBounded(require_value("--slow-statement-ms"), "--slow-statement-ms", 0U, 86400000U);
+                engine_config.slow_statement_ms = number(0U, kDayMs);
             } else if (arg == "--auth-max-failures-per-connection") {
-                engine_config.max_auth_failures = ParseBounded(
-                    require_value("--auth-max-failures-per-connection"), "--auth-max-failures-per-connection", 1U, 1000U);
+                engine_config.max_auth_failures = number(1U, 1000U);
             } else if (arg == "--auth-ban-failures") {
-                engine_config.max_auth_failures_per_ip =
-                    ParseBounded(require_value("--auth-ban-failures"), "--auth-ban-failures", 0U, 1000000U);
+                engine_config.max_auth_failures_per_ip = number(0U, 1000000U);
             } else if (arg == "--auth-ban-ms") {
-                engine_config.auth_failure_ban_ms =
-                    ParseBounded(require_value("--auth-ban-ms"), "--auth-ban-ms", 1U, 86400000U);
+                engine_config.auth_failure_ban_ms = number(1U, kDayMs);
             } else if (arg == "--proxy-protocol") {
                 const auto mode = require_value("--proxy-protocol");
                 if (mode != "off" && mode != "v2") throw std::invalid_argument("--proxy-protocol is off or v2, got " + mode);
@@ -380,6 +310,17 @@ int main(int argc, char** argv) {
                 store_config.data_dir = require_value("--data-dir");
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
+            } else if (arg == "--archive-dir") {
+                wal_archive.directory = require_value("--archive-dir");
+                if (wal_archive.directory.empty()) throw std::invalid_argument("--archive-dir must not be empty");
+            } else if (arg == "--archive-command") {
+                wal_archive.command = require_value("--archive-command");
+                if (wal_archive.command.empty()) throw std::invalid_argument("--archive-command must not be empty");
+            } else if (arg == "--archive-interval-ms") {
+                wal_archive.interval = std::chrono::milliseconds(number(100U, kDayMs));
+            } else if (arg == "--archive-retention-ms") {
+                wal_archive.retention = std::chrono::milliseconds(
+                    number(0U, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
             } else if (arg == "--backup-dir") {
                 engine_config.backup_dir = require_value("--backup-dir");
                 if (engine_config.backup_dir.empty())
@@ -388,23 +329,18 @@ int main(int argc, char** argv) {
                 store_config.durability_mode = chunkdb::ParseDurabilityMode(require_value("--durability"));
                 option_fields |= chunkdb::kOptionFieldDurabilityMode;
             } else if (arg == "--checkpoint-updates") {
-                store_config.checkpoint_update_interval =
-                    ParseSize(require_value("--checkpoint-updates"), "checkpoint-updates");
+                store_config.checkpoint_update_interval = number();
                 option_fields |= chunkdb::kOptionFieldCheckpointUpdates;
             } else if (arg == "--checkpoint-wal-bytes") {
-                store_config.checkpoint_wal_bytes =
-                    ParseSize(require_value("--checkpoint-wal-bytes"), "checkpoint-wal-bytes");
+                store_config.checkpoint_wal_bytes = number();
                 option_fields |= chunkdb::kOptionFieldCheckpointWalBytes;
             } else if (arg == "--wal-group-commit-updates") {
-                store_config.wal_group_commit_updates =
-                    ParseSize(require_value("--wal-group-commit-updates"), "wal-group-commit-updates");
+                store_config.wal_group_commit_updates = number();
                 option_fields |= chunkdb::kOptionFieldWalGroupCommitUpdates;
             } else if (arg == "--max-loaded-chunks") {
-                store_config.max_loaded_chunks =
-                    ParseSize(require_value("--max-loaded-chunks"), "max-loaded-chunks");
+                store_config.max_loaded_chunks = number();
             } else if (arg == "--max-open-wal-streams") {
-                store_config.max_open_wal_streams =
-                    ParseSize(require_value("--max-open-wal-streams"), "max-open-wal-streams");
+                store_config.max_open_wal_streams = number();
             } else if (arg == "--checkpoint-compression") {
                 store_config.checkpoint_compression =
                     chunkdb::ParseCheckpointCompression(require_value("--checkpoint-compression"));
@@ -412,11 +348,9 @@ int main(int argc, char** argv) {
             } else if (arg == "--background-maintenance") {
                 store_config.background_maintenance = true;
             } else if (arg == "--maintenance-workers") {
-                store_config.maintenance_workers = ParseSize(require_value("--maintenance-workers"), "maintenance-workers");
+                store_config.maintenance_workers = number();
             } else if (arg == "--background-checkpoint-queue-limit") {
-                store_config.background_checkpoint_queue_limit = ParseSize(
-                    require_value("--background-checkpoint-queue-limit"),
-                    "background-checkpoint-queue-limit");
+                store_config.background_checkpoint_queue_limit = number();
             } else if (arg == "--listen-uri") {
                 const auto parsed_uri = chunkdb::ParseConnectionUri(require_value("--listen-uri"), chunkdb::UriUse::kListen);
                 server_config.host = parsed_uri.host;
@@ -466,7 +400,7 @@ int main(int argc, char** argv) {
             }
             std::optional<std::string> password;
             if (admin_password_file.has_value()) {
-                password = ReadSecretFile(*admin_password_file, "admin password");
+                password = chunkdb::ReadFirstLineSecret(*admin_password_file, "admin password");
             } else if (env_password != nullptr && env_password[0] != '\0') {
                 password = env_password;
             }
@@ -537,14 +471,9 @@ int main(int argc, char** argv) {
 #endif
 
 #ifndef _WIN32
-        // Automatically fit max_open_wal_streams and max_pending_clients
-        // within the process fd budget so users never hit mysterious EMFILE
-        // errors. The budget is split: WAL streams get half, server sockets
-        // get the rest (after reserving a small amount for system fds).
-        //
-        // Without this, a server with default max_pending_clients=1024 on a
-        // system with ulimit=1024 would try to hold 992 WAL fds + 1028
-        // socket fds simultaneously, inevitably hitting EMFILE.
+        // Reserve headroom for other descriptors when sizing the WAL stream
+        // pool and the worker queue. The queue holds statements and does not
+        // bound the number of open client sockets.
         {
             struct rlimit fd_limit {};
             if (getrlimit(RLIMIT_NOFILE, &fd_limit) == 0 &&
@@ -564,14 +493,14 @@ int main(int argc, char** argv) {
                 const std::size_t usable = rlimit_soft - kSystemFds;
 
                 // Give WAL streams half the usable budget, capped at what was
-                // configured. Server sockets (workers + pending) get the rest.
+                // configured. Use the rest as a heuristic for sizing the worker queue.
                 const std::size_t wal_cap =
                     std::min(store_config.max_open_wal_streams, usable / 2);
-                const std::size_t socket_budget =
+                const std::size_t worker_budget =
                     usable > wal_cap ? usable - wal_cap : 0;
                 const std::size_t max_pending_cap =
-                    socket_budget > server_config.worker_threads
-                        ? socket_budget - server_config.worker_threads
+                    worker_budget > server_config.worker_threads
+                        ? worker_budget - server_config.worker_threads
                         : 1;
 
                 bool adjusted = false;
@@ -588,7 +517,7 @@ int main(int argc, char** argv) {
                     chunkdb::LogMessage(
                         chunkdb::LogLevel::kWarn,
                         chunkdb::LogComponent::kServer,
-                        "config adjusted to fit RLIMIT_NOFILE fd budget",
+                        "WAL stream and worker queue limits sized using RLIMIT_NOFILE",
                         {
                             {"rlimit_nofile_soft", std::to_string(rlimit_soft)},
                             {"max_open_wal_streams",
@@ -613,6 +542,7 @@ int main(int argc, char** argv) {
         catalog_config.feed_linger = std::chrono::milliseconds(server_config.feed_linger_ms);
         catalog_config.min_free_disk_bytes = min_free_disk_bytes;
         catalog_config.disk_check_interval = std::chrono::milliseconds(disk_check_ms);
+        catalog_config.wal_archive = wal_archive;
         std::shared_ptr<chunkdb::TableCatalog> catalog;
         try {
             catalog = std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config));

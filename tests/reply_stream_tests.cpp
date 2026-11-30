@@ -5,6 +5,7 @@
 #include "test_utils.hpp"
 
 #include <cassert>
+#include <cstdint>
 #include <limits>
 
 namespace {
@@ -52,6 +53,60 @@ void ProgressiveSnapshotsAndBounds() {
     Protocol::AppendArrayHeader(empty.text(), 0U);
     auto reply = std::move(empty).Continuation();
     assert(Collect(*reply, 1U) == "*0\r\n");
+}
+void ProgressiveOutputReusesTheTransportBuffer() {
+    const std::vector<std::uint8_t> form(131073U, 0xa5U);
+    ReplyParts parts;
+    Protocol::AppendArrayHeader(parts.text(), 1U);
+    parts.AppendBulk(form);
+    parts.Prepend("*1\r\n");
+    std::string expected = "*1\r\n*1\r\n";
+    Protocol::AppendBulk(expected, {reinterpret_cast<const char*>(form.data()), form.size()});
+    assert(parts.size() == expected.size());
+    auto continuation = std::move(parts).Continuation();
+    std::string buffer;
+    constexpr std::size_t credit = 65536U;
+    continuation->NextInto(buffer, credit);
+    assert(buffer.size() == credit && buffer == expected.substr(0U, credit));
+    const auto capacity = buffer.capacity();
+    const auto backing = reinterpret_cast<std::uintptr_t>(buffer.data());
+    continuation->NextInto(buffer, credit);
+    assert(buffer.capacity() == capacity && buffer == expected.substr(credit, credit));
+    assert(reinterpret_cast<std::uintptr_t>(buffer.data()) == backing);
+    continuation->NextInto(buffer, credit);
+    assert(buffer.capacity() == capacity && buffer == expected.substr(2U * credit));
+    assert(reinterpret_cast<std::uintptr_t>(buffer.data()) == backing);
+    assert(continuation->done() && continuation->encoded_size() == expected.size());
+}
+void DefaultAreaRowsMatchPointReads() {
+    test::ScopedTempDir dir("chunkdb-reply-16-chunks");
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    config.background_maintenance = false;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3").starts_with("%"));
+    assert(engine.Execute(session, "CREATE TABLE t (v u8 DEFAULT 0, note text(64) NULL) CHUNK 2 x 2") == "+OK\r\n");
+    std::string expected = "*16\r\n";
+    for (std::int64_t x = -2; x <= 1; ++x) {
+        for (std::int64_t y = -2; y <= 1; ++y) {
+            const auto chunk = std::to_string(x) + " " + std::to_string(y);
+            const auto block = std::to_string(x * 2) + " " + std::to_string(y * 2);
+            assert(engine.Execute(session, "SET BLOCK " + block + " IN t v=5, note='row'").starts_with(":"));
+            Protocol::AppendArrayHeader(expected, 3U);
+            Protocol::AppendInteger(expected, x);
+            Protocol::AppendInteger(expected, y);
+            const auto form = engine.Execute(session, "GET CHUNK " + chunk + " FROM t");
+            assert(form.starts_with("$"));
+            expected += form;
+        }
+    }
+    constexpr auto area = "GET AREA -2 -2 TO 1 1 FROM t";
+    assert(engine.Execute(session, area) == expected);
+    std::unique_ptr<ReplyContinuation> continuation;
+    assert(engine.Execute(session, area, {}, &continuation).empty() && continuation);
+    assert(Collect(*continuation, 17U) == expected);
 }
 // A continuation writes exactly the reply of the statement: checked sectioned
 // forms with chunk columns and projections, three-axis areas with and
@@ -185,10 +240,13 @@ void WideNullableSchemaHasAnObtainableCaptureBound() {
     std::vector<std::size_t> all;
     for (std::size_t i = 0U; i < layout.schema().columns.size(); ++i) all.push_back(i);
     assert(BlockReplyCaptureBound(layout, all) <= 2147483648ULL);
+    assert(BlockReplyCaptureBound(layout, {}, true) == BlockReplyCaptureBound(layout, all));
 }
 }
 int main() {
     ProgressiveSnapshotsAndBounds();
+    ProgressiveOutputReusesTheTransportBuffer();
+    DefaultAreaRowsMatchPointReads();
     ChunkModelContinuationsMatchReplies();
     CaptureCreditPrecedesLoadingAndOwnsSnapshot();
     CaptureBoundsCoverChunkModelReplies();

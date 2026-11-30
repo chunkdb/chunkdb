@@ -36,8 +36,8 @@ CatalogFeed::CatalogFeed(Reader reader, std::size_t buffer_bytes, std::unique_pt
 
 void CatalogFeed::Begin() { clock_->Begin(); }
 
-std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events) const {
-    std::string out = ">7\r\n";
+std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, const std::vector<Event>& events, bool whole) const {
+    std::string out = ">8\r\n";
     Protocol::AppendBulk(out, "catalog");
     Protocol::AppendBulk(out, StoreIdHex(clock_->epoch()));
     Protocol::AppendInteger(out, revision);
@@ -62,6 +62,7 @@ std::string CatalogFeed::Push(std::uint64_t revision, std::string_view user, con
     }
     // Catalog changes belong to no transaction.
     Protocol::AppendNull(out);
+    Protocol::AppendBoolean(out, whole);
     return out;
 }
 
@@ -72,8 +73,8 @@ std::shared_ptr<const std::string> CatalogFeed::Whole(bool users) {
             full.push_back(Event{.key = &key, .action = "create", .data = &value.full});
             if (value.limited) limited.push_back(Event{.key = &key, .action = "create", .data = &*value.limited});
         }
-        whole_full_ = std::make_shared<const std::string>(Push(revision_, {}, full));
-        whole_limited_ = std::make_shared<const std::string>(Push(revision_, {}, limited));
+        whole_full_ = std::make_shared<const std::string>(Push(revision_, {}, full, table_inventory_complete_));
+        whole_limited_ = std::make_shared<const std::string>(Push(revision_, {}, limited, table_inventory_complete_));
         whole_revision_ = revision_;
     }
     return users ? whole_full_ : whole_limited_;
@@ -81,6 +82,7 @@ std::shared_ptr<const std::string> CatalogFeed::Whole(bool users) {
 
 void CatalogFeed::ClearLocked() noexcept {
     built_ = false;
+    table_inventory_complete_ = false;
     known_ = revision_;
     records_.clear();
     history_.clear();
@@ -102,6 +104,12 @@ void CatalogFeed::TrimLocked() noexcept {
 }
 
 void CatalogFeed::RetryLocked(const CatalogState& state) {
+    const bool complete = state.unknown_tables.empty();
+    if (complete != table_inventory_complete_) {
+        table_inventory_complete_ = complete;
+        whole_full_.reset();
+        whole_limited_.reset();
+    }
     retry_.clear();
     retry_.insert(state.unknown_tables.begin(), state.unknown_tables.end());
     retry_.insert(state.unknown_slots.begin(), state.unknown_slots.end());
@@ -111,34 +119,64 @@ std::vector<std::function<void()>> CatalogFeed::NotifiesLocked() const {
     std::vector<std::function<void()>> notifies;
     notifies.reserve(subscriptions_.size());
     for (const auto* subscription : subscriptions_)
-        if (subscription->notify_) notifies.push_back(subscription->notify_);
+        if (!subscription->failed_ && subscription->notify_) notifies.push_back(subscription->notify_);
     return notifies;
 }
 
-void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool decided) noexcept {
+void CatalogFeed::NotifyFailed() noexcept {
+    for (;;) {
+        std::function<void()> notify;
+        {
+            std::lock_guard lock(mutex_);
+            for (auto* subscription : subscriptions_) {
+                if (!subscription->failed_ || !subscription->notify_) continue;
+                // A failed subscription only needs one final wake. Take it
+                // without allocating or invoking the callback under a lock.
+                notify.swap(subscription->notify_);
+                break;
+            }
+        }
+        if (!notify) return;
+        notify();
+    }
+}
+
+void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool decided, bool uncertain) noexcept {
     std::vector<std::function<void()>> notifies;
+    bool failed = false;
     {
         std::lock_guard refresh(refresh_mutex_);
         try {
           // Returns leave only this step; the wakes below always run.
           const auto publish = [&] {
             // Under refresh_mutex_: revisions are published in the order they are taken.
+            if (uncertain) {
+                clock_->Hold(true);
+                (void)clock_->End(false);
+                unresolved_index_tables_.insert(scope.tables.begin(), scope.tables.end());
+                return;
+            }
             const std::uint64_t revision = clock_->End(decided);
             if (!decided) return;
             {
                 std::lock_guard lock(mutex_);
-                if (!built_) return;
+                if (!built_ && unresolved_index_tables_.empty() && retry_.empty()) return;
             }
             // Tables a previous read could not read are read again.
             CatalogScope read = scope;
-            if (!read.all_tables) read.tables.insert(read.tables.end(), retry_.begin(), retry_.end());
+            if (!read.all_tables) {
+                read.tables.insert(read.tables.end(), retry_.begin(), retry_.end());
+                read.tables.insert(read.tables.end(), unresolved_index_tables_.begin(), unresolved_index_tables_.end());
+            }
             CatalogState state = reader_(read);
+            std::erase_if(unresolved_index_tables_, [&](const auto& name) { return !state.unknown_tables.contains(name); });
             // Before anything is published under this revision: a start must not
             // let a consumer resume where tables could not be read.
             const bool unread = !state.unknown_tables.empty() || !state.unknown_slots.empty();
             clock_->Hold(unread);
             if (!unread) clock_->Settle(revision);
             std::lock_guard lock(mutex_);
+            RetryLocked(state);
             // The last subscription left while the state was read.
             if (!built_) return;
             const std::set<std::string, std::less<>> tables(read.tables.begin(), read.tables.end());
@@ -171,7 +209,6 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
                 if (value.limited && at->second.limited != value.limited)
                     limited.push_back(Event{.key = &key, .action = "alter", .data = &*value.limited});
             }
-            RetryLocked(state);
             // Watches told of an earlier revision receive it as progress, or
             // the push under it: known_ moves with the history, never ahead.
             notifies = NotifiesLocked();
@@ -198,22 +235,22 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
             // The published records may no longer match the catalog: every
             // watch ends with INTERNAL, and a new one starts from the whole
             // catalog again. Nothing may leave this noexcept function.
+            {
+                std::lock_guard lock(mutex_);
+                for (auto* subscription : subscriptions_) subscription->failed_ = true;
+                ClearLocked();
+                retry_.clear();
+                failed = true;
+            }
             try {
-                {
-                    std::lock_guard lock(mutex_);
-                    for (auto* subscription : subscriptions_) subscription->failed_ = true;
-                    ClearLocked();
-                    retry_.clear();
-                    notifies = NotifiesLocked();
-                }
                 LogMessage(LogLevel::kError, LogComponent::kServer, "catalog feed failed", {{"error", error.what()}});
-            } catch (const std::exception&) {
-                // The failure is marked first: the watches end at FeedIo's next
-                // pass even without this log line or wake.
+            } catch (const std::bad_alloc&) {
+                // Terminal delivery must still be signaled if logging runs out of memory.
             }
         }
     }
-    for (const auto& notify : notifies) notify();
+    if (failed) NotifyFailed();
+    else for (const auto& notify : notifies) notify();
 }
 
 std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
@@ -228,7 +265,7 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
     }
     if (state) {
         *state = reader_(CatalogScope{.tables = {}, .all_tables = true});
-        clock_->Hold(!state->unknown_tables.empty() || !state->unknown_slots.empty());
+        clock_->Hold(!unresolved_index_tables_.empty() || !state->unknown_tables.empty() || !state->unknown_slots.empty());
         // Taken after the read. A statement ends only under refresh_mutex_, so
         // none ended during it; with none running the read saw the catalog of
         // the current revision, else the clock gives a new one.
@@ -277,7 +314,8 @@ std::optional<CatalogSubscription::Frame> CatalogSubscription::Next() {
     if (failed_) {
         ended_ = true;
         return Frame{.bytes = std::make_shared<const std::string>(
-                         Protocol::Error("INTERNAL", "the catalog feed failed; watch the catalog again")),
+                         Protocol::Error("INTERNAL", "the catalog feed failed; watch the catalog again",
+                             {{"reason", "watch_feed_failed"}})),
             .close = true};
     }
     // The next change left the history, or AFTER named a position it does not

@@ -224,7 +224,9 @@ std::shared_ptr<const Users> UserRegistry::Published() const {
 
 void UserRegistry::ConfirmPublication() {
     if (!publication_unknown_) return;
-    try { SyncDirectoryPath(data_dir_); }
+    // Republish the visible bytes from memory so the directory sync
+    // covers a fresh replacement.
+    try { WriteUsersFile(data_dir_, users_); }
     catch (const std::exception&) { std::rethrow_exception(publication_unknown_); }
     publication_unknown_ = nullptr;
 }
@@ -388,35 +390,6 @@ void UserRegistry::ForgetTable(const std::string& table) {
     });
 }
 
-void UserRegistry::CopyTableGrants(const std::string& from, const std::string& to, TableGrants& previous) {
-    RequireValidGrantTable(to);
-    previous.clear();
-    UpdateIf([&](Users& users) {
-        previous.clear();
-        for (auto& [name, user] : users.users) {
-            const auto granted = user.grants.find(from);
-            if (granted == user.grants.end()) continue;
-            const auto existing = user.grants.find(to);
-            if (existing != user.grants.end() && existing->second >= granted->second) continue;
-            previous.emplace(name, existing != user.grants.end() ? std::optional<Right>(existing->second) : std::nullopt);
-            user.grants[to] = granted->second;
-        }
-        return !previous.empty();
-    });
-}
-
-void UserRegistry::RestoreTableGrants(const std::string& to, const TableGrants& previous) {
-    if (previous.empty()) return;
-    Update([&](Users& users) {
-        for (const auto& [name, right] : previous) {
-            const auto user = users.users.find(name);
-            if (user == users.users.end()) continue;
-            if (right.has_value()) user->second.grants[to] = *right;
-            else user->second.grants.erase(to);
-        }
-    });
-}
-
 ReadRightCheck::State ReadRightCheck::Recheck(std::uint64_t generation) {
     // A change after this load bumps the generation again and is read next time.
     generation_ = generation;
@@ -424,12 +397,23 @@ ReadRightCheck::State ReadRightCheck::Recheck(std::uint64_t generation) {
     const auto rights = users_->Rights();
     const auto found = rights->users.find(user_);
     if (found == rights->users.end() || found->second.incarnation != incarnation_) state_ = State::kNoUser;
+    else if (replication_) {
+        if ((found->second.server_rights & static_cast<std::uint8_t>(ServerRight::kReplication)) == 0U)
+            state_ = State::kNoRight;
+    }
     else if (catalog_) {
         const auto& user = found->second;
         const auto every = user.grants.find(kEveryTable);
         const bool admin_all = every != user.grants.end() && every->second >= Right::kAdmin;
         const bool monitor = (user.server_rights & static_cast<std::uint8_t>(ServerRight::kMonitor)) != 0U;
-        if ((!monitor && !admin_all) || (catalog_users_ && !user.manages_users)) state_ = State::kNoRight;
+        const bool no_monitor = !monitor && !admin_all;
+        const bool no_users = catalog_users_ && !user.manages_users;
+        if (no_monitor || no_users) {
+            state_ = State::kNoRight;
+            missing_catalog_right_ = no_monitor
+                ? (no_users ? "(MONITOR or ADMIN) and MANAGES USERS" : "MONITOR or ADMIN")
+                : "MANAGES USERS";
+        }
     }
     else if (!RightOn(found->second.grants, found->second.prefix_grants, table_).has_value()) state_ = State::kNoRight;
     else if (every_table_admin_) {

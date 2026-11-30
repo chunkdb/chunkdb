@@ -106,7 +106,12 @@ void AppendJsonString(std::string& out, std::string_view text) {
     out += '"';
 }
 
-AuditLog::AuditLog(std::filesystem::path path) : path_(std::move(path)), stream_(OpenAppend(path_)) {}
+AuditLog::AuditLog(std::filesystem::path path)
+    : path_(std::move(path)), stream_(OpenAppend(path_)),
+      pending_([this](const std::string& line) { WriteLine(line); }, [this](std::size_t count) {
+          LogMessage(LogLevel::kWarn, LogComponent::kServer, "dropped queued audit log events",
+              {{"path", path_.string()}, {"count", std::to_string(count)}});
+      }) {}
 
 void AuditLog::Reopen() {
     auto next = OpenAppend(path_);
@@ -116,46 +121,71 @@ void AuditLog::Reopen() {
     // `next` now holds the old stream; it closes when `next` goes away.
 }
 
+namespace {
+
+std::string EncodeEvent(const AuditLog::Event& event) {
+    const auto time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    std::string line;
+    line += "{\"time_ms\":";
+    line += std::to_string(time_ms);
+    line += ",\"connection\":";
+    line += std::to_string(event.connection);
+    AppendField(line, "event", event.event);
+    AppendField(line, "user", event.user);
+    AppendField(line, "peer", event.peer);
+    line += event.ok ? ",\"ok\":true" : ",\"ok\":false";
+    if (!event.error_code.empty()) AppendField(line, "error_code", event.error_code);
+    if (!event.reason.empty()) AppendField(line, "reason", event.reason);
+    if (!event.table.empty()) AppendField(line, "table", event.table);
+    if (!event.target_user.empty()) AppendField(line, "target_user", event.target_user);
+    if (!event.slot.empty()) AppendField(line, "slot", event.slot);
+    if (!event.migration.empty()) AppendField(line, "migration", event.migration);
+    if (!event.change.empty()) AppendField(line, "change", event.change);
+    if (event.target_connection) {
+        line += ",\"target_connection\":";
+        line += std::to_string(*event.target_connection);
+    }
+    line += "}\n";
+    return line;
+}
+
+}  // namespace
+
+void AuditLog::WriteLine(std::string_view line) {
+    std::lock_guard lock(mutex_);
+#if defined(CHUNKDB_FAILPOINTS)
+    if (const auto* hook = before_write_hook_.load(std::memory_order_acquire)) (*hook)();
+#endif
+    stream_->write(line.data(), static_cast<std::streamsize>(line.size()));
+    stream_->flush();
+    if (!stream_->good()) {
+        const int error = errno;
+        stream_->clear();
+        if (!write_failed_) {
+            write_failed_ = true;
+            LogMessage(LogLevel::kError, LogComponent::kServer, "failed to write the audit log",
+                       {{"path", path_.string()}, {"error", std::strerror(error)}});
+        }
+    } else {
+        write_failed_ = false;
+    }
+}
+
+void AuditLog::Enqueue(const Event& event) noexcept {
+    try {
+        auto line = EncodeEvent(event);
+        if (line.size() <= 4096U) pending_.Submit(std::move(line));
+        else pending_.RecordDrop();
+    } catch (const std::exception&) {
+        pending_.RecordDrop();
+    }
+}
+
 void AuditLog::Write(const Event& event) noexcept {
     try {
-        const auto time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::system_clock::now().time_since_epoch())
-                                 .count();
-        std::lock_guard lock(mutex_);
-        line_.clear();
-        line_ += "{\"time_ms\":";
-        line_ += std::to_string(time_ms);
-        line_ += ",\"connection\":";
-        line_ += std::to_string(event.connection);
-        AppendField(line_, "event", event.event);
-        AppendField(line_, "user", event.user);
-        AppendField(line_, "peer", event.peer);
-        line_ += event.ok ? ",\"ok\":true" : ",\"ok\":false";
-        if (!event.error_code.empty()) AppendField(line_, "error_code", event.error_code);
-        if (!event.reason.empty()) AppendField(line_, "reason", event.reason);
-        if (!event.table.empty()) AppendField(line_, "table", event.table);
-        if (!event.target_user.empty()) AppendField(line_, "target_user", event.target_user);
-        if (!event.slot.empty()) AppendField(line_, "slot", event.slot);
-        if (!event.migration.empty()) AppendField(line_, "migration", event.migration);
-        if (!event.change.empty()) AppendField(line_, "change", event.change);
-        if (event.target_connection) {
-            line_ += ",\"target_connection\":";
-            line_ += std::to_string(*event.target_connection);
-        }
-        line_ += "}\n";
-        stream_->write(line_.data(), static_cast<std::streamsize>(line_.size()));
-        stream_->flush();
-        if (!stream_->good()) {
-            const int error = errno;
-            stream_->clear();
-            if (!write_failed_) {
-                write_failed_ = true;
-                LogMessage(LogLevel::kError, LogComponent::kServer, "failed to write the audit log",
-                           {{"path", path_.string()}, {"error", std::strerror(error)}});
-            }
-        } else {
-            write_failed_ = false;
-        }
+        WriteLine(EncodeEvent(event));
     } catch (const std::exception& error) {
         // The line could not be built (out of memory, or the lock failed):
         // the event is dropped and the statement still answers. The first

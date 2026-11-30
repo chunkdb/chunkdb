@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -30,9 +32,14 @@
 
 namespace chunkdb {
 
+class IdleIo;
+class ServerByteBudget;
+
 namespace cql {
 struct SetBlock;
 struct DeleteBlock;
+struct GetBlockValues;
+struct Parsed;
 }  // namespace cql
 
 // The wire protocol this engine speaks: CQL statements with typed replies
@@ -62,7 +69,9 @@ enum class ServerRight : std::uint8_t;
 struct CommandEngineTestHook {
     enum class Point { kAfterSlotTablesListed, kBeforeSlotTableList, kAfterBackupAborted, kAfterBackupStreamProgress, kBeforeTxnBudgetReclaim,
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
-        kBeforeCatalogRefresh, kAfterCatalogMark };
+        kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
+        kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck,
+        kBeforePromotionReply, kBeforeIndexedBlockRecheck };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -70,7 +79,14 @@ struct CommandEngineTestHook {
 // A statement the logged-in user has no right to run: PERMISSION_DENIED.
 class PermissionDeniedError : public std::runtime_error {
   public:
-    using std::runtime_error::runtime_error;
+    explicit PermissionDeniedError(std::string_view right, std::string_view table = {});
+    PermissionDeniedError(std::string_view right, std::string_view table, const std::string& message);
+    [[nodiscard]] const std::string& right() const noexcept { return right_; }
+    [[nodiscard]] const std::string& table() const noexcept { return table_; }
+
+  private:
+    std::string right_;
+    std::string table_;
 };
 
 // The user a connection logged in as was dropped, perhaps created again:
@@ -137,16 +153,41 @@ struct ChunkCoordLess {
 };
 
 struct SessionTransaction;
+struct SessionTxnBlocks;
+class TxnOverlayCharge;
+enum class TxnBlockAction;
+struct TxnBlockKey;
 class BackupStreamTransport;
 
-// An engine's open transactions and the bytes of their private copies.
+// An engine's open transactions and their charged bytes.
 struct TxnBudget {
-    // The bytes of the private copies of all open transactions
-    // (--txn-total-bytes).
+    // The private copies and snapshot entries of all open transactions.
     std::atomic<std::size_t> bytes{0};
+    [[nodiscard]] bool TryReserve(std::size_t amount, std::size_t limit) {
+        auto used = bytes.load();
+        while (used <= limit && amount <= limit - used) {
+            if (bytes.compare_exchange_weak(used, used + amount)) return true;
+        }
+        return false;
+    }
     // Guards `open` and each open transaction's `in_statement`.
     std::mutex mutex;
     std::list<SessionTransaction*> open;
+};
+
+struct SessionTxnTable {
+    SessionTxnTable();
+    ~SessionTxnTable();
+    SessionTxnTable(SessionTxnTable&&) noexcept;
+    SessionTxnTable& operator=(SessionTxnTable&&) noexcept;
+
+    std::shared_ptr<Table> table{};
+    std::unique_ptr<TxnSnapshot> snapshot{};
+    std::exception_ptr unavailable{};
+    bool touched = false;
+    std::set<ChunkCoord, ChunkCoordLess> read_set{};
+    std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes{};
+    std::unique_ptr<SessionTxnBlocks> blocks{};
 };
 
 // A connection's open transaction (docs/design/TRANSACTIONS_DESIGN.md).
@@ -154,6 +195,13 @@ struct TxnBudget {
 // it is clear, the engine may end it under the budget's mutex once it is
 // past --txn-max-duration-ms, so its bytes do not wait for the client.
 struct SessionTransaction {
+    using Tables = std::map<std::string, SessionTxnTable, std::less<>>;
+    // Charge the persistent entry and history registration, both pass
+    // vectors, and room for their nodes, names and retained errors.
+    [[nodiscard]] static constexpr std::size_t SnapshotTableBytes(std::string_view name) noexcept {
+        return sizeof(Tables::value_type) + sizeof(TxnSnapshot) + 3U * sizeof(CatalogTxnSnapshot) +
+            32U * sizeof(void*) + 4U * name.size();
+    }
     // Registers the transaction in `budget`.
     SessionTransaction(TxnBudget* budget, std::chrono::steady_clock::time_point started);
     SessionTransaction(const SessionTransaction&) = delete;
@@ -168,21 +216,21 @@ struct SessionTransaction {
     // budget->mutex.
     bool in_statement = false;
     std::chrono::steady_clock::time_point started;
-    // BEGIN READ ONLY: writes are refused, reads keep no read set, and COMMIT
-    // only ends it.
+    // BEGIN READ ONLY: writes are refused and reads keep no read set.
     bool read_only = false;
-    // The table of the first statement and the snapshot it took; empty
-    // before.
-    std::string table{};
-    std::unique_ptr<TxnSnapshot> snapshot{};
-    // The chunks read, and the private copies of the chunks written.
-    std::set<ChunkCoord, ChunkCoordLess> read_set{};
-    std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes{};
-    // The bytes of `writes`, also counted in budget->bytes.
+    // Capture can succeed when the directory has no tables.
+    bool captured = false;
+    Tables tables{};
+    std::size_t read_chunks = 0;
+    // Points into tables after the first successfully staged write.
+    SessionTxnTable* writer = nullptr;
+    // Snapshot entries, private writes and sparse block state, also counted in budget->bytes.
     std::size_t bytes = 0;
     // The message a write's PUBLISH gave, which COMMIT publishes; at most
     // kMaxFeedMessageBytes, outside `bytes`.
     std::optional<FeedMessage> message{};
+    // The effective tag captured by BEGIN, including a possible empty tag.
+    std::optional<std::string> tag{};
     // Set when a statement got CONFLICT: the snapshot, writes and message are
     // gone, and every statement but COMMIT and ROLLBACK answers this reply,
     // so a statement sent after the conflict never runs outside the
@@ -191,23 +239,14 @@ struct SessionTransaction {
 
     // What Detach takes out of the transaction.
     struct Released {
-        std::unique_ptr<TxnSnapshot> snapshot;
-        std::map<ChunkCoord, ChunkState, ChunkCoordLess> writes;
-        std::set<ChunkCoord, ChunkCoordLess> read_set;
+        Tables tables{};
         std::optional<FeedMessage> message{};
     };
 
     // Ends the transaction, keeping `reply` as the answer and releasing its
     // bytes; the snapshot, copies and message are returned, so a caller
     // holding a lock can destroy them after releasing it.
-    [[nodiscard]] Released Detach(std::string reply) {
-        Released released{std::move(snapshot), std::exchange(writes, {}), std::exchange(read_set, {}),
-            std::exchange(message, std::nullopt)};
-        budget->bytes.fetch_sub(bytes);
-        bytes = 0;
-        aborted = std::move(reply);
-        return released;
-    }
+    [[nodiscard]] Released Detach(std::string reply);
     // Drops the snapshot, writes and message, keeping `reply` as the answer.
     void Abort(std::string reply) { (void)Detach(std::move(reply)); }
 };
@@ -219,6 +258,7 @@ struct SessionHelloOptions {
     std::optional<std::uint64_t> statement_timeout_ms;
     std::optional<std::string> default_tag;
     std::vector<std::string> unknown_options;
+    std::optional<bool> block_value_lookup{};
 };
 
 // A connection id unique within the process, from one counter for the server
@@ -248,7 +288,7 @@ struct SessionControlCallbacks {
     std::function<bool(const SessionControlAccess&, std::uint64_t)> kill;
 };
 
-// What a login can bind to on a connection (docs/PROTOCOL.md): the server
+// What a login can bind to on a connection (docs/protocol/transport-and-greeting.md): the server
 // fills it after the TLS handshake, and it stays empty without TLS.
 struct ChannelBindings {
     // The connection reaches this server over TLS.
@@ -260,12 +300,20 @@ struct ChannelBindings {
     std::vector<std::uint8_t> tls_server_end_point;
 };
 
+class SlotWatchReservation {
+  public:
+    virtual ~SlotWatchReservation() = default;
+    virtual void Publish(std::shared_ptr<SlotWatch> watch) noexcept = 0;
+};
+
 struct SessionState {
     // Transport schedules delayed authentication replies without sleeping.
     std::chrono::steady_clock::time_point reply_not_before{};
     std::shared_ptr<const SessionControlCallbacks> connection_controls;
     // The transport counted this complete request before queue admission.
     bool request_admitted = false;
+    // Socket sessions queue audit output so the transport never flushes it.
+    bool defer_audit = false;
     // Identifies the connection in HELLO replies and the audit log; unique
     // within the process (NewConnectionId).
     std::uint64_t connection_id = 0U;
@@ -279,7 +327,8 @@ struct SessionState {
     std::shared_ptr<CatalogSubscription> catalog_watch;
     // A WATCH of any kind is open.
     [[nodiscard]] bool Watching() const noexcept { return watch || slot_watch || catalog_watch; }
-    std::function<bool(std::shared_ptr<SlotWatch>)> register_slot_watch;
+    std::function<bool()> reserve_watch{};
+    std::function<std::unique_ptr<SlotWatchReservation>()> reserve_slot_watch{};
     FeedOptions watch_options;
     // Server shutdown interrupts backup work, independent of client lifetime.
     std::stop_token backup_cancelled;
@@ -307,6 +356,10 @@ struct SessionState {
     // dropped, even when a user of that name is created again.
     std::shared_ptr<const User> user_rights;
     std::uint64_t user_generation = 0;
+    // One named read right, valid while user_rights is current.
+    std::array<char, kMaxTableNameLength> read_right_table{};
+    std::size_t read_right_table_size = 0U;
+    std::optional<Right> read_right{};
     // The registry generation at which the published rights view last
     // showed that user, at that incarnation.
     std::uint64_t user_present_generation = 0;
@@ -353,6 +406,8 @@ class CommandEngine {
         // SET BLOCK bounds actual frame lengths together. Other forms keep
         // their existing per-frame bound (a chunk may hold many blocks).
         std::size_t parameter_bytes_limit = std::numeric_limits<std::size_t>::max();
+        // Syntax only. Execution still resolves rights and the current schema.
+        std::shared_ptr<const cql::Parsed> parsed_block{};
     };
     [[nodiscard]] PayloadRequest PlanPayload(SessionState& session, std::string_view line) const;
 
@@ -366,6 +421,9 @@ class CommandEngine {
         const std::function<void(std::size_t)>* reserve_reply = nullptr,
         BackupStreamTransport* backup_stream = nullptr);
     [[nodiscard]] std::string RejectPayload(SessionState& session, std::string_view line, std::string response);
+    // Records a refused login line, including terminal framing errors that
+    // the transport replies to directly.
+    void AuditRejectedLogin(const SessionState& session, std::string_view line, const std::string& response) const;
     // The error that ends a watch whose user lost READ on `table`: NO_TABLE,
     // as a statement on a table the user cannot see gets, or AUTH_REQUIRED
     // once the user was dropped.
@@ -373,11 +431,11 @@ class CommandEngine {
     // The error that ends a catalog watch whose user lost MONITOR and ADMIN on
     // `*`, or MANAGES USERS when the watch shows users: PERMISSION_DENIED, or
     // AUTH_REQUIRED once the user was dropped.
-    [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped);
-    // WATCH AREA ... on a connection that watches: the open watch without
-    // SLOT keeps a chunk inside any of `areas` from its next push on. The
-    // reply is `{epoch, revision}`, the last position read with the old areas.
+    [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped, std::string_view missing_right);
+    // WATCH AREA changes the areas of an ordinary watch without SLOT.
+    // The reply is `{epoch, revision}`, the last position read with the old areas.
     [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);
+    [[nodiscard]] static std::string LostReplicationWatchReply(bool user_dropped);
     [[nodiscard]] const std::shared_ptr<MetricsRegistry>& metrics() const noexcept {
         return metrics_;
     }
@@ -399,6 +457,21 @@ class CommandEngine {
     }
 
   private:
+    friend class ChunkServer;
+    friend class IdleIo;
+
+    [[nodiscard]] PayloadRequest PlanPayloadWithSyntaxCache(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
+
+    [[nodiscard]] std::string ExecutePlanned(
+        SessionState& session,
+        std::string_view line,
+        std::span<const std::optional<std::string>> parameters,
+        std::unique_ptr<ReplyContinuation>* continuation,
+        const std::function<void(std::size_t)>* reserve_reply,
+        BackupStreamTransport* backup_stream,
+        const cql::Parsed* planned);
+
     struct IpAuthFailureState {
         std::size_t failures = 0;
         // The part of `failures` per attempted user name; a login clears only
@@ -442,7 +515,9 @@ class CommandEngine {
         StatementLogInfo* info,
         std::unique_ptr<ReplyContinuation>* continuation,
         const std::function<void(std::size_t)>* reserve_reply,
-        BackupStreamTransport* backup_stream);
+        BackupStreamTransport* backup_stream,
+        const cql::Parsed* planned,
+        std::string* payload_rejection = nullptr);
     // Writes the audit and slow-statement lines of a finished statement.
     void LogStatement(
         const SessionState& session,
@@ -452,7 +527,8 @@ class CommandEngine {
     // Writes the audit line of a login attempt that ended with `response`.
     void AuditLogin(const SessionState& session, std::string_view user, bool known_user, bool unbound_refused,
                     bool succeeded, const std::string& response) const;
-    [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line) const;
+    [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
     // AUTH_REQUIRED for a session whose user was dropped, closing it after
     // the reply; empty while the user exists.
     [[nodiscard]] std::string LostUserReply(SessionState& session) const;
@@ -469,7 +545,8 @@ class CommandEngine {
     [[nodiscard]] std::string HandleHello(
         SessionState& session,
         std::string_view line,
-        std::span<const std::optional<std::string>> parameters);
+        std::span<const std::optional<std::string>> parameters,
+        std::string* audit_user);
     // What the audit log says of a login AUTH refuses, as of AUTH.
     struct AuthAudit {
         bool known_user = false;
@@ -477,12 +554,12 @@ class CommandEngine {
     };
     [[nodiscard]] std::string HandleAuth(
         SessionState& session,
-        std::string_view line,
+        std::string_view arguments,
         std::span<const std::optional<std::string>> parameters,
         AuthAudit& audit);
     // The HELLO map that ends a login; `server_signature` is the SCRAM
     // server-final message, empty without a user.
-    [[nodiscard]] std::string HelloReply(const SessionState& session, std::string_view server_signature) const;
+    [[nodiscard]] std::string HelloReply(SessionState& session, std::string_view server_signature) const;
     // The per-source failure tracking of logins: the reply for a banned
     // source (empty when not banned), a failed login (AUTH_FAILED), and a
     // successful one.
@@ -499,7 +576,8 @@ class CommandEngine {
     [[nodiscard]] SessionControlAccess ControlAccess(SessionState& session) const;
     [[nodiscard]] std::string ListConnections(SessionState& session) const;
     [[nodiscard]] std::string ControlConnection(SessionState& session, std::uint64_t id, bool kill) const;
-    [[nodiscard]] std::optional<Right> RightOnTable(SessionState& session, const std::string& table) const;
+    [[nodiscard]] std::optional<Right> RightOnTable(SessionState& session, const std::string& table,
+        bool cache_read = false) const;
     void RequireRight(SessionState& session, const std::string& table, Right needed) const;
     void RequireRightOnEveryTable(SessionState& session, Right needed) const;
     // Whether the session's user holds `right`; every right without auth.
@@ -523,7 +601,7 @@ class CommandEngine {
     [[nodiscard]] std::string HandleMetrics() const;
 
     // Transactions (engine_cql.cpp, docs/design/TRANSACTIONS_DESIGN.md).
-    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only);
+    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only, const std::string* tag);
     [[nodiscard]] std::string TxnCommit(SessionState& session);
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
@@ -539,30 +617,57 @@ class CommandEngine {
     // TxnStatementDone clears the mark when the statement left it open.
     [[nodiscard]] bool TxnStatementStart(SessionState& session);
     void TxnStatementDone(SessionState& session, bool started) noexcept;
+    struct TxnStatement {
+        CommandEngine& engine;
+        SessionState& session;
+        bool started = false;
+        ~TxnStatement() { engine.TxnStatementDone(session, started); }
+    };
     // Ends every transaction past --txn-max-duration-ms that holds a snapshot
     // and that no statement is using, releasing its private copies and
     // snapshot; its next statement answers CONFLICT reason=duration.
     void EndExpiredTransactions();
-    // The table's lease for a statement inside the transaction. The first
-    // statement binds the transaction to its table and takes the snapshot;
-    // a later one on another table is refused, and a table altered or
-    // dropped since ends the transaction (TransactionConflictError).
+    [[nodiscard]] std::chrono::milliseconds TxnRemaining(const SessionTransaction& txn) const;
+    void CaptureTxnTables(SessionState& session, SessionTransaction& txn);
+    [[nodiscard]] static SessionTxnTable& TxnTable(SessionTransaction& txn, const std::string& table);
+    [[nodiscard]] Table::Lease LeaseTxnEntry(const SessionTransaction& txn, const SessionTxnTable& table);
+    // A statement leases the original table and checks that it still owns
+    // the snapshot captured at the first executable statement.
     [[nodiscard]] Table::Lease TxnLease(SessionState& session, const std::string& table);
     // TxnLease inside a transaction, which COMMIT checks; otherwise
     // AcquireNamedTable for a data write, refused with DISK_FULL while
     // TableCatalog::RequireDiskRoom refuses the table.
-    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table);
+    [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table, std::string_view verb);
+    void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
     // Adds chunks to the transaction's read set, or throws past its limit
-    // leaving it as it was.
-    void TxnRead(SessionTransaction& txn, std::span<const ChunkCoord> coords) const;
+    // leaving it as it was. Point batches arbitrate cancellation just before publication.
+    void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
+        std::span<const ChunkCoord> coords, bool decide = false);
+    [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store);
+    [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
+        TxnOverlayCharge& charge);
+    [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
+        std::optional<ChunkState>& scratch, TxnOverlayCharge& charge);
+    [[nodiscard]] std::string GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
+        std::span<const std::optional<std::string>> parameters,
+        const std::function<void(std::size_t)>* reserve_reply);
+    [[nodiscard]] BlockReadMetadata TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
+        std::int64_t x, std::int64_t y, std::int64_t z, bool observe = true);
+    void TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key, TxnBlockAction action,
+        const std::vector<ColumnAssignment>* assignments = nullptr, bool count_read = false);
     // Throws as TxnWrite would for a change that leaves the chunk's private
     // copy at `after` bytes, before that change is built or the chunk read.
-    void RequireTxnRoom(const SessionTransaction& txn, const ChunkCoord& coord, std::size_t after);
+    void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,
+        const ChunkCoord& coord, std::size_t after);
+    void ReserveTxnGrowth(const SessionTxnTable& table, std::size_t growth);
+    void StageTxnChunkBatch(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, const ChunkCoord& coord,
+        const std::function<void(ChunkState&)>& edit, std::optional<FeedMessage> message);
     // Applies `change` to the transaction's private copy of the chunk, made
     // from the snapshot when it has none. The copy is unchanged when
     // `change` or a limit throws.
     void TxnWrite(
         SessionTransaction& txn,
+        SessionTxnTable& table,
         ChunkStore& store,
         const ChunkCoord& coord,
         const std::function<void(ChunkState&)>& change);
@@ -581,5 +686,10 @@ class CommandEngine {
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
         const std::function<void(std::size_t)>* reserve_reply = nullptr);
 };
+
+#ifdef CHUNKDB_FAILPOINTS
+// Override auth's monotonic clock on this thread until reset with nullptr.
+void SetAuthClockForTests(const std::chrono::steady_clock::time_point* now) noexcept;
+#endif
 
 }  // namespace chunkdb

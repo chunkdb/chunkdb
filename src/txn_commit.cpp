@@ -1,28 +1,33 @@
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
+#include "decimal.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 #include "block_checks.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunk_vars_storage.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
+#include "chunkdb/server_defaults.hpp"
 #include "txn_history.hpp"
+#include "txn_block_memory.hpp"
 #include "txn_block_rows.hpp"
+#include "txn_block_stage.hpp"
 #include "wal_writer.hpp"
 #include "change_feed.hpp"
 #include "feature_flags.hpp"
@@ -37,16 +42,6 @@ namespace {
 // span record costs nine bytes before its data.
 constexpr std::size_t kTxnSpanMergeGap = 16;
 
-// A transaction may stay open at most this long whatever the caller asks,
-// so its deadline never overflows the clock.
-constexpr auto kTxnMaxDurationCap = std::chrono::hours(24 * 365);
-
-void CrashAtTxnFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
-
 // True, once, when the failpoint `key` holds `value`.
 [[nodiscard]] bool ConsumeFailpointAt(const char* key, std::size_t value) {
     if constexpr (!kFailpointsCompiled) {
@@ -58,8 +53,7 @@ void CrashAtTxnFailpoint(const char* key) {
     if (text == nullptr || text[0] == '\0') {
         return false;
     }
-    std::uint64_t parsed = 0;
-    if (!TryParseUint64(text, &parsed) || parsed != value) {
+    if (ParseDecimal<std::uint64_t>(text) != value) {
         return false;
     }
     return ConsumeFailpointEnv(key);
@@ -124,6 +118,14 @@ void AppendVarDiff(WalFrameBuilder* frame, const ChunkVars& before, const ChunkV
 }  // namespace
 
 std::unique_ptr<TxnSnapshot> ChunkStore::BeginTxnSnapshot(std::chrono::milliseconds max_duration) {
+    if (max_duration.count() <= 0) {
+        throw std::invalid_argument("a transaction's duration limit must be positive");
+    }
+    const auto duration = std::min(max_duration, kMaxTxnDuration);
+    return RegisterTxnSnapshot(std::chrono::steady_clock::now() + duration);
+}
+
+std::unique_ptr<TxnSnapshot> ChunkStore::RegisterTxnSnapshot(std::chrono::steady_clock::time_point deadline) {
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("transactions need a table opened read-write");
     }
@@ -132,12 +134,7 @@ std::unique_ptr<TxnSnapshot> ChunkStore::BeginTxnSnapshot(std::chrono::milliseco
             "transactions are refused on a table shared by several writer processes: its history would not see "
             "every write");
     }
-    if (max_duration.count() <= 0) {
-        throw std::invalid_argument("a transaction's duration limit must be positive");
-    }
-    const auto duration =
-        std::min(max_duration, std::chrono::duration_cast<std::chrono::milliseconds>(kTxnMaxDurationCap));
-    return txn_history_->Register(txn_history_, version_clock_, std::chrono::steady_clock::now() + duration);
+    return txn_history_->Register(txn_history_, version_clock_, deadline);
 }
 
 void ChunkStore::WaitForTxnSnapshotWrites(const TxnSnapshot& snapshot) {
@@ -163,6 +160,11 @@ void ChunkStore::EndTxnSnapshot(TxnSnapshot& snapshot) noexcept {
 
 bool ChunkStore::OwnsTxnSnapshot(const TxnSnapshot& snapshot) const noexcept {
     return snapshot.history_ == txn_history_;
+}
+
+void ChunkStore::RequireRegisteredTxnSnapshot(const TxnSnapshot& snapshot) const {
+    RequireOwnTxnSnapshot(snapshot);
+    txn_history_->RequireRegistered(snapshot);
 }
 
 void ChunkStore::RequireOwnTxnSnapshot(const TxnSnapshot& snapshot) const {
@@ -196,20 +198,26 @@ ChunkState ChunkStore::ReadChunkStateAt(const TxnSnapshot& snapshot, std::int64_
 }
 
 ChunkState ChunkStore::ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord) {
+    return ReadChunkStateAt(snapshot, chunk_coord, {});
+}
+
+ChunkState ChunkStore::ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord,
+    const detail::ChunkStoragePolicyPtr& policy) {
     RequireOwnTxnSnapshot(snapshot);
     const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
     ChunkState state;
-    {
-        auto lock = LockStatementChunkShared(regular_chunk->mutex);
+    auto lock = LockStatementChunkShared(regular_chunk->mutex);
+    if (!txn_history_->VisitAt(snapshot, chunk_coord, [&](const TxnKeptState& kept) {
+            state = kept.View().CopyState(policy);
+        })) {
         state.payload = regular_chunk->payload;
         state.presence_bitmap = regular_chunk->presence_bitmap;
         state.version = regular_chunk->version;
-        state.vars = regular_chunk->vars;
+        state.vars = policy.get() ? detail::ChunkVarsStorageAccess::Clone(regular_chunk->vars, policy) : regular_chunk->vars;
         state.written = regular_chunk->written;
         state.commit_time_ms = regular_chunk->commit_time_ms;
         state.chunk_columns = regular_chunk->chunk_columns;
     }
-    (void)txn_history_->VisitAt(snapshot, chunk_coord, [&](const TxnKeptState& kept) { state = kept.View().CopyState(); });
     return state;
 }
 
@@ -220,20 +228,27 @@ TxnBlockSnapshot ChunkStore::ReadBlockAtSnapshot(const TxnSnapshot& snapshot,
     if (block_index >= geometry_.layout().block_count())
         throw std::invalid_argument("transaction block index is outside its chunk");
     TxnBlockSnapshot result(resource);
-    const auto capture = [&](const auto& state) {
+    const auto capture = [&](const auto& state, std::size_t metadata_variable_bytes, std::size_t metadata_bytes) {
         result.row = CaptureTxnBlockRow(geometry_.layout(), state.payload, state.presence_bitmap,
             state.vars, block_index, resource);
         result.version = state.version;
         result.commit_time_ms = state.commit_time_ms;
         result.written = state.written;
+        result.block_variable_bytes = state.vars.encoded_size();
+        result.chunk_variable_bytes = state.written ? metadata_variable_bytes : 0U;
+        result.chunk_metadata_bytes = metadata_bytes;
     };
     const auto chunk = GetOrLoadRegularChunk(chunk_coord);
     // The same chunk-to-history order is used when publishing kept states.
     // Select the source before allocating so a newer large row cannot consume
     // the budget of a small historical observation.
     auto lock = LockStatementChunkShared(chunk->mutex);
-    if (!txn_history_->VisitAt(snapshot, chunk_coord, [&](const TxnKeptState& kept) { capture(kept.View()); }))
-        capture(*chunk);
+    if (!txn_history_->VisitAt(snapshot, chunk_coord, [&](const TxnKeptState& kept) {
+            const auto state = kept.View();
+            capture(state, state.metadata_variable_bytes, state.metadata_bytes.size());
+        }))
+        capture(*chunk, chunk->chunk_columns ? chunk->chunk_columns->variable_bytes : 0U,
+            chunk->chunk_columns ? chunk->chunk_columns->bytes.size() : 0U);
     return result;
 }
 
@@ -245,26 +260,7 @@ std::optional<std::vector<ColumnValue>> ChunkStore::GetBlockAt(
     const ChunkCoord chunk_coord = geometry_.BlockToChunk(block_x, block_y);
     const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
     const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
-    const auto decode = [&](std::span<const std::uint8_t> payload,
-                            std::span<const std::uint8_t> presence,
-                            const ChunkVars& vars) -> std::optional<std::vector<ColumnValue>> {
-        if (!BlockPresent(presence, block_index)) {
-            return std::nullopt;
-        }
-        return DecodeBlockColumns(geometry_.layout(), payload, vars, block_index);
-    };
-
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    std::optional<std::vector<ColumnValue>> values;
-    {
-        auto lock = LockStatementChunkShared(regular_chunk->mutex);
-        values = decode(regular_chunk->payload, regular_chunk->presence_bitmap, regular_chunk->vars);
-    }
-    (void)txn_history_->VisitAt(snapshot, chunk_coord, [&](const TxnKeptState& kept) {
-        const auto state = kept.View();
-        values = decode(state.payload, state.presence_bitmap, state.vars);
-    });
-    return values;
+    return ReadBlockAtAddress(chunk_coord, block_index, false, &snapshot).values;
 }
 
 BlockReadMetadata ChunkStore::GetBlockWithVersionAt(
@@ -273,16 +269,7 @@ BlockReadMetadata ChunkStore::GetBlockWithVersionAt(
     const auto coord = geometry_.BlockToChunk(block_x, block_y);
     const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
     const auto index = geometry_.LocalBlockIndex(local_x, local_y);
-    BlockReadMetadata result;
-    const auto capture = [&](const auto& chunk) {
-        result.version = chunk.written ? std::optional<std::uint64_t>(ReportedVersion(chunk.version)) : std::nullopt;
-        result.values = BlockPresent(chunk.presence_bitmap, index) ?
-            std::optional(DecodeBlockColumns(geometry_.layout(), chunk.payload, chunk.vars, index)) : std::nullopt;
-    };
-    const auto chunk = GetOrLoadRegularChunk(coord);
-    { auto lock = LockStatementChunkShared(chunk->mutex); capture(*chunk); }
-    (void)txn_history_->VisitAt(snapshot, coord, [&](const TxnKeptState& kept) { capture(kept.View()); });
-    return result;
+    return ReadBlockAtAddress(coord, index, true, &snapshot);
 }
 
 bool ChunkStore::ChunkChangedSince(const TxnSnapshot& snapshot, std::int64_t chunk_x, std::int64_t chunk_y) {
@@ -334,58 +321,23 @@ void ChunkStore::AppendTxnFrameLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     const std::vector<std::uint8_t>& bytes,
-    bool new_wal) {
-    if (chunk->wal_path.empty()) {
-        chunk->wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
-    }
+    bool new_wal,
+    bool& artifact_touched) {
+    // The rollback boundary initialized the path and flushed any older batch.
     const auto& wal_path = chunk->wal_path;
-    const auto parent = wal_path.parent_path();
+    std::filesystem::path wal_parent;
+    std::span<const std::uint8_t> header;
     if (new_wal) {
-        EnsureWalParentDirectoryCached(parent, /*force_refresh=*/false, /*durable_sync=*/true);
+        wal_parent = wal_path.parent_path();
+        EnsureWalParentDirectoryCached(wal_parent, /*force_refresh=*/false, /*durable_sync=*/true);
+        header = std::span<const std::uint8_t>(bytes).first(ChunkWalHeaderBytes(geometry_.dims()));
     }
-    WalAppendStream out(wal_path, std::ios::binary | std::ios::app);
-    if (!out.is_open() && new_wal) {
-        // The directory may have been removed since it was prepared.
-        InvalidateWalParentDirectoryCache(parent);
-        EnsureWalParentDirectoryCached(parent, /*force_refresh=*/true, /*durable_sync=*/true);
-        out.clear();
-        out.open(wal_path, std::ios::binary | std::ios::app);
-    }
-    if (!out.is_open()) {
-        throw BuildWalOpenError(wal_path, out.error());
-    }
-    // A full file system: half of the frame reaches the file, then the write
-    // fails with ENOSPC.
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_APPEND_ENOSPC_ONCE")) {
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size() / 2U));
-        out.flush();
-        throw std::system_error(ENOSPC, std::generic_category(),
-            "injected ENOSPC while appending a transaction frame to WAL " + wal_path.string());
-    }
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    out.flush();
-    if (!out.good()) {
-        throw std::system_error(out.error(), std::generic_category(),
-            "failed to append a transaction frame to WAL " + wal_path.string());
-    }
-    out.close();
-    int close_error = out.error();
-    if constexpr (kFailpointsCompiled) {
-        if (close_error == 0 && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_APPEND_CLOSE_ENOSPC_ONCE")) {
-            close_error = ENOSPC;
-        }
-    }
-    if (close_error != 0) {
-        throw std::system_error(close_error, std::generic_category(),
-            "failed to close WAL " + wal_path.string() + " after a transaction frame");
-    }
-    SyncFilePath(wal_path);
-    if (new_wal) {
-        // The large-chunk directory's own entry was synced when it was
-        // prepared just above, or by an earlier preparation of this store.
-        SyncDirectoryPath(parent);
-        chunk->wal_header_written = true;
-    }
+    constexpr auto kind = WalAppendKind::kTransaction;
+    WalAppendStream stream;
+    OpenWalAppendFile(chunk_coord, stream, wal_path, new_wal, kind, artifact_touched, header);
+    AppendWalRecords(stream, wal_path, bytes, kind);
+    SyncWalAppend(wal_path, new_wal ? &wal_parent : nullptr);
+    if (new_wal) chunk->wal_header_written = true;
 }
 
 std::uint64_t ChunkStore::CommitTransaction(
@@ -395,8 +347,19 @@ std::uint64_t ChunkStore::CommitTransaction(
     return CommitTransactionImpl(snapshot, read_set, std::move(writes), nullptr);
 }
 
+std::uint64_t ChunkStore::CommitTransactionWithReads(
+    TxnSnapshot& snapshot,
+    const std::vector<ChunkCoord>& read_set,
+    std::vector<TxnChunkWrite> writes,
+    std::vector<TxnTableReads> other_reads) {
+    if (writes.empty()) throw std::invalid_argument("cross-table read validation requires a write");
+    return CommitTransactionImpl(snapshot, read_set, std::move(writes), nullptr, std::move(other_reads));
+}
+
 std::unique_lock<std::mutex> ChunkStore::LockReplicationApply() {
-    return std::unique_lock<std::mutex>(replication_apply_mutex_);
+    std::unique_lock lock(replication_apply_mutex_);
+    ThrowIfDurabilityPoisoned();
+    return lock;
 }
 
 bool ChunkStore::ApplyReplicatedCommit(
@@ -405,6 +368,7 @@ bool ChunkStore::ApplyReplicatedCommit(
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     RequireFeature(features_, *FindFeature("feed_slots"));
     if (revision == 0U) throw std::invalid_argument("the push's revision is out of range");
+    ThrowIfDurabilityPoisoned();
     if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     if (writes.empty()) return ApplyReplicatedProgress(revision);
     auto snapshot = BeginTxnSnapshot(std::chrono::hours(24));
@@ -417,8 +381,8 @@ bool ChunkStore::ApplyReplicatedProgress(std::uint64_t revision) {
     if (!follower_base_) throw std::logic_error("APPLY into a table that is not a follower");
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     RequireFeature(features_, *FindFeature("feed_slots"));
-    if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     ThrowIfDurabilityPoisoned();
+    if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     ReserveReplicatedRevision(revision);
     version_clock_.store(revision + 1U, std::memory_order_seq_cst);
     return true;
@@ -428,7 +392,25 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     TxnSnapshot& snapshot,
     const std::vector<ChunkCoord>& read_set,
     std::vector<TxnChunkWrite> writes,
-    const ReplicatedIdentity* replicated) {
+    const ReplicatedIdentity* replicated, std::vector<TxnTableReads> other_reads,
+    const TxnBlockDeltas* deltas, TxnBlockMemoryResource* block_memory) {
+    if ((deltas == nullptr) != (block_memory == nullptr) || (replicated && deltas))
+        throw std::logic_error("invalid block transaction commit context");
+    const bool sparse_writes = deltas && std::any_of(deltas->rows().begin(), deltas->rows().end(),
+        [](const auto& entry) { return entry.second.action != TxnBlockAction::kObserve; });
+    return WithSecondaryIndexMutation([&]<bool Indexed>() {
+        return CommitTransactionAdmitted<Indexed>(snapshot, read_set, std::move(writes), replicated,
+            std::move(other_reads), deltas, block_memory, sparse_writes);
+    }, !writes.empty() || sparse_writes);
+}
+
+template <bool Indexed>
+std::uint64_t ChunkStore::CommitTransactionAdmitted(
+    TxnSnapshot& snapshot,
+    const std::vector<ChunkCoord>& read_set,
+    std::vector<TxnChunkWrite> writes,
+    const ReplicatedIdentity* replicated, std::vector<TxnTableReads> other_reads,
+    const TxnBlockDeltas* deltas, TxnBlockMemoryResource* block_memory, bool sparse_writes) {
     RequireOwnTxnSnapshot(snapshot);
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("store is read-only");
@@ -439,9 +421,12 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // revisions against this clock without advancing it.
     if (replicated != nullptr && replicated->revision < version_clock_.load(std::memory_order_seq_cst))
         throw std::invalid_argument("the push's revision is not above the follower's revision");
-    // Only a local COMMIT publishes the message from the write scope.
-    const FeedMessage* const message = replicated == nullptr ? WriteMessage() : nullptr;
-    if (message != nullptr && writes.empty()) throw std::invalid_argument("a transaction's message needs a write");
+    // Only a local COMMIT uses metadata from the write scope.
+    const auto* write_metadata = replicated == nullptr ? WriteMetadataForWal() : nullptr;
+    const auto* message = write_metadata ? write_metadata->message : nullptr;
+    const auto* tag = write_metadata ? write_metadata->tag : nullptr;
+    if (message != nullptr && writes.empty() && !sparse_writes)
+        throw std::invalid_argument("a transaction's message needs a write");
 
     // Everything the caller passed is checked before any chunk is touched.
     // APPLY takes the primary's commit whatever this table's limit: a commit
@@ -455,9 +440,29 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     std::vector<ChunkCoord> reads = read_set;
     std::sort(reads.begin(), reads.end(), TxnCoordLess{});
     reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
-    if (reads.size() > query_limits_.txn_max_read_chunks) {
-        throw std::invalid_argument(
+    const auto too_many_reads = [&] {
+        return std::invalid_argument(
             "a transaction reads at most " + std::to_string(query_limits_.txn_max_read_chunks) + " chunks");
+    };
+    if (reads.size() > query_limits_.txn_max_read_chunks) throw too_many_reads();
+    for (const auto& participant : other_reads) {
+        if (!participant.store || !participant.snapshot || participant.store->store_id() == store_id())
+            throw std::invalid_argument("invalid cross-table transaction read participant");
+        participant.store->RequireOwnTxnSnapshot(*participant.snapshot);
+    }
+    std::sort(other_reads.begin(), other_reads.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.store->store_id() < rhs.store->store_id();
+    });
+    std::size_t read_count = reads.size();
+    for (std::size_t i = 0; i < other_reads.size(); ++i) {
+        auto& participant = other_reads[i];
+        if (i != 0U && other_reads[i - 1U].store->store_id() == participant.store->store_id())
+            throw std::invalid_argument("duplicate cross-table transaction read participant");
+        std::sort(participant.coords.begin(), participant.coords.end(), TxnCoordLess{});
+        participant.coords.erase(std::unique(participant.coords.begin(), participant.coords.end()), participant.coords.end());
+        if (participant.coords.size() > query_limits_.txn_max_read_chunks - read_count) throw too_many_reads();
+        read_count += participant.coords.size();
+        participant.store->ThrowIfDurabilityPoisoned();
     }
     std::sort(writes.begin(), writes.end(), [](const TxnChunkWrite& lhs, const TxnChunkWrite& rhs) {
         return TxnCoordLess{}(lhs.coord, rhs.coord);
@@ -505,7 +510,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         TxnSnapshot* snapshot_;
         bool armed_ = true;
     } end_snapshot(this, &snapshot);
-    if (writes.empty()) {
+    if (writes.empty() && !sparse_writes) {
         // A transaction that wrote nothing read one consistent snapshot; it
         // only has to still be registered.
         txn_history_->ValidateAndEnd(snapshot, {});
@@ -513,20 +518,27 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     }
     ThrowIfDurabilityPoisoned();
 
-    // The chunks in coordinate order, each once: written ones locked
-    // exclusively, read ones shared. Plain operations lock one chunk at a
-    // time, so this order cannot deadlock with them or with other commits.
+    // The chunks in epoch and coordinate order, each once: written ones
+    // locked exclusively, read ones shared.
     struct Target {
         ChunkCoord coord;
         // Index into `writes`, or kNoWrite.
         std::size_t write;
         std::shared_ptr<RegularChunk> chunk;
+        ChunkStore* store = nullptr;
+        bool whole = true;
+        bool sparse_write = false;
     };
     constexpr std::size_t kNoWrite = static_cast<std::size_t>(-1);
-    std::vector<Target> targets;
-    targets.reserve(writes.size() + reads.size());
+    auto* memory = deltas && !deltas->rows().empty() ? deltas->resource() : nullptr;
+    for (const auto& participant : other_reads)
+        if (memory == nullptr && participant.deltas && !participant.deltas->rows().empty())
+            memory = participant.deltas->resource();
+    if (memory == nullptr) memory = std::pmr::get_default_resource();
+    std::pmr::vector<Target> targets(memory);
+    targets.reserve(writes.size() + read_count);
     for (std::size_t i = 0; i < writes.size(); ++i) {
-        targets.push_back(Target{.coord = writes[i].coord, .write = i, .chunk = nullptr});
+        targets.push_back(Target{.coord = writes[i].coord, .write = i, .chunk = nullptr, .store = this});
     }
     for (const auto& coord : reads) {
         if (!std::binary_search(
@@ -534,21 +546,50 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 [](const TxnChunkWrite& lhs, const TxnChunkWrite& rhs) {
                     return TxnCoordLess{}(lhs.coord, rhs.coord);
                 })) {
-            targets.push_back(Target{.coord = coord, .write = kNoWrite, .chunk = nullptr});
+            targets.push_back(Target{.coord = coord, .write = kNoWrite, .chunk = nullptr, .store = this});
         }
     }
+    for (const auto& participant : other_reads)
+        for (const auto& coord : participant.coords)
+            targets.push_back(Target{.coord = coord, .write = kNoWrite, .chunk = nullptr, .store = participant.store});
+    // Each sparse chunk contributes one lock target. Only the writer can
+    // contain deltas that change rows.
+    const auto add_sparse = [&](ChunkStore* store, const TxnBlockDeltas* journal) {
+        if (!journal) return;
+        const auto first = targets.size();
+        std::size_t written = writes.size();
+        for (const auto& [key, entry] : journal->rows()) {
+            if (targets.size() == first || targets.back().coord != key.chunk) {
+                targets.push_back(Target{.coord = key.chunk, .write = kNoWrite, .chunk = nullptr,
+                    .store = store, .whole = false});
+                if (store != this && ++read_count > query_limits_.txn_max_read_chunks) throw too_many_reads();
+            }
+            if (entry.action == TxnBlockAction::kObserve) continue;
+            if (store != this) throw std::invalid_argument("a cross-table read participant has block writes");
+            if (!targets.back().sparse_write && ++written > written_limit)
+                throw std::invalid_argument("a transaction writes at most " + std::to_string(written_limit) + " chunks");
+            targets.back().sparse_write = true;
+        }
+    };
+    add_sparse(this, deltas);
+    for (const auto& participant : other_reads) add_sparse(participant.store, participant.deltas);
     std::sort(targets.begin(), targets.end(), [](const Target& lhs, const Target& rhs) {
+        if (lhs.store != rhs.store) return lhs.store->store_id() < rhs.store->store_id();
         return TxnCoordLess{}(lhs.coord, rhs.coord);
     });
+    if (std::adjacent_find(targets.begin(), targets.end(), [](const Target& lhs, const Target& rhs) {
+            return lhs.store == rhs.store && lhs.coord == rhs.coord;
+        }) != targets.end())
+        throw std::logic_error("a transaction chunk has both sparse and whole state");
     // Loaded and pinned before any is locked: a load may evict, and a
     // pinned chunk is never evicted.
     for (auto& target : targets) {
-        target.chunk = GetOrLoadRegularChunk(target.coord);
+        target.chunk = target.store->GetOrLoadRegularChunk(target.coord, kNoChunkLoadCheckpoint, snapshot.deadline_);
     }
 
     struct HeldLocks {
-        std::vector<std::pair<RegularChunk*, bool>> held;
-        HeldLocks() = default;
+        std::pmr::vector<std::pair<RegularChunk*, bool>> held;
+        explicit HeldLocks(std::pmr::memory_resource* memory) : held(memory) {}
         HeldLocks(const HeldLocks&) = delete;
         HeldLocks& operator=(const HeldLocks&) = delete;
         void Release() noexcept {
@@ -563,24 +604,32 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
             held.clear();
         }
         ~HeldLocks() { Release(); }
-    } locks;
+    } locks(memory);
     locks.held.reserve(targets.size());
     ReserveThreadChunkLocks(targets.size());
+    const auto stop = StatementStopToken();
     for (const auto& target : targets) {
-        const bool exclusive = target.write != kNoWrite;
+        const bool exclusive = target.write != kNoWrite || target.sparse_write;
+        auto& mutex = target.chunk->mutex;
+        const bool locked = exclusive ? mutex.lock_until(snapshot.deadline_, stop)
+                                      : mutex.lock_shared_until(snapshot.deadline_, stop);
+        if (!locked) {
+            CheckStatementCancellation();
+            throw TransactionConflictError(TxnConflictReason::kDuration,
+                "the transaction's duration limit passed while waiting for a chunk lock");
+        }
         if (exclusive) {
-            auto files = LockStatementChunk(target.chunk->mutex);
+            std::unique_lock files(mutex, std::adopt_lock);
             // A transaction writes the chunk's WAL itself.
-            AwaitStatementChunkFilesLocked(files, *target.chunk);
+            AwaitStatementChunkFilesLocked(files, *target.chunk, snapshot.deadline_);
             (void)files.release();
-        } else {
-            (void)LockStatementChunkShared(target.chunk->mutex).release();
         }
         locks.held.emplace_back(target.chunk.get(), exclusive);
         NoteThreadHoldsChunkLock(target.chunk.get());
     }
 
     ThrowIfDurabilityPoisoned();
+    for (const auto& participant : other_reads) participant.store->ThrowIfDurabilityPoisoned();
     for (const auto& target : targets) {
         if (target.chunk->wal_repair_failed) {
             throw std::runtime_error(
@@ -599,10 +648,9 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         }
         if (!state.chunk_columns && (state.written || ChunkPresent(state.presence_bitmap)))
             state.chunk_columns = geometry_.default_chunk_columns();
-        VarUpdate replace;
-        replace.replace = state.vars;
         try {
-            RequireVarWrite(target.chunk->vars, replace, state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
+            RequireVarWriteSize(target.chunk->vars.encoded_size(), state.vars.encoded_size(),
+                state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
                 target.chunk->written && target.chunk->chunk_columns ? target.chunk->chunk_columns->variable_bytes : 0U);
         } catch (const std::invalid_argument&) {
             end_snapshot.Disarm();
@@ -613,11 +661,29 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // With every touched chunk locked no write can come between this check
     // and the commit, so two transactions that read what the other writes
     // cannot both commit.
+    // This checks the read dependency, while durability is provided for
+    // the changed chunks below. Relaxed inputs need their own WAL barrier.
     {
         std::vector<ChunkCoord> coords;
-        coords.reserve(targets.size());
+        coords.reserve(writes.size() + reads.size());
         for (const auto& target : targets) {
-            coords.push_back(target.coord);
+            if (target.store == this && target.whole) coords.push_back(target.coord);
+        }
+        for (const auto& participant : other_reads) {
+            auto& store = *participant.store;
+            store.txn_history_->ValidateAndEnd(*participant.snapshot, participant.coords);
+            if (!participant.deltas || participant.deltas->rows().empty()) continue;
+            auto first = std::lower_bound(targets.begin(), targets.end(), store.store_id(),
+                [](const Target& target, const StoreId& epoch) { return target.store->store_id() < epoch; });
+            std::pmr::vector<TxnBlockCurrentChunk> current(memory);
+            for (; first != targets.end() && first->store == &store; ++first) {
+                if (first->whole) continue;
+                const auto& chunk = *first->chunk;
+                current.push_back({first->coord, chunk.version, chunk.written, chunk.payload, chunk.presence_bitmap,
+                    &chunk.vars, chunk.chunk_columns.get()});
+            }
+            (void)PlanTxnBlockRebase(*participant.deltas, store.store_id(), store.geometry_, current,
+                store.var_max_chunk_bytes_, memory);
         }
         txn_history_->ValidateAndEnd(snapshot, coords);
     }
@@ -632,6 +698,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         std::optional<FeedWalPrefixIndex::Prepared> prefix{};
         bool append_started = false;
         TxnKeep keep{};
+        const TxnBlockPlannedChunk* sparse = nullptr;
+        std::size_t before_count = 0U;
     };
     // APPLY retains the primary's time and row bytes. A local transaction
     // stamps its changed blocks under the locks before the checks read them.
@@ -639,7 +707,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     std::uint64_t commit_time_ms = replicated != nullptr ? replicated->commit_time_ms : 0U;
     if (stamp_commit_time) [[unlikely]] {
         for (const auto& target : targets) {
-            if (target.write != kNoWrite) commit_time_ms = NextCommitTimeMs(*target.chunk);
+            if (target.write != kNoWrite || target.sparse_write) commit_time_ms = NextCommitTimeMs(*target.chunk);
         }
         for (const auto& target : targets) {
             if (target.write == kNoWrite) continue;
@@ -649,8 +717,49 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 VarChangedBlocks(chunk.vars, state.vars, geometry_.layout().block_count()), commit_time_ms, &state.payload);
         }
     }
-    std::vector<Change> changes;
+
+    std::pmr::vector<TxnBlockMutableChunk> sparse_chunks(memory);
+    std::optional<TxnBlockRebasePlan> rebase;
+    if (deltas && !deltas->rows().empty()) {
+        std::pmr::vector<TxnBlockCurrentChunk> current(memory);
+        for (const auto& target : targets) {
+            if (target.store != this || target.whole) continue;
+            auto& chunk = *target.chunk;
+            current.push_back({target.coord, chunk.version, chunk.written, chunk.payload, chunk.presence_bitmap,
+                &chunk.vars, chunk.chunk_columns.get()});
+            if (target.sparse_write)
+                sparse_chunks.push_back({target.coord, chunk.payload, chunk.presence_bitmap, &chunk.vars,
+                    &chunk.chunk_columns, &chunk.version, &chunk.commit_time_ms, &chunk.written, &chunk.present_blocks});
+        }
+        rebase.emplace(PlanTxnBlockRebase(*deltas, store_id_, geometry_, current, var_max_chunk_bytes_, memory));
+        const auto& layout = geometry_.layout();
+        for (auto& row : rebase->rows) {
+            if (!row.after.present) continue;
+            const auto& before = deltas->rows().find(row.key)->second.before.row;
+            if (stamp_commit_time) {
+                for (std::size_t i = 0U; i < row.after.cells.size(); ++i) {
+                    auto& cell = row.after.cells[i];
+                    if (!layout.schema().columns[i].default_commit_time) continue;
+                    if (before.present ? (cell != before.cells[i]) :
+                        std::any_of(cell.bytes.begin(), cell.bytes.end(), [](std::uint8_t byte) { return byte != 0U; }))
+                        continue;
+                    for (std::size_t byte = 0U; byte < cell.bytes.size(); ++byte)
+                        cell.bytes[byte] = static_cast<std::uint8_t>(commit_time_ms >> (8U * byte));
+                }
+            }
+            RequireTxnBlockPendingFits(layout, row.after);
+            if (const auto* checks = geometry_.checks())
+                checks->RequireTxnBlock(row.key.chunk, row.key.index, row.after, &before, /*defer_commit_time=*/false);
+        }
+    }
+    std::pmr::vector<Change> changes(memory);
     for (const auto& target : targets) {
+        if (target.sparse_write && rebase) {
+            const auto it = std::lower_bound(rebase->chunks.begin(), rebase->chunks.end(), target.coord,
+                [](const TxnBlockPlannedChunk& chunk, ChunkCoord coord) { return chunk.coord < coord; });
+            if (it != rebase->chunks.end() && it->coord == target.coord)
+                changes.push_back(Change{.target = &target, .write = nullptr, .sparse = &*it});
+        }
         if (target.write == kNoWrite) {
             continue;
         }
@@ -677,13 +786,30 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         // changes nothing: its first written chunk carries the frame.
         for (const auto& target : targets) {
             if (target.write != kNoWrite) {
-                changes.push_back(Change{.target = &target, .write = &writes[target.write]});
+                auto& write = writes[target.write];
+                if (!target.chunk->written && !write.state.chunk_columns) {
+                    const auto& defaults = geometry_.default_chunk_columns();
+                    if (defaults) RequireVarWrite(target.chunk->vars, {}, defaults->variable_bytes, 0U);
+                    write.state.chunk_columns = defaults;
+                }
+                changes.push_back(Change{.target = &target, .write = &write});
+                break;
+            }
+            if (target.sparse_write) {
+                const auto& chunk = *target.chunk;
+                const TxnBlockCurrentChunk before{target.coord, chunk.version, chunk.written, chunk.payload,
+                    chunk.presence_bitmap, &chunk.vars, chunk.chunk_columns.get()};
+                auto forced = PlanTxnBlockChunk(geometry_, before, memory);
+                RequireTxnBlockVariableLimit(forced, before, var_max_chunk_bytes_);
+                rebase->chunks.push_back(std::move(forced));
+                changes.push_back(Change{.target = &target, .write = nullptr, .sparse = &rebase->chunks.back()});
                 break;
             }
         }
         if (changes.empty()) throw std::logic_error("a transaction's message has no written chunk");
     }
 
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     if (replicated != nullptr) ReserveReplicatedRevision(replicated->revision);
 
     // Each WAL's size becomes a durable boundary the transaction can go back
@@ -691,19 +817,13 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     for (std::size_t i = 0; i < changes.size(); ++i) {
         auto& change = changes[i];
         const auto& chunk = change.target->chunk;
-        try {
-            // Without a stream from the shared pool, which may be full of
-            // streams of chunks this commit holds.
-            MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
-        } catch (const WriteOutcomeUnknownError& error) {
-            // About the batch's own writes; the transaction has not touched
-            // the WAL yet.
-            throw std::runtime_error(std::string("the transaction was not applied: ") + error.what());
-        }
+        // The shared pool may be full of streams of chunks this commit holds.
+        MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
         // The commit appends through a stream of its own, and the pool gets
         // the slot back.
         CloseWalAppendStream(chunk);
         change.boundary = CurrentWalFileSize(chunk);
+        change.before_count = chunk->present_blocks;
         change.new_wal = change.boundary == 0U || !chunk->wal_header_written;
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_BOUNDARY_FAIL_ONCE")) {
             throw std::runtime_error("injected failure while setting a transaction's WAL boundaries");
@@ -726,37 +846,53 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // Loaded after the version was taken, as a plain write does.
     // Replication keeps the clock at its old position until the commit point.
     // A snapshot can still open at that position, so reserve its history now.
-    bool keep_states = replicated != nullptr || txn_history_->OpenCount() > 0U;
+    bool keep_states = replicated != nullptr || (!writes.empty() && txn_history_->OpenCount() > 0U);
+    std::optional<PreparedTxnBlockStage> block_stage;
+    if (rebase && !rebase->chunks.empty()) {
+        auto account = MakeTxnBlockStorageAccount(*block_memory);
+        block_stage.emplace(PreparedTxnBlockStage::PrepareForCommit(
+            *rebase, geometry_, sparse_chunks, txn_history_, account, version));
+    }
 
     // Everything that allocates happens before the intent.
     TxnIntent intent{.state = TxnIntentState::kRollback, .version = version, .entries = {}};
     intent.entries.reserve(changes.size());
     for (auto& change : changes) {
         const auto& chunk = *change.target->chunk;
-        const auto& state = change.write->state;
         change.keep.coordinate = coordinate_index_->Prepare(change.target->coord, &change.target->chunk->coordinate_node);
         if (change.new_wal) {
             change.bytes = BuildWalHeader(change.target->coord, store_id_, features_, geometry_.dims());
         }
         feed->Before(change.target->coord, chunk.payload, chunk.presence_bitmap, chunk.vars, chunk.chunk_columns.get(), chunk.written);
         const auto user = replicated != nullptr ? std::optional{CurrentWriteUser()} : SlotWriteUser();
-        // The first frame carries the commit's message.
+        // The first frame carries the commit's message and tag.
+        const bool first_frame = &change == &changes.front();
         WalFrameBuilder frame(&change.bytes, geometry_.layout().schema().version, {}, user, false,
-            &change == &changes.front() ? message : nullptr);
-        AppendDiffSpans(&frame, 0U, chunk.payload, state.payload);
-        AppendDiffSpans(&frame, geometry_.ChunkPayloadBytes(), chunk.presence_bitmap, state.presence_bitmap);
-        AppendVarDiff(&frame, chunk.vars, state.vars);
-        if (state.chunk_columns && (!chunk.chunk_columns || state.chunk_columns->bytes != chunk.chunk_columns->bytes))
-            frame.AppendChunkColumns(*state.chunk_columns);
+            first_frame ? message : nullptr, first_frame ? tag : nullptr);
+        const auto* metadata = change.write ? change.write->state.chunk_columns.get() : block_stage->Metadata(change.target->coord);
+        const auto& presence = change.write ? change.write->state.presence_bitmap : chunk.presence_bitmap;
+        if (change.write) {
+            const auto& state = change.write->state;
+            AppendDiffSpans(&frame, 0U, chunk.payload, state.payload);
+            AppendDiffSpans(&frame, geometry_.ChunkPayloadBytes(), chunk.presence_bitmap, state.presence_bitmap);
+            AppendVarDiff(&frame, chunk.vars, state.vars);
+        } else {
+            block_stage->AppendSpans(change.target->coord, kTxnSpanMergeGap, frame, memory);
+            for (const auto& variable : change.sparse->variables) {
+                if (variable.removed) frame.AppendVarDel(variable.key);
+                else frame.AppendVarPut(variable.key, variable.value);
+            }
+        }
+        if (metadata && (!chunk.chunk_columns || metadata->bytes != chunk.chunk_columns->bytes))
+            frame.AppendChunkColumns(*metadata);
         if (frame.record_count() == 0U)
-            frame.AppendSpan(static_cast<std::uint32_t>(geometry_.ChunkPayloadBytes()),
-                state.presence_bitmap.data(), state.presence_bitmap.size());
+            frame.AppendSpan(static_cast<std::uint32_t>(geometry_.ChunkPayloadBytes()), presence.data(), presence.size());
         const auto frame_bytes = frame.Finish(version, commit_time_ms);
         if (feed_slots_ && feed_slots_->ArchiveRequired())
             change.prefix.emplace(feed_slots_->prefix_index().Prepare(change.target->coord, change.boundary,
                 change.bytes, geometry_.dims()));
         feed->Capture(change.bytes, frame_bytes);
-        if (keep_states) {
+        if (keep_states && change.write) {
             change.keep.node = TxnHistory::Reserve(change.target->coord, version, ChunkState{});
         }
         intent.entries.push_back(TxnIntentEntry{.coord = change.target->coord, .wal_boundary = change.boundary});
@@ -777,12 +913,13 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     try {
         EnsureDirectoryPathExists(intent_dir, /*durable_sync=*/true);
         AtomicWrite(intent_path, rollback_record, /*fsync_file=*/true, /*fsync_directory=*/true, &intent_visible);
-    } catch (...) {
+    } catch (const std::exception&) {
         bool cleaned = true;
         if (intent_visible) {
             // Published but not synced: no WAL changed yet, so the intent
             // just has to go, durably, before any of them takes a write.
             try {
+                ThrowIfDurabilityPoisoned();
                 std::error_code remove_ec;
                 if (!std::filesystem::remove(intent_path, remove_ec) || remove_ec) {
                     throw std::runtime_error("failed to remove " + intent_path.string());
@@ -793,6 +930,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 for (const auto& change : changes) {
                     change.target->chunk->wal_repair_failed = true;
                 }
+                durability_poisoned_.store(true, std::memory_order_release);
                 PoisonDurability(
                     "a transaction intent was published but neither synced nor removed: " +
                     std::string(cleanup_error.what()));
@@ -803,7 +941,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         }
         throw;
     }
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE");
 
     // Made before the commit point, so reporting an unknown outcome after it
     // cannot fail (copying an exception does not allocate).
@@ -815,6 +953,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     // Before the commit point: a failure goes back to the boundaries.
     bool commit_durable = true;
     std::string commit_sync_error;
+    IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes;
     try {
         for (std::size_t i = 0; i <= changes.size(); ++i) {
             if (ConsumeFailpointAt("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", i)) {
@@ -829,48 +968,64 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 break;
             }
             auto& change = changes[i];
-            change.append_started = true;
-            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.bytes, change.new_wal);
+            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.bytes, change.new_wal,
+                change.append_started);
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
-        CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
-        // Replacing the intent with its commit form is the commit point.
-        bool replaced = false;
-        try {
-            AtomicWrite(
-                intent_path,
-                commit_record,
-                /*fsync_file=*/true,
-                /*fsync_directory=*/true,
-                &replaced,
-                "CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", true, EnterStatementDecision);
-        } catch (...) {
-            if (!replaced) {
-                throw;
-            }
-            // The commit form is visible: never go back from here. Complete
-            // the directory sync it is missing.
-            try {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE")) {
-                    throw std::runtime_error("injected transaction commit-intent completion sync failure");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
+        flush_indexes = CommitWithSecondaryIndexes<Indexed>(version, [&](const auto& stage) {
+            for (const auto& change : changes) {
+                const auto coord = change.target->coord;
+                if (change.write) {
+                    const auto& state = change.write->state;
+                    stage(coord, state.presence_bitmap, state.payload, state.vars);
+                } else {
+                    const auto& chunk = *change.target->chunk;
+                    block_stage->WithIndexPostImage(coord, [&](const ChunkVars& vars) {
+                        stage(coord, chunk.presence_bitmap, chunk.payload, vars);
+                    });
                 }
-                SyncDirectoryPath(intent_dir);
+            }
+        }, [&](const auto& publish) {
+            // Replacing the intent with its commit form is the commit point.
+            bool replaced = false;
+            try {
+                AtomicWrite(
+                    intent_path,
+                    commit_record,
+                    /*fsync_file=*/true,
+                    /*fsync_directory=*/true,
+                    &replaced,
+                    "CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", true, EnterStatementDecision);
             } catch (...) {
-                // Nothing here may throw into the rollback below: the commit
-                // form is visible.
+                if (!replaced) {
+                    throw;
+                }
+                // The visible commit form may survive a crash. Keep it for
+                // recovery without confirming it with a second directory sync.
+                ScopedDurabilitySync::Fail();
                 commit_durable = false;
                 try {
                     commit_sync_error = CurrentExceptionMessage();
-                } catch (...) {
+                } catch (const std::bad_alloc&) {
                     commit_sync_error.clear();
                 }
             }
-        }
+            publish();
+        });
     } catch (...) {
         const std::string error = CurrentExceptionMessage();
         // Nothing is committed: the WALs go back to their boundaries, then
         // the intent goes. While the intent stays, the next start truncates
         // every WAL it lists, so none of them may take another write.
+        if (durability_poisoned_.load(std::memory_order_acquire)) {
+            // The durable rollback intent still owns these boundaries.
+            // Keep the generation open and let recovery neutralize the WALs.
+            for (const auto& change : changes) change.target->chunk->wal_repair_failed = true;
+            throw std::runtime_error(
+                "the transaction was not applied: " + error +
+                "; the store is fail-closed until RECOVER TABLE or a restart");
+        }
         std::string repair_error;
         for (auto& change : changes) {
             if (!change.append_started) {
@@ -919,7 +1074,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         snapshot_write.Finish();
         throw;
     }
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE");
 
     // Committed. From here no failure may escape: an error would read as
     // "not applied", and a retry would apply the transaction twice. What
@@ -935,34 +1090,55 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
         keep_states = txn_history_->OpenCount() > 0U;
     }
 
+    if (block_stage) block_stage->ApplyForCommit();
     // Memory takes the new states; the replaced ones go to the history (into
     // nodes made before the intent) for older snapshots. Moves only.
+    CoordinateStatsDelta stats_delta;
     for (auto& change : changes) {
         auto& chunk = *change.target->chunk;
-        ChunkState previous{
-            .version = chunk.version,
-            .payload = std::move(chunk.payload),
-            .presence_bitmap = std::move(chunk.presence_bitmap),
-            .vars = std::move(chunk.vars),
-            .written = chunk.written,
-            .commit_time_ms = chunk.commit_time_ms,
-            .chunk_columns = chunk.chunk_columns,
-        };
-        chunk.payload = std::move(change.write->state.payload);
-        chunk.presence_bitmap = std::move(change.write->state.presence_bitmap);
-        chunk.vars = std::move(change.write->state.vars);
-        chunk.chunk_columns = std::move(change.write->state.chunk_columns);
+        std::optional<ChunkState> previous;
+        if (change.write) {
+            previous.emplace(ChunkState{
+                .version = chunk.version,
+                .payload = std::move(chunk.payload),
+                .presence_bitmap = std::move(chunk.presence_bitmap),
+                .vars = std::move(chunk.vars),
+                .written = chunk.written,
+                .commit_time_ms = chunk.commit_time_ms,
+                .chunk_columns = chunk.chunk_columns,
+            });
+            chunk.payload = std::move(change.write->state.payload);
+            chunk.presence_bitmap = std::move(change.write->state.presence_bitmap);
+            chunk.vars = std::move(change.write->state.vars);
+            if (block_memory) {
+                if (const auto policy = detail::ChunkVarsStorageAccess::Policy(chunk.vars); policy.get())
+                    policy->TransferToRegularStorage();
+            }
+            chunk.chunk_columns = std::move(change.write->state.chunk_columns);
+            chunk.present_blocks = PresentBlockCount(chunk.presence_bitmap);
+        }
         chunk.version = version;
         chunk.written = true;
         chunk.commit_time_ms = commit_time_ms;
-        chunk.present_blocks = PresentBlockCount(chunk.presence_bitmap);
-        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()), version);
+        change.keep.coordinate.Publish(chunk.present_blocks != 0U || ChunkColumnsPopulated(geometry_, chunk.chunk_columns.get()),
+            version, change.before_count, chunk.present_blocks, &stats_delta);
         chunk.pending_updates += 1;
         chunk.wal_bytes += change.bytes.size();
-        if (keep_states) {
-            TxnHistory::Fill(change.keep.node, std::move(previous));
+        if (keep_states && previous) {
+            TxnHistory::Fill(change.keep.node, std::move(*previous));
             txn_history_->Publish(change.keep.node);
         }
+    }
+    if (block_stage) {
+        block_stage->Commit();
+        block_stage.reset();
+    }
+    coordinate_index_->PublishStatsDelta(stats_delta);
+    if (!commit_durable) {
+        // A writer waiting on one of these chunks may have passed the table
+        // check. Recovery may still cut its WAL back to the rollback intent.
+        for (const auto& change : changes) change.target->chunk->wal_repair_failed = true;
+        durability_poisoned_.store(true, std::memory_order_release);
     }
     feed->Commit();
     locks.Release();
@@ -982,10 +1158,8 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     };
 
     if (!commit_durable) {
-        // The commit form is visible but its directory entry may not be
-        // durable: a crash may keep or drop the transaction. Fail closed
-        // first, with a reason that cannot fail to build, then name it.
-        PoisonDurability(std::string());
+        // The fence is already in force. Record the reason and report the
+        // uncertain outcome of the visible commit record.
         try {
             PoisonDurability(
                 "transaction commit record " + intent_path.string() +
@@ -1009,7 +1183,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     feed.reset();
     txn_history_->PauseForTests(TxnPausePoint::kBeforePostCommitCheckpoints);
 
-    CrashAtTxnFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE");
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_INTENT_UNLINK_FAIL_ONCE")) {
             throw std::runtime_error("injected transaction intent unlink failure");
@@ -1045,7 +1219,7 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
                 // Not a std::exception: whatever is thrown is contained.
                 throw 86;
             }
-            MaybeCheckpointChunk(change.target->coord, chunk);
+            MaybeCheckpointChunk(change.target->coord, chunk, flush_indexes);
         } catch (...) {
             log_contained("transaction committed in WAL but inline checkpoint failed; retaining WAL for retry", version);
         }

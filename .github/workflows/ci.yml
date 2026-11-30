@@ -65,7 +65,7 @@ jobs:
           go-version-file: docs-cli/go.mod
       - name: Check documentation examples and links
         run: |
-          ctest --test-dir build -R '^docs_check$' --output-on-failure
+          ctest --test-dir build -R '^docs_check(_release_docs)?$' --output-on-failure
           nice -n 10 go build -C docs-cli -o "$GITHUB_WORKSPACE/page-bin/chunk-cli" ./cmd/chunk-cli
           build/chunkdb_docs_check image-tags
           nice -n 10 build/chunkdb_docs_check walkthrough --cli page-bin/chunk-cli
@@ -263,7 +263,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     env:
       ASAN_OPTIONS: abort_on_error=1:detect_leaks=1
@@ -272,26 +272,35 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        timeout-minutes: 5
 
       - name: ccache
         uses: ./.github/actions/ccache
+        timeout-minutes: 5
         with:
           name: asan-ubsan
 
-      - name: Configure
-        run: >
-          cmake -S . -B build-asan-ubsan
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCHUNKDB_BUILD_TESTS=ON
-          -DCHUNKDB_WITH_TLS=OFF
-          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Configure and build
+        id: build
+        timeout-minutes: 40
+        run: |
+          cmake -S . -B build-asan-ubsan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCHUNKDB_BUILD_TESTS=ON \
+            -DCHUNKDB_WITH_TLS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan-ubsan --parallel "$(getconf _NPROCESSORS_ONLN)"
 
-      - name: Build
-        run: cmake --build build-asan-ubsan --parallel "$(getconf _NPROCESSORS_ONLN)"
+      # The preceding steps budget 50 of 60 minutes. Run integration first
+      # so CTest has five minutes and the step has time to report a timeout.
+      - name: Server Integration
+        timeout-minutes: 7
+        run: ctest --test-dir build-asan-ubsan -R '^server_integration$' --no-tests=error --verbose
 
       - name: Smoke Tests
-        run: ctest --test-dir build-asan-ubsan -L smoke --output-on-failure
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ctest --test-dir build-asan-ubsan -L smoke -E '^server_integration$' --verbose
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats
@@ -334,8 +343,9 @@ jobs:
       - name: Build
         run: cmake --build build-tsan --parallel "$(getconf _NPROCESSORS_ONLN)"
 
-      # Explicit names: ctest -I applies its stride to the label-filtered list
-      # and ran one test in both shards.
+      # Every second name of the selected list, so the shards are disjoint;
+      # ctest adds a fixture setup test, such as fuzz_seeds, to each shard
+      # that runs a test requiring it.
       - name: Smoke Tests
         run: |
           names=$(ctest --test-dir build-tsan -N -L smoke -E "process_lock|durability_kill_recovery" |
@@ -343,7 +353,7 @@ jobs:
           test -n "$names"
           shard=$(printf '%s\n' "$names" | awk -v shard=${{ matrix.shard }} 'NR % 2 == shard % 2' | paste -sd'|' -)
           echo "shard ${{ matrix.shard }} of 2: $(printf '%s\n' "$names" | awk -v shard=${{ matrix.shard }} 'NR % 2 == shard % 2' | wc -l) of $(printf '%s\n' "$names" | wc -l) tests"
-          ctest --test-dir build-tsan -L smoke -R "^($shard)$" --output-on-failure
+          ctest --test-dir build-tsan -L smoke -R "^($shard)$" --verbose
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats
@@ -353,7 +363,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Provisional 10-minute margin over the 30-minute estimate. Check it against
+    # completed runs with cold and warm caches, including the benchmark snapshot.
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
@@ -367,6 +379,7 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gdb
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-ccache
@@ -374,10 +387,21 @@ jobs:
       - name: ccache
         uses: ./.github/actions/ccache
         with:
-          name: windows
+          name: windows-plain
+
+      - name: Reset ccache statistics for this build
+        shell: msys2 {0}
+        run: ccache --zero-stats
 
       - name: Quick Gate (smoke)
         shell: msys2 {0}
+        env:
+          # Keep concurrency modest for the storage and server tests.
+          CTEST_PARALLEL_LEVEL: '2'
+          # Debug the original run so an intermittent abort keeps its caller stack.
+          CMAKE_BUILD_TYPE: Debug
+          CHUNKDB_TXN_CONCURRENCY_GDB: 'ON'
+          NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
           chmod +x scripts/test/quick.sh
           BUILD_DIR=build CHUNKDB_WITH_TLS=OFF CHUNKDB_WERROR=ON CMAKE_GENERATOR=Ninja scripts/test/quick.sh || {
@@ -398,7 +422,8 @@ jobs:
       - name: Reply write deadline diagnostics
         shell: msys2 {0}
         run: |
-          grep -F 'steady reader: complete=' build/Testing/Temporary/LastTest.log
+          set -e
+          grep -F 'PASS TestSteadyReaderRenewsReplyProgressDeadline' build/Testing/Temporary/LastTest.log
           grep -F 'steady reader: send_buffer=' build/Testing/Temporary/LastTest.log
 
       - name: Benchmark Snapshot (Windows)
@@ -441,7 +466,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Use the same provisional limit and measure the full TLS job separately,
+    # including the TLS test cases and handshake check.
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
@@ -465,8 +492,15 @@ jobs:
         with:
           name: windows-tls
 
+      - name: Reset ccache statistics for this build
+        shell: msys2 {0}
+        run: ccache --zero-stats
+
       - name: Quick Gate (smoke, TLS ON)
         shell: msys2 {0}
+        env:
+          CTEST_PARALLEL_LEVEL: '2'
+          NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
           chmod +x scripts/test/quick.sh
           BUILD_DIR=build-tls CHUNKDB_WITH_TLS=ON CHUNKDB_WERROR=ON CMAKE_GENERATOR=Ninja scripts/test/quick.sh || {
@@ -487,7 +521,8 @@ jobs:
       - name: Reply write deadline diagnostics
         shell: msys2 {0}
         run: |
-          grep -F 'steady reader: complete=' build-tls/Testing/Temporary/LastTest.log
+          set -e
+          grep -F 'PASS TestSteadyReaderRenewsReplyProgressDeadline' build-tls/Testing/Temporary/LastTest.log
           grep -F 'steady reader: send_buffer=' build-tls/Testing/Temporary/LastTest.log
 
       - name: Verify OpenSSL Was Linked

@@ -27,6 +27,9 @@ fi
 if [[ -n "${CMAKE_BUILD_TYPE:-}" ]]; then
   cmake_args+=(-DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
 fi
+if [[ -n "${CHUNKDB_TXN_CONCURRENCY_GDB:-}" ]]; then
+  cmake_args+=(-DCHUNKDB_TXN_CONCURRENCY_GDB="${CHUNKDB_TXN_CONCURRENCY_GDB}")
+fi
 if [[ -n "${CMAKE_CXX_COMPILER_LAUNCHER:-}" ]] && command -v "${CMAKE_CXX_COMPILER_LAUNCHER}" >/dev/null 2>&1; then
   cmake_args+=(-DCMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER}")
 fi
