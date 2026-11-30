@@ -51,6 +51,7 @@
 #include "store_manifest.hpp"
 #include "server_bench_system.hpp"
 #include "server_request_timing.hpp"
+#include "server_receive_spin.hpp"
 #include "slot_watch.hpp"
 
 #ifdef _WIN32
@@ -101,6 +102,11 @@ std::optional<double> ThreadCpuSeconds() {
 #else
     return detail::PosixThreadCpuSeconds();
 #endif
+}
+ReceiveSpinReport SpinReport(const server_detail::ReceiveSpinCounter& counter) {
+    const auto spin = counter.Snapshot();
+    return {.attempts = spin.attempts, .probes = spin.probes, .ready = spin.ready, .yielded = spin.yielded,
+        .cpu_s = spin.cpu_s};
 }
 // CPU seconds and context switches of this process so far; switches stay 0 on Windows.
 struct ProcessUsage {
@@ -400,6 +406,10 @@ class Client {
     }
 
     void SendBurst(const std::string& requests) { SendRaw(requests); }
+
+    void SpinForFirstReply(Clock::time_point deadline, std::stop_token stop, server_detail::ReceiveSpinCounter& counter) {
+        (void)server_detail::SpinForSocketRead(socket_, deadline, [&] { return stop.stop_requested(); }, &counter);
+    }
 
     void ReadFirstReplyBytes(std::optional<Clock::time_point>& first_byte) {
         if (!pending_.empty()) throw std::runtime_error("unexpected buffered data before timed reply");
@@ -1704,7 +1714,7 @@ struct PendingRequest {
 
 struct ClientRequestSample {
     std::size_t request = 0U;
-    std::optional<Clock::time_point> sent{}, first_byte{}, validated{};
+    std::optional<Clock::time_point> sent{}, send_return{}, first_byte{}, validated{};
 };
 
 struct ClientRequestTiming {
@@ -1729,7 +1739,9 @@ void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const C
     mark("server_parsed_us", s.parsed);
     mark("server_execution_start_us", s.executing);
     mark("server_reply_built_us", s.built);
+    mark("server_send_start_us", s.send_started);
     mark("server_write_return_us", s.written);
+    mark("client_send_return_us", c.send_return);
     mark("client_first_byte_us", c.first_byte);
 }
 
@@ -1742,6 +1754,8 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         "server_execution", "server_reply_built_to_write_return", "client_send_to_first_byte",
         "client_send_to_server_poll_ready", "client_send_to_server_recv_return",
         "server_write_return_to_client_first_byte", "client_first_byte_to_validation", "client_send_to_validation",
+        "client_send_syscalls", "client_send_return_to_validation", "server_reply_built_to_first_send",
+        "server_successful_send_syscall",
     };
     std::array<std::vector<double>, names.size()> stages;
     const auto add = [&](std::size_t stage, std::optional<Clock::time_point> start,
@@ -1764,6 +1778,10 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
             add(8, s.written, c.first_byte);
             add(9, c.first_byte, c.validated);
             add(10, c.sent, c.validated);
+            add(11, c.sent, c.send_return);
+            add(12, c.send_return, c.validated);
+            add(13, s.built, s.send_started);
+            add(14, s.write_attempt, s.written);
             if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
         }
     }
@@ -1853,6 +1871,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     }
 
     std::vector<ClientRequestTiming> client_timings(timing ? work_split.size() : 0U);
+    server_detail::ReceiveSpinCounter client_spin(ThreadCpuSeconds);
     std::mutex latencies_mutex;
     std::vector<double> latencies_ms;
     latencies_ms.reserve(args.requests);
@@ -1968,7 +1987,18 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     if (plan.payload.empty()) client.SendLine<Measure>(plan.command, started);
                     else client.SendLineWithPayload<Measure>(plan.command, plan.payload, started);
                 };
-                const auto run_sequential = [&]<bool Measure>() {
+                const auto run_sequential = [&]<bool Measure, bool Spin>() {
+                    [[maybe_unused]] std::size_t quick_replies = 0U;
+                    [[maybe_unused]] const auto read_first = [&]([[maybe_unused]] Clock::time_point sent_at,
+                        std::optional<Clock::time_point>& first_byte) {
+                        if constexpr (Spin) {
+                            const auto deadline = sent_at + std::chrono::microseconds(args.client_recv_spin_us);
+                            if (quick_replies == server_detail::kReceiveSpinWarmReads)
+                                client.SpinForFirstReply(deadline, stop, client_spin);
+                            client.ReadFirstReplyBytes(first_byte);
+                            quick_replies = server_detail::ReceiveSpinStreak(quick_replies, *first_byte <= deadline);
+                        } else client.ReadFirstReplyBytes(first_byte);
+                    };
                     for (std::size_t i = 0; i < work.request_count; ++i) {
                         if (stop.stop_requested()) return false;
                         const auto plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, geometry);
@@ -1977,14 +2007,19 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                             if (trace.server->Samples(i)) {
                                 auto& sample = trace.samples.emplace_back(ClientRequestSample{.request = i});
                                 send_request.template operator()<true>(plan, &sample.sent);
-                                const auto sent_at = Clock::now();
-                                client.ReadFirstReplyBytes(sample.first_byte);
-                                sample.validated = consume(sent_at, plan.expected, plan.kind);
+                                sample.send_return = Clock::now();
+                                read_first(*sample.send_return, sample.first_byte);
+                                sample.validated = consume(*sample.send_return, plan.expected, plan.kind);
                                 continue;
                             }
                         }
                         send_request.template operator()<false>(plan);
-                        consume(Clock::now(), plan.expected, plan.kind);
+                        const auto sent_at = Clock::now();
+                        if constexpr (Spin) {
+                            std::optional<Clock::time_point> first_byte;
+                            read_first(sent_at, first_byte);
+                        }
+                        consume(sent_at, plan.expected, plan.kind);
                     }
                     local_max_in_flight = 1U;
                     return true;
@@ -2047,8 +2082,11 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     return true;
                 };
                 if (args.pipeline == 1U && !args.pipeline_burst) {
-                    const bool complete = timing ? run_sequential.template operator()<true>()
-                                                 : run_sequential.template operator()<false>();
+                    const bool complete = args.client_recv_spin_us
+                        ? (timing ? run_sequential.template operator()<true, true>()
+                                  : run_sequential.template operator()<false, true>())
+                        : (timing ? run_sequential.template operator()<true, false>()
+                                  : run_sequential.template operator()<false, false>());
                     if (!complete) return;
                 } else if (!run_pipeline()) return;
                 const double cpu_s = args.report_cpu ? detail::CpuCounterDelta(cpu_start, ThreadCpuSeconds()) : 0.0;
@@ -2197,6 +2235,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.payload_label = payload.label;
     result.max_in_flight = max_in_flight.load(std::memory_order_relaxed);
     result.request_bursts = request_bursts;
+    if (args.client_recv_spin_us) result.client_recv_spin = SpinReport(client_spin);
     if (timing) result.request_stages = SummarizeRequestTiming(client_timings, std::chrono::milliseconds(args.io_timeout_ms));
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
@@ -2385,6 +2424,18 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         (args.server_mode != ServerMode::kSpawn || args.pipeline != 1U || args.pipeline_burst ||
          std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end()))
         throw std::invalid_argument("--request-timing requires spawn, pipeline depth 1, no --pipeline-burst and no takeover");
+    if (args.server_recv_spin_us > kMaxReceiveSpinUs || args.client_recv_spin_us > kMaxReceiveSpinUs)
+        throw std::invalid_argument("receive spin bounds must be between 0 and 200 microseconds");
+#ifdef _WIN32
+    if (args.server_recv_spin_us != 0U)
+        throw std::invalid_argument("--server-recv-spin-us requires a POSIX server");
+#endif
+    if (args.server_recv_spin_us && args.server_mode != ServerMode::kSpawn)
+        throw std::invalid_argument("--server-recv-spin-us requires --server-mode spawn");
+    if (args.client_recv_spin_us &&
+        (args.pipeline != 1U || args.pipeline_burst ||
+         std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end()))
+        throw std::invalid_argument("--client-recv-spin-us requires pipeline depth 1, no --pipeline-burst and no takeover");
     if (args.keyspace == 0 || args.keyspace > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::invalid_argument("--keyspace must be between 1 and " + std::to_string(std::numeric_limits<int>::max()));
     if (args.server_mode != ServerMode::kSpawn && (geometry_flags_supplied || args.chunk_blocks != 16U || args.block_bits != 16U))
@@ -2539,6 +2590,8 @@ std::string UsageText() {
         << "  --slot-create-timeout-ms <N>     measure: CREATE SLOT reply wait (default: 600000)\n"
         << "  --with <none|version|schema|both> report-only metadata on applicable block/area reads\n"
         << "  --tests takeover                report-only idle ownership cycles; clients/pipeline must be 1\n"
+        << "  --server-recv-spin-us <us>        spawn: POSIX worker receive spin (0-200, default: 0)\n"
+        << "  --client-recv-spin-us <us>        client first-reply receive spin (0-200, default: 0)\n"
         << "  --server-workers <N>             spawn mode: statement worker threads (default: 4)\n"
         << "  --chunk-blocks <N>               spawn mode: N x N blocks (1..1024, default: 16)\n"
         << "  --block-bits <N>                 spawn mode: bits(N) blocks (1..65535, default: 16)\n"
@@ -2701,6 +2754,16 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.io_timeout_ms = ParseSize<std::size_t>(require_value("--io-timeout-ms"), "--io-timeout-ms", 1, 86400000);
             continue;
         }
+        if (arg == "--server-recv-spin-us") {
+            args.server_recv_spin_us = ParseSize<std::size_t>(
+                require_value("--server-recv-spin-us"), arg.c_str(), 0U, kMaxReceiveSpinUs);
+            continue;
+        }
+        if (arg == "--client-recv-spin-us") {
+            args.client_recv_spin_us = ParseSize<std::size_t>(
+                require_value("--client-recv-spin-us"), arg.c_str(), 0U, kMaxReceiveSpinUs);
+            continue;
+        }
         if (arg == "--server-workers") {
             args.server_workers = ParseSize(require_value("--server-workers"), "--server-workers");
             continue;
@@ -2812,6 +2875,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     const auto spawn_geometry = requested.server_mode == ServerMode::kSpawn ? SpawnGeometry(requested) : GeometryConfig{};
     // A spawned server on port 0 sets the port the clients use.
     Args args = requested;
+    if (args.server_recv_spin_us || args.client_recv_spin_us) args.report_cpu = true;
     if (args.io_timeout_ms == 0 || args.io_timeout_ms > 86400000) {
         throw std::invalid_argument("--io-timeout-ms must be between 1 and 86400000");
     }
@@ -2833,6 +2897,8 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.pipeline = args.pipeline;
     report.pipeline_burst = args.pipeline_burst;
     report.request_timing_every = args.request_timing_every;
+    report.server_recv_spin_us = args.server_recv_spin_us;
+    report.client_recv_spin_us = args.client_recv_spin_us;
     report.io_timeout_ms = args.io_timeout_ms;
     report.requests = args.requests;
     report.keyspace = args.keyspace;
@@ -2861,6 +2927,8 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         return lease->store().RuntimeStats();
     };
     const auto timing = args.request_timing_every ? std::make_shared<ServerRequestTiming>() : nullptr;
+    const auto server_spin = args.server_recv_spin_us
+        ? std::make_shared<server_detail::ReceiveSpinCounter>(ThreadCpuSeconds) : nullptr;
     auto run_against_endpoint = [&]() {
         const GeometryInfo geometry = LoadGeometryInfo(args);
         report.chunk_width_blocks = geometry.chunk_width_blocks;
@@ -2945,6 +3013,8 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
                 .tls_cert_path = "",
                 .tls_key_path = "",
                 .request_timing = timing,
+                .worker_recv_spin_us = args.server_recv_spin_us,
+                .worker_recv_spin_counter = server_spin,
             },
             engine);
 
@@ -2981,6 +3051,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             server_thread.join();
         }
         server.reset();
+        if (server_spin) report.server_recv_spin = SpinReport(*server_spin);
         engine.reset();
         catalog.reset();
         if (args.system_stats) report.server_close_s = std::chrono::duration<double>(Clock::now() - close_started).count();
@@ -3006,6 +3077,24 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             throw std::runtime_error("benchmark failed and cleanup failed");
         }
         throw;
+    }
+}
+
+void WriteSpinReport(std::ostream& out, const char* name, const ReceiveSpinReport& spin, bool json) {
+    const auto fallback = spin.attempts - spin.ready - spin.yielded;
+    if (json) {
+        out << '"' << name << "\":{\"attempts\":" << spin.attempts << ",\"probes\":" << spin.probes
+            << ",\"ready\":" << spin.ready << ",\"yielded\":" << spin.yielded << ",\"fallback\":" << fallback
+            << ",\"cpu_s\":";
+        if (spin.cpu_s) out << std::fixed << std::setprecision(9) << *spin.cpu_s;
+        else out << "null";
+        out << "},";
+    } else {
+        out << name << " attempts=" << spin.attempts << " probes=" << spin.probes
+            << " ready=" << spin.ready << " yielded=" << spin.yielded << " fallback=" << fallback << " cpu_s=";
+        if (spin.cpu_s) out << std::fixed << std::setprecision(9) << *spin.cpu_s;
+        else out << "unavailable";
+        out << '\n';
     }
 }
 
@@ -3052,6 +3141,9 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
     if (report.request_timing_every) out << "request_timing_every=" << report.request_timing_every << "\n";
+    if (report.server_recv_spin_us || report.client_recv_spin_us)
+        out << "server_recv_spin_us=" << report.server_recv_spin_us << " client_recv_spin_us=" << report.client_recv_spin_us << "\n";
+    if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, false);
 
     for (const auto& result : report.results) {
         out << "\n[" << result.name << "]\n";
@@ -3102,6 +3194,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
             << " p99=" << result.latency_p99_ms
             << " max=" << result.latency_max_ms
             << "\n";
+        if (result.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *result.client_recv_spin, false);
         WriteRequestStages(out, result.request_stages);
         out << "Percentile Distribution (ms):\n";
         for (const auto& [p, value] : result.percentiles_ms) {
@@ -3128,6 +3221,10 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"pipeline\":" << report.pipeline << ",";
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
+    if (report.server_recv_spin_us || report.client_recv_spin_us)
+        out << "\"server_recv_spin_us\":" << report.server_recv_spin_us
+            << ",\"client_recv_spin_us\":" << report.client_recv_spin_us << ",";
+    if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, true);
     out << "\"io_timeout_ms\":" << report.io_timeout_ms << ",";
     out << "\"keyspace\":" << report.keyspace << ",";
     out << "\"seed\":" << report.seed << ",";
@@ -3211,6 +3308,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         out << "\"payload_bytes\":" << r.payload_bytes << ",";
         out << "\"max_in_flight\":" << r.max_in_flight << ",";
         out << "\"keepalive\":\"" << (r.keepalive ? "on" : "off") << "\",";
+        if (r.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *r.client_recv_spin, true);
         if (!r.request_stages.empty()) {
             out << "\"request_stages\":{";
             for (std::size_t j = 0; j < r.request_stages.size(); ++j) {

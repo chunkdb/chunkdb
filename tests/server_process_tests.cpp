@@ -674,6 +674,7 @@ void TestUnsignedNumericFlags(const std::string& binary) {
     for (const auto& [flag, value] : std::vector<std::pair<std::string, std::string>>{
              {"--port", "+1"}, {"--port", " 1"}, {"--port", "65536"},
              {"--workers", "-1"}, {"--workers", "18446744073709551616"},
+             {"--worker-recv-spin-us", "-1"}, {"--worker-recv-spin-us", "201"},
              {"--max-pending-clients", "-1"}, {"--max-line-bytes", "-1"},
              {"--txn-max-duration-ms", "-1"}, {"--txn-max-duration-ms", "9223372036854775808"},
              {"--max-open-wal-streams", "-1"}, {"--wal-group-commit-updates", "+1"},
@@ -687,6 +688,8 @@ void TestUnsignedNumericFlags(const std::string& binary) {
     const auto too_long = RunToExit(binary, log, {"--txn-max-duration-ms", "31536000001", "--help"});
     assert(too_long.find("invalid --txn-max-duration-ms: 31536000001 (expected 1 to 31536000000)") != std::string::npos);
     (void)RunToExit(binary, log, {"--txn-max-duration-ms", "31536000000", "--help"}, 0);
+    const auto help = RunToExit(binary, log, {"--worker-recv-spin-us", "200", "--help"}, 0);
+    assert(help.find("--worker-recv-spin-us") != std::string::npos);
 }
 
 #ifdef __linux__

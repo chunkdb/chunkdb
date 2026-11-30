@@ -18,7 +18,8 @@ namespace chunkdb {
 using RequestTimingClock = std::chrono::steady_clock;
 
 struct ServerRequestSample {
-    std::optional<RequestTimingClock::time_point> input{}, parsed{}, executing{}, built{}, written{};
+    std::optional<RequestTimingClock::time_point> input{}, parsed{}, executing{}, built{};
+    std::optional<RequestTimingClock::time_point> send_started{}, write_attempt{}, written{};
     bool polled = false;
 };
 
@@ -71,26 +72,43 @@ class RequestTimingConnection {
         active_->Publish(Stage::kBuilt);
     }
 
-    void Written() {
+    [[nodiscard]] RequestTimingClock::time_point BeforeSend() noexcept {
+        if (!active_ || !active_->value.built) return {};
+        const auto at = RequestTimingClock::now();
+        if (!active_->value.send_started) {
+            active_->value.send_started = at;
+            active_->Publish(Stage::kSending);
+        }
+        return at;
+    }
+
+    void Written(RequestTimingClock::time_point attempt) {
         if (!active_ || !active_->value.built) return;
         active_->value.written = RequestTimingClock::now();
+        active_->value.write_attempt = attempt;
         active_->Publish(Stage::kWritten);
+        const bool last = active_ == &samples_.back();
         active_ = nullptr;
-        {
-            std::lock_guard lock(mutex_);
-            ++written_;
+        if (last) {
+            {
+                std::lock_guard lock(mutex_);
+                last_written_ = true;
+            }
+            ready_.notify_one();
         }
-        ready_.notify_one();
     }
 
     std::vector<ServerRequestSample> Take(std::chrono::milliseconds timeout) {
         {
             std::unique_lock lock(mutex_);
             // The peer can receive the last reply before send returns here.
-            if (!ready_.wait_for(lock, timeout, [&] { return written_ == count(); }))
+            if (!ready_.wait_for(lock, timeout, [&] { return samples_.empty() || last_written_; }))
                 throw std::runtime_error("missing server request timing samples");
         }
-        return Snapshot();
+        auto result = Snapshot();
+        for (const auto& sample : result)
+            if (!sample.written) throw std::runtime_error("missing server request timing samples");
+        return result;
     }
 
     // A failed client can leave a server owner still parsing or executing.
@@ -103,7 +121,7 @@ class RequestTimingConnection {
     }
 
   private:
-    enum class Stage { kNone, kInput, kParsed, kExecuting, kBuilt, kWritten };
+    enum class Stage { kNone, kInput, kParsed, kExecuting, kBuilt, kSending, kWritten };
     struct Slot {
         ServerRequestSample value{};
         std::atomic<Stage> through{Stage::kNone};
@@ -120,7 +138,11 @@ class RequestTimingConnection {
             if (stage >= Stage::kParsed) sample.parsed = value.parsed;
             if (stage >= Stage::kExecuting) sample.executing = value.executing;
             if (stage >= Stage::kBuilt) sample.built = value.built;
-            if (stage >= Stage::kWritten) sample.written = value.written;
+            if (stage >= Stage::kSending) sample.send_started = value.send_started;
+            if (stage >= Stage::kWritten) {
+                sample.write_attempt = value.write_attempt;
+                sample.written = value.written;
+            }
             return sample;
         }
     };
@@ -131,7 +153,7 @@ class RequestTimingConnection {
     Slot* active_ = nullptr;
     std::mutex mutex_;
     std::condition_variable ready_;
-    std::size_t written_ = 0U;
+    bool last_written_ = false;
 };
 
 class ServerRequestTiming {

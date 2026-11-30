@@ -70,6 +70,7 @@ void PrintUsage() {
         << "  --host <host>\n"
         << "  --port <port>\n"
         << "  --workers <n>\n"
+        << "  --worker-recv-spin-us <us>\n"
         << "  --client-io-timeout-ms <ms>\n"
         << "  --idle-connection-timeout-ms <ms>\n"
         << "  --statement-timeout-ms <ms>\n"
@@ -219,6 +220,12 @@ int main(int argc, char** argv) {
             } else if (arg == "--workers") {
                 server_config.worker_threads = number();
                 workers_overridden = true;
+            } else if (arg == "--worker-recv-spin-us") {
+                server_config.worker_recv_spin_us = number(0U, chunkdb::kMaxReceiveSpinUs);
+#ifdef _WIN32
+                if (server_config.worker_recv_spin_us != 0U)
+                    throw std::invalid_argument("--worker-recv-spin-us requires a POSIX server");
+#endif
             } else if (arg == "--client-io-timeout-ms") {
                 server_config.client_io_timeout_ms = number(1U, kDayMs);
             } else if (arg == "--idle-connection-timeout-ms") {

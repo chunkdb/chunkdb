@@ -29,9 +29,11 @@ struct WorkerState;
 class StatementControl;
 class ServerRequestTiming;
 struct FeedDeliveryTestHook;
+namespace server_detail { class ReceiveSpinCounter; }
 
 // The lowest TLS version a chunks:// listener accepts.
 enum class TlsMinVersion { k1_2, k1_3 };
+inline constexpr std::size_t kMaxReceiveSpinUs = 200U;
 
 struct ServerConfig {
     std::string host = "127.0.0.1";
@@ -65,6 +67,9 @@ struct ServerConfig {
     TlsMinVersion tls_min_version = TlsMinVersion::k1_2;
     // In-process benchmark instrumentation, selected when the owners start.
     std::shared_ptr<ServerRequestTiming> request_timing{};
+    // Optional plaintext worker receive spin. Zero preserves the default wait.
+    std::size_t worker_recv_spin_us = 0U;
+    std::shared_ptr<server_detail::ReceiveSpinCounter> worker_recv_spin_counter{};
 };
 
 class ChunkServer {
@@ -180,10 +185,10 @@ class ChunkServer {
     void StartWorkers();
     void JoinWorkers();
     void WorkerLoop(std::size_t worker_index);
-    template <bool Measure> void RunWorker(std::size_t worker_index);
+    template <bool Measure, bool Spin> void RunWorker(std::size_t worker_index);
     void IndexBuildWorkerLoop(WorkerState& worker);
 
-    template <bool Measure = false>
+    template <bool Measure = false, bool Spin = false>
     bool HandleClient(
 #ifdef _WIN32
         std::uintptr_t client_socket

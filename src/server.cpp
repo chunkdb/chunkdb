@@ -77,6 +77,13 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
         throw std::invalid_argument("worker_threads must be > 0");
     }
 
+    if (config_.worker_recv_spin_us > kMaxReceiveSpinUs)
+        throw std::invalid_argument("worker_recv_spin_us exceeds 200");
+#ifdef _WIN32
+    if (config_.worker_recv_spin_us != 0U)
+        throw std::invalid_argument("worker receive spin requires a POSIX server");
+#endif
+
     // Deadlines are steady_clock time points; a day keeps them far from
     // overflow on every platform.
     constexpr std::size_t kMaxTimeoutMs = 24U * 60U * 60U * 1000U;
@@ -645,11 +652,16 @@ void ChunkServer::IndexBuildWorkerLoop(WorkerState& worker) {
 }
 
 void ChunkServer::WorkerLoop(std::size_t worker_index) {
-    if (config_.request_timing) RunWorker<true>(worker_index);
-    else RunWorker<false>(worker_index);
+    if (config_.request_timing) {
+        if (config_.worker_recv_spin_us) RunWorker<true, true>(worker_index);
+        else RunWorker<true, false>(worker_index);
+    } else {
+        if (config_.worker_recv_spin_us) RunWorker<false, true>(worker_index);
+        else RunWorker<false, false>(worker_index);
+    }
 }
 
-template <bool Measure>
+template <bool Measure, bool Spin>
 void ChunkServer::RunWorker(std::size_t worker_index) {
     const auto trace = [&](FeedDeliveryTestHook::Point point) {
         if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
@@ -760,7 +772,7 @@ void ChunkServer::RunWorker(std::size_t worker_index) {
         }
         auto& current = *connection;
         trace(FeedDeliveryTestHook::Point::kBeforeWorkerHandle);
-        const bool handed_off = HandleClient<Measure>(client_socket, connection, holding.worker);
+        const bool handed_off = HandleClient<Measure, Spin>(client_socket, connection, holding.worker);
         trace(FeedDeliveryTestHook::Point::kAfterWorkerHandle);
         if (!handed_off) {
             trace(FeedDeliveryTestHook::Point::kBeforeWorkerClose);

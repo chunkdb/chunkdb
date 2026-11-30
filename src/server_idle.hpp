@@ -91,8 +91,8 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     bool Initialize(ServerConnection& connection);
     template <bool Measure = false>
     bool Progress(ServerConnection& connection);
-    bool Read(ServerConnection& connection);
-    bool ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook);
+    bool Read(ServerConnection& connection, int recv_flags = 0);
+    bool ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook, int recv_flags);
     // A gathering worker can already own the record mutex for a complete,
     // frame-free PING that needs neither admission nor deadline registration.
     template <bool Measure = false>

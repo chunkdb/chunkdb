@@ -53,9 +53,17 @@ bool ControlRequest(std::string_view line, bool& index_build) {
          Protocol::CommandEquals(cql::lexer::TakeRequestWord(line), "CONNECTIONS"));
 }
 
-void RecordTimedWrite(const ServerConnection& connection, int result) {
+template <bool Measure>
+RequestTimingClock::time_point BeforeTimedWrite(const ServerConnection& connection) {
+    if constexpr (Measure) {
+        if (const auto& timing = connection.request_timing) return timing->BeforeSend();
+    }
+    return {};
+}
+
+void RecordTimedWrite(const ServerConnection& connection, int result, RequestTimingClock::time_point attempt) {
     const auto& timing = connection.request_timing;
-    if (result > 0 && timing) timing->Written();
+    if (result > 0 && timing) timing->Written(attempt);
 }
 
 void LogTransportTimeout(SocketHandle socket, std::string_view peer, const ConnectionTermination& termination) {
@@ -325,15 +333,15 @@ bool IdleIo::Initialize(ServerConnection& connection) {
     return true;
 }
 
-bool IdleIo::Read(ServerConnection& connection) {
+bool IdleIo::Read(ServerConnection& connection, int recv_flags) {
     auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire);
     if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforeClientRead, connection.completed_replies);
-    const bool alive = ReadInput(connection, hook);
+    const bool alive = ReadInput(connection, hook, recv_flags);
     if (hook) hook->Run(FeedDeliveryTestHook::Point::kAfterClientRead, connection.completed_replies);
     return alive;
 }
 
-bool IdleIo::ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook) {
+bool IdleIo::ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook, int recv_flags) {
     if (connection.waiting_credit) return true;
     // Credit taken for this read is returned if it brings nothing to buffer.
     // A connection that logged in with bytes still buffered reads on under
@@ -375,7 +383,7 @@ bool IdleIo::ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook)
     } else
 #endif
     {
-        read = static_cast<int>(recv(connection.socket, buffer.data(), static_cast<int>(buffer.size()), 0));
+        read = static_cast<int>(recv(connection.socket, buffer.data(), static_cast<int>(buffer.size()), recv_flags));
         if (read < 0) {
             const auto error = CurrentSocketErrorCode();
             if (WouldBlock(error) || IsSocketInterruptedError(error)) { unused(); return true; }
@@ -781,8 +789,9 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
             // As for feed writes, account for progress at TLS record boundaries.
             if (write_size == 0) write_size = take(16384U);
             ERR_clear_error();
+            [[maybe_unused]] const auto attempt = BeforeTimedWrite<Measure>(connection);
             written = SSL_write(connection.tls, bytes.data() + offset, write_size);
-            if constexpr (Measure) RecordTimedWrite(connection, written);
+            if constexpr (Measure) RecordTimedWrite(connection, written, attempt);
             if (written <= 0) {
                 const auto error = SSL_get_error(connection.tls, written);
                 if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) return false;
@@ -805,9 +814,10 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
             const auto offered = take(65536U);
             const auto send_error = write_hook ? write_hook->PlainReplySendError(connection.session.connection_id, send_flags)
                                                : std::nullopt;
+            [[maybe_unused]] const auto attempt = BeforeTimedWrite<Measure>(connection);
             written = send_error ? -1 : static_cast<int>(send(connection.socket,
                 bytes.data() + offset, offered, send_flags));
-            if constexpr (Measure) RecordTimedWrite(connection, written);
+            if constexpr (Measure) RecordTimedWrite(connection, written, attempt);
             if (written < 0) {
                 const auto error = send_error ? *send_error : CurrentSocketErrorCode();
                 if (WouldBlock(error)) {

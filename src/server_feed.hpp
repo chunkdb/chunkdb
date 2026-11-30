@@ -80,6 +80,7 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::string peer_address;
     std::string peer_endpoint;
     // Bench timing follows the same exclusive ownership as request framing.
+    std::size_t quick_worker_reads = 0U;
     bool timing_checked = false;
     std::shared_ptr<RequestTimingConnection> request_timing{};
 };
