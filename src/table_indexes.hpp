@@ -94,7 +94,7 @@ struct TableIndexBuild {
     const std::filesystem::path& root, const StoreManifest& manifest, const ChunkLayout& layout, const TableIndexBuild& build);
 void RemoveTableIndexBuildWorkspace(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id);
 #ifdef CHUNKDB_FAILPOINTS
-enum class IndexBuildTestPoint { kAfterChunk, kAfterScan, kBeforeEvictionDrain, kBeforeMaintenanceRestart };
+enum class IndexBuildTestPoint { kAfterChunk, kAfterScan, kEvictionDrainContended, kBeforeMaintenanceRestart };
 using IndexBuildTestHook = std::function<void(IndexBuildTestPoint, std::stop_token)>;
 void SetIndexBuildHookForTests(const IndexBuildTestHook* hook) noexcept;
 void RunIndexBuildHookForTests(IndexBuildTestPoint point, std::stop_token stopped);

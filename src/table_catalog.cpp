@@ -2947,14 +2947,18 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         }
         remove_files();
     });
-#ifdef CHUNKDB_FAILPOINTS
-    RunIndexBuildHookForTests(IndexBuildTestPoint::kBeforeEvictionDrain, build->stop.get_token());
-#endif
     {
         // Cross-table background eviction holds this registry lock shared
         // through its checkpoint. Drain passes that had already admitted
         // this victim. Later passes see that maintenance is stopped.
-        const std::unique_lock eviction(store->resources_->stores_mutex_);
+        std::unique_lock eviction(store->resources_->stores_mutex_, std::defer_lock);
+#ifdef CHUNKDB_FAILPOINTS
+        if (!eviction.try_lock()) {
+            RunIndexBuildHookForTests(IndexBuildTestPoint::kEvictionDrainContended, build->stop.get_token());
+        }
+#endif
+        if (!eviction.owns_lock()) eviction.lock();
+        assert(eviction.owns_lock());
     }
     CheckStatementCancellation();
     if (build->stop.stop_requested())
