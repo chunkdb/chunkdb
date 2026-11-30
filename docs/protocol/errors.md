@@ -17,18 +17,12 @@ Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII by
 Every error includes `reason`; additional keys identify versions, options, publication stages, or retry delays.
 Clients classify errors by code and structured keys and preserve unknown keys.
 
-Disjoint block changes in one chunk can commit with separate revisions. [Transaction statements](../reference/transactions/transaction-statements.md)
-
 | Retry class | Codes | Action |
 | --- | --- | --- |
-| backoff | BUSY | Resolve load, free space, or wait for `retry_after_ms`. |
-| reread | CONDITION_FAILED | Refresh the version or schema before retrying. |
+| backoff | BUSY, DISK_FULL, RATE_LIMITED | Wait for capacity or free space. Honor `retry_after_ms` when present. |
+| reread | CONDITION_FAILED, SCHEMA_MISMATCH, VERSION_MISMATCH | Refresh the relevant rows, version or schema before retrying. |
 | rerun | CONFLICT | Restart the whole transaction. |
-| backoff | DISK_FULL | Resolve load, free space, or wait for `retry_after_ms`. |
 | unknown_outcome | OUTCOME_UNKNOWN | Inspect recovery state; never retry automatically. |
-| backoff | RATE_LIMITED | Resolve load, free space, or wait for `retry_after_ms`. |
-| reread | SCHEMA_MISMATCH | Refresh the version or schema before retrying. |
-| reread | VERSION_MISMATCH | Refresh the version or schema before retrying. |
 | fatal | All other and unknown codes | Correct the request or resolve the reported condition. |
 
 CHECK_FAILED includes `check`, the CHECK constraint a write or ADD CHECK found false; nothing changes.

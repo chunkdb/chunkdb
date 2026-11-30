@@ -79,7 +79,7 @@ Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table
 
 Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
 Take the backup after the first successful seal with archiving enabled.
-`--seal-ms` can restore existing format-3 archives using their recorded file checksums and replay boundaries. For `--until-revision`, take a fresh directory backup after the writer publishes a format-4 or newer seal.
+`--seal-ms` can restore existing format-3 archives using their recorded file checksums and replay boundaries. For `--until-revision`, take a fresh directory backup after the writer publishes a format 4 or 5 seal.
 If the selected seal records a retained deletion floor, it must match the backup, even if the chain starts with format 3. Take a new backup after compaction advances the floor.
 The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
 Starting a new chain requires a new backup for roll-forward.
@@ -191,6 +191,7 @@ The backed-up table must have `table_lineage` and options the server's option fl
 `commit_groups` follows the destination directory's owner.
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
 RESTORE TABLE can bring a table from a backup taken before `write_tags` was enabled into a directory that enables it. A backup that requires `write_tags` needs the feature enabled at the destination.
+An indexed table also requires `secondary_indexes` at the destination and an exclusive writer. The backup carries its definitions and the writer rebuilds the index files.
 All other table features must match the destination.
 SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE removes the replaced data now under the other name.
 A consumer of `world` then sees the restored epoch and resumes by its [lineage](CHANGE_FEED.md) or receives resync.
@@ -258,7 +259,7 @@ The chunk then reads as absent, or as its retained deletion, and takes new write
 Each healthy slot and all of its partitions are marked to resync on the next watch without AFTER.
 It refuses a chunk that passes the checks unless you add `--force`.
 It also refuses a chunk whose WAL a pending recovery needs, or whose deletion the coordinate inventory does not list yet, because opening the table needs its files; restore the table from a backup then.
-Finish a pending SWAP TABLES before quarantining any chunk in that data directory.
+If a swap or promotion is pending, start the exclusive writer to finish recovery. Stop it before retrying quarantine.
 For a damaged follower, see [Resume or rebuild](REPLICATION.md#resume-or-rebuild) to preserve the correspondence between its data and its replication position.
 If it stops partway, run it again before starting the server; until then `chunkdb_verify` warns `quarantine_interrupted`.
 If a saved file is missing or differs from its quarantine record, the rerun refuses to remove any remaining live files.

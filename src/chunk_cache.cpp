@@ -75,37 +75,46 @@ void ChunkStore::CacheLockWait::Wake() noexcept {
     changed.notify_all();
 }
 
-bool ChunkStore::CacheMutex::lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token stop) {
+bool ChunkStore::CacheMutex::lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
     if (mutex_.try_lock()) return true;
     // Count the waiter before rechecking the mutex. The native unlock either
     // precedes that check or notifies through the wait channel.
     waiters_.fetch_add(1U);
     ScopeExit leave([&] { waiters_.fetch_sub(1U); });
+#ifdef CHUNKDB_FAILPOINTS
+    if (const auto* hook = wait_.before_wait_for_tests.load(std::memory_order_acquire)) (*hook)();
+#endif
     const std::stop_callback wake(stop, [this] { wait_.Wake(); });
     std::unique_lock registration(wait_.mutex);
     bool acquired = false;
-    (void)wait_.changed.wait_until(registration, deadline, [&] {
+    const auto ready = [&] {
         return stop.stop_requested() || (acquired = mutex_.try_lock());
-    });
+    };
+    if (deadline) (void)wait_.changed.wait_until(registration, *deadline, ready);
+    else wait_.changed.wait(registration, ready);
     return acquired;
 }
 
 std::unique_lock<ChunkStore::CacheMutex> ChunkStore::LockCache(
-    CacheMutex& mutex, std::optional<std::chrono::steady_clock::time_point> deadline) {
-    if (!deadline) return std::unique_lock(mutex);
-    const auto stop = StatementStopToken();
+    CacheMutex& mutex, std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
+    if (!deadline && !stop.stop_possible()) return std::unique_lock(mutex);
+    if (deadline) stop = StatementStopToken();
     std::unique_lock lock(mutex, std::defer_lock);
-    if (mutex.lock_until(*deadline, stop)) lock = std::unique_lock(mutex, std::adopt_lock);
+    if (mutex.lock_wait(deadline, stop)) lock = std::unique_lock(mutex, std::adopt_lock);
     CheckStatementCancellation();
-    if (!lock.owns_lock() || std::chrono::steady_clock::now() >= *deadline)
-        throw TransactionConflictError(TxnConflictReason::kDuration,
-            "the transaction's duration limit passed during cache admission");
+    if (deadline) {
+        if (!lock.owns_lock() || std::chrono::steady_clock::now() >= *deadline)
+            throw TransactionConflictError(TxnConflictReason::kDuration,
+                "the transaction's duration limit passed during cache admission");
+    } else if (stop.stop_requested()) {
+        throw std::runtime_error("chunk cache admission cancelled");
+    }
     return lock;
 }
 
 std::shared_ptr<ChunkStore::LargeChunk> ChunkStore::GetOrCreateLargeChunk(const LargeChunkCoord& large_coord,
-    std::optional<std::chrono::steady_clock::time_point> deadline) {
-    const auto lock = LockCache(large_chunks_mutex_, deadline);
+    std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
+    const auto lock = LockCache(large_chunks_mutex_, deadline, stop);
     auto it = large_chunks_.find(large_coord);
     if (it != large_chunks_.end()) {
         return it->second;
@@ -228,7 +237,7 @@ std::shared_ptr<const void> ChunkStore::TakeChunkFromCacheForTests(std::int64_t 
 
 std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
     const std::function<void()>& read_checkpoint,
-    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
     const LargeChunkCoord large_coord = geometry_.ChunkToLarge(chunk_coord);
 
     bool inserted = false;
@@ -239,8 +248,8 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
     std::shared_ptr<RegularChunk> previous_instance;
     std::shared_ptr<LargeChunk> large_chunk;
     ScopeExit failed_load([&] {
-        // Commit must not wait a second time while unwinding a cache timeout.
-        if (large_chunk) RetireEmptyLargeChunk(large_coord, large_chunk, deadline.has_value());
+        // A time-limited commit or cancelled build must not wait again on unwind.
+        if (large_chunk) RetireEmptyLargeChunk(large_coord, large_chunk, deadline.has_value() || stop.stop_possible());
     });
     std::uint64_t loaded_now = 0U;
     // A read-only store loads a missing chunk with the large chunk unlocked:
@@ -250,8 +259,8 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
     std::optional<LoadedChunkPayload> read_only_load;
     while (true) {
         large_chunk.reset();
-        large_chunk = GetOrCreateLargeChunk(large_coord, deadline);
-        auto lock = LockCache(large_chunk->mutex, deadline);
+        large_chunk = GetOrCreateLargeChunk(large_coord, deadline, stop);
+        auto lock = LockCache(large_chunk->mutex, deadline, stop);
         if (large_chunk->retired) {
             // The empty-container cleanup dropped this object from
             // `large_chunks_` while we were waiting for its mutex. Inserting

@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -146,6 +147,11 @@ class ChunkServer {
     std::mutex active_clients_mutex_;
     std::condition_variable pending_clients_cv_;
     std::vector<std::thread> workers_;
+    // One CREATE INDEX can wait while the dedicated worker owns another.
+    // Admission shares the pending client mutex.
+    std::condition_variable index_build_cv_;
+    std::optional<PendingClient> pending_index_build_{};
+    std::thread index_build_worker_;
     // Under pending_clients_mutex_: workers holding no connection, and
     // whether a dispatch was refused since the last pop.
     std::size_t free_workers_ = 0U;
@@ -171,6 +177,7 @@ class ChunkServer {
     void StartWorkers();
     void JoinWorkers();
     void WorkerLoop(std::size_t worker_index);
+    void IndexBuildWorkerLoop(WorkerState& worker);
 
     bool HandleClient(
 #ifdef _WIN32
@@ -180,6 +187,7 @@ class ChunkServer {
 #endif
         , const std::shared_ptr<ServerConnection>& connection
         , WorkerState& worker
+        , bool keep_connection = true
     );
     enum class NextRequest { kRead, kReturn, kClose };
     // Permit one bounded receive on a plain POSIX connection. `replied`
@@ -192,6 +200,7 @@ class ChunkServer {
     bool HandOff(const std::shared_ptr<ServerConnection>& connection);
     bool ParkClient(const std::shared_ptr<ServerConnection>& connection);
     bool DispatchClient(const std::shared_ptr<ServerConnection>& connection);
+    bool DispatchIndexBuild(const std::shared_ptr<ServerConnection>& connection);
     void ReturnClient(std::shared_ptr<ServerConnection> connection);
     void CloseClient(ServerConnection& connection);
     std::shared_ptr<FeedIo> feed_io_;

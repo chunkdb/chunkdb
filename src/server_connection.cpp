@@ -40,7 +40,7 @@ bool ChunkServer::HandleClient(
 #else
     int client_socket
 #endif
-    , const std::shared_ptr<ServerConnection>& connection, WorkerState& worker) {
+    , const std::shared_ptr<ServerConnection>& connection, WorkerState& worker, bool keep_connection) {
     (void)client_socket;
     if (connection->phase != ServerConnection::Phase::kReady)
         throw std::logic_error("statement worker requires a complete request");
@@ -50,7 +50,7 @@ bool ChunkServer::HandleClient(
     // Authentication can wait in user admission or on a rights snapshot.
     // Slow-statement logging and deadline registration can also wait. Drain
     // the previous reply before admitting another command in those modes.
-    const bool gather = !engine_->config_.require_auth && engine_->config_.slow_statement_ms == 0U &&
+    const bool gather = keep_connection && !engine_->config_.require_auth && engine_->config_.slow_statement_ms == 0U &&
         session.hello_options.statement_timeout_ms.value_or(config_.statement_timeout_ms) == 0U;
     // A connection handed back is the I/O thread's to dispatch. Release idle
     // credits and count the worker as free before publishing the handoff.
@@ -247,6 +247,7 @@ bool ChunkServer::HandleClient(
             } else {
                 next_request = BufferedRequest::kNone;
                 if (!pack_replies()) return false;
+                if (!keep_connection) return park();
                 if (!io->Write(*connection, true, replied)) return false;
                 if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
             }

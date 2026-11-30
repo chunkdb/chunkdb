@@ -797,6 +797,28 @@ std::vector<RecoveredCoordinateIdentity> ChunkCoordinateIndex::CurrentIdentities
     return page;
 }
 
+std::optional<ChunkCoord> ChunkCoordinateIndex::LastIdentity() const {
+    Check();
+    std::lock_guard lock(mutex_);
+    if (coordinates_.empty()) return std::nullopt;
+    return coordinates_.rbegin()->first;
+}
+
+std::vector<RecoveredCoordinateIdentity> ChunkCoordinateIndex::IndexBuildPage(
+    const std::optional<ChunkCoord>& cursor, const ChunkCoord& last) const {
+    Check();
+    constexpr std::size_t kPage = 256U;
+    std::vector<RecoveredCoordinateIdentity> page;
+    page.reserve(kPage);
+    std::lock_guard lock(mutex_);
+    auto at = cursor ? coordinates_.upper_bound(*cursor) : coordinates_.begin();
+    for (; at != coordinates_.end() && !(last < at->first) && page.size() < kPage; ++at) {
+        page.push_back({at->first, at->second.revision.load(std::memory_order_acquire),
+            at->second.populated.load(std::memory_order_acquire)});
+    }
+    return page;
+}
+
 CoordinatePage ChunkCoordinateIndex::CurrentPage(bool has_cursor, const ChunkCoord& cursor, std::size_t limit) const {
     Check();
     if (limit == 0U || limit > kMaxChunkScanLimit) throw std::invalid_argument("invalid current coordinate page limit");

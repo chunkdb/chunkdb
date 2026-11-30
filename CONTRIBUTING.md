@@ -31,6 +31,10 @@ The script uses `chunkdb:stand`, optional ccache already in that image, and
 `PARALLEL_JOBS` (default 6). Each cache admits one run at a time; explicit CTest
 arguments replace the default CI smoke selection.
 
+From the build directory, rerun every secondary index smoke group with
+`ctest -L '^smoke$' -R '^secondary_index_' --no-tests=error`. Add `--verbose`
+to see the case names and timings that the TSan shards log.
+
 Run the quick gate with `CHUNKDB_WERROR=ON`. `quick.sh` defaults it to `OFF`,
 but every `Build and Test` CI job (Linux, macOS, Windows, and both TLS jobs)
 runs the quick gate with `CHUNKDB_WERROR=ON`, so a local run without it does

@@ -193,6 +193,8 @@ void ChunkServer::StartWorkers() {
     }
     io->Start();
     idle->Start();
+    auto index_worker = std::make_shared<WorkerState>();
+    index_build_worker_ = std::thread([this, index_worker] { IndexBuildWorkerLoop(*index_worker); });
     workers_.reserve(config_.worker_threads);
     for (std::size_t i = 0; i < config_.worker_threads; ++i) {
         workers_.emplace_back(&ChunkServer::WorkerLoop, this, i);
@@ -202,6 +204,7 @@ void ChunkServer::StartWorkers() {
 void ChunkServer::JoinWorkers() {
     if (auto io = FeedIoHandle()) io->Stop();
     if (auto io = IdleIoHandle()) io->Stop();
+    if (index_build_worker_.joinable()) index_build_worker_.join();
     for (std::size_t index = 0U; index < workers_.size(); ++index) {
         auto& worker = workers_[index];
         if (worker.joinable()) {
@@ -517,6 +520,7 @@ bool ChunkServer::StopRunning() {
     if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterRunningStopPublication, was_running ? 1U : 0U);
     pending_clients_cv_.notify_all();
+    index_build_cv_.notify_one();
     std::vector<std::shared_ptr<StatementControl>> statements;
     {
         std::lock_guard lock(connections_mutex_);
@@ -611,6 +615,32 @@ void ChunkServer::Stop() {
                 {"pending_clients", std::to_string(pending_count)},
                 {"active_clients", std::to_string(active_count)},
             });
+    }
+}
+
+bool ChunkServer::DispatchIndexBuild(const std::shared_ptr<ServerConnection>& connection) {
+    std::lock_guard lock(pending_clients_mutex_);
+    if (!running_.load() || pending_index_build_) return false;
+    pending_index_build_.emplace(PendingClient{.resumed = connection, .statement = connection->record->statement,
+        .socket = static_cast<decltype(listen_socket_)>(connection->socket)});
+    connection->worker_queued = true;
+    index_build_cv_.notify_one();
+    return true;
+}
+
+void ChunkServer::IndexBuildWorkerLoop(WorkerState& worker) {
+    for (;;) {
+        PendingClient client;
+        {
+            std::unique_lock lock(pending_clients_mutex_);
+            index_build_cv_.wait(lock, [&] { return !running_.load() || pending_index_build_.has_value(); });
+            if (!pending_index_build_) return;
+            client = std::move(*pending_index_build_);
+            pending_index_build_.reset();
+        }
+        // A queued stop belongs to the I/O thread, as for ordinary workers.
+        if (client.statement->Start() && !HandleClient(client.socket, client.resumed, worker, /*keep_connection=*/false))
+            CloseClient(*client.resumed);
     }
 }
 

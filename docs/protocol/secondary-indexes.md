@@ -6,10 +6,12 @@ An administrator with ADMIN on `*` enables the directory feature before CREATE I
 RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
 Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
 
-An indexed table also returns `indexes`, an array of maps with bulk strings `name` and `column`, `prefix` as an integer for text or bytes and null for fixed-width columns, and bulk string `state` equal to `ready`.
-In WATCH CATALOG both index statements produce a table event with `action=alter` and the updated DESCRIBE map without `revision`.
+CREATE INDEX returns OK once the index is ready. The server runs one CREATE INDEX on a dedicated worker and queues one more while other connections can read and write. Further CREATE INDEX requests receive BUSY with `reason=index_build_capacity`.
+DESCRIBE returns `indexes`, an array of maps with bulk strings `name` and `column`, `prefix` as an integer for text or bytes and null for fixed-width columns, and bulk string `state` equal to `ready` or `building`. Outside a transaction DESCRIBE includes the building entry with integer `chunks_done` and `chunks_total`. SHOW CONNECTIONS reports the same counts for the CREATE INDEX statement. The total estimates the scan work from the initial populated chunk count and can grow if more chunks are visited.
+Only ready definitions participate in index selection. WATCH CATALOG reports committed definitions. CREATE INDEX and DROP INDEX of a ready definition each produce a table event with `action=alter`.
+DROP INDEX of an in-progress build waits for cancellation and returns OK. The CREATE INDEX connection receives INVALID_ARGUMENT with `reason=index_build_cancelled`. Reaching the live capture bytes or run limit also cancels the build with that reason. A queued CREATE INDEX evaluates its name and IF NOT EXISTS when the worker starts it.
 When the server cannot confirm the table manifest replacement is durable, index DDL returns `OUTCOME_UNKNOWN stage=index_manifest`. The catalog revision remains unsettled and the table needs recovery.
-A durable definition followed by a reopen failure returns INTERNAL with `reason=index_ddl_committed`. Indexed mutations return INTERNAL with `reason=index_recovery_required` after an index layer fails closed. In both cases RECOVER TABLE reopens the table.
+A durable index definition change followed by a failure to resume service returns INTERNAL with `reason=index_ddl_committed`. Indexed mutations return INTERNAL with `reason=index_recovery_required` after a ready index layer fails closed. In both cases RECOVER TABLE reopens the table.
 
 ## Block lookups by value
 

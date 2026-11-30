@@ -48,7 +48,7 @@ chunkdb_verify --data-dir ./backups/snapshot
 chunkdb_restore ./backups/snapshot ./restored
 ```
 
-For a running server, restore a backed-up table under an unused name. RESTORE TABLE uses a directory backup under `--backup-dir`. The backed-up table needs `table_lineage` and options allowed by the server. Its recorded table incompatibility mask must match the destination's table feature mask, except that `commit_groups` follows the destination. RESTORE TABLE needs MANAGES USERS, ADMIN on `*`, or BACKUP plus ADMIN on the destination. SWAP needs ADMIN on both tables. Run the swap after checking the restored table. It exchanges the names while grants stay with the names, and keeps the replaced data under `world_restored`.
+For a running server, restore a backed-up table under an unused name. RESTORE TABLE uses a directory backup under `--backup-dir`. The backed-up table needs `table_lineage` and options allowed by the server. Check the [destination's feature requirements](BACKUP.md#4-restore-one-table-into-a-running-server). RESTORE TABLE needs MANAGES USERS, ADMIN on `*`, or BACKUP plus ADMIN on the destination. SWAP needs ADMIN on both tables. Run the swap after checking the restored table. It exchanges the names while grants stay with the names, and keeps the replaced data under `world_restored`.
 
 ```cql
 RESTORE TABLE world FROM 'snapshot' AS world_restored
@@ -81,7 +81,7 @@ skipped
 
 ## Check status and size budgets
 
-Use SHOW STATUS for feature masks and table health, SHOW METRICS for counters and gauges, and SHOW CONNECTIONS for active requests. Its `progress` field reports files and bytes during BACKUP STREAM transfer and from RESTORE TABLE copying through publication. CHECK TABLE reports chunks checked. For BACKUP TO, `progress` is null. MONITOR can read these listings across the server. Run [chunkdb_exporter](EXPORTER.md) for an HTTP metrics endpoint.
+Use SHOW STATUS for feature masks and table health, SHOW METRICS for counters and gauges, and SHOW CONNECTIONS for active requests. Its `progress` field reports files and bytes during BACKUP STREAM transfer and from RESTORE TABLE copying through publication. CHECK TABLE reports chunks checked and CREATE INDEX reports chunks processed. For BACKUP TO, `progress` is null. MONITOR can read these listings across the server. Run [chunkdb_exporter](EXPORTER.md) for an HTTP metrics endpoint.
 
 | Resource | Settings and what to watch for |
 | --- | --- |

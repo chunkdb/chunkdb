@@ -18,7 +18,7 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - <a name="wal-archive-restore"></a>[WAL archive restore](protocol/wal-archive-restore.md)
 - <a name="parameters"></a>[Parameters](protocol/parameters.md)
 - <a name="read-metadata"></a>[Read metadata](protocol/read-metadata.md)
-- [Secondary index statements and catalog fields](protocol/secondary-indexes.md)
+- [Secondary index statements, build progress and catalog fields](protocol/secondary-indexes.md)
 - [Table stats in the protocol](protocol/table-stats.md)
 - [Area paging and downsampling](protocol/area-paging.md)
 - [SCAN CHUNKS and block selection](protocol/scan-chunks.md)
