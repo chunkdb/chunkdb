@@ -227,7 +227,7 @@ std::shared_ptr<const void> ChunkStore::TakeChunkFromCacheForTests(std::int64_t 
                 throw std::logic_error("TakeChunkFromCacheForTests takes only a never-written chunk");
             }
         }
-        chunk = std::move(it->second);
+        chunk = it->second;
         large_chunk->chunks.erase(it);
     }
     loaded_chunk_count_.fetch_sub(1, std::memory_order_relaxed);

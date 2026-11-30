@@ -41,14 +41,18 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -62,6 +66,7 @@
 #include "chunk_map_bench_query.hpp"
 #include "chunkdb/bench_build.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/detail/flat_chunk_registry.hpp"
 #include "chunkdb/logging.hpp"
 
 namespace {
@@ -75,6 +80,7 @@ using chunkdb::chunk_map_bench::QueryTimingSamples;
 using chunkdb::bench::OwnedDataDir;
 
 constexpr std::uint64_t kSeed = 135;
+constexpr float kNodeRegistryLoadFactor = 0.5F;
 constexpr float kReferenceRegistryLoadFactor = 1.0F;
 // Chunks per world row: 16 large chunks of 8x8 chunks.
 constexpr std::int64_t kGridWidthChunks = 128;
@@ -259,12 +265,28 @@ struct ReplicaChunk {
     std::uint64_t marker = 0;
 };
 
-template <typename Hash, template <typename> class KeyEqual>
+template <bool Flat, typename Coord, typename Chunk, typename Hash, typename Equal = std::equal_to<Coord>>
+using Registry = std::conditional_t<Flat, chunkdb::detail::FlatChunkRegistry<Coord, Chunk, Hash>,
+    std::unordered_map<Coord, std::shared_ptr<Chunk>, Hash, Equal>>;
+
+template <typename Map, typename Hash>
+Map MakeRegistry(const Hash& hash, [[maybe_unused]] float load_factor) {
+    if constexpr (requires { Map::kMaxLoadFactor; }) {
+        return Map(hash);
+    } else {
+        Map map(0U, hash);
+        map.max_load_factor(load_factor);
+        return map;
+    }
+}
+
+template <typename Hash, template <typename> class KeyEqual, bool Flat>
 struct ReplicaLargeChunk {
-    explicit ReplicaLargeChunk(const Hash& hash) : chunks(0U, hash) {}
+    using Map = Registry<Flat, chunkdb::ChunkCoord, ReplicaChunk, Hash, KeyEqual<chunkdb::ChunkCoord>>;
+    explicit ReplicaLargeChunk(const Hash& hash) : chunks(MakeRegistry<Map>(hash, 1.0F)) {}
 
     std::mutex mutex;
-    std::unordered_map<chunkdb::ChunkCoord, std::shared_ptr<ReplicaChunk>, Hash, KeyEqual<chunkdb::ChunkCoord>> chunks;
+    Map chunks;
 };
 
 struct BucketPosition {
@@ -317,23 +339,22 @@ typename Map::mapped_type FindReplicaOwner(Map& map, const BucketHeadQuery<Coord
     return it->second;
 }
 
-template <typename RegularHash, typename LargeHash, template <typename> class KeyEqual = std::equal_to>
+template <typename RegularHash, typename LargeHash, template <typename> class KeyEqual = std::equal_to, bool Flat = false>
 class ReplicaMaps {
-    using LargeChunk = ReplicaLargeChunk<RegularHash, KeyEqual>;
+    using LargeChunk = ReplicaLargeChunk<RegularHash, KeyEqual, Flat>;
+    using Map = Registry<Flat, chunkdb::LargeChunkCoord, LargeChunk, LargeHash, KeyEqual<chunkdb::LargeChunkCoord>>;
 
   public:
     ReplicaMaps(const RegularHash& regular_hash, const LargeHash& large_hash,
         float registry_load_factor = kReferenceRegistryLoadFactor)
-        : regular_hash_(regular_hash), large_chunks_(0U, large_hash) {
-        large_chunks_.max_load_factor(registry_load_factor);
-    }
+        : regular_hash_(regular_hash), large_chunks_(MakeRegistry<Map>(large_hash, registry_load_factor)) {}
 
     void Insert(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord, std::uint64_t marker) {
-        auto& large = large_chunks_[geometry.ChunkToLarge(coord)];
-        if (large == nullptr) {
-            large = std::make_shared<LargeChunk>(regular_hash_);
-        }
-        large->chunks.emplace(coord, std::shared_ptr<ReplicaChunk>(new ReplicaChunk{marker}));
+        const auto large_key = geometry.ChunkToLarge(coord);
+        auto large = large_chunks_.find(large_key);
+        if (large == large_chunks_.end())
+            large = large_chunks_.emplace(large_key, std::make_shared<LargeChunk>(regular_hash_)).first;
+        large->second->chunks.emplace(coord, std::shared_ptr<ReplicaChunk>(new ReplicaChunk{marker}));
     }
 
     template <typename MakeLargeQuery = std::identity, typename MakeRegularQuery = std::identity>
@@ -356,6 +377,7 @@ class ReplicaMaps {
     [[nodiscard]] BucketPosition LargeBucket(const chunkdb::LargeChunkCoord& coord) const {
         return InspectBucket(large_chunks_, coord);
     }
+    [[nodiscard]] const auto& LargeRegistry() const noexcept { return large_chunks_; }
 
     // Match the full fixture's bucket counts in the two target-only controls.
     void SetBucketCounts(const chunkdb::LargeChunkCoord& key, std::size_t large_count, std::size_t regular_count) {
@@ -366,11 +388,11 @@ class ReplicaMaps {
   private:
     RegularHash regular_hash_;
     std::mutex mutex_;
-    std::unordered_map<chunkdb::LargeChunkCoord, std::shared_ptr<LargeChunk>, LargeHash,
-        KeyEqual<chunkdb::LargeChunkCoord>> large_chunks_;
+    Map large_chunks_;
 };
 
 using SeededReplicaMaps = ReplicaMaps<chunkdb::ChunkCoordHash, chunkdb::LargeChunkCoordHash>;
+using FlatReplicaMaps = ReplicaMaps<chunkdb::ChunkCoordHash, chunkdb::LargeChunkCoordHash, std::equal_to, true>;
 
 // The hash used at ddf7673, for comparison in benchmark replicas.
 struct LegacyCoordHash {
@@ -507,7 +529,7 @@ struct RunResult {
 struct World {
     std::unique_ptr<chunkdb::ChunkStore> store;
     Shadow shadow;
-    SeededReplicaMaps replica;
+    FlatReplicaMaps replica;
 };
 
 void ReadWindow(World& world, const Sequence& sequence, bool timed, WindowTiming* timing) {
@@ -731,14 +753,18 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const 
     const chunkdb::ChunkCoordHash seeded_hash(replica_hash_seed);
     const chunkdb::LargeChunkCoordHash seeded_large_hash(replica_hash_seed);
     const LegacyCoordHash legacy_hash;
+    SeededReplicaMaps seeded(seeded_hash, seeded_large_hash, kNodeRegistryLoadFactor);
     LegacyReplicaMaps legacy(legacy_hash, legacy_hash);
-    for (std::uint32_t index = 0; index < args.chunks; ++index) legacy.Insert(geometry, ChunkOf(index), index);
+    for (std::uint32_t index = 0; index < args.chunks; ++index) {
+        seeded.Insert(geometry, ChunkOf(index), index);
+        legacy.Insert(geometry, ChunkOf(index), index);
+    }
 
     LookupBreakdown result;
-    result.maps[kSeededFull] = MeasureMaps(world.replica, geometry, one, large_coords);
+    result.maps[kSeededFull] = MeasureMaps(seeded, geometry, one, large_coords);
     result.maps[kLegacyFull] = MeasureMaps(legacy, geometry, one, large_coords);
 
-    SeededReplicaMaps seeded_head(seeded_hash, seeded_large_hash, chunkdb::detail::kLargeChunkRegistryMaxLoadFactor);
+    SeededReplicaMaps seeded_head(seeded_hash, seeded_large_hash, kNodeRegistryLoadFactor);
     LegacyReplicaMaps legacy_head(legacy_hash, legacy_hash);
     const auto& full = result.maps[kSeededFull];
     const auto prepare_head = [&](auto& maps) {
@@ -758,8 +784,7 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const 
         const PreviousCoordHash previous_hash{replica_hash_seed};
         result.query_hash_order = kQueryHashOrders[run % kQueryHashOrders.size()];
         const auto measure = [&](QueryHash hash, const auto& regular_hash, const auto& large_hash) {
-            const auto load_factor = hash == kQuerySeeded ? chunkdb::detail::kLargeChunkRegistryMaxLoadFactor
-                                                        : kReferenceRegistryLoadFactor;
+            const auto load_factor = hash == kQuerySeeded ? kNodeRegistryLoadFactor : kReferenceRegistryLoadFactor;
             result.query_hashes[hash] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
                 regular_hash, large_hash, load_factor, full, run);
         };
@@ -791,8 +816,7 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
     World world{
         .store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(dir.path(), args.chunks)),
         .shadow = Shadow(args.chunks),
-        .replica = {chunkdb::ChunkCoordHash(replica_hash_seed), chunkdb::LargeChunkCoordHash(replica_hash_seed),
-            chunkdb::detail::kLargeChunkRegistryMaxLoadFactor},
+        .replica = {chunkdb::ChunkCoordHash(replica_hash_seed), chunkdb::LargeChunkCoordHash(replica_hash_seed)},
     };
     const chunkdb::Geometry& geometry = world.store->geometry();
 
@@ -965,15 +989,31 @@ void PrintQueryHashes(const QuerySamples& samples, std::size_t runs) {
     }
 }
 
-enum SeedSweepVariant { kSweepCurrent, kSweepPreviousLoad, kSweepPreviousMixer, kSweepVariantCount };
-constexpr const char* kSweepVariantNames[kSweepVariantCount] = {"current", "previous-load", "previous-mixer"};
-constexpr float kSweepLoadFactors[kSweepVariantCount] = {chunkdb::detail::kLargeChunkRegistryMaxLoadFactor,
-    kReferenceRegistryLoadFactor, kReferenceRegistryLoadFactor};
+enum SeedSweepVariant { kSweepCurrent, kSweepPreviousLoad, kSweepPreviousMixer, kSweepFlat, kSweepVariantCount };
+constexpr const char* kSweepVariantNames[kSweepVariantCount] = {"current", "previous-load", "previous-mixer", "flat"};
+constexpr float kSweepLoadFactors[kSweepVariantCount] = {kNodeRegistryLoadFactor, kReferenceRegistryLoadFactor,
+    kReferenceRegistryLoadFactor, Registry<true, chunkdb::ChunkCoord, ReplicaChunk, chunkdb::ChunkCoordHash>::kMaxLoadFactor};
+
+struct RegistryPosition {
+    std::size_t index = 0;
+    std::size_t count = 0;
+    std::optional<std::size_t> depth{};
+};
+
+template <typename Map>
+RegistryPosition InspectRegistry(const Map& map, const typename Map::key_type& key) {
+    if constexpr (requires { map.probe_distance(key); }) {
+        return {map.bucket(key), map.bucket_count(), map.probe_distance(key)};
+    } else {
+        const auto position = InspectBucket(map, key);
+        return {position.index, position.count, position.predecessors.size()};
+    }
+}
 
 struct SeedLookupSamples {
     std::array<std::vector<double>, kSideCount> windows{};
-    BucketPosition large{};
-    BucketPosition regular{};
+    RegistryPosition large{};
+    RegistryPosition regular{};
 };
 
 template <typename Maps>
@@ -987,8 +1027,8 @@ void SampleLookupSeed(Maps& replica, const chunkdb::Geometry& geometry, const Se
     if (run == 0) {
         const auto& key = sequences[kOne].chunk_coord.front();
         const auto large_key = geometry.ChunkToLarge(key);
-        samples.large = replica.LargeBucket(large_key);
-        samples.regular = InspectBucket(replica.FindLarge(large_key)->chunks, key);
+        samples.large = InspectRegistry(replica.LargeRegistry(), large_key);
+        samples.regular = InspectRegistry(replica.FindLarge(large_key)->chunks, key);
     }
 }
 
@@ -1003,10 +1043,199 @@ void PrintSeedDistribution(const char* variant, const char* side, const char* de
               << " max_ns_per_op=" << medians.back() << '\n';
 }
 
+constexpr std::size_t kMeasuredDepths = 3U;
+
+template <typename Key>
+using RegistryEntries = std::vector<std::pair<Key, std::shared_ptr<ReplicaChunk>>>;
+
+class RegistryAllocationCounter final : public std::pmr::memory_resource {
+  public:
+    std::size_t bytes = 0U;
+
+  private:
+    void* do_allocate(std::size_t size, std::size_t alignment) override {
+        auto* result = std::pmr::new_delete_resource()->allocate(size, alignment);
+        bytes += size;
+        return result;
+    }
+    void do_deallocate(void* address, std::size_t size, std::size_t alignment) override {
+        bytes -= size;
+        std::pmr::new_delete_resource()->deallocate(address, size, alignment);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+};
+
+template <typename Key, typename Hash>
+std::size_t NodeRegistryBytes(const RegistryEntries<Key>& entries, const Hash& hash, float load_factor) {
+    RegistryAllocationCounter counter;
+    using Map = std::pmr::unordered_map<Key, std::shared_ptr<ReplicaChunk>, Hash>;
+    Map map(0U, hash, typename Map::allocator_type(&counter));
+    map.max_load_factor(load_factor);
+    for (const auto& [key, owner] : entries) map.emplace(key, owner);
+    return counter.bytes;
+}
+
+template <typename Map>
+auto RegistryDepths(const Map& map) {
+    std::map<typename Map::key_type, std::size_t> depths;
+    if constexpr (requires { Map::kMaxLoadFactor; }) {
+        for (const auto& [key, owner] : map) {
+            const auto depth = map.probe_distance(key);
+            if (depth && *depth < kMeasuredDepths) depths.emplace(key, *depth);
+        }
+    } else {
+        // Same chain ordering as InspectBucket, without rescanning for each key.
+        std::vector<std::size_t> bucket_depth(map.bucket_count());
+        for (const auto& [key, owner] : map) {
+            const auto depth = bucket_depth[map.bucket(key)]++;
+            if (depth < kMeasuredDepths) depths.emplace(key, depth);
+        }
+    }
+    return depths;
+}
+
+template <typename Key>
+struct RegistrySamples {
+    std::array<std::optional<Key>, kMeasuredDepths> keys{};
+    std::array<std::vector<double>, kMeasuredDepths> lookups{};
+    std::vector<double> insert{};
+    std::vector<double> erase{};
+    std::vector<double> scan{};
+    std::size_t bytes = 0U;
+};
+
+template <typename Map, typename Key>
+double TimeRegistryInsert(Map& map, const RegistryEntries<Key>& entries) {
+    const auto started = Clock::now();
+    for (const auto& [key, owner] : entries) map.emplace(key, owner);
+    const auto ns = std::chrono::duration<double, std::nano>(Clock::now() - started).count();
+    if (map.size() != entries.size()) throw std::logic_error("registry insert lost an entry");
+    return ns / static_cast<double>(entries.size());
+}
+
+template <typename Map, typename Key>
+void SampleRegistry(Map& map, const RegistryEntries<Key>& entries, std::size_t ops, RegistrySamples<Key>& samples) {
+    std::mutex mutex;
+    for (std::size_t depth = 0; depth < kMeasuredDepths; ++depth) {
+        if (!samples.keys[depth]) continue;
+        const auto& key = *samples.keys[depth];
+        const auto expected = FindReplicaOwner(map, key, "registry fixture has no probe key");
+        std::vector<Key> queries(ops, key);
+        std::size_t mismatches = 0U;
+        samples.lookups[depth].push_back(TimeWarmWindow(ops, [&](std::size_t index) {
+            std::lock_guard lock(mutex);
+            mismatches += FindReplicaOwner(map, queries[index], "registry lookup missed") != expected;
+        }));
+        if (mismatches != 0U) throw std::logic_error("registry lookup found a different owner");
+    }
+
+    const auto passes = std::max<std::size_t>(1U, ops / entries.size());
+    std::uint64_t expected = 0U;
+    for (const auto& entry : entries) expected += entry.second->marker;
+    std::uint64_t markers = 0U;
+    std::size_t visited = 0U;
+    const auto scan_started = Clock::now();
+    for (std::size_t pass = 0; pass < passes; ++pass) {
+        std::lock_guard lock(mutex);
+        for (const auto& entry : map) {
+            markers += entry.second->marker;
+            ++visited;
+        }
+    }
+    samples.scan.push_back(std::chrono::duration<double, std::nano>(Clock::now() - scan_started).count() /
+        static_cast<double>(passes));
+    if (markers != expected * passes || visited != entries.size() * passes)
+        throw std::logic_error("registry scan did not enumerate its entries");
+
+    std::size_t erased = 0U;
+    const auto erase_started = Clock::now();
+    for (const auto& entry : entries) erased += map.erase(entry.first);
+    samples.erase.push_back(std::chrono::duration<double, std::nano>(Clock::now() - erase_started).count() /
+        static_cast<double>(entries.size()));
+    if (!map.empty() || erased != entries.size()) throw std::logic_error("registry erase left an entry behind");
+}
+
+template <typename Key, typename Hash>
+void SampleRegistryComparison(const RegistryEntries<Key>& entries, const Hash& hash, float load_factor,
+    std::size_t ops, bool flat_first, std::array<RegistrySamples<Key>, 2>& samples) {
+    auto node = MakeRegistry<Registry<false, Key, ReplicaChunk, Hash>>(hash, load_factor);
+    Registry<true, Key, ReplicaChunk, Hash> flat(hash);
+    auto& [node_sample, flat_sample] = samples;
+    const auto in_order = [&](const auto& operation) {
+        if (flat_first) operation(flat, flat_sample);
+        operation(node, node_sample);
+        if (!flat_first) operation(flat, flat_sample);
+    };
+    in_order([&](auto& map, auto& sample) { sample.insert.push_back(TimeRegistryInsert(map, entries)); });
+
+    if (node_sample.insert.size() == 1U) {
+        const auto node_depth = RegistryDepths(node);
+        const auto flat_depth = RegistryDepths(flat);
+        for (const auto& [key, depth] : node_depth) {
+            if (!node_sample.keys[depth]) node_sample.keys[depth] = key;
+            const auto matching = flat_depth.find(key);
+            if (!flat_sample.keys[depth] && matching != flat_depth.end() && matching->second == depth) {
+                node_sample.keys[depth] = key;
+                flat_sample.keys[depth] = key;
+            }
+        }
+        for (const auto& [key, depth] : flat_depth) {
+            if (!flat_sample.keys[depth]) flat_sample.keys[depth] = key;
+        }
+        node_sample.bytes = NodeRegistryBytes(entries, hash, load_factor);
+        flat_sample.bytes = flat.allocation_bytes();
+    }
+    in_order([&](auto& map, auto& sample) { SampleRegistry(map, entries, ops, sample); });
+}
+
+template <typename Key>
+void PrintRegistryComparison(std::uint64_t seed, const char* registry, std::size_t size,
+    const std::array<RegistrySamples<Key>, 2>& samples) {
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const auto& sample = samples[i];
+        const auto prefix = [&] {
+            std::cout << "lookup_registry seed=" << seed << " map=" << registry << " variant="
+                      << (i == 0U ? "current" : "flat") << " entries=" << size;
+        };
+        for (std::size_t depth = 0; depth < kMeasuredDepths; ++depth) {
+            prefix();
+            std::cout << " metric=lookup depth=" << depth;
+            if (sample.keys[depth]) {
+                const auto& key = *sample.keys[depth];
+                std::cout << " key=(" << key.x << ',' << key.y << ',' << key.z << ") median_ns_per_op="
+                          << Median(sample.lookups[depth]);
+            } else {
+                std::cout << " available=0";
+            }
+            std::cout << '\n';
+        }
+        const std::array metrics{std::pair{"insert", &sample.insert}, std::pair{"erase", &sample.erase},
+                                 std::pair{"full_iteration", &sample.scan}};
+        for (const auto& [name, values] : metrics) {
+            prefix();
+            std::cout << " metric=" << name << " median_ns_per_op=" << Median(*values) << '\n';
+        }
+        prefix();
+        std::cout << " bytes_per_entry=" << static_cast<double>(sample.bytes) / static_cast<double>(size) << '\n';
+    }
+}
+
 void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount]) {
     const chunkdb::Geometry geometry(kBenchGeometry);
     const auto seed_count = args.lookup_seeds.size();
     std::vector<std::array<SeedLookupSamples, kSweepVariantCount>> samples(seed_count);
+    RegistryEntries<chunkdb::LargeChunkCoord> large_entries;
+    RegistryEntries<chunkdb::ChunkCoord> regular_entries;
+    std::set<chunkdb::LargeChunkCoord> seen;
+    const auto first_large = geometry.ChunkToLarge(ChunkOf(0U));
+    for (std::uint32_t index = 0; index < args.chunks; ++index) {
+        const auto coord = ChunkOf(index);
+        const auto large = geometry.ChunkToLarge(coord);
+        if (seen.insert(large).second) large_entries.emplace_back(large, std::make_shared<ReplicaChunk>(ReplicaChunk{index}));
+        if (large == first_large) regular_entries.emplace_back(coord, std::make_shared<ReplicaChunk>(ReplicaChunk{index}));
+    }
+    std::vector<std::array<RegistrySamples<chunkdb::LargeChunkCoord>, 2>> large_samples(seed_count);
+    std::vector<std::array<RegistrySamples<chunkdb::ChunkCoord>, 2>> regular_samples(seed_count);
     std::cout << "lookup_seed_sweep seeds=" << seed_count << " chunks=" << args.chunks << " ops=" << args.ops
               << " segment_ops=" << kSegmentOps << " runs_per_seed=" << args.runs << " profile_seed=" << kSeed << '\n';
     for (std::size_t run = 0; run < args.runs; ++run) {
@@ -1021,22 +1250,34 @@ void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount
                     const PreviousCoordHash hash{seed};
                     PreviousReplicaMaps replica(hash, hash, load_factor);
                     SampleLookupSeed(replica, geometry, sequences, args, run, sample);
+                } else if (variant == kSweepFlat) {
+                    FlatReplicaMaps replica{chunkdb::ChunkCoordHash{seed}, chunkdb::LargeChunkCoordHash{seed}};
+                    SampleLookupSeed(replica, geometry, sequences, args, run, sample);
                 } else {
                     SeededReplicaMaps replica{chunkdb::ChunkCoordHash{seed}, chunkdb::LargeChunkCoordHash{seed}, load_factor};
                     SampleLookupSeed(replica, geometry, sequences, args, run, sample);
                 }
             }
+            const auto flat_first = (run + i) % 2U != 0U;
+            SampleRegistryComparison(large_entries, chunkdb::LargeChunkCoordHash{seed}, kNodeRegistryLoadFactor,
+                args.ops, flat_first, large_samples[i]);
+            SampleRegistryComparison(regular_entries, chunkdb::ChunkCoordHash{seed}, kReferenceRegistryLoadFactor,
+                args.ops, flat_first, regular_samples[i]);
         }
     }
-    constexpr std::array kDepthNames{"0", "1", "2+"};
+    constexpr std::array kDepthNames{"0", "1", "2", "3+", "overflow"};
+    const auto depth_name = [](std::optional<std::size_t> depth) {
+        return depth ? std::to_string(*depth) : std::string("overflow");
+    };
     for (int variant = 0; variant < kSweepVariantCount; ++variant) {
         const auto* name = kSweepVariantNames[variant];
         std::array<std::vector<double>, kSideCount> medians{};
         std::array<std::vector<double>, kDepthNames.size()> one_by_depth{};
         for (std::size_t i = 0; i < seed_count; ++i) {
             const auto& sample = samples[i][variant];
-            const auto predecessors = sample.large.predecessors.size() + sample.regular.predecessors.size();
-            const auto depth = std::min(predecessors, one_by_depth.size() - 1U);
+            const auto depth = sample.large.depth && sample.regular.depth
+                ? std::min(*sample.large.depth + *sample.regular.depth, one_by_depth.size() - 2U)
+                : one_by_depth.size() - 1U;
             for (int side = 0; side < kSideCount; ++side) {
                 const auto spread = SpreadOf(sample.windows[side]);
                 medians[side].push_back(spread.median);
@@ -1044,9 +1285,9 @@ void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount
                 std::cout << "lookup_seed seed=" << args.lookup_seeds[i] << " variant=" << name << " side=" << kSideNames[side]
                           << std::fixed << std::setprecision(1) << " registry_max_load_factor=" << kSweepLoadFactors[variant]
                           << " large_index=" << sample.large.index << " large_buckets=" << sample.large.count
-                          << " large_predecessors=" << sample.large.predecessors.size()
+                          << " large_predecessors=" << depth_name(sample.large.depth)
                           << " regular_index=" << sample.regular.index << " regular_buckets=" << sample.regular.count
-                          << " regular_predecessors=" << sample.regular.predecessors.size()
+                          << " regular_predecessors=" << depth_name(sample.regular.depth)
                           << " median_ns_per_op=" << spread.median << " min_ns_per_op=" << spread.min
                           << " max_ns_per_op=" << spread.max << '\n';
             }
@@ -1055,6 +1296,10 @@ void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount
         for (std::size_t depth = 0; depth < one_by_depth.size(); ++depth) {
             PrintSeedDistribution(name, "one", kDepthNames[depth], one_by_depth[depth]);
         }
+    }
+    for (std::size_t i = 0; i < seed_count; ++i) {
+        PrintRegistryComparison(args.lookup_seeds[i], "large", large_entries.size(), large_samples[i]);
+        PrintRegistryComparison(args.lookup_seeds[i], "regular", regular_entries.size(), regular_samples[i]);
     }
 }
 

@@ -1,0 +1,1 @@
+- Use flat registries for resident chunk lookups and add fixed-seed comparisons of lookup depth, insertion, erase, iteration and memory use. (#324)
