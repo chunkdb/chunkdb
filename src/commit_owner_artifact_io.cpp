@@ -873,8 +873,24 @@ std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, 
     return checked;
 }
 
+ChunkState TakeImageState(ChunkStateImage& image) {
+    return {.version = image.revision, .payload = std::move(image.payload), .presence_bitmap = std::move(image.presence_bitmap),
+        .vars = std::move(image.vars), .written = true, .commit_time_ms = image.commit_time_ms,
+        .chunk_columns = std::move(image.chunk_columns)};
+}
+
+ChunkState EmptyWalBase(const Geometry& geometry, const ChunkIndexRecord& record) {
+    ChunkState state;
+    std::uint64_t schema = 0U;
+    (void)ApplyRetainedEmptyBase(geometry, record, state.version, state.commit_time_ms, schema,
+        state.payload, state.presence_bitmap, state.vars, state.chunk_columns);
+    state.written = true;
+    return state;
+}
+
 CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const std::filesystem::path& label,
-    const StoreManifest& manifest, const Geometry& geometry, const CommitGroupMember& member) {
+    const StoreManifest& manifest, const Geometry& geometry, const CommitGroupMember& member,
+    const CommitGroupWalFrameVisitor& require_group = {}) {
     const auto image_path = ChunkDataPath(label, geometry, member.coord);
     const auto large_path = image_path.parent_path();
     const auto large_name = large_path.filename().string();
@@ -885,17 +901,20 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
     const auto& base = member.rollback_base;
     const auto& certificate = member.certified_prefix;
     CommitGroupRecoveryNativeProofs proofs{.rollback_anchor = base};
+    const CommitOwnerCoverageKey key{member.table_epoch, member.dims, member.coord};
+    ChunkState state;
+    std::optional<ChunkIndexRecord> boundary;
 
     Native image;
     if (large) image = OpenChild(large, image_name, false, false, false, true, image_path);
     if (base.kind == CommitRollbackBaseKind::kImage) {
-        (void)ReadImageProof(image, image_path, geometry, {member.table_epoch, member.dims, member.coord}, manifest.features,
+        auto checked = ReadImageProof(image, image_path, geometry, key, manifest.features,
             {{base.revision, base.commit_time_ms, base.schema_version},
                 {CommitOwnerNativeKind::kImage, base.image_bytes, base.image_sha256}}, "rollback image anchor");
+        if (require_group) state = TakeImageState(checked);
     } else {
         if (image) Damage("empty rollback anchor conflicts with a canonical image");
-        const auto boundary = ReadCommittedEmptyBoundary(table, label, large, large_path, geometry,
-            {member.table_epoch, member.dims, member.coord});
+        boundary = ReadCommittedEmptyBoundary(table, label, large, large_path, geometry, key);
         if (base.kind == CommitRollbackBaseKind::kNeverWritten) {
             if (boundary) Damage("never-written rollback anchor conflicts with a committed empty boundary");
         } else {
@@ -904,17 +923,36 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
             if (boundary->revision != base.revision || boundary->commit_time_ms != base.commit_time_ms ||
                 boundary->schema_version != base.schema_version)
                 Damage("retained-empty rollback anchor producing identity differs");
+            if (require_group) state = EmptyWalBase(geometry, *boundary);
         }
     }
 
     Native wal;
     std::uint64_t wal_bytes = 0U;
-    if (certificate.bytes != 0U) {
-        if (!large) Damage("missing certified pre-group WAL");
+    if (certificate.bytes != 0U || require_group) {
+        const char* missing = require_group ? "missing recovery member WAL" : "missing certified pre-group WAL";
+        if (!large) Damage(missing);
         wal = OpenChild(large, wal_name, false, false, false, true, wal_path);
-        if (!wal) Damage("missing certified pre-group WAL");
+        if (!wal) Damage(missing);
         wal_bytes = Extent(wal);
         if (wal_bytes < certificate.bytes) Damage("WAL is shorter than its certified pre-group prefix");
+    }
+
+    std::uint64_t checked_wal_bytes = certificate.bytes;
+    auto checked_wal_sha256 = certificate.sha256;
+    if (require_group) {
+        checked_wal_bytes = member.frame_offset + member.frame_bytes;
+        if (wal_bytes < checked_wal_bytes) Damage("recovery member WAL is shorter than its exact frame end");
+        NativeFileInput buffer(wal, checked_wal_bytes);
+        std::istream input(&buffer);
+        input.exceptions(std::ios_base::badbit);
+        const auto replay = ReplayWalPrefixForEvidence(input, checked_wal_bytes, geometry, member.coord, member.table_epoch,
+            manifest.features, std::move(state), base.schema_version, require_group, certificate);
+        if (CommitOwnerIdentity{replay.revision, replay.commit_time_ms, replay.schema_version} !=
+            CommitOwnerIdentity{member.revision, member.commit_time_ms, member.schema_version})
+            Damage("replayed recovery member producing identity differs");
+        checked_wal_sha256 = replay.sha256;
+    } else if (certificate.bytes != 0U) {
         NativeFileInput buffer(wal, certificate.bytes);
         std::istream input(&buffer);
         input.exceptions(std::ios_base::badbit);
@@ -923,8 +961,8 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
         if (scan.end != CommitGroupWalEnd::kComplete || scan.complete_bytes != certificate.bytes)
             Damage("certified pre-group WAL prefix ends outside a complete boundary");
         if (scan.complete_sha256 != certificate.sha256) Damage("certified pre-group WAL prefix digest differs");
-        proofs.wal_prefix = certificate;
     }
+    if (certificate.bytes != 0U) proofs.wal_prefix = certificate;
 
     if (image) {
         RequireChildBinding(large, image, image_name, false, image_path);
@@ -934,7 +972,14 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
     }
     if (wal) {
         RequireChildBinding(large, wal, wal_name, false, wal_path);
-        RequireProofBytes(wal, wal_bytes, certificate.bytes, certificate.sha256);
+        RequireProofBytes(wal, wal_bytes, checked_wal_bytes, checked_wal_sha256);
+    }
+    if (require_group && !image) {
+        const auto current = ReadCommittedEmptyBoundary(table, label, large, large_path, geometry, key);
+        if (current.has_value() != boundary.has_value() || (current && boundary &&
+                (current->kind != boundary->kind || current->revision != boundary->revision ||
+                 current->commit_time_ms != boundary->commit_time_ms || current->schema_version != boundary->schema_version)))
+            Damage("rollback empty boundary changed during recovery member replay");
     }
     if (large) RequireChildBinding(table, large, large_name, true, large_path);
     else if (OpenChild(table, large_name, true, false, false, true, large_path))
@@ -958,7 +1003,7 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
     return record;
 }
 
-void RequireNoObservationWalIntents(const Native& table, const std::filesystem::path& label,
+void RequireNoRecoveryWalIntents(const Native& table, const std::filesystem::path& label,
     const Geometry& geometry, const ChunkCoord& coord) {
     const auto intent_path = ConditionalIntentPath(label, geometry, coord);
     const auto directory = intent_path.parent_path();
@@ -966,18 +1011,18 @@ void RequireNoObservationWalIntents(const Native& table, const std::filesystem::
     const auto intents = OpenChild(table, leaf, true, false, false, true, directory);
     if (!intents) return;
     if (OpenChild(intents, intent_path.filename().string(), false, false, false, true, intent_path, true))
-        Damage("conditional intent needs recovery before observation WAL admission");
+        Damage("conditional intent needs recovery before group WAL admission");
     // A selected transaction intent may own a cut for this coordinate.
     VisitNativeChildren(intents, [](std::string_view name) {
         return IsTxnIntentArtifactName(name) && name.find(".tmp.") == std::string_view::npos;
-    }, [](const std::string&, bool, bool) { Damage("transaction intent needs recovery before observation WAL admission"); });
+    }, [](const std::string&, bool, bool) { Damage("transaction intent needs recovery before group WAL admission"); });
     RequireChildBinding(table, intents, leaf, true, directory);
 }
 
 void CheckObservationWal(const Native& table, const std::filesystem::path& label, const StoreManifest& manifest,
     const Geometry& geometry, const CommitOwnerCoverageKey& key, const CommitOwnerIdentity& expected,
-    const CommitOwnerObservationWal& source) {
-    RequireNoObservationWalIntents(table, label, geometry, key.coord);
+    const CommitOwnerObservationWal& source, const CommitGroupWalFrameVisitor& require_group) {
+    RequireNoRecoveryWalIntents(table, label, geometry, key.coord);
     const auto wal_path = ChunkWalPath(label, geometry, key.coord);
     const auto directory = wal_path.parent_path();
     const auto large_name = directory.filename().string();
@@ -998,16 +1043,13 @@ void CheckObservationWal(const Native& table, const std::filesystem::path& label
     if (image_base) {
         auto base = ReadImageProof(image, image_path, geometry, key, manifest.features, *image_base, "observation WAL base image");
         schema = base.schema_version;
-        state = {.version = base.revision, .payload = std::move(base.payload), .presence_bitmap = std::move(base.presence_bitmap),
-            .vars = std::move(base.vars), .written = true, .commit_time_ms = base.commit_time_ms,
-            .chunk_columns = std::move(base.chunk_columns)};
+        state = TakeImageState(base);
     } else {
         if (image) Damage("empty observation WAL base conflicts with a canonical image");
         if (const auto* retained = std::get_if<CommitOwnerRetainedProof>(&source.base)) {
             const auto record = ReadObservationRetained(geometry, key, *retained);
-            (void)ApplyRetainedEmptyBase(geometry, record, state.version, state.commit_time_ms, schema,
-                state.payload, state.presence_bitmap, state.vars, state.chunk_columns);
-            state.written = true;
+            schema = record.schema_version;
+            state = EmptyWalBase(geometry, record);
         }
     }
 
@@ -1015,7 +1057,7 @@ void CheckObservationWal(const Native& table, const std::filesystem::path& label
     std::istream input(&buffer);
     input.exceptions(std::ios_base::badbit);
     const auto replay = ReplayWalPrefixForEvidence(input, source.prefix.bytes, geometry, key.coord,
-        key.table_epoch, manifest.features, std::move(state), schema);
+        key.table_epoch, manifest.features, std::move(state), schema, require_group);
     if (replay.sha256 != source.prefix.sha256) Damage("observation WAL prefix digest differs");
     if (CommitOwnerIdentity{replay.revision, replay.commit_time_ms, replay.schema_version} != expected)
         Damage("observation WAL producing identity differs");
@@ -1032,11 +1074,11 @@ void CheckObservationWal(const Native& table, const std::filesystem::path& label
     RequireChildBinding(large, wal, wal_name, false, wal_path);
     RequireProofBytes(wal, measured, source.prefix.bytes, source.prefix.sha256);
     RequireChildBinding(table, large, large_name, true, directory);
-    RequireNoObservationWalIntents(table, label, geometry, key.coord);
+    RequireNoRecoveryWalIntents(table, label, geometry, key.coord);
 }
 
 void CheckObservationSource(const Native& table, const std::filesystem::path& label, const StoreManifest& manifest,
-    const Geometry& geometry, const CommitOwnerObservation& capsule) {
+    const Geometry& geometry, const CommitOwnerObservation& capsule, const CommitGroupWalFrameVisitor& require_group) {
     const auto& member = capsule.member;
     const auto& key = member.coverage;
     const CommitOwnerIdentity expected{member.revision, member.commit_time_ms, member.schema_version};
@@ -1060,7 +1102,8 @@ void CheckObservationSource(const Native& table, const std::filesystem::path& la
             Damage("observation retained record differs from the producing identity");
         return;
     }
-    CheckObservationWal(table, label, manifest, geometry, key, expected, std::get<CommitOwnerObservationWal>(capsule.source));
+    CheckObservationWal(table, label, manifest, geometry, key, expected,
+        std::get<CommitOwnerObservationWal>(capsule.source), require_group);
 }
 
 class ObservationTrees {
@@ -1753,10 +1796,29 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     return proofs;
 }
 
-void CommitOwnerArtifactIo::VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule) const {
+void CommitOwnerArtifactIo::VerifyRecoveryMemberReplay(
+    std::string_view table, const CommitGroupDecision& decision, std::size_t ordinal) const {
+    const auto& member = decision.members.at(ordinal);
+    bool seen = false;
+    impl_->WithRecoveryProofTable(table, {member.table_epoch, member.dims, member.coord},
+        [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
+            RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
+            (void)CheckRollbackProofs(native_table, label, manifest, geometry, member, [&](const CommitGroupWalFrame& frame) {
+                if (frame.group.id != decision.id || frame.group.member_ordinal != ordinal)
+                    Damage("recovery member prefix contains an unadmitted earlier GROUP frame");
+                ValidateCommitGroupWalMember(decision, frame);
+                seen = true;
+            });
+            if (!seen) Damage("missing exact recovery member from replay");
+            RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
+        });
+}
+
+void CommitOwnerArtifactIo::VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,
+    const CommitGroupWalFrameVisitor& require_group) const {
     impl_->WithRecoveryProofTable(table, capsule.member.coverage,
         [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
-            CheckObservationSource(native_table, label, manifest, geometry, capsule);
+            CheckObservationSource(native_table, label, manifest, geometry, capsule, require_group);
         });
 }
 

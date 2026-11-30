@@ -102,6 +102,7 @@ void SharedSchemaHistoryIsAppliedBeforeEachFrame() {
     blocks = AdvanceOtherDomain(blocks, ColumnDomain::kBlock);
     const Geometry geometry({2U, 2U, 2U, 2U, 16U}, blocks, chunks);
     auto bytes = BuildWalHeader({}, kTable, kFeatures);
+    std::size_t first_cut = 0U;
     std::size_t old_cut = 0U;
     for (std::uint64_t version = 1U; version <= 3U; ++version) {
         Bytes frame_bytes;
@@ -115,12 +116,20 @@ void SharedSchemaHistoryIsAppliedBeforeEachFrame() {
                 {ColumnValue{std::uint64_t{7U}}}));
         (void)frame.Finish(version, version * 10U);
         Append(bytes, frame_bytes);
+        if (version == 1U) first_cut = bytes.size();
         if (version == 2U) old_cut = bytes.size();
     }
     Validate(bytes, bytes.size(), geometry);
     std::istringstream input(std::string(bytes.begin(), bytes.end()));
     const auto proof = ReplayWalPrefixForEvidence(input, old_cut, geometry, {}, kTable, kFeatures, {}, 0U);
     assert(proof.revision == 2U && proof.commit_time_ms == 20U && proof.schema_version == 2U);
+    const auto replay_with_cut = [&](std::size_t cut) {
+        const CommitWalPrefixCertificate certified{cut, crypto::Sha256Of(std::span(bytes).first(cut))};
+        std::istringstream stream(std::string(bytes.begin(), bytes.end()));
+        return ReplayWalPrefixForEvidence(stream, old_cut, geometry, {}, kTable, kFeatures, {}, 0U, {}, certified);
+    };
+    assert(replay_with_cut(first_cut).sha256 == proof.sha256);
+    Reject([&] { (void)replay_with_cut(first_cut - 1U); });
     auto bad = bytes;
     bad.back() ^= 1U;
     Reject([&] { Validate(bad, bad.size(), geometry); });

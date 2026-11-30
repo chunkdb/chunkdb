@@ -851,7 +851,7 @@ struct RecoveryObservationFixture {
     std::array<CommitOwnerObjectRef, 2U> capsule_refs{};
 
     RecoveryObservationFixture(const Path& root, const CommitOwnerRoot& initial, CommitOwnerArtifactIo& io,
-        std::optional<CommitOwnerNativeRef> first_image = {})
+        std::optional<CommitOwnerNativeRef> first_image = {}, std::span<const std::uint8_t> earlier_decision = {})
         : root_path(root), empty(initial), selected(empty) {
         selected.generation = empty.generation + 1U;
         CommitGroupDecision decision;
@@ -870,10 +870,12 @@ struct RecoveryObservationFixture {
         }
         const auto raw = SerializeCommitGroupDecision(decision);
         const auto context = empty.reference_context;
+        std::uint64_t start = kCommitJournalHeaderBytes;
         std::uint64_t end = 0U;
         {
             auto journal = io.OpenJournal(context);
             (void)journal.Scan(io.ReadJournalInventory(empty.journal_inventory).value);
+            if (!earlier_decision.empty()) start = journal.Append(earlier_decision);
             end = journal.Append(raw);
             journal.Sync();
         }
@@ -886,7 +888,7 @@ struct RecoveryObservationFixture {
         group.generation = selected.generation;
         group.group_id = kRecoveryGroup;
         group.decision_sha256 = crypto::Sha256Of(raw);
-        group.source = CommitOwnerJournalRecord{context, CommitRecordKind::kDecision, kCommitJournalHeaderBytes,
+        group.source = CommitOwnerJournalRecord{context, CommitRecordKind::kDecision, start,
             raw.size(), group.decision_sha256};
         for (std::size_t i = 0U; i < members.size(); ++i) {
             members[i] = {kScope, selected.generation, kRecoveryGroup, group.decision_sha256, i, members.size(),
@@ -1240,6 +1242,13 @@ void RecoveryObservationWalSources() {
     (void)choose(grouped, image_base);
     Save(wal_path, grouped);
     RejectWith("WAL group frame requires directory admission", [&] { (void)find(); });
+    const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
+    grouped.resize(header_bytes);
+    AppendRecoveryFrame(grouped, {kRecoveryGroup, files.members.size(), 0U}, 7U, older.revision - 1U);
+    grouped.insert(grouped.end(), prefix.begin() + static_cast<std::ptrdiff_t>(header_bytes), prefix.end());
+    (void)choose(grouped, image_base);
+    Save(wal_path, grouped);
+    RejectWith("group decision is not earlier than the observation", [&] { (void)find(); });
 
     std::filesystem::remove(image_path);
     Save(wal_path, prefix);
@@ -1268,6 +1277,105 @@ void RecoveryObservationWalSources() {
     RejectWith("transaction intent needs recovery", [&] { (void)find(); });
     std::filesystem::remove(txn_path);
     assert(find() == with_retained && LoadFile(wal_path) == prefix);
+    f.Sentinel();
+}
+
+void RecoveryObservationGroupedWal() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const auto staged = PrepareRecoveryFixture(f.root, owner);
+    const auto table_path = f.root / "tables" / "alpha";
+    const auto table = RecoveryTable();
+    const Geometry geometry(table.geometry, table.schema);
+    const auto inventory_path = table_path / "chunkdb.index";
+    Save(inventory_path, RecoveryIndexInventory({.table_id = kRecoveryEpoch, .dims = geometry.dims()}));
+
+    CommitGroupDecision dependency;
+    dependency.directory_id = kScope.directory_id;
+    dependency.id = {5U};
+    dependency.durability = CommitGroupDurability::kSynced;
+    dependency.versions.push_back({kRecoveryEpoch, 12U, "old_alpha"});
+    const auto ordinary = [&](const ChunkCoord& coord, std::uint8_t value) {
+        auto bytes = BuildWalHeader(coord, kRecoveryEpoch, table.features);
+        WalFrameBuilder prior(&bytes, 1U);
+        prior.AppendSpan(0U, &value, 1U);
+        const std::uint8_t present = 1U;
+        prior.AppendSpan(static_cast<std::uint32_t>(geometry.ChunkPayloadBytes()), &present, 1U);
+        (void)prior.Finish(10U, 30U);
+        return bytes;
+    };
+    std::array<Path, kRecoveryCoords.size()> paths{};
+    std::array<Bytes, kRecoveryCoords.size()> wals{};
+    for (std::size_t i = 0U; i < kRecoveryCoords.size(); ++i) {
+        const auto coord = kRecoveryCoords[i];
+        auto& wal = wals[i];
+        wal = ordinary(coord, 3U);
+        CommitGroupMember member;
+        member.table_epoch = kRecoveryEpoch;
+        member.coord = coord;
+        member.revision = 12U;
+        member.commit_time_ms = 34U;
+        member.schema_version = 1U;
+        member.frame_offset = wal.size();
+        member.wal_before_bytes = member.frame_offset;
+        member.certified_prefix = {wal.size(), crypto::Sha256Of(wal)};
+        AppendRecoveryFrame(wal, {dependency.id, kRecoveryCoords.size(), i});
+        member.frame_bytes = wal.size() - member.frame_offset;
+        member.frame_sha256 = crypto::Sha256Of(std::span(wal).subspan(static_cast<std::size_t>(member.frame_offset)));
+        dependency.members.push_back(member);
+        paths[i] = ChunkWalPath(table_path, geometry, coord);
+        std::filesystem::create_directories(paths[i].parent_path());
+        Save(paths[i], wal);
+    }
+    const RecoveryObservationFixture files(f.root, staged, io, {}, SerializeCommitGroupDecision(dependency));
+    const auto capsule = files.SelectFirstSource(io, CommitOwnerObservationWal{CommitOwnerNeverWrittenBase{},
+        {CommitOwnerNativeKind::kWalPrefix, wals[0].size(), crypto::Sha256Of(wals[0])}});
+    const auto find = [&] { return owner.VerifyRecoveryObservation("alpha", {kRecoveryGroup, 0U}); };
+    assert(find() == capsule);
+
+    std::filesystem::remove(paths[1]);
+    RejectWith("missing live members", [&] { (void)find(); });
+    assert(!std::filesystem::exists(paths[1]));
+    const auto peer_offset = static_cast<std::size_t>(dependency.members[1].frame_offset);
+    auto wrong_peer = wals[1];
+    wrong_peer.resize(peer_offset);
+    AppendRecoveryFrame(wrong_peer, {dependency.id, kRecoveryCoords.size(), 1U}, 8U);
+    Save(paths[1], wrong_peer);
+    RejectWith("exact frame differs from decision", [&] { (void)find(); });
+
+    auto wrong_prefix = ordinary(kRecoveryCoords[1], 8U);
+    assert(wrong_prefix.size() == peer_offset);
+    const auto& peer = wals[1];
+    wrong_prefix.insert(wrong_prefix.end(), peer.begin() + static_cast<std::ptrdiff_t>(peer_offset), peer.end());
+    Save(paths[1], wrong_prefix);
+    RejectWith("certified WAL prefix digest differs during replay", [&] { (void)find(); });
+    assert(LoadFile(paths[0]) == wals[0] && LoadFile(paths[1]) == wrong_prefix);
+
+    Save(paths[1], peer);
+    const auto image_path = ChunkDataPath(table_path, geometry, kRecoveryCoords[1]);
+    const auto image = SerializeChunkImage(geometry, kRecoveryCoords[1], Bytes(geometry.ChunkPayloadBytes(), 3U),
+        FullPresenceBitmap(geometry), CheckpointCompression::kNone, 10U, 30U, kRecoveryEpoch);
+    Save(image_path, image);
+    RejectWith("empty rollback anchor conflicts with a canonical image", [&] { (void)find(); });
+    assert(LoadFile(image_path) == image && LoadFile(paths[1]) == peer);
+    std::filesystem::remove(image_path);
+    assert(find() == capsule);
+
+    const auto original_root = owner.ReadOwner()->value;
+    const auto journal_path = Leaf(f.root, original_root.reference_context);
+    auto relaxed_journal = LoadFile(journal_path);
+    dependency.durability = CommitGroupDurability::kRelaxed;
+    const auto relaxed_decision = SerializeCommitGroupDecision(dependency);
+    assert(kCommitJournalHeaderBytes + relaxed_decision.size() == std::get<CommitOwnerJournalRecord>(files.group.source).offset);
+    std::copy(relaxed_decision.begin(), relaxed_decision.end(), relaxed_journal.begin() + kCommitJournalHeaderBytes);
+    Save(journal_path, relaxed_journal);
+    auto relaxed_root = original_root;
+    relaxed_root.reference_replay.sha256 = crypto::Sha256Of(relaxed_journal);
+    relaxed_root.journal_inventory = io.StageJournalInventory({relaxed_root.reference_context, 3U, relaxed_root.reference_replay}).reference;
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(relaxed_root));
+    RejectWith("needs a certified synced decision", [&] { (void)find(); });
+    assert(LoadFile(journal_path) == relaxed_journal && LoadFile(paths[0]) == wals[0] && LoadFile(paths[1]) == peer);
     f.Sentinel();
 }
 
@@ -1802,6 +1910,7 @@ int main(int argc, char** argv) {
         Case{"recovery-selected-observations", RecoverySelectedObservations},
         Case{"recovery-observation-native-sources", RecoveryObservationNativeSources},
         Case{"recovery-observation-wal-sources", RecoveryObservationWalSources},
+        Case{"recovery-observation-grouped-wal", RecoveryObservationGroupedWal},
         Case{"recovery-observation-journal-replacement", RecoveryObservationJournalReplacement},
         Case{"standalone-recovery-native-proofs", StandaloneRecoveryNativeProofs}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {

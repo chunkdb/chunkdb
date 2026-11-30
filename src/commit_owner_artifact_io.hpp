@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -139,7 +140,11 @@ class CommitOwnerArtifactIo {
         const CommitGroupLiveWalVisitor& visit_wal) const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
-    void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule) const;
+    // Replay a changed member in private scratch. The caller binds the exact
+    // journal decision and requires every member's proof before its own replay.
+    void VerifyRecoveryMemberReplay(std::string_view table, const CommitGroupDecision& decision, std::size_t ordinal) const;
+    void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,
+        const CommitGroupWalFrameVisitor& require_group) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;

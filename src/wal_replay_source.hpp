@@ -44,6 +44,12 @@ WalReplayResult ReplayFromSource(ReplaySource& source, const Geometry& geometry,
     std::shared_ptr<const ChunkColumnState>* chunk_columns,
     std::optional<std::uint64_t> base_commit_time_ms = {}, std::optional<WalKnownIdentity> retained_identity = {});
 
+// Parse once, then let the exact-prefix reader admit the frame and prepare the
+// private state in its schema. A false result from prepare skips application.
+void ReplayPrefixFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry, FeatureFlags features,
+    ChunkState& state, const std::function<bool(std::uint64_t, std::uint64_t, std::uint64_t,
+        const std::optional<WalGroupRef>&)>& prepare);
+
 CommitGroupWalScan ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     const std::function<void(const CommitGroupWalFrame&)>& visit);

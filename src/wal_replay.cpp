@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/change_feed.hpp"
@@ -781,9 +782,10 @@ bool IsInterruptedWalCreation(const std::vector<std::uint8_t>& bytes,
     return IsInterruptedCreation(bytes, coord, table_id, dims);
 }
 
-FeedFrameInfo ReplayFeedFrame(
-    const std::vector<std::uint8_t>& bytes, const Geometry& geometry, ChunkState* state,
-    FeatureFlags features) {
+namespace {
+
+ParsedFrame ParseCapturedFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry,
+    FeatureFlags features, std::string_view error_prefix) {
     ParsedFrame frame;
     std::string reason;
     bool reaches_end = false;
@@ -794,9 +796,12 @@ FeedFrameInfo ReplayFeedFrame(
                     (features.incompat & kFeatureMessages) != 0U,
                     (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
         frame.size != bytes.size()) {
-        throw std::runtime_error("invalid captured feed frame: " + reason);
+        throw std::runtime_error(std::string(error_prefix) + reason);
     }
-    if (frame.group) throw std::runtime_error("captured feed group requires directory admission");
+    return frame;
+}
+
+void ApplyCapturedFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry, ParsedFrame& frame, ChunkState* state) {
     const auto& layout = geometry.LayoutAt(frame.schema_version);
     if (state->payload.size() != layout.payload_bytes() || state->presence_bitmap.size() != ChunkPresenceBitmapBytes(geometry)) {
         throw std::logic_error("captured feed state has another layout");
@@ -835,27 +840,33 @@ FeedFrameInfo ReplayFeedFrame(
     state->version = frame.revision;
     state->commit_time_ms = frame.commit_time_ms;
     state->written = true;
+}
+
+}  // namespace
+
+FeedFrameInfo ReplayFeedFrame(
+    const std::vector<std::uint8_t>& bytes, const Geometry& geometry, ChunkState* state, FeatureFlags features) {
+    auto frame = ParseCapturedFrame(bytes, geometry, features, "invalid captured feed frame: ");
+    if (frame.group) throw std::runtime_error("captured feed group requires directory admission");
+    ApplyCapturedFrame(bytes, geometry, frame, state);
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
         FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
 }
 
 FeedFrameInfo InspectFeedFrame(
     const std::vector<std::uint8_t>& bytes, const Geometry& geometry, FeatureFlags features) {
-    ParsedFrame frame;
-    std::string reason;
-    bool reaches_end = false;
-    bool intact = false;
-    if (!ParseFrame(bytes, 0U, geometry, MaySkipUnknownTypes(features),
-                    (features.incompat & kFeatureFeedSlots) != 0U,
-                    (features.incompat & kFeatureCommitGroups) != 0U,
-                    (features.incompat & kFeatureMessages) != 0U,
-                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
-        frame.size != bytes.size()) {
-        throw std::runtime_error("invalid feed archive frame: " + reason);
-    }
+    auto frame = ParseCapturedFrame(bytes, geometry, features, "invalid feed archive frame: ");
     if (frame.group) throw std::runtime_error("WAL group frame requires directory admission");
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
         FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
+}
+
+void wal_detail::ReplayPrefixFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry,
+    FeatureFlags features, ChunkState& state, const std::function<bool(std::uint64_t, std::uint64_t, std::uint64_t,
+        const std::optional<WalGroupRef>&)>& prepare) {
+    auto frame = ParseCapturedFrame(bytes, geometry, features, "invalid WAL prefix frame: ");
+    if (prepare(frame.revision, frame.commit_time_ms, frame.schema_version, frame.group))
+        ApplyCapturedFrame(bytes, geometry, frame, &state);
 }
 
 CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,

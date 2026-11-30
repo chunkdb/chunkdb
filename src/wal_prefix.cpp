@@ -1,4 +1,5 @@
 #include "wal_replay.hpp"
+#include "wal_replay_source.hpp"
 
 #include <cstring>
 #include <limits>
@@ -16,13 +17,26 @@ namespace {
 template <bool CaptureEvidence>
 WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_bytes, const Geometry& geometry,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    ChunkState& state, std::uint64_t schema_version, const ChunkIndexRecord* retained) {
+    ChunkState& state, std::uint64_t schema_version, const ChunkIndexRecord* retained,
+    const CommitGroupWalFrameVisitor& require_group = {}, const CommitWalPrefixCertificate& certified = {}) {
     [[maybe_unused]] std::optional<crypto::Sha256> digest;
+    [[maybe_unused]] bool certified_checked = certified.bytes == 0U;
     if constexpr (CaptureEvidence) {
         if (prefix_bytes > std::numeric_limits<std::uint64_t>::max() / 8U)
             throw std::runtime_error("WAL prefix exceeds SHA-256 message limit");
+        if (certified.bytes > prefix_bytes) throw std::runtime_error("WAL proof ends before its certified prefix");
         digest.emplace();
     }
+    const auto check_certificate = [&]([[maybe_unused]] std::uint64_t current) {
+        if constexpr (CaptureEvidence) {
+            if (!certified_checked && current >= certified.bytes) {
+                if (current != certified.bytes) throw std::runtime_error("certified WAL prefix ends inside a frame or header");
+                auto prefix = *digest;
+                if (prefix.Finish() != certified.sha256) throw std::runtime_error("certified WAL prefix digest differs during replay");
+                certified_checked = true;
+            }
+        }
+    };
     const auto read_exact = [&](std::uint8_t* at, std::size_t count) {
         input.read(reinterpret_cast<char*>(at), static_cast<std::streamsize>(count));
         if (input.gcount() != static_cast<std::streamsize>(count))
@@ -35,6 +49,7 @@ WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_by
     std::vector<std::uint8_t> header(header_size);
     read_exact(header.data(), header.size());
     ValidateWalHeader(header, coord, table_id, features, geometry.dims());
+    check_certificate(header_size);
     if (state.presence_bitmap.empty())
         state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);
     const auto base = state.version;
@@ -61,35 +76,48 @@ WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_by
             throw std::runtime_error("rollback WAL boundary has an invalid frame extent");
         frame.resize(static_cast<std::size_t>(frame_bytes));
         read_exact(frame.data() + frame_header, frame.size() - frame_header);
-        const auto info = InspectFeedFrame(frame, geometry, features);
-        if (info.revision <= previous)
-            throw std::runtime_error("rollback WAL frame revisions do not increase");
+        const auto prepare = [&](std::uint64_t revision, std::uint64_t time, std::uint64_t schema,
+                                 [[maybe_unused]] const std::optional<WalGroupRef>& group) {
+            if (revision <= previous) throw std::runtime_error("rollback WAL frame revisions do not increase");
+            if constexpr (CaptureEvidence) {
+                if (schema < previous_schema) throw std::runtime_error("WAL proof frame schemas move backwards");
+                previous_schema = schema;
+                if (group) {
+                    if (!require_group) throw std::runtime_error("WAL group frame requires directory admission");
+                    require_group({.table_epoch = table_id, .coord = coord, .dims = geometry.dims(), .group = *group,
+                        .revision = revision, .commit_time_ms = time, .schema_version = schema, .offset = position,
+                        .bytes = frame_bytes, .sha256 = crypto::Sha256Of(frame)});
+                }
+            }
+            previous = revision;
+            if (retained && revision == retained->revision && time != retained->commit_time_ms)
+                throw std::runtime_error("rollback WAL producing time conflicts with its retained boundary");
+            if (revision == base && state.written && time != state.commit_time_ms)
+                throw std::runtime_error("rollback WAL producing time conflicts with its replay base");
+            if (revision <= base) return false;
+            if (schema < schema_version) throw std::runtime_error("rollback WAL frame schemas move backwards");
+            if (schema_version == 0U) {
+                state.payload.assign(geometry.LayoutAt(schema).payload_bytes(), 0U);
+                schema_version = schema;
+            }
+            while (schema_version < schema) {
+                BringChunkColumnsToSchema(geometry, state.written ? schema_version : 0U,
+                    schema_version + 1U, &state.chunk_columns);
+                TranslateChunk(geometry.LayoutAt(schema_version), geometry.LayoutAt(schema_version + 1U),
+                    state.presence_bitmap, &state.payload, &state.vars);
+                ++schema_version;
+            }
+            return true;
+        };
         if constexpr (CaptureEvidence) {
-            if (info.schema_version < previous_schema)
-                throw std::runtime_error("WAL proof frame schemas move backwards");
-            previous_schema = info.schema_version;
+            wal_detail::ReplayPrefixFrame(frame, geometry, features, state, prepare);
+        } else {
+            const auto info = InspectFeedFrame(frame, geometry, features);
+            if (prepare(info.revision, info.commit_time_ms, info.schema_version, {}))
+                (void)ReplayFeedFrame(frame, geometry, &state, features);
         }
-        previous = info.revision;
         position += frame_bytes;
-        if (retained && info.revision == retained->revision && info.commit_time_ms != retained->commit_time_ms)
-            throw std::runtime_error("rollback WAL producing time conflicts with its retained boundary");
-        if (info.revision == base && state.written && info.commit_time_ms != state.commit_time_ms)
-            throw std::runtime_error("rollback WAL producing time conflicts with its replay base");
-        if (info.revision <= base) continue;
-        if (info.schema_version < schema_version)
-            throw std::runtime_error("rollback WAL frame schemas move backwards");
-        if (schema_version == 0U) {
-            state.payload.assign(geometry.LayoutAt(info.schema_version).payload_bytes(), 0U);
-            schema_version = info.schema_version;
-        }
-        while (schema_version < info.schema_version) {
-            BringChunkColumnsToSchema(geometry, state.written ? schema_version : 0U,
-                schema_version + 1U, &state.chunk_columns);
-            TranslateChunk(geometry.LayoutAt(schema_version), geometry.LayoutAt(schema_version + 1U),
-                state.presence_bitmap, &state.payload, &state.vars);
-            ++schema_version;
-        }
-        (void)ReplayFeedFrame(frame, geometry, &state, features);
+        check_certificate(position);
     }
     if constexpr (CaptureEvidence) return {state.version, state.commit_time_ms, schema_version, digest->Finish()};
     else return {};
@@ -111,9 +139,10 @@ void ValidateWalPrefix(std::istream& input, std::uint64_t prefix_bytes, const Ge
 }
 
 WalPrefixEvidence ReplayWalPrefixForEvidence(std::istream& input, std::uint64_t prefix_bytes, const Geometry& geometry,
-    const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features, ChunkState state, std::uint64_t schema_version) {
+    const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features, ChunkState state, std::uint64_t schema_version,
+    const CommitGroupWalFrameVisitor& require_group, const CommitWalPrefixCertificate& certified) {
     return ReplayExactPrefix<true>(input, prefix_bytes, geometry, coord, table_id, features,
-        state, schema_version, nullptr);
+        state, schema_version, nullptr, require_group, certified);
 }
 
 }  // namespace chunkdb
