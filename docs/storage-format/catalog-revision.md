@@ -7,7 +7,7 @@
 | 1 | `CKCR` (4 bytes), format `1` (`u16`), flags (`u16`): bit 0 in progress, other bits zero |
 | 2 | nonzero catalog epoch (16 bytes) |
 | 3 | revision (`u64`) |
-| 4 | startup digest (16 bytes), the first 16 bytes of SHA-256 over the ASCII bytes `slot_areas` followed immediately by `watch_channel`, both without terminators, then the defaults for `--feed-buffer-bytes` and `--slot-max-bytes` in that order (each a little-endian `u64`), then the wire-encoded user record maps WATCH CATALOG shows, in name order |
+| 4 | startup digest (16 bytes), the first 16 bytes of SHA-256 over the concatenated ASCII strings `slot_areas`, `watch_channel`, and `catalog_complete_snapshot`, each without a terminator, then the defaults for `--feed-buffer-bytes` and `--slot-max-bytes` in that order (each a little-endian `u64`), then the wire-encoded user record maps WATCH CATALOG shows, in name order |
 | 5 | reserved zero (`u32`) |
 | 6 | CRC32 of all preceding bytes (`u32`) |
 

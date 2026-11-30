@@ -64,8 +64,7 @@ They give no table rights and no user management.
 MONITOR reads server status: SHOW METRICS, SHOW STATUS, SHOW CONNECTIONS of every user, SHOW TABLE STATS and SHOW SLOTS on every table, and WATCH CATALOG.
 MONITOR also runs CHECK TABLE on every table.
 BACKUP permits BACKUP TO and BACKUP STREAM. It also permits RESTORE TABLE under a name the user has ADMIN on. A backup may hold any table, and the restored table falls under the grants that match its new name.
-REPLICATION runs [APPLY](reference/feed/apply.md#apply) into every follower table and creates follower tables with CREATE TABLE ... WITH follower, together with the right CREATE TABLE needs.
-REPLICATION permits [WATCH table REPLICATION](reference/feed/watch-replication.md#watch-replication) for any table.
+REPLICATION permits [WATCH REPLICATION](reference/feed/watch-replication.md#watch-replication), [APPLY](reference/feed/apply.md#apply), [APPLY CATALOG](reference/feed/apply.md#apply-catalog), and SHOW APPLIED CATALOG. Creating a follower also requires the regular CREATE TABLE right.
 
 | Statement | Required right |
 | --- | --- |
@@ -87,6 +86,7 @@ REPLICATION permits [WATCH table REPLICATION](reference/feed/watch-replication.m
 | SHOW SLOTS | None for an unscoped listing, which includes accessible tables only. SHOW SLOTS ON needs READ on that table. MONITOR can list slots on any table. |
 | SHOW CONNECTIONS | None; results include your own connections, or every connection with MONITOR or ADMIN on all tables |
 | CANCEL, KILL CONNECTION | None for your own connections. ADMIN on `*` can control any connection. Missing or unauthorized targets return false. |
+| APPLY CATALOG, SHOW APPLIED CATALOG | REPLICATION |
 | SHOW MIGRATIONS | None. Every step of a returned record must be within your rights. MANAGES USERS also reveals who applied it. |
 | ACK, UNWATCH, WATCH AREA | ACK requires a slot watch, UNWATCH an open watch, and WATCH AREA an open table watch without a slot. |
 | PING | None |

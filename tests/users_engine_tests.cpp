@@ -459,11 +459,18 @@ void TestServerRights() {
     ExpectError(server.Run(rep, "GET BLOCK 0 0 FROM world"), "NO_TABLE");
     const std::string epoch(32U, 'a');
     const std::string catalog = ">8\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n:1\r\n:1\r\n_\r\n*0\r\n_\r\n$8\r\nsnapshot\r\n";
+    constexpr std::string_view group = "APPLY GROUP $1 $2\r\n";
     for (auto* session : {&admin, &mon, &bk}) {
         ExpectError(server.Run(*session, "APPLY $1", {std::string("_\r\n")}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "SHOW APPLIED CATALOG"), "PERMISSION_DENIED REPLICATION");
+        const auto plan = server.engine->PlanPayload(*session, group);
+        assert(plan.plan == CommandEngine::PayloadPlan::kDiscard && plan.frame_count == 2U);
+        ExpectError(plan.reject_response, "PERMISSION_DENIED REPLICATION");
     }
+    const auto group_plan = server.engine->PlanPayload(rep, group);
+    assert(group_plan.plan == CommandEngine::PayloadPlan::kDiscard && group_plan.frame_count == 2U);
+    ExpectError(group_plan.reject_response, "INVALID_ARGUMENT APPLY GROUP requires commit group replication");
     ExpectReply(server.Run(rep, "SHOW APPLIED CATALOG"), "_\r\n");
     const auto position = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n";
     ExpectReply(server.Run(rep, "APPLY CATALOG $1", {catalog}), position);
@@ -641,11 +648,15 @@ void TestCatalogKeepsGrantsWithLocalNames() {
     ExpectReply(server.Run(admin, "CREATE TABLE t (bits bits(4)) CHUNK 2 x 2 WITH follower = '" + epoch + "'"), "+OK\r\n");
     ExpectReply(server.Run(admin, "GRANT READ ON t TO reader"), "+OK\r\n");
     ExpectReply(server.Run(admin, "GRANT READ ON moved TO reader"), "+OK\r\n");
+    auto descriptor = server.Run(admin, "DESCRIBE t");
+    const std::string_view source_name = "$5\r\ntable\r\n$1\r\nt\r\n";
+    const auto name = descriptor.find(source_name);
+    assert(descriptor.starts_with('%') && name != std::string::npos);
+    descriptor.replace(name, source_name.size(), "$5\r\ntable\r\n$5\r\nmoved\r\n");
     const std::string header = ">9\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n";
     const auto snapshot = header + ":1\r\n:1\r\n_\r\n*1\r\n"
         "%5\r\n$4\r\nkind\r\n$5\r\ntable\r\n$6\r\naction\r\n$6\r\ncreate\r\n$4\r\nname\r\n$5\r\nmoved\r\n$5\r\ntable\r\n_\r\n"
-        "$4\r\ndata\r\n%3\r\n$5\r\ntable\r\n$5\r\nmoved\r\n$5\r\nepoch\r\n$32\r\n" + epoch +
-        "\r\n$7\r\nversion\r\n:1\r\n_\r\n#t\r\n$8\r\nsnapshot\r\n";
+        "$4\r\ndata\r\n" + descriptor + "_\r\n#t\r\n$8\r\nsnapshot\r\n";
     assert(server.Run(admin, "APPLY CATALOG $1", {snapshot}).starts_with("%2\r\n"));
     assert(!server.catalog->Find("t") && server.catalog->Require("moved")->follower());
     assert(server.users->Find("reader")->grants.contains("t"));

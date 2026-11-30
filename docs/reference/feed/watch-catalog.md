@@ -14,7 +14,7 @@ Each entry of `events` is a map of `kind` (`table`, `user` or `slot`), `action` 
 A table's `data` is its committed DESCRIBE map without `revision`. Changes to columns, CHECK constraints, ready indexes and options appear as `alter`. An index enters the table record when CREATE INDEX publishes its definition. DROP INDEX removes the committed definition. Above schema version 1, the map also carries the published `block_schema` and `chunk_schema` bulk strings with the complete [manifest schema histories](../../storage-format/schema-history.md). These exclude pending narrowing and CHECK changes.
 A user's `data` is its SHOW USERS map, so GRANT and REVOKE appear as `alter` of the user; a table rename or drop also changes the users whose grants follow it.
 A slot's `data` carries its `owner` and its SHOW SLOTS `filters` map, including `area`, `areas` and `channels`.
-Resuming a catalog position saved before `channels` was added sends a resync and a fresh catalog snapshot.
+Resuming a catalog position saved before `channels` or the explicit snapshot marker was added sends a resync and a fresh catalog snapshot.
 Changes to a slot's position, lag or loss state leave its catalog record as it was.
 RENAME TO appears as `drop` of the old name and `create` of the new one, SWAP TABLES as `alter` of both names. A combined refresh can report replacement at the same name as an `alter` with a new epoch.
 An unresolved namespace change holds deltas until RECOVER TABLE or writer restart settles it.

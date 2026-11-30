@@ -1971,6 +1971,8 @@ std::array<std::uint8_t, 16> CommandEngine::CatalogDigest() const {
     hash.Update(std::string_view{"slot_areas"});
     // Saved catalog positions with the old slot filter map must rebuild.
     hash.Update(std::string_view{"watch_channel"});
+    // Saved positions from before the snapshot marker can describe partial inventories.
+    hash.Update(std::string_view{"catalog_complete_snapshot"});
     // These defaults appear in the records of tables with no explicit limit.
     const std::array limits{static_cast<std::uint64_t>(catalog_->feed_buffer_bytes()),
                            static_cast<std::uint64_t>(catalog_->slot_max_bytes())};

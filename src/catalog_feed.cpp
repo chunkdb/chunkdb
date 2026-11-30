@@ -157,6 +157,9 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
                 clock_->Hold(true);
                 (void)clock_->End(false);
                 unresolved_index_tables_.insert(scope.tables.begin(), scope.tables.end());
+                std::lock_guard lock(mutex_);
+                whole_tables_read_ = false;
+                SetWholeCompleteLocked(false);
                 return;
             }
             const std::uint64_t revision = clock_->End(decided);
@@ -171,7 +174,7 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
             }
             {
                 std::lock_guard lock(mutex_);
-                if (!built_ && unresolved_index_tables_.empty() && retry_.empty()) return;
+                if (!built_ && !pending_all_ && unresolved_index_tables_.empty() && retry_.empty()) return;
             }
             const auto defer = [&] {
                 clock_->Hold(true);
@@ -202,10 +205,10 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
             std::erase_if(unresolved_index_tables_, [&](const auto& name) { return !state.unknown_tables.contains(name); });
             // Before anything is published under this revision: a start must not
             // let a consumer resume where tables could not be read.
-            const bool unread = !state.unknown_tables.empty() || !state.unknown_slots.empty();
+            const bool complete = unresolved_index_tables_.empty() && state.unknown_tables.empty();
             // The snapshot marker certifies table names and epochs. Unread
             // slots still hold the durable catalog revision open.
-            const bool complete = state.unknown_tables.empty();
+            const bool unread = !complete || !state.unknown_slots.empty();
             clock_->Hold(unread);
             if (!unread) clock_->Settle(revision);
             std::lock_guard lock(mutex_);
@@ -242,7 +245,7 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
                 if (value.limited && at->second.limited != value.limited)
                     limited.push_back(Event{.key = &key, .action = "alter", .data = &*value.limited});
             }
-            whole_tables_read_ = state.unknown_tables.empty();
+            whole_tables_read_ = complete;
             SetWholeCompleteLocked(complete);
             // Watches told of an earlier revision receive it as progress, or
             // the push under it: known_ moves with the history, never ahead.
@@ -294,6 +297,7 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
     std::lock_guard refresh(refresh_mutex_);
     std::optional<CatalogState> state;
     std::uint64_t revision = 0U;
+    bool tables_read = false;
     bool complete = false;
     {
         std::lock_guard lock(mutex_);
@@ -302,14 +306,14 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
     }
     if (state) {
         *state = reader_(CatalogScope{.tables = {}, .all_tables = true});
-        clock_->Hold(state->topology_unresolved || !unresolved_index_tables_.empty() ||
-            !state->unknown_tables.empty() || !state->unknown_slots.empty());
+        tables_read = !state->topology_unresolved && unresolved_index_tables_.empty() && state->unknown_tables.empty();
+        clock_->Hold(!tables_read || !state->unknown_slots.empty());
         // Taken after the read. A statement ends only under refresh_mutex_, so
         // none ended during it; with none running the read saw the catalog of
         // the current revision, else the clock gives a new one.
         revision = clock_->Snapshot();
         // A table topology snapshot can temporarily omit unreadable slots.
-        complete = !state->topology_unresolved && state->unknown_tables.empty() && !clock_->HasRunning();
+        complete = tables_read && !clock_->HasRunning();
     }
     std::lock_guard lock(mutex_);
     if (state && !built_) {
@@ -319,7 +323,7 @@ std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
         records_ = std::move(state->records);
         RetryLocked(*state);
         pending_all_ = state->topology_unresolved;
-        whole_tables_read_ = !state->topology_unresolved && state->unknown_tables.empty();
+        whole_tables_read_ = tables_read;
         SetWholeCompleteLocked(complete);
         built_ = true;
     }

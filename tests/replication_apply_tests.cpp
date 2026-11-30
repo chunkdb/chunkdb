@@ -1,6 +1,6 @@
 // Follower tables and APPLY (docs/design/REPLICATION_APPLY.md): a primary
-// engine and a follower engine in separate data directories; the primary's
-// commits are sent as WATCH t REPLICATION pushes built from its chunk forms.
+// engine and a follower engine in separate data directories. The mirror
+// forwards real catalog and table pushes; focused cases build their own.
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -39,6 +39,7 @@
 #include "chunk_store_internal.hpp"
 #include "feature_flags.hpp"
 #include "feed_archive.hpp"
+#include "feed_test_utils.hpp"
 #include "replication_push.hpp"
 #include "store_manifest.hpp"
 #include "table_expiry.hpp"
@@ -120,6 +121,8 @@ struct Server {
         config.data_dir = dir.path();
         config.query_limits.txn_max_written_chunks = written_chunk_limit;
         config.min_free_disk_bytes = min_free_disk_bytes;
+        // Expiry tests drive the sweep explicitly.
+        config.expiry_interval = std::chrono::milliseconds::zero();
         if (enforced_checkpoint_updates) {
             config.default_option_fields |= kOptionFieldCheckpointUpdates;
             config.default_options.checkpoint_update_interval = *enforced_checkpoint_updates;
@@ -297,6 +300,116 @@ std::string ForwardCatalogFrame(Server& follower, SessionState& watcher) {
     const auto expected = CatalogPosition(std::string(frame.items[1].text), frame.items[2].unsigned_value);
     assert(follower.ApplyCatalog(bytes) == expected);
     return expected;
+}
+
+std::unique_ptr<SessionState> WatchMirror(Server& server, const std::string& table,
+    std::optional<FeedPosition> after = std::nullopt) {
+    auto watcher = Greeted(*server.engine);
+    std::string command = "WATCH " + table + " REPLICATION";
+    if (after) command += " AFTER " + StoreIdHex(after->epoch) + " " + std::to_string(after->revision);
+    const auto reply = server.engine->Execute(*watcher, command + "\r\n");
+    assert(watcher->watch);
+    const auto position = watcher->watch->position();
+    assert(reply == CatalogPosition(StoreIdHex(position.epoch), position.revision));
+    if (after) assert(position == *after);
+    return watcher;
+}
+
+void ForwardMirrorCommit(Server& follower, SessionState& source_watch, SessionState& follower_watch,
+    bool expect_rows, std::size_t expected_chunks = 1U, std::optional<std::string> expected_user = {}) {
+    const auto source = feed_test::Next(*source_watch.watch);
+    assert(source->kind == FeedEntry::Kind::kReplication && source->protocol_frame);
+    const auto input = ReadReplicationPush(DecodeReplicationValue(*source->protocol_frame), 2U, {});
+    assert(input.user == expected_user && input.chunks.size() == expected_chunks);
+    assert(follower.Apply(*source->protocol_frame) == "+applied\r\n");
+    const auto mirror = feed_test::Next(*follower_watch.watch);
+    assert(mirror->kind == FeedEntry::Kind::kReplication && mirror->protocol_frame);
+    const auto output = ReadReplicationPush(DecodeReplicationValue(*mirror->protocol_frame), 2U, {});
+    assert(mirror->position == source->position && output.chunks.size() == expected_chunks);
+    assert(output.epoch == input.epoch && output.revision == input.revision &&
+        output.commit_time_ms == input.commit_time_ms && output.schema_version == input.schema_version &&
+        output.user == input.user);
+    for (std::size_t i = 0U; i < expected_chunks; ++i) {
+        assert(input.chunks[i].rows == expect_rows && !output.chunks[i].rows);
+        assert(input.chunks[i].coord == output.chunks[i].coord && input.chunks[i].version == output.chunks[i].version);
+    }
+    // APPLY writes through the transaction path and publishes whole forms.
+    if (!expect_rows) assert(*mirror->protocol_frame == *source->protocol_frame);
+}
+
+void TestTwoTableMirrorAcrossRestart() {
+    Server primary("chunkdb-mirror-primary");
+    Server follower("chunkdb-mirror-follower");
+    assert(primary.Run(std::string("CREATE TABLE cells ") + kColumns) == "+OK\r\n");
+    assert(primary.Run("CREATE TABLE jobs (v u8, until u64 NULL) CHUNK 2 x 2 WITH expire_column = until") == "+OK\r\n");
+    auto catalog_watch = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*catalog_watch, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
+    ForwardCatalogFrame(follower, *catalog_watch);
+
+    auto source_cells = WatchMirror(primary, "cells");
+    auto mirror_cells = WatchMirror(follower, "cells");
+    assert(primary.Run("SET BLOCK 0 0 IN cells n = 1, s = 'initial'").front() == ':');
+    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, true);
+
+    const auto jobs_epoch = primary.catalog->Require("jobs")->store_id();
+    assert(primary.Run("ALTER TABLE jobs RENAME TO tasks") == "+OK\r\n");
+    const auto catalog_position = ForwardCatalogFrame(follower, *catalog_watch);
+    assert(!follower.catalog->Find("jobs") && follower.catalog->Require("tasks")->store_id() == jobs_epoch);
+    auto source_tasks = WatchMirror(primary, "tasks");
+    auto mirror_tasks = WatchMirror(follower, "tasks");
+    assert(primary.Run("SET BLOCK 0 0 IN tasks v = 5, until = 1").front() == ':');
+    ForwardMirrorCommit(follower, *source_tasks, *mirror_tasks, true);
+    assert(primary.Run("SET BLOCK 1 0 IN tasks v = 6").front() == ':');
+    ForwardMirrorCommit(follower, *source_tasks, *mirror_tasks, true);
+
+    assert(primary.Run("BEGIN") == "+OK\r\n");
+    assert(primary.Run("SET BLOCK 1 1 IN cells n = 2") == "_\r\n");
+    assert(primary.Run("SET BLOCK 2 0 IN cells n = 3") == "_\r\n");
+    assert(!StartsWith(primary.Run("COMMIT"), "-ERR"));
+    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, false, 2U);
+
+    const auto scan = [](Server& server, const std::string& table) {
+        const auto reply = server.Run("SCAN CHUNKS FROM " + table + " SINCE 0 WITH DATA");
+        assert(reply.starts_with("%5\r\n") && reply.find(Bulk("more") + "#f\r\n") != std::string::npos);
+        return reply;
+    };
+    const auto expect_same_state = [&](const std::string& table) {
+        const auto source = primary.catalog->Require(table)->Info();
+        const auto mirror = follower.catalog->Require(table)->Info();
+        assert(mirror.follower && source.store_id == mirror.store_id && source.schema == mirror.schema &&
+            source.chunk_schema == mirror.chunk_schema && source.options.expire_column == mirror.options.expire_column);
+        const auto describe = "DESCRIBE " + table;
+        assert(DescribeField(primary.Run(describe), "revision") == DescribeField(follower.Run(describe), "revision"));
+        const auto state = scan(primary, table);
+        assert(scan(follower, table) == state);
+        return state;
+    };
+    const auto cells_before = expect_same_state("cells");
+    const auto tasks_before = expect_same_state("tasks");
+    const auto cells_cut = mirror_cells->watch->position();
+    const auto tasks_cut = mirror_tasks->watch->position();
+
+    mirror_cells.reset();
+    mirror_tasks.reset();
+    follower.Close();
+    assert(primary.Run("DELETE BLOCK 2 0 FROM cells").front() == ':');
+    ExpiryTestAccess::RunSweep(*primary.catalog, "tasks");
+    assert(primary.Run("SET BLOCK 0 1 IN cells n = 4").front() == ':');
+
+    follower.Open();
+    assert(follower.Run("SHOW APPLIED CATALOG") == catalog_position);
+    ExpiryTestAccess::RunSweep(*follower.catalog, "tasks");
+    assert(scan(follower, "cells") == cells_before && scan(follower, "tasks") == tasks_before);
+    mirror_cells = WatchMirror(follower, "cells", cells_cut);
+    mirror_tasks = WatchMirror(follower, "tasks", tasks_cut);
+    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, true);
+    ForwardMirrorCommit(follower, *source_tasks, *mirror_tasks, false, 1U, "@expire");
+    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, true);
+    expect_same_state("cells");
+    expect_same_state("tasks");
+    assert(follower.Run("GET BLOCK 0 0 FROM tasks") == "_\r\n");
+    assert(follower.Run("GET BLOCK 1 0 FROM tasks COLUMNS v") == "*1\r\n:6\r\n");
+    assert(follower.Run("GET BLOCK 2 0 FROM cells") == "_\r\n");
 }
 
 void TestCatalogOverlapKeepsRenameTogether() {
@@ -515,6 +628,13 @@ void TestCatalogWaitsForDropRecovery() {
     assert(synced.load());
     assert(ForwardCatalogFrame(follower, *watcher) != position);
     assert(!follower.catalog->Find("t"));
+    resuming = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*resuming, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
+    const auto recovered = NextCatalogFrame(*resuming);
+    const auto inventory = DecodeReplicationValue(recovered);
+    assert(inventory.items.at(8U).text == "snapshot" && inventory.items.at(5U).items.empty());
+    const auto recovered_position = follower.ApplyCatalog(recovered);
+    assert(recovered_position == follower.Run("SHOW APPLIED CATALOG"));
 }
 
 void TestCatalogWaitsForUnconfirmedRename() {
@@ -551,6 +671,63 @@ void TestCatalogChecksExplicitOptionsBeforeChangingNames() {
     assert(follower.catalog->Find("old") && !follower.catalog->Find("new"));
     follower.Restart();
     assert(follower.Run("SHOW APPLIED CATALOG") == CatalogPosition(epoch, 1U));
+}
+
+void TestCatalogChecksSeedBeforeChangingNames() {
+    Server primary("chunkdb-catalog-seed-source");
+    Server follower("chunkdb-catalog-seed-follower");
+    const std::string epoch(32U, 'e');
+    assert(primary.Run("CREATE TABLE old (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 1U, {CatalogTable(primary, "old")}, Bulk("snapshot"))) ==
+        CatalogPosition(epoch, 1U));
+    assert(primary.Run("CREATE TABLE t (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    const auto table_epoch = StoreIdHex(primary.catalog->Require("t")->store_id());
+    const auto seed = " WITH follower = '" + table_epoch + "'";
+    const auto snapshot = [&] { return CatalogFrame(epoch, 2U, {CatalogTable(primary, "t")}, Bulk("snapshot")); };
+    const auto reject = [&](std::string_view reason) {
+        ExpectError(follower.ApplyCatalog(snapshot()), reason);
+        assert(follower.catalog->Find("old") && follower.Run("SHOW APPLIED CATALOG") == CatalogPosition(epoch, 1U));
+    };
+    assert(follower.Run("CREATE TABLE t (m u8) CHUNK 2 x 2" + seed) == "+OK\r\n");
+    reject("INVALID_ARGUMENT reason=catalog_conflict schema differs");
+    assert(follower.Run("DROP TABLE t") == "+OK\r\n");
+    assert(follower.Run("CREATE TABLE t (n u8) CHUNK 4 x 2" + seed) == "+OK\r\n");
+    assert(primary.Run("ALTER TABLE t ADD COLUMN extra u8 NULL") == "+OK\r\n");
+    reject("INVALID_ARGUMENT reason=catalog_conflict geometry differs");
+    assert(follower.Run("DROP TABLE t") == "+OK\r\n");
+    assert(follower.Run("CREATE TABLE t (n u8) CHUNK 2 x 2" + seed) == "+OK\r\n");
+    assert(follower.ApplyCatalog(snapshot()) == CatalogPosition(epoch, 2U));
+    assert(!follower.catalog->Find("old") && follower.catalog->Require("t")->Info().schema.version == 1U);
+}
+
+void TestCatalogChecksUnmanagedDestinationBeforeDrop() {
+    Server primary("chunkdb-catalog-destination-source");
+    Server follower("chunkdb-catalog-destination-follower");
+    const std::string epoch(32U, 'e');
+    assert(primary.Run("CREATE TABLE old (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(follower.ApplyCatalog(CatalogFrame(epoch, 1U, {CatalogTable(primary, "old")}, Bulk("snapshot"))) ==
+        CatalogPosition(epoch, 1U));
+    const auto table_epoch = StoreIdHex(primary.catalog->Require("old")->store_id());
+    assert(follower.Apply(CommitPush(table_epoch, 1U, 1U, std::nullopt, 1U,
+        {RowsChunk(0, 0, 1U, {Row{0, 0, std::vector<std::optional<std::string>>{U64Parameter(7U)}}})})) == "+applied\r\n");
+    const auto data = follower.Run("GET CHUNK 0 0 FROM old");
+    assert(data.starts_with('$'));
+    assert(primary.Run("CREATE TABLE blocked (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    const auto path = follower.dir.path() / "tables" / "blocked";
+    {
+        std::ofstream occupied(path, std::ios::binary);
+        occupied << "occupied";
+        occupied.close();
+        assert(occupied);
+    }
+    follower.Restart();
+    const auto replacement = CatalogFrame(epoch, 2U, {CatalogTable(primary, "blocked")}, Bulk("snapshot"));
+    ExpectError(follower.ApplyCatalog(replacement), "TABLE_EXISTS ");
+    assert(follower.Run("SHOW APPLIED CATALOG") == CatalogPosition(epoch, 1U));
+    assert(follower.Run("GET CHUNK 0 0 FROM old") == data && std::filesystem::is_regular_file(path));
+    assert(std::filesystem::remove(path));
+    assert(follower.ApplyCatalog(replacement) == CatalogPosition(epoch, 2U));
+    assert(!follower.catalog->Find("old") && follower.catalog->Require("blocked")->follower());
 }
 
 void TestCatalogHoldsTopologyThroughPositionPublication() {
@@ -2172,5 +2349,8 @@ int main(int argc, char** argv) {
     TestCatalogHoldsTopologyThroughPositionPublication();
     TestCatalogExcludesLegacyNameAndRejectsBooleanMarker();
     TestCatalogReplacesEpochInCoalescedAlter();
+    TestTwoTableMirrorAcrossRestart();
+    TestCatalogChecksSeedBeforeChangingNames();
+    TestCatalogChecksUnmanagedDestinationBeforeDrop();
     return 0;
 }

@@ -643,6 +643,10 @@ void TestUncertainIndexDropKeepsCatalogMarked() {
     const auto marked = *ReadCatalogRevision(fixture.dir.path());
     assert(marked.in_progress && marked.revision == before.revision);
     assert(!watcher->catalog_watch->Next());
+    {
+        auto joining = fixture.Watcher();
+        assert(!CatalogPush(NextBytes(*joining->catalog_watch)).whole.has_value());
+    }
 
     assert(fixture.Run(*ddl, "CREATE TABLE other_index_test (n u8)") == "+OK\r\n");
     assert(HasEvent(CatalogPush(NextBytes(*watcher->catalog_watch)), "table", "create", "other_index_test"));
@@ -1079,7 +1083,7 @@ void TestCatalogDefaultsAcrossStarts() {
     (void)watch(position, false);
 }
 
-void TestCatalogSlotRecordUpgrade() {
+void TestCatalogRecordUpgrade(std::string_view old_format) {
     test::ScopedTempDir dir("chunkdb-catalog-slot-upgrade");
     CatalogConfig config;
     config.data_dir = dir.path();
@@ -1093,14 +1097,13 @@ void TestCatalogSlotRecordUpgrade() {
     }
     auto record = ReadCatalogRevision(dir.path()).value();
     assert(!record.in_progress);
-    const std::string_view format = "slot_areaswatch_channel";
+    const std::string_view format = "slot_areaswatch_channelcatalog_complete_snapshot";
     std::vector<std::uint8_t> inputs(format.begin(), format.end());
     WriteLe64(inputs, config.feed_buffer_bytes);
     WriteLe64(inputs, config.slot_max_bytes);
     const auto digest = crypto::Sha256Of(inputs);
     assert(std::equal(record.digest.begin(), record.digest.end(), digest.begin()));
-    // Simulate a complete position from before slot filter maps included channels.
-    const std::string_view old_format = "slot_areas";
+    // Install a saved position from an earlier catalog format.
     std::vector<std::uint8_t> old_inputs(old_format.begin(), old_format.end());
     WriteLe64(old_inputs, config.feed_buffer_bytes);
     WriteLe64(old_inputs, config.slot_max_bytes);
@@ -1119,10 +1122,14 @@ void TestCatalogSlotRecordUpgrade() {
     SessionState session;
     assert(engine.Execute(session, "HELLO 3").starts_with("%"));
     const auto position = StoreIdHex(record.epoch) + " " + std::to_string(record.revision);
-    assert(engine.Execute(session, "WATCH CATALOG AFTER " + position).starts_with("%2\r\n"));
+    const auto start = Parse(engine.Execute(session, "WATCH CATALOG AFTER " + position));
+    assert(Field(start, "epoch").value == StoreIdHex(record.epoch));
+    assert(std::stoull(Field(start, "revision").value) > record.revision);
     assert(IsResync(NextBytes(*session.catalog_watch)));
     const auto whole = Parse(NextBytes(*session.catalog_watch));
     assert(whole.items.at(0).value == "catalog");
+    assert(whole.items.at(7).type == '#' && whole.items.at(7).value == "t");
+    assert(whole.items.at(8).type == '$' && whole.items.at(8).value == "snapshot");
     const auto& events = whole.items.at(5).items;
     const auto slot = std::find_if(events.begin(), events.end(), [](const Resp& event) {
         return Field(event, "kind").value == "slot" && Field(event, "name").value == "old_slot";
@@ -1308,7 +1315,8 @@ int main() {
     TestCancelKeepsNeededMark();
     TestDurableResume();
     TestCatalogDefaultsAcrossStarts();
-    TestCatalogSlotRecordUpgrade();
+    TestCatalogRecordUpgrade("slot_areas");  // Before slot filter maps included channels.
+    TestCatalogRecordUpgrade("slot_areaswatch_channel");  // Before the explicit snapshot marker.
     TestStatementDuringSubscribeRead();
     TestFailedRecordWrites();
     TestUnreadTableKeepsMark();
