@@ -28,7 +28,10 @@ struct IdleTransportTestAccess {
     static bool Read(IdleIo& io, ServerConnection& connection) { return io.Read(connection); }
     static bool WriteBuffer(IdleIo& io, ServerConnection& connection) { return io.WriteBuffer(connection); }
     static bool Write(IdleIo& io, ServerConnection& connection) { return io.Write(connection); }
-    static void Serve(IdleIo& io, std::shared_ptr<ServerConnection>& connection) { io.Serve(connection); }
+    static void Serve(IdleIo& io, std::shared_ptr<ServerConnection>& connection) {
+        // The BIO fixture drives an established connection, outside worker handoff.
+        io.Serve(connection, /*first_service=*/false);
+    }
 };
 }
 

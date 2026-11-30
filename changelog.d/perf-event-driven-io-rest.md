@@ -1,1 +1,1 @@
-- Return quiet client sockets to shared readiness polling and keep ordinary reply writes nonblocking under backpressure (#138)
+- Return quiet client sockets to shared readiness polling, preserve registered idle deadlines, and keep ordinary reply writes nonblocking under backpressure (#138)

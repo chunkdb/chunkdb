@@ -16,7 +16,7 @@ The socket is removed from the readiness poller before a handoff to a worker or 
 A statement worker receives a fully framed request and returns the resulting output continuation.
 Buffered complete requests retain their worker while bounded input and output credit remains available.
 After a reply, a plain POSIX worker may make one blocking receive with a 2 ms socket timeout while no queued request needs it. It keeps the socket in that mode only while it owns the connection. KILL, shutdown and queued work published after the receive starts can take effect when it returns, subject to kernel timer rounding or the one statement just received.
-On an empty receive, or when more bytes or credit are needed, the worker returns the socket to `IdleIo` in nonblocking mode. TLS and Windows hand off without the blocking receive. If a quiet handoff arrives with its idle deadline already due, `IdleIo` gives readable input the same opportunity as when readiness and the deadline arrive together.
+On an empty receive, or when more bytes or credit are needed, the worker returns the socket to `IdleIo` in nonblocking mode. TLS and Windows hand off without the blocking receive. On the first service of a quiet worker handoff whose idle deadline is already due, `IdleIo` probes for input before closing. After registration it uses the readiness reported by the poll, so a timer-only wake closes an idle connection even if bytes arrive before deadline service.
 Worker sends are nonblocking, including on POSIX sockets kept for a brief receive. An unfinished ordinary reply continues on `IdleIo` with its cursor, output credit and progress deadline.
 For [gathered point replies](REQUEST_IO.md#reply-gathering), `IdleIo` can temporarily write an earlier output prefix while the worker admits or runs a statement. The worker keeps session ownership and does no socket I/O during the loan. The prefix lock serializes write attempts, transport failure, and permission to start the successor. The worker acquires that lock with the connection record unlocked. Reclamation names the specific registration and can wait for the I/O owner to remove it before the worker can use or close the socket. A decision-entered reply drains before another request starts.
 Ownership transfers publish state before waking the receiving owner.
@@ -91,7 +91,7 @@ A lost connection after a commit can still leave the outcome unknown to its clie
 
 ## Clock reads
 
-A monotonic clock read can cost more than a microsecond where the kernel has no fast clock source, so the steady-state request path takes no more of them than main's worker.
+A monotonic clock read can cost more than a microsecond where the kernel has no fast clock source. These counts apply to the retained-worker path on plain POSIX, with a complete request arriving within the bounded receive.
 The read that buffers a request's first bytes takes one, and the Parse that follows it starts the line and frame deadlines and the statement admission time from it, since parsing does not wait.
 The worker takes one more after execution. It starts the output deadline and, when the first nonblocking send finishes the reply, starts the idle deadline from that same reading.
 The bounded receive uses that reading and leaves room for twice its configured 2 ms interval before the idle deadline, including kernel timer rounding.

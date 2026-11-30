@@ -24,6 +24,7 @@ class FeedIo;
 class StatementControl;
 class FeedSlotGroup;
 struct ConnectionRecord;
+struct ServerConnection;
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops. Transport fixtures can script received chunks and
@@ -41,7 +42,7 @@ struct FeedDeliveryTestHook {
         kBeforeReplyBufferWrite, kAfterReplyBufferWrite, kAfterBlockedReplyWrite, kAfterAuthReplyScheduled,
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterStatementTrackerScan,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
-        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive,
+        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
         kBeforeIoPoll, // Passes the number of watch sockets polled.
@@ -53,6 +54,8 @@ struct FeedDeliveryTestHook {
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
+    // Inject the socket error for this send attempt, or use the real syscall.
+    virtual std::optional<int> PlainReplySendError(std::uint64_t, int) { return std::nullopt; }
     virtual std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept { return delay; }
     virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.
@@ -72,6 +75,8 @@ struct FeedDeliveryTestAccess {
     static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);
     static bool Kill(ChunkServer& server, std::uint64_t id);
     static std::shared_ptr<ConnectionRecord> Record(ChunkServer& server, std::uint64_t id);
+    // Integration fixtures inspect transport state only while its owner is at a barrier.
+    static std::shared_ptr<ServerConnection> TransportConnection(ChunkServer& server, std::uint64_t id);
     static bool ConnectionStillOwned(ChunkServer& server, std::uint64_t id);
     // Whether the connection's socket is nonblocking; nothing where that cannot be read.
     static std::optional<bool> SocketNonBlocking(ChunkServer& server, std::uint64_t id);

@@ -765,10 +765,13 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
 #else
             constexpr int send_flags = MSG_DONTWAIT;
 #endif
-            written = static_cast<int>(send(connection.socket,
-                bytes.data() + offset, take(65536U), send_flags));
+            const auto offered = take(65536U);
+            const auto send_error = write_hook ? write_hook->PlainReplySendError(connection.session.connection_id, send_flags)
+                                               : std::nullopt;
+            written = send_error ? -1 : static_cast<int>(send(connection.socket,
+                bytes.data() + offset, offered, send_flags));
             if (written < 0) {
-                const auto error = CurrentSocketErrorCode();
+                const auto error = send_error ? *send_error : CurrentSocketErrorCode();
                 if (WouldBlock(error)) {
                     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
                         hook->Run(FeedDeliveryTestHook::Point::kAfterBlockedReplyWrite, offset);
@@ -1110,7 +1113,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
     return alive && Parse(connection);
 }
 
-void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
+void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_service) {
     using Phase = ServerConnection::Phase;
     bool alive = true;
     if (connection->record->killed.load()) {
@@ -1122,10 +1125,9 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
     }
     try {
         if (alive) {
-            // A handoff can arrive with an already-due idle deadline before
-            // its socket has been polled. Give ready input the same chance as
-            // a readiness event delivered with the deadline.
-            if (connection->phase == Phase::kInput && connection->session.greeted &&
+            // A quiet worker handoff has yet to be polled on this owner.
+            // Registered connections use the readiness reported by the poll.
+            if (first_service && connection->phase == Phase::kInput && connection->session.greeted &&
                 !connection->read_ready && !connection->input_deadline &&
                 !connection->waiting_credit && !connection->waiting_line_credit && connection->pending.empty() &&
                 connection->request_line.empty() && !connection->session.Watching() &&
@@ -1230,6 +1232,7 @@ void IdleIo::Run() {
         explicit Owned(std::uint64_t token) : deadline(token) {}
         std::shared_ptr<ServerConnection> connection;
         ConnectionDeadlines::Entry deadline;
+        bool first_service = true;
     };
     // The connections this thread owns, by poller token. The map keeps timer
     // entries at stable addresses even when it rehashes.
@@ -1450,7 +1453,17 @@ void IdleIo::Run() {
             serve.insert(serve.end(), immediate.begin(), immediate.end());
             immediate.clear();
             const auto due_now = Clock::now();
-            while (const auto token = deadlines.TakeDue(due_now)) serve.push_back(*token);
+            while (const auto token = deadlines.TakeDue(due_now)) {
+                if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire)) {
+                    const auto found = clients.find(*token);
+                    if (found != clients.end()) {
+                        const auto& connection = *found->second.connection;
+                        if (connection.phase == Phase::kInput && !connection.read_ready)
+                            hook->Run(FeedDeliveryTestHook::Point::kBeforeInputDeadlineService, connection.session.connection_id);
+                    }
+                }
+                serve.push_back(*token);
+            }
             std::sort(serve.begin(), serve.end());
             serve.erase(std::unique(serve.begin(), serve.end()), serve.end());
             for (const auto token : serve) {
@@ -1463,7 +1476,7 @@ void IdleIo::Run() {
                 // Closed while its stopped statement was answered.
                 if (connection->socket == kInvalidSocket) connection.reset();
                 else {
-                    try { Serve(connection); }
+                    try { Serve(connection, std::exchange(found->second.first_service, false)); }
                     catch (const std::exception& error) { Abandon(connection, error); }
                 }
                 if (connection) {
