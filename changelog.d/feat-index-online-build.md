@@ -1,1 +1,1 @@
-- Build secondary indexes while reads and writes continue, show progress in DESCRIBE and SHOW CONNECTIONS, and let DROP INDEX cancel a build. (#147)
+- Build secondary indexes on a dedicated worker while reads and writes continue, show progress in DESCRIBE and SHOW CONNECTIONS, and let DROP INDEX cancel a build. (#147)

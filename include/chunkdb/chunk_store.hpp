@@ -1639,6 +1639,9 @@ class ChunkStore {
         std::mutex mutex;
         std::condition_variable changed;
         void Wake() noexcept;
+#ifdef CHUNKDB_FAILPOINTS
+        std::atomic<const std::function<void()>*> before_wait_for_tests{nullptr};
+#endif
     };
     class CacheMutex {
       public:
@@ -1649,7 +1652,7 @@ class ChunkStore {
             mutex_.unlock();
             if (waiters_.load() != 0U) wait_.Wake();
         }
-        [[nodiscard]] bool lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token stop);
+        [[nodiscard]] bool lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop);
 
       private:
         CacheLockWait& wait_;
@@ -2008,15 +2011,15 @@ class ChunkStore {
     };
 
     [[nodiscard]] static std::unique_lock<CacheMutex> LockCache(
-        CacheMutex& mutex, std::optional<std::chrono::steady_clock::time_point> deadline);
+        CacheMutex& mutex, std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop = {});
     [[nodiscard]] std::shared_ptr<LargeChunk> GetOrCreateLargeChunk(const LargeChunkCoord& large_coord,
-        std::optional<std::chrono::steady_clock::time_point> deadline);
+        std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop);
     void RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected,
         bool nonblocking = false);
     inline static const std::function<void()> kNoChunkLoadCheckpoint{};
     [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
         const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, std::stop_token stop = {});
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);
@@ -2082,6 +2085,9 @@ class ChunkStore {
     static void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes);
     template <bool Indexed, typename Visit, typename Commit>
     IndexCheckpoint CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit);
+    // Catalog health is read without a lease, while index DDL can install
+    // or remove the layer owner with ordinary admission paused.
+    std::atomic<bool> secondary_index_recovery_required_{false};
     std::unique_ptr<TableSecondaryIndexes> secondary_indexes_{};
     std::shared_ptr<const std::vector<TableIndexDefinition>> index_definitions_{};
 
@@ -2677,6 +2683,7 @@ class StoreResources {
     friend class Table;
     friend class TableCatalog;
     friend struct ExpiryTestAccess;
+    friend struct TableIndexTestAccess;
 
     [[nodiscard]] std::shared_ptr<MaintenancePool> MaintenanceWorkers();
     const std::size_t maintenance_workers_;

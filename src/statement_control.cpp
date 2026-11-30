@@ -183,7 +183,6 @@ ScopedStatementControl::ScopedStatementControl(StatementControl* current) noexce
     : previous_(current_statement) { current_statement = current; }
 ScopedStatementControl::~ScopedStatementControl() { current_statement = previous_; }
 void CheckStatementCancellation() { if (current_statement) current_statement->Check(); }
-StatementControl* CurrentStatementControl() noexcept { return current_statement; }
 void EnterStatementDecision() {
     // First, while a stop can still be accepted: a statement whose hook fails
     // is stopped or fails before the decision, never refused as too late.

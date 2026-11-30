@@ -6,6 +6,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <stop_token>
 
@@ -45,15 +46,19 @@ class IndexLookupBusyError : public std::runtime_error {
 
 class TableSecondaryIndexes {
   public:
+    explicit TableSecondaryIndexes(std::atomic<bool>& recovery) : recovery_required(recovery) {}
     struct Index {
         std::size_t column = 0U;
         std::uint32_t id = 0U;
         std::uint32_t prefix = 0U;
         std::unique_ptr<SecondaryIndex> layers{};
         std::optional<std::stop_source> build_stop{};
+        // Charged under mutation admission across both listed and resident capture.
+        std::size_t captured_bytes = 0U;
     };
     std::vector<Index> indexes{};
     std::size_t staging_budget = kTableIndexStageBytes;
+    std::size_t capture_budget = kTableIndexStageBytes;
     // Take this before the mutation's chunk locks. WAL stream admission may
     // need a chunk lock another indexed writer would otherwise be holding.
     StatementMutex staging;
@@ -64,12 +69,12 @@ class TableSecondaryIndexes {
     // Protects the layers during flush, admission, disk preparation and
     // publication. Resident key encoding and WAL I/O happen outside it.
     std::mutex mutex;
-    std::atomic<bool> recovery_required{false};
+    std::atomic<bool>& recovery_required;
 #ifdef CHUNKDB_FAILPOINTS
     std::atomic<const std::function<void()>*> before_admission_for_tests{nullptr};
 #endif
     void NoteFailedLayersLocked() noexcept;
-    void FlushLocked();
+    void FlushLocked(bool include_capture = true);
 };
 
 struct TableIndexBuild {
@@ -89,7 +94,10 @@ struct TableIndexBuild {
     const std::filesystem::path& root, const StoreManifest& manifest, const ChunkLayout& layout, const TableIndexBuild& build);
 void RemoveTableIndexBuildWorkspace(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id);
 #ifdef CHUNKDB_FAILPOINTS
-void SetIndexBuildScanHookForTests(const std::function<void(std::stop_token)>* hook) noexcept;
+enum class IndexBuildTestPoint { kAfterChunk, kAfterScan, kBeforeEvictionDrain, kBeforeMaintenanceRestart };
+using IndexBuildTestHook = std::function<void(IndexBuildTestPoint, std::stop_token)>;
+void SetIndexBuildHookForTests(const IndexBuildTestHook* hook) noexcept;
+void RunIndexBuildHookForTests(IndexBuildTestPoint point, std::stop_token stopped);
 #endif
 
 // Select the write path before any chunk locks. The unindexed specialization
@@ -115,24 +123,58 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
     std::size_t chunks = 0U;
     const auto& layout = geometry_.layout();
     const auto budget = owner->staging_budget;
+    // DDL keeps the single build last. A checkpoint may cancel it, but
+    // cannot change the vector while this mutation holds a table lease.
+    auto ready = std::span(owner->indexes);
+    auto* const capture = ready.back().build_stop ? &ready.back() : nullptr;
+    if (capture) ready = ready.first(ready.size() - 1U);
+    const auto remaining_capture = capture && !capture->build_stop->stop_requested()
+        ? owner->capture_budget - std::min(capture->captured_bytes, owner->capture_budget) : 0U;
+    std::size_t capture_bytes = 0U;
     visit([&](const ChunkCoord&, const std::vector<std::uint8_t>& presence,
               const std::vector<std::uint8_t>&, const ChunkVars& vars) {
         ++chunks;
-        if (bytes >= budget) return;
+        if (bytes >= budget && capture_bytes >= remaining_capture) return;
         const auto present = PresentBlockCount(presence);
-        for (const auto& index : owner->indexes) {
+        for (const auto& index : ready) {
+            if (bytes >= budget) break;
             const auto entries = index.layers->StagingEntries(present, vars);
             bytes += std::min(budget - bytes, SecondaryIndex::StageBytes(entries, index.layers->key_bytes()));
         }
+        if (capture_bytes < remaining_capture) {
+            const auto entries = capture->layers->StagingEntries(present, vars);
+            capture_bytes += std::min(remaining_capture - capture_bytes,
+                SecondaryIndex::StageBytes(entries, capture->layers->key_bytes()));
+        }
     });
     RequireSecondaryIndexWrite(*owner, bytes);
+    std::vector<SecondaryIndex::PreparedChunk> captured;
+    if (capture && chunks != 0U && !capture->build_stop->stop_requested()) {
+        if (capture_bytes == remaining_capture) {
+            capture->build_stop->request_stop();
+        } else {
+            captured.reserve(chunks);
+            visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
+                      const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
+                CheckStatementCancellation();
+                auto entries = ChunkIndexEntries(layout, capture->column, capture->prefix, coord, presence, payload, vars,
+                    capture->layers->StagingEntries(PresentBlockCount(presence), vars));
+                captured.push_back(capture->layers->PrepareChunk(coord, revision, std::move(entries)));
+            });
+        }
+    }
+    const auto publish_capture = [&]() noexcept {
+        if (captured.empty() || capture->build_stop->stop_requested()) return;
+        for (auto& update : captured) update.Publish();
+        capture->captured_bytes += capture_bytes;
+    };
     if (bytes == budget) {
         std::vector<SecondaryIndex::PreparedRun> runs;
-        runs.reserve(owner->indexes.size());
+        runs.reserve(ready.size());
         {
             std::lock_guard lock(owner->mutex);
             try {
-                for (const auto& index : owner->indexes) {
+                for (const auto& index : ready) {
                     runs.push_back(index.layers->PrepareRun(revision, chunks, [&](const auto& emit) {
                         visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
                                   const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
@@ -148,25 +190,29 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
         commit([&]() noexcept {
             std::lock_guard lock(owner->mutex);
             for (auto& run : runs) run.Publish();
+            publish_capture();
             ++owner->published;
         });
         return &ChunkStore::FlushKnownSecondaryIndexes;
     }
     std::vector<SecondaryIndex::PreparedChunk> prepared;
-    prepared.reserve(chunks * owner->indexes.size());
-    visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
-              const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
-        CheckStatementCancellation();
-        const auto present = PresentBlockCount(presence);
-        for (const auto& index : owner->indexes) {
-            auto entries = ChunkIndexEntries(layout, index.column, index.prefix, coord, presence, payload, vars,
-                index.layers->StagingEntries(present, vars));
-            prepared.push_back(index.layers->PrepareChunk(coord, revision, std::move(entries)));
-        }
-    });
+    prepared.reserve(chunks * ready.size());
+    if (!ready.empty()) {
+        visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
+                  const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
+            CheckStatementCancellation();
+            const auto present = PresentBlockCount(presence);
+            for (const auto& index : ready) {
+                auto entries = ChunkIndexEntries(layout, index.column, index.prefix, coord, presence, payload, vars,
+                    index.layers->StagingEntries(present, vars));
+                prepared.push_back(index.layers->PrepareChunk(coord, revision, std::move(entries)));
+            }
+        });
+    }
     commit([&]() noexcept {
         std::lock_guard lock(owner->mutex);
         for (auto& update : prepared) update.Publish();
+        publish_capture();
         ++owner->published;
     });
     return &ChunkStore::FlushKnownSecondaryIndexes;

@@ -2886,7 +2886,7 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
             const std::unique_lock eviction(store.resources_->stores_mutex_);
             if (store.secondary_indexes_) store.secondary_indexes_->indexes.push_back(std::move(overlay));
             else {
-                auto indexes = std::make_unique<TableSecondaryIndexes>();
+                auto indexes = std::make_unique<TableSecondaryIndexes>(store.secondary_index_recovery_required_);
                 indexes->indexes.push_back(std::move(overlay));
                 store.secondary_indexes_ = std::move(indexes);
             }
@@ -2898,15 +2898,8 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_CAPTURE_ONCE");
         ddl.unlock();
         metadata.unlock();
-        try {
-            const auto control = CurrentStatementControl();
-            std::jthread scanner([&] {
-                const ScopedStatementControl statement(control);
-                try { base = build->Scan(store, last, destination, generation); }
-                catch (const std::exception&) { scan_failure = std::current_exception(); }
-            });
-            scanner.join();
-        } catch (const std::exception&) {
+        try { base = build->Scan(store, last, destination, generation); }
+        catch (const std::exception&) {
             scan_failure = std::current_exception();
         }
         // Release the pin before reacquiring DDL. Another table operation
@@ -2954,6 +2947,15 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         }
         remove_files();
     });
+#ifdef CHUNKDB_FAILPOINTS
+    RunIndexBuildHookForTests(IndexBuildTestPoint::kBeforeEvictionDrain, build->stop.get_token());
+#endif
+    {
+        // Cross-table background eviction holds this registry lock shared
+        // through its checkpoint. Drain passes that had already admitted
+        // this victim. Later passes see that maintenance is stopped.
+        const std::unique_lock eviction(store->resources_->stores_mutex_);
+    }
     CheckStatementCancellation();
     if (build->stop.stop_requested())
         throw TableArgumentError("index_build_cancelled", "secondary index build cancelled");
@@ -2975,11 +2977,12 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
     {
         const std::lock_guard layers(store->secondary_indexes_->mutex);
         staged->layers->PublishBuildBase(base);
+        staged->build_stop.reset();
     }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_BEFORE_DEFINITION_ONCE");
     bool replaced = false;
-    const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
     try {
+        const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
         AtomicWrite(StoreManifestPath(table->dir_), manifest_bytes, true, true, &replaced,
             "CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE", false, EnterStatementDecision,
             "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE");
@@ -2987,6 +2990,7 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         if (!replaced) throw;
         try {
             store->ThrowIfDurabilityPoisoned();
+            const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE"))
                 throw std::runtime_error("injected index manifest completion sync failure");
             SyncDirectoryPath(table->dir_);
@@ -3004,18 +3008,21 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
     discard.Dismiss();
     {
         const std::unique_lock eviction(store->resources_->stores_mutex_);
-        staged->build_stop.reset();
         store->features_.incompat |= kFeatureSecondaryIndexes;
     }
     store->index_definitions_ = definitions;
     clear_build();
     clear.Dismiss();
     maintenance.Dismiss();
-    resume_maintenance(*store);
     serving.Dismiss();
     try {
+#ifdef CHUNKDB_FAILPOINTS
+        RunIndexBuildHookForTests(IndexBuildTestPoint::kBeforeMaintenanceRestart, build->stop.get_token());
+#endif
+        store->StartMaintenanceThread();
         table->EndExclusive(std::move(store), options);
     } catch (const std::exception& error) {
+        store.reset();
         {
             const std::lock_guard lock(table->mutex_);
             table->indexes_ = std::move(definitions);

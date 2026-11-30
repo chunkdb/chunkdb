@@ -1396,6 +1396,7 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
 
 SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect) {
     RequireWriter();
+    if (building_online_) throw std::logic_error("online capture stages only resident replacements");
     if (!delta_.empty() || pending_run_)
         throw std::logic_error("flush the previous index replacements before staging a run");
     if (manifest_.runs.size() == RunLimit()) Merge();
@@ -1594,11 +1595,12 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
     ResetDelta();
     failed_ = false;
     const bool large = run_entries_.size() > 1U && run_entries_.front() * 4U >= run_entries_.back();
-    if (large) Merge(oldest_snapshot);
+    if (large && !building_online_) Merge(oldest_snapshot);
 }
 
 void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     RequireWriter();
+    if (building_online_) throw std::logic_error("online capture cannot merge");
     if (pending_run_) FlushPendingRun();
     if (manifest_.runs.size() <= 1U && delta_.empty()) return;
     const auto previous = manifest_.runs;

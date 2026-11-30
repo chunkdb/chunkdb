@@ -1,21 +1,28 @@
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <limits>
 #include <latch>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <sstream>
+#include <shared_mutex>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -57,6 +64,22 @@ struct TableIndexTestAccess {
     static void SetStagingBudget(ChunkStore& store, std::size_t bytes) {
         std::lock_guard lock(store.secondary_indexes_->staging);
         store.secondary_indexes_->staging_budget = bytes;
+    }
+    static void SetCaptureBudget(ChunkStore& store, std::size_t bytes) {
+        std::lock_guard lock(store.secondary_indexes_->staging);
+        store.secondary_indexes_->capture_budget = bytes;
+    }
+    static void WithLargeCacheLock(ChunkStore& store, const ChunkCoord& chunk, const std::function<void()>& action) {
+        const auto large = store.GetOrCreateLargeChunk(store.geometry_.ChunkToLarge(chunk), std::nullopt, {});
+        std::lock_guard lock(large->mutex);
+        action();
+    }
+    static void BeforeCacheWait(ChunkStore& store, const std::function<void()>* hook) {
+        store.cache_lock_wait_.before_wait_for_tests.store(hook, std::memory_order_release);
+    }
+    static void WithEvictionRegistry(ChunkStore& store, const std::function<void()>& action) {
+        std::shared_lock registry(store.resources_->stores_mutex_);
+        action();
     }
     static std::size_t DeltaBytes(ChunkStore& store) {
         std::lock_guard lock(store.secondary_indexes_->mutex);
@@ -1883,11 +1906,13 @@ void OnlineIndexBuildCapturesWrites() {
         }
         std::latch scanned(1);
         std::latch finish(1);
-        const std::function<void(std::stop_token)> pause = [&](std::stop_token) {
+        bool first = true;
+        const IndexBuildTestHook pause = [&](IndexBuildTestPoint point, std::stop_token) {
+            if (point != IndexBuildTestPoint::kAfterChunk || !std::exchange(first, false)) return;
             scanned.count_down();
             finish.wait();
         };
-        SetIndexBuildScanHookForTests(&pause);
+        SetIndexBuildHookForTests(&pause);
         SessionState builder;
         assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
         StatementControl control(StatementControl::Clock::now(), 0U);
@@ -1900,34 +1925,34 @@ void OnlineIndexBuildCapturesWrites() {
         scanned.wait();
         const auto describe = fixture.Run("DESCRIBE t");
         assert(describe.find("$8\r\nbuilding\r\n") != std::string::npos);
-        assert(describe.find("$11\r\nchunks_done\r\n:8\r\n") != std::string::npos);
+        assert(describe.find("$11\r\nchunks_done\r\n:1\r\n") != std::string::npos);
         const auto progress = control.progress();
-        assert(progress && progress->chunks_done == 8U && progress->chunks_total == 8U);
+        assert(progress && progress->chunks_done == 1U && progress->chunks_total == 8U);
         assert(ReadStoreManifest(root)->indexes.empty());
         assert(fixture.Run("CREATE INDEX IF NOT EXISTS idx ON t (" + field + (prefix ? " PREFIX 2)" : ")")) == "+OK\r\n");
         assert(fixture.Run("CREATE INDEX another ON t (n)").find("reason=index_build_in_progress") != std::string::npos);
         assert(fixture.Run(lookup + field + " = " + value(0U)).find("reason=no_index") != std::string::npos);
-        {
-            const auto lease = fixture.catalog->Require("t")->Acquire();
-            assert(lease);
-            // Exercise listed overlay runs and an unlisted final commit.
-            TableIndexTestAccess::SetStagingBudget(lease->store(), 1U);
-        }
-        assert(fixture.Run("DELETE BLOCK 0 0 FROM t").starts_with(":"));
         std::mt19937 random(147U);
         for (std::size_t i = 0; i < 24U; ++i) {
             const auto x = 4 * (static_cast<int>(random() % 14U) - 2);
             assert(fixture.Run(set(x, static_cast<unsigned>(random() % 4U))).starts_with(":"));
         }
+        assert(fixture.Run("DELETE BLOCK 0 0 FROM t").starts_with(":"));
+        {
+            const auto lease = fixture.catalog->Require("t")->Acquire();
+            assert(lease);
+            // Capture both a listed checkpoint run and resident replacements.
+            lease->store().CheckpointForTests(0, 0);
+        }
         assert(fixture.Run("BEGIN") == "+OK\r\n");
         assert(fixture.Run("DELETE BLOCK 4 0 FROM t") == "_\r\n");
-        (void)fixture.Run(set(-12, 1U));
-        (void)fixture.Run(set(52, 3U));
+        assert(fixture.Run(set(-12, 1U)) == "_\r\n");
+        assert(fixture.Run(set(52, 3U)) == "_\r\n");
         assert(fixture.Run("COMMIT").starts_with(":"));
         finish.count_down();
         worker.join();
         (void)control.Complete();
-        SetIndexBuildScanHookForTests(nullptr);
+        SetIndexBuildHookForTests(nullptr);
         assert(reply == "+OK\r\n");
         assert(fixture.Run("DESCRIBE t").find("$5\r\nready\r\n") != std::string::npos);
         const auto check = [&] {
@@ -1959,12 +1984,13 @@ void DropCancelsOnlineIndexBuild() {
     std::latch scanned(1);
     std::mutex mutex;
     std::condition_variable_any stopped;
-    const std::function<void(std::stop_token)> pause = [&](std::stop_token stop) {
+    const IndexBuildTestHook pause = [&](IndexBuildTestPoint point, std::stop_token stop) {
+        if (point != IndexBuildTestPoint::kAfterScan) return;
         scanned.count_down();
         std::unique_lock lock(mutex);
         (void)stopped.wait(lock, stop, [] { return false; });
     };
-    SetIndexBuildScanHookForTests(&pause);
+    SetIndexBuildHookForTests(&pause);
     SessionState builder;
     assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
     std::string reply;
@@ -1973,7 +1999,7 @@ void DropCancelsOnlineIndexBuild() {
     assert(fixture.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
     assert(fixture.Run("DROP INDEX idx ON t") == "+OK\r\n");
     worker.join();
-    SetIndexBuildScanHookForTests(nullptr);
+    SetIndexBuildHookForTests(nullptr);
     assert(reply.find("reason=index_build_cancelled") != std::string::npos);
     assert(fixture.Run("DESCRIBE t").find("$7\r\nindexes\r\n") == std::string::npos);
     const auto root = directory.path() / "tables" / "t";
@@ -1981,6 +2007,218 @@ void DropCancelsOnlineIndexBuild() {
     assert(Files(root / "indexes").empty());
     assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
     assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = 7").starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+}
+
+void DropCancelsColdIndexLoad() {
+    test::ScopedTempDir directory("chunkdb-index-cold-cancel");
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    }
+    TableFixture fixture(directory.path());
+    const auto table = fixture.catalog->Require("t");
+    // The blocked cache owner models a cold loader but holds no table lease,
+    // so cancellation can detach capture without waiting for request drain.
+    auto* store = &table->Acquire()->store();
+    std::latch locked(1), release(1);
+    std::thread blocker([&] {
+        TableIndexTestAccess::WithLargeCacheLock(*store, {0, 0}, [&] {
+            locked.count_down();
+            release.wait();
+        });
+    });
+    locked.wait();
+    std::promise<void> waiting;
+    auto registered = waiting.get_future();
+    const std::function<void()> hook = [&] { waiting.set_value(); };
+    TableIndexTestAccess::BeforeCacheWait(*store, &hook);
+    SessionState builder;
+    assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
+    auto create = std::async(std::launch::async,
+        [&] { return fixture.engine.Execute(builder, "CREATE INDEX idx ON t (n)\r\n"); });
+    const bool contended = registered.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    auto drop = std::async(std::launch::async, [&] { return fixture.Run("DROP INDEX idx ON t"); });
+    const bool cancelled_while_locked = drop.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    release.count_down();
+    blocker.join();
+    assert(drop.get() == "+OK\r\n");
+    assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
+    TableIndexTestAccess::BeforeCacheWait(*store, nullptr);
+    assert(contended && cancelled_while_locked);
+    assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:7\r\n");
+}
+
+void OnlineIndexBuildCaptureLimits() {
+    for (bool run_limit : {false, true}) {
+        test::ScopedTempDir directory("chunkdb-index-capture-limit");
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+        std::latch scanned(1), resume(1);
+        const IndexBuildTestHook hook = [&](IndexBuildTestPoint point, std::stop_token) {
+            if (point != IndexBuildTestPoint::kAfterScan) return;
+            scanned.count_down();
+            resume.wait();
+        };
+        SetIndexBuildHookForTests(&hook);
+        SessionState builder;
+        assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
+        auto create = std::async(std::launch::async,
+            [&] { return fixture.engine.Execute(builder, "CREATE INDEX idx ON t (n)\r\n"); });
+        scanned.wait();
+        {
+            const auto lease = fixture.catalog->Require("t")->Acquire();
+            assert(lease);
+            auto& store = lease->store();
+            if (run_limit) {
+                const auto root = directory.path() / "tables" / "t";
+                const auto path = SecondaryIndex::ManifestPath(TableIndexDirectory(root, store.store_id(), 1U));
+                for (std::size_t n = 1U; n <= kMaxIndexRuns; ++n) {
+                    assert(fixture.Run("SET BLOCK 0 0 IN t n = " + std::to_string(20U + n)).starts_with(":"));
+                    store.CheckpointForTests(0, 0);
+                    assert(ParseIndexManifest(LoadFile(path)).runs.size() == std::min(n, kMaxIndexRuns - 1U));
+                }
+            } else {
+                TableIndexTestAccess::SetCaptureBudget(store, SecondaryIndex::StageBytes(1U, 2U) + 1U);
+                assert(fixture.Run("SET BLOCK 0 0 IN t n = 8").starts_with(":"));
+                assert(fixture.Run("SET BLOCK 4 0 IN t n = 9").starts_with(":"));
+            }
+        }
+        resume.count_down();
+        assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
+        SetIndexBuildHookForTests(nullptr);
+        assert(fixture.catalog->Require("t")->Info().indexes.empty());
+        assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+        const auto key = run_limit ? std::to_string(20U + kMaxIndexRuns) : "9";
+        assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = " + key).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+    }
+}
+
+void OnlineIndexBuildDrainsInFlightCheckpoint() {
+    test::ScopedTempDir directory("chunkdb-index-eviction-cut");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    auto* store = &fixture.catalog->Require("t")->Acquire()->store();
+    std::latch scanned(1), publish(1), borrowed(1), before_drain(1), checkpoint(1);
+    const IndexBuildTestHook hook = [&](IndexBuildTestPoint point, std::stop_token) {
+        if (point == IndexBuildTestPoint::kAfterScan) {
+            scanned.count_down();
+            publish.wait();
+        }
+        if (point == IndexBuildTestPoint::kBeforeEvictionDrain) before_drain.count_down();
+    };
+    SetIndexBuildHookForTests(&hook);
+    std::promise<void> decision;
+    auto entered = decision.get_future();
+    auto create = std::async(std::launch::async, [&] {
+        bool decided = false;
+        const ScopedDecisionHook decide([&] { decision.set_value(); }, decided);
+        try {
+            fixture.catalog->CreateIndex("t", "idx", "n", false);
+            return std::string{};
+        } catch (const TableArgumentError& error) {
+            return std::string(error.reason());
+        }
+    });
+    scanned.wait();
+    assert(fixture.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
+    std::thread eviction([&] {
+        TableIndexTestAccess::WithEvictionRegistry(*store, [&] {
+            borrowed.count_down();
+            checkpoint.wait();
+            const txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", "1");
+            bool failed = false;
+            try { store->CheckpointForTests(1, 0); }
+            catch (const std::runtime_error&) { failed = true; }
+            assert(failed);
+        });
+    });
+    borrowed.wait();
+    publish.count_down();
+    before_drain.wait();
+    const auto before_checkpoint = entered.wait_for(std::chrono::milliseconds(250));
+    checkpoint.count_down();
+    eviction.join();
+    assert(before_checkpoint == std::future_status::timeout);
+    assert(create.get() == "index_build_cancelled");
+    SetIndexBuildHookForTests(nullptr);
+    assert(!fixture.catalog->Fence("t"));
+    assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+    assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = 7").starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+}
+
+void CatalogHealthDuringIndexBuild() {
+    test::ScopedTempDir directory("chunkdb-index-catalog-health");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    std::latch reading(1);
+    std::jthread reader([&](std::stop_token stop) {
+        const auto check = [&] {
+            const auto tables = fixture.catalog->CatalogTables({}, true);
+            assert(std::none_of(tables.begin(), tables.end(), [](const auto& table) { return table.fenced; }));
+        };
+        check();
+        reading.count_down();
+        while (!stop.stop_requested()) check();
+    });
+    reading.wait();
+    for (int i = 0; i < 4; ++i) {
+        assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+        assert(fixture.Run("DROP INDEX idx ON t") == "+OK\r\n");
+    }
+}
+
+void OnlineIndexBuildFencesFailedMaintenanceRestart() {
+    test::ScopedTempDir directory("chunkdb-index-maintenance-restart");
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    config.background_maintenance = true;
+    TableFixture fixture(config);
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    const IndexBuildTestHook fail = [](IndexBuildTestPoint point, std::stop_token) {
+        if (point == IndexBuildTestPoint::kBeforeMaintenanceRestart) throw std::bad_alloc();
+    };
+    SetIndexBuildHookForTests(&fail);
+    const auto reply = fixture.Run("CREATE INDEX idx ON t (n)");
+    SetIndexBuildHookForTests(nullptr);
+    assert(reply.starts_with("-ERR INTERNAL reason=index_ddl_committed "));
+    const auto fence = fixture.catalog->Fence("t");
+    assert(fence && fence->info && fence->info->indexes.size() == 1U);
+    assert(fixture.Run("RECOVER TABLE t") == "+OK\r\n");
+    assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = 7").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+}
+
+void IndexBuildPreservesForeignWorkspace() {
+    test::ScopedTempDir directory("chunkdb-index-foreign-workspace");
+    const auto root = directory.path() / "tables" / "t";
+    std::filesystem::path workspace;
+    std::filesystem::path retired;
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+        assert(fixture.Run("CREATE TABLE other (n u16) CHUNK 4 x 4") == "+OK\r\n");
+        const auto epoch = fixture.catalog->Require("t")->Info().store_id;
+        const auto base = ".chunkdb-index-" + StoreIdHex(epoch);
+        workspace = root / "indexes" / (base + "-1-building");
+        retired = root / "indexes" / (base + "-1-building-retired");
+        assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+        const auto owner = LoadFile(TableIndexDirectory(root, epoch, 1U) / kIndexOwnerFile);
+        assert(fixture.Run("DROP INDEX idx ON t") == "+OK\r\n");
+        // Leave an owned retirement that cannot remove a nonempty child.
+        // Startup still serves both tables and refuses to reuse this slot.
+        std::filesystem::create_directories(retired / "contents");
+        AtomicWrite(retired / kIndexOwnerFile, owner, true, true);
+        std::ofstream(retired / "contents" / "keep") << "unremoved";
+        std::ofstream(workspace) << "foreign";
+    }
+    TableFixture fixture(directory.path());
+    assert(fixture.Run("SET BLOCK 0 0 IN other n = 3").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+    assert(ReadStoreManifest(root)->indexes.front().id == 2U);
+    assert(LoadFile(workspace) == Bytes({'f', 'o', 'r', 'e', 'i', 'g', 'n'}));
+    assert(std::filesystem::is_regular_file(retired / "contents" / "keep"));
 }
 
 void OnlineIndexBuildKeepsTransactionSnapshot() {
@@ -2208,11 +2446,12 @@ int OnlineBuildCrashChild(const std::filesystem::path& root, std::string_view po
     assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
     SessionState writer;
     assert(fixture.engine.Execute(writer, "HELLO 3\r\n").starts_with("%"));
-    const std::function<void(std::stop_token)> change = [&](std::stop_token) {
+    const IndexBuildTestHook change = [&](IndexBuildTestPoint phase, std::stop_token) {
+        if (phase != IndexBuildTestPoint::kAfterChunk) return;
         assert(fixture.engine.Execute(writer, "SET BLOCK 0 0 IN t n = 9\r\n").starts_with(":"));
         assert(fixture.engine.Execute(writer, "SET BLOCK -4 0 IN t n = 7\r\n").starts_with(":"));
     };
-    SetIndexBuildScanHookForTests(&change);
+    SetIndexBuildHookForTests(&change);
     const auto* failpoint =
         point == "online-build-capture" ? "CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_CAPTURE_ONCE" :
         point == "online-build-base" ? "CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_BASE_ONCE" :
@@ -2221,7 +2460,7 @@ int OnlineBuildCrashChild(const std::filesystem::path& root, std::string_view po
         "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE";
     const txn_test::ScopedEnv crash(failpoint, "1");
     (void)fixture.Run("CREATE INDEX by_n ON t (n)");
-    SetIndexBuildScanHookForTests(nullptr);
+    SetIndexBuildHookForTests(nullptr);
     return 1;
 }
 
@@ -2449,14 +2688,21 @@ void OnlineBuildCrashBoundaries(const char* executable) {
             assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
         }
         assert(Files(root / "indexes") == std::vector<std::filesystem::path>{"1"});
+        const bool wrote_during_scan = point != "online-build-capture";
+        assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") ==
+            (wrote_during_scan ? "*1\r\n:9\r\n" : "*1\r\n:7\r\n"));
+        assert(fixture.Run("GET BLOCK -4 0 FROM t COLUMNS n") ==
+            (wrote_during_scan ? "*1\r\n:7\r\n" : "_\r\n"));
         for (const auto key : {7U, 9U}) {
             const auto condition = "n = " + std::to_string(key);
             const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE ";
-            assert(fixture.Run(lookup + condition) ==
-                fixture.Run(lookup + "NOT (NOT (" + condition + ")) ALLOW SCAN"));
+            const auto indexed = fixture.Run(lookup + condition);
+            const char* rows = key == 9U
+                ? (wrote_during_scan ? "*1\r\n*3\r\n:0\r\n:0\r\n:9\r\n" : "*0\r\n")
+                : (wrote_during_scan ? "*1\r\n*3\r\n:-4\r\n:0\r\n:7\r\n" : "*1\r\n*3\r\n:0\r\n:0\r\n:7\r\n");
+            assert(indexed == std::string("%3\r\n$4\r\nrows\r\n") + rows + "$4\r\nmore\r\n#f\r\n$5\r\nafter\r\n_\r\n");
+            assert(indexed == fixture.Run(lookup + "NOT (NOT (" + condition + ")) ALLOW SCAN"));
         }
-        assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") ==
-            (point == "online-build-capture" ? "*1\r\n:7\r\n" : "*1\r\n:9\r\n"));
     }
 }
 
@@ -2630,6 +2876,12 @@ int main(int argc, char** argv) {
     IndexDdlReportsCommittedWhenReopenFails();
     OnlineIndexBuildCapturesWrites();
     DropCancelsOnlineIndexBuild();
+    DropCancelsColdIndexLoad();
+    OnlineIndexBuildCaptureLimits();
+    OnlineIndexBuildDrainsInFlightCheckpoint();
+    CatalogHealthDuringIndexBuild();
+    OnlineIndexBuildFencesFailedMaintenanceRestart();
+    IndexBuildPreservesForeignWorkspace();
     OnlineIndexBuildKeepsTransactionSnapshot();
     RecoverUncertainOnlineIndexDefinition();
     TableStatsCountOwnedIndexFiles();

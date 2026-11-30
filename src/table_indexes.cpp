@@ -25,7 +25,7 @@ namespace chunkdb {
 namespace {
 
 #ifdef CHUNKDB_FAILPOINTS
-std::atomic<const std::function<void(std::stop_token)>*> index_build_scan_hook{nullptr};
+std::atomic<const IndexBuildTestHook*> index_build_hook{nullptr};
 #endif
 
 bool DirectoryPresent(const std::filesystem::path& path) {
@@ -73,6 +73,10 @@ std::filesystem::path NumericIndexSlot(const std::filesystem::path& root, std::u
 std::filesystem::path PrivateIndexPath(const std::filesystem::path& path, const StoreId& epoch, std::string_view operation) {
     return path.parent_path() / (".chunkdb-index-" + StoreIdHex(epoch) + "-" + path.filename().string() + "-" +
         std::string(operation));
+}
+
+std::filesystem::path BuildWorkspace(const std::filesystem::path& slot, const StoreId& epoch) {
+    return PrivateIndexPath(slot, epoch, "building");
 }
 
 class InvalidIndexLocation : public std::runtime_error {
@@ -190,7 +194,12 @@ void RemoveUnlistedIndexes(const std::filesystem::path& root, const StoreManifes
 #endif
     for (std::uint32_t id = 1U; id <= kMaxTableIndexes; ++id) {
         const auto slot = NumericIndexSlot(root, id);
-        RemoveTableIndexBuildWorkspace(root, manifest.store_id, id);
+        try {
+            RemoveTableIndexBuildWorkspace(root, manifest.store_id, id);
+        } catch (const std::runtime_error& error) {
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "cannot retire an unpublished index workspace",
+                {{"table_dir", root.string()}, {"error", error.what()}});
+        }
         FinishPrivateIndexRemoval(PrivateIndexPath(slot, manifest.store_id, "removing"), manifest.store_id, id);
         if (std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
                 [id](const TableIndexDefinition& index) { return index.id == id; })) continue;
@@ -249,6 +258,12 @@ bool OwnsTableIndexDirectory(const std::filesystem::path& path, const StoreId& e
 
 bool TableIndexSlotAvailable(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id) {
     try {
+        const auto slot = NumericIndexSlot(root, id);
+        const auto workspace = BuildWorkspace(slot, epoch);
+        if (std::filesystem::exists(std::filesystem::symlink_status(workspace)) &&
+            !HasIndexOwner(workspace, epoch, id)) return false;
+        if (std::filesystem::exists(std::filesystem::symlink_status(PrivateIndexPath(slot, epoch, "building-retired"))))
+            return false;
         const auto path = TableIndexDirectory(root, epoch, id);
         return !std::filesystem::exists(std::filesystem::symlink_status(path)) || HasIndexOwner(path, epoch, id);
     } catch (const InvalidIndexLocation&) {
@@ -292,7 +307,7 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
     if (!manifest.indexes.empty()) SyncDirectoryPath(data_dir_);
     RemoveUnlistedIndexes(data_dir_, manifest);
     if (manifest.indexes.empty()) return;
-    auto indexes = std::make_unique<TableSecondaryIndexes>();
+    auto indexes = std::make_unique<TableSecondaryIndexes>(secondary_index_recovery_required_);
     const auto coordinates = CoordinateIndexForScan();
     const IndexChunkSource source{
         .for_each = [&](const auto& visit) {
@@ -355,12 +370,21 @@ TableSecondaryIndexes::Index PrepareTableIndexBuild(
 
 void RemoveTableIndexBuildWorkspace(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id) {
     const auto slot = NumericIndexSlot(root, id);
-    FinishPrivateIndexRemoval(PrivateIndexPath(slot, epoch, "building"), epoch, id);
+    const auto workspace = BuildWorkspace(slot, epoch);
+    const auto retired = PrivateIndexPath(slot, epoch, "building-retired");
+    FinishPrivateIndexRemoval(retired, epoch, id);
+    if (!HasIndexOwner(workspace, epoch, id)) return;
+    if (const auto error = MoveDirectoryNoReplace(workspace, retired); error)
+        throw std::system_error(error, "failed to retire secondary index workspace " + workspace.string());
+    FinishPrivateIndexRemoval(retired, epoch, id);
 }
 
 #ifdef CHUNKDB_FAILPOINTS
-void SetIndexBuildScanHookForTests(const std::function<void(std::stop_token)>* hook) noexcept {
-    index_build_scan_hook.store(hook, std::memory_order_release);
+void SetIndexBuildHookForTests(const IndexBuildTestHook* hook) noexcept {
+    index_build_hook.store(hook, std::memory_order_release);
+}
+void RunIndexBuildHookForTests(IndexBuildTestPoint point, std::stop_token stopped) {
+    if (const auto* hook = index_build_hook.load(std::memory_order_acquire)) (*hook)(point, stopped);
 }
 #endif
 
@@ -375,7 +399,7 @@ SecondaryIndex::BuildBase TableIndexBuild::Scan(ChunkStore& store, const std::op
     const auto epoch = store.store_id_;
     const auto column = RequireIndexColumn(layout.schema(), definition);
     const auto slot = NumericIndexSlot(store.data_dir_, definition.id);
-    const auto scratch = PrivateIndexPath(slot, epoch, "building");
+    const auto scratch = BuildWorkspace(slot, epoch);
     PrepareTableIndexDirectory(scratch, slot, epoch, definition.id);
     SecondaryIndex index(scratch, layout, column,
         {.epoch = epoch, .dims = store.geometry_.dims(), .index_id = definition.id,
@@ -402,13 +426,16 @@ SecondaryIndex::BuildBase TableIndexBuild::Scan(ChunkStore& store, const std::op
                     if (item.populated) {
                         ++done;
                         progress();
+#ifdef CHUNKDB_FAILPOINTS
+                        RunIndexBuildHookForTests(IndexBuildTestPoint::kAfterChunk, stop.get_token());
+#endif
                     }
                 }
                 cursor = page.back().coord;
             }
         },
         .read = [&](const ChunkCoord& coord) {
-            auto chunk = store.GetOrLoadRegularChunk(coord);
+            auto chunk = store.GetOrLoadRegularChunk(coord, cancelled, std::nullopt, stop.get_token());
             if (!chunk->mutex.lock_shared(stop.get_token())) {
                 cancelled();
                 throw std::logic_error("online index chunk lock was not acquired");
@@ -424,7 +451,7 @@ SecondaryIndex::BuildBase TableIndexBuild::Scan(ChunkStore& store, const std::op
     };
     index.Rebuild(source);
 #ifdef CHUNKDB_FAILPOINTS
-    if (const auto* hook = index_build_scan_hook.load(std::memory_order_acquire)) (*hook)(stop.get_token());
+    RunIndexBuildHookForTests(IndexBuildTestPoint::kAfterScan, stop.get_token());
 #endif
     cancelled();
     auto base = index.ExportBuildBase(directory, generation);
@@ -441,9 +468,20 @@ void TableSecondaryIndexes::NoteFailedLayersLocked() noexcept {
     }
 }
 
-void TableSecondaryIndexes::FlushLocked() {
+void TableSecondaryIndexes::FlushLocked(bool include_capture) {
     try {
-        for (const auto& index : indexes) index.layers->Flush();
+        for (auto& index : indexes) {
+            if (index.build_stop) {
+                if (!include_capture || index.build_stop->stop_requested() || index.layers->delta_chunks() == 0U) continue;
+                // Keep a slot for the scanner's base. Capture never merges
+                // under the checkpoint's chunk and layer locks.
+                if (index.layers->runs() >= kMaxIndexRuns - 1U) {
+                    index.build_stop->request_stop();
+                    continue;
+                }
+            }
+            index.layers->Flush();
+        }
     } catch (const std::exception&) {
         NoteFailedLayersLocked();
         throw;
@@ -461,7 +499,7 @@ std::unique_lock<StatementMutex> ChunkStore::LockSecondaryIndexMutation(TableSec
 }
 
 bool ChunkStore::SecondaryIndexRecoveryRequired() const noexcept {
-    return secondary_indexes_ && secondary_indexes_->recovery_required.load(std::memory_order_acquire);
+    return secondary_index_recovery_required_.load(std::memory_order_acquire);
 }
 
 void ChunkStore::RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes) {
@@ -470,12 +508,13 @@ void ChunkStore::RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::s
     std::size_t bytes = reserved_bytes;
     bool flush = bytes >= budget;
     for (const auto& index : owner.indexes) {
+        if (index.build_stop) continue;
         if (index.layers->failed())
             throw SecondaryIndexRecoveryRequiredError();
         bytes += std::min(budget - bytes, index.layers->delta_bytes());
         flush = flush || bytes >= budget || index.layers->has_pending_run();
     }
-    if (flush) owner.FlushLocked();
+    if (flush) owner.FlushLocked(/*include_capture=*/false);
 }
 
 void ChunkStore::FlushSecondaryIndexes(ChunkStore& store) {
