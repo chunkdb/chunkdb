@@ -96,9 +96,9 @@ add_library(chunkdb_core STATIC
     src/chunk_file_header.cpp
     src/feed_protocol.cpp
     src/change_feed.cpp
-    src/catalog_apply.cpp
     src/catalog_feed.cpp
     src/catalog_revision.cpp
+    src/catalog_apply.cpp
     src/feed_slot_partitions.cpp
     src/feed_slot_records.cpp
     src/feed_slots.cpp

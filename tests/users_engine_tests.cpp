@@ -604,6 +604,67 @@ void TestRenameTableGrants() {
     ExpectError(server.Run(carol, "ALTER TABLE archive RENAME TO logs"), "PERMISSION_DENIED ADMIN on logs");
 }
 
+void TestFailedDropFinishesGrantCleanup() {
+    Server server;
+    auto admin = server.LoggedIn("admin", "secret");
+    ExpectReply(server.Run(admin, "CREATE USER reader VERIFIER $1", {VerifierText("pw")}), "+OK\r\n");
+    auto reader = server.LoggedIn("reader", "pw");
+    const auto create = "CREATE TABLE t (bits bits(4)) CHUNK 2 x 2";
+    ExpectReply(server.Run(admin, create), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT READ ON t TO reader"), "+OK\r\n");
+    ExpectReply(server.Run(reader, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_SYNC_FAIL_ONCE", "1");
+        ExpectError(server.Run(admin, "DROP TABLE t"), "INTERNAL");
+    }
+    const auto pending = server.dir.path() / "chunkdb.migration.pending";
+    assert(std::filesystem::exists(pending) && server.users->Find("reader")->grants.contains("t"));
+    const auto restart = "INTERNAL " + std::string(chunkdb::kMigrationRecoveryRequiredMessage);
+    ExpectError(server.Run(admin, "RECOVER TABLE t"), restart);
+    ExpectError(server.Run(admin, create), restart);
+
+    server.engine.reset();
+    server.users.reset();
+    server.catalog.reset();
+    chunkdb::CatalogConfig config;
+    config.data_dir = server.dir.path();
+    server.catalog = std::make_shared<chunkdb::TableCatalog>(config);
+    const auto saved = chunkdb::ReadUsersFile(server.dir.path());
+    assert(!std::filesystem::exists(pending) && saved && !saved->users.at("reader").grants.contains("t"));
+    server.users = std::make_shared<chunkdb::UserRegistry>(server.dir.path(), std::nullopt, std::array<std::uint8_t, 32>{7});
+    server.engine = std::make_unique<CommandEngine>(chunkdb::EngineConfig{.require_auth = true, .users = server.users}, server.catalog);
+    auto next_admin = server.LoggedIn("admin", "secret");
+    auto next_reader = server.LoggedIn("reader", "pw");
+    ExpectReply(server.Run(next_admin, create), "+OK\r\n");
+    ExpectError(server.Run(next_reader, "GET BLOCK 0 0 FROM t"), "NO_TABLE");
+}
+
+void TestCatalogKeepsGrantsWithLocalNames() {
+    Server server;
+    auto admin = server.LoggedIn("admin", "secret");
+    ExpectReply(server.Run(admin, "GRANT REPLICATION ON * TO admin"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "CREATE USER reader VERIFIER $1", {VerifierText("pw")}), "+OK\r\n");
+    const std::string epoch(32U, 'a');
+    ExpectReply(server.Run(admin, "CREATE TABLE t (bits bits(4)) CHUNK 2 x 2 WITH follower = '" + epoch + "'"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT READ ON t TO reader"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT READ ON moved TO reader"), "+OK\r\n");
+    auto descriptor = server.Run(admin, "DESCRIBE t");
+    const std::string_view source_name = "$5\r\ntable\r\n$1\r\nt\r\n";
+    const auto name = descriptor.find(source_name);
+    assert(descriptor.starts_with('%') && name != std::string::npos);
+    descriptor.replace(name, source_name.size(), "$5\r\ntable\r\n$5\r\nmoved\r\n");
+    const std::string header = ">9\r\n$7\r\ncatalog\r\n$32\r\n" + epoch + "\r\n";
+    const auto snapshot = header + ":1\r\n:1\r\n_\r\n*1\r\n"
+        "%5\r\n$4\r\nkind\r\n$5\r\ntable\r\n$6\r\naction\r\n$6\r\ncreate\r\n$4\r\nname\r\n$5\r\nmoved\r\n$5\r\ntable\r\n_\r\n"
+        "$4\r\ndata\r\n" + descriptor + "_\r\n#t\r\n$8\r\nsnapshot\r\n";
+    assert(server.Run(admin, "APPLY CATALOG $1", {snapshot}).starts_with("%2\r\n"));
+    assert(!server.catalog->Find("t") && server.catalog->Require("moved")->follower());
+    assert(server.users->Find("reader")->grants.contains("t"));
+    const auto empty = header + ":2\r\n:1\r\n_\r\n*0\r\n_\r\n#t\r\n$8\r\nsnapshot\r\n";
+    assert(server.Run(admin, "APPLY CATALOG $1", {empty}).starts_with("%2\r\n"));
+    assert(!server.catalog->Find("moved") && server.users->Find("reader")->grants.contains("moved"));
+}
+
 // Runs `at_journal` once the grant journal of a rename or drop of `table` is
 // written, while the statement holds catalog admission.
 struct PauseAtGrantJournal final : chunkdb::MigrationTestHook {
@@ -1485,5 +1546,7 @@ int main(int argc, char** argv) {
     TestWithoutUsers();
     TestTableGrantsWithAuthenticationDisabled();
     TestReadOnly();
+    TestFailedDropFinishesGrantCleanup();
+    TestCatalogKeepsGrantsWithLocalNames();
     return 0;
 }

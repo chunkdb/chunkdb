@@ -36,7 +36,7 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - <a name="ending-a-watch"></a>[Ending a watch](protocol/ending-a-watch.md)
 - [WATCH CATALOG protocol](protocol/watch-catalog.md)
 - [WATCH REPLICATION and APPLY protocol](protocol/watch-replication.md)
-- [APPLY CATALOG and SHOW APPLIED CATALOG](reference/feed/apply-catalog.md)
+- [APPLY CATALOG and SHOW APPLIED CATALOG](reference/feed/apply.md#apply-catalog)
 - [Slot takeover](protocol/slot-takeover.md)
 - <a name="errors-and-uris"></a>[Errors and URIs](protocol/errors.md)
 - [WAL barrier and repair errors](protocol/barrier-errors.md)

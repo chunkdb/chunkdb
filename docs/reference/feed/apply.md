@@ -42,10 +42,25 @@ A refused push changes nothing.
 Retry a commit after a confirmed rollback using the same push.
 After OUTCOME_UNKNOWN, recover the table or restart before retrying.
 
+## APPLY CATALOG
+
+`APPLY CATALOG $1` takes the RESP3 bytes of one [WATCH CATALOG](watch-catalog.md#watch-catalog) `catalog` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. The value limit also applies to bootstrap and resync snapshots. Increasing the byte limit does not make a snapshot above the value limit applicable. APPLY CATALOG needs REPLICATION and an exclusive writer with the `catalog_revision` and `catalog_apply` directory features. Run it outside transactions.
+An existing directory can add a missing feature with [ENABLE FEATURE](../tables/feature-activation.md). Restart after enabling `catalog_revision` to start its durable WATCH CATALOG clock.
+
+Send a `snapshot` to initialize a receiver or start a different catalog epoch. Send later deltas and progress in stream order. Gaps between revisions are allowed, and every catalog push requires the string marker. A boolean-only push is refused because it cannot distinguish a delta from an incomplete snapshot. On `resync`, send the complete snapshot that follows. If it is marked `incomplete`, watch again for a complete snapshot.
+
+- A table create makes an empty follower with the primary's epoch, block and chunk columns, geometry, checks and table options. An unfollowed epoch in an `alter` can also create a follower. Creation requires the `feed_slots` feature and options that agree with the receiver's explicit flags. For schema versions above 1, creation uses the two binary schema areas in the descriptor to preserve the primary's schema history. A descriptor missing that history receives INVALID_ARGUMENT with reason `catalog_seed_required`.
+- A table drop removes a follower of that name. A drop and create of the same epoch move the existing follower, as does a swap expressed by the two table alters. The epoch and data move together.
+- A complete snapshot reconciles the follower names and drops followers whose epochs are absent. Use one primary per follower directory. A local writable table at a desired name is a conflict. Catalog replay ignores the reserved legacy table name `catalog`.
+- Before changing names or saving the position, replay checks immutable geometry and, at the same schema version, column and CHECK descriptors for each matching epoch. It also checks filesystem destinations that the replay plan does not vacate.
+- An alter at the same name and epoch leaves the follower's schema and options in place. User, grant, slot and index changes leave local state in place. Replay keeps grants attached to their local names.
+
+The response is the saved `{epoch, revision}`. A push at or below the saved revision in the same epoch returns the saved position. Use `SHOW APPLIED CATALOG` with REPLICATION to retrieve it after reconnecting to the exclusive writer. That query returns null before the first successful apply and on read-only and shared servers. SHOW STATUS also includes it under `applied_catalog`. Use the position in `WATCH CATALOG AFTER epoch revision` on the primary. If APPLY CATALOG fails, stop forwarding later pushes and resume from the stored position. Changes before the failure may already be visible and replay keeps matching epochs.
+
+Catalog replay sets up tables for an independent table replication stream. Table APPLY currently accepts single-table commit and progress pushes. Table `schema`, `collect`, and `compact` pushes receive INVALID_ARGUMENT.
+
 ## APPLY GROUP availability
 
-`APPLY GROUP $1 $2 ...` requires REPLICATION and returns `INVALID_ARGUMENT reason=invalid_argument` until commit group replication is available. A replication push with a transaction id also receives INVALID_ARGUMENT through `APPLY $1`.
-
-Use [APPLY CATALOG](apply-catalog.md) for follower table topology.
+`APPLY GROUP $1 [$2 ...]` requires REPLICATION and receives INVALID_ARGUMENT until commit group replication is available. The server discards the parameter frames. If their combined byte lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), it replies PROTOCOL and closes the connection. A replication push with a transaction id also receives INVALID_ARGUMENT through `APPLY $1`.
 
 [Feed reference index](../FEED.md)

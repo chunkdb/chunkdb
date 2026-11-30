@@ -1525,11 +1525,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     }
     commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
     if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
+    if (writable && process_lock_)
+        (void)CleanupAtomicTmpArtifacts(config_.data_dir / kAppliedCatalogFileName);
     const auto directory = ReadDataDirManifest(config_.data_dir);
     version_floor_ = DataDirVersionFloor(*directory);
     write_tags_enabled_.store((directory->features.incompat & kFeatureWriteTags) != 0U, std::memory_order_relaxed);
-    if (writable && process_lock_)
-        (void)CleanupAtomicTmpArtifacts(config_.data_dir / kAppliedCatalogFileName);
     if (writable) {
         EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
         // A process crash can leave a visible name move before its sync.
@@ -2246,8 +2246,8 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         // migration decision cannot be left at this point: it fences the
         // catalog until the restart that completes it.
         if (recovering_swap) RecoverFencedTableSwap(config_.data_dir, name);
-        if (reason == kFenceIndexManifest) SyncDirectoryPath(dir);
         if (topology_unresolved) SyncCatalogNamespace();
+        if (reason == kFenceIndexManifest) SyncDirectoryPath(dir);
         RemoveInterruptedOperations(table_name);
         if (recovering_swap || IsDirectory(dir)) {
             auto found = ReadTableToOpen(table_name, dir);
@@ -2751,7 +2751,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // Inside catalog admission, so a statement creating or granting the same
     // name follows the whole drop.
     const auto operation = UniqueOperationName(table->name_);
-    const auto grants = PrepareGrantJournal(users, *table, /*rename=*/false, operation, [&](Users& next) {
+    const auto grants = follower_epoch ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/false, operation, [&](Users& next) {
         bool changed = false;
         for (auto& [_, user] : next.users) {
             if (user.grants.erase(table->name_) != 0U) changed = true;
@@ -2779,10 +2779,10 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
             throw;
         }
         if (in_place) {
-            fence.mapped().topology_unresolved = false;
             if (grants) DiscardGrantJournal(*grants);
             if (store_fence || unsynced->durability_failed_on_close) {
                 fence.mapped().reason = store_fence ? store_fence : kFenceDurability;
+                fence.mapped().topology_unresolved = false;
                 throw;
             }
             // Still in place: serve it again with its grants and report the failure.
@@ -2801,6 +2801,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
                     "table could not be dropped or reopened; it is fenced until RECOVER TABLE or a restart",
                     {{"table", table->name_}, {"error", reopen_error.what()}});
                 fence.mapped().reason = kFenceDropReopen;
+                fence.mapped().topology_unresolved = false;
             }
             throw;
         }

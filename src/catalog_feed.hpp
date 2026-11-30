@@ -92,10 +92,11 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // nothing until a refresh can read the recovered table. A read or write
     // failure ends watches with INTERNAL.
     void Refresh(const CatalogScope& scope, std::string_view user, bool decided = true, bool uncertain = false) noexcept;
-    // Starts at the current revision; the inventory waits until it is complete.
+    // Starts at the current revision; the first push describes available
+    // records and marks whether table topology is complete.
     // With `after` of this epoch at a revision the history still holds, or at
     // the current one, it starts there instead; with another `after` the first
-    // pushes are resync and the whole catalog.
+    // pushes are resync and a catalog inventory with the same marker.
     // `users`: user records and slot owners are visible. `notify` runs, without
     // the feed's locks, when a push is ready; it must not block or throw.
     [[nodiscard]] std::shared_ptr<CatalogSubscription> Subscribe(bool users, std::function<void()> notify,
@@ -162,7 +163,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     std::uint64_t dropped_through_ = 0U;
     std::uint64_t whole_revision_ = 0U;
     bool whole_complete_ = false;
-    bool whole_inventory_read_ = false;
+    bool whole_tables_read_ = false;
     std::shared_ptr<const std::string> whole_full_, whole_limited_;
 };
 

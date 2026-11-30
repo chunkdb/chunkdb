@@ -49,7 +49,7 @@ inline constexpr std::uint32_t kFeatureSecondaryIndexes = 0x1000U;
 inline constexpr std::uint32_t kFeatureWalArchiveTime = 0x4000U;
 // WRITE_TAG WAL metadata. Older readers must refuse the feature at open.
 inline constexpr std::uint32_t kFeatureWriteTags = 1024U;
-// The upstream catalog position in chunkdb.follow, owned by the directory.
+// Directory-only. The upstream catalog position in chunkdb.follow.
 inline constexpr std::uint32_t kFeatureCatalogApply = 0x2000U;
 
 struct FeatureDefinition {

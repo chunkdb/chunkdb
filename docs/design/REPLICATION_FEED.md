@@ -47,8 +47,7 @@ The receiver requires exact equality between the member frame epochs and the dec
 
 ## WATCH CATALOG marker
 
-The reader captures the name-to-table mapping under one catalog lock, so a concurrent rename never omits the table's epoch.
-WATCH CATALOG carries an eighth element as a bulk string. `snapshot` authorizes APPLY CATALOG to drop followers whose epochs the inventory omits. Changes carry `delta`. The initial or replacement inventory waits for readable table and slot records, so consumers that ignore the marker can still rebuild from a complete snapshot. APPLY CATALOG refuses earlier boolean markers and `incomplete` inventories.
+The eighth element, `whole`, is true for a catalog snapshot with complete table membership. The reader captures the name-to-table mapping under one catalog lock, so a concurrent rename never omits the table’s epoch. The ninth element distinguishes `snapshot`, `delta`, and `incomplete`. Only `snapshot` permits APPLY CATALOG to drop followers whose epochs are absent. Slot records may temporarily be absent. APPLY CATALOG requires the string marker to distinguish incomplete snapshots from deltas.
 
 ## Capture
 
@@ -76,4 +75,4 @@ With replication capture, the sender encodes and retains one shared replication 
 
 Protocol: rights (REPLICATION needed, READ alone refused), refused filters, push shapes for SET BLOCK, DELETE BLOCK, SET CHUNK, a transaction over several chunks, chunk columns, schema steps, collection and COMPACT TOMBSTONES, AFTER and resync.
 The wire round trip decodes actual sender output with the documented APPLY commit parser shape and checks GET CHUNK bytes and versions.
-The two-table APPLY mirror test forwards the original WATCH CATALOG and WATCH REPLICATION frames. It covers `rows` for plain SET and DELETE, `form` for a transaction and expiry, and compares state and emitted replication identities across a follower restart. The full test needs group replication and follower replay of schema and collection pushes.
+The two-table APPLY mirror test forwards the original WATCH CATALOG and WATCH REPLICATION frames. It covers `rows` for plain SET and DELETE and `form` for a transaction and expiry. It compares state and emitted replication identities across a follower restart. The full test needs group replication and follower replay of schema and collection pushes.

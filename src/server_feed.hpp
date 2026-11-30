@@ -13,6 +13,7 @@
 struct ssl_st;
 namespace chunkdb {
 struct PipelineReply;
+class RequestTimingConnection;
 struct ConnectionRecord {
     std::mutex mutex;
     std::uint64_t incarnation = 0U;
@@ -78,6 +79,10 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     // source a PROXY header carried. Set when the connection starts.
     std::string peer_address;
     std::string peer_endpoint;
+    // Bench timing follows the same exclusive ownership as request framing.
+    std::size_t quick_worker_reads = 0U;
+    bool timing_checked = false;
+    std::shared_ptr<RequestTimingConnection> request_timing{};
 };
 static_assert(std::is_nothrow_move_constructible_v<ServerConnection>);
 static_assert(std::is_nothrow_move_assignable_v<ServerConnection>);

@@ -159,7 +159,7 @@ A naked map would be indistinguishable from an ordinary reply, so it is not the 
 | `progress` | `[progress,epoch,revision]`. |
 | `resync` | `[resync,epoch,revision,parent_epoch,fork_revision]`. |
 | `chunks` | `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`. |
-| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn,marker]`. |
+| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn,whole]`. |
 | `replication` | `[replication,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn,txn_tables]`. |
 | `collect` | `[collect,epoch,revision,chunks]`. |
 | `compact` | `[compact,epoch,revision,before]`. |
@@ -170,7 +170,7 @@ Chunk-change entries are `[cx,cy,before,after]` or `[cx,cy,cz,before,after]`; be
 Chunk push entries are `[cx,cy,version,form_or_null]` or `[cx,cy,cz,version,form_or_null]`; null form denotes deletion.
 Block axes retain the existing integer-or-`[chunk,local]` representation when an absolute position exceeds int64; chunk axes are signed int64.
 Catalog events are extensible maps with `kind`, `action`, `name`, `table`, and `data`; irrelevant keys are null and unknown keys are ignored.
-The last WATCH CATALOG field is a bulk string. The [feed reference](../reference/feed/watch-catalog.md#watch-catalog) defines the marker, event data maps and authorization.
+The WATCH CATALOG prefix ends in the boolean `whole` flag. The ninth field is a bulk string marker. The [feed reference](../reference/feed/watch-catalog.md#watch-catalog) defines the marker, event data maps and authorization.
 `txn` is a nullable unsigned u64 directory counter, encoded as an integer or big number under the boundary rule above.
 It has the same type in change, chunks, catalog, repeated-ID and SHOW COMMIT replies.
 Change and chunks pushes send the commit's bulk-byte tag or null in `tag`. Current pushes use null in `txn`.

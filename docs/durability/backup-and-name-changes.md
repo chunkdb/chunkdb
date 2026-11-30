@@ -21,3 +21,5 @@ A stalled BACKUP STREAM can hit its output deadline even after the terminator is
 CREATE TABLE and RESTORE TABLE try to withdraw a failed publication and fence the name if withdrawal fails. A failed sync of a backup destination leaves the source tables' admission unchanged. A backup with its incomplete guard is treated as interrupted.
 
 Outside MIGRATE, DROP TABLE and RENAME TO journal grant changes before the directory move. Recovery applies the grants if the move happened and discards the journal if the table stayed in place. A failure to complete or discard that journal can fence the catalog until writer restart. An unconfirmed DROP move reserves the name. A failed name-floor sync fences the affected table before a SWAP or RENAME moves it. If compaction publication fails, the server fences the table until recovery and releases DDL and feature metadata admission before logging the failure.
+
+Catalog replay keeps the receiver’s grants attached to their local names during APPLY CATALOG drops and renames.

@@ -164,6 +164,8 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
             throw FeatureAdmissionError("feature_disabled", "table_lineage",
                 "restore requires table_lineage on the backed-up table; enable it on the source and create another backup");
+        // Copying can call back into this catalog. Enter topology admission
+        // only after the last callback and before any other admission gate.
         topology = LockTopologyShared(request.cancelled);
         // Keep the destination owner stable from the staged rewrite through publication.
         if (!feature_metadata_gate_.lock_shared(request.cancelled)) throw std::runtime_error("backup cancelled");
@@ -301,9 +303,9 @@ TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop
 TablePromotionResult TableCatalog::PromoteTable(std::string_view name, std::stop_token cancelled,
     const std::function<void(const TablePromotionResult&)>& before_publish) {
     RequireWritable("PROMOTE TABLE");
+    auto topology = LockTopologyShared(cancelled);
     RequireValidTableName(name);
     if (!process_lock_) throw std::invalid_argument("PROMOTE TABLE requires the exclusive writer lock");
-    auto topology = LockTopologyShared(cancelled);
     if (!feature_metadata_gate_.lock_shared(cancelled)) throw std::runtime_error("PROMOTE TABLE cancelled");
     std::shared_lock feature_metadata(feature_metadata_gate_, std::adopt_lock);
     if (!backup_metadata_gate_.lock_shared(cancelled)) throw std::runtime_error("PROMOTE TABLE cancelled");
@@ -866,6 +868,17 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     auto fence = PrepareFence(table, to, kFenceRenameUnknown);
     fence.mapped().topology_unresolved = true;
     auto old_fence = PrepareFence(table, from, kFenceRenameRefusedReopen);
+    const auto fence_names = [&] {
+        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
+        old_fence.mapped().reason = kFenceRenameUnknown;
+        old_fence.mapped().topology_unresolved = true;
+        old_fence.mapped().epoch.reset();
+        {
+            std::unique_lock lock(tables_mutex_);
+            fenced_.insert(std::move(old_fence));
+        }
+        FenceTable(*table, options, std::move(fence));
+    };
     auto entry = PrepareServed(to);
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
     std::atomic<bool> name_floor_sync_failed{false};
@@ -877,7 +890,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     // dropped with the journal when the rename does not happen. Inside
     // catalog admission, so a statement creating or granting either name
     // follows the whole rename.
-    const auto grants = PrepareGrantJournal(users, *table, /*rename=*/true, to, [&](Users& next) {
+    const auto grants = follower_epoch ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/true, to, [&](Users& next) {
         bool changed = false;
         for (auto& [_, user] : next.users) {
             const auto granted = user.grants.find(from);
@@ -926,19 +939,20 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
         failure = std::current_exception();
     }
     if (moved || failure) {
+        std::error_code old_ec, new_ec;
+        const bool old_present = !move_attempted || std::filesystem::exists(old_dir, old_ec);
+        const bool new_present = move_attempted && std::filesystem::exists(new_dir, new_ec);
         if (grants) {
-            if (!move_attempted) {
-                // A failed floor write left the directory at the old name.
-                DiscardGrantJournal(*grants);
-            } else {
-                // Discard only when the move provably did not happen. If its
-                // outcome is unknown, the restart decides it by the directory.
-                std::error_code old_ec, new_ec;
-                const bool old_present = std::filesystem::exists(old_dir, old_ec);
-                const bool new_present = std::filesystem::exists(new_dir, new_ec);
-                if (!old_ec && !new_ec && old_present && !new_present) DiscardGrantJournal(*grants);
-                else migration_health_->failed.store(true, std::memory_order_release);
-            }
+            // Discard only when the move provably did not happen.
+            if (!old_ec && !new_ec && old_present && !new_present) DiscardGrantJournal(*grants);
+            else migration_health_->failed.store(true, std::memory_order_release);
+        }
+        if (move_attempted && (old_ec || new_ec || !old_present)) {
+            // A move failure can report after the rename became visible.
+            // Hold catalog deltas until the namespace is recovered.
+            fence_names();
+            if (failure) std::rethrow_exception(failure);
+            throw std::runtime_error("cannot confirm rename of table '" + from + "' to '" + to + "': " + moved.message());
         }
         if (uncertain_floor || name_floor_sync_failed.load(std::memory_order_acquire)) {
             old_fence.mapped().reason = kFenceNameFloorUnknown;
@@ -973,16 +987,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
         // directory holds. A grant journal waits for the restart that decides
         // it by the directory, and the catalog refuses statements until then.
         if (grants) migration_health_->failed.store(true, std::memory_order_release);
-        table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
-        old_fence.mapped().reason = kFenceRenameUnknown;
-        old_fence.mapped().topology_unresolved = true;
-        old_fence.mapped().epoch.reset();
-        {
-            std::unique_lock lock(tables_mutex_);
-            // A node insert does not allocate.
-            fenced_.insert(std::move(old_fence));
-        }
-        FenceTable(*table, options, std::move(fence));
+        fence_names();
         LogMessage(LogLevel::kError, LogComponent::kStore,
             grants ? "renamed table could not be made durable; the catalog refuses statements until a restart"
                    : "renamed table could not be made durable; both names are fenced until RECOVER TABLE or a restart",

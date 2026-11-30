@@ -967,8 +967,9 @@ void SetCommitTimeDefault(Column& column) {
         if (info.geometry.dims == 3U) Protocol::AppendInteger(reply, third);
     };
     const auto& checks = info.schema.checks;
-    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) + (checks.empty() ? 0U : 1U) +
-        (info.indexes.empty() && !info.building_index ? 0U : 1U));
+    const bool history = !revision && info.schema.version > 1U;
+    Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) +
+        (checks.empty() ? 0U : 1U) + (info.indexes.empty() && !info.building_index ? 0U : 1U) + (history ? 2U : 0U));
     key("table");
     Protocol::AppendBulk(reply, info.name);
     key("version");
@@ -1065,6 +1066,15 @@ void SetCommitTimeDefault(Column& column) {
         };
         for (const auto& index : info.indexes) append(index, false);
         if (info.building_index) append(*info.building_index, true);
+    }
+    if (history) {
+        const auto append = [&](std::string_view field, const std::vector<std::uint8_t>& bytes) {
+            key(field);
+            Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        };
+        // A pending narrowing or CHECK is not an upstream schema version.
+        append("block_schema", EncodeTableSchema(info.schema.pending ? WithoutPendingNarrowing(info.schema) : info.schema));
+        append("chunk_schema", EncodeChunkSchema(info.chunk_schema));
     }
     if (fenced != nullptr) {
         key("fenced");
@@ -1961,7 +1971,7 @@ std::array<std::uint8_t, 16> CommandEngine::CatalogDigest() const {
     hash.Update(std::string_view{"slot_areas"});
     // Saved catalog positions with the old slot filter map must rebuild.
     hash.Update(std::string_view{"watch_channel"});
-    // Saved positions from the boolean marker can describe partial inventories.
+    // Saved positions from before the snapshot marker can describe partial inventories.
     hash.Update(std::string_view{"catalog_complete_snapshot"});
     // These defaults appear in the records of tables with no explicit limit.
     const std::array limits{static_cast<std::uint64_t>(catalog_->feed_buffer_bytes()),

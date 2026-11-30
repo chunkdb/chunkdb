@@ -17,5 +17,5 @@
 | `0x400` | `write_tags` | Directory and tables: WRITE_TAG WAL metadata of tagged commits. | Before the feature was enabled. |
 | `0x800` | `wal_archive` | Directory: continuous WAL archive chains. | Before the feature was enabled. |
 | `0x1000` | `secondary_indexes` | Directory: index activation. Tables: index definitions and derived runs. | Before the feature was enabled. |
-| `0x4000` | `wal_archive_time` | Directory: durable time floor for certified WAL archive bounds. | Before the feature was enabled. |
 | `0x2000` | `catalog_apply` | Directory: `chunkdb.follow`, the upstream catalog position of APPLY CATALOG. | Before the feature was enabled. |
+| `0x4000` | `wal_archive_time` | Directory: durable time floor for certified WAL archive bounds. | Before the feature was enabled. |

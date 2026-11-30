@@ -50,6 +50,9 @@
 #include "sectioned_chunk_form.hpp"
 #include "store_manifest.hpp"
 #include "server_bench_system.hpp"
+#include "server_request_timing.hpp"
+#include "server_receive_spin.hpp"
+#include "slot_watch.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -99,6 +102,11 @@ std::optional<double> ThreadCpuSeconds() {
 #else
     return detail::PosixThreadCpuSeconds();
 #endif
+}
+ReceiveSpinReport SpinReport(const server_detail::ReceiveSpinCounter& counter) {
+    const auto spin = counter.Snapshot();
+    return {.attempts = spin.attempts, .probes = spin.probes, .ready = spin.ready, .yielded = spin.yielded,
+        .cpu_s = spin.cpu_s};
 }
 // CPU seconds and context switches of this process so far; switches stay 0 on Windows.
 struct ProcessUsage {
@@ -390,13 +398,23 @@ class Client {
         // Hang-up and errors are readable: the next recv reports them.
         return ready != 0;
     }
-    void SendLine(std::string_view command) {
+    template <bool Measure = false>
+    void SendLine(std::string_view command, std::optional<Clock::time_point>* started = nullptr) {
         std::string line(command);
         line += "\r\n";
-        SendRaw(line);
+        SendRaw<Measure>(line, started);
     }
 
     void SendBurst(const std::string& requests) { SendRaw(requests); }
+
+    void SpinForFirstReply(Clock::time_point deadline, std::stop_token stop, server_detail::ReceiveSpinCounter& counter) {
+        (void)server_detail::SpinForSocketRead(socket_, deadline, [&] { return stop.stop_requested(); }, &counter);
+    }
+
+    void ReadFirstReplyBytes(std::optional<Clock::time_point>& first_byte) {
+        if (!pending_.empty()) throw std::runtime_error("unexpected buffered data before timed reply");
+        ReceiveLineBytes<true>(&first_byte);
+    }
 
     [[nodiscard]] std::string ReadSimpleLine() {
         const std::string line = ReadLine();
@@ -450,12 +468,14 @@ class Client {
     }
 
     // A request line followed by its payload, in one send.
-    void SendLineWithPayload(std::string_view command, const std::string& payload) {
+    template <bool Measure = false>
+    void SendLineWithPayload(std::string_view command, const std::string& payload,
+        std::optional<Clock::time_point>* started = nullptr) {
         std::string bytes(command);
         bytes += "\r\n";
         bytes += payload;
         bytes += "\r\n";
-        SendRaw(bytes);
+        SendRaw<Measure>(bytes, started);
     }
 
     // `*<n>`: the number of items that follow.
@@ -557,8 +577,10 @@ class Client {
         return std::runtime_error(std::string(operation) + (timed_out ? " timed out" : " failed"));
     }
 
-    void SendRaw(const std::string& bytes) {
+    template <bool Measure = false>
+    void SendRaw(const std::string& bytes, [[maybe_unused]] std::optional<Clock::time_point>* started = nullptr) {
         std::size_t off = 0;
+        if constexpr (Measure) *started = Clock::now();
         while (off < bytes.size()) {
 #ifdef _WIN32
             const int written = send(
@@ -576,6 +598,16 @@ class Client {
         }
     }
 
+    template <bool Measure = false>
+    void ReceiveLineBytes([[maybe_unused]] std::optional<Clock::time_point>* first_byte = nullptr) {
+        char buffer[4096];
+        const auto read = ReadIncoming(buffer, sizeof(buffer));
+        if (read == 0 && pending_.empty()) throw PeerClosed();
+        if (read <= 0) throw IoFailure("recv while reading line", read < 0);
+        if constexpr (Measure) *first_byte = Clock::now();
+        pending_.append(buffer, static_cast<std::size_t>(read));
+    }
+
     [[nodiscard]] std::string ReadLine() {
         while (true) {
             CheckReadDeadline();
@@ -588,13 +620,7 @@ class Client {
                 consumed_bytes_ += line.size();
                 return line;
             }
-            char buffer[4096];
-            const auto read = ReadIncoming(buffer, sizeof(buffer));
-            if (read == 0 && pending_.empty()) throw PeerClosed();
-            if (read <= 0) {
-                throw IoFailure("recv while reading line", read < 0);
-            }
-            pending_.append(buffer, static_cast<std::size_t>(read));
+            ReceiveLineBytes();
         }
     }
 
@@ -649,13 +675,13 @@ struct GeometryInfo {
 };
 
 void ReadReplyScalars(Client& client, std::vector<std::string>* out);
-void ValidateHelloReply(Client& client, const std::string& expected_signature);
+void ValidateHelloReply(Client& client, const std::string& expected_signature, std::uint64_t* connection_id);
 
 // Every connection starts with HELLO 3, logging in with SCRAM-SHA-256 when
 // the bench has a user. The reply is a map: server_version a bulk string,
 // server_signature the SCRAM server-final message (or `_`), the rest
 // integers or extensible nested values.
-void Hello(Client& client, const Args& args) {
+void Hello(Client& client, const Args& args, std::uint64_t* connection_id = nullptr) {
     std::string expected_signature;
     if (args.user.empty()) {
         client.SendLine("HELLO 3");
@@ -671,7 +697,7 @@ void Hello(Client& client, const Args& args) {
             "AUTH $1", "$" + std::to_string(final_message.message.size()) + "\r\n" + final_message.message);
         expected_signature = final_message.server_signature;
     }
-    ValidateHelloReply(client, expected_signature);
+    ValidateHelloReply(client, expected_signature, connection_id);
 }
 
 // A typed, bounded RESP value. Unknown map fields are fully consumed without
@@ -771,7 +797,7 @@ const ReplyValue& Field(const ReplyValue& map, std::string_view key) {
     if (!found) throw std::runtime_error("missing reply field " + std::string(key));
     return *found;
 }
-void ValidateHelloReply(Client& client, const std::string& expected_signature) {
+void ValidateHelloReply(Client& client, const std::string& expected_signature, std::uint64_t* connection_id) {
     const auto hello = ReadValue(client);
     const auto& protocol = Field(hello, "protocol");
     if (protocol.type != ':' || protocol.text != "3") throw std::runtime_error("unexpected HELLO protocol");
@@ -779,6 +805,11 @@ void ValidateHelloReply(Client& client, const std::string& expected_signature) {
     const auto& signature = Field(hello, "server_signature");
     if ((signature.type != '$' && signature.type != '_') || signature.text != expected_signature)
         throw std::runtime_error("the server did not prove it knows the user's password");
+    if (connection_id) {
+        const auto& id = Field(hello, "connection_id");
+        if (id.type != ':' && id.type != '(') throw std::runtime_error("invalid HELLO connection id");
+        *connection_id = Unsigned(id.text);
+    }
 }
 void Flatten(const ReplyValue& value, std::vector<std::string>* out) {
     if (value.type == '*' || value.type == '%' || value.type == '>') {
@@ -1681,6 +1712,98 @@ struct PendingRequest {
     RequestKind kind = RequestKind::kPing;
 };
 
+struct ClientRequestSample {
+    std::size_t request = 0U;
+    std::optional<Clock::time_point> sent{}, send_return{}, first_byte{}, validated{};
+};
+
+struct ClientRequestTiming {
+    std::shared_ptr<RequestTimingConnection> server{};
+    std::vector<ClientRequestSample> samples{};
+};
+
+double TimingUs(Clock::time_point start, Clock::time_point end) {
+    return std::chrono::duration<double, std::micro>(end - start).count();
+}
+
+void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const ClientRequestSample& c,
+    const ServerRequestSample& s) {
+    out << "\nIncomplete request timing client=" << client << " request=" << c.request;
+    if (!c.sent) return;
+    out << " client_send_us=0" << std::fixed << std::setprecision(3);
+    const auto mark = [&](const char* name, std::optional<Clock::time_point> stamp) {
+        if (stamp) out << ' ' << name << "=" << TimingUs(*c.sent, *stamp);
+    };
+    if (s.input) out << " server_input_source=" << (s.polled ? "poll_ready" : "recv_return");
+    mark("server_input_us", s.input);
+    mark("server_parsed_us", s.parsed);
+    mark("server_execution_start_us", s.executing);
+    mark("server_reply_built_us", s.built);
+    mark("server_send_start_us", s.send_started);
+    mark("server_write_return_us", s.written);
+    mark("client_send_return_us", c.send_return);
+    mark("client_first_byte_us", c.first_byte);
+}
+
+// A failure snapshot includes every available interval and each incomplete
+// sampled request. Successful runs wait for the last send return publication.
+std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientRequestTiming>& clients,
+    std::chrono::milliseconds timeout, std::ostream* incomplete = nullptr) {
+    constexpr std::array names{
+        "server_poll_ready_to_parsed", "server_recv_return_to_parsed", "server_parsed_to_execution",
+        "server_execution", "server_reply_built_to_write_return", "client_send_to_first_byte",
+        "client_send_to_server_poll_ready", "client_send_to_server_recv_return",
+        "server_write_return_to_client_first_byte", "client_first_byte_to_validation", "client_send_to_validation",
+        "client_send_syscalls", "client_send_return_to_validation", "server_reply_built_to_first_send",
+        "server_successful_send_syscall",
+    };
+    std::array<std::vector<double>, names.size()> stages;
+    const auto add = [&](std::size_t stage, std::optional<Clock::time_point> start,
+        std::optional<Clock::time_point> end) {
+        if (start && end) stages[stage].push_back(TimingUs(*start, *end));
+    };
+    for (std::size_t id = 0; id < clients.size(); ++id) {
+        const auto& client = clients[id];
+        if (!client.server) continue;
+        const auto server = incomplete ? client.server->Snapshot() : client.server->Take(timeout);
+        if (!incomplete && server.size() != client.samples.size()) throw std::logic_error("unpaired request timing samples");
+        for (const auto& c : client.samples) {
+            const auto& s = server[client.server->SampleSlot(c.request)];
+            add(s.polled ? 0 : 1, s.input, s.parsed);
+            add(2, s.parsed, s.executing);
+            add(3, s.executing, s.built);
+            add(4, s.built, s.written);
+            add(5, c.sent, c.first_byte);
+            add(s.polled ? 6 : 7, c.sent, s.input);
+            add(8, s.written, c.first_byte);
+            add(9, c.first_byte, c.validated);
+            add(10, c.sent, c.validated);
+            add(11, c.sent, c.send_return);
+            add(12, c.send_return, c.validated);
+            add(13, s.built, s.send_started);
+            add(14, s.write_attempt, s.written);
+            if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
+        }
+    }
+    std::vector<RequestStageResult> result;
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+        auto& stage = stages[i];
+        std::sort(stage.begin(), stage.end());
+        result.push_back({.name = names[i], .samples = stage.size(),
+            .p50_us = PercentileFromSorted(stage, 50.0), .p99_us = PercentileFromSorted(stage, 99.0)});
+    }
+    return result;
+}
+
+void WriteRequestStages(std::ostream& out, const std::vector<RequestStageResult>& stages) {
+    for (const auto& stage : stages) {
+        out << stage.name << " samples=" << stage.samples;
+        if (stage.samples) out << std::fixed << std::setprecision(3)
+            << " p50_us=" << stage.p50_us << " p99_us=" << stage.p99_us;
+        out << "\n";
+    }
+}
+
 struct ThreadWork {
     std::size_t client_id = 0;
     std::size_t request_count = 0;
@@ -1724,7 +1847,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     const SystemWindow::EngineStats& engine_stats,
     std::vector<OwnedWatchSlot>& slots,
     const detail::WatchClock& watch_now,
-    const detail::WorkerLauncher& worker_launcher) {
+    const detail::WorkerLauncher& worker_launcher,
+    const std::shared_ptr<ServerRequestTiming>& timing) {
     const auto payload = ScenarioPayloadInfo(scenario, geometry);
     const auto work_split = BuildWorkSplit(args.requests, args.clients);
     if (IsGridScenario(scenario)) {
@@ -1746,6 +1870,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
         Hello(*idle.back(), args);
     }
 
+    std::vector<ClientRequestTiming> client_timings(timing ? work_split.size() : 0U);
+    server_detail::ReceiveSpinCounter client_spin(ThreadCpuSeconds);
     std::mutex latencies_mutex;
     std::vector<double> latencies_ms;
     latencies_ms.reserve(args.requests);
@@ -1792,7 +1918,15 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
             const auto cpu_start = args.report_cpu ? ThreadCpuSeconds() : std::nullopt;
             try {
                 Client client(args.host, args.port, args.io_timeout_ms);
-                Hello(client, args);
+                std::uint64_t connection_id = 0U;
+                Hello(client, args, timing ? &connection_id : nullptr);
+                if (timing) {
+                    auto& trace = client_timings[work.client_id];
+                    trace.server = std::make_shared<RequestTimingConnection>(
+                        work.client_id, work.request_count, args.request_timing_every);
+                    trace.samples.reserve(trace.server->count());
+                    timing->Register(connection_id, trace.server);
+                }
                 {
                     std::lock_guard lock(login_mutex);
                     ++logged_in;
@@ -1810,7 +1944,6 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     .player_cy = static_cast<std::int64_t>(work.client_id / static_cast<std::size_t>(region.chunks_x)) %
                                  region.chunks_y,
                 };
-                std::deque<PendingRequest> pending;
                 std::vector<double> local_latencies_ms;
                 local_latencies_ms.reserve(work.request_count);
                 std::size_t local_max_in_flight = 0;
@@ -1822,21 +1955,16 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 std::optional<std::uint64_t> local_write_frontier;
                 std::array<std::size_t, kRequestNames.size()> local_mix{};
 
-                auto consume_one = [&]() {
-                    if (pending.empty()) {
-                        return;
-                    }
-                    const PendingRequest request = pending.front();
-                    pending.pop_front();
+                const auto consume = [&](Clock::time_point sent_at, const ExpectedResponse& expected, RequestKind kind) {
                     const auto before_bytes = client.consumed_bytes();
                     std::uint64_t write_version = 0;
-                    const auto area_chunks = ValidateResponse(client, request.expected, ScenarioName(scenario), &write_version);
-                    if (request.kind == RequestKind::kSetBlock || request.kind == RequestKind::kSetChunk)
+                    const auto area_chunks = ValidateResponse(client, expected, ScenarioName(scenario), &write_version);
+                    if (kind == RequestKind::kSetBlock || kind == RequestKind::kSetChunk)
                         local_write_frontier = std::max(local_write_frontier.value_or(0U), write_version);
                     local_response_bytes += client.consumed_bytes() - before_bytes;
-                    if (request.expected.with_version || request.expected.with_schema) ++local_metadata_envelopes;
-                    ++local_mix[static_cast<std::size_t>(request.kind)];
-                    switch (request.kind) {
+                    if (expected.with_version || expected.with_schema) ++local_metadata_envelopes;
+                    ++local_mix[static_cast<std::size_t>(kind)];
+                    switch (kind) {
                         case RequestKind::kPing: break;
                         case RequestKind::kSetBlock:
                         case RequestKind::kGetBlock: ++local_blocks; break;
@@ -1849,59 +1977,118 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     }
                     const auto now = Clock::now();
                     const auto latency_ms =
-                        std::chrono::duration<double, std::milli>(now - request.sent_at).count();
+                        std::chrono::duration<double, std::milli>(now - sent_at).count();
                     local_latencies_ms.push_back(latency_ms);
+                    return now;
                 };
 
-                // Keep a burst within one server input fill. A larger request
-                // goes alone, so its reply can drain before more input is sent.
-                constexpr std::size_t kBurstBytes = 4096U;
-                std::string burst;
-                const auto send_burst = [&] {
-                    if (burst.empty()) return true;
-                    if (stop.stop_requested()) return false;
-                    client.SendBurst(burst);
-                    ++local_bursts;
-                    const auto sent_at = Clock::now();
-                    burst.clear();
-                    for (auto& request : pending) request.sent_at = sent_at;
+                const auto send_request = [&]<bool Measure>(const RequestPlan& plan,
+                    std::optional<Clock::time_point>* started = nullptr) {
+                    if (plan.payload.empty()) client.SendLine<Measure>(plan.command, started);
+                    else client.SendLineWithPayload<Measure>(plan.command, plan.payload, started);
+                };
+                const auto run_sequential = [&]<bool Measure, bool Spin>() {
+                    [[maybe_unused]] std::size_t quick_replies = 0U;
+                    [[maybe_unused]] const auto read_first = [&]([[maybe_unused]] Clock::time_point sent_at,
+                        std::optional<Clock::time_point>& first_byte) {
+                        if constexpr (Spin) {
+                            const auto deadline = sent_at + std::chrono::microseconds(args.client_recv_spin_us);
+                            if (quick_replies == server_detail::kReceiveSpinWarmReads)
+                                client.SpinForFirstReply(deadline, stop, client_spin);
+                            client.ReadFirstReplyBytes(first_byte);
+                            quick_replies = server_detail::ReceiveSpinStreak(quick_replies, *first_byte <= deadline);
+                        } else client.ReadFirstReplyBytes(first_byte);
+                    };
+                    for (std::size_t i = 0; i < work.request_count; ++i) {
+                        if (stop.stop_requested()) return false;
+                        const auto plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, geometry);
+                        if constexpr (Measure) {
+                            auto& trace = client_timings[work.client_id];
+                            if (trace.server->Samples(i)) {
+                                auto& sample = trace.samples.emplace_back(ClientRequestSample{.request = i});
+                                send_request.template operator()<true>(plan, &sample.sent);
+                                sample.send_return = Clock::now();
+                                read_first(*sample.send_return, sample.first_byte);
+                                sample.validated = consume(*sample.send_return, plan.expected, plan.kind);
+                                continue;
+                            }
+                        }
+                        send_request.template operator()<false>(plan);
+                        const auto sent_at = Clock::now();
+                        if constexpr (Spin) {
+                            std::optional<Clock::time_point> first_byte;
+                            read_first(sent_at, first_byte);
+                        }
+                        consume(sent_at, plan.expected, plan.kind);
+                    }
+                    local_max_in_flight = 1U;
+                    return true;
+                };
+
+                const auto run_pipeline = [&] {
+                    std::deque<PendingRequest> pending;
+                    const auto consume_one = [&] {
+                        const auto request = std::move(pending.front());
+                        pending.pop_front();
+                        consume(request.sent_at, request.expected, request.kind);
+                    };
+                    // Keep a burst within one server input fill. A larger request
+                    // goes alone, so its reply can drain before more input is sent.
+                    constexpr std::size_t kBurstBytes = 4096U;
+                    std::string burst;
+                    const auto send_burst = [&] {
+                        if (burst.empty()) return true;
+                        if (stop.stop_requested()) return false;
+                        client.SendBurst(burst);
+                        ++local_bursts;
+                        const auto sent_at = Clock::now();
+                        burst.clear();
+                        for (auto& request : pending) request.sent_at = sent_at;
+                        while (!pending.empty()) {
+                            if (stop.stop_requested()) return false;
+                            consume_one();
+                        }
+                        return true;
+                    };
+                    for (std::size_t i = 0; i < work.request_count; ++i) {
+                        if (stop.stop_requested()) return false;
+                        const RequestPlan plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, geometry);
+                        if (args.pipeline_burst) {
+                            const auto bytes = plan.command.size() + 2U + (plan.payload.empty() ? 0U : plan.payload.size() + 2U);
+                            if (bytes > kBurstBytes - burst.size() && !send_burst()) return false;
+                            burst.append(plan.command).append("\r\n");
+                            if (!plan.payload.empty()) burst.append(plan.payload).append("\r\n");
+                        } else {
+                            send_request.template operator()<false>(plan);
+                        }
+                        pending.push_back(PendingRequest{
+                            .sent_at = args.pipeline_burst ? Clock::time_point{} : Clock::now(),
+                            .expected = plan.expected,
+                            .kind = plan.kind,
+                        });
+                        local_max_in_flight = std::max(local_max_in_flight, pending.size());
+
+                        if (args.pipeline_burst) {
+                            if ((pending.size() >= args.pipeline || burst.size() >= kBurstBytes) && !send_burst()) return false;
+                        } else if (pending.size() >= args.pipeline) {
+                            consume_one();
+                        }
+                    }
+                    if (!send_burst()) return false;
                     while (!pending.empty()) {
                         if (stop.stop_requested()) return false;
                         consume_one();
                     }
                     return true;
                 };
-                for (std::size_t i = 0; i < work.request_count; ++i) {
-                    if (stop.stop_requested()) return;
-                    const RequestPlan plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, geometry);
-                    if (args.pipeline_burst) {
-                        const auto bytes = plan.command.size() + 2U + (plan.payload.empty() ? 0U : plan.payload.size() + 2U);
-                        if (bytes > kBurstBytes - burst.size() && !send_burst()) return;
-                        burst.append(plan.command).append("\r\n");
-                        if (!plan.payload.empty()) burst.append(plan.payload).append("\r\n");
-                    } else if (plan.payload.empty()) {
-                        client.SendLine(plan.command);
-                    } else {
-                        client.SendLineWithPayload(plan.command, plan.payload);
-                    }
-                    pending.push_back(PendingRequest{
-                        .sent_at = args.pipeline_burst ? Clock::time_point{} : Clock::now(),
-                        .expected = plan.expected,
-                        .kind = plan.kind,
-                    });
-                    local_max_in_flight = std::max(local_max_in_flight, pending.size());
-
-                    if (args.pipeline_burst) {
-                        if ((pending.size() >= args.pipeline || burst.size() >= kBurstBytes) && !send_burst()) return;
-                    } else if (pending.size() >= args.pipeline) {
-                        consume_one();
-                    }
-                }
-                if (!send_burst()) return;
-                while (!pending.empty()) {
-                    if (stop.stop_requested()) return;
-                    consume_one();
-                }
+                if (args.pipeline == 1U && !args.pipeline_burst) {
+                    const bool complete = args.client_recv_spin_us
+                        ? (timing ? run_sequential.template operator()<true, true>()
+                                  : run_sequential.template operator()<false, true>())
+                        : (timing ? run_sequential.template operator()<true, false>()
+                                  : run_sequential.template operator()<false, false>());
+                    if (!complete) return;
+                } else if (!run_pipeline()) return;
                 const double cpu_s = args.report_cpu ? detail::CpuCounterDelta(cpu_start, ThreadCpuSeconds()) : 0.0;
 
                 {
@@ -1978,13 +2165,19 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     if (failed.load(std::memory_order_acquire)) {
         auto message = "scenario=" + std::string(ScenarioName(scenario)) +
             " failed: " + (first_error.empty() ? std::string("unknown error") : first_error);
+        std::ostringstream details;
         if (!system_stats.empty()) {
-            std::ostringstream details;
             details << '\n';
             WriteSystemStats(details, system_stats);
-            message += details.str();
         }
-        throw std::runtime_error(message);
+        if (timing) {
+            std::ostringstream incomplete;
+            const auto stages = SummarizeRequestTiming(client_timings, std::chrono::milliseconds(0), &incomplete);
+            details << "\nRequest timing before failure:\n";
+            WriteRequestStages(details, stages);
+            details << incomplete.str();
+        }
+        throw std::runtime_error(message + details.str());
     }
     if (latencies_ms.size() != args.requests) {
         throw std::runtime_error(
@@ -2042,6 +2235,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.payload_label = payload.label;
     result.max_in_flight = max_in_flight.load(std::memory_order_relaxed);
     result.request_bursts = request_bursts;
+    if (args.client_recv_spin_us) result.client_recv_spin = SpinReport(client_spin);
+    if (timing) result.request_stages = SummarizeRequestTiming(client_timings, std::chrono::milliseconds(args.io_timeout_ms));
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     for (const auto& watch : watches) watch->Unwatch();
@@ -2053,7 +2248,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
 [[nodiscard]] ScenarioResult RunScenario(
     Scenario scenario, const Args& args, const GeometryInfo& geometry,
     const SystemWindow::EngineStats& engine_stats, const detail::WatchClock& watch_now,
-    const detail::WorkerLauncher& worker_launcher) {
+    const detail::WorkerLauncher& worker_launcher,
+    const std::shared_ptr<ServerRequestTiming>& timing) {
     std::vector<OwnedWatchSlot> slots;
     if (args.watch_slots && !args.watch_table.empty()) {
         Client metadata(args.host, args.port, args.io_timeout_ms);
@@ -2065,7 +2261,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     }
     ScenarioResult result;
     try {
-        result = RunScenarioWithWatches(scenario, args, geometry, engine_stats, slots, watch_now, worker_launcher);
+        result = RunScenarioWithWatches(scenario, args, geometry, engine_stats, slots, watch_now, worker_launcher, timing);
     } catch (const std::exception& error) {
         // The scenario has already closed its watch sockets and joined the
         // readers. Use a fresh session even when WATCH or UNWATCH failed.
@@ -2224,6 +2420,22 @@ bool TakeoverTerminal(std::string_view line) {
 void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false) {
     if (args.port == 0 && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--port 0 requires --server-mode spawn");
+    if (args.request_timing_every != 0U &&
+        (args.server_mode != ServerMode::kSpawn || args.pipeline != 1U || args.pipeline_burst ||
+         std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end()))
+        throw std::invalid_argument("--request-timing requires spawn, pipeline depth 1, no --pipeline-burst and no takeover");
+    if (args.server_recv_spin_us > kMaxReceiveSpinUs || args.client_recv_spin_us > kMaxReceiveSpinUs)
+        throw std::invalid_argument("receive spin bounds must be between 0 and 200 microseconds");
+#ifdef _WIN32
+    if (args.server_recv_spin_us != 0U)
+        throw std::invalid_argument("--server-recv-spin-us requires a POSIX server");
+#endif
+    if (args.server_recv_spin_us && args.server_mode != ServerMode::kSpawn)
+        throw std::invalid_argument("--server-recv-spin-us requires --server-mode spawn");
+    if (args.client_recv_spin_us &&
+        (args.pipeline != 1U || args.pipeline_burst ||
+         std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end()))
+        throw std::invalid_argument("--client-recv-spin-us requires pipeline depth 1, no --pipeline-burst and no takeover");
     if (args.keyspace == 0 || args.keyspace > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::invalid_argument("--keyspace must be between 1 and " + std::to_string(std::numeric_limits<int>::max()));
     if (args.server_mode != ServerMode::kSpawn && (geometry_flags_supplied || args.chunk_blocks != 16U || args.block_bits != 16U))
@@ -2354,6 +2566,7 @@ std::string UsageText() {
         << "                                   listens on a free port\n"
         << "  --clients <N>                    default: 50\n"
         << "  --pipeline <N>                   default: 1\n"
+        << "  --request-timing <N>             sample one in N requests (spawn, depth 1)\n"
         << "  --pipeline-burst                 send up to N requests in one batch, then read replies\n"
         << "                                   batches up to 4096 bytes; larger requests are sent alone\n"
         << "  --io-timeout-ms <N>              send/receive wait: 1..86400000 ms (default: 5000);\n"
@@ -2377,6 +2590,8 @@ std::string UsageText() {
         << "  --slot-create-timeout-ms <N>     measure: CREATE SLOT reply wait (default: 600000)\n"
         << "  --with <none|version|schema|both> report-only metadata on applicable block/area reads\n"
         << "  --tests takeover                report-only idle ownership cycles; clients/pipeline must be 1\n"
+        << "  --server-recv-spin-us <us>        spawn: POSIX worker receive spin (0-200, default: 0)\n"
+        << "  --client-recv-spin-us <us>        client first-reply receive spin (0-200, default: 0)\n"
         << "  --server-workers <N>             spawn mode: statement worker threads (default: 4)\n"
         << "  --chunk-blocks <N>               spawn mode: N x N blocks (1..1024, default: 16)\n"
         << "  --block-bits <N>                 spawn mode: bits(N) blocks (1..65535, default: 16)\n"
@@ -2460,6 +2675,11 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.pipeline = ParseSize(require_value("--pipeline"), "--pipeline");
             continue;
         }
+        if (arg == "--request-timing") {
+            args.request_timing_every = ParseSize(require_value("--request-timing"), "--request-timing");
+            if (args.request_timing_every == 0U) throw std::invalid_argument("--request-timing must be > 0");
+            continue;
+        }
         if (arg == "--pipeline-burst") {
             args.pipeline_burst = true;
             continue;
@@ -2532,6 +2752,16 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--io-timeout-ms") {
             args.io_timeout_ms = ParseSize<std::size_t>(require_value("--io-timeout-ms"), "--io-timeout-ms", 1, 86400000);
+            continue;
+        }
+        if (arg == "--server-recv-spin-us") {
+            args.server_recv_spin_us = ParseSize<std::size_t>(
+                require_value("--server-recv-spin-us"), arg.c_str(), 0U, kMaxReceiveSpinUs);
+            continue;
+        }
+        if (arg == "--client-recv-spin-us") {
+            args.client_recv_spin_us = ParseSize<std::size_t>(
+                require_value("--client-recv-spin-us"), arg.c_str(), 0U, kMaxReceiveSpinUs);
             continue;
         }
         if (arg == "--server-workers") {
@@ -2640,11 +2870,12 @@ BenchmarkReport Run(const Args& requested) {
 }
 
 BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchClock& watch_now,
-    const WorkerLauncher& worker_launcher) {
+    const WorkerLauncher& worker_launcher, FeedDeliveryTestHook* spawn_hook) {
     ValidateEnabledArgs(requested);
     const auto spawn_geometry = requested.server_mode == ServerMode::kSpawn ? SpawnGeometry(requested) : GeometryConfig{};
     // A spawned server on port 0 sets the port the clients use.
     Args args = requested;
+    if (args.server_recv_spin_us || args.client_recv_spin_us) args.report_cpu = true;
     if (args.io_timeout_ms == 0 || args.io_timeout_ms > 86400000) {
         throw std::invalid_argument("--io-timeout-ms must be between 1 and 86400000");
     }
@@ -2665,6 +2896,9 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.active_clients = 0;
     report.pipeline = args.pipeline;
     report.pipeline_burst = args.pipeline_burst;
+    report.request_timing_every = args.request_timing_every;
+    report.server_recv_spin_us = args.server_recv_spin_us;
+    report.client_recv_spin_us = args.client_recv_spin_us;
     report.io_timeout_ms = args.io_timeout_ms;
     report.requests = args.requests;
     report.keyspace = args.keyspace;
@@ -2692,6 +2926,9 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         if (!lease) return std::nullopt;
         return lease->store().RuntimeStats();
     };
+    const auto timing = args.request_timing_every ? std::make_shared<ServerRequestTiming>() : nullptr;
+    const auto server_spin = args.server_recv_spin_us
+        ? std::make_shared<server_detail::ReceiveSpinCounter>(ThreadCpuSeconds) : nullptr;
     auto run_against_endpoint = [&]() {
         const GeometryInfo geometry = LoadGeometryInfo(args);
         report.chunk_width_blocks = geometry.chunk_width_blocks;
@@ -2701,7 +2938,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         report.results.reserve(args.tests.size());
         for (const Scenario scenario : args.tests) {
             report.results.push_back(scenario == Scenario::kTakeover
-                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher));
+                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher, timing));
         }
     };
 
@@ -2775,6 +3012,9 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
                 .tls_enabled = false,
                 .tls_cert_path = "",
                 .tls_key_path = "",
+                .request_timing = timing,
+                .worker_recv_spin_us = args.server_recv_spin_us,
+                .worker_recv_spin_counter = server_spin,
             },
             engine);
 
@@ -2784,6 +3024,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         args.port = server->port();
         report.port = args.port;
         WaitForServerReady(args);
+        if (spawn_hook) FeedDeliveryTestAccess::SetObserverHook(*server, spawn_hook);
 
         report.spawned_server = true;
         report.chunk_lock_mode = chunkdb::ChunkLockModeName();
@@ -2810,6 +3051,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             server_thread.join();
         }
         server.reset();
+        if (server_spin) report.server_recv_spin = SpinReport(*server_spin);
         engine.reset();
         catalog.reset();
         if (args.system_stats) report.server_close_s = std::chrono::duration<double>(Clock::now() - close_started).count();
@@ -2835,6 +3077,24 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             throw std::runtime_error("benchmark failed and cleanup failed");
         }
         throw;
+    }
+}
+
+void WriteSpinReport(std::ostream& out, const char* name, const ReceiveSpinReport& spin, bool json) {
+    const auto fallback = spin.attempts - spin.ready - spin.yielded;
+    if (json) {
+        out << '"' << name << "\":{\"attempts\":" << spin.attempts << ",\"probes\":" << spin.probes
+            << ",\"ready\":" << spin.ready << ",\"yielded\":" << spin.yielded << ",\"fallback\":" << fallback
+            << ",\"cpu_s\":";
+        if (spin.cpu_s) out << std::fixed << std::setprecision(9) << *spin.cpu_s;
+        else out << "null";
+        out << "},";
+    } else {
+        out << name << " attempts=" << spin.attempts << " probes=" << spin.probes
+            << " ready=" << spin.ready << " yielded=" << spin.yielded << " fallback=" << fallback << " cpu_s=";
+        if (spin.cpu_s) out << std::fixed << std::setprecision(9) << *spin.cpu_s;
+        else out << "unavailable";
+        out << '\n';
     }
 }
 
@@ -2880,6 +3140,10 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (report.failed_login_clients != 0U) out << "report_only failed_login_clients=" << report.failed_login_clients << "\n";
     if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
+    if (report.request_timing_every) out << "request_timing_every=" << report.request_timing_every << "\n";
+    if (report.server_recv_spin_us || report.client_recv_spin_us)
+        out << "server_recv_spin_us=" << report.server_recv_spin_us << " client_recv_spin_us=" << report.client_recv_spin_us << "\n";
+    if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, false);
 
     for (const auto& result : report.results) {
         out << "\n[" << result.name << "]\n";
@@ -2930,6 +3194,8 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
             << " p99=" << result.latency_p99_ms
             << " max=" << result.latency_max_ms
             << "\n";
+        if (result.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *result.client_recv_spin, false);
+        WriteRequestStages(out, result.request_stages);
         out << "Percentile Distribution (ms):\n";
         for (const auto& [p, value] : result.percentiles_ms) {
             out << "  p" << std::fixed << std::setprecision((p < 100.0 && std::fmod(p, 1.0) != 0.0) ? 1 : 0)
@@ -2954,6 +3220,11 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"active_clients\":" << report.active_clients << ",";
     out << "\"pipeline\":" << report.pipeline << ",";
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
+    if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
+    if (report.server_recv_spin_us || report.client_recv_spin_us)
+        out << "\"server_recv_spin_us\":" << report.server_recv_spin_us
+            << ",\"client_recv_spin_us\":" << report.client_recv_spin_us << ",";
+    if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, true);
     out << "\"io_timeout_ms\":" << report.io_timeout_ms << ",";
     out << "\"keyspace\":" << report.keyspace << ",";
     out << "\"seed\":" << report.seed << ",";
@@ -3037,6 +3308,18 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         out << "\"payload_bytes\":" << r.payload_bytes << ",";
         out << "\"max_in_flight\":" << r.max_in_flight << ",";
         out << "\"keepalive\":\"" << (r.keepalive ? "on" : "off") << "\",";
+        if (r.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *r.client_recv_spin, true);
+        if (!r.request_stages.empty()) {
+            out << "\"request_stages\":{";
+            for (std::size_t j = 0; j < r.request_stages.size(); ++j) {
+                const auto& stage = r.request_stages[j];
+                out << (j ? "," : "") << "\"" << stage.name << "\":{\"samples\":" << stage.samples;
+                if (stage.samples) out << std::fixed << std::setprecision(3)
+                    << ",\"p50_us\":" << stage.p50_us << ",\"p99_us\":" << stage.p99_us;
+                out << "}";
+            }
+            out << "},";
+        }
         out << "\"latency_ms\":{";
         out << "\"avg\":" << std::fixed << std::setprecision(6) << r.latency_avg_ms << ",";
         out << "\"min\":" << r.latency_min_ms << ",";

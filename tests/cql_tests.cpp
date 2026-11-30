@@ -959,6 +959,11 @@ void TestBlockExpressions() {
     const auto computed = Get<cql::SetBlock>("SET BLOCK 1 2 IN t coins = coins + $1", 1);
     assert(computed.values.empty() && computed.expressions && !computed.expressions->condition);
     assert(computed.expressions->assignments.size() == 1U && computed.expressions->assignments[0].column == "coins");
+    // The literal attempt lexes into the overflow tokens before rewinding.
+    const auto rewound = Get<cql::SetBlock>("SET BLOCK 1 2 IN t a = $1, b = $2, c = 3 + $3", 3);
+    assert(rewound.values.empty() && rewound.expressions && rewound.expressions->assignments.size() == 3U);
+    const auto wide = Get<cql::SetBlock>("SET BLOCK 1 2 IN t a = $1, b = $2, c = 3, d = 4", 2);
+    assert(wide.values.size() == 4U && wide.values.back().column == "d" && !wide.expressions);
     // One computed value makes every value an expression.
     const auto mixed = Get<cql::SetBlock>("SET BLOCK 1 2 IN t a = $1, b = a * 2, c = (3)", 1);
     assert(mixed.values.empty() && mixed.expressions->assignments.size() == 3U);

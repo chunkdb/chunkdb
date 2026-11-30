@@ -86,9 +86,9 @@ Progress advances through filtered-out revisions. Acknowledge it once up to date
 
 ## Watch the catalog
 
-Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push waits for a complete snapshot of the visible catalog. A busy or fenced table can delay that snapshot until recovery or a later refresh can read its records. Existing watches retain previously published records and receive later changes as `delta` pushes. Slot ACKs and lag stay out of this feed.
+Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push describes the available records. The `snapshot` marker certifies table names and epochs. A push marked `incomplete` can be missing tables. Temporarily unreadable slots can be absent even from a table snapshot and follow in a later `delta`. Slot ACKs and lag stay out of this feed.
 
-Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, replace your catalog with the snapshot that follows and apply later deltas. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy. Positions saved before catalog slot records reported `channels` or before the `snapshot` marker was introduced resync.
+Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, rebuild from the next `snapshot` and apply later deltas. If the frame after resync is marked `incomplete`, watch again after the catalog settles. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy. Positions saved before catalog slot records reported `channels` or before the explicit snapshot marker resync.
 
 ## Publish a message with a write
 
