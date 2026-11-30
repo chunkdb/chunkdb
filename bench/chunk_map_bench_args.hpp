@@ -35,7 +35,7 @@ inline constexpr char kUsage[] =
     "  --data-dir PATH  parent of a new benchmark workspace (default: temp dir)\n"
     "  --keep-data      keep the benchmark workspace\n"
     "  --lookup-breakdown     time the one-chunk map hits and coordinate hashers\n"
-    "  --lookup-query-hash    compare live and precomputed query hashes with --lookup-breakdown\n"
+    "  --lookup-query-hash    time query hashes and bucket probes with --lookup-breakdown\n"
     "  --replica-hash-seed N  replay a replica map seed with --lookup-breakdown\n";
 
 inline Args ParseArgs(int argc, const char* const* argv) {

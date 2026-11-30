@@ -290,6 +290,29 @@ BucketPosition InspectBucket(const Map& map, const typename Map::key_type& key) 
     return result;
 }
 
+template <typename Coord, bool Reduce>
+struct BucketHeadQuery {
+    const Coord& coord;
+    const volatile std::size_t& value;
+};
+
+template <typename Map>
+typename Map::mapped_type FindReplicaOwner(Map& map, const auto& query, const char* missing) {
+    const auto it = map.find(query);
+    if (it == map.end()) throw std::logic_error(missing);
+    return it->second;
+}
+
+template <typename Map, typename Coord, bool Reduce>
+typename Map::mapped_type FindReplicaOwner(Map& map, const BucketHeadQuery<Coord, Reduce>& query, const char* missing) {
+    const auto value = query.value;
+    const auto bucket = Reduce ? value % map.bucket_count() : value;
+    const auto it = map.begin(bucket);
+    // The diagnostic uses target-only maps. It reads the bucket head and never advances a local iterator.
+    if (it == map.end(bucket) || !(it->first == query.coord)) throw std::logic_error(missing);
+    return it->second;
+}
+
 template <typename RegularHash, typename LargeHash, template <typename> class KeyEqual = std::equal_to>
 class ReplicaMaps {
     using LargeChunk = ReplicaLargeChunk<RegularHash, KeyEqual>;
@@ -315,20 +338,12 @@ class ReplicaMaps {
 
     [[nodiscard]] std::shared_ptr<LargeChunk> FindLarge(const auto& coord) {
         std::lock_guard lock(mutex_);
-        const auto it = large_chunks_.find(coord);
-        if (it == large_chunks_.end()) {
-            throw std::logic_error("replica has no large chunk for a loaded chunk");
-        }
-        return it->second;
+        return FindReplicaOwner(large_chunks_, coord, "replica has no large chunk for a loaded chunk");
     }
 
     [[nodiscard]] static std::shared_ptr<ReplicaChunk> FindRegular(LargeChunk& large, const auto& coord) {
         std::lock_guard lock(large.mutex);
-        const auto it = large.chunks.find(coord);
-        if (it == large.chunks.end()) {
-            throw std::logic_error("replica has no entry for a loaded chunk");
-        }
-        return it->second;
+        return FindReplicaOwner(large.chunks, coord, "replica has no entry for a loaded chunk");
     }
 
     [[nodiscard]] BucketPosition LargeBucket(const chunkdb::LargeChunkCoord& coord) const {
@@ -435,6 +450,10 @@ constexpr int kQueryHashCount = 3;
 enum QuerySeries { kSeededQueryGap = kQueryHashCount, kPreviousQueryGap, kQuerySeriesCount };
 enum QueryMode { kLiveQuery, kPrecomputedQuery, kQueryModeCount };
 enum QueryLayout { kQueryFull, kQueryHead, kQueryLayoutCount };
+enum BucketProbeMode { kModuloFull, kModuloSmall, kBucketIndex, kBucketProbeModeCount };
+enum BucketProbeSeries { kFullMinusSmall = kBucketProbeModeCount, kSmallMinusIndex, kBucketProbeSeriesCount };
+constexpr const char* kBucketProbeNames[] = {
+    "modulo-full", "modulo-small", "bucket-index", "full-minus-small", "small-minus-index"};
 constexpr const char* kQueryHashNames[] = {
     "seeded", "legacy", "previous", "seeded-minus-legacy", "previous-minus-legacy"};
 constexpr const char* kQueryLayoutNames[] = {"full", "head"};
@@ -459,10 +478,15 @@ struct QueryHashBreakdown {
     BucketPosition regular_bucket{};
 };
 
+struct QueryHashMeasurement {
+    std::array<QueryHashBreakdown, kQueryLayoutCount> layouts{};
+    std::array<LookupStageTimes, kBucketProbeModeCount> bucket_probes{};
+};
+
 struct LookupBreakdown {
     std::array<MapBreakdown, kMapVariantCount> maps{};
     std::array<double, kHashWindowCount> hashes{};
-    std::array<std::array<QueryHashBreakdown, kQueryLayoutCount>, kQueryHashCount> query_hashes{};
+    std::array<QueryHashMeasurement, kQueryHashCount> query_hashes{};
     QueryHashOrder query_hash_order{};
 };
 
@@ -574,10 +598,19 @@ MapBreakdown MeasureMaps(Maps& maps, const chunkdb::Geometry& geometry, const Se
     };
 }
 
+template <bool Reduce, typename Maps>
+LookupStageTimes MeasureBucketProbe(Maps& maps, const chunkdb::Geometry& geometry, const Sequence& one,
+    const std::vector<chunkdb::LargeChunkCoord>& large_coords,
+    const volatile std::size_t& large_value, const volatile std::size_t& regular_value) {
+    return MeasureMapHits(maps, geometry, one, large_coords,
+        [&](const chunkdb::LargeChunkCoord& key) { return BucketHeadQuery<chunkdb::LargeChunkCoord, Reduce>{key, large_value}; },
+        [&](const chunkdb::ChunkCoord& key) { return BucketHeadQuery<chunkdb::ChunkCoord, Reduce>{key, regular_value}; });
+}
+
 template <typename RegularHash, typename LargeHash>
-auto MeasureQueryHashes(const chunkdb::Geometry& geometry, const Sequence& one, std::size_t chunks,
+QueryHashMeasurement MeasureQueryHashes(const chunkdb::Geometry& geometry, const Sequence& one, std::size_t chunks,
     const std::vector<chunkdb::LargeChunkCoord>& large_coords, const RegularHash& regular_hash,
-    const LargeHash& large_hash, bool precomputed_first) {
+    const LargeHash& large_hash, std::size_t run) {
     using LargeKey = chunkdb::LargeChunkCoord;
     using RegularKey = chunkdb::ChunkCoord;
     using Maps = ReplicaMaps<QueryHasher<RegularHash>, QueryHasher<LargeHash>, QueryEqual>;
@@ -593,7 +626,7 @@ auto MeasureQueryHashes(const chunkdb::Geometry& geometry, const Sequence& one, 
     Maps head(query_regular_hash, query_large_hash);
     for (std::uint32_t index = 0; index < chunks; ++index) full.Insert(geometry, ChunkOf(index), index);
 
-    std::array<QueryHashBreakdown, kQueryLayoutCount> result{};
+    QueryHashMeasurement result;
     const auto measure = [&](Maps& maps, QueryHashBreakdown& layout) {
         layout.large_bucket = maps.LargeBucket(large_key);
         layout.regular_bucket = InspectBucket(maps.FindLarge(large_key)->chunks, regular_key);
@@ -607,7 +640,7 @@ auto MeasureQueryHashes(const chunkdb::Geometry& geometry, const Sequence& one, 
                 [&](const LargeKey& key) { return HashQuery<LargeKey, true>{key, &large_code}; },
                 [&](const RegularKey& key) { return HashQuery<RegularKey, true>{key, &regular_code}; });
         };
-        if (precomputed_first) {
+        if (run % 2 != 0) {
             precomputed();
             live();
         } else {
@@ -615,10 +648,40 @@ auto MeasureQueryHashes(const chunkdb::Geometry& geometry, const Sequence& one, 
             precomputed();
         }
     };
-    measure(full, result[kQueryFull]);
+    const auto& full_layout = result.layouts[kQueryFull];
+    measure(full, result.layouts[kQueryFull]);
     head.Insert(geometry, regular_key, one.chunk.front());
-    head.SetBucketCounts(large_key, result[kQueryFull].large_bucket.count, result[kQueryFull].regular_bucket.count);
-    measure(head, result[kQueryHead]);
+    head.SetBucketCounts(large_key, full_layout.large_bucket.count, full_layout.regular_bucket.count);
+    measure(head, result.layouts[kQueryHead]);
+
+    const auto& head_layout = result.layouts[kQueryHead];
+    const auto& large = head_layout.large_bucket;
+    const auto& regular = head_layout.regular_bucket;
+    if (large_code % large.count != large.index || regular_code % regular.count != regular.index) {
+        throw std::logic_error("query-hash bucket probe requires modulo bucket indexing");
+    }
+    const volatile std::size_t large_index = large.index;
+    const volatile std::size_t regular_index = regular.index;
+    const auto modes = result.bucket_probes.size();
+    // Shift the starting probe after each cycle so its order varies independently of the hasher's slot.
+    const auto first_probe = (run + run / modes) % modes;
+    for (std::size_t offset = 0; offset < modes; ++offset) {
+        const auto mode = (first_probe + offset) % modes;
+        switch (mode) {
+            case kModuloFull:
+                result.bucket_probes[mode] = MeasureBucketProbe<true>(head, geometry, one, large_coords,
+                    large_code, regular_code);
+                break;
+            case kModuloSmall:
+                result.bucket_probes[mode] = MeasureBucketProbe<true>(head, geometry, one, large_coords,
+                    large_index, regular_index);
+                break;
+            case kBucketIndex:
+                result.bucket_probes[mode] = MeasureBucketProbe<false>(head, geometry, one, large_coords,
+                    large_index, regular_index);
+                break;
+        }
+    }
     return result;
 }
 
@@ -675,11 +738,10 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const 
     });
     if (args.lookup_query_hash) {
         const PreviousCoordHash previous_hash{replica_hash_seed};
-        const bool precomputed_first = run % 2 != 0;
         result.query_hash_order = kQueryHashOrders[run % kQueryHashOrders.size()];
         const auto measure = [&](QueryHash hash, const auto& regular_hash, const auto& large_hash) {
             result.query_hashes[hash] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
-                regular_hash, large_hash, precomputed_first);
+                regular_hash, large_hash, run);
         };
         for (const auto hash : result.query_hash_order) {
             switch (hash) {
@@ -785,7 +847,7 @@ void PrintSpread(const char* metric, const char* side, std::size_t runs, const S
 }
 
 void PrintBucket(const char* map, const BucketPosition& bucket, const char* hash, const char* layout,
-    const char* prefix = "bucket") {
+    const char* prefix = "bucket", std::size_t run = 0) {
     std::cout << prefix << " map=" << map << " side=one index=" << bucket.index << " count=" << bucket.count
               << " occupants=" << bucket.occupants << " predecessors=" << bucket.predecessors.size()
               << " hash=" << hash << " layout=" << layout << " keys=";
@@ -793,47 +855,77 @@ void PrintBucket(const char* map, const BucketPosition& bucket, const char* hash
     for (const auto& coord : bucket.predecessors) {
         std::cout << '(' << coord.x << ',' << coord.y << ',' << coord.z << ')';
     }
+    if (run != 0) std::cout << " run=" << run;
     std::cout << '\n';
 }
 
-using QuerySamples = std::array<std::array<std::array<QueryTimingSamples, kLookupStageCount>,
-    kQueryLayoutCount>, kQuerySeriesCount>;
+struct QuerySamples {
+    std::array<std::array<std::array<QueryTimingSamples, kLookupStageCount>,
+        kQueryLayoutCount>, kQuerySeriesCount> hashes{};
+    std::array<std::array<std::array<std::vector<double>, kLookupStageCount>,
+        kBucketProbeSeriesCount>, kQuerySeriesCount> bucket_probes{};
+};
+
+void RecordBucketProbes(QuerySamples& samples, const LookupBreakdown& lookup) {
+    for (int hash = 0; hash < kQueryHashCount; ++hash) {
+        const auto& probes = lookup.query_hashes[hash].bucket_probes;
+        auto& series = samples.bucket_probes[hash];
+        for (int stage = 0; stage < kLookupStageCount; ++stage) {
+            for (int mode = 0; mode < kBucketProbeModeCount; ++mode) {
+                series[mode][stage].push_back(probes[mode][stage]);
+            }
+            series[kFullMinusSmall][stage].push_back(probes[kModuloFull][stage] - probes[kModuloSmall][stage]);
+            series[kSmallMinusIndex][stage].push_back(probes[kModuloSmall][stage] - probes[kBucketIndex][stage]);
+        }
+    }
+    const auto& legacy = lookup.query_hashes[kQueryLegacy].bucket_probes[kBucketIndex];
+    for (int stage = 0; stage < kLookupStageCount; ++stage) {
+        samples.bucket_probes[kSeededQueryGap][kBucketIndex][stage].push_back(
+            lookup.query_hashes[kQuerySeeded].bucket_probes[kBucketIndex][stage] - legacy[stage]);
+        samples.bucket_probes[kPreviousQueryGap][kBucketIndex][stage].push_back(
+            lookup.query_hashes[kQueryPrevious].bucket_probes[kBucketIndex][stage] - legacy[stage]);
+    }
+}
 
 void RecordQueryHashes(QuerySamples& samples, const LookupBreakdown& lookup, std::size_t run) {
     const auto& order = lookup.query_hash_order;
     std::cout << "query_hash_order run=" << run + 1 << " hashers=" << kQueryHashNames[order[0]] << ','
               << kQueryHashNames[order[1]] << ',' << kQueryHashNames[order[2]] << '\n';
+    const auto& native = lookup.maps[kSeededFull];
+    PrintBucket("large", native.large_bucket, "seeded", "full", "lookup_bucket", run + 1);
+    PrintBucket("regular", native.regular_bucket, "seeded", "full", "lookup_bucket", run + 1);
     for (int layout = 0; layout < kQueryLayoutCount; ++layout) {
         for (int hash = 0; hash < kQueryHashCount; ++hash) {
-            const auto& map = lookup.query_hashes[hash][layout];
+            const auto& map = lookup.query_hashes[hash].layouts[layout];
             if (run == 0) {
                 PrintBucket("large", map.large_bucket, kQueryHashNames[hash], kQueryLayoutNames[layout], "query_bucket");
                 PrintBucket("regular", map.regular_bucket, kQueryHashNames[hash], kQueryLayoutNames[layout], "query_bucket");
             }
             for (int stage = 0; stage < kLookupStageCount; ++stage) {
-                auto& stage_samples = samples[hash][layout][stage];
+                auto& stage_samples = samples.hashes[hash][layout][stage];
                 stage_samples.live.push_back(map.times[kLiveQuery][stage]);
                 stage_samples.precomputed.push_back(map.times[kPrecomputedQuery][stage]);
             }
         }
-        const auto& legacy = lookup.query_hashes[kQueryLegacy][layout].times;
+        const auto& legacy = lookup.query_hashes[kQueryLegacy].layouts[layout].times;
         const auto record_gap = [&](QueryHash hash, QuerySeries gap) {
-            const auto& times = lookup.query_hashes[hash][layout].times;
+            const auto& times = lookup.query_hashes[hash].layouts[layout].times;
             for (int stage = 0; stage < kLookupStageCount; ++stage) {
-                samples[gap][layout][stage].RecordGap(times[kLiveQuery][stage] - legacy[kLiveQuery][stage],
+                samples.hashes[gap][layout][stage].RecordGap(times[kLiveQuery][stage] - legacy[kLiveQuery][stage],
                     times[kPrecomputedQuery][stage] - legacy[kPrecomputedQuery][stage]);
             }
         };
         record_gap(kQuerySeeded, kSeededQueryGap);
         record_gap(kQueryPrevious, kPreviousQueryGap);
     }
+    RecordBucketProbes(samples, lookup);
 }
 
 void PrintQueryHashes(const QuerySamples& samples, std::size_t runs) {
     for (int hash = 0; hash < kQuerySeriesCount; ++hash) {
         for (int layout = 0; layout < kQueryLayoutCount; ++layout) {
             for (int stage = 0; stage < kLookupStageCount; ++stage) {
-                const auto& stage_samples = samples[hash][layout][stage];
+                const auto& stage_samples = samples.hashes[hash][layout][stage];
                 const auto print = [&](const char* mode, const std::vector<double>& values) {
                     PrintSpread(kLookupStageNames[stage], "one", runs, SpreadOf(values),
                         kQueryHashNames[hash], kQueryLayoutNames[layout], mode);
@@ -843,6 +935,13 @@ void PrintQueryHashes(const QuerySamples& samples, std::size_t runs) {
                 if (hash >= kQueryHashCount) {
                     print("paired-saving", stage_samples.paired_savings);
                 }
+            }
+        }
+        for (int mode = 0; mode < kBucketProbeSeriesCount; ++mode) {
+            if (hash >= kQueryHashCount && mode != kBucketIndex) continue;
+            for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                PrintSpread(kLookupStageNames[stage], "one", runs, SpreadOf(samples.bucket_probes[hash][mode][stage]),
+                    kQueryHashNames[hash], "head", kBucketProbeNames[mode]);
             }
         }
     }
