@@ -1,0 +1,15 @@
+# WATCH REPLICATION and APPLY protocol
+
+The `replication_apply` feature permits follower tables and [APPLY](../reference/feed/apply.md#apply).
+A chunk too large for an empty page ends the page before it and is then refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=... required=... limit=...`; see [chunks](reference/CHUNKS.md#limits).
+The configured positive area bounds appear as both `max_area_chunks`/`max_response_bytes` and `limits.max_area_chunks`/`limits.max_area_response_bytes`.
+`limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.
+
+The `replication_watch` feature permits WATCH table REPLICATION and its single-table replication stream.
+
+- `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`, from WATCH table REPLICATION, with null `tag`, `txn` and `txn_tables`. Each chunk is `[cx, cy(, cz), version, kind, data]`. `kind` is `form` for a complete chunk form or null, or `rows` for `[blocks, chunk_row]`. Row values are bulk strings in parameter encoding or null.
+- Replication watches extend `schema` with `checks` and `step` and receive `[collect, epoch, revision, chunks]` and `[compact, epoch, revision, before]`. See [WATCH REPLICATION](../reference/feed/watch-replication.md#watch-replication) for their fields and resume rules.
+
+[APPLY CATALOG](../reference/feed/apply.md#apply-catalog) takes one WATCH CATALOG push as a bulk parameter frame and returns `{epoch, revision}`. SHOW APPLIED CATALOG returns the same position under REPLICATION. Its reply is null before the first successful apply and on read-only and shared servers. SHOW STATUS includes the position as `applied_catalog`.
+
+`APPLY GROUP` is refused with INVALID_ARGUMENT after the server discards its frames. When the discarded lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), the server sends PROTOCOL and closes the connection.

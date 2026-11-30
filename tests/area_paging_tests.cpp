@@ -93,6 +93,41 @@ void EmptyProgressAndCompatibility() {
     assert(f.Run("GET AREA 0 0 TO 4096 0 FROM t LIMIT 2") == Expected({}, ChunkCoord{1, 0}));
 }
 
+void SelectorRefusalsReportConfiguredChunkLimit(bool three) {
+    // Radius 1 includes the origin and two points on each active axis.
+    const std::uint8_t dims = three ? 3U : 2U;
+    const std::size_t limit = three ? 7U : 5U;
+    Fixture f(QueryLimits{.max_area_chunks = limit});
+    assert(f.Run(std::string("CREATE TABLE t (v u8) CHUNK 2 x 2") + (three ? " x 2" : "")) == "+OK\r\n");
+    const std::string origin = three ? "0 0 0" : "0 0";
+    const std::string tail = " FROM t WHERE v > 9";
+    f.Write(origin);
+    const auto along_x = [three](std::size_t x) { return std::to_string(x) + (three ? " 0 0" : " 0"); };
+    const auto range = "GET AREA " + origin + " TO ";
+    const auto around = "GET AREA AROUND " + origin + " RADIUS ";
+    const auto blocks = "GET BLOCKS " + origin + " TO ";
+    const auto chunks = std::to_string(limit) + " requested chunks";
+    const auto check = [&](const std::string& at_limit, const std::string& over_limit, ChunkCoord page_after) {
+        assert(f.Run(at_limit + tail) == "*0\r\n");
+        const auto refused = f.Run(over_limit + tail);
+        Error(refused, "INVALID_ARGUMENT");
+        assert(refused.find("limit of " + chunks) != std::string::npos);
+
+        const auto page = f.Run(over_limit + tail + " LIMIT " + std::to_string(limit));
+        assert(page == Expected({}, page_after, dims));
+        for (const auto invalid_limit : {std::size_t{0}, limit + 1U}) {
+            const auto invalid_page = f.Run(over_limit + tail + " LIMIT " + std::to_string(invalid_limit));
+            Error(invalid_page, "INVALID_ARGUMENT");
+            assert(invalid_page.find("between 1 and " + chunks) != std::string::npos);
+        }
+        Error(f.Run(over_limit + tail + " LIMIT -1"), "SYNTAX");
+    };
+    const ChunkCoord last_x{static_cast<std::int64_t>(limit - 1U), 0, 0};
+    check(range + along_x(limit - 1U), range + along_x(limit), last_x);
+    check(around + "1", around + "2", three ? ChunkCoord{-1, 0, 1} : ChunkCoord{0, -2, 0});
+    check(blocks + along_x(2U * limit - 1U), blocks + along_x(2U * limit), last_x);
+}
+
 void ThreeDimensionsAndProjection() {
     Fixture f;
     f.Create(true, "v u8 DEFAULT 0, other u16 DEFAULT 9");
@@ -153,18 +188,18 @@ void ExactResponseBounds() {
         assert(transaction.Run("BEGIN") == "+OK\r\n");
         assert(transaction.Run("SET BLOCK 0 0 IN t v=9") == "_\r\n");
         const auto own = transaction.Run("GET CHUNK 0 0 FROM t");
-        const auto reads = transaction.session.transaction->read_set;
+        const auto reads = transaction.session.transaction->tables.at("t").read_set;
         const auto bytes = transaction.session.transaction->bytes;
         const auto page = transaction.Run("GET AREA 0 0 TO 1 0 FROM t LIMIT 2");
         if (read_limit == 1U) {
             Error(page, "INVALID_ARGUMENT");
-            assert(transaction.session.transaction->read_set == reads);
+            assert(transaction.session.transaction->tables.at("t").read_set == reads);
         } else {
             assert(page == Expected({{{0, 0}, own}}, ChunkCoord{0, 0}));
-            assert(transaction.session.transaction->read_set.size() == 2U &&
-                transaction.session.transaction->read_set.contains(ChunkCoord{1, 0}));
+            assert(transaction.session.transaction->tables.at("t").read_set.size() == 2U &&
+                transaction.session.transaction->tables.at("t").read_set.contains(ChunkCoord{1, 0}));
         }
-        assert(transaction.session.transaction->bytes == bytes && transaction.session.transaction->writes.size() == 1U);
+        assert(transaction.session.transaction->bytes == bytes && transaction.session.transaction->tables.at("t").writes.size() == 1U);
         assert(transaction.Run("GET CHUNK 0 0 FROM t") == own);
         assert(transaction.Run("COMMIT").starts_with(":"));
     }
@@ -203,16 +238,16 @@ void TransactionRefusalsAreAtomic() {
     Fixture f(limits); f.Create();
     assert(f.Run("BEGIN") == "+OK\r\n");
     assert(f.Run("SET BLOCK 0 0 IN t v=5") == "_\r\n");
-    const auto bytes = f.session.transaction->bytes;
     const auto private_form = f.Run("GET CHUNK 0 0 FROM t");
+    const auto bytes = f.session.transaction->bytes;
     Error(f.Run("SET BLOCK 1 0 IN t v=6"), "INVALID_ARGUMENT");
-    assert(f.session.transaction->bytes == bytes && f.session.transaction->writes.size() == 1U);
+    assert(f.session.transaction->bytes == bytes && f.session.transaction->tables.at("t").writes.size() == 1U);
     assert(f.Run("GET CHUNK 0 0 FROM t") == private_form);
-    const auto read_set = f.session.transaction->read_set;
+    const auto read_set = f.session.transaction->tables.at("t").read_set;
     Error(f.Run("GET AREA 0 0 TO 2 0 FROM t LIMIT 3"), "INVALID_ARGUMENT");
-    assert(f.session.transaction->read_set == read_set && f.session.transaction->writes.size() == 1U);
+    assert(f.session.transaction->tables.at("t").read_set == read_set && f.session.transaction->tables.at("t").writes.size() == 1U);
     assert(f.Run("GET AREA 0 0 TO 1 0 FROM t LIMIT 2") == Expected({{{0, 0}, private_form}}, {}));
-    assert(f.session.transaction->read_set.size() == 2U && f.session.transaction->bytes == bytes);
+    assert(f.session.transaction->tables.at("t").read_set.size() == 2U && f.session.transaction->bytes == bytes);
     assert(f.Run("COMMIT").starts_with(":"));
     assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:5\r\n");
     assert(f.Run("GET BLOCK 1 0 FROM t") == "_\r\n");
@@ -221,11 +256,11 @@ void TransactionRefusalsAreAtomic() {
     assert(small.Run("BEGIN") == "+OK\r\n");
     assert(small.Run("SET BLOCK 0 0 IN t v=8") == "_\r\n");
     const auto small_form = small.Run("GET CHUNK 0 0 FROM t");
-    const auto small_reads = small.session.transaction->read_set;
+    const auto small_reads = small.session.transaction->tables.at("t").read_set;
     const auto small_bytes = small.session.transaction->bytes;
     Error(small.Run("GET AREA 0 0 TO 1 0 FROM t LIMIT 2"), "OUT_OF_RANGE");
-    assert(small.session.transaction->read_set == small_reads && small.session.transaction->bytes == small_bytes &&
-        small.session.transaction->writes.size() == 1U);
+    assert(small.session.transaction->tables.at("t").read_set == small_reads && small.session.transaction->bytes == small_bytes &&
+        small.session.transaction->tables.at("t").writes.size() == 1U);
     assert(small.Run("GET CHUNK 0 0 FROM t") == small_form);
     assert(small.Run("COMMIT").starts_with(":"));
     assert(small.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:8\r\n");
@@ -254,7 +289,7 @@ void SetChunkMeetsConfiguredWrittenLimitBeforeDecoding() {
     const auto over = set();
     Error(over, "INVALID_ARGUMENT");
     assert(over.find("a transaction writes at most 1 chunks") != std::string::npos);
-    assert(f.session.transaction->bytes == bytes && f.session.transaction->writes.size() == 1U);
+    assert(f.session.transaction->bytes == bytes && f.session.transaction->tables.at("t").writes.empty());
     assert(f.Run("COMMIT").starts_with(":"));
     assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:5\r\n");
     assert(f.Run("GET BLOCK 2 0 FROM t") == "*1\r\n:6\r\n");
@@ -350,9 +385,9 @@ void OversizeEntryInPage(bool three) {
 
     assert(f.Run("BEGIN") == "+OK\r\n");
     assert(f.Run(area + " LIMIT 5") == Expected({{At(0), first}, {At(1), second}}, At(1), dims));
-    const auto reads = f.session.transaction->read_set;
+    const auto reads = f.session.transaction->tables.at("t").read_set;
     assert(f.Run(area + " AFTER " + Cell(1, three) + " LIMIT 5") == refused);
-    assert(f.session.transaction->read_set == reads);
+    assert(f.session.transaction->tables.at("t").read_set == reads);
     assert(f.Run("ROLLBACK") == "+OK\r\n");
 
     auto lease = f.catalog->Require("t")->Acquire();
@@ -521,6 +556,7 @@ int main() {
     TransactionRefusalsAreAtomic();
     SetChunkMeetsConfiguredWrittenLimitBeforeDecoding();
     for (const bool three : {false, true}) {
+        SelectorRefusalsReportConfiguredChunkLimit(three);
         OversizeEntryInPage(three);
         LargestGeometry(three);
         LargestGeometryWithinBound(three);

@@ -25,7 +25,7 @@ namespace chunkdb {
 struct ServerConnection;
 class FeedIo;
 class IdleIo;
-struct WorkerWait;
+struct WorkerState;
 class StatementControl;
 struct FeedDeliveryTestHook;
 
@@ -140,27 +140,27 @@ class ChunkServer {
     // Under lifecycle_mutex_: Stop was called. Run, before or while it binds
     // its listener, then returns without serving.
     bool stop_requested_ = false;
-    // Signalled when Run binds its listener, fails, or ends on a Stop before
-    // binding it.
+    // Signalled when Run publishes the listener, fails or sees a prior Stop,
+    // and when Stop interrupts an accept backoff.
     std::condition_variable listening_cv_;
     std::mutex pending_clients_mutex_;
     std::mutex active_clients_mutex_;
     std::condition_variable pending_clients_cv_;
     std::vector<std::thread> workers_;
-    // Under pending_clients_mutex_: workers holding no connection,
-    // waiting workers asked to return their connection, where the next
-    // search for one starts, and whether a dispatch was refused since the
-    // last pop.
+    // One CREATE INDEX can wait while the dedicated worker owns another.
+    // Admission shares the pending client mutex.
+    std::condition_variable index_build_cv_;
+    std::optional<PendingClient> pending_index_build_{};
+    std::thread index_build_worker_;
+    // Under pending_clients_mutex_: workers holding no connection, and
+    // whether a dispatch was refused since the last pop.
     std::size_t free_workers_ = 0U;
-    std::size_t yielding_workers_ = 0U;
-    std::size_t next_yield_ = 0U;
     bool dispatch_refused_ = false;
-    // Whether queued requests outnumber the free and yielding workers. It is
-    // stored under pending_clients_mutex_ after each change of those counts,
+    // Whether queued requests outnumber the free workers. It is stored
+    // under pending_clients_mutex_ after each change of those counts,
     // so the check before a bounded receive needs no mutex.
     std::atomic<bool> workers_short_{false};
-    // One per worker; its fields are guarded by pending_clients_mutex_.
-    std::vector<std::shared_ptr<WorkerWait>> worker_waits_;
+    std::vector<std::shared_ptr<WorkerState>> worker_states_;
     std::atomic<bool> pending_queue_overload_warned_{false};
     // Connections before HELLO, by source address key.
     std::mutex handshakes_mutex_;
@@ -177,6 +177,7 @@ class ChunkServer {
     void StartWorkers();
     void JoinWorkers();
     void WorkerLoop(std::size_t worker_index);
+    void IndexBuildWorkerLoop(WorkerState& worker);
 
     bool HandleClient(
 #ifdef _WIN32
@@ -185,22 +186,21 @@ class ChunkServer {
         int client_socket
 #endif
         , const std::shared_ptr<ServerConnection>& connection
-        , WorkerWait& wait
+        , WorkerState& worker
+        , bool keep_connection = true
     );
     enum class NextRequest { kRead, kReturn, kClose };
-    NextRequest AwaitNextRequest(WorkerWait& wait, ServerConnection& connection);
-    // The bounded blocking receive that precedes AwaitNextRequest, or nothing
-    // where only the poller may wait. `replied`: the clock reading taken
-    // before the reply that set the idle deadline was sent.
-    std::optional<NextRequest> AwaitReceive(ServerConnection& connection, std::chrono::steady_clock::time_point replied);
-    void WakeWaitingWorker(const ServerConnection& connection);
+    // Permit one bounded receive on a plain POSIX connection. `replied`
+    // is the clock reading before the send that set the idle deadline.
+    NextRequest PrepareWorkerReceive(ServerConnection& connection, std::chrono::steady_clock::time_point replied);
     // The worker holds no connection any more: it counts for queued requests.
-    void FreeWorker(WorkerWait& wait) noexcept;
+    void FreeWorker(WorkerState& worker) noexcept;
     // Stores workers_short_; the caller holds pending_clients_mutex_.
     void PublishWorkerShortageLocked() noexcept;
     bool HandOff(const std::shared_ptr<ServerConnection>& connection);
     bool ParkClient(const std::shared_ptr<ServerConnection>& connection);
     bool DispatchClient(const std::shared_ptr<ServerConnection>& connection);
+    bool DispatchIndexBuild(const std::shared_ptr<ServerConnection>& connection);
     void ReturnClient(std::shared_ptr<ServerConnection> connection);
     void CloseClient(ServerConnection& connection);
     std::shared_ptr<FeedIo> feed_io_;

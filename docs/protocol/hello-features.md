@@ -1,0 +1,34 @@
+# HELLO capabilities
+
+The HELLO reply advertises the following capabilities.
+
+- `area_paging`
+- `area_scale`
+- `block_batches`
+- `block_selection`
+- `channel_binding`
+- `connection_controls`
+- `failover`
+- `feed_progress`
+- `lineage`
+- `messages`
+- `ordered_versions`
+- `protocol_foundation`
+- `read_metadata`
+- `read_only_transactions`
+- `replication_apply`
+- `replication_watch`
+- `returning`
+- `scan_area`
+- `secondary_indexes`
+- `slot_areas`
+- `slot_filters`
+- `slot_members`
+- `slot_partitions`
+- `slot_takeover`
+- `statement_timeout`
+- `watch_area_replace`
+- `watch_catalog`
+- `watch_channel`
+- `write_tags`
+- `block_value_lookup`

@@ -1,8 +1,8 @@
 # Replication apply
 
 `APPLY $1` accepts single-table commit and progress pushes for follower tables and `APPLY CATALOG $1` sets up their catalog (DESIGN-2.0 F3, #146 box 4).
-The [feed reference](../reference/FEED.md#apply) describes the implemented push format.
-`REPLICATION_FEED.md` describes the planned `WATCH t REPLICATION` sender (box 3).
+The [feed reference](../reference/feed/apply.md#apply) describes the implemented push format.
+[Replication feed](REPLICATION_FEED.md) describes the `WATCH t REPLICATION` sender (box 3).
 The mirror test is planned for box 5 and the follower program comes after 2.0.
 
 ## Follower tables
@@ -24,6 +24,7 @@ MIGRATE applies the same refusal to ALTER TABLE and CREATE SLOT steps on a follo
 It serves reads, read-only transactions, WATCH, SCAN CHUNKS, DESCRIBE and SHOW TABLE STATS, and takes DROP TABLE, RENAME TO, SWAP TABLES and ALTER TABLE SET of its local options (durability, checkpoints, feed and slot limits).
 Follower checkpoints keep empty chunks.
 BACKUP of the follower and RESTORE TABLE give a writable table with a new epoch and lineage pointing to the primary's epoch at the cut.
+[PROMOTE TABLE](FAILOVER.md) ends follower mode under the existing table name and publishes a new epoch at the applied cut.
 
 ## APPLY
 
@@ -40,9 +41,9 @@ The reply is `applied`, or `skipped` when the follower already holds the push.
 The WAL frames and live WATCH pushes carry the supplied user.
 The decoder bounds every length before allocating and refuses malformed pushes with INVALID_ARGUMENT.
 
-## Planned sender requirements
+## Sender requirements
 
-- Exact values: `rows` entries and `chunk_row` carry each value as a bulk string in its [parameter encoding](../PROTOCOL.md#parameters), null for NULL, in schema order. A RESP3 double loses a NaN's sign and payload, and a follower must hold the primary's bytes; forms are exact already.
+- Exact values: `rows` entries and `chunk_row` carry each value as a bulk string in its [parameter encoding](../protocol/parameters.md#parameters), null for NULL, in schema order. A RESP3 double loses a NaN's sign and payload, and a follower must hold the primary's bytes; forms are exact already.
 - The epoch in schema pushes: a REPLICATION watch's `schema` map carries `epoch`, so APPLY finds the table without a name.
 - Every commit that took a revision, also one whose write changed no value, since its chunks took the revision as their version.
 - `AFTER epoch 0` continues on a table that has no commit and no schema change, whatever its revision: a new table's clock starts at the directory's version floor, so its revision can be above 0 before its first commit.
@@ -86,7 +87,7 @@ Table entries only:
 
 Users, grants, slots and indexes stay local. Replay leaves local grants on their existing names and ignores the reserved legacy name `catalog`.
 A follower made from a whole-catalog `create` is empty. A populated table whose replication watch requires a resync needs the planned follower backup seed.
-The `snapshot` marker authorizes the receiver to reconcile table topology, including dropping followers whose epochs the snapshot omits. Slot records may be temporarily absent. The sender uses `incomplete` for uncertain table topology and combines overlapping deltas after the in-flight decisions settle. Bootstrap and resync still require a single snapshot push within the receiver's frame and RESP value limits. Bounded snapshot parts remain follow-up work.
+The `snapshot` marker authorizes the receiver to reconcile table topology, including dropping followers whose epochs the snapshot omits. The current wire format pairs it with a true `whole` flag. Slot records may be temporarily absent. The sender uses `incomplete` for uncertain table topology and combines overlapping deltas after the in-flight decisions settle. Bootstrap and resync still require a single snapshot push within the receiver's frame and RESP value limits. Bounded snapshot parts remain follow-up work.
 The applied catalog position, epoch and revision, is stored in `data_dir/chunkdb.follow` by atomic replace with file and directory sync after the entries are applied. Topology admission excludes concurrent local name changes through publication. An exclusive writer syncs the parent directory on first loading an existing position after restart or after an error following replacement. A crash before publication leaves the earlier position and the completed operations can be replayed by matching names and epochs.
 APPLY CATALOG answers `{epoch, revision}` and skips a push at or below the stored revision of the same epoch. SHOW APPLIED CATALOG returns the position under REPLICATION. SHOW STATUS reports it as `applied_catalog`. Send a complete snapshot for the initial position or a new epoch, and forward later pushes in stream order.
 

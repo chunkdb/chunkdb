@@ -10,6 +10,8 @@
 #include "txn_test_utils.hpp"
 #include "directory_alias_test_utils.hpp"
 #include "backup_directory.hpp"
+#include "migrations_records.hpp"
+#include "shared_file_input.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -35,7 +37,7 @@ void Records() {
         std::filesystem::resize_file(oversized.path() / kBackupMarkerName, kMaxBackupRecordBytes + 1U);
         std::string error;
         try { (void)ReadBackupRecord(oversized.path()); } catch (const std::exception& e) { error = e.what(); }
-        assert(error.find("larger than") != std::string::npos);
+        assert(error.find("more than " + std::to_string(kMaxBackupRecordBytes)) != std::string::npos);
     }
 #endif
     auto duplicate = fixture.record; duplicate.files.push_back(duplicate.files.front()); Throws([&] { (void)SerializeBackupRecord(duplicate); });
@@ -184,6 +186,18 @@ void LineageContinuation() {
     assert(!std::filesystem::exists(refused));
 }
 void StrictInventory() {
+    {
+        Fixture fixture;
+        fixture.record.files.push_back({.relative_path = std::filesystem::path(kMigrationPendingFileName)});
+        Throws([&] {
+            try {
+                ValidateBackupInventory(fixture.backup, fixture.record);
+            } catch (const std::runtime_error& error) {
+                assert(std::string_view(error.what()).find("unknown backup inventory artifact") != std::string_view::npos);
+                throw;
+            }
+        });
+    }
     const auto check = [](auto mutation) {
         Fixture fixture; mutation(fixture); fixture.Remark();
         Throws([&] { ValidateBackupInventory(fixture.backup, fixture.record); });
@@ -194,6 +208,12 @@ void StrictInventory() {
     check([](auto& f) { f.record.tables[0].revision = 2U; });
     check([](auto& f) { Save(f.Table() / "chunkdb.version", SerializeVersionClockRecord(3U)); });
     check([](auto& f) { Save(f.Table() / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(1U)); });
+    for (const auto* name : {"chunkdb.version", "chunkdb.snapshot", ".chunkdb.initialized"}) {
+        Fixture fixture;
+        std::filesystem::resize_file(fixture.Table() / name, 1024U * 1024U);
+        fixture.Remark(); // Match the inventory so validation reaches the record reader.
+        Throws<FileSizeLimitError>([&] { ValidateBackupInventory(fixture.backup, fixture.record); });
+    }
     check([](auto& f) { Save(f.backup / kUsersFileName, Bytes{1U, 2U}); });
     check([](auto& f) { WriteFeedSlotRecords(f.Table(), {f.manifest.store_id, 4U, {{"consumer", 4U, false}}}); });
     check([](auto& f) { auto wal = BuildWalHeader({0, 0}, f.manifest.store_id, {.incompat = kFeatureChunkModel}); auto frame = f.Frame(4U); wal.insert(wal.end(), frame.begin(), frame.end()); Save(ChunkWalPath(f.Table(), f.old_geometry, {0, 0}), wal); });
@@ -237,6 +257,18 @@ void TargetsAndCopies() {
 #ifndef _WIN32
     std::filesystem::create_symlink(fixture.source / "large", copy / "linked");
     Throws([&] { (void)CopyBackupFile(fixture.source / "large", copy, "linked", 1U); }); assert(LoadFile(fixture.source / "large") == large);
+    struct ReplaceSource : BackupTestHook {
+        std::filesystem::path source;
+        void Run(Point point, std::string_view, std::uint64_t) override {
+            if (point != Point::kBeforeCopyCreate) return;
+            const auto moved = source.parent_path() / "moved";
+            std::filesystem::rename(source, moved);
+            std::filesystem::create_symlink(moved, source);
+        }
+    } replace_source;
+    replace_source.source = fixture.source / "large";
+    Throws([&] { (void)CopyBackupFile(replace_source.source, copy, "redirected", 1U, {}, &replace_source); });
+    assert(!std::filesystem::exists(copy / "redirected"));
 #endif
     Throws([&] { RequireNotBackupDirectory(fixture.backup); });
     Throws([&] { RequireNotBackupDirectory(fixture.Table()); });

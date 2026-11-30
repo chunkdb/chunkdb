@@ -1,11 +1,13 @@
 #include "process_lock.hpp"
 
+#include <array>
+#include <atomic>
 #include <optional>
 
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -16,8 +18,10 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "decimal.hpp"
 #include "file_permissions.hpp"
 #include "chunkdb/logging.hpp"
+#include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 
 #ifdef _WIN32
@@ -50,48 +54,16 @@ std::unordered_map<std::string, std::string> ParseKv(const std::string& text) {
     return out;
 }
 
-bool TryParseInt64(const std::string& text, std::int64_t* out) {
-    if (out == nullptr) {
-        return false;
-    }
-    try {
-        std::size_t consumed = 0;
-        const long long value = std::stoll(text, &consumed, 10);
-        if (consumed != text.size()) {
-            return false;
-        }
-        *out = static_cast<std::int64_t>(value);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-bool TryParseUint64(const std::string& text, std::uint64_t* out) {
-    if (out == nullptr) {
-        return false;
-    }
-    try {
-        std::size_t consumed = 0;
-        const auto value = std::stoull(text, &consumed, 10);
-        if (consumed != text.size()) {
-            return false;
-        }
-        *out = static_cast<std::uint64_t>(value);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 bool IsProcessAlive(std::int64_t pid) {
 #ifdef _WIN32
+    if (pid <= 0 || pid > static_cast<std::int64_t>(std::numeric_limits<DWORD>::max())) return false;
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
     if (process == nullptr) {
-        return false;
+        return GetLastError() == ERROR_ACCESS_DENIED;
     }
-    DWORD exit_code = 0;
-    const bool alive = GetExitCodeProcess(process, &exit_code) != 0 && exit_code == STILL_ACTIVE;
+    // The process object is signaled only on exit. Waiting matches the
+    // SYNCHRONIZE access requested above and needs no process-query rights.
+    const bool alive = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
     CloseHandle(process);
     return alive;
 #else
@@ -105,16 +77,50 @@ bool IsProcessAlive(std::int64_t pid) {
 #endif
 }
 
-std::string LoadTextFile(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input.is_open()) {
-        return "";
+namespace {
+
+constexpr std::size_t kMaxWriterMetadataBytes = 4096U;
+
+std::optional<std::string> ReadWriterMetadata(const std::filesystem::path& path) {
+    std::optional<SharedFileInput> input;
+    try {
+        input.emplace(path);
+    } catch (const std::system_error& error) {
+#ifdef _WIN32
+        if (error.code() == std::error_code(ERROR_FILE_NOT_FOUND, std::system_category())) return std::nullopt;
+#else
+        if (error.code() == std::errc::no_such_file_or_directory) return std::nullopt;
+#endif
+        throw;
     }
-    std::string out(
-        (std::istreambuf_iterator<char>(input)),
-        std::istreambuf_iterator<char>());
-    return out;
+    input->exceptions(std::ios::badbit);
+    std::array<char, kMaxWriterMetadataBytes + 1U> bytes{};
+    input->read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    const auto count = static_cast<std::size_t>(input->gcount());
+    if (count > kMaxWriterMetadataBytes)
+        throw std::runtime_error("writer metadata exceeds 4096 bytes: " + path.string());
+    return std::string(bytes.data(), count);
 }
+
+#if defined(CHUNKDB_FAILPOINTS)
+std::atomic<const std::function<void()>*> writer_heartbeat_before_replace_hook{nullptr};
+
+void RunWriterHeartbeatBeforeReplaceHook() {
+    if (const auto* hook = writer_heartbeat_before_replace_hook.load(std::memory_order_acquire)) (*hook)();
+}
+#endif
+
+constexpr auto kHeartbeatInterval = std::chrono::milliseconds(kWriterHeartbeatIntervalMs);
+constexpr auto kHeartbeatStale = std::chrono::milliseconds(kWriterStaleThresholdMs);
+constexpr auto kHeartbeatReminder = std::chrono::seconds(30);
+
+}  // namespace
+
+#if defined(CHUNKDB_FAILPOINTS)
+void SetWriterHeartbeatBeforeReplaceHookForTests(const std::function<void()>* hook) noexcept {
+    writer_heartbeat_before_replace_hook.store(hook, std::memory_order_release);
+}
+#endif
 
 // Whether `meta` names a writer on a host other than `local_host`.
 // Metadata without a host, written before hosts were recorded, counts as
@@ -126,32 +132,12 @@ bool MetadataNamesOtherHost(
     return host_it != meta.end() && host_it->second != local_host;
 }
 
-// Whether the writer `meta` names may be taken over by `local_host`.
-// A pid of another host means nothing here, so such a writer is stale only
-// when its heartbeat is older than the threshold by this host's clock; a
-// heartbeat ahead of this clock is fresh.
-bool MetadataLooksStale(
-    const std::unordered_map<std::string, std::string>& meta,
-    const std::string& local_host) {
-    const auto now_ms = UnixMillisNow();
-
-    std::int64_t pid = -1;
-    std::uint64_t heartbeat_ms = 0;
+// Only used to archive a previous local session after taking the OS lock.
+bool MetadataNamesDeadLocalProcess(const std::unordered_map<std::string, std::string>& meta) {
     const auto pid_it = meta.find("pid");
-    const auto hb_it = meta.find("heartbeat_ms");
-
-    if (pid_it == meta.end() || hb_it == meta.end()) {
-        return true;
-    }
-    if (!TryParseInt64(pid_it->second, &pid) || !TryParseUint64(hb_it->second, &heartbeat_ms)) {
-        return true;
-    }
-
-    const bool heartbeat_stale = now_ms > heartbeat_ms && (now_ms - heartbeat_ms) > kWriterStaleThresholdMs;
-    if (MetadataNamesOtherHost(meta, local_host)) {
-        return heartbeat_stale;
-    }
-    return !IsProcessAlive(pid) || heartbeat_stale;
+    if (pid_it == meta.end()) return true;
+    const auto pid = ParseStoredInt64(pid_it->second);
+    return !pid || !IsProcessAlive(*pid);
 }
 
 // The host identity recorded in `writer.meta`: the host name.
@@ -230,7 +216,15 @@ namespace {
 // " session=<id> pid=<pid> host=<host>" from the lock metadata, empty when
 // unknown.
 std::string WriterDetail(const std::filesystem::path& meta_path) {
-    const auto parsed = ParseKv(LoadTextFile(meta_path));
+    std::optional<std::string> text;
+    try {
+        text = ReadWriterMetadata(meta_path);
+    } catch (const std::runtime_error&) {
+        // The lock check already refused this writer. Metadata only adds detail.
+        return {};
+    }
+    if (!text) return {};
+    const auto parsed = ParseKv(*text);
     std::string detail;
     const auto sid = parsed.find("session_id");
     const auto pid = parsed.find("pid");
@@ -275,7 +269,7 @@ std::string WriterDetail(const std::filesystem::path& meta_path) {
 
 }  // namespace
 
-std::string ProcessLock::BuildWriterMetadata() const {
+std::string ProcessLock::BuildWriterMetadata(std::uint64_t heartbeat_ms) const {
 #ifdef _WIN32
     const std::uint64_t pid = static_cast<std::uint64_t>(GetCurrentProcessId());
 #else
@@ -288,23 +282,18 @@ std::string ProcessLock::BuildWriterMetadata() const {
     out << "session_id=" << session_id_ << "\n";
     out << "pid=" << pid << "\n";
     out << "host=" << host_ << "\n";
-    out << "heartbeat_ms=" << UnixMillisNow() << "\n";
+    out << "heartbeat_ms=" << heartbeat_ms << "\n";
     out << "stale_after_ms=" << kWriterStaleThresholdMs << "\n";
     return out.str();
 }
 
-void ProcessLock::WriteWriterMetadata() {
-    if (meta_path_.empty()) {
-        return;
-    }
-
-    const std::string text = BuildWriterMetadata();
+ProcessLock::HeartbeatClock::time_point ProcessLock::WriteWriterMetadata(void (*before_replace)()) {
+    const auto sampled_at = HeartbeatClock::now();
+    const std::string text = BuildWriterMetadata(UnixMillisNow());
     const std::vector<std::uint8_t> bytes(text.begin(), text.end());
 
-    std::lock_guard lock(meta_mutex_);
-    // The heartbeat runs on its own thread; it must not consume the generic
-    // ATOMICWRITE failpoints a test has armed for a concurrent data-path write,
-    // or that write silently succeeds and the test observes a missing failure.
+    // Leave data-path atomic write and replacement failpoints armed for the
+    // operation a test is exercising.
     AtomicWrite(
         meta_path_,
         bytes,
@@ -312,31 +301,80 @@ void ProcessLock::WriteWriterMetadata() {
         /*fsync_directory=*/false,
         /*out_replaced=*/nullptr,
         /*after_rename_failpoint=*/nullptr,
-        /*enable_generic_failpoints=*/false);
+        /*enable_generic_failpoints=*/false,
+        before_replace,
+        /*after_replace_crash_failpoint=*/nullptr,
+        /*enable_replace_failpoints=*/false);
+    return sampled_at;
 }
 
 void ProcessLock::StartWriterHeartbeat() {
-    heartbeat_stop_.store(false, std::memory_order_release);
-    heartbeat_thread_ = std::thread([this]() {
-        while (!heartbeat_stop_.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(kWriterHeartbeatIntervalMs));
-            if (heartbeat_stop_.load(std::memory_order_acquire)) {
-                break;
+    heartbeat_watchdog_ = std::thread(&ProcessLock::WatchWriterHeartbeat, this);
+    heartbeat_thread_ = std::thread(&ProcessLock::RefreshWriterHeartbeat, this);
+}
+
+void ProcessLock::RefreshWriterHeartbeat() {
+    std::unique_lock lock(heartbeat_mutex_);
+    while (!heartbeat_changed_.wait_for(lock, kHeartbeatInterval, [this] { return heartbeat_stop_; })) {
+        lock.unlock();
+        HeartbeatClock::time_point published_at;
+        try {
+#if defined(CHUNKDB_FAILPOINTS)
+            published_at = WriteWriterMetadata(RunWriterHeartbeatBeforeReplaceHook);
+#else
+            published_at = WriteWriterMetadata();
+#endif
+        } catch (const std::exception& error) {
+            lock.lock();
+            if (!heartbeat_stop_ && !heartbeat_failed_) {
+                heartbeat_failed_ = true;
+                DeferLogMessage(LogLevel::kWarn, LogComponent::kLock, "failed to update writer heartbeat",
+                    {{"path", meta_path_.string()}, {"error", error.what()}});
             }
-            try {
-                WriteWriterMetadata();
-            } catch (...) {
-                // Heartbeat failures are best-effort; writer ownership still relies on OS file lock.
-            }
+            continue;
         }
-    });
+        lock.lock();
+        heartbeat_published_at_ = published_at;
+        // A late replacement may itself carry a timestamp that is already stale.
+        if (!heartbeat_stop_ && (heartbeat_failed_ || heartbeat_degraded_) &&
+            HeartbeatClock::now() < published_at + kHeartbeatStale) {
+            DeferLogMessage(LogLevel::kWarn, LogComponent::kLock, "writer heartbeat recovered",
+                {{"path", meta_path_.string()}});
+            heartbeat_failed_ = false;
+            heartbeat_degraded_ = false;
+        }
+        heartbeat_changed_.notify_all();
+    }
+}
+
+void ProcessLock::WatchWriterHeartbeat() {
+    std::unique_lock lock(heartbeat_mutex_);
+    while (!heartbeat_stop_) {
+        const auto published_at = heartbeat_published_at_;
+        if (heartbeat_changed_.wait_until(lock, published_at + kHeartbeatStale, [this, published_at] {
+                return heartbeat_stop_ || heartbeat_published_at_ != published_at;
+            })) continue;
+
+        heartbeat_degraded_ = true;
+        do {
+            const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+                HeartbeatClock::now() - heartbeat_published_at_);
+            DeferLogMessage(LogLevel::kError, LogComponent::kLock,
+                "writer heartbeat degraded. Another host may consider the writer stale",
+                {{"path", meta_path_.string()}, {"age_ms", std::to_string(age.count())}});
+        } while (!heartbeat_changed_.wait_for(lock, kHeartbeatReminder,
+            [this] { return heartbeat_stop_ || !heartbeat_degraded_; }));
+    }
 }
 
 void ProcessLock::StopWriterHeartbeat() noexcept {
-    heartbeat_stop_.store(true, std::memory_order_release);
-    if (heartbeat_thread_.joinable()) {
-        heartbeat_thread_.join();
+    {
+        std::lock_guard lock(heartbeat_mutex_);
+        heartbeat_stop_ = true;
     }
+    heartbeat_changed_.notify_all();
+    if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
+    if (heartbeat_watchdog_.joinable()) heartbeat_watchdog_.join();
 }
 
 std::unique_ptr<ProcessLock> AcquireWriterLock(
@@ -402,12 +440,13 @@ std::intptr_t ProcessLock::NativeRootForArtifacts() const noexcept {
     return root_directory_ ? root_directory_->native : -1;
 }
 
-ProcessLock::ProcessLock(const std::filesystem::path& data_dir) : ProcessLock(data_dir, false) {}
+ProcessLock::ProcessLock(const std::filesystem::path& data_dir) : ProcessLock(data_dir, Mode::kExclusive) {}
 
-ProcessLock::ProcessLock(const std::filesystem::path& data_dir, PinRootForArtifacts) : ProcessLock(data_dir, true) {}
+ProcessLock::ProcessLock(const std::filesystem::path& data_dir, PinRootForArtifacts) : ProcessLock(data_dir) {}
 
-ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
+ProcessLock::ProcessLock(const std::filesystem::path& data_dir, Mode mode)
     : data_dir_(std::filesystem::weakly_canonical(data_dir)) {
+    const bool exclusive = mode == Mode::kExclusive;
     lock_dir_ = data_dir_ / std::string(kProcessLockDirName);
     lock_file_path_ = lock_dir_ / "writer.lock";
     meta_path_ = lock_dir_ / "writer.meta";
@@ -415,7 +454,6 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
 
     // A link at the root itself is followed once: the pin is the directory
     // it reaches, and owner artifacts are reached only relative to the pin.
-    (void)pin_root;
     root_directory_ = std::make_unique<RootDirectoryOwner>(data_dir);
     EnsureProcessLockDirectory(lock_dir_);
 
@@ -424,15 +462,15 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
     HANDLE handle = CreateFileW(
         lock_file_path_.c_str(),
         GENERIC_READ | GENERIC_WRITE,
-        0,
+        exclusive ? 0U : FILE_SHARE_READ | FILE_SHARE_WRITE,
         security.attributes(),
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        // The file is opened without sharing, so a held lock shows up as a
-        // sharing violation; anything else is a failure to open the file.
+        // An exclusive open conflicts with every writer's open, while
+        // shared writers permit each other's read/write handles.
         if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
             ThrowActiveWriter(data_dir_, lock_file_path_, meta_path_);
         }
@@ -461,7 +499,7 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
     int lock_error = 0;
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_PROCESS_LOCK_FLOCK_FAIL_ONCE")) {
         lock_error = ENOLCK;
-    } else if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    } else if (::flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
         lock_error = errno;
     }
     if (lock_error != 0) {
@@ -487,26 +525,23 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
     // The OS lock is held from here on; a failure below must not leave it
     // (or the heartbeat thread) behind, since no destructor runs.
     try {
-        const std::string existing_meta = LoadTextFile(meta_path_);
-        const auto parsed = ParseKv(existing_meta);
-        // On a shared volume the OS lock may not exclude a writer on another
-        // host, so its heartbeat decides: a fresh one refuses this open.
-        // The metadata and its temp files are that writer's and stay, so
-        // Release() must not remove the metadata.
-        if (!existing_meta.empty() && MetadataNamesOtherHost(parsed, host_) &&
-            !MetadataLooksStale(parsed, host_)) {
-            const auto other_meta_path = meta_path_;
-            meta_path_.clear();
+        const auto existing_meta = ReadWriterMetadata(meta_path_);
+        const auto parsed = existing_meta ? ParseKv(*existing_meta) : std::unordered_map<std::string, std::string>{};
+        // A heartbeat is diagnostic. Its age cannot prove another host has
+        // stopped writing, even after this process obtained its OS lock.
+        if (MetadataNamesOtherHost(parsed, host_)) {
             ThrowActiveWriter(
                 data_dir_,
                 lock_file_path_,
-                other_meta_path,
-                " on another host (heartbeat within " + std::to_string(kWriterStaleThresholdMs) + " ms)");
+                meta_path_,
+                " on another host (writer metadata must be cleared after verifying the other writer has stopped)");
         }
+        if (!exclusive) return;
+
         // Temp files of heartbeats a crashed writer was replacing.
         CleanupAtomicTmpArtifacts(meta_path_);
-        if (!existing_meta.empty()) {
-            if (MetadataLooksStale(parsed, host_)) {
+        if (existing_meta && !existing_meta->empty()) {
+            if (MetadataNamesDeadLocalProcess(parsed)) {
                 std::string stale_session = "unknown";
                 std::string stale_pid = "unknown";
                 std::string stale_host = "unknown";
@@ -552,7 +587,7 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, bool pin_root)
         }
 
         session_id_ = GenerateSessionId();
-        WriteWriterMetadata();
+        heartbeat_published_at_ = WriteWriterMetadata();
         StartWriterHeartbeat();
         LogMessage(
             LogLevel::kInfo,
@@ -573,34 +608,10 @@ ProcessLock::~ProcessLock() {
 }
 
 void ProcessLock::Release() noexcept {
-    const std::string session_id = session_id_;
-    const bool had_lock =
-        !session_id.empty() ||
-#ifdef _WIN32
-        lock_handle_ != nullptr;
-#else
-        lock_fd_ >= 0;
-#endif
-
     StopWriterHeartbeat();
 
-    if (!meta_path_.empty()) {
-        std::error_code ec;
-        std::filesystem::remove(meta_path_, ec);
-        if (ec) {
-            try {
-                LogMessage(
-                    LogLevel::kWarn,
-                    LogComponent::kLock,
-                    "failed to remove writer metadata on shutdown",
-                    {
-                        {"path", meta_path_.string()},
-                        {"error", ec.message()},
-                    });
-            } catch (...) {
-            }
-        }
-    }
+    // Retain the last writer record. There is no atomic read-and-unlink
+    // operation for this path on a filesystem with host-local locking.
 
 #ifdef _WIN32
     if (lock_handle_ != nullptr) {
@@ -608,12 +619,12 @@ void ProcessLock::Release() noexcept {
         if (CloseHandle(handle) == 0) {
             const DWORD code = GetLastError();
             try {
-                LogMessage(
+                DeferLogMessage(
                     LogLevel::kWarn,
                     LogComponent::kLock,
                     "failed to release writer lock handle",
                     {{"error", std::system_category().message(static_cast<int>(code))}});
-            } catch (...) {
+            } catch (const std::exception&) {
             }
         }
         lock_handle_ = nullptr;
@@ -625,20 +636,6 @@ void ProcessLock::Release() noexcept {
         lock_fd_ = -1;
     }
 #endif
-
-    if (had_lock) {
-        try {
-            LogMessage(
-                LogLevel::kInfo,
-                LogComponent::kLock,
-                "lock release result",
-                {
-                    {"session_id", session_id.empty() ? "unknown" : session_id},
-                    {"result", "released"},
-                });
-        } catch (...) {
-        }
-    }
 
     session_id_.clear();
     meta_path_.clear();

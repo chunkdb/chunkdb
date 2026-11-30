@@ -13,12 +13,10 @@
 // chunkdb_budget_compare: compares two builds of chunkdb_server_bench on the
 // hot-path budget scenarios (CONTRIBUTING.md, "Hot-path budgets").
 //
-// Reports are dynamic JSON values with the semantics of the values the earlier
-// Python comparator used: integers of any size, floats printed by the shortest
-// round trip, object members in insertion order, and cross-type numeric
-// comparison. The JSON artifact, the Markdown and the paired statistics are the
-// same as that comparator's, so noise references written by either are
-// accepted by the other.
+// Reports preserve arbitrary-size integers, shortest-round-trip floats,
+// insertion order and cross-type numeric comparison. Noise references must
+// contain complete raw samples with current build metadata, including geometry,
+// build type, chunk lock mode, failpoint status and commit-time mode.
 namespace chunkdb::budget_compare {
 
 // The failure classes the comparator distinguishes. Before measurement, kValue,
@@ -200,7 +198,8 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
 [[nodiscard]] Value PairedStatistics(const Value& samples, std::string_view scenario, const Value& budget);
 [[nodiscard]] Value SummarizeProfile(const Value& name, const Value& mode, const Value& requests, const Value& clients,
                                      const Value& keyspace, const Value& gates, const Value& samples,
-                                     const Value& budget, const Value& watch, bool watch_both = false);
+                                     const Value& budget, const Value& watch, bool watch_both = false,
+                                     bool commit_time_experiment = false);
 [[nodiscard]] Value ProfileSettings(const Value& profile);
 // started_micros: UTC microseconds since the epoch.
 [[nodiscard]] Value ReadNoiseReference(const std::string& filename, const std::string& window_id,

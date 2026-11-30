@@ -61,14 +61,6 @@ std::string FormatSocketError(int code) {
 #endif
 }
 
-bool IsSocketTimeoutError(int code) {
-#ifdef _WIN32
-    return code == WSAETIMEDOUT || code == WSAEWOULDBLOCK;
-#else
-    return code == EAGAIN || code == EWOULDBLOCK;
-#endif
-}
-
 bool IsSocketInterruptedError(int code) {
 #ifdef _WIN32
     return code == WSAEINTR;
@@ -84,27 +76,6 @@ bool IsSocketPeerCloseError(int code) {
 #else
     return code == ECONNRESET || code == EPIPE || code == ENOTCONN;
 #endif
-}
-
-ConnectionTermination MakeSocketTermination(
-    std::string_view phase,
-    int socket_error_code,
-    bool log_peer_close) {
-    ConnectionTermination termination;
-    termination.phase = std::string(phase);
-    termination.error = FormatSocketError(socket_error_code);
-    termination.should_log = true;
-    if (IsSocketTimeoutError(socket_error_code)) {
-        termination.reason = "timeout";
-        return termination;
-    }
-    if (IsSocketPeerCloseError(socket_error_code)) {
-        termination.reason = "peer_close";
-        termination.should_log = log_peer_close;
-        return termination;
-    }
-    termination.reason = "socket_error";
-    return termination;
 }
 
 void LogConnectionTermination(const ConnectionTermination& termination) {
@@ -131,6 +102,11 @@ ConnectionTermination MakePhaseDeadlineTermination(
     termination.reason = "timeout";
     termination.error = std::string(detail);
     return termination;
+}
+
+ConnectionTermination MakeWriteDeadlineTermination(std::size_t written, std::size_t size) {
+    return MakePhaseDeadlineTermination("write", "reply progress deadline exceeded after " +
+        std::to_string(written) + " of " + std::to_string(size) + " bytes in the current reply buffer");
 }
 
 void CloseSocket(SocketHandle socket_fd) {
@@ -416,6 +392,20 @@ SocketWaitResult WaitForSocketReady(
     return SocketWaitResult::kError;
 }
 
+bool AcceptBackoff::OnError(int code, std::string_view message) {
+    if (IsSocketInterruptedError(code)) return false;
+#ifdef _WIN32
+    if (code == WSAEWOULDBLOCK || code == WSAECONNRESET) return false;
+#else
+    if (code == EAGAIN || code == EWOULDBLOCK || code == ECONNABORTED) return false;
+#endif
+    if (until_ == Clock::time_point::min()) {
+        LogMessage(LogLevel::kWarn, LogComponent::kServer, message, {{"error", FormatSocketError(code)}});
+    }
+    until_ = Clock::now() + std::chrono::milliseconds(250);
+    return true;
+}
+
 SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port) {
     struct addrinfo hints;
     std::memset(&hints, 0, sizeof(hints));
@@ -445,15 +435,17 @@ SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port) {
             continue;
         }
 
-        int reuse = 1;
 #ifdef _WIN32
-        setsockopt(
-            listen_socket,
-            SOL_SOCKET,
-            SO_REUSEADDR,
-            reinterpret_cast<const char*>(&reuse),
-            sizeof(reuse));
+        const int exclusive = 1;
+        if (setsockopt(listen_socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0) {
+            const int code = CurrentSocketErrorCode();
+            CloseSocket(listen_socket);
+            freeaddrinfo(result);
+            throw std::runtime_error("cannot set SO_EXCLUSIVEADDRUSE on the listener: " + FormatSocketError(code));
+        }
 #else
+        const int reuse = 1;
         setsockopt(listen_socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif
 

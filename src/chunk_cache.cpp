@@ -1,6 +1,7 @@
 #include "chunkdb/chunk_store.hpp"
 
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunk_vars_storage.hpp"
 #include "statement_control.hpp"
@@ -69,8 +70,51 @@ class ScopeExit {
 };
 }
 
-std::shared_ptr<ChunkStore::LargeChunk> ChunkStore::GetOrCreateLargeChunk(const LargeChunkCoord& large_coord) {
-    std::lock_guard lock(large_chunks_mutex_);
+void ChunkStore::CacheLockWait::Wake() noexcept {
+    std::lock_guard lock(mutex);
+    changed.notify_all();
+}
+
+bool ChunkStore::CacheMutex::lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
+    if (mutex_.try_lock()) return true;
+    // Count the waiter before rechecking the mutex. The native unlock either
+    // precedes that check or notifies through the wait channel.
+    waiters_.fetch_add(1U);
+    ScopeExit leave([&] { waiters_.fetch_sub(1U); });
+#ifdef CHUNKDB_FAILPOINTS
+    if (const auto* hook = wait_.before_wait_for_tests.load(std::memory_order_acquire)) (*hook)();
+#endif
+    const std::stop_callback wake(stop, [this] { wait_.Wake(); });
+    std::unique_lock registration(wait_.mutex);
+    bool acquired = false;
+    const auto ready = [&] {
+        return stop.stop_requested() || (acquired = mutex_.try_lock());
+    };
+    if (deadline) (void)wait_.changed.wait_until(registration, *deadline, ready);
+    else wait_.changed.wait(registration, ready);
+    return acquired;
+}
+
+std::unique_lock<ChunkStore::CacheMutex> ChunkStore::LockCache(
+    CacheMutex& mutex, std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
+    if (!deadline && !stop.stop_possible()) return std::unique_lock(mutex);
+    if (deadline) stop = StatementStopToken();
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (mutex.lock_wait(deadline, stop)) lock = std::unique_lock(mutex, std::adopt_lock);
+    CheckStatementCancellation();
+    if (deadline) {
+        if (!lock.owns_lock() || std::chrono::steady_clock::now() >= *deadline)
+            throw TransactionConflictError(TxnConflictReason::kDuration,
+                "the transaction's duration limit passed during cache admission");
+    } else if (stop.stop_requested()) {
+        throw std::runtime_error("chunk cache admission cancelled");
+    }
+    return lock;
+}
+
+std::shared_ptr<ChunkStore::LargeChunk> ChunkStore::GetOrCreateLargeChunk(const LargeChunkCoord& large_coord,
+    std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
+    const auto lock = LockCache(large_chunks_mutex_, deadline, stop);
     auto it = large_chunks_.find(large_coord);
     if (it != large_chunks_.end()) {
         return it->second;
@@ -80,7 +124,7 @@ std::shared_ptr<ChunkStore::LargeChunk> ChunkStore::GetOrCreateLargeChunk(const 
     PauseCacheForTests(CachePausePoint::kLargeChunkAfterReservation,
         {large_coord.x, large_coord.y, large_coord.z});
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_LARGE_CHUNK_AFTER_RESERVATION_ONCE")) throw std::bad_alloc();
-    auto created = std::make_shared<LargeChunk>(std::move(reservation));
+    auto created = std::make_shared<LargeChunk>(std::move(reservation), cache_lock_wait_);
     bool registered = false;
     ScopeExit rollback([&] {
         if (registered) large_chunks_.erase(large_coord);
@@ -93,16 +137,21 @@ std::shared_ptr<ChunkStore::LargeChunk> ChunkStore::GetOrCreateLargeChunk(const 
     return created;
 }
 
-void ChunkStore::RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected) {
+void ChunkStore::RetireEmptyLargeChunk(const LargeChunkCoord& coord, const std::shared_ptr<LargeChunk>& expected,
+    bool nonblocking) {
     {
-        std::lock_guard registry(large_chunks_mutex_);
+        auto registry = nonblocking ? std::unique_lock(large_chunks_mutex_, std::try_to_lock)
+                                    : std::unique_lock(large_chunks_mutex_);
+        if (!registry.owns_lock()) return;
         const auto found = large_chunks_.find(coord);
         if (found == large_chunks_.end() || found->second != expected) return;
-        std::lock_guard container(expected->mutex);
+        auto container = nonblocking ? std::unique_lock(expected->mutex, std::try_to_lock)
+                                     : std::unique_lock(expected->mutex);
+        if (!container.owns_lock()) return;
         if (!expected->chunks.empty()) return;
         expected->retired = true;
         RemoveLargeChunkFromEvictionRing(coord);
-        large_chunks_.erase(found);
+        large_chunks_.erase_at(found);
     }
     PauseCacheForTests(CachePausePoint::kLargeChunkAfterRetirement, {coord.x, coord.y, coord.z});
 }
@@ -120,6 +169,7 @@ void ChunkStore::RegularChunkDeleter::operator()(RegularChunk* chunk) const noex
         }
     }
     if (registry->cache_bytes) registry->cache_bytes->fetch_sub(chunk->cache_charge, std::memory_order_relaxed);
+    registry->table_cache_bytes.fetch_sub(chunk->cache_charge, std::memory_order_relaxed);
     delete chunk;
 }
 
@@ -136,9 +186,9 @@ void ChunkStore::RechargeCacheLocked(RegularChunk& chunk) noexcept {
     if (!chunk.cache_owned) return;
     const std::size_t charge = ChunkCacheAllocationBytes(chunk);
     if (charge == chunk.cache_charge) return;
-    auto& bytes = *resources_->cache_bytes_;
-    if (charge > chunk.cache_charge) bytes.fetch_add(charge - chunk.cache_charge, std::memory_order_relaxed);
-    else bytes.fetch_sub(chunk.cache_charge - charge, std::memory_order_relaxed);
+    const auto delta = static_cast<std::uint64_t>(charge) - static_cast<std::uint64_t>(chunk.cache_charge);
+    resources_->cache_bytes_->fetch_add(delta, std::memory_order_relaxed);
+    live_chunk_instances_->table_cache_bytes.fetch_add(delta, std::memory_order_relaxed);
     chunk.cache_charge = charge;
 }
 
@@ -177,15 +227,17 @@ std::shared_ptr<const void> ChunkStore::TakeChunkFromCacheForTests(std::int64_t 
                 throw std::logic_error("TakeChunkFromCacheForTests takes only a never-written chunk");
             }
         }
-        chunk = std::move(it->second);
-        large_chunk->chunks.erase(it);
+        chunk = it->second;
+        large_chunk->chunks.erase_at(it);
     }
     loaded_chunk_count_.fetch_sub(1, std::memory_order_relaxed);
     resources_->loaded_chunks_.fetch_sub(1, std::memory_order_relaxed);
     return chunk;
 }
 
-std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(const ChunkCoord& chunk_coord) {
+std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
+    const std::function<void()>& read_checkpoint,
+    std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {
     const LargeChunkCoord large_coord = geometry_.ChunkToLarge(chunk_coord);
 
     bool inserted = false;
@@ -196,7 +248,8 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
     std::shared_ptr<RegularChunk> previous_instance;
     std::shared_ptr<LargeChunk> large_chunk;
     ScopeExit failed_load([&] {
-        if (large_chunk) RetireEmptyLargeChunk(large_coord, large_chunk);
+        // A time-limited commit or cancelled build must not wait again on unwind.
+        if (large_chunk) RetireEmptyLargeChunk(large_coord, large_chunk, deadline.has_value() || stop.stop_possible());
     });
     std::uint64_t loaded_now = 0U;
     // A read-only store loads a missing chunk with the large chunk unlocked:
@@ -206,8 +259,8 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
     std::optional<LoadedChunkPayload> read_only_load;
     while (true) {
         large_chunk.reset();
-        large_chunk = GetOrCreateLargeChunk(large_coord);
-        std::unique_lock lock(large_chunk->mutex);
+        large_chunk = GetOrCreateLargeChunk(large_coord, deadline, stop);
+        auto lock = LockCache(large_chunk->mutex, deadline, stop);
         if (large_chunk->retired) {
             // The empty-container cleanup dropped this object from
             // `large_chunks_` while we were waiting for its mutex. Inserting
@@ -224,7 +277,9 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
                 read_only_load = LoadChunkPayload(chunk_coord, true);
                 continue;
             }
-            auto loaded = read_only_load.has_value() ? std::move(*read_only_load) : LoadChunkPayload(chunk_coord, true);
+            if (!read_only_load) PauseCacheForTests(CachePausePoint::kColdChunkBeforeLoad, chunk_coord);
+            auto loaded = read_only_load.has_value() ? std::move(*read_only_load)
+                : LoadChunkPayload(chunk_coord, true, {}, read_checkpoint);
             // An image without a WAL may be of an earlier schema version.
             BringChunkColumnsToSchema(geometry_, loaded.schema_version, geometry_.chunk_schema().version, &loaded.chunk_columns);
             BringToCurrentSchema(geometry_, loaded.schema_version, loaded.presence_bitmap, &loaded.payload, &loaded.vars);
@@ -259,7 +314,7 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
             selected->cache_owned = true;
             RechargeCacheLocked(*selected);
             const auto published = large_chunk->chunks.emplace(chunk_coord, selected).first;
-            ScopeExit rollback_chunk([&] { large_chunk->chunks.erase(published); });
+            ScopeExit rollback_chunk([&] { large_chunk->chunks.erase_at(published); });
             // Two live objects for one chunk mean writes made through the
             // older one can be discarded by whoever checkpoints from the
             // newer, silently losing acknowledged writes. It is cheap to
@@ -304,13 +359,21 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
     if (access_mode_ == AccessMode::kReadOnly && !inserted) {
         RefreshReadOnlyChunk(chunk_coord, *selected);
     }
+    failed_load.Dismiss();
+    if (deadline && inserted) {
+        // A raw filesystem read cannot be interrupted here. Honor any
+        // deadline or stop it crossed before starting eviction work.
+        CheckStatementCancellation();
+        if (std::chrono::steady_clock::now() >= *deadline)
+            throw TransactionConflictError(TxnConflictReason::kDuration,
+                "the transaction's duration limit passed during cache admission");
+    }
     if (!inserted) TouchChunk(selected);
     if (inserted) {
         if (loaded_now > resources_->max_loaded_chunks_ || CacheBytesOverLimit()) {
             RequestEviction();
         }
     }
-    failed_load.Dismiss();
     return selected;
 }
 
@@ -368,21 +431,23 @@ std::vector<std::uint8_t> ChunkStore::EmptyPresenceBitmap() const {
 }
 
 ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& chunk_coord, bool authoritative_prefix,
-    const std::shared_ptr<ChunkCoordinateIndex>& recovery_index) {
+    const std::shared_ptr<ChunkCoordinateIndex>& recovery_index, const std::function<void()>& read_checkpoint) {
     std::vector<WalFrameBoundary> boundaries;
     // A read-only store archives nothing, so it keeps no WAL prefixes.
     const bool track_prefix =
         access_mode_ == AccessMode::kReadWrite && feed_slots_ && feed_slots_->ArchiveRequired();
-    const auto token = track_prefix ? feed_slots_->prefix_index().BeginSeed(chunk_coord) : FeedWalPrefixIndex::SeedToken{};
+    FeedWalPrefixIndex::SeedToken token;
     bool prefix_seeded = false;
     const auto seed = [&] {
-        if (!track_prefix || prefix_seeded) return;
+        if (!track_prefix || prefix_seeded || (authoritative_prefix && boundaries.empty())) return;
         feed_slots_->prefix_index().SeedReplay(chunk_coord, boundaries, authoritative_prefix ? nullptr : &token,
             {}, &checkpoint_publish_mutex_);
         prefix_seeded = true;
     };
     const auto wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
     const auto data_path = ChunkDataPath(data_dir_, geometry_, chunk_coord);
+    if (track_prefix && !authoritative_prefix && std::filesystem::exists(wal_path))
+        token = feed_slots_->prefix_index().BeginSeed(chunk_coord);
     const bool writable = access_mode_ != AccessMode::kReadOnly;
     LoadedChunkPayload loaded{
         .payload = EmptyPayload(),
@@ -413,7 +478,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
             LoadStableReadOnlyChunkDiskSnapshot(
                 data_path,
                 wal_path,
-                ConditionalIntentPathForWal(data_dir_, wal_path),
+                ConditionalIntentPath(data_dir_, geometry_, chunk_coord),
                 ConditionalIntentDirectory(data_dir_),
                 snapshot_generation_path_,
                 snapshot_generation_record_seen_,
@@ -433,9 +498,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
                 [&] { if (!recovery_index) retained_index = RetainedIndexForSnapshot(); });
         loaded.read_only_generation = snapshot.generation;
         if (!recovery_index && retained_index) {
-            std::lock_guard lock(coordinate_index_refresh_mutex_);
-            if (!read_only_retained_index_ || read_only_retained_index_->inventory_generation() < retained_index->inventory_generation())
-                read_only_retained_index_ = retained_index;
+            RememberReadOnlyRetainedIndex(retained_index);
         }
 
         // An image or a WAL names its store; an absent chunk does not, so a
@@ -643,7 +706,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
             &loaded.presence_bitmap,
             &loaded.vars,
             track_prefix ? &boundaries : nullptr,
-            &loaded.chunk_columns, {}, loaded.commit_time_ms, retained_boundary ?
+            &loaded.chunk_columns, read_checkpoint, loaded.commit_time_ms, retained_boundary ?
                 std::optional{WalKnownIdentity{retained_boundary->revision, retained_boundary->commit_time_ms}} : std::nullopt);
         wal_input.close();
         if (loaded.revision != 0U || replay.applied_frames != 0U)
@@ -658,7 +721,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
                     {"chunk_y", std::to_string(chunk_coord.y)},
                     {"bytes", std::to_string(wal_bytes)},
                 });
-            if (writable) {
+            if (writable && !durability_poisoned_.load(std::memory_order_acquire)) {
                 TrimWalForAppend(chunk_coord, wal_path, 0U);
             }
             finish();
@@ -709,7 +772,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
             loaded.commit_time_ms = replay.commit_time_ms;
         }
         if (writable) {
-            if (replay.tail_truncated_or_corrupt) {
+            if (replay.tail_truncated_or_corrupt && !durability_poisoned_.load(std::memory_order_acquire)) {
                 // Publish the fully validated prefix before trim invalidates
                 // a concurrent cold seed. Catch-up must not see an unknown
                 // entry between repair and this load's return.
@@ -729,6 +792,7 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
 }
 
 void ChunkStore::TrimWalForAppend(const ChunkCoord& chunk_coord, const std::filesystem::path& wal_path, std::size_t keep_bytes) {
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);
     std::lock_guard publish_lock(checkpoint_publish_mutex_);
     const bool strict =

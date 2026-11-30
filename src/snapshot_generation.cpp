@@ -34,6 +34,7 @@
 #include "chunkdb/zrle.hpp"
 
 #include "snapshot_generation.hpp"
+#include "shared_file_input.hpp"
 #include "txn_history.hpp"
 #include "file_permissions.hpp"
 
@@ -63,7 +64,6 @@ constexpr std::uint64_t kReadOnlySnapshotBackoffMaxUs = 20'000;
 constexpr std::string_view kSnapshotGenerationFile = "chunkdb.snapshot";
 constexpr std::array<std::uint8_t, 4> kSnapshotGenerationMagic = {
     'C', 'K', 'S', 'G'};
-constexpr std::size_t kSnapshotGenerationRecordSize = 16;
 thread_local std::vector<ChunkStore*> g_snapshot_write_stack;
 
 // A snapshot artifact that exists but cannot be read *right now*. On Windows
@@ -416,15 +416,10 @@ class MappedSnapshotCounter {
     return {session, state};
 }
 
-void CrashAtSnapshotFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        ExitAbruptly(86);
-    }
-}
 
+template <typename Reader>
 [[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(
-    const std::filesystem::path& path,
-    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>* reader = nullptr) {
+    const std::filesystem::path& path, const Reader& reader) {
     std::error_code status_ec;
     const auto status = std::filesystem::symlink_status(path, status_ec);
     if (status_ec == std::errc::no_such_file_or_directory ||
@@ -444,8 +439,11 @@ void CrashAtSnapshotFailpoint(const char* key) {
     try {
         return {
             .present = true,
-            .bytes = reader == nullptr ? LoadFile(path) : (*reader)(path),
+            .bytes = reader(path),
         };
+    } catch (const FileSizeLimitError&) {
+        // A present fixed record with an invalid extent is malformed.
+        return {.present = true, .bytes = {}};
     } catch (const std::exception& load_error) {
         // An atomic replacement/removal between status and open is namespace
         // instability, not proof of damage. If the path is now absent, record
@@ -467,6 +465,14 @@ void CrashAtSnapshotFailpoint(const char* key) {
             "read-only snapshot cannot read artifact " + path.string() +
             ": " + load_error.what());
     }
+}
+
+[[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(const std::filesystem::path& path) {
+    return ReadArtifactForSnapshot(path, [](const auto& artifact) { return LoadFile(artifact); });
+}
+
+[[nodiscard]] ReadOnlyArtifactSnapshot ReadSnapshotGenerationForSnapshot(const std::filesystem::path& path) {
+    return ReadArtifactForSnapshot(path, [](const auto& artifact) { return LoadFile(artifact, kSnapshotGenerationRecordSize); });
 }
 
 // The table's pending transaction intents, in name order. They are rare
@@ -498,7 +504,7 @@ void CrashAtSnapshotFailpoint(const char* key) {
     std::sort(names.begin(), names.end());
     std::vector<ReadOnlyArtifactSnapshot> intents;
     for (const auto& name : names) {
-        auto intent = ReadArtifactForSnapshot(intent_dir / name, &read_intent);
+        auto intent = ReadArtifactForSnapshot(intent_dir / name, read_intent);
         if (intent.present) {
             intents.push_back(std::move(intent));
         }
@@ -518,11 +524,11 @@ void CrashAtSnapshotFailpoint(const char* key) {
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation) {
     ReadOnlyChunkDiskSnapshot snapshot;
-    snapshot.image = ReadArtifactForSnapshot(data_path, &image_reader);
+    snapshot.image = ReadArtifactForSnapshot(data_path, image_reader);
     observation(collection, ReadOnlySnapshotArtifact::kImage);
     snapshot.wal = ReadArtifactForSnapshot(wal_path);
     observation(collection, ReadOnlySnapshotArtifact::kWal);
-    snapshot.intent = ReadArtifactForSnapshot(intent_path);
+    snapshot.intent = ReadArtifactForSnapshot(intent_path, ReadConditionalIntentBytes);
     snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
     observation(collection, ReadOnlySnapshotArtifact::kIntent);
     return snapshot;
@@ -531,7 +537,7 @@ void CrashAtSnapshotFailpoint(const char* key) {
 [[nodiscard]] SnapshotGenerationObservation ReadSnapshotGeneration(
     const std::filesystem::path& path,
     bool record_required) {
-    const auto artifact = ReadArtifactForSnapshot(path);
+    const auto artifact = ReadSnapshotGenerationForSnapshot(path);
     if (!artifact.present) {
         // Generation zero is the implicit stable epoch of a store no writer
         // has opened yet. A writer durably creates an odd record before it
@@ -815,7 +821,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     }
 
     const auto artifact =
-        ReadArtifactForSnapshot(snapshot_generation_path_);
+        ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
     std::uint64_t persisted = 0;
     if (artifact.present &&
         !TryParseSnapshotGenerationRecord(
@@ -835,7 +841,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
         // not run, and only a writer runs it.
         if ((persisted & 1U) != 0U &&
             !SnapshotWriterLease(SnapshotLeasePath(data_dir_, false), SnapshotWriterLease::Role::kReader).WriterPresent()) {
-            const auto again = ReadArtifactForSnapshot(snapshot_generation_path_);
+            const auto again = ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
             std::uint64_t current = 0;
             if (again.present && !TryParseSnapshotGenerationRecord(again.bytes, &current)) {
                 throw std::runtime_error(
@@ -891,7 +897,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     }
     snapshot_generation_ = recovery_generation;
     snapshot_generation_record_seen_ = true;
-    CrashAtSnapshotFailpoint(
+    CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
 }
 
@@ -910,7 +916,7 @@ void ChunkStore::FinishSnapshotGenerationRecovery() {
         throw std::runtime_error(
             "injected snapshot generation end failure");
     }
-    CrashAtSnapshotFailpoint(
+    CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
     // Recovery has completed all artifact mutations. The durable session
     // remains odd until clean shutdown; live readers use this mapped bracket.
@@ -918,6 +924,10 @@ void ChunkStore::FinishSnapshotGenerationRecovery() {
     if (!snapshot_generation_mapping_->CompareExchange(expected, kGenerationEpochStep)) {
         throw std::logic_error("snapshot recovery counter was modified");
     }
+}
+
+bool ChunkStore::SnapshotGenerationFailed() const {
+    return snapshot_generation_mapping_ && snapshot_generation_mapping_->IsFailed();
 }
 
 void ChunkStore::BeginSnapshotGenerationWrite() {
@@ -942,7 +952,7 @@ void ChunkStore::BeginSnapshotGenerationWrite() {
         if (snapshot_generation_mapping_->CompareExchange(current, desired)) {
             if (first) {
                 stats_snapshot_generation_odd_publications_.fetch_add(1, std::memory_order_relaxed);
-                CrashAtSnapshotFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
             }
             break;
         }
@@ -962,7 +972,7 @@ void ChunkStore::FinishSnapshotGenerationWrite() {
                 AbandonSnapshotGenerationWrite(true);
                 throw std::runtime_error("injected snapshot generation end failure");
             }
-            CrashAtSnapshotFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
         }
         auto desired = current - kGenerationCountOne;
         if (last && !failed) desired = (desired + kGenerationEpochStep) & ~kGenerationOdd;
@@ -994,6 +1004,10 @@ void ChunkStore::CloseSnapshotGeneration() noexcept {
     if (!snapshot_generation_mapping_ ||
         (snapshot_generation_mapping_->Load() & (kGenerationOdd | kGenerationFailed | kGenerationCountMask)) != 0U) return;
     try {
+        // A coherent session can still be closed after WAL durability
+        // failed. The close record only certifies read-only coherence.
+        const ScopedDurabilitySync sync_scope(
+            durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
         AtomicWrite(snapshot_generation_path_,
             SerializeSnapshotGenerationRecord(snapshot_generation_ + 1U),
             /*fsync_file=*/true, /*fsync_directory=*/true,

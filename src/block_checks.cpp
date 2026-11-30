@@ -8,6 +8,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/geometry.hpp"
 #include "expr.hpp"
+#include "txn_block_rows.hpp"
 
 namespace chunkdb {
 
@@ -126,7 +127,12 @@ bool BlockChecks::Fails(
             value = DecodeColumnValue(column, scratch.bytes.data());
         }
     }
-    expr::Inputs inputs{.exists = true, .block = scratch.values};
+    return FailsValues(check, coord, block, scratch.values);
+}
+
+bool BlockChecks::FailsValues(const Planned& check, const ChunkCoord& coord, std::size_t block,
+    std::span<const ColumnValue> values) const {
+    expr::Inputs inputs{.exists = true, .block = values};
     const auto refusal = [&](const std::exception& error) {
         return "CHECK " + check.check.name + " cannot be evaluated for " + DescribeBlock(coord, block) + ": " + error.what();
     };
@@ -154,9 +160,29 @@ bool BlockChecks::Fails(
 void BlockChecks::Require(
     const Planned& check, const ChunkCoord& coord, const Source& source, std::size_t block, Scratch& scratch) const {
     if (!Fails(check, coord, source, block, scratch)) return;
+    ThrowFailure(check, coord, block);
+}
+
+void BlockChecks::ThrowFailure(const Planned& check, const ChunkCoord& coord, std::size_t block) const {
     throw CheckFailedError(check.check.name,
         DescribeBlock(coord, block) + " fails CHECK " + check.check.name + " (" + check.check.expression + ")" +
             (check.pending ? ", which ADD CHECK is checking" : ""));
+}
+
+void BlockChecks::RequireTxnBlock(const ChunkCoord& coord, std::size_t block, const TxnBlockRow& row,
+    const TxnBlockRow* before, bool defer_commit_time) const {
+    if (!row.present) return;
+    std::vector<ColumnValue> values(layout_->schema().columns.size());
+    for (const auto& check : checks_) {
+        if (defer_commit_time && check.reads_commit_time) continue;
+        if (before && before->present &&
+            std::none_of(check.columns.begin(), check.columns.end(), [&](std::size_t index) {
+                return before->cells[index] != row.cells[index];
+            })) continue;
+        for (const auto index : check.columns)
+            values[index] = DecodeTxnBlockCell(layout_->schema().columns[index], row.cells[index]);
+        if (FailsValues(check, coord, block, values)) ThrowFailure(check, coord, block);
+    }
 }
 
 bool BlockChecks::Differs(

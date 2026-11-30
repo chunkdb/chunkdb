@@ -163,7 +163,11 @@ Inventory tests cover wrong kinds and lengths, a same-length different inventory
 Journal tests cover exact creation syncs, refused re-creation, arrivals and substitutions during publication, symlinked and redirected names, read-only refusal, stale ends, invalid records, appends after a tail and fencing after an injected sync failure.
 Canonical-root tests cover installation, idempotent re-admission with fresh syncs, refusal of ACTIVE, foreign-scope and generation-two roots, identical and foreign arrivals and substitution.
 Crash children stop after the stage, leaf and directory syncs of journal creation and the temporary, root and directory syncs of installation, then require an absent name or the exact bytes; they model a process crash, while sync order is checked by observer counts.
-No test can inject a failed journal write or a change during a native scan, so those fences are checked by review only.
+Journal append crash children stop after each decision and receipt append and sync, and after the inventory temporary, published file and directory syncs.
+The journal file's post-sync observer drives both sync stops. Append stops and inventory staging check the number of journal syncs already completed.
+Reopening against the original inventory finds only uncertified records beyond its original cut. A visible new inventory checks against the exact complete journal prefix and remains unselected under the canonical INACTIVE root.
+Failed journal writes and changes during a native journal scan have review coverage only.
+Live-WAL discovery tests cover an append to an open WAL and, on POSIX, replacement of its canonical name during the scan. They also replace an already visited WAL while a later table is being scanned and require the final binding check to refuse it.
 Isolated omission controls target no-follow and native type admission, digest and measured-length checks, namespace scope, correct writer ownership and publication ordering.
 Pure identity checks distinguish equal low 64-bit IDs with different upper halves, and native Windows hard links and distinct files validate the full identity query.
 Native and GCC focused tests precede platform CI, including actual Windows sharing and reparse behavior; no local speed measurements are involved.

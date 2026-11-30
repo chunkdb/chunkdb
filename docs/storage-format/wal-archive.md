@@ -1,0 +1,39 @@
+# WAL archive
+
+With `--archive-dir` or `--archive-command`, `data_dir/.chunkdb.archive/` holds the files waiting to be shipped, the chain file, the time floor and the last published catalog snapshot. See the [design](../design/WAL_ARCHIVE.md).
+Each pass hard-links every sealed segment of `.chunkdb.feed/`, its `.base` descriptor and its pinned `.chk` image if the descriptor requires one into `table.<epoch hex32>/`. It checks the required files and syncs the links before slot retention may remove the `.chunkdb.feed/` names.
+A changed table manifest is staged there as `table.<schema version>.<SHA-256>.manifest`; a changed users file and migrations ledger are staged in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits.
+Archive files keep the same relative names and are written once: `--archive-dir` copies to `.<name>.copy`, syncs it, renames it without replacing and syncs the directory.
+An existing file counts as shipped after a byte-for-byte comparison and a sync of the file and its directory.
+
+After shipping a pass's files, the pass writes its seal record `directory.<id>/seal.<capture Unix ms, 20 digits>` to staging with file and directory sync, ships it, atomically replaces `chain`, and then removes the staged record and the staged files it lists.
+A writer start with archiving first ships a staged record again, points `chain` at it and removes it; a writer start without archiving removes `.chunkdb.archive/` before tables open.
+Offline quarantine durably removes `.chunkdb.archive/` before removing live chunk files.
+A start also removes staged entries it does not recognize and names starting with `.` or containing `.tmp.`.
+
+A seal record:
+
+1. `CKAS`, format `u16` (4 without time certification, 5 with it), zero `u16`, data-directory id (16 bytes), capture time in Unix ms `u64`, predecessor's capture time `u64` (zero at a chain start, else below the capture time), and nonzero chain ID (16 bytes).
+2. Users file name and ledger file name, each length `u8` and name, empty when absent; table count `u32`.
+3. Per table: state `u8` (`0` unsealed, `1` sealed, `2` busy, `3` fenced, `4` detached), flags `u8` (`0x1` position present), name length `u8` and name (empty for detached files), epoch (16 bytes), revision `u64` and time bound in Unix ms `u64` (both zero without `0x1`), schema version `u64`, manifest name length `u8` and name, fence reason length `u8` and text, file count `u32`, the file entries, then the retained deletion floor `u64`. A newly sealed table records its current floor. Other entries write zero.
+4. Per file: name length `u16` and name, length `u64`, CRC32 of the whole file `u32`, then SHA-256 of the whole file (32 bytes).
+5. The publisher records a 32-byte SHA-256 coverage digest over the preceding bytes, followed by a CRC32 over the record including the coverage digest. This covers the listed file digests and the predecessor's capture time. A reader checks both values.
+
+A table name and a known epoch each appear at most once; after a failed rename, a second fenced name for the same epoch carries no epoch, position or file list.
+Metadata names use their exact writer spelling and bind to the file bytes by SHA-256. A table inventory accepts canonical WAL segment names, base descriptor names, pinned image names (`C_<coordinates>.<first>.chk`) and content-named table manifests. An image base of a segment used for restore must match its descriptor's identity, length and SHA-256.
+The fence reason is present only for fenced tables and may not contain NUL, CR or LF; an unknown epoch is all zero and is allowed only for a fenced name with no manifest or files.
+A missing manifest has schema version zero and no position; a sealed table always has a position, while an unsealed, busy or fenced table may carry its last published position and the manifest for that position.
+A sealed table's revision S means every frame at or below it is in a segment listed by this record or an earlier one of its chain. Retention can also re-list an older segment in a later record.
+Format 5 uses the same layout as 4 and gives a positive time bound B in a sealed entry its certified meaning. Every later frame of that table has a commit time at or above B. Zero means the seal carries revision coverage only. Followers always use zero. Format-3 and format-4 time bounds are insufficient for timestamp restore.
+`chain` starts with `CKAC`, format `u16`, zero `u16`, data-directory id, and the last published record's nonzero capture time `u64`. Format 1 ends with CRC32 over the first 32 bytes. Format 2 is 44 bytes and inserts the nonzero published time floor `u64` before the CRC32. The checksum covers every preceding byte. The writer uses format 2 when publishing a format-5 seal.
+`session` binds the chain ID (16 bytes) to the ASCII `destination.<SHA-256>` name of the canonical destination path or exact shell command with its mode, followed by the number of destination parent directory syncs as `u32`, the four bytes `CKA4`, and a CRC32 over the preceding bytes. Format-3 writers use the same record without `CKA4`. A writer upgrades that record durably before starting the covered-seal publisher.
+`retention` is a local CKBP version 1 record. Its paths name seals, segments, descriptors and pinned images awaiting removal in the bound destination. It records no tables and stores zero lengths and checksums.
+`time-floor` is local to the chain. Its 16 bytes are `CKVR`, a nonzero Unix millisecond floor `u64`, and a CRC32 `u32` over the first 12 bytes. The writer syncs the floor before staging any seal that relies on it. A continuing time archive refuses startup if the file is missing or damaged, or if the floor is below the published chain floor or a staged seal's bound.
+Starting with archiving enables directory incompatibility bit `0x800` (`wal_archive`). `ENABLE FEATURE 'wal_archive_time'` sets directory bit `0x4000`. A subsequent start with archiving uses time certificates. Both bits remain set when the current chain ends.
+`last` is a local format-3 seal record with the file lists and detached entries omitted. Format 3 omits file digests, deletion floors and the seal coverage digest. The original format-3 archiver did not ship pinned images. Exact-seal restore accepts formats 3, 4, and 5. With format 3 it uses the recorded file CRCs and replay boundaries. Revision restore requires format 4 or 5, and time restore requires format 5, starting at the backup anchor. Revision and time selection also check the subsequent seal records of that chain.
+
+Retention takes k, the newest record in the current chain captured before the new seal's capture time minus `--archive-retention-ms`, and considers earlier records oldest first.
+If an older segment still needs protection for an unavailable table or an epoch present only in the newest catalog, the new record re-lists its segment, descriptor and pinned image when listed before the older record can be pruned.
+If those files were listed by a format-3 seal, retention keeps that seal and its successor chain while it still needs to preserve the files.
+For a table sealed both at k and now, an older record containing a segment above k's seal point still holds the pruning boundary.
+Retention durably removes pruned records before removing segments, descriptors and pinned images listed by no kept record. Manifests, users and ledger files stay.

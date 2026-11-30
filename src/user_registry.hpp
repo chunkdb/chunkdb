@@ -130,15 +130,6 @@ class UserRegistry {
     void Revoke(const std::string& name, const std::string& table, std::optional<Right> right, std::uint8_t server_rights = 0U);
     // Removes the grants on a dropped table; prefix and `*` grants stay.
     void ForgetTable(const std::string& table);
-    // The right each user held on a table before CopyTableGrants changed it,
-    // or none.
-    using TableGrants = std::map<std::string, std::optional<Right>>;
-    // Gives `to` the grants on `from`, keeping a user's higher right where
-    // both have one, for a table renamed from `from` to `to`. Sets `previous`
-    // to what RestoreTableGrants needs to take the change back, also when it
-    // throws UsersOutcomeUnknownError.
-    void CopyTableGrants(const std::string& from, const std::string& to, TableGrants& previous);
-    void RestoreTableGrants(const std::string& to, const TableGrants& previous);
     [[nodiscard]] const std::filesystem::path& data_dir() const noexcept { return data_dir_; }
     void SetMigrationHealth(std::shared_ptr<MigrationHealth> health);
     void SetMigrationTestHook(MigrationTestHook* hook) noexcept { test_hook_.store(hook, std::memory_order_release); }
@@ -192,16 +183,15 @@ class UserRegistry {
     std::vector<std::weak_ptr<const std::function<void()>>> listeners_;
 };
 
-// Whether one logged-in user still has READ on one table, and ADMIN on `*`
-// when the watch needs it, for a watch that outlives the statement that
-// checked it. While the users are unchanged a
+// Whether one logged-in user still has the rights for a table, replication,
+// or catalog watch. While the users are unchanged a
 // check is one atomic load and compare; after a change it looks up that
 // user and table in the published rights view, without the registry lock.
 // A lost right or user stays lost. One thread checks.
 class ReadRightCheck {
   public:
     enum class State : std::uint8_t { kHeld, kNoRight, kNoUser };
-    // `generation` is the registry generation at which READ was confirmed.
+    // `generation` is the registry generation at which the right was confirmed.
     ReadRightCheck(std::shared_ptr<const UserRegistry> users, std::string user, std::uint64_t incarnation,
         std::string table, std::uint64_t generation) noexcept
         : users_(std::move(users)), user_(std::move(user)), table_(std::move(table)),
@@ -219,6 +209,9 @@ class ReadRightCheck {
     // MANAGES USERS too when `manages_users`. The table is empty.
     void RequireCatalog(bool manages_users) noexcept { catalog_ = true; catalog_users_ = manages_users; }
     [[nodiscard]] bool catalog() const noexcept { return catalog_; }
+    void RequireReplication() noexcept { replication_ = true; }
+    [[nodiscard]] bool replication() const noexcept { return replication_; }
+    [[nodiscard]] std::string_view missing_catalog_right() const noexcept { return missing_catalog_right_; }
 
   private:
     State Recheck(std::uint64_t generation);
@@ -227,10 +220,12 @@ class ReadRightCheck {
     const std::string table_;
     const std::uint64_t incarnation_;
     std::uint64_t generation_;
+    std::string_view missing_catalog_right_{};
     State state_ = State::kHeld;
     bool every_table_admin_ = false;
     bool catalog_ = false;
     bool catalog_users_ = false;
+    bool replication_ = false;
 };
 
 }  // namespace chunkdb

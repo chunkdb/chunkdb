@@ -16,10 +16,10 @@
 #include <vector>
 
 #include "checkpoint.hpp"
-#include "durability_io.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/logging.hpp"
+#include "durability_io.hpp"
 #include "store_manifest.hpp"
 #include "wal_writer.hpp"
 
@@ -67,7 +67,9 @@ void SyncEach(const std::vector<std::filesystem::path>& paths, const Sync& sync)
         }
         failed.store(true, std::memory_order_release);
     };
+    auto* const sync_state = ScopedDurabilitySync::Current();
     const auto work = [&]() noexcept {
+        const ScopedDurabilitySync sync_scope(sync_state);
         while (!failed.load(std::memory_order_acquire)) {
             const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
             if (index >= paths.size()) {
@@ -106,17 +108,16 @@ void SyncEach(const std::vector<std::filesystem::path>& paths, const Sync& sync)
 // checkpoint deleted the WAL) is skipped; durability of the removal is
 // covered by syncing the parent directory.
 void SyncFilesIfPresent(const std::vector<std::filesystem::path>& files) {
-    // Deterministic fault hook: fail one file sync, possibly on another
-    // thread, so a test can prove the failure still reaches the caller. It
-    // is read here, once, so the sync threads never touch the environment.
+#ifdef CHUNKDB_FAILPOINTS
+    // Read the environment once, on the barrier thread.
     std::atomic<bool> inject_failure{
         ConsumeFailpointEnv("CHUNKDB_FAILPOINT_BARRIER_FILE_SYNC_FAIL_ONCE")};
     SyncEach(files, [&inject_failure](const std::filesystem::path& path) {
-        if (inject_failure.exchange(false, std::memory_order_relaxed)) {
-            throw std::runtime_error("injected barrier file sync failure: " + path.string());
-        }
-        (void)SyncFilePathIfPresent(path);
+        (void)SyncFilePathIfPresent(path, inject_failure.exchange(false, std::memory_order_relaxed));
     });
+#else
+    SyncEach(files, [](const std::filesystem::path& path) { (void)SyncFilePathIfPresent(path); });
+#endif
 }
 
 void SyncDirIfPresent(const std::filesystem::path& path) {
@@ -456,11 +457,21 @@ void ChunkStore::ResumeBarrierBeforeDrainForTests() {
     durability_hook_cv_.notify_all();
 }
 
-void ChunkStore::ArmWalBoundarySyncPauseForTests() {
+void ChunkStore::ArmWalBoundarySyncPauseForTests(bool after_failure, std::size_t arrivals) {
+    if (arrivals == 0U) throw std::invalid_argument("WAL boundary pause requires at least one arrival");
     std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_sync_pause_remaining_ = arrivals;
+    wal_boundary_sync_pause_on_failure_ = after_failure;
     wal_boundary_sync_pause_reached_ = false;
     wal_boundary_sync_pause_resumed_ = false;
+    wal_boundary_sync_waiter_ = false;
     wal_boundary_sync_pause_armed_.store(true, std::memory_order_release);
+}
+
+bool ChunkStore::WaitForWalBoundarySyncWaiterForTests() {
+    std::unique_lock lock(durability_hook_mutex_);
+    return durability_hook_cv_.wait_for(lock, std::chrono::seconds(5),
+        [this] { return wal_boundary_sync_waiter_; });
 }
 
 bool ChunkStore::WaitForWalBoundarySyncPauseForTests() {
@@ -473,21 +484,69 @@ bool ChunkStore::WaitForWalBoundarySyncPauseForTests() {
 
 void ChunkStore::ResumeWalBoundarySyncForTests() {
     std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_sync_pause_armed_.store(false, std::memory_order_release);
     wal_boundary_sync_pause_resumed_ = true;
     durability_hook_cv_.notify_all();
 }
 
-void ChunkStore::PauseWalBoundarySyncForTests() {
+void ChunkStore::PauseWalBoundarySyncForTests(bool failed) {
     if (!wal_boundary_sync_pause_armed_.load(std::memory_order_acquire)) {
         return;
     }
     std::unique_lock lock(durability_hook_mutex_);
-    if (!wal_boundary_sync_pause_armed_.exchange(false, std::memory_order_acq_rel)) {
+    if (failed != wal_boundary_sync_pause_on_failure_ ||
+        !wal_boundary_sync_pause_armed_.load(std::memory_order_relaxed)) {
         return;
     }
-    wal_boundary_sync_pause_reached_ = true;
-    durability_hook_cv_.notify_all();
+    if (--wal_boundary_sync_pause_remaining_ == 0U) {
+        wal_boundary_sync_pause_armed_.store(false, std::memory_order_release);
+        wal_boundary_sync_pause_reached_ = true;
+        durability_hook_cv_.notify_all();
+    }
     durability_hook_cv_.wait(lock, [this] { return wal_boundary_sync_pause_resumed_; });
+}
+
+void ChunkStore::ArmWalBoundaryFailureAfterUnlockForTests() {
+    std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_failure_after_unlock_armed_ = true;
+    wal_boundary_failure_after_unlock_reached_ = false;
+    wal_boundary_failure_after_unlock_resumed_ = false;
+}
+
+bool ChunkStore::WaitForWalBoundaryFailureAfterUnlockForTests() {
+    std::unique_lock lock(durability_hook_mutex_);
+    return durability_hook_cv_.wait_for(lock, std::chrono::seconds(5),
+        [this] { return wal_boundary_failure_after_unlock_reached_; });
+}
+
+void ChunkStore::ResumeWalBoundaryFailureAfterUnlockForTests() {
+    std::lock_guard lock(durability_hook_mutex_);
+    wal_boundary_failure_after_unlock_resumed_ = true;
+    durability_hook_cv_.notify_all();
+}
+
+void ChunkStore::PauseWalBoundaryFailureAfterUnlockForTests() {
+    std::unique_lock lock(durability_hook_mutex_);
+    if (!std::exchange(wal_boundary_failure_after_unlock_armed_, false)) return;
+    wal_boundary_failure_after_unlock_reached_ = true;
+    durability_hook_cv_.notify_all();
+    durability_hook_cv_.wait(lock, [this] { return wal_boundary_failure_after_unlock_resumed_; });
+}
+
+std::unique_lock<detail::CheckedSharedMutex> ChunkStore::LockWalBoundarySyncCompletion() {
+    std::unique_lock lock(wal_boundary_sync_mutex_, std::defer_lock);
+#ifdef CHUNKDB_FAILPOINTS
+    if (!lock.try_lock()) {
+        {
+            std::lock_guard hook_lock(durability_hook_mutex_);
+            wal_boundary_sync_waiter_ = true;
+        }
+        durability_hook_cv_.notify_all();
+    }
+#endif
+    if (!lock.owns_lock()) lock.lock();
+    ThrowIfDurabilityPoisoned();
+    return lock;
 }
 
 void ChunkStore::ArmBarrierBeforeSyncPauseForTests() {
@@ -886,8 +945,8 @@ void ChunkStore::WalBarrier() {
     // artifacts out of the set to sync them itself, holding only the chunk.
     // Until its syncs end they are in flight, and the drain includes them, so
     // this barrier syncs them as well and never relies on a sync it does not
-    // wait for; a boundary that ended before the drain made them durable or
-    // put them back.
+    // wait for; a boundary that ended before the drain made them durable,
+    // put them back before any sync failure, or fenced the store.
     // Appends after the drain only add bytes behind the ones this barrier
     // must make durable, and a sync covers them whenever it runs. Setting the
     // floor before the syncs succeed only makes later checkpoints stricter.
@@ -947,6 +1006,7 @@ void ChunkStore::WalBarrier() {
     }
 
     try {
+        const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
         // Deterministic fault hook for barrier durability tests: fail after the
         // bookkeeping has been drained so the retry-retention path is exercised
         // without needing a real filesystem fault.
@@ -957,12 +1017,12 @@ void ChunkStore::WalBarrier() {
             throw SyncFailedError(std::system_error(EIO, std::generic_category(), "injected barrier fsync failure"));
         }
         (void)SyncUnsynced(drained);
+        const auto boundary_syncs = LockWalBoundarySyncCompletion();
         if (drained.overflow) stats_wal_barrier_full_syncs_.fetch_add(1, std::memory_order_relaxed);
     } catch (const SyncFailedError& error) {
         fail_sync(error, &drained);
-    } catch (...) {
-        // Restore the drained bookkeeping so a retried barrier still covers
-        // the artifacts this one failed to sync.
+    } catch (const std::exception&) {
+        // Preserve the drained work for a retry if the table is still healthy.
         RestoreUnsynced(std::move(drained));
         throw;
     }

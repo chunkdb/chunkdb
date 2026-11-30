@@ -1,4 +1,4 @@
-// Logins bound to their TLS connection over real sockets (docs/PROTOCOL.md):
+// Logins bound to their TLS connection over real sockets (docs/protocol/transport-and-greeting.md):
 // both channel binding types on TLS 1.3 and TLS 1.2, a relay that ends TLS
 // itself, and servers and users that take only bound logins.
 

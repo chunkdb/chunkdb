@@ -17,6 +17,8 @@
 
 #include "chunk_store_internal.hpp"
 #include "checkpoint.hpp"
+#include "durability_io.hpp"
+#include "shared_file_input.hpp"
 #include "change_feed.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/bit_codec.hpp"
@@ -57,9 +59,7 @@ constexpr auto kLastVersionReservationStart =
 // treated as damage, never as a fresh clock, so a lost or corrupted record can
 // never silently reset the clock and reissue an already-exposed token.
 constexpr std::array<std::uint8_t, 4> kVersionClockMagic = {'C', 'K', 'V', 'R'};
-constexpr std::size_t kVersionClockRecordSize = 16;
 constexpr std::array<std::uint8_t, 4> kInitializedMarkerMagic = {'C', 'K', 'I', 'D'};
-constexpr std::size_t kInitializedMarkerRecordSize = 16;
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeInitializedMarker() {
     std::vector<std::uint8_t> bytes;
@@ -158,12 +158,12 @@ void ChunkStore::InitializeVersionClock(bool store_preexisting, const std::error
             initialized_exists_ec.message());
     }
     if (initialized_marker_present) {
-        const auto marker_bytes = LoadFile(initialized_marker_path);
-        if (!IsValidInitializedMarker(marker_bytes)) {
-            throw std::runtime_error(
-                "initialized-store marker is invalid: " +
-                initialized_marker_path.string() +
-                "; run chunkdb_admin rebuild-version-clock to replace it");
+        const auto advice = "; run chunkdb_admin rebuild-version-clock to replace it";
+        try {
+            if (!IsValidInitializedMarker(LoadFile(initialized_marker_path, kInitializedMarkerRecordSize)))
+                throw std::runtime_error("initialized-store marker is invalid: " + initialized_marker_path.string() + advice);
+        } catch (const FileSizeLimitError& error) {
+            throw std::runtime_error("initialized-store marker is invalid: " + std::string(error.what()) + advice);
         }
     }
 
@@ -260,7 +260,7 @@ void ChunkStore::InitializeVersionClock(bool store_preexisting, const std::error
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_VERSION_READ_FAIL_ONCE")) {
                 throw std::runtime_error("injected version bookkeeping read failure");
             }
-            bytes = LoadFile(version_clock_path_);
+            bytes = LoadFile(version_clock_path_, kVersionClockRecordSize);
         }
     } catch (const std::exception& e) {
         // Present but unreadable: treat as damage, never as a reset
@@ -349,11 +349,13 @@ std::uint64_t ChunkStore::FeedStartClock(std::uint64_t clock) const noexcept {
 std::uint64_t ChunkStore::VersionClockCeilingForNameMove() {
     std::unique_lock lock(version_clock_mutex_);
     version_clock_extended_.wait(lock, [this] { return !version_clock_extension_in_flight_; });
-    // A failed directory sync can leave a higher record visible than the
-    // ceiling published to writers. Reopening after the move would use it.
+    ThrowIfDurabilityPoisoned();
+    // A publication interrupted before its directory sync can leave a
+    // higher record visible than the ceiling published to writers.
+    // Reopening after the move would use it.
     std::uint64_t recorded = 0U;
     if (std::filesystem::file_size(version_clock_path_) != kVersionClockRecordSize ||
-        !TryParseVersionClockRecord(LoadFile(version_clock_path_), &recorded)) {
+        !TryParseVersionClockRecord(LoadFile(version_clock_path_, kVersionClockRecordSize), &recorded)) {
         throw std::runtime_error("invalid version clock record before name move: " + version_clock_path_.string());
     }
     return std::max(recorded, version_clock_ceiling_.load(std::memory_order_relaxed));
@@ -369,7 +371,9 @@ void ChunkStore::WriteVersionClockCeiling(std::uint64_t ceiling) {
     // Persists the new ceiling before any token at or above the old one is
     // issued, so a crash can never leave issued tokens above the durable
     // ceiling.
+    ThrowIfDurabilityPoisoned();
     if (version_clock_pause_armed_.load(std::memory_order_acquire)) PauseVersionClockExtensionIfArmed();
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     AtomicWrite(
         version_clock_path_,
         SerializeVersionClockRecord(ceiling),
@@ -382,7 +386,7 @@ void ChunkStore::WriteVersionClockCeiling(std::uint64_t ceiling) {
             "CHUNKDB_FAILPOINT_VERSION_EXTENSION_AFTER_REPLACE_BEFORE_DIR_SYNC_ONCE" : nullptr,
         /*enable_generic_failpoints=*/false,
         /*before_replace=*/[] {
-            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_VERSION_EXTENSION_BEFORE_REPLACE_ONCE")) ExitAbruptly(86);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_VERSION_EXTENSION_BEFORE_REPLACE_ONCE");
         },
         /*after_replace_crash_failpoint=*/"CHUNKDB_FAILPOINT_CRASH_VERSION_EXTENSION_AFTER_REPLACE_ONCE");
 }
@@ -411,7 +415,8 @@ void ChunkStore::AdvanceVersionClockCeilingLocked(std::unique_lock<std::mutex>& 
     }
     const std::uint64_t ceiling = minimum + kVersionClockReservationBatch;
     version_clock_extension_in_flight_ = true;
-    // A failed write leaves the ceiling in place and lets the next waiter try.
+    // A failed write leaves the ceiling in place. Waiters can try a fresh
+    // publication if the store is still writable.
     struct FinishExtension {
         ChunkStore& store;
         std::unique_lock<std::mutex>& lock;
@@ -440,6 +445,7 @@ void ChunkStore::StartVersionClockExtension(std::uint64_t ceiling) {
 
 void ChunkStore::StartVersionClockExtensionLocked(std::uint64_t ceiling) {
     if (!version_clock_early_extensions_ || version_clock_extension_in_flight_ ||
+        durability_poisoned_.load(std::memory_order_acquire) ||
         version_clock_ceiling_.load(std::memory_order_acquire) != ceiling ||
         ceiling > kLastVersionReservationStart) {
         return;
@@ -467,12 +473,14 @@ void ChunkStore::RunVersionClockExtension(std::uint64_t ceiling) noexcept {
         WriteVersionClockCeiling(next);
         written = true;
     } catch (const std::exception& error) {
-        // Nothing was issued from the next range. The writer that reaches
-        // the ceiling writes the record itself and gets its own error.
-        // Failure to format or emit the warning cannot prevent that retry.
+        // Nothing was issued from the next range. A writer at the ceiling
+        // retries a failed preparation, or gets the error from the fence.
+        const bool fenced = durability_poisoned_.load(std::memory_order_acquire);
         try {
             LogMessage(
-                LogLevel::kWarn, LogComponent::kStore, "version clock extension failed; writers at the ceiling retry it",
+                LogLevel::kWarn, LogComponent::kStore,
+                fenced ? "version clock extension failed; the store is fail-closed"
+                       : "version clock extension failed; writers at the ceiling retry it",
                 {{"data_dir", data_dir_.string()}, {"error", error.what()}});
         } catch (const std::bad_alloc&) {
         } catch (const std::length_error&) {
@@ -543,12 +551,15 @@ void ChunkStore::StopVersionClockExtension() noexcept {
 void ChunkStore::ReserveReplicatedRevision(std::uint64_t revision) {
     // Like an ordinary reservation, the issued revision must be below the
     // durable ceiling. Its successor can equal the ceiling but cannot wrap.
+    ThrowIfDurabilityPoisoned();
     if (revision == std::numeric_limits<std::uint64_t>::max())
         throw std::invalid_argument("the push's revision is out of range");
     if (revision < version_clock_ceiling_.load(std::memory_order_acquire)) return;
     std::unique_lock lock(version_clock_mutex_);
-    while (revision >= version_clock_ceiling_.load(std::memory_order_acquire))
+    while (revision >= version_clock_ceiling_.load(std::memory_order_acquire)) {
         AdvanceVersionClockCeilingLocked(lock, revision);
+        ThrowIfDurabilityPoisoned();
+    }
 }
 
 std::uint64_t ChunkStore::NextChunkVersion() {
@@ -582,9 +593,11 @@ std::uint64_t ChunkStore::NextChunkVersion() {
                 ~RecordWait() { total.fetch_add(MicrosecondsSince(started), std::memory_order_relaxed); }
             } waiting{stats_version_clock_wait_us_};
             std::unique_lock lock(version_clock_mutex_);
+            ThrowIfDurabilityPoisoned();
             candidate = version_clock_.load(std::memory_order_seq_cst);
             if (candidate >= version_clock_ceiling_.load(std::memory_order_acquire)) {
                 AdvanceVersionClockCeilingLocked(lock, candidate);
+                ThrowIfDurabilityPoisoned();
                 candidate = version_clock_.load(std::memory_order_seq_cst);
             }
             continue;
@@ -630,13 +643,16 @@ void ChunkStore::RaiseVersionClockAbove(std::uint64_t revision) {
     if (version_clock_.load(std::memory_order_relaxed) > revision) {
         return;
     }
+    if (durability_poisoned_.load(std::memory_order_acquire)) return;
     std::unique_lock lock(version_clock_mutex_);
     const std::uint64_t next = revision + 1;
     while (version_clock_.load(std::memory_order_relaxed) <= revision &&
            next >= version_clock_ceiling_.load(std::memory_order_acquire)) {
+        if (durability_poisoned_.load(std::memory_order_acquire)) return;
         AdvanceVersionClockCeilingLocked(lock, next);
     }
-    if (version_clock_.load(std::memory_order_relaxed) > revision) {
+    if (durability_poisoned_.load(std::memory_order_acquire) ||
+        version_clock_.load(std::memory_order_relaxed) > revision) {
         return;
     }
     // NextChunkVersion takes tokens without this mutex, so the clock may have

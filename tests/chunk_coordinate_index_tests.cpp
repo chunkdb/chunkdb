@@ -61,7 +61,7 @@ ChunkState State(const Geometry& geometry, std::uint64_t revision, bool populate
 void Publish(ChunkCoordinateIndex& owner, const ChunkCoord& coord, ChunkCoordinateNode*& cached,
     bool populated, std::uint64_t revision) {
     auto reservation = owner.Prepare(coord, &cached);
-    reservation.Publish(populated, revision);
+    reservation.Publish(populated, revision, cached->present_blocks.load(), populated ? 1U : 0U);
 }
 void Retain(ChunkCoordinateIndex& owner, const ChunkCoord& coord, std::uint64_t revision) {
     owner.PublishTombstone({ChunkIndexKind::kDeleted, coord, revision, revision * 10U, 1U});
@@ -186,6 +186,31 @@ void DurableCutsAndOrphanAdmission() {
     AtomicWrite(path, damaged, true, true);
     Reject([&] { ChunkCoordinateIndex owner(directory.path(), geometry, kTable, false); });
     assert(LoadFile(path) == damaged);
+}
+
+void CollectionValidatesLivePredecessorBeforeAppend() {
+    test::ScopedTempDir directory("chunkdb-index-live-predecessor");
+    const auto geometry = Shape();
+    const ChunkCoord coord{};
+    const auto large = geometry.ChunkToLarge(coord);
+    assert(ChunkCoordinateIndex::InitializeEmpty(directory.path(), geometry, kTable));
+    const auto path = Log(directory.path(), geometry, coord);
+    auto bytes = SerializeChunkIndexHeader({kTable, geometry.dims(), large});
+    const auto hint = SerializeChunkIndexRecord({ChunkIndexKind::kLive, coord, 2U, 20U, 1U}, geometry, large);
+    bytes.insert(bytes.end(), hint.begin(), hint.end());
+    AtomicWrite(path, bytes, true, true);
+
+    ChunkCoordinateIndex owner(directory.path(), geometry, kTable, false);
+    owner.AdmitUnlistedLog(large);
+    owner.ObserveRecovered(coord, State(geometry, 2U));
+    owner.CompleteRecovery();
+    const auto inventory = LoadFile(directory.path() / kChunkIndexFileName);
+    Reject([&] { owner.PublishTombstone({ChunkIndexKind::kDeleted, coord, 2U, 21U, 1U}); });
+    assert(!owner.failed() && !owner.EmptyBoundary(coord));
+    assert(LoadFile(path) == bytes && LoadFile(directory.path() / kChunkIndexFileName) == inventory);
+    Retain(owner, coord, 2U);
+    ChunkCoordinateIndex reopened(directory.path(), geometry, kTable, false);
+    assert(reopened.EmptyBoundary(coord)->commit_time_ms == 20U);
 }
 
 void CompactionDropsOnlyItsExactBound() {
@@ -513,7 +538,8 @@ void ChangedPagesSkipUnchangedRuns() {
     // Recovery builds the same runs from observed identities.
     assert(ChunkCoordinateIndex::InitializeEmpty(directory.path() / "recovered", geometry, kTable));
     ChunkCoordinateIndex recovered(directory.path() / "recovered", geometry, kTable, false);
-    for (const auto& [coord, entry] : model) recovered.ObserveRecoveredIdentity(coord, entry.revision, entry.populated);
+    for (const auto& [coord, entry] : model)
+        recovered.ObserveRecoveredIdentity({coord, entry.revision, entry.populated, entry.populated ? 1U : 0U});
     for (const auto since : marks) ExpectChangedPages(recovered, model, since);
 }
 
@@ -627,7 +653,7 @@ void ReadOnlyRefreshRemovesAndReusesRuns() {
     Model model;
     std::uint64_t revision = 0U;
     for (std::int64_t y = 0; y < 400; ++y) {
-        reader.ObserveRecoveredIdentity({0, y}, ++revision, true);
+        reader.ObserveRecoveredIdentity({{0, y}, ++revision, true, 1U});
         model[{0, y}] = ModelEntry{.revision = revision, .populated = true};
     }
     const auto refresh = [&](const std::vector<RecoveredCoordinateIdentity>& updates) {
@@ -697,6 +723,7 @@ int main(int argc, char** argv) {
     }
     ReservationsAndRetainedIdentity();
     DurableCutsAndOrphanAdmission();
+    CollectionValidatesLivePredecessorBeforeAppend();
     CompactionDropsOnlyItsExactBound();
     InventoryGenerationNeverWraps();
     ForgetRequiresItsPublishedRefusalFloor();

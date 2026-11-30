@@ -58,13 +58,33 @@ int main() {
     {
         // Port 0 is a free port a listener picks; a client cannot connect to it.
         assert(chunkdb::ParseConnectionUri("chunks://127.0.0.1:0/", chunkdb::UriUse::kListen).port == 0U);
-        assert(chunkdb::ParseConnectionUri("chunk://[::1]:0/", chunkdb::UriUse::kListen).port == 0U);
+        const auto listen = chunkdb::ParseConnectionUri("chunk://[::1]:0/", chunkdb::UriUse::kListen);
+        assert(listen.host == "::1" && listen.port == 0U);
         for (const char* uri : {"chunk://127.0.0.1:0/", "chunk://[::1]:0/"}) {
             bool thrown = false;
             try {
                 (void)chunkdb::ParseConnectionUri(uri);
             } catch (const std::invalid_argument& error) {
-                thrown = std::string(error.what()) == "invalid port: 0";
+                thrown = std::string(error.what()).starts_with("invalid port: 0 ");
+            }
+            assert(thrown);
+        }
+    }
+
+    {
+        const auto remote = chunkdb::ParseConnectionUri("chunks://bot:pw@[2001:db8::1]:65535/world");
+        assert(remote.secure && remote.user == "bot" && remote.password == "pw");
+        assert(remote.host == "2001:db8::1" && remote.port == 65535U && remote.path == "/world");
+        const auto implicit_port = chunkdb::ParseConnectionUri("chunk://[::1]/");
+        assert(implicit_port.host == "::1" && implicit_port.port == 4242U);
+        for (const char* uri : {"chunk://[]:4242/", "chunk://[localhost]/", "chunk://[::1/",
+                                "chunk://::1:4242/", "chunk://[::1]:+1/", "chunk://host: 1/",
+                                "chunk://host:65536/", "chunk://host:18446744073709551616/"}) {
+            bool thrown = false;
+            try {
+                (void)chunkdb::ParseConnectionUri(uri);
+            } catch (const std::invalid_argument&) {
+                thrown = true;
             }
             assert(thrown);
         }

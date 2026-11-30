@@ -4,11 +4,13 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
 
+#include "chunkdb/protocol.hpp"
 #include "migrations_test_utils.hpp"
 #include "../src/chunk_store_internal.hpp"
 #include "../src/feed_slot_records.hpp"
@@ -44,7 +46,9 @@ const Operation kOperations[] = {
     {"noop_unit", "ALTER TABLE realm ADD COLUMN IF NOT EXISTS v u8; DROP SLOT IF EXISTS 'absent' ON realm", 1U, false},
     {"unit_alter", "ALTER TABLE realm ADD COLUMN a u8 NULL; ALTER TABLE realm RENAME COLUMN v TO renamed; ALTER TABLE realm SET checkpoint_updates = 64", 2U, false},
     {"unit_narrow", "ALTER TABLE realm ALTER COLUMN v TYPE u8; ALTER TABLE realm ADD COLUMN a u8 NULL", 2U, false},
-    {"unit_slot", "ALTER TABLE realm ADD COLUMN a u8 NULL; "
+    // CREATE is conditional on the existing table so this unit can also change a slot.
+    {"unit_slot", "CREATE TABLE IF NOT EXISTS realm (v u16 REQUIRED) CHUNK 2 x 2 LARGE 1 x 1; "
+                  "ALTER TABLE realm ADD COLUMN a u8 NULL; "
                   "CREATE SLOT 'second' ON realm AREA 2 2 TO 3 3, AREA 0 0 TO 1 1 COLUMNS (a); "
                   "GRANT WRITE ON realm TO limited", 4U, false},
     {"unit_create", "CREATE TABLE realm (v u16 REQUIRED) CHUNK 2 x 2 LARGE 1 x 1; ALTER TABLE realm ADD COLUMN a u8 NULL; GRANT WRITE ON realm TO limited", 4U, true},
@@ -116,6 +120,25 @@ StoreId Seed(const std::filesystem::path& root, const Operation& operation) {
     return e.catalog->Find("realm")->store_id();
 }
 
+void CheckListing(Engine& e, const Operation& operation, const MigrationRecord& record) {
+    std::string expected = "*1\r\n%6\r\n";
+    Protocol::AppendBulk(expected, "name"); Protocol::AppendBulk(expected, "once");
+    Protocol::AppendBulk(expected, "applied_ms"); Protocol::AppendInteger(expected, record.applied_ms);
+    Protocol::AppendBulk(expected, "user"); Protocol::AppendBulk(expected, "admin");
+    Protocol::AppendBulk(expected, "statement"); Protocol::AppendBulk(expected, operation.statement);
+    Protocol::AppendBulk(expected, "outcome"); Protocol::AppendBulk(expected, "applied");
+    Protocol::AppendBulk(expected, "steps"); Protocol::AppendArrayHeader(expected, Steps(operation));
+    // The fixture statements only use semicolons to separate steps.
+    std::string_view remaining = operation.statement;
+    while (true) {
+        const auto separator = remaining.find("; ");
+        Protocol::AppendBulk(expected, remaining.substr(0U, separator));
+        if (separator == std::string_view::npos) break;
+        remaining.remove_prefix(separator + 2U);
+    }
+    Reply(e.Run("SHOW MIGRATIONS"), expected);
+}
+
 void Check(const std::filesystem::path& root, const Operation& operation, const StoreId& before, bool applied) {
     Engine e(root, true);
     assert(!ReadMigrationJournal(root));
@@ -123,7 +146,11 @@ void Check(const std::filesystem::path& root, const Operation& operation, const 
     assert(records.size() == (applied ? 1U : 0U));
     if (applied) {
         assert(records[0].name == "once" && records[0].statement == operation.statement && records[0].user == "admin");
+        CheckListing(e, operation, records[0]);
         Reply(e.Run(std::string("MIGRATE 'once' ") + operation.statement), "+skipped\r\n");
+        CheckListing(e, operation, records[0]);
+    } else {
+        Reply(e.Run("SHOW MIGRATIONS"), "*0\r\n");
     }
     const std::string name = operation.name;
     if (name == "create_slot_space") {
@@ -156,6 +183,8 @@ void Check(const std::filesystem::path& root, const Operation& operation, const 
             assert(image && image->store_id == table->store_id() && image->schema == info.schema);
             const auto catalog = ReadDataDirManifest(root);
             assert(catalog && catalog->commit_owner && image->commit_owner == catalog->commit_owner);
+        } else {
+            assert(!std::filesystem::exists(root / "tables" / "realm"));
         }
         return;
     }
@@ -274,10 +303,6 @@ void Matrix(const std::string& executable) {
             points.push_back("CHUNKDB_FAILPOINT_CRASH_MIGRATION_DIRECTORY_BEFORE_PUBLISH_ONCE");
             points.push_back("CHUNKDB_FAILPOINT_CRASH_MIGRATION_DIRECTORY_AFTER_PUBLISH_ONCE");
         }
-        // A crash after any step before the decision applies none of them.
-        if (Steps(operation) > 1U)
-            for (std::size_t step = 1U; step <= Steps(operation); ++step)
-                points.push_back("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + std::to_string(step) + "_ONCE");
         for (const auto& point : points) {
             test::ScopedTempDir dir("chunkdb-migration-crash");
             const auto before = Seed(dir.path(), operation);
@@ -288,8 +313,7 @@ void Matrix(const std::string& executable) {
                 LoadFile(dir.path() / "tables/realm/chunkdb.slots") : std::vector<std::uint8_t>{};
             std::cout << operation.name << ' ' << point << '\n' << std::flush;
             assert(RunChild(executable, {"--crash", dir.path().string(), operation.name, point}) == 86);
-            const bool applied = point != "CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE" &&
-                                 point.find("_MIGRATION_UNIT_STEP_") == std::string::npos;
+            const bool applied = point != "CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE";
             std::optional<StoreId> planned_id;
             if (const auto pending = ReadMigrationJournal(dir.path())) planned_id = pending->table_id;
             Check(dir.path(), operation, before, applied);
@@ -309,6 +333,33 @@ void Matrix(const std::string& executable) {
         }
     }
     std::cout << "migration crash cases: " << cases << '\n';
+}
+
+void UnitBoundaries(const std::string& executable) {
+    for (const auto& operation : kOperations) {
+        const auto steps = Steps(operation);
+        if (steps < 2U) continue;
+        for (std::size_t step = 1U; step <= steps; ++step) {
+            test::ScopedTempDir dir("chunkdb-migration-unit-crash");
+            const auto before = Seed(dir.path(), operation);
+            const auto point = "CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + std::to_string(step) + "_ONCE";
+            std::cout << operation.name << ' ' << point << '\n' << std::flush;
+            assert(RunChild(executable, {"--crash", dir.path().string(), operation.name, point}) == 86);
+            assert(!ReadMigrationJournal(dir.path()));
+            if (std::string_view(operation.name) == "unit_create") {
+                const auto staging = dir.path() / ".chunkdb.staging";
+                const bool staged = std::filesystem::exists(staging) && !std::filesystem::is_empty(staging);
+                // CREATE and ALTER stop while the manifest is in memory. GRANT runs after staging.
+                assert(staged == (step == steps));
+            }
+            Check(dir.path(), operation, before, false);
+            {
+                Engine e(dir.path(), true);
+                Reply(e.Run(std::string("MIGRATE 'once' ") + operation.statement), "+applied\r\n");
+            }
+            Check(dir.path(), operation, before, true);
+        }
+    }
 }
 
 void RecoveryCrash(const std::string& executable) {
@@ -333,13 +384,77 @@ void RecoveryCrash(const std::string& executable) {
     }
 }
 
+[[noreturn]] void RejectUnitsChild(const std::filesystem::path& root) {
+    Engine e(root, true);
+    txn_test::ScopedEnv step("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_1_ONCE", "1");
+    txn_test::ScopedEnv decision("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE", "1");
+    struct Case { const char* statement; const char* code; const char* detail; };
+    const Case cases[] = {
+        {"SET BLOCK 0 0 IN realm v = 9; DELETE BLOCK 0 0 FROM other", "SYNTAX", "MIGRATE step 1 must be"},
+        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; SET BLOCK 0 0 IN other v = 9", "SYNTAX", "MIGRATE step 2 must be"},
+        {"TRUNCATE TABLE realm", "SYNTAX", "MIGRATE step 1 at column"},
+        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; TRUNCATE TABLE other", "SYNTAX", "MIGRATE step 2 at column"},
+        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; ALTER TABLE other ADD COLUMN extra u8 NULL",
+            "INVALID_ARGUMENT", "use one table name or grant target"},
+        {"GRANT WRITE ON realm TO limited; REVOKE READ ON other FROM limited",
+            "INVALID_ARGUMENT", "use one table name or grant target"},
+        {"CREATE SLOT 'second' ON realm; GRANT WRITE ON other TO limited",
+            "INVALID_ARGUMENT", "use one table name or grant target"},
+    };
+    for (const auto& test : cases) {
+        const auto reply = e.Run(std::string("MIGRATE 'refused' ") + test.statement);
+        Error(reply, test.code);
+        assert(reply.find(test.detail) != std::string::npos);
+        Reply(e.Run("SHOW MIGRATIONS"), "*0\r\n");
+        assert(!ReadMigrationJournal(root));
+    }
+    // Distinct from a crash at a preparation or decision failpoint.
+    ExitAbruptly(87);
+}
+
+void RejectedUnitsLeaveNoChanges(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-migration-rejected-units");
+    std::string first_block, second_block;
+    {
+        Engine e(dir.path(), true);
+        e.users->Create("limited", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
+        e.users->Grant("limited", "realm", Right::kRead);
+        e.users->Grant("limited", "other", Right::kRead);
+        Reply(e.Run(kCreate), "+OK\r\n");
+        Reply(e.Run("CREATE TABLE other (v u8) CHUNK 2 x 2"), "+OK\r\n");
+        assert(e.Run("SET BLOCK 0 0 IN realm v = 7").front() == ':');
+        assert(e.Run("SET BLOCK 0 0 IN other v = 8").front() == ':');
+        Reply(e.Run("FLUSH WAL"), "+OK\r\n");
+        first_block = e.Run("GET BLOCK 0 0 FROM realm COLUMNS v");
+        second_block = e.Run("GET BLOCK 0 0 FROM other COLUMNS v");
+        assert(first_block.find(":7\r\n") != std::string::npos);
+        assert(second_block.find(":8\r\n") != std::string::npos);
+    }
+    const auto manifest = [&](const char* name) { return LoadFile(StoreManifestPath(dir.path() / "tables" / name)); };
+    const auto first_manifest = manifest("realm");
+    const auto second_manifest = manifest("other");
+    const auto users = LoadFile(dir.path() / "chunkdb.users");
+    assert(RunChild(executable, {"--reject-units", dir.path().string()}) == 87);
+    Engine e(dir.path(), true);
+    Reply(e.Run("SHOW MIGRATIONS"), "*0\r\n");
+    assert(!ReadMigrationJournal(dir.path()));
+    assert(manifest("realm") == first_manifest && manifest("other") == second_manifest);
+    assert(LoadFile(dir.path() / "chunkdb.users") == users);
+    assert(e.catalog->Find("realm")->ListFeedSlots().empty());
+    Reply(e.Run("GET BLOCK 0 0 FROM realm COLUMNS v"), first_block);
+    Reply(e.Run("GET BLOCK 0 0 FROM other COLUMNS v"), second_block);
+}
+
 }  // namespace
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--unit-boundaries") { UnitBoundaries(argv[0]); return 0; }
     if (argc == 5 && std::string(argv[1]) == "--crash") return CrashChild(argv[2], Find(argv[3]), argv[4]);
     if (argc == 5 && std::string(argv[1]) == "--recover") {
         txn_test::ScopedEnv armed(argv[4], "1");
         Engine e(argv[2], true);
         return 3;
     }
+    if (argc == 3 && std::string(argv[1]) == "--reject-units") RejectUnitsChild(argv[2]);
+    RejectedUnitsLeaveNoChanges(argv[0]);
     Matrix(argv[0]); RecoveryCrash(argv[0]);
 }

@@ -59,6 +59,7 @@ Bytes HeaderFixture(std::uint8_t dims, const chunkdb::LargeChunkCoord& coord) {
 Bytes RecordFixture(std::uint8_t dims, const chunkdb::ChunkIndexRecord& record) {
     Bytes bytes(36U + 8U * dims, 0);
     At(&bytes, 0, bytes.size(), 4); bytes[4] = static_cast<std::uint8_t>(record.kind);
+    if (record.present_blocks) At(&bytes, 5, 0x400000U | *record.present_blocks, 3);
     At(&bytes, 8, std::bit_cast<std::uint64_t>(record.coord.x), 8);
     At(&bytes, 16, std::bit_cast<std::uint64_t>(record.coord.y), 8);
     if (dims == 3) At(&bytes, 24, std::bit_cast<std::uint64_t>(record.coord.z), 8);
@@ -88,6 +89,19 @@ void TestShardHeadersAndRecords() {
                 assert(chunkdb::SerializeChunkIndexRecord(record, geometry, large) == bytes);
                 const auto parsed = chunkdb::ParseChunkIndexRecord(bytes, geometry, large);
                 assert(parsed.kind == kind && parsed.coord == coord && parsed.revision == max && parsed.commit_time_ms == max && parsed.schema_version == max);
+                assert(!parsed.present_blocks);
+            }
+            for (const auto count : {0U, static_cast<std::uint32_t>(geometry.ChunkBlockCount())}) {
+                const chunkdb::ChunkIndexRecord counted{chunkdb::ChunkIndexKind::kLive, coord, 7U, 100U, 1U, count};
+                const auto bytes = RecordFixture(dims, counted);
+                assert(chunkdb::SerializeChunkIndexRecord(counted, geometry, large) == bytes);
+                assert(chunkdb::ParseChunkIndexRecord(bytes, geometry, large).present_blocks == count);
+                auto invalid = counted;
+                invalid.present_blocks = static_cast<std::uint32_t>(geometry.ChunkBlockCount() + 1U);
+                Reject([&] { (void)chunkdb::SerializeChunkIndexRecord(invalid, geometry, large); }, "count");
+                Reject([&] { (void)chunkdb::ParseChunkIndexRecord(RecordFixture(dims, invalid), geometry, large); }, "count");
+                invalid = counted; invalid.kind = chunkdb::ChunkIndexKind::kDeleted;
+                Reject([&] { (void)chunkdb::SerializeChunkIndexRecord(invalid, geometry, large); }, "count");
             }
         }
     }
@@ -125,6 +139,7 @@ void TestShardHeadersAndRecords() {
     corrupt_record(0, 59, 4, "length");
     corrupt_record(4, 4, 1, "kind");
     corrupt_record(5, 1, 1, "reserved");
+    corrupt_record(7, 0x60, 1, "version");
     corrupt_record(24, 10, 8, "another large chunk");
     corrupt_record(32, 0, 8, "nonzero");
     corrupt_record(48, 0, 8, "nonzero");
@@ -423,10 +438,15 @@ void TestDurableInventoryBoundaries() {
         Reject([&] { (void)ReadLog(shorter, geometry, large, false, {}, cut); }, "shorter");
         Reject([&] { (void)ReadLog(committed, geometry, large, false, {}, cut - 1U); }, "not whole");
         Reject([&] { (void)ReadLog(committed, geometry, large, false, {}, 0U); }, "not whole");
-        const auto live = RecordFixture(dims, {Kind::kLive, coord, 8, 101, 1});
+        const auto live = RecordFixture(dims, {Kind::kLive, coord, 8, 101, 1, 3U});
         committed.insert(committed.end(), live.begin(), live.end());
         const auto resurrected = ReadLog(committed, geometry, large, false, {}, committed.size());
         assert(resurrected.latest.at(coord).revision == 8U && resurrected.empty_boundaries.at(coord).revision == 7U);
+        assert(resurrected.latest.at(coord).present_blocks == 3U);
+        const auto conflict = RecordFixture(dims, {Kind::kLive, coord, 8, 101, 1, 2U});
+        auto conflicting = committed;
+        conflicting.insert(conflicting.end(), conflict.begin(), conflict.end());
+        Reject([&] { (void)ReadLog(conflicting, geometry, large); }, "producing identity");
 
         const chunkdb::IndexInventoryHeader header{kTable, dims, true, 50U, 9U, 1U};
         const std::vector<chunkdb::LargeChunkCoord> coords{large};

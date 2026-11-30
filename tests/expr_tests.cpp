@@ -1359,6 +1359,10 @@ void TestAssignmentValues() {
     table.AssignError("u8c = 1 / 0", "INVALID_ARGUMENT", "division by zero");
     // Floats.
     ExpectValues(table.Assign("f32c = 0.1, f64c = 0.1, nf = 1"), {0.1F, 0.1, 1.0}, "float literals");
+    const auto infinity = std::numeric_limits<double>::infinity();
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    ExpectValues(table.Assign("f64c = 1.0 / 0.0, nf = 1.0 / -0.0"), {infinity, -infinity}, "float division by zero");
+    ExpectValues(table.Assign("f64c = 0.0 / 0.0, nf = 1.0 % 0.0"), {nan, nan}, "float NaN with a zero divisor");
     ExpectValues(table.Assign("f32c = 16777217"), {16777216.0F}, "f32 rounds to nearest");
     ExpectValues(table.Assign("f32c = 16777219"), {16777220.0F}, "f32 rounds half to even");
     table["u64c"] = std::numeric_limits<std::uint64_t>::max();

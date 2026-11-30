@@ -1,12 +1,12 @@
 # Export metrics to Prometheus
 
 The server serves no HTTP.
-`chunkdb_exporter` logs in to a server, reads [SHOW METRICS](reference/SERVER.md) on each scrape and serves the text at `GET /metrics` for Prometheus.
+`chunkdb_exporter` logs in to a server, reads [SHOW METRICS](reference/server/metrics.md) on each scrape and serves the text at `GET /metrics` for Prometheus.
 It ships beside `chunkdb_server` in the release archives and the Docker image.
 
 ## Set up
 
-Create a user with the MONITOR right, which reads metrics and status and nothing else:
+Create a user with MONITOR to read server metrics and status:
 
 ```sh
 chunk-cli --uri "$CHUNKDB_URI" --new-password-file monitor.password "CREATE USER monitor PASSWORD"
@@ -45,7 +45,7 @@ scrape_configs:
 | `--tls-ca-file` | system certificates | Certificates that verify a `chunks://` server; the certificate must name the URI's host. |
 | `--no-channel-binding` | off | Do not bind the login to its TLS connection; needed only when something between the exporter and the server ends TLS. |
 | `--timeout-ms` | `5000` | 1–600000 ms for one scrape: connecting, logging in and reading SHOW METRICS. |
-| `--log-level` | `info` | `debug`, `info`, `warn` or `error`. |
+| `--log-level` | `info` | `info`, `warn` or `error`. |
 
 SIGTERM or SIGINT stops the exporter.
 
@@ -68,13 +68,14 @@ The listener holds at most 16 connections; a slow client delays no other one.
 ## Metrics
 
 Metric names, types and label names are fixed for 2.x: a 2.x release may add a metric or a label value, and renames, removes or retypes none.
-[SHOW METRICS](reference/SERVER.md#returns) says what the table metrics count.
+[SHOW METRICS](reference/server/metrics.md) says what the table metrics count.
 
 - By `class` (`auth`, `point_read`, `point_write`, `chunk_read`, `chunk_write`, `scan`, `range`, `conditional`, `barrier`, `admin`, `other`): the counter `chunkdb_commands_total`, also by `outcome` (`ok`, `error`), and the histogram `chunkdb_command_duration_seconds`.
 - The counter `chunkdb_errors_total` by `code`: `invalid_argument`, `out_of_range`, `auth_required`, `auth_failed`, `unknown_command`, `version_mismatch`, `internal`, `other`.
-- Server counters: `chunkdb_auth_failures_total`, `chunkdb_connections_rejected_total`, `chunkdb_malformed_requests_total`, `chunkdb_large_chunk_refusals_total`.
+- Server counters: `chunkdb_auth_failures_total`, `chunkdb_connections_rejected_total`, `chunkdb_malformed_requests_total`, `chunkdb_large_chunk_refusals_total`. `chunkdb_connections_rejected_total` counts invalid PROXY header rejections and per-address handshake limit rejections.
 - Server gauges: `chunkdb_active_connections`, `chunkdb_pending_connections`, `chunkdb_loaded_chunks`, `chunkdb_large_chunk_containers`, `chunkdb_large_chunk_container_limit`.
 - Table gauges by `table`: `chunkdb_open_wal_streams`, `chunkdb_background_queue_depth`, `chunkdb_txn_history_bytes`, `chunkdb_table_fenced`, `chunkdb_slot_frontier_frozen`.
+- Table stats gauges by `table` are `chunkdb_table_present_blocks`, `chunkdb_table_image_bytes`, `chunkdb_table_wal_bytes`, `chunkdb_table_archive_bytes`, `chunkdb_table_index_bytes`, `chunkdb_table_wal_archive_bytes`, `chunkdb_table_cache_bytes`, `chunkdb_table_feed_bytes`, and `chunkdb_table_open_transactions`. `chunkdb_txn_history_bytes` reports the table's history charge. File gauges use the latest complete background sample. The continuous WAL archive gauge uses the archiver's observations. A read-only server's present-block gauge uses the latest generation-validated coordinate count.
 - Table counters by `table`: `chunkdb_checkpoints_total`, `chunkdb_background_checkpoints_total`, `chunkdb_background_checkpoint_failures_total`, `chunkdb_background_queue_full_inline_total`, `chunkdb_compressed_checkpoint_images_total`, `chunkdb_wal_batch_flushes_total`, `chunkdb_wal_barriers_total`, `chunkdb_wal_barrier_full_syncs_total`, `chunkdb_evictions_total`, `chunkdb_eviction_recency_skips_total`, `chunkdb_eviction_snapshot_builds_total`, `chunkdb_eviction_probes_total`, `chunkdb_eviction_no_progress_cycles_total`, `chunkdb_eviction_forced_wal_flushes_with_data_total`, `chunkdb_eviction_forced_wal_flushes_empty_batch_total`, `chunkdb_empty_chunk_gcs_total`, `chunkdb_unique_loaded_chunks_total`, `chunkdb_txn_history_copies_total`, `chunkdb_txn_history_copied_bytes_total`.
 - By `table`, for each primary table with an `expire_column`: the gauge `chunkdb_expiry_lag_seconds` and the counters `chunkdb_expired_blocks_total` and `chunkdb_expiry_failed_passes_total`.
 - From the exporter: the gauge `chunkdb_up`.

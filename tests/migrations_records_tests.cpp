@@ -6,15 +6,20 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
+#include "directory_alias_test_utils.hpp"
 #include "catalog_test_utils.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "verify.hpp"
+#include "scram.hpp"
+#include "user_registry.hpp"
+#include "users.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -272,6 +277,36 @@ void SlotImageDimensions() {
     assert(!std::filesystem::exists(fixture.root / kMigrationsFileName));
 }
 
+void SlotImageRequiresPartitionsFeature() {
+    for (const bool partitioned_before : {false, true}) {
+        Fixture fixture;
+        fixture.table.features.incompat &= ~kFeatureSlotPartitions;
+        const auto manifest = SerializeStoreManifest(fixture.table);
+        const auto manifest_path = "tables/default/table.manifest";
+        const auto slots_path = "tables/default/chunkdb.slots";
+        Save(fixture.root / manifest_path, manifest);
+        FeedSlotRecords records{fixture.table.store_id, 0U, {{"first", 0U, false}}};
+        if (partitioned_before) records.slots.front().partitions.resize(2U);
+        const auto before = SerializeFeedSlotRecords(records);
+        Save(fixture.root / slots_path, before);
+        records.slots.front().partitions.clear();
+        records.slots.push_back({"next", 0U, false});
+        if (!partitioned_before) records.slots.back().partitions.resize(2U);
+        const auto after = SerializeFeedSlotRecords(records);
+        auto journal = fixture.Journal();
+        journal.record.statement = "CREATE SLOT 'next' ON default";
+        journal.files = {{manifest_path, manifest, manifest}, {slots_path, before, after},
+            {std::string(kMigrationsFileName), std::nullopt, EncodeMigrationRecords(fixture.data_id, {journal.record})}};
+        const auto pending = EncodeMigrationJournal(journal);
+        Save(fixture.root / kMigrationPendingFileName, pending);
+        Reject([&] { CompleteMigrationJournal(fixture.root, journal); });
+        assert(LoadFile(fixture.root / manifest_path) == manifest);
+        assert(LoadFile(fixture.root / slots_path) == before);
+        assert(LoadFile(fixture.root / kMigrationPendingFileName) == pending);
+        assert(!std::filesystem::exists(fixture.root / kMigrationsFileName));
+    }
+}
+
 void JournalStatementRestrictions() {
     Fixture fixture;
     const auto unsupported = [](auto&& call) {
@@ -328,6 +363,46 @@ void JournalDamage() {
     Save(fixture.root / kMigrationPendingFileName, corrupted);
     assert(fixture.Verify().second.find("migration_pending_invalid") != std::string::npos);
     assert(LoadFile(fixture.root / kMigrationPendingFileName) == corrupted);
+}
+
+void ParticipantPathsBeforeImages() {
+    Fixture fixture;
+    const auto journal = fixture.Journal();
+    const auto valid = EncodeMigrationJournal(journal);
+    const auto first_participant = 73U + journal.record.name.size() + journal.record.user.size() +
+        journal.record.statement.size() + journal.table.size() + journal.operation_name.size();
+    assert(ReadLe32(valid, first_participant - 4U) == journal.files.size());
+    const auto ledger_begin = first_participant + 13U + journal.files[0].path.size() +
+        journal.files[0].before->size() + journal.files[0].after.size();
+    assert(ReadLe32(valid, ledger_begin) == kMigrationsFileName.size());
+    const auto check = [&](std::initializer_list<std::string_view> paths, std::string_view diagnostic) {
+        Bytes bytes(valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(first_participant - 4U));
+        WriteLe32(bytes, static_cast<std::uint32_t>(paths.size() + 1U));
+        for (const auto path : paths) {
+            WriteLe32(bytes, static_cast<std::uint32_t>(path.size()));
+            bytes.insert(bytes.end(), path.begin(), path.end());
+            bytes.push_back(1U);
+            // Bad native images deliberately precede the path-set diagnosis.
+            WriteLe32(bytes, 1U); bytes.push_back(0U);
+            WriteLe32(bytes, 1U); bytes.push_back(0U);
+        }
+        bytes.insert(bytes.end(), valid.begin() + static_cast<std::ptrdiff_t>(ledger_begin), valid.end() - 4);
+        WriteLe32(bytes, Crc32(bytes));
+        const auto expect_rejected = [&](const auto& read) {
+            try {
+                read();
+            } catch (const std::runtime_error& error) {
+                assert(std::string_view(error.what()).find(diagnostic) != std::string_view::npos);
+                return;
+            }
+            assert(false && "invalid migration participant paths were admitted");
+        };
+        expect_rejected([&] { (void)DecodeMigrationJournal(bytes); });
+        Save(fixture.root / kMigrationPendingFileName, bytes);
+        expect_rejected([&] { (void)ReadMigrationJournal(fixture.root); });
+    };
+    check({journal.files[0].path, journal.files[0].path}, "duplicate participant");
+    check({kUsersFileName, journal.files[0].path}, "missing or unrelated operation participant");
 }
 
 void DiskIdentity() {
@@ -423,21 +498,203 @@ void DirectoryPublication() {
 }
 
 void PathAliases() {
-#ifndef _WIN32
     Fixture fixture;
     const auto alias = fixture.directory.path() / "alias";
-    std::filesystem::create_directory_symlink(fixture.root, alias);
+    test::ScopedDirectoryAlias root_link(fixture.root, alias);
     ValidateMigrationJournal(alias, fixture.Journal()); // Trusted root itself may be an alias.
+#ifndef _WIN32
     const auto real = fixture.root / "tables/default/table.manifest";
     const auto saved = fixture.root / "saved.manifest";
     std::filesystem::rename(real, saved); std::filesystem::create_symlink(saved, real);
     Reject([&] { ValidateMigrationJournal(fixture.root, fixture.Journal()); });
     std::filesystem::remove(real); std::filesystem::rename(saved, real);
-    const auto tables = fixture.root / "tables";
-    std::filesystem::rename(tables, fixture.root / "saved-tables");
-    std::filesystem::create_directory_symlink(fixture.root / "saved-tables", tables);
-    Reject([&] { ValidateMigrationJournal(fixture.root, fixture.Journal()); });
 #endif
+    const auto journal = fixture.Journal();
+    WriteMigrationJournal(fixture.root, journal);
+    const auto tables = fixture.root / "tables";
+    const auto moved = fixture.root / "saved-tables";
+    std::filesystem::rename(tables, moved);
+    test::ScopedDirectoryAlias tables_link(moved, tables);
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadWrite); });
+    assert(LoadFile(moved / "default/table.manifest") == fixture.before);
+    assert(std::filesystem::exists(fixture.root / kMigrationPendingFileName));
+    assert(!std::filesystem::exists(fixture.root / kMigrationsFileName));
+}
+
+void LargeUsersParticipant() {
+    Fixture fixture;
+    auto record = fixture.record;
+    record.statement = "GRANT READ ON default TO alice";
+    MigrationJournal journal;
+    journal.data_dir_id = fixture.data_id;
+    journal.record = record;
+    Bytes before, after;
+    {
+        Users users;
+        auto& alice = users.users["alice"];
+        alice.verifier.iterations = scram::kMinIterations;
+        alice.verifier.salt.resize(scram::kMinSaltBytes);
+        // Valid names with long grants keep the test just above the old
+        // participant limit without creating thousands of verifiers.
+        const std::string prefix(kMaxTableNameLength - 6U, 't');
+        for (std::size_t i = 100000U; i < 601000U; ++i)
+            alice.grants.emplace(prefix + std::to_string(i), Right::kRead);
+        before = EncodeUsers(users);
+        alice.grants.emplace("default", Right::kRead);
+        after = EncodeUsers(users);
+    }
+    assert(before.size() > kMaxMigrationRecordsBytes && after.size() <= kMaxUsersFileBytes);
+    Save(fixture.root / kUsersFileName, before);
+    journal.files.push_back({kUsersFileName, std::move(before), std::move(after)});
+    journal.files.push_back(
+        {std::string(kMigrationsFileName), std::nullopt, EncodeMigrationRecords(fixture.data_id, {record})});
+    WriteMigrationJournal(fixture.root, journal);
+    assert(std::filesystem::file_size(fixture.root / kMigrationPendingFileName) > (64U << 20U));
+    const auto expected = std::move(journal.files.front().after);
+    journal.files.clear();
+    RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+    assert(!ReadMigrationJournal(fixture.root));
+    assert(ReadMigrationRecords(fixture.root) == std::vector<MigrationRecord>{record});
+    assert(LoadFile(fixture.root / kUsersFileName) == expected);
+}
+
+// DROP TABLE and RENAME TO outside MIGRATE journal the grant change as format
+// version 2: no record and no ledger, only the users file, with the
+// directory move as the commit point. A writer start completes the journal
+// once the move happened and removes it otherwise.
+void CatalogOperationJournal() {
+    Fixture fixture;
+    {
+        UserRegistry users(fixture.root, std::make_pair(std::string("admin"),
+            scram::MakeVerifier("secret", crypto::RandomBytes(16), scram::kMinIterations)), std::array<std::uint8_t, 32>{7});
+        users.Grant("admin", "default", Right::kWrite);
+    }
+    const auto users_before = LoadFile(fixture.root / std::string(kUsersFileName));
+    auto next = *ReadUsersFile(fixture.root);
+    next.users.at("admin").grants.erase("default");
+    const auto users_after = EncodeUsers(next);
+    MigrationJournal journal;
+    journal.catalog_operation = true;
+    journal.data_dir_id = fixture.data_id;
+    journal.directory_action = MigrationDirectoryAction::kDrop;
+    journal.table = "default"; journal.table_id = fixture.table.store_id;
+    journal.operation_name = "default.0123456789abcdef";
+    journal.files = {{std::string(kUsersFileName), users_before, users_after}};
+    const auto encoded = EncodeMigrationJournal(journal);
+    // Version 2: a reader of version 1 refuses it, as this one refuses any other version.
+    assert(ReadLe16(encoded, 4U) == 2U);
+    auto other_version = encoded; other_version[4] = 3U; Checksum(other_version);
+    Reject([&] { (void)DecodeMigrationJournal(other_version); });
+    const auto decoded = DecodeMigrationJournal(encoded);
+    assert(decoded.catalog_operation && decoded.record == MigrationRecord{} && decoded.files.size() == 1U);
+    assert(EncodeMigrationJournal(decoded) == encoded);
+    ValidateMigrationJournal(fixture.root, decoded);
+    assert(!CatalogOperationMoved(fixture.root, decoded));
+    // Refused: another participant, a drop name that is not an operation
+    // name, a rename onto its own name, and a missing users participant.
+    auto bad = journal;
+    bad.files.push_back({"tables/default/table.manifest", fixture.before, fixture.after});
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.operation_name = "default";
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.directory_action = MigrationDirectoryAction::kRename; bad.operation_name = "default";
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.files.clear();
+    Reject([&] { ValidateMigrationJournal(fixture.root, bad); });
+
+    // The move did not happen: the start removes the journal, and the table
+    // keeps its grants.
+    WriteMigrationJournal(fixture.root, journal);
+    RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+    assert(!ReadMigrationJournal(fixture.root) && std::filesystem::exists(fixture.root / "tables/default"));
+    assert(LoadFile(fixture.root / std::string(kUsersFileName)) == users_before);
+    // A read-only open refuses a pending one.
+    WriteMigrationJournal(fixture.root, journal);
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadOnly); });
+    const auto tables = fixture.root / "tables";
+    const auto dropped = fixture.root / ".chunkdb.dropped";
+    const auto recover_moved = [&](const Bytes& before, const std::filesystem::path& target_parent) {
+        bool tables_synced = false;
+        bool target_synced = false;
+        struct ResetObserver { ~ResetObserver() { SetDirectorySyncObserverForTests({}); } } reset;
+        SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+            if (path == tables || path == target_parent)
+                assert(LoadFile(fixture.root / kUsersFileName) == before);
+            if (path == tables) tables_synced = true;
+            if (path == target_parent) target_synced = true;
+        });
+        RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+        assert(tables_synced && target_synced);
+    };
+    // The move happened: the start writes the users and removes the journal.
+    std::filesystem::create_directories(dropped);
+    std::filesystem::rename(fixture.root / "tables/default", dropped / journal.operation_name);
+    assert(CatalogOperationMoved(fixture.root, journal));
+    // Matching the moved table's identity is insufficient if it belongs to another owner.
+    const auto moved_manifest = dropped / journal.operation_name / kStoreManifestFileName;
+    auto foreign_owner = fixture.table;
+    assert(foreign_owner.commit_owner);
+    foreign_owner.commit_owner->owner_id = NewStoreId();
+    Save(moved_manifest, SerializeStoreManifest(foreign_owner));
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadWrite); });
+    assert(ReadMigrationJournal(fixture.root) && LoadFile(fixture.root / kUsersFileName) == users_before);
+    assert(fixture.Verify().second.find("migration_pending_invalid") != std::string::npos);
+    Save(moved_manifest, fixture.before);
+    recover_moved(users_before, dropped);
+    assert(!ReadMigrationJournal(fixture.root));
+    assert(LoadFile(fixture.root / std::string(kUsersFileName)) == users_after);
+
+    // A rename moves `tables/<table>` to `tables/<operation name>`.
+    std::filesystem::rename(fixture.root / ".chunkdb.dropped" / journal.operation_name, fixture.root / "tables/default");
+    auto rename = journal;
+    rename.directory_action = MigrationDirectoryAction::kRename;
+    rename.operation_name = "renamed";
+    rename.files = {{std::string(kUsersFileName), users_after, users_before}};
+    WriteMigrationJournal(fixture.root, rename);
+    std::filesystem::rename(fixture.root / "tables/default", fixture.root / "tables/renamed");
+    recover_moved(users_after, tables);
+    assert(!ReadMigrationJournal(fixture.root));
+    assert(LoadFile(fixture.root / std::string(kUsersFileName)) == users_before);
+
+    // A table of another identity under the old name does not hold the
+    // journal's table: the moved table decides, and the start completes it.
+    std::filesystem::rename(fixture.root / "tables/renamed", fixture.root / ".chunkdb.dropped" / journal.operation_name);
+    WriteMigrationJournal(fixture.root, journal);
+    auto other = fixture.table;
+    other.store_id = NewStoreId();
+    Save(fixture.root / "tables/default" / std::string(kStoreManifestFileName), SerializeStoreManifest(other));
+    assert(CatalogOperationMoved(fixture.root, journal));
+    RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+    assert(!ReadMigrationJournal(fixture.root) && std::filesystem::exists(fixture.root / "tables/default"));
+    assert(LoadFile(fixture.root / std::string(kUsersFileName)) == users_after);
+
+    // The decoder checks both length fields before allocating. A length can
+    // exceed the configured image limit or be within it and exceed the file.
+    const auto before_length = 8U + 16U + 1U + 4U + journal.table.size() + 16U +
+        4U + journal.operation_name.size() + 4U + 4U + journal.files.front().path.size() + 1U;
+    const auto after_length = before_length + 4U + users_before.size();
+    for (const auto length_at : {before_length, after_length}) {
+        for (const auto length : {kMaxUsersFileBytes + 1U, kMaxUsersFileBytes}) {
+            auto damaged = encoded;
+            for (std::size_t byte = 0; byte < 4U; ++byte)
+                damaged[length_at + byte] = static_cast<std::uint8_t>(length >> (8U * byte));
+            Checksum(damaged);
+            const auto pending = fixture.root / kMigrationPendingFileName;
+            Save(pending, damaged);
+            const std::string_view reason = length > kMaxUsersFileBytes ? "field size" : "truncated field";
+            std::string recovery_error;
+            try {
+                RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+            } catch (const std::runtime_error& error) {
+                recovery_error = error.what();
+            }
+            assert(recovery_error.find(reason) != std::string::npos);
+            const auto [counters, findings] = fixture.Verify();
+            assert(counters.errors != 0U && findings.find("migration_pending_invalid") != std::string::npos &&
+                   findings.find(reason) != std::string::npos);
+            assert(LoadFile(pending) == damaged && LoadFile(fixture.root / kUsersFileName) == users_after);
+        }
+    }
 }
 }  // namespace
 
@@ -449,6 +706,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--slot-dimensions") { SlotImageDimensions(); return 0; }
     RecordTextWithoutGrammar(); RecordTextUtf8();
     Records(); RecordDamage(); JournalAndVerification(); JournalDamage(); DiskIdentity(); CompletionPreflight(); DirectoryPublication(); PathAliases();
-    JournalStatementRestrictions(); ConditionalLedgerOnlyCodec(); SlotImageDimensions();
-    std::cout << "13 migration codec and verification groups passed\n";
+    JournalStatementRestrictions(); ConditionalLedgerOnlyCodec(); SlotImageDimensions(); SlotImageRequiresPartitionsFeature();
+    CatalogOperationJournal();
+    ParticipantPathsBeforeImages(); LargeUsersParticipant();
+    std::cout << "17 migration codec and verification groups passed\n";
 }

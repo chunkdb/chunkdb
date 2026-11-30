@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -33,42 +34,69 @@ inline constexpr std::uint32_t kFeatureCommitGroups = 64U;
 // the directory. Older writers must refuse: they would change the catalog
 // without recording it.
 inline constexpr std::uint32_t kFeatureCatalogRevision = 128U;
+// Partitioned slot records and their per-partition positions.
+inline constexpr std::uint32_t kFeatureSlotPartitions = 256U;
 // MESSAGE WAL TLVs: application messages a write or transaction publishes
 // in its commit (docs/design/MESSAGES.md). Older writers must refuse: they
 // would read the TLV as damage.
 inline constexpr std::uint32_t kFeatureMessages = 512U;
-// The upstream catalog position and local DROP grant cleanup intents.
-inline constexpr std::uint32_t kFeatureCatalogApply = 0x800U;
+// Directory-only. Explicit archive opt-in prevents older writers from
+// checkpointing through a live archive chain.
+inline constexpr std::uint32_t kFeatureWalArchive = 0x800U;
+// Table-local incompatibility, installed and removed with index definitions.
+inline constexpr std::uint32_t kFeatureSecondaryIndexes = 0x1000U;
+// Directory-only. A writer continuing an archive must inherit its time floor.
+inline constexpr std::uint32_t kFeatureWalArchiveTime = 0x4000U;
+// WRITE_TAG WAL metadata. Older readers must refuse the feature at open.
+inline constexpr std::uint32_t kFeatureWriteTags = 1024U;
+// Directory-only. The upstream catalog position in chunkdb.follow.
+inline constexpr std::uint32_t kFeatureCatalogApply = 0x2000U;
 
 struct FeatureDefinition {
     std::string_view name;
     std::uint32_t incompat;
     bool table_scoped;
     std::string_view ownership;
+    bool enabled_by_default = true;
 };
-inline constexpr std::array<FeatureDefinition, 10> kFeatureRegistry{{
-    {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
-    {"migrations", kFeatureMigrations, false, "migration ledger and redo decisions"},
-    {"table_lineage", kFeatureTableLineage, true, "table parent-epoch and fork-revision TLVs"},
-    {"slot_filters", kFeatureSlotFilters, true, "slot filter records and stable projection IDs"},
-    {"feature_activation", kFeatureActivation, false, "directory feature activation decisions"},
-    {"chunk_model", kFeatureChunkModel, true, "dimension-aware chunks, chunk metadata and coordinate indexes"},
-    {"commit_groups", kFeatureCommitGroups, true, "directory commit decisions and grouped table artifacts"},
-    {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
-    {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
-    {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position and DROP grant cleanup"},
-}};
-inline constexpr FeatureFlags kKnownFeatures{.incompat = kFeatureFeedSlots | kFeatureMigrations |
-    kFeatureTableLineage | kFeatureSlotFilters | kFeatureActivation | kFeatureChunkModel | kFeatureCommitGroups |
-    kFeatureCatalogRevision | kFeatureMessages | kFeatureCatalogApply};
-[[nodiscard]] constexpr FeatureFlags RegisteredTableFeatures() noexcept {
+// Next free incompatibility bit is 0x8000.
+inline constexpr auto kFeatureRegistry = [] {
+    auto features = std::to_array<FeatureDefinition>({
+        {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
+        {"migrations", kFeatureMigrations, false, "migration ledger and redo decisions"},
+        {"table_lineage", kFeatureTableLineage, true, "table parent-epoch and fork-revision TLVs"},
+        {"slot_filters", kFeatureSlotFilters, true, "slot filter records and stable projection IDs"},
+        {"feature_activation", kFeatureActivation, false, "directory feature activation decisions"},
+        {"chunk_model", kFeatureChunkModel, true, "dimension-aware chunks, chunk metadata and coordinate indexes"},
+        {"commit_groups", kFeatureCommitGroups, true, "directory commit decisions and grouped table artifacts"},
+        {"catalog_revision", kFeatureCatalogRevision, false, "catalog epoch and revision of WATCH CATALOG in chunkdb.catalog"},
+        {"slot_partitions", kFeatureSlotPartitions, true, "partitioned slot records and per-partition positions"},
+        {"messages", kFeatureMessages, true, "MESSAGE WAL metadata of published application messages"},
+        {"wal_archive", kFeatureWalArchive, false, "continuous WAL archive chains", false},
+        {"secondary_indexes", kFeatureSecondaryIndexes, false, "admission of table index definitions and derived runs", false},
+        {"wal_archive_time", kFeatureWalArchiveTime, false, "persisted WAL archive time bounds", false},
+        {"write_tags", kFeatureWriteTags, true, "WRITE_TAG WAL metadata of data commits"},
+        {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position in chunkdb.follow"},
+    });
+    // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.
+    const auto partitions = std::ranges::find(features, kFeatureSlotPartitions, &FeatureDefinition::incompat);
+    const auto messages = std::ranges::find(features, kFeatureMessages, &FeatureDefinition::incompat);
+    std::iter_swap(partitions, messages);
+    return features;
+}();
+template <typename Include>
+[[nodiscard]] constexpr FeatureFlags RegisteredFeatures(Include include) noexcept {
     FeatureFlags flags;
     for (const auto& feature : kFeatureRegistry) {
-        if (feature.table_scoped) flags.incompat |= feature.incompat;
+        if (include(feature)) flags.incompat |= feature.incompat;
     }
     return flags;
 }
-inline constexpr FeatureFlags kTableBaselineFeatures = RegisteredTableFeatures();
+inline constexpr FeatureFlags kKnownFeatures = RegisteredFeatures([](const FeatureDefinition&) { return true; });
+inline constexpr FeatureFlags kDefaultFeatures =
+    RegisteredFeatures([](const FeatureDefinition& feature) { return feature.enabled_by_default; });
+inline constexpr FeatureFlags kTableBaselineFeatures =
+    RegisteredFeatures([](const FeatureDefinition& feature) { return feature.table_scoped; });
 
 [[nodiscard]] constexpr const FeatureDefinition* FindFeature(std::string_view name) noexcept {
     for (const auto& feature : kFeatureRegistry) {
@@ -91,11 +119,12 @@ inline constexpr FeatureFlags kTableBaselineFeatures = RegisteredTableFeatures()
     };
 }
 
-[[nodiscard]] constexpr FeatureFlags UnknownFeatures(const FeatureFlags& flags) noexcept {
+[[nodiscard]] constexpr FeatureFlags UnknownFeatures(
+    const FeatureFlags& flags, const FeatureFlags& supported = kKnownFeatures) noexcept {
     return FeatureFlags{
-        .incompat = flags.incompat & ~kKnownFeatures.incompat,
-        .ro_compat = flags.ro_compat & ~kKnownFeatures.ro_compat,
-        .compat = flags.compat & ~kKnownFeatures.compat,
+        .incompat = flags.incompat & ~supported.incompat,
+        .ro_compat = flags.ro_compat & ~supported.ro_compat,
+        .compat = flags.compat & ~supported.compat,
     };
 }
 
@@ -139,6 +168,7 @@ inline void RequireFeature(const FeatureFlags& flags, const FeatureDefinition& f
 // Throws when a store with these flags may not be opened in `access_mode` by
 // this build: any unknown incompat bit, or an unknown ro_compat bit for a
 // read-write open. Unknown compat bits are allowed.
-void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode);
+void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode,
+    const FeatureFlags& supported = kKnownFeatures);
 
 }  // namespace chunkdb

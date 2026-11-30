@@ -17,7 +17,7 @@
 namespace chunkdb {
 class Geometry;
 struct FeedWalPrefixTestHook {
-    enum class Point { kImageRead, kBeforeCatchUpSeed, kBeforeDirectoryRead, kAfterRecoveryTrim };
+    enum class Point { kImageRead, kBeforeCatchUpSeed, kBeforeDirectoryRead, kAfterRecoveryTrim, kWalRead };
     virtual ~FeedWalPrefixTestHook() = default;
     virtual void Run(Point point, ChunkCoord coord) = 0;
 };
@@ -70,6 +70,7 @@ class FeedWalPrefixIndex {
     void Clear() noexcept;
     [[nodiscard]] std::vector<FeedWalPrefix> Capture(std::uint64_t through) const;
   private:
+    friend struct FeedSlotTestAccess;
     mutable std::mutex mutex_;
     std::map<ChunkCoord, std::shared_ptr<Entry>> entries_;
 };

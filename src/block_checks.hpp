@@ -12,9 +12,10 @@
 #include "chunkdb/chunk_vars.hpp"
 #include "chunkdb/schema.hpp"
 #include "chunkdb/types.hpp"
+#include "chunkdb/txn_block_row.hpp"
 
 // The CHECK constraints of a table's current schema version
-// (docs/reference/TABLES.md), planned once and evaluated for the blocks a
+// (docs/reference/tables/checks.md), planned once and evaluated for the blocks a
 // write leaves present. A block fails a check when its condition is false;
 // NULL (unknown) passes. A table without checks has no BlockChecks, so its
 // writes evaluate nothing.
@@ -42,6 +43,8 @@ class BlockChecks {
     // COMMIT.
     void RequireBlock(const ChunkCoord& coord, std::span<const std::uint8_t> payload, const ChunkVars& vars,
         std::size_t block, std::span<const VarChange> overrides = {}, bool defer_commit_time = false) const;
+    void RequireTxnBlock(const ChunkCoord& coord, std::size_t block, const TxnBlockRow& row,
+        const TxnBlockRow* before, bool defer_commit_time) const;
     // The same for every present block of the state that `base` lacks or
     // holds other values of, evaluating each check only when a column it
     // reads changed or the block is new.
@@ -82,6 +85,9 @@ class BlockChecks {
     // RequireBlock when it cannot be evaluated.
     [[nodiscard]] bool Fails(
         const Planned& check, const ChunkCoord& coord, const Source& source, std::size_t block, Scratch& scratch) const;
+    [[nodiscard]] bool FailsValues(const Planned& check, const ChunkCoord& coord,
+        std::size_t block, std::span<const ColumnValue> values) const;
+    [[noreturn]] void ThrowFailure(const Planned& check, const ChunkCoord& coord, std::size_t block) const;
     // Throws CheckFailedError when `check` fails for `block`.
     void Require(
         const Planned& check, const ChunkCoord& coord, const Source& source, std::size_t block, Scratch& scratch) const;

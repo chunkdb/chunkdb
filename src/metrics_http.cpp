@@ -107,19 +107,6 @@ long Send(SocketHandle socket_fd, const char* data, std::size_t size) {
 #endif
 }
 
-// How long the listener stops accepting after accept fails for a reason
-// other than a closed connection, such as EMFILE.
-constexpr std::chrono::milliseconds kAcceptPause{250};
-
-// Whether accept failed only because the client closed the connection first.
-bool IsAbortedAccept(int code) {
-#ifdef _WIN32
-    return code == WSAECONNRESET;
-#else
-    return code == ECONNABORTED;
-#endif
-}
-
 std::shared_ptr<const std::string> Shared(std::string response) {
     return std::make_shared<const std::string>(std::move(response));
 }
@@ -288,8 +275,7 @@ void MetricsHttpListener::Loop() {
         }
         return connections.begin();
     };
-    auto accept_paused_until = Clock::time_point::min();
-    bool accept_failing = false;
+    AcceptBackoff accept_backoff;
     std::string failure;
     const auto respond = [&](Connection* connection, std::shared_ptr<const std::string> response) {
         connection->response = std::move(response);
@@ -355,13 +341,13 @@ void MetricsHttpListener::Loop() {
 
             // After an accept failure such as EMFILE the pending connection
             // stays queued and the socket stays readable, so the listen
-            // socket is left out of the wait until accept_paused_until.
-            const bool accepting = now >= accept_paused_until;
+            // socket is left out of the wait during backoff.
+            const bool accepting = now >= accept_backoff.until();
             interests.clear();
             if (accepting) interests.push_back({listen_socket_, POLLIN, 0});
             const std::size_t first = interests.size();
             polled.clear();
-            auto next_deadline = accepting ? Clock::time_point::max() : accept_paused_until;
+            auto next_deadline = accepting ? Clock::time_point::max() : accept_backoff.until();
             for (std::size_t i = 0; i < connections.size(); ++i) {
                 const auto& connection = connections[i];
                 next_deadline = std::min(next_deadline, connection.deadline);
@@ -390,17 +376,10 @@ void MetricsHttpListener::Loop() {
             for (std::size_t accepted = 0; accepted < kMetricsMaxConnections; ++accepted) {
                 const SocketHandle client = accept(listen_socket_, nullptr, nullptr);
                 if (client == kInvalidSocket) {
-                    const int code = CurrentSocketErrorCode();
-                    if (ShouldRetry(code) || IsAbortedAccept(code)) break;
-                    if (!accept_failing) {
-                        LogMessage(LogLevel::kWarn, LogComponent::kServer, "metrics listener cannot accept",
-                                   {{"error", FormatSocketError(code)}});
-                    }
-                    accept_failing = true;
-                    accept_paused_until = Clock::now() + kAcceptPause;
+                    (void)accept_backoff.OnError(CurrentSocketErrorCode(), "metrics listener cannot accept");
                     break;
                 }
-                accept_failing = false;
+                accept_backoff.OnAccepted();
                 std::string error;
                 if (!SetSocketNonBlocking(client, true, &error)) {
                     CloseSocket(client);

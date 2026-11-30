@@ -285,11 +285,15 @@ CatalogPush ReadPush(const Value& value) {
         if (items.size() != 3U) Bad("progress needs three fields");
         push.progress = true;
     } else if (kind == "catalog") {
-        if (items.size() != 8U) Bad("catalog needs eight fields including the whole marker");
+        if (items.size() != 9U && items.size() != 8U) Bad("catalog needs a snapshot or delta marker");
         (void)Unsigned(items[3]);
         if (items[4].type != '_') (void)String(items[4]);
         if (items[6].type != '_') Bad("catalog transaction must be null");
-        const auto marker = String(items[7]);
+        // The older eight-field string form carries the same distinction.
+        // A boolean alone cannot distinguish an incomplete snapshot from a delta.
+        const auto marker = String(items.back());
+        if (items.size() == 9U && Boolean(items[7]) != (marker == "snapshot"))
+            Bad("catalog whole flag disagrees with its marker");
         if (marker == "incomplete")
             throw TableArgumentError("catalog_snapshot_required", "APPLY CATALOG needs a complete whole catalog; watch again");
         if (marker != "snapshot" && marker != "delta") Bad("unknown catalog marker");
@@ -538,7 +542,7 @@ FeedPosition TableCatalog::ApplyCatalog(std::string_view frame) {
     try {
         AtomicWrite(config_.data_dir / kAppliedCatalogFileName, bytes, /*fsync_file=*/true, /*fsync_directory=*/true,
             &replaced, "CHUNKDB_FAILPOINT_APPLY_CATALOG_POSITION_SYNC_FAIL_ONCE", /*enable_generic_failpoints=*/false,
-            /*before_replace=*/nullptr, "CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_REPLACE_ONCE");
+            /*before_replace=*/{}, "CHUNKDB_FAILPOINT_CRASH_APPLY_CATALOG_AFTER_REPLACE_ONCE");
     } catch (const std::exception&) {
         if (replaced) applied_catalog_loaded_ = false;
         throw;

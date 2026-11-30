@@ -42,9 +42,9 @@ Reference:
 Suggested commands:
 
 ```bash
-cmake -S . -B build-release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
-cmake --build build-release --parallel
-cpack --config build-release/CPackConfig.cmake -B build-release/packages
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
+cmake --build build-release --config Release --parallel
+cpack --config build-release/CPackConfig.cmake -C Release -B build-release/packages
 scripts/release/generate_checksums.sh build-release/packages
 ```
 
@@ -72,7 +72,7 @@ release.
 `release-binaries.yml` runs only on a pushed `v*` tag and attaches archives and
 SHA256 sidecars to that tag's GitHub release after all four builds succeed.
 Each archive contains `chunkdb_server`, `chunkdb_verify`, `chunkdb_restore`, `chunkdb_admin`, `chunkdb_exporter`, the
-license and server help; Windows files have `.exe` suffixes.
+license, server help, and documentation under `share/doc/chunk`. Windows binaries have `.exe` suffixes.
 The targets are Linux x86-64/arm64 (Ubuntu 22.04 or later), macOS arm64 (macOS 14
 or later) and Windows x86-64 (MSYS2 UCRT64, Windows 10 or later).
 OpenSSL is linked statically; Windows also links the compiler runtime statically.

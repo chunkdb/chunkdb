@@ -1,0 +1,36 @@
+# Online backup and restore
+
+## Arguments
+
+- `destination`: an absent or empty relative directory under the configured backup directory.
+- Use `/` separators; rooted paths, backslashes, `..` components, and symlinks below the resolved backup directory are refused.
+- `backup`: a completed backup under the configured backup directory, with the same path rules.
+- `table`: a table the backup holds; `name`: the new table, `table` when AS is omitted.
+- `SKIP DAMAGED`: leave out each chunk whose image or WAL fails the `chunkdb_verify` checks instead of refusing the backup.
+
+## Returns
+
+- BACKUP TO returns `tables`, `files`, `bytes`, and `cuts`, in that order. The first three fields are counts. Each entry of `cuts` contains `table`, `epoch`, and `revision`. SKIP DAMAGED appends `skipped`, with one entry per omitted chunk containing `table`, `chunk` coordinates, damaged `file`, `code`, and `detail`.
+- BACKUP STREAM sends the complete backup over the connection. See [backup stream framing](../../protocol/backup-stream.md#backup-stream).
+- RESTORE TABLE: the new `table`, its `epoch`, its `parent_epoch` and `fork_revision` (the backed-up epoch and cut), and the `files` and `bytes` copied.
+
+## Notes
+
+A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
+It includes users and rights, so protect it as sensitive data.
+RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](../tables/table-names.md) to put the restored table under the live name.
+CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored.
+While RESTORE TABLE copies the backup, SHOW CONNECTIONS shows its `progress`: `files_done` of `files_total` and `bytes_done` of `bytes_total` copied; after the copy it stays at the totals while the table is checked and published.
+`progress` is null while the restore checks the backup before the copy and once the statement completes, also after a failure.
+
+When both revision bookkeeping records are missing, a writer refuses directories with chunk artifacts, a capped startup inventory, or an unavailable inventory.
+Restore a consistent backup or reinitialize the whole store; a refused writer does not publish replacement revision records.
+Read-only inspection remains available with an unknown completed revision; see [Durability](../../durability/failures.md#failures).
+
+## Limits
+
+Both backup forms require BACKUP or MANAGES USERS, the single-process writer lock and a session outside a transaction. BACKUP TO also requires a configured backup directory.
+BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL, KILL CONNECTION, a statement timeout or disconnection can stop it. Each buffer gets a socket write deadline when it is ready to send. An interrupted reply closes the connection.
+See [Backup and restore](../../BACKUP.md) for space requirements.
+
+[Server reference index](../SERVER.md)

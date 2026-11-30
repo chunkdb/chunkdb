@@ -41,6 +41,7 @@ struct Args {
     std::uint16_t port = 4242;
     std::size_t clients = 50;
     std::size_t pipeline = 1;
+    bool pipeline_burst = false;
     std::size_t requests = 5000;
     std::vector<Scenario> tests;
     std::size_t keyspace = 512;
@@ -52,6 +53,10 @@ struct Args {
     std::string password{};
     // Durability mode of the server spawn mode starts.
     std::string durability_mode = "relaxed";
+    // Spawn mode: the server archives its sealed WAL segments to this
+    // directory every `archive_interval_ms` (docs/design/WAL_ARCHIVE.md).
+    std::string archive_dir{};
+    std::uint64_t archive_interval_ms = 1000;
     // Worker threads of the server spawn mode starts. A connection holds a
     // worker until it closes, so fewer workers than clients serialize them.
     std::size_t server_workers = 4;
@@ -154,6 +159,7 @@ struct ScenarioResult {
     std::size_t payload_bytes = 0;
     std::string payload_label;
     std::size_t max_in_flight = 0;
+    std::size_t request_bursts = 0;
     bool keepalive = true;
 };
 
@@ -165,15 +171,23 @@ struct BenchmarkReport {
     std::size_t requested_clients = 0;
     std::size_t active_clients = 0;
     std::size_t pipeline = 0;
+    bool pipeline_burst = false;
     std::size_t io_timeout_ms = 5000;
     std::size_t requests = 0;
     std::size_t keyspace = 0;
     std::uint32_t seed = 0;
     // The spawned server's durability mode; empty against an external server.
     std::string durability_mode;
+    // The spawned server's archive directory; empty without archiving.
+    std::string archive_dir;
+    std::uint64_t archive_interval_ms = 0U;
     // The chunk locks of the spawned server (this build); "unknown" against
     // an external one.
     std::string chunk_lock_mode = "unknown";
+    // Whether test failure injection is compiled into the spawned server.
+    std::optional<bool> failpoints = std::nullopt;
+    // The spawned server's commit-time mode; unknown against an external server.
+    std::string commit_time_mode = "unknown";
     std::string source_commit = "unknown";
     std::string source_state = "unknown";
     std::string benchmark_source_sha256;

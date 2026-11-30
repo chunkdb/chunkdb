@@ -3,7 +3,7 @@
 //   examples      compare marked Markdown examples with output from the
 //                 current server and CLI
 //   walkthrough   run the tutorial-to-reference copy path against one server
-//   links         check local Markdown targets and heading anchors
+//   links         check local Markdown targets and anchors
 //   image-tags    exercise the release workflow's image tag calculation
 //   docker-quickstart-commands
 //                 extract and rewrite the Docker quick-start page commands

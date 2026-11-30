@@ -233,6 +233,34 @@ void IndexRetireAndNewSegment() {
     captured = index.Capture(12U); assert(captured[0].first == 12U && captured[0].last == 12U);
     assert(captured[0].limit == kWalHeaderSize + later.size());
 }
+void ColdSeedStreamsMeasuredWal() {
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 7U)});
+    Save(fixture.Live(), wal);
+    struct AppendOnRead final : FeedWalPrefixTestHook {
+        std::filesystem::path path;
+        std::vector<std::uint8_t> appended_frame;
+        std::size_t reads = 0U;
+        void Run(Point point, ChunkCoord) override {
+            if (point != Point::kWalRead || reads++ != 0U) return;
+            std::ofstream out(path, std::ios::binary | std::ios::app);
+            out.write(reinterpret_cast<const char*>(appended_frame.data()),
+                static_cast<std::streamsize>(appended_frame.size()));
+            out.close();
+            assert(out.good());
+        }
+    } append;
+    append.path = fixture.Live();
+    append.appended_frame = fixture.Frame(3U, 8U);
+    FeedWalPrefixTestAccess::SetHook(&append);
+    FeedWalPrefixIndex index;
+    index.SeedFile(fixture.directory.path(), fixture.geometry, {}, fixture.epoch, {.incompat = kFeatureChunkModel});
+    FeedWalPrefixTestAccess::SetHook(nullptr);
+    assert(append.reads > 1U && std::filesystem::file_size(fixture.Live()) == wal.size() + append.appended_frame.size());
+    const auto captured = index.Capture(UINT64_MAX);
+    assert(captured.size() == 1U && captured[0].first == 2U && captured[0].last == 2U && captured[0].limit == wal.size());
+}
+
 void IndexSeedAndVariableHeaders() {
     Fixture fixture;
     const auto first = fixture.Frame(2U, 7U), second = fixture.Frame(4U, 8U);
@@ -583,18 +611,22 @@ void RecoveryTrimKeepsCapturedPrefix(const std::string& executable) {
             assert(lease->store().ApproxLoadedChunkCount() == 0U);
         }
         // Startup already repaired this crash tail. Reinstall its exact
-        // bytes to exercise load-time retirement against a cold seed token.
+        // bytes so the first post-restart write must repair the tail before
+        // it appends, while a cold reader still holds its seed token.
         Save(wal_path, torn);
         FeedWalPrefixTestAccess::SetHook(&hook);
         auto capture = std::async(std::launch::async, [&] {
             return FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
         });
         hook.Wait(false); // Keep the cold replay's original unknown-entry token.
-        auto load = std::async(std::launch::async, [&] {
+        auto write = std::async(std::launch::async, [&] {
             auto lease = table->Acquire();
-            return txn_test::ReadCounter(lease->store(), {});
+            auto& store = lease->store();
+            txn_test::WriteCounter(store, {}, 33U);
+            return store.GetChunkVersion(0, 0);
         });
         hook.Wait(true); // Trim has completed; the regular chunk is not admitted yet.
+        assert(LoadFile(wal_path) == repaired);
         hook.Release(false);
         auto reader = capture.get();
         const auto change = reader.Next();
@@ -602,11 +634,20 @@ void RecoveryTrimKeepsCapturedPrefix(const std::string& executable) {
         assert(change->blocks[0].after->at(0) == ColumnValue{BitsValue{feed_test::Bits(11U)}});
         assert(!reader.Next());
         hook.Release(true);
-        assert(load.get() == 11U);
+        const auto written = write.get();
+        assert(written > change->position.revision);
         FeedWalPrefixTestAccess::SetHook(nullptr);
+        FeedSlotTestAccess::Sync(*table);
+        auto after_write = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
+        const auto original = after_write.Next();
+        assert(original && original->position == change->position);
+        const auto appended = after_write.Next();
+        assert(appended && appended->position.revision == written && appended->blocks.size() == 1U);
+        assert(appended->blocks[0].after->at(0) == ColumnValue{BitsValue{feed_test::Bits(33U)}});
+        assert(!after_write.Next());
     }
 }
-void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, bool header, bool cold_catch_up = true) {
+void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, bool header) {
     test::ScopedTempDir directory("chunkdb-completed-feed-crash-tail");
     const auto config = CrashConfig(directory.path(), mode);
     FeedPosition start;
@@ -653,10 +694,8 @@ void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, 
     };
     // Catch-up before any chunk load/write must ignore the crash tail on a cold chunk.
     const auto recovered = ReadLe64(torn, kWalHeaderSize + 4U);
-    if (cold_catch_up) {
-        catch_up({{recovered, 11U}});
-        assert(LoadFile(wal_path) == torn);
-    }
+    catch_up({{recovered, 11U}});
+    assert(LoadFile(wal_path) == torn);
     std::uint64_t next;
     {
         auto lease = table->Acquire();
@@ -690,19 +729,17 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--restart-header") {
         RestartWriteAndCatchUp(std::filesystem::absolute(argv[0]).string(), DurabilityMode::kRelaxed, true); return 0;
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--restart-write") {
-        RestartWriteAndCatchUp(std::filesystem::absolute(argv[0]).string(), DurabilityMode::kRelaxed, false, false); return 0;
-    }
     assert(argc == 1);
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
     CurrentOriginalBase(); TransactionAcrossPrefixes(); CompletedPrefixDamageIsTerminal();
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
-    IndexSeedAndVariableHeaders(); IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
+    ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
+    IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) for (const bool header : {false, true})
         RestartWriteAndCatchUp(std::filesystem::absolute(argv[0]).string(), mode, header);
     const auto executable = std::filesystem::absolute(argv[0]).string();
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "6 completed-prefix reader + 7 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "6 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
 }

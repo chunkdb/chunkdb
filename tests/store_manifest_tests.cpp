@@ -197,7 +197,8 @@ void TestNewStoreRecordsGeometryAndId() {
     for (const auto& feature : chunkdb::kFeatureRegistry)
         if ((manifest.features.incompat & feature.incompat) != 0U) enabled.push_back(feature.name);
     assert(enabled == (std::vector<std::string_view>{
-        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups", "messages"}));
+        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups",
+        "messages", "slot_partitions", "write_tags"}));
     // Every option is recorded, as the store was opened with it.
     const auto config = Config(data_dir, geometry);
     assert(manifest.options == chunkdb::EncodeTableOptions(chunkdb::TableOptions{
@@ -525,6 +526,16 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
 
     RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, incompat), foreign_option);
     auto before = Tree(data_dir);
+    const auto expect_unchanged = [&](bool writable) {
+        auto after = Tree(data_dir);
+        // A writer acquires the lock before checking table features. It can
+        // replace the retained diagnostic record even when the open is refused.
+        if (writable) {
+            constexpr auto kWriterMetadata = ".chunkdb.lock/writer.meta";
+            before.at(kWriterMetadata) = after.at(kWriterMetadata);
+        }
+        assert(after == before);
+    };
     for (const bool read_only : {false, true}) {
         auto config = catalog_config;
         if (read_only) {
@@ -532,7 +543,7 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
         }
         const auto message = ExpectRefused([&] { chunkdb::test::OwnedTableStore store(config, "default"); });
         assert(Contains(message, "does not support (unknown incompat=0x40000000"));
-        assert(Tree(data_dir) == before);
+        expect_unchanged(!read_only);
     }
     assert(Run(verify, "--data-dir \"" + data_dir.string() + "\"", log, &output) == 1);
     assert(Contains(output, "VERIFY error manifest_unknown_features"));
@@ -544,7 +555,7 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
             ExpectRefused([&] { chunkdb::test::OwnedTableStore store(catalog_config, "default"); });
         assert(Contains(message, "can only be opened read-only"));
         assert(Contains(message, "ro_compat=0x8"));
-        assert(Tree(data_dir) == before);
+        expect_unchanged(true);
     }
     {
         auto read_only = catalog_config; read_only.access_mode = chunkdb::AccessMode::kReadOnly;
@@ -557,12 +568,13 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
             throw;
         }
     }
+    expect_unchanged(false);
     // The server always opens read-write.
     assert(Run(server, ServerArgs(data_dir), log, &output) != 0);
     assert(Contains(output, "table 'default'"));
     assert(Contains(output, "can only be opened read-only"));
     assert(!Contains(output, "store initialized"));
-    assert(Tree(data_dir) == before);
+    expect_unchanged(true);
     assert(Run(verify, "--data-dir \"" + data_dir.string() + "\"", log, &output) == 1);
     assert(Contains(output, "VERIFY warning manifest_unknown_features"));
     assert(Contains(output, " errors=0"));
@@ -929,6 +941,7 @@ void TestVerifyStandaloneOwner(const std::string& verify) {
     std::string output;
     assert(Run(verify, args, log, &output) == 0);
     assert(Contains(output, "commit_groups") && Contains(output, " errors=0"));
+    assert(Contains(output, "messages,slot_partitions,write_tags]"));
 
     const auto index_path = data_dir / "chunkdb.index";
     auto index = ReadBytes(index_path);
@@ -1130,8 +1143,34 @@ void TestNameFloorManifestCodec() {
     refuse(twice, "name floor appears twice");
 }
 
+void TestSecondaryIndexesRequireTheirFeature() {
+    using namespace chunkdb;
+    const StoreManifest indexed{
+        .features = {.incompat = kFeatureChunkModel | kFeatureSecondaryIndexes, .compat = 1U << 29U},
+        .geometry = kDefaultGeometry, .store_id = NewStoreId(),
+        .options = EncodeTableOptions({}), .schema = SingleBitsColumnSchema(kDefaultGeometry.block_bits),
+        .indexes = {{.name = "by_bits", .id = 1U, .column_id = 1U}},
+    };
+    const auto decoded = ParseStoreManifest(SerializeStoreManifest(indexed));
+    assert(decoded.indexes == indexed.indexes);
+    auto older = kKnownFeatures;
+    older.incompat &= ~kFeatureSecondaryIndexes;
+    assert(UnknownFeatures(decoded.features, older).compat != 0U);
+    assert(Contains(ExpectRefused([&] {
+        RequireOpenableFeatures(decoded.features, AccessMode::kReadWrite, older);
+    }), "incompat=0x1000"));
+
+    auto unbound = decoded;
+    unbound.features.incompat &= ~kFeatureSecondaryIndexes;
+    assert(Contains(ExpectRefused([&] { (void)SerializeStoreManifest(unbound); }),
+        "feature and index definitions must both be present or absent"));
+    unbound.indexes.clear();
+    RequireOpenableFeatures(ParseStoreManifest(SerializeStoreManifest(unbound)).features, AccessMode::kReadWrite, older);
+}
+
 void TestNamedFeatureRegistry() {
-    assert(chunkdb::FindFeature("catalog_apply")->incompat == 0x800U);
+    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes | chunkdb::kFeatureWalArchiveTime;
+    assert(chunkdb::FindFeature("catalog_apply")->incompat == 0x2000U);
     std::uint32_t bits = 0U;
     for (const auto& feature : chunkdb::kFeatureRegistry) {
         assert(!feature.name.empty() && !feature.ownership.empty());
@@ -1141,14 +1180,23 @@ void TestNamedFeatureRegistry() {
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
             feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
-            feature.incompat != chunkdb::kFeatureCatalogApply));
+            feature.incompat != chunkdb::kFeatureCatalogApply &&
+            (feature.incompat & opt_in) == 0U));
+        assert(feature.enabled_by_default == ((feature.incompat & opt_in) == 0U));
     }
     assert(!chunkdb::FindFeature("unknown"));
+    const auto* archive = chunkdb::FindFeature("wal_archive");
+    assert(archive && archive->incompat == chunkdb::kFeatureWalArchive);
+    const auto* indexes = chunkdb::FindFeature("secondary_indexes");
+    assert(indexes && indexes->incompat == chunkdb::kFeatureSecondaryIndexes);
+    const auto* archive_time = chunkdb::FindFeature("wal_archive_time");
+    assert(archive_time && archive_time->incompat == chunkdb::kFeatureWalArchiveTime && !archive_time->enabled_by_default);
     assert(bits == chunkdb::kKnownFeatures.incompat);
+    assert(chunkdb::kDefaultFeatures.incompat == (bits & ~opt_in));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
     assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);
-    assert(table.incompat == 621U);
+    assert(table.incompat == 1901U);
     assert(table.ro_compat == 0U && table.compat == 0U);
     assert(chunkdb::UnknownFeatures(future).incompat == (1U << 30U));
 }
@@ -1193,6 +1241,7 @@ int main(int argc, char** argv) {
     TestNewStoreRecordsGeometryAndId();
     TestLineageManifestCodec();
     TestNamedFeatureRegistry();
+    TestSecondaryIndexesRequireTheirFeature();
     TestLineageSurvivesTableMetadataChanges();
     TestGeometryMismatchRefusedWithoutChanges();
     TestOmittedFieldsUseStoredGeometry();

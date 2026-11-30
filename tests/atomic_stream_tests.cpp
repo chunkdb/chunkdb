@@ -5,7 +5,9 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "checkpoint.hpp"
@@ -90,6 +92,29 @@ void IoFailureRetainsThePublicationBoundary() {
     assert(FileIsOwnerOnly(path));
 }
 
+void DiskFullReplacementPreservesErrorAndPaths() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-atomic-replace-disk-full");
+    const auto path = directory.path() / "index";
+    const Bytes previous{1U, 2U, 3U};
+    AtomicWrite(path, previous, true, true);
+    constexpr auto point = "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE";
+    Env(point, "1");
+    bool replaced = true;
+    bool failed = false;
+    try { AtomicWrite(path, Bytes{4U}, true, true, &replaced); }
+    catch (const std::system_error& error) {
+        assert(error.code() == std::errc::no_space_on_device);
+        const std::string_view detail(error.what());
+        assert(detail.find(path.string()) != std::string_view::npos);
+        assert(detail.find(path.string() + ".tmp.") != std::string_view::npos);
+        failed = true;
+    }
+    Env(point, "");
+    assert(failed && !replaced && LoadFile(path) == previous);
+    for (const auto& entry : std::filesystem::directory_iterator(directory.path())) assert(entry.path() == path);
+}
+
 #ifndef _WIN32
 // A failed close is never repeated: the descriptor may be released already
 // and its number taken by another open, here a sentinel opened in that
@@ -102,12 +127,12 @@ void FailedCloseIsNotRepeated() {
     const Bytes previous{1, 2, 3};
     AtomicWrite(path, previous, true, true);
     { std::ofstream(sentinel_path) << "sentinel"; }
-    const std::vector<std::function<void()>> steps{
-        [&] { AtomicWrite(path, Bytes{4, 5, 6}, true, true); },  // the temporary file
-        [&] { SyncFilePath(path); },
-        [&] { SyncDirectoryPath(directory.path()); },
+    const std::vector<std::pair<const char*, std::function<void()>>> steps{
+        {"failed to close temporary file", [&] { AtomicWrite(path, Bytes{4, 5, 6}, true, true); }},
+        {"failed to close synced file", [&] { SyncFilePath(path); }},
+        {"failed to close synced directory", [&] { SyncDirectoryPath(directory.path()); }},
     };
-    for (const auto& step : steps) {
+    for (const auto& [action, step] : steps) {
         int sentinel = -1;
         SetDescriptorCloseObserverForTests([&](int closed) {
             if (sentinel >= 0) return;
@@ -121,7 +146,11 @@ void FailedCloseIsNotRepeated() {
         });
         Env("CHUNKDB_FAILPOINT_CLOSE_INTERRUPTED_ONCE", "1");
         bool failed = false;
-        try { step(); } catch (const std::system_error&) { failed = true; }
+        try {
+            step();
+        } catch (const std::system_error& error) {
+            failed = error.code() == std::errc::interrupted && std::string_view(error.what()).starts_with(action);
+        }
         Env("CHUNKDB_FAILPOINT_CLOSE_INTERRUPTED_ONCE", "");
         SetDescriptorCloseObserverForTests({});
         assert(failed && sentinel >= 0);
@@ -137,6 +166,7 @@ void FailedCloseIsNotRepeated() {
 int main() {
     ProducerFailureDoesNotPublish();
     IoFailureRetainsThePublicationBoundary();
+    DiskFullReplacementPreservesErrorAndPaths();
 #ifndef _WIN32
     FailedCloseIsNotRepeated();
 #endif
