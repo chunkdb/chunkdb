@@ -25,4 +25,6 @@ When KILL wins before the decision on a queued or running statement, the target 
 Self-KILL returns its reply before closing the connection.
 These statements also run inside an open or aborted transaction and on a read-only server.
 
+Between requests, a parked connection releases its line and ordinary reply reservations. An incomplete request or a stalled reply holds its applicable reservation until it can proceed or its [transport deadline](../../protocol/deadlines.md) closes the connection.
+
 [Server reference index](../SERVER.md)

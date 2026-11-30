@@ -290,7 +290,6 @@ bool IdleIo::Initialize(ServerConnection& connection) {
         { std::lock_guard lock(target->record->mutex); statement = target->record->statement; }
         if (statement) (void)statement->RequestStop(StatementStopReason::kKilled);
         Touch(target);
-        server_.WakeWaitingWorker(*target);
         if (auto feed = server_.FeedIoHandle()) feed->Wake();
         return killed;
     };
@@ -724,7 +723,7 @@ bool IdleIo::WriteBuffer(ServerConnection& connection) {
 }
 
 bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view bytes, std::size_t& offset,
-    int& write_size, short& wait, int send_flags) {
+    int& write_size, short& wait) {
 #ifndef CHUNKDB_WITH_OPENSSL
     (void)write_size;
 #endif
@@ -760,6 +759,12 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
         } else
 #endif
         {
+            // A kept plain POSIX socket may be blocking for its next receive.
+#ifdef _WIN32
+            constexpr int send_flags = 0;
+#else
+            constexpr int send_flags = MSG_DONTWAIT;
+#endif
             written = static_cast<int>(send(connection.socket,
                 bytes.data() + offset, take(65536U), send_flags));
             if (written < 0) {
@@ -781,7 +786,7 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
     return true;
 }
 
-void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
+void IdleIo::StreamBackup(ServerConnection& connection, SocketPoller& poller,
     const std::shared_ptr<StatementControl>& control,
     const std::function<void(const BackupStreamWrite&)>& produce, bool& close_on_error) {
     bool has_input = !connection.pending.empty();
@@ -828,7 +833,7 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
             close_on_error = peer_input || (started && !finished);
         }
     } registration{*this, *input, close_on_error};
-    const auto wake_worker = [&] { wait.poller.Wake(); };
+    const auto wake_worker = [&] { poller.Wake(); };
     const auto stopped = control->StopToken();
     std::stop_callback statement(stopped, wake_worker);
     std::stop_callback shutdown(connection.session.backup_cancelled, wake_worker);
@@ -881,12 +886,12 @@ void IdleIo::StreamBackup(ServerConnection& connection, WorkerWait& wait,
                     connection.output_deadline = std::chrono::steady_clock::now() + interval;
                 continue;
             }
-            wait.poller.DrainWake();
+            poller.DrainWake();
             check(); // Observe any stop published before the drain.
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
                 *connection.output_deadline - std::chrono::steady_clock::now()).count();
             SocketInterest interest{connection.socket, connection.io_wait, 0};
-            (void)wait.poller.Wait(std::span(&interest, 1U),
+            (void)poller.Wait(std::span(&interest, 1U),
                 static_cast<int>(std::clamp<std::int64_t>(remaining, 0, INT_MAX)));
             if ((interest.ready & (POLLERR | POLLHUP | POLLNVAL)) != 0)
                 throw std::runtime_error("backup stream connection closed");
@@ -1115,8 +1120,20 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection) {
         alive = connection->phase == Phase::kReply && (connection->irreversible_reply ||
             connection->killed_statement_reply || connection->record->self_kill_reply.load());
     }
-    try { if (alive) alive = Progress(*connection); }
-    catch (const std::invalid_argument& error) {
+    try {
+        if (alive) {
+            // A handoff can arrive with an already-due idle deadline before
+            // its socket has been polled. Give ready input the same chance as
+            // a readiness event delivered with the deadline.
+            if (connection->phase == Phase::kInput && connection->session.greeted &&
+                !connection->read_ready && !connection->input_deadline &&
+                !connection->waiting_credit && !connection->waiting_line_credit && connection->pending.empty() &&
+                connection->request_line.empty() && !connection->session.Watching() &&
+                std::chrono::steady_clock::now() >= connection->idle_deadline)
+                connection->read_ready = true;
+            alive = Progress(*connection);
+        }
+    } catch (const std::invalid_argument& error) {
         alive = RejectProtocol(*connection, error);
     } catch (const std::runtime_error& error) {
         alive = RejectProtocol(*connection, error);
@@ -1271,14 +1288,7 @@ void IdleIo::Run() {
         }
         reply->writing = true;
         const auto before = reply->offset;
-        // A kept POSIX socket can still be in bounded blocking mode.
-        // TLS and Windows sockets are already nonblocking.
-#ifdef _WIN32
-        constexpr int flags = 0;
-#else
-        constexpr int flags = MSG_DONTWAIT;
-#endif
-        if (!WriteBuffer(*connection, reply->View(), reply->offset, reply->write_size, reply->wait, flags)) {
+        if (!WriteBuffer(*connection, reply->View(), reply->offset, reply->write_size, reply->wait)) {
             close_pipeline();
             return;
         }

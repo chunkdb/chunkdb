@@ -59,26 +59,14 @@ struct PipelineReply {
     bool failed = false;
 };
 
-// The bound of a worker's first wait after a reply on a plain POSIX socket,
-// and of each of its sends while it keeps that connection.
+// The bound of a worker's one receive after a reply on a plain POSIX socket.
 inline constexpr std::size_t kWorkerReceiveWaitMs = 2U;
 
-// A statement worker waiting for the next request of the idle connection it
-// just answered. Its waiting, yield, connection and holding fields are
-// guarded by the server's pending_clients_mutex_.
-struct WorkerWait {
-    server_detail::SocketPoller poller{1U};
-    // Registered: a queued request may ask this worker to yield.
-    bool waiting = false;
-    // Asked to return its connection to the I/O owner.
-    bool yield = false;
-    // The connection it waits on, for KILL to wake only this worker.
-    const ServerConnection* connection = nullptr;
-    // It holds a connection, so it is not one of the free workers.
+struct WorkerState {
+    server_detail::SocketPoller backup_poller{1U};
+    // Guarded by pending_clients_mutex_. A worker holding a connection
+    // does not count toward free_workers_.
     bool holding = false;
-    // Only its worker reads or sets this: the poller failed, so this worker
-    // returns every connection to the I/O owner instead of waiting.
-    bool failed = false;
 };
 
 // Owns transport phases; statement workers receive only complete requests.
@@ -106,7 +94,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     // A gathering worker can already own the record mutex for a complete,
     // frame-free PING that needs neither admission nor deadline registration.
     bool Parse(ServerConnection& connection, bool worker = false, bool record_locked = false);
-    // keep: the writing worker waits for this connection's next request, so
+    // keep: the writing worker may take another request before handoff, so
     // its ordinary reply reservation, data line credit and buffers stay.
     // now: a clock reading the caller took just before, for the held-back
     // time and the idle deadline of a finished reply.
@@ -114,13 +102,13 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
         std::optional<std::chrono::steady_clock::time_point> now = std::nullopt);
     bool WriteBuffer(ServerConnection& connection);
     bool WriteBuffer(const ServerConnection& connection, std::string_view bytes, std::size_t& offset,
-        int& write_size, short& wait, int send_flags = 0);
+        int& write_size, short& wait);
     void ArmPipelineReply(const std::shared_ptr<ServerConnection>& connection,
         const std::shared_ptr<PipelineReply>& reply, PipelineReply::Clock::time_point ready);
     // Reclaim socket ownership. Only removal of the readiness registration can wait.
     void ReleasePipelineReply(const std::shared_ptr<PipelineReply>& reply);
     void ResetRequest(ServerConnection& connection, bool keep);
-    void StreamBackup(ServerConnection& connection, WorkerWait& wait,
+    void StreamBackup(ServerConnection& connection, server_detail::SocketPoller& poller,
         const std::shared_ptr<StatementControl>& control,
         const std::function<void(const BackupStreamWrite&)>& produce, bool& close_on_error);
     // Returns what Write kept once no reply or line is in progress.

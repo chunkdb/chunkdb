@@ -41,7 +41,7 @@ struct FeedDeliveryTestHook {
         kBeforeReplyBufferWrite, kAfterReplyBufferWrite, kAfterBlockedReplyWrite, kAfterAuthReplyScheduled,
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterStatementTrackerScan,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
-        kBeforeWorkerIdleWait, kBeforeWorkerReceive,
+        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
         kBeforeIoPoll, // Passes the number of watch sockets polled.
