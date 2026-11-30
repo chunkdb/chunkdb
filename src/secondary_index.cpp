@@ -45,6 +45,17 @@ bool BlockFull(std::size_t entries, std::size_t bytes) noexcept {
     return entries == kBlockEntries || bytes >= kBlockBytes;
 }
 
+template <typename Read>
+decltype(auto) ReadIndexRun(Read&& read) {
+    try {
+        return read();
+    } catch (const std::system_error&) {
+        throw;
+    } catch (const std::runtime_error& error) {
+        throw IndexRunReadError(error.what());
+    }
+}
+
 std::uint64_t FixedEntriesPerBlock(std::uint64_t entry_bytes) noexcept {
     return std::min<std::uint64_t>(kBlockEntries, (kBlockBytes + entry_bytes - 1U) / entry_bytes);
 }
@@ -850,7 +861,7 @@ void SecondaryIndex::LoadOrThrow(bool load_runs) {
     if (load_runs) LoadRuns(std::move(manifest));
 }
 
-void SecondaryIndex::LoadRuns(IndexManifest manifest, void (*check_cancelled)()) {
+void SecondaryIndex::LoadRuns(IndexManifest manifest, void (*check_cancelled)(), const std::function<void()>& reserve_cover) {
     const auto& identity = manifest.identity;
     if (identity.epoch != identity_.epoch || identity.dims != identity_.dims || identity.index_id != identity_.index_id ||
         identity.column_id != identity_.column_id || identity.prefix != identity_.prefix)
@@ -868,7 +879,11 @@ void SecondaryIndex::LoadRuns(IndexManifest manifest, void (*check_cancelled)())
         if (read_only_) run_inputs_.push_back(std::move(pinned));
         // Runs are newest first, so the first layer to cover a chunk wins.
         reader.ForEachChunk([&](const IndexRunChunk& chunk) {
-            covers_.try_emplace(chunk.coord, Cover{run.generation, chunk.revision});
+            auto at = covers_.lower_bound(chunk.coord);
+            if (at == covers_.end() || at->first != chunk.coord) {
+                if (reserve_cover) reserve_cover();
+                covers_.emplace_hint(at, chunk.coord, Cover{run.generation, chunk.revision});
+            }
         }, check_cancelled);
         run_entries_.push_back(reader.entry_count());
     }
@@ -1150,13 +1165,20 @@ void SecondaryIndex::OpenForVerification(const IndexChunkSource& source) {
     verification_open_ = true;
 }
 
-void SecondaryIndex::OpenPersisted(IndexManifest manifest) {
+void SecondaryIndex::OpenPersisted(IndexManifest manifest, const std::function<void()>& reserve_cover) {
     FenceOnFailure fence{.failed = failed_};
     Clear();
     if (manifest.state != IndexState::kReady) throw std::runtime_error("the index was still building");
-    LoadRuns(std::move(manifest), CheckStatementCancellation);
+    LoadRuns(std::move(manifest), CheckStatementCancellation, reserve_cover);
     failed_ = false;
     fence.complete = true;
+}
+
+bool SecondaryIndex::PersistedRunsStillNamed() const {
+    for (std::size_t i = 0; i < manifest_.runs.size(); ++i) {
+        if (!run_inputs_[i]->NamesFile(RunPath(directory_, manifest_.runs[i].generation))) return false;
+    }
+    return true;
 }
 
 SecondaryIndex::DeltaChunk SecondaryIndex::MakeDeltaChunk(
@@ -1232,6 +1254,24 @@ bool SecondaryIndex::Covered(const ChunkCoord& coord, std::uint64_t* revision) c
     if (!cover) return false;
     *revision = cover->revision;
     return true;
+}
+
+void SecondaryIndex::VisitCovers(std::span<const ChunkCoord> coords,
+    const std::function<void(const ChunkCoord&, std::uint64_t)>& visit) const {
+    RequireUsable();
+    std::optional<RunReader> pending;
+    if (pending_run_) {
+        const auto& run = *pending_run_;
+        ReadIndexRun([&] {
+            pending.emplace(RunPath(directory_, run.generation), identity_, run.generation, run.bytes);
+        });
+    }
+    for (const auto& coord : coords) {
+        CheckStatementCancellation();
+        std::uint64_t revision = 0U;
+        if (pending && ReadIndexRun([&] { return pending->Covers(coord, &revision); })) visit(coord, revision);
+        else if (const auto* cover = FindCover(coord)) visit(coord, cover->revision);
+    }
 }
 
 IndexRunRef SecondaryIndex::WriteRun(std::uint64_t generation, const std::vector<IndexRunChunk>& chunks,
@@ -1518,18 +1558,23 @@ void SecondaryIndex::PreparedRun::Publish() noexcept {
     delete file_.release();
 }
 
-void SecondaryIndex::PublishManifest(IndexManifest next) {
+void SecondaryIndex::PublishManifest(IndexManifest next, ChunkStore* serving_store) {
     const ScopedDurabilitySync derived(nullptr);
     CheckCancelled();
     RequireWriter();
     next.identity = identity_;
+    using Publication = ChunkStore::SnapshotGenerationWriteGuard;
+    std::optional<Publication> publication;
     AtomicWrite(ManifestPath(directory_), SerializeIndexManifest(next), true, true, nullptr,
-        "CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", true, [this] {
+        "CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", true, [&] {
+            if (serving_store) publication.emplace(serving_store, std::span<const ChunkCoord>{},
+                Publication::Scope::kIndexManifest);
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_MANIFEST_BEFORE_RENAME_ONCE");
-            // Once replacement starts, disk and memory may disagree. Fence
-            // every failed publication at this stage until the index reopens.
+            // An uncertain replacement fences both the index and the live
+            // snapshot generation until the writer recovers.
             failed_ = true;
         });
+    if (publication) publication->Finish();
     manifest_ = std::move(next);
 }
 
@@ -1550,7 +1595,7 @@ bool Kept(const IndexEntry& entry, std::uint64_t oldest_snapshot) noexcept {
 }
 }  // namespace
 
-void SecondaryIndex::FlushPendingRun() {
+void SecondaryIndex::FlushPendingRun(ChunkStore* serving_store) {
     const auto ref = *pending_run_;
     RunReader reader(RunPath(directory_, ref.generation), identity_, ref.generation, ref.bytes);
     Covers updates;
@@ -1561,7 +1606,7 @@ void SecondaryIndex::FlushPendingRun() {
     next.generation = std::max(next.generation, ref.generation);
     next.runs.insert(next.runs.begin(), ref);
     run_entries_.reserve(run_entries_.size() + 1U);
-    PublishManifest(std::move(next));
+    PublishManifest(std::move(next), serving_store);
     run_entries_.insert(run_entries_.begin(), reader.entry_count());
     while (!updates.empty()) {
         auto update = covers_.insert(updates.extract(updates.begin()));
@@ -1571,17 +1616,17 @@ void SecondaryIndex::FlushPendingRun() {
     failed_ = false;
 }
 
-void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
+void SecondaryIndex::Flush(std::uint64_t oldest_snapshot, ChunkStore* serving_store) {
     RequireWriter();
     if (pending_run_) {
-        FlushPendingRun();
-        if (run_entries_.size() > 1U && run_entries_.front() * 4U >= run_entries_.back()) Merge(oldest_snapshot);
+        FlushPendingRun(serving_store);
+        if (run_entries_.size() > 1U && run_entries_.front() * 4U >= run_entries_.back()) Merge(oldest_snapshot, serving_store);
         return;
     }
     if (delta_.empty()) return;
     // One more run would exceed what a manifest lists: merge instead.
     if (manifest_.runs.size() >= RunLimit()) {
-        Merge(oldest_snapshot);
+        Merge(oldest_snapshot, serving_store);
         return;
     }
     const auto generation = NextGeneration();
@@ -1609,19 +1654,19 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot) {
     next.generation = generation;
     next.runs.insert(next.runs.begin(), ref);
     run_entries_.reserve(run_entries_.size() + 1U);
-    PublishManifest(std::move(next));
+    PublishManifest(std::move(next), serving_store);
     run_entries_.insert(run_entries_.begin(), ordered.size());
     for (const auto& chunk : chunks) covers_.find(chunk.coord)->second.generation = generation;
     ResetDelta();
     failed_ = false;
     const bool large = run_entries_.size() > 1U && run_entries_.front() * 4U >= run_entries_.back();
-    if (large && !building_online_) Merge(oldest_snapshot);
+    if (large && !building_online_) Merge(oldest_snapshot, serving_store);
 }
 
-void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
+void SecondaryIndex::Merge(std::uint64_t oldest_snapshot, ChunkStore* serving_store) {
     RequireWriter();
     if (building_online_) throw std::logic_error("online capture cannot merge");
-    if (pending_run_) FlushPendingRun();
+    if (pending_run_) FlushPendingRun(serving_store);
     if (manifest_.runs.size() <= 1U && delta_.empty()) return;
     const auto previous = manifest_.runs;
     const auto generation = NextGeneration();
@@ -1656,7 +1701,7 @@ void SecondaryIndex::Merge(std::uint64_t oldest_snapshot) {
     next.generation = generation;
     next.runs = {ref};
     run_entries_.reserve(1U);
-    PublishManifest(std::move(next));
+    PublishManifest(std::move(next), serving_store);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE");
     ResetDelta();
     covers_.merge(base_covers_);
@@ -1685,15 +1730,6 @@ std::size_t SecondaryIndex::VisitCaptureBytes(std::size_t limit, std::size_t key
 bool SecondaryIndex::VisitRange(const IndexKeyRange& range, const IndexEntry* after, std::size_t limit,
     const std::function<bool(const IndexEntry&, bool effective)>& visit, const IndexChunkWindow* window) const {
     RequireUsable();
-    const auto read_run = [](auto&& read) -> decltype(auto) {
-        try {
-            return read();
-        } catch (const std::system_error&) {
-            throw;
-        } catch (const std::runtime_error& error) {
-            throw IndexRunReadError(error.what());
-        }
-    };
     if (key_bytes_ == 0U) throw std::logic_error("index range reads require a fixed key size");
     const auto before = [&](const IndexEntry& entry) {
         return (range.low && (IndexKeyLess(entry.key, *range.low) ||
@@ -1739,9 +1775,11 @@ bool SecondaryIndex::VisitRange(const IndexKeyRange& range, const IndexEntry* af
     streams.push_back({.generation = kDelta});
     const auto add = [&](const IndexRunRef& run, SharedFileInput* pinned) {
         CheckStatementCancellation();
-        auto reader = read_run([&] {
+        auto reader = ReadIndexRun([&] {
             if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_LOOKUP_OPEN_EMFILE_ONCE"))
                 throw std::system_error(std::make_error_code(std::errc::too_many_files_open), "open index run");
+            if (pinned && kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_LOOKUP_READ_EIO_ONCE"))
+                throw std::system_error(std::make_error_code(std::errc::io_error), "read index run");
             auto result = std::make_unique<RunReader>(RunPath(directory_, run.generation), identity_, run.generation,
                 run.bytes, pinned);
             result->SeekFixed(key_bytes_, before);
@@ -1757,7 +1795,7 @@ bool SecondaryIndex::VisitRange(const IndexKeyRange& range, const IndexEntry* af
     const auto advance = [&](Stream& stream) {
         if (stream.run) {
             do {
-                if (!read_run([&] { return stream.run->Next(&stream.head); })) return false;
+                if (!ReadIndexRun([&] { return stream.run->Next(&stream.head); })) return false;
             } while (before(stream.head));
             if (past(stream.head)) return false;
         } else {

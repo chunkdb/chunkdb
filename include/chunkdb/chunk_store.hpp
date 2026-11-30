@@ -1457,6 +1457,7 @@ class ChunkStore {
     friend struct TableIndexBuild;
     friend class Table;
     friend class CommandEngine;
+    friend class SecondaryIndex;
     friend class ChangeFeed;
     friend class FeedWriteGuard;
     friend struct FeedTestAccess;
@@ -1523,7 +1524,9 @@ class ChunkStore {
 
     class SnapshotGenerationWriteGuard {
       public:
-        explicit SnapshotGenerationWriteGuard(ChunkStore* store, std::span<const ChunkCoord> coordinates = {});
+        enum class Scope { kChunkArtifacts, kIndexManifest };
+        explicit SnapshotGenerationWriteGuard(ChunkStore* store, std::span<const ChunkCoord> coordinates = {},
+            Scope scope = Scope::kChunkArtifacts);
         SnapshotGenerationWriteGuard(ChunkStore* store, const ChunkCoord& coordinate)
             : SnapshotGenerationWriteGuard(store, std::span(&coordinate, 1U)) {}
         ~SnapshotGenerationWriteGuard();
@@ -1538,6 +1541,7 @@ class ChunkStore {
       private:
         ChunkStore* store_ = nullptr;
         bool nested_on_same_thread_ = false;
+        Scope scope_ = Scope::kChunkArtifacts;
         bool finished_ = false;
     };
 
@@ -2088,7 +2092,7 @@ class ChunkStore {
     template <typename Mutation>
     decltype(auto) WithSecondaryIndexMutation(Mutation&& mutation, bool writes = true);
     [[nodiscard]] bool SecondaryIndexRecoveryRequired() const noexcept;
-    static void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes);
+    void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes);
     template <bool Indexed, typename Visit, typename Commit>
     IndexCheckpoint CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit);
     // Catalog health is read without a lease, while index DDL can install

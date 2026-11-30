@@ -19,9 +19,11 @@
 namespace chunkdb {
 
 inline constexpr std::size_t kTableIndexStageBytes = 64U * 1024U * 1024U;
+[[nodiscard]] std::size_t ReadOnlyIndexHandleLimit() noexcept;
 
 struct StoreManifest;
 struct TableIndexBuild;
+struct ReadOnlyIndexCharge;
 class IndexRecoveryError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -59,6 +61,9 @@ class TableSecondaryIndexes {
         // Charged under mutation admission across both listed and resident capture.
         std::size_t captured_bytes = 0U;
     };
+    // Declared before the layers so their buffers and handles close before
+    // the reservation returns to the process-wide cache.
+    std::shared_ptr<ReadOnlyIndexCharge> read_only_charge{};
     std::vector<Index> indexes{};
     std::size_t staging_budget = kTableIndexStageBytes;
     std::size_t capture_budget = kTableIndexStageBytes;
@@ -80,20 +85,22 @@ class TableSecondaryIndexes {
     std::atomic<const std::function<void()>*> before_admission_for_tests{nullptr};
 #endif
     void NoteFailedLayersLocked() noexcept;
-    void FlushLocked(bool include_capture = true);
+    void FlushLocked(ChunkStore& store, bool include_capture = true);
 };
 
 struct ReadOnlyIndexLookup {
     std::shared_ptr<TableSecondaryIndexes> owner{};
     std::pair<std::uint64_t, std::uint64_t> generation{};
-    std::optional<std::uint64_t> changes_cursor{};
 };
 
 struct ReadOnlySecondaryIndexes {
     struct Slot {
-        ReadOnlyIndexLookup admitted{};
+        std::weak_ptr<TableSecondaryIndexes> owner{};
+        std::pair<std::uint64_t, std::uint64_t> generation{};
+        std::optional<std::uint64_t> changes_cursor{};
         IndexManifest manifest{};
     };
+    ~ReadOnlySecondaryIndexes();
     StatementMutex mutex;
     std::array<Slot, kMaxTableIndexes> slots{};
 };

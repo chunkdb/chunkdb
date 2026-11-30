@@ -251,7 +251,8 @@ class SecondaryIndex {
     // every authoritative replay base has durable coverage.
     void OpenForVerification(const IndexChunkSource& source);
     // Load only the manifest-listed runs, without repair or a resident delta.
-    void OpenPersisted(IndexManifest manifest);
+    void OpenPersisted(IndexManifest manifest, const std::function<void()>& reserve_cover);
+    [[nodiscard]] bool PersistedRunsStillNamed() const;
 
     // The delta covers `coord` at `revision` with `entries`, ordered.
     void Replace(const ChunkCoord& coord, std::uint64_t revision, std::vector<IndexEntry> entries);
@@ -262,10 +263,10 @@ class SecondaryIndex {
     // afterwards when the newest run reaches a quarter of the oldest. Entries
     // removed at or before `oldest_snapshot`, the oldest open snapshot's
     // revision, are dropped.
-    void Flush(std::uint64_t oldest_snapshot = kNoOpenSnapshot);
+    void Flush(std::uint64_t oldest_snapshot = kNoOpenSnapshot, ChunkStore* serving_store = nullptr);
     // Writes every effective entry as one run and publishes it, dropping
     // entries removed at or before `oldest_snapshot`.
-    void Merge(std::uint64_t oldest_snapshot = kNoOpenSnapshot);
+    void Merge(std::uint64_t oldest_snapshot = kNoOpenSnapshot, ChunkStore* serving_store = nullptr);
     // Publishes `state` in a new manifest.
     void SetState(IndexState state);
 
@@ -274,6 +275,9 @@ class SecondaryIndex {
     void ForEach(const std::function<bool(const IndexEntry&)>& visit) const;
     // The revision that covers `coord`, and whether any layer does.
     [[nodiscard]] bool Covered(const ChunkCoord& coord, std::uint64_t* revision) const;
+    // Visit the producing revisions for a bounded set under the layer lock.
+    void VisitCovers(std::span<const ChunkCoord> coords,
+        const std::function<void(const ChunkCoord&, std::uint64_t)>& visit) const;
 
     // Checks every run's digest, block checksums, block index and order, and
     // that each chunk of `source` has exactly the current entries its state
@@ -297,7 +301,8 @@ class SecondaryIndex {
 
     OpenReport OpenLayers(const IndexChunkSource& source, bool rebuild);
     void LoadOrThrow(bool load_runs);
-    void LoadRuns(IndexManifest manifest, void (*check_cancelled)() = nullptr);
+    void LoadRuns(IndexManifest manifest, void (*check_cancelled)() = nullptr,
+        const std::function<void()>& reserve_cover = {});
     void RebuildFromSource(const IndexChunkSource& source);
     void RebuildInMemory(const IndexChunkSource& source);
     void RequireWriter() const;
@@ -305,7 +310,7 @@ class SecondaryIndex {
     [[nodiscard]] std::uint64_t NextGeneration();
     void RemoveUnlisted();
     void Clear() noexcept;
-    void PublishManifest(IndexManifest next);
+    void PublishManifest(IndexManifest next, ChunkStore* serving_store = nullptr);
     using RunChunks = std::function<void(const std::function<void(const IndexRunChunk&)>&)>;
     using RunEntries = std::function<void(const std::function<void(const IndexEntry&)>&)>;
     using CollectedChunks = std::function<void(const std::function<void(const IndexRunChunk&)>&,
@@ -315,7 +320,7 @@ class SecondaryIndex {
         const RunEntries& entries) const;
     [[nodiscard]] IndexRunRef WriteRunFile(const std::filesystem::path& path, std::uint64_t generation,
         bool durable, std::size_t chunk_count, const RunChunks& chunks, const RunEntries& entries) const;
-    void FlushPendingRun();
+    void FlushPendingRun(ChunkStore* serving_store);
     void RefreshCovers(const IndexChunkSource& source, OpenReport* report);
     void ReplaceFromSource(const ChunkCoord& coord, const ChunkState& state);
     void ReplaceFromPrefixBuild(const ChunkCoord& coord, std::uint64_t revision,

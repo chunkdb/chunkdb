@@ -446,14 +446,12 @@ BlockIndexPage ReadBlockIndexPage(TableSecondaryIndexes* owner, const BlockIndex
                 break;
             }
         }
-        // An unlisted run can shadow listed covers. A partial range or that
-        // ambiguity supplies no negative evidence about a snapshot chunk.
-        if (snapshot_coords && !page.more && !index->layers->has_pending_run()) {
-            for (const auto& coord : *snapshot_coords) {
-                std::uint64_t revision = 0U;
-                if (index->layers->Covered(coord, &revision))
-                    page.snapshot_chunks.try_emplace(coord, BlockIndexPage::SnapshotChunk{.revision = revision});
-            }
+        if (snapshot_coords && !page.more) {
+            index->layers->VisitCovers(*snapshot_coords, [&](const ChunkCoord& coord, std::uint64_t revision) {
+                page.snapshot_chunks.try_emplace(coord, BlockIndexPage::SnapshotChunk{.revision = revision});
+            });
+            // An unlisted run can shadow a listed key the range walk still
+            // includes. It can only add work to the authoritative recheck.
             for (const auto& candidate : page.candidates) {
                 if (!candidate.effective) continue;
                 const auto at = page.snapshot_chunks.find(candidate.position.coord);
@@ -467,7 +465,7 @@ BlockIndexPage ReadBlockIndexPage(TableSecondaryIndexes* owner, const BlockIndex
     } catch (const std::system_error& error) {
         if (IndexFileResourceExhausted(error.code()))
             throw IndexLookupBusyError("index file resources are temporarily exhausted", "index_resource");
-        if (!MissingIndexFile(error.code())) throw;
+        if (!read_only && !MissingIndexFile(error.code())) throw;
         failed.store(true, std::memory_order_release);
         return {};
     } catch (const IndexRunReadError&) {
@@ -485,6 +483,23 @@ void ValidateBlockIndexPage(const BlockIndexPage& page) {
     const std::lock_guard admission(page.owner->staging);
     if (page.owner->published != page.published || page.owner->recovery_required.load(std::memory_order_acquire))
         throw IndexLookupBusyError("the index changed during the lookup; retry the page", "index_changed");
+}
+
+// Storage can discover a racing publication before the page's final check.
+// Recheck the cut on failure and preserve errors from a stable observation.
+template <typename Read, typename Validate>
+decltype(auto) ReadIndexedSnapshot(Read&& read, Validate&& validate) {
+    try {
+        return read();
+    } catch (const StatementStoppedError&) {
+        throw;
+    } catch (const ReplyAdmissionError&) {
+        throw;
+    } catch (const std::runtime_error&) {
+        CheckStatementCancellation();
+        validate();
+        throw;
+    }
 }
 
 struct BlockLookupCursor {
@@ -3305,18 +3320,19 @@ std::string CommandEngine::ExecuteStatement(
                                 index_page.emplace(ReadBlockIndexPage(owner, *plan, nullptr, &window, in_page,
                                     table ? &snapshot_coords : nullptr, read_only_index.owner != nullptr));
                             }
-                            if (table == nullptr && index_page && index_page->available() && !index_page->more) {
+                            if (index_page && index_page->available() && !index_page->more) {
                                 store.ThrowIfDurabilityPoisoned();
-                                indexed_blocks.emplace();
+                                std::map<ChunkCoord, std::vector<std::uint32_t>> blocks;
                                 for (const auto& candidate : index_page->candidates) {
                                     if (!candidate.effective) continue;
                                     const auto& pos = candidate.position;
-                                    (*indexed_blocks)[pos.coord].push_back(pos.block);
-                                    if (indexed_blocks->size() > kBlockLookupReadChunks) {
+                                    blocks[pos.coord].push_back(pos.block);
+                                    if (blocks.size() > kBlockLookupReadChunks) {
                                         index_page->more = true;
                                         break;
                                     }
                                 }
+                                if (!table) indexed_blocks.emplace(std::move(blocks));
                             }
                             const bool over_budget = (index_page && index_page->more) || (plan && !bounded);
                             if (!index_page || !index_page->available() || over_budget) {
@@ -3408,7 +3424,11 @@ std::string CommandEngine::ExecuteStatement(
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeIndexedBlockRecheck, get.table);
                     }
-                    (void)store.VisitChunkArea(selector, get.after, static_cast<std::size_t>(limit),
+                    const auto visit_area = [&](const ChunkAreaVisitor& visitor) {
+                        (void)store.VisitChunkArea(selector, get.after, static_cast<std::size_t>(limit), visitor,
+                            true, table != nullptr ? table->snapshot.get() : nullptr, read, may_match);
+                    };
+                    const auto visit_cell =
                         [&](const ChunkCoord& coord, std::optional<ChunkRangeEntry>&& entry, bool more) {
                             keep_blocks(coord, entry);
                             const auto next_count = count + static_cast<std::size_t>(entry.has_value());
@@ -3465,7 +3485,10 @@ std::string CommandEngine::ExecuteStatement(
                             last_coord = coord;
                             last_more = more;
                             return true;
-                        }, true, table != nullptr ? table->snapshot.get() : nullptr, read, may_match);
+                        };
+                    if (index_page && read_only_index.owner) {
+                        ReadIndexedSnapshot([&] { visit_area(visit_cell); }, [&] { store.ValidateReadOnlyIndex(read_only_index); });
+                    } else visit_area(visit_cell);
                     if (index_page) {
                         if (read_only_index.owner) {
                             store.RequireStoreStillOnDisk();
@@ -4761,15 +4784,23 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
             collect_coords();
             collected = true;
             const auto window = coords.empty() ? IndexChunkWindow{} : IndexChunkWindow{coords.front(), coords.back()};
-            index_page = ReadBlockIndexPage(owner, *plan, nullptr, &window,
-                [&](const IndexEntry& pos) { return std::binary_search(coords.begin(), coords.end(), pos.coord); }, &coords);
+            index_page = ReadBlockIndexPage(owner, *plan, nullptr, &window, [&](const IndexEntry& pos) {
+                return (!after || pos.coord != start || pos.block > after->position.block) &&
+                    std::binary_search(coords.begin(), coords.end(), pos.coord);
+            }, &coords);
         } else if (owner) {
             if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(false, plan->key_bytes));
             index_page = ReadBlockIndexPage(owner, *plan, after ? &after->position : nullptr,
                 nullptr, {}, nullptr, read_only_index.owner != nullptr);
         }
     }
-    if (!index_page.available() && (!get.allow_scan || (after && !scan_cursor)))
+    const bool snapshot_candidate_limit = table && index_page.more;
+    if (snapshot_candidate_limit) {
+        if (!get.allow_scan) return BlockLookupPlanError("index_candidate_limit", *get.where);
+        // The transaction's indexed continuation already uses scan order.
+        index_page = {};
+    }
+    if (!index_page.available() && (!get.allow_scan || (after && !scan_cursor && !snapshot_candidate_limit)))
         return BlockLookupPlanError((plan && !scan_cursor) || (after && !scan_cursor) ?
             "index_unavailable" : "no_index", *get.where);
 
@@ -4866,6 +4897,7 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
             hook->Run(CommandEngineTestHook::Point::kBeforeIndexedBlockRecheck, get.table);
     }
     if (index_page.available() && !table) {
+        if (read_only_index.owner) store.ValidateReadOnlyIndex(read_only_index);
         const auto& candidates = index_page.candidates;
         std::optional<ChunkCoord> loaded_coord;
         bool present = false;
@@ -4884,7 +4916,9 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
                 ++chunk_reads;
                 loaded_coord = pos.coord;
                 loaded = {};
-                present = store.ReadPopulatedChunkStateNoCache(pos.coord, &loaded, with_vars);
+                const auto read = [&] { return store.ReadPopulatedChunkStateNoCache(pos.coord, &loaded, with_vars); };
+                present = read_only_index.owner
+                    ? ReadIndexedSnapshot(read, [&] { store.ValidateReadOnlyIndex(read_only_index); }) : read();
                 if (present) filter.PrepareChunk(loaded.chunk_columns.get());
             }
             if (candidate.effective && present && !append(pos, loaded, remaining)) {
