@@ -24,12 +24,12 @@ namespace chunkdb::detail {
 struct SharedMutexTestAccess {
     template <class Mutex>
     static bool NativeLockStartsUnlocked(const Mutex& mutex) {
-        if constexpr (requires { mutex.lock_.Ptr; }) {
+        if constexpr (requires { mutex.lock_storage_; }) {
             // Compare the state without acquiring the lock. The Windows
-            // header defines an unlocked SRWLOCK as a single null pointer.
-            const decltype(mutex.lock_) unlocked{};
+            // unlocked SRWLOCK is one zero-initialized pointer-sized word.
+            const std::byte unlocked[sizeof(mutex.lock_storage_)]{};
             return std::is_nothrow_default_constructible_v<Mutex> &&
-                std::memcmp(&mutex.lock_, &unlocked, sizeof(unlocked)) == 0;
+                std::memcmp(mutex.lock_storage_, unlocked, sizeof(unlocked)) == 0;
         } else if constexpr (requires { mutex.mutex_; }) {
             return NativeLockStartsUnlocked(mutex.mutex_);
         } else {

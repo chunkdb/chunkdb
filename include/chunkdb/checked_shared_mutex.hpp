@@ -1,23 +1,12 @@
 #pragma once
 
+#include <cstddef>
 #include <shared_mutex>
 
 #ifdef CHUNKDB_CHECK_SHARED_MUTEX_OWNERS
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
-#endif
-
-#if defined(__MINGW32__) && defined(__GLIBCXX__) && _GLIBCXX_USE_PTHREAD_RWLOCK_T && \
-    defined(PTHREAD_RWLOCK_INITIALIZER)
-#pragma push_macro("NOMINMAX")
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <sdkddkver.h>
-#include <windef.h>
-#include <synchapi.h>
-#pragma pop_macro("NOMINMAX")
 #endif
 
 namespace chunkdb::detail {
@@ -28,20 +17,21 @@ namespace chunkdb::detail {
 // starts in its unlocked state and needs no teardown, even if never acquired.
 class PlatformSharedMutex {
   public:
-    constexpr PlatformSharedMutex() noexcept = default;
+    PlatformSharedMutex() noexcept;
     PlatformSharedMutex(const PlatformSharedMutex&) = delete;
     PlatformSharedMutex& operator=(const PlatformSharedMutex&) = delete;
 
-    void lock() noexcept { ::AcquireSRWLockExclusive(&lock_); }
-    bool try_lock() noexcept { return ::TryAcquireSRWLockExclusive(&lock_) != 0; }
-    void unlock() noexcept { ::ReleaseSRWLockExclusive(&lock_); }
-    void lock_shared() noexcept { ::AcquireSRWLockShared(&lock_); }
-    bool try_lock_shared() noexcept { return ::TryAcquireSRWLockShared(&lock_) != 0; }
-    void unlock_shared() noexcept { ::ReleaseSRWLockShared(&lock_); }
+    void lock() noexcept;
+    bool try_lock() noexcept;
+    void unlock() noexcept;
+    void lock_shared() noexcept;
+    bool try_lock_shared() noexcept;
+    void unlock_shared() noexcept;
 
   private:
     friend struct SharedMutexTestAccess;
-    SRWLOCK lock_ = SRWLOCK_INIT;
+    // The constructor creates the native lock in this storage.
+    alignas(void*) std::byte lock_storage_[sizeof(void*)];
 };
 #else
 using PlatformSharedMutex = std::shared_mutex;

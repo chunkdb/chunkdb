@@ -15,6 +15,7 @@ Eviction removes the victim under the large-chunk lock only if no one used it af
 
 The catalog directory, store registry and WAL boundary sync completion use `CheckedSharedMutex`.
 When MinGW libstdc++ selects a pthread read-write lock with a static initializer, the wrapper uses `SRWLOCK_INIT` to initialize a Windows SRW lock in place in every build configuration.
+Its implementation includes the Windows SDK privately so the SDK macros stay out of engine headers.
 This avoids the winpthreads lazy initialization window in which a concurrent reader can see a null lock handle and receive `EINVAL`. An SRW lock requires no teardown.
 Store registration already acquires the registry lock exclusively before a new store becomes available to workers.
 A new store's WAL boundary mutex can see its first shared acquisitions from concurrent transactions.

@@ -67,6 +67,7 @@ add_library(chunkdb_core STATIC
     src/block_filter.cpp
     src/block_selection.cpp
     src/block_ops.cpp
+    src/checked_shared_mutex.cpp
     src/checkpoint.cpp
     src/chunk_cache.cpp
     src/chunk_coordinate_index.cpp
