@@ -89,6 +89,10 @@ On Linux, every writer samples itself at both boundaries of its write loop. `wri
 
 The sampler and writer boundary reads add overhead to an instrumented run. Keep uninstrumented repeats for the throughput record. See the [writer scaling investigation](../docs/releases/PERFORMANCE_HISTORY.md#writer-scaling-investigation-326) for commands and interpretation.
 
+In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams open at the warm-up boundary. Use `--max-open-wal-streams N` to change the pool cap for this scenario. Large-world CSV output sends diagnostics to stderr.
+
+On Linux, `--profile-warmup` writes a baseline and warm profile as `HEAPPROFILE.run-N.baseline.heap` and `HEAPPROFILE.run-N.warm.heap` using the configured `HEAPPROFILE` prefix and preloaded gperftools `libtcmalloc`. `--warmup-memory-details` reports anonymous, file-backed and shared RSS on stderr. With the stock glibc allocator, `--trim-warmup` adds an RSS sample after asking glibc to return free heap pages. [Paired measurement commands](../docs/design/RESIDENT_CHUNK_MEMORY.md#reproduce-and-attribute)
+
 Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
 
 `chunkdb_compression_bench` accepts raw states up to 64 MiB and at most 8,388,608 iterations. The iteration limit bounds both latency sample buffers to 128 MiB together.

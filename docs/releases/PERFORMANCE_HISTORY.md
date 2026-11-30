@@ -258,8 +258,8 @@ Read **`ms_per_eviction`** alongside `ops_s` and the actual eviction count.
 The former normalizes the full write window by successful removals. The profile is
 pinned inside the binary (default geometry, `relaxed`,
 `wal_group_commit_updates=8`, `checkpoint_update_interval=256`,
-`checkpoint_wal_bytes=1 MiB`, `background_maintenance=off`); only `--cache`,
-`--chunks`, `--threads` and `--durability` vary.
+`checkpoint_wal_bytes=1 MiB`, `background_maintenance=off`). The archived
+workloads vary `--cache`, `--chunks`, `--threads` and `--durability`.
 
 Two further methodology points, both deliberate:
 - RSS is the process's **current** resident size, not `getrusage(ru_maxrss)`.
@@ -305,7 +305,7 @@ Single writer, `--chunks 5000`, 5 repeats (medians):
 | `relaxed` | 17358 | 0.056 | 1380 B |
 | `fsync-wal` | 650 | 1.501 | 2390 B |
 
-For #325, later repeats in the same process added about 922–969 B per warm chunk in `relaxed` and 1420–1461 B in `fsync-wal`. The benchmark samples current RSS before opening the store and after the warm-up writes, and keeps earlier stores alive by default. Both modes use the same resident chunk structure with a WAL batch, scratch storage, and a lazily allocated stream under the open-stream cap. Live heap profiles at the end of warm-up in separate processes are still needed to attribute the RSS difference.
+For #325, later repeats in the same process added about 922–969 B per warm chunk in `relaxed` and 1420–1461 B in `fsync-wal`. The benchmark samples current RSS before opening the store and after the warm-up writes. The recorded build kept earlier stores alive by default. For the allocation paths and commands to collect live heap profiles, see [Resident chunk memory in sparse writes](../design/RESIDENT_CHUNK_MEMORY.md).
 
 Writer scaling, `relaxed`, `--chunks 15000`, 5 repeats (median, range):
 
@@ -344,7 +344,7 @@ Not recorded for the 2.0 engine: Windows.
 
 ### Writer scaling investigation (#326)
 
-The archived table is the before record. The benchmark fills the cache with single-threaded writes, then claims one fresh coordinate per measured write using a shared atomic index. Each coordinate is written once, with one changed 16-bit value and one newly present block. Writers that claim nearby coordinates can share an 8 × 8 large-chunk container. Store open, warm-up and cleanup are outside `total_s`. The measured window includes writer launch and join. The historical driver released the stores without closing by default. The current driver closes each store before cleanup, so the heap and filesystem state inherited by later repeats can differ. [Benchmark](../../bench/large_world_bench.cpp#L437)
+The archived table is the before record. The benchmark fills the cache with single-threaded writes, then claims one fresh coordinate per measured write using a shared atomic index. Each coordinate is written once, with one changed 16-bit value and one newly present block. Writers that claim nearby coordinates can share an 8 × 8 large-chunk container. Store open, warm-up and cleanup are outside `total_s`. The measured window includes writer launch and join. The historical driver released the stores without closing by default. The current driver closes each store before cleanup, so the heap and filesystem state inherited by later repeats can differ. [Benchmark](../../bench/large_world_bench.cpp#L653)
 
 | Work | Cost in this workload |
 | --- | --- |

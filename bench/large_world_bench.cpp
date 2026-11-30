@@ -25,8 +25,9 @@
 //
 // The store configuration is pinned (geometry, checkpoint thresholds, group
 // commit, background maintenance) so that runs on different hosts and dates
-// stay comparable; only `--cache`, `--chunks`, `--threads` and `--durability`
-// change the sparse-write workload.
+// stay comparable. The recorded sparse-write profile varies `--cache`,
+// `--chunks`, `--threads` and `--durability`. Memory comparisons can also
+// override the WAL stream cap.
 //
 // A second scenario (`--scenario chunkscan`) measures full `CHUNKSCAN`
 // enumeration of a large world, once against a cold cache and once against a
@@ -58,6 +59,7 @@
 #include "bench_statistics.hpp"
 #include "bench_workers.hpp"
 #include "server_bench_system.hpp"
+#include "warmup_heap_profile.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +81,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -98,6 +101,15 @@
 
 #if defined(__linux__)
 #include <sys/statfs.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+// Optional entry points from a preloaded gperftools libtcmalloc.
+extern "C" {
+int IsHeapProfilerRunning() __attribute__((weak));
+char* GetHeapProfile() __attribute__((weak));
+}
 #endif
 
 #include "chunkdb/chunk_store.hpp"
@@ -109,6 +121,52 @@ using Clock = std::chrono::steady_clock;
 
 double Secs(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double>(b - a).count();
+}
+
+std::string WarmupHeapProfilePrefix() {
+#if defined(__linux__)
+    const char* prefix = std::getenv("HEAPPROFILE");
+    if (prefix != nullptr && *prefix != '\0' && IsHeapProfilerRunning != nullptr &&
+        GetHeapProfile != nullptr && IsHeapProfilerRunning()) {
+        return prefix;
+    }
+    throw std::invalid_argument("--profile-warmup requires preloaded gperftools libtcmalloc with HEAPPROFILE set");
+#else
+    throw std::invalid_argument("--profile-warmup is supported on Linux");
+#endif
+}
+
+void SaveWarmupHeapProfile([[maybe_unused]] const std::string& path) {
+#if defined(__linux__)
+    const auto free_profile = [](char* bytes) noexcept { std::free(bytes); };
+    const std::unique_ptr<char, decltype(free_profile)> profile(GetHeapProfile(), free_profile);
+    chunkdb::bench::WriteWarmupHeapProfile(path, profile ? std::string_view(profile.get()) : std::string_view{});
+#endif
+}
+
+void ReportWarmupRss([[maybe_unused]] std::size_t run, [[maybe_unused]] const char* phase) {
+#if defined(__linux__)
+    const auto close = [](std::FILE* file) noexcept { (void)std::fclose(file); };
+    const std::unique_ptr<std::FILE, decltype(close)> status(std::fopen("/proc/self/status", "r"), close);
+    if (!status) throw std::runtime_error("cannot open /proc/self/status for warm-up RSS");
+    char line[256];
+    unsigned long long anon_kib = 0;
+    unsigned long long file_kib = 0;
+    unsigned long long shmem_kib = 0;
+    unsigned matches = 0;
+    while (matches < 3U && std::fgets(line, sizeof(line), status.get())) {
+        if (std::sscanf(line, "RssAnon: %llu kB", &anon_kib) == 1 ||
+            std::sscanf(line, "RssFile: %llu kB", &file_kib) == 1 ||
+            std::sscanf(line, "RssShmem: %llu kB", &shmem_kib) == 1) {
+            ++matches;
+        }
+    }
+    if (matches != 3U) throw std::runtime_error("missing RSS fields in /proc/self/status");
+    std::cerr << "warmup_memory run=" << run << " phase=" << phase
+              << " rss_anon_bytes=" << anon_kib * 1024U
+              << " rss_file_bytes=" << file_kib * 1024U
+              << " rss_shmem_bytes=" << shmem_kib * 1024U << '\n';
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +354,10 @@ struct Args {
     bool close_store = false;
     bool keep_data = false;
     bool system_stats = false;
+    std::string heap_profile_prefix{};
+    bool warmup_memory_details = false;
+    bool trim_warmup = false;
+    std::optional<std::size_t> max_open_wal_streams = std::nullopt;
     chunkdb::LogLevel log_level = chunkdb::LogLevel::kWarn;
 };
 
@@ -328,11 +390,17 @@ constexpr char kUsage[] =
     "  --output MODE    human | csv (default human)\n"
     "  --close-store    report the store close time for sparse-writes\n"
     "  --system-stats   report warm-up and measured sparse-writes counters on stderr\n"
-    "  --log-level M    info | warn | error (default warn; store logs go to stdout)\n"
+    "  --max-open-wal-streams N  override the stream cap for sparse-writes\n"
+    "  --profile-warmup dump baseline and warm heap profiles for sparse-writes\n"
+    "                   (Linux with gperftools libtcmalloc and HEAPPROFILE)\n"
+    "  --warmup-memory-details  report anonymous, file and shared RSS at warm-up boundaries (Linux)\n"
+    "  --trim-warmup    also report RSS after releasing free heap pages (Linux with stock glibc)\n"
+    "  --log-level M    info | warn | error (default warn; CSV logs go to stderr)\n"
     "  --keep-data      do not delete the data directories afterwards\n";
 
 Args ParseArgs(int argc, char** argv) {
     Args args;
+    bool profile_warmup = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -416,6 +484,16 @@ Args ParseArgs(int argc, char** argv) {
             args.keep_data = true;
         } else if (arg == "--system-stats") {
             args.system_stats = true;
+        } else if (arg == "--max-open-wal-streams") {
+            args.max_open_wal_streams = chunkdb::bench::ParseSize(
+                require_value("--max-open-wal-streams"), "--max-open-wal-streams");
+        } else if (arg == "--profile-warmup") {
+            profile_warmup = true;
+        } else if (arg == "--warmup-memory-details") {
+            args.warmup_memory_details = true;
+        } else if (arg == "--trim-warmup") {
+            args.warmup_memory_details = true;
+            args.trim_warmup = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << kUsage;
             std::exit(0);
@@ -433,6 +511,23 @@ Args ParseArgs(int argc, char** argv) {
                 std::to_string(kMaxSystemStatsWriters) + " writers");
         }
     }
+    if (args.scenario != Scenario::kSparseWrites &&
+        (args.max_open_wal_streams || profile_warmup || args.warmup_memory_details)) {
+        throw std::invalid_argument("WAL stream cap and warm-up diagnostics require --scenario sparse-writes");
+    }
+    if (profile_warmup) args.heap_profile_prefix = WarmupHeapProfilePrefix();
+    if (args.trim_warmup) {
+#if defined(__linux__) && defined(__GLIBC__)
+        if (IsHeapProfilerRunning != nullptr) {
+            throw std::invalid_argument("--trim-warmup requires the stock glibc allocator");
+        }
+#else
+        throw std::invalid_argument("--trim-warmup requires Linux with glibc");
+#endif
+    }
+#if !defined(__linux__)
+    if (args.warmup_memory_details) throw std::invalid_argument("--warmup-memory-details requires Linux");
+#endif
     return args;
 }
 
@@ -494,6 +589,7 @@ struct RepeatResult {
     double close_seconds = 0.0;
     std::uint64_t cache_charge_before_bytes = 0U;
     std::uint64_t cache_charge_after_bytes = 0U;
+    std::uint64_t wal_streams_after_warmup = 0U;
 };
 
 using WriterTiming = std::optional<chunkdb::server_bench::WriterThreadTiming>;
@@ -561,10 +657,20 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
 
     RepeatResult result;
     result.run = run_index;
+    const bool profile_warmup = !args.heap_profile_prefix.empty();
+    std::string baseline_profile;
+    std::string warm_profile;
+    if (profile_warmup) {
+        baseline_profile = chunkdb::bench::WarmupHeapProfilePath(args.heap_profile_prefix, run_index, "baseline");
+        warm_profile = chunkdb::bench::WarmupHeapProfilePath(args.heap_profile_prefix, run_index, "warm");
+    }
     result.rss_baseline_bytes = CurrentRssBytes();
+    if (args.warmup_memory_details) ReportWarmupRss(run_index, "baseline");
+    if (profile_warmup) SaveWarmupHeapProfile(baseline_profile);
 
-    auto store = std::make_unique<chunkdb::ChunkStore>(
-        BuildStoreConfig(dir, args.cache, args.durability));
+    auto config = BuildStoreConfig(dir, args.cache, args.durability);
+    if (args.max_open_wal_streams) config.max_open_wal_streams = *args.max_open_wal_streams;
+    auto store = std::make_unique<chunkdb::ChunkStore>(std::move(config));
 
     const std::string bits = "1111000011110000";
     std::optional<chunkdb::server_bench::SystemWindow> system_window;
@@ -590,6 +696,7 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
     else warm();
     result.warmup_seconds = Secs(warmup_started, Clock::now());
     if (system_window) {
+        // Finish writer sampling before the optional heap dump or trim.
         ReportSparseStats(run_index, "warmup", *system_window, std::span(&warmup_timing, 1),
             warmup_before, store->RuntimeStats());
         system_window.reset();
@@ -600,6 +707,15 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
     // freed-but-still-mapped heap to the resident set.
     result.loaded_after_warmup = store->ApproxLoadedChunkCount();
     result.rss_after_warmup_bytes = CurrentRssBytes();
+    if (args.warmup_memory_details) ReportWarmupRss(run_index, "warm");
+    if (profile_warmup) SaveWarmupHeapProfile(warm_profile);
+#if defined(__linux__) && defined(__GLIBC__)
+    if (args.trim_warmup) {
+        const int released = ::malloc_trim(0);
+        ReportWarmupRss(run_index, "post-trim");
+        std::cerr << "warmup_trim run=" << run_index << " released=" << released << '\n';
+    }
+#endif
     if (result.loaded_after_warmup != 0 &&
         result.rss_after_warmup_bytes > result.rss_baseline_bytes) {
         result.rss_bytes_per_warm_chunk =
@@ -609,6 +725,7 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
 
     // ---- measured window: fresh chunks trigger batched inline eviction ---
     const chunkdb::StoreRuntimeStats before = store->RuntimeStats();
+    result.wal_streams_after_warmup = before.open_wal_streams;
     result.cache_charge_before_bytes = store->LoadedChunkBytes();
     std::atomic<std::size_t> next_index{args.cache};
     const std::size_t end_index = args.cache + args.chunks;
@@ -1175,6 +1292,9 @@ int main(int argc, char** argv) {
     try {
         Args args = ParseArgs(argc, argv);
         chunkdb::SetLogLevel(args.log_level);
+        if (args.csv) {
+            chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
+        }
 
         const chunkdb::bench::OwnedDataDir workspace(
             chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-large-world-bench"), args.keep_data,
@@ -1529,7 +1649,8 @@ int main(int argc, char** argv) {
                    "ms_per_eviction,loaded_chunks,rss_baseline_bytes,rss_current_bytes,"
                    "rss_bytes_per_resident_chunk,loaded_after_warmup,rss_after_warmup_bytes,"
                    "rss_bytes_per_warm_chunk,warmup_s,close_s,fs,durable_sync,"
-                   "durable_sync_median_us,cache_charge_before_bytes,cache_charge_after_bytes\n"
+                   "durable_sync_median_us,cache_charge_before_bytes,cache_charge_after_bytes,"
+                   "wal_streams_after_warmup\n"
                 << std::flush;
         }
 
@@ -1577,6 +1698,7 @@ int main(int argc, char** argv) {
                           << ',' << std::setprecision(1) << sync_probe.median_us
                           << ',' << r.cache_charge_before_bytes
                           << ',' << r.cache_charge_after_bytes
+                          << ',' << r.wal_streams_after_warmup
                           << '\n' << std::flush;
             } else {
                 std::cout << "run=" << r.run
@@ -1598,6 +1720,7 @@ int main(int argc, char** argv) {
                           << r.rss_bytes_per_resident_chunk
                           << " rss_b_per_warm_chunk=" << std::setprecision(0)
                           << r.rss_bytes_per_warm_chunk
+                          << " wal_streams_after_warmup=" << r.wal_streams_after_warmup
                           << " warmup_s=" << std::setprecision(2) << r.warmup_seconds
                           << " close_s=" << std::setprecision(2) << r.close_seconds
                           << '\n' << std::flush;

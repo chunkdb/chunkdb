@@ -52,6 +52,9 @@ if(error MATCHES "sparse_system ")
     message(FATAL_ERROR "Large-world system stats must be opt-in")
 endif()
 string(REGEX MATCH "^[^\n]+" csv_header "${output}")
+if(NOT output MATCHES "^run,threads,cache,[^\r\n]*,wal_streams_after_warmup\r?\n1,[^\r\n]*,0\r?\n$")
+    message(FATAL_ERROR "Relaxed sparse warm-up must report clean CSV with zero open streams: ${output}")
+endif()
 
 execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 2
     --threads 2 --repeats 2 --output csv --system-stats
@@ -127,6 +130,51 @@ if(NOT large_contents STREQUAL "chunkdb-sync-probe.tmp;run-1-t1" OR
     message(FATAL_ERROR "chunkdb_large_world_bench modified paths it does not own or left its workspace")
 endif()
 
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    function(run_large_csv expected_streams)
+        execute_process(COMMAND sh -c [=[ulimit -S -n 64 && exec "$@"]=] sh
+            "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1
+            --durability fsync-wal --output csv ${ARGN}
+            RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+        if(NOT status STREQUAL "0" OR
+           NOT output MATCHES "^run,threads,cache,[^\n]*,wal_streams_after_warmup\n1,[^\n]*,${expected_streams}\n$")
+            message(FATAL_ERROR "Expected clean CSV and ${expected_streams} warm streams (${status}): ${error}\n${output}")
+        endif()
+        set(large_diagnostics "${error}" PARENT_SCOPE)
+    endfunction()
+
+    run_large_csv(1 --max-open-wal-streams 1)
+    run_large_csv(2 --max-open-wal-streams 2)
+    run_large_csv(16 --warmup-memory-details)
+    if(NOT large_diagnostics MATCHES "max_open_wal_streams clamped by RLIMIT_NOFILE reserve")
+        message(FATAL_ERROR "Expected a descriptor clamp warning on stderr: ${large_diagnostics}")
+    endif()
+    foreach(phase baseline warm)
+        if(NOT large_diagnostics MATCHES "phase=${phase} rss_anon_bytes=[0-9]+ rss_file_bytes=[0-9]+ rss_shmem_bytes=[0-9]+")
+            message(FATAL_ERROR "Missing ${phase} RSS breakdown on stderr: ${large_diagnostics}")
+        endif()
+    endforeach()
+
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=LD_PRELOAD
+        "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1 --trim-warmup
+        RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 30)
+    if(status STREQUAL "0")
+        if(NOT error MATCHES "phase=post-trim rss_anon_bytes=[0-9]+ rss_file_bytes=[0-9]+ rss_shmem_bytes=[0-9]+" OR
+           NOT error MATCHES "warmup_trim run=1 released=[01]")
+            message(FATAL_ERROR "Missing post-trim RSS breakdown: ${error}")
+        endif()
+    elseif(NOT status STREQUAL "1" OR NOT error MATCHES "--trim-warmup requires Linux with glibc")
+        message(FATAL_ERROR "Trim diagnostic failed (${status}): ${error}")
+    endif()
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=HEAPPROFILE "${LARGE_BENCH}"
+    --data-dir "${fixture}/unprofiled" --profile-warmup
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "--profile-warmup (requires|is supported)")
+    message(FATAL_ERROR "Expected an error when requesting heap profiles without a running profiler (${status}): ${error}")
+endif()
+
 function(expect_bad_flag binary flag value expected_status)
     execute_process(COMMAND "${binary}" "${flag}" "${value}" ${ARGN}
         RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
@@ -138,6 +186,7 @@ endfunction()
 expect_bad_flag("${SMALL_BENCH}" --ops -1 1 --data-dir "${fixture}/invalid-small")
 expect_bad_flag("${LARGE_BENCH}" --threads 4294967296 1 --data-dir "${fixture}/invalid-large"
     --scenario flush --cache 1 --chunks 1 --repeats 1)
+expect_bad_flag("${LARGE_BENCH}" --max-open-wal-streams 0 1 --data-dir "${fixture}/invalid-large")
 expect_bad_flag("${COMPRESSION_BENCH}" --state-bytes 0 2)
 expect_bad_flag("${COMPRESSION_BENCH}" --state-bytes 18446744073709551615 2)
 expect_bad_flag("${COMPRESSION_BENCH}" --iterations 18446744073709551615 2)

@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "checkpoint.hpp"
@@ -126,12 +127,12 @@ void FailedCloseIsNotRepeated() {
     const Bytes previous{1, 2, 3};
     AtomicWrite(path, previous, true, true);
     { std::ofstream(sentinel_path) << "sentinel"; }
-    const std::vector<std::function<void()>> steps{
-        [&] { AtomicWrite(path, Bytes{4, 5, 6}, true, true); },  // the temporary file
-        [&] { SyncFilePath(path); },
-        [&] { SyncDirectoryPath(directory.path()); },
+    const std::vector<std::pair<const char*, std::function<void()>>> steps{
+        {"failed to close temporary file", [&] { AtomicWrite(path, Bytes{4, 5, 6}, true, true); }},
+        {"failed to close synced file", [&] { SyncFilePath(path); }},
+        {"failed to close synced directory", [&] { SyncDirectoryPath(directory.path()); }},
     };
-    for (const auto& step : steps) {
+    for (const auto& [action, step] : steps) {
         int sentinel = -1;
         SetDescriptorCloseObserverForTests([&](int closed) {
             if (sentinel >= 0) return;
@@ -145,7 +146,11 @@ void FailedCloseIsNotRepeated() {
         });
         Env("CHUNKDB_FAILPOINT_CLOSE_INTERRUPTED_ONCE", "1");
         bool failed = false;
-        try { step(); } catch (const std::system_error&) { failed = true; }
+        try {
+            step();
+        } catch (const std::system_error& error) {
+            failed = error.code() == std::errc::interrupted && std::string_view(error.what()).starts_with(action);
+        }
         Env("CHUNKDB_FAILPOINT_CLOSE_INTERRUPTED_ONCE", "");
         SetDescriptorCloseObserverForTests({});
         assert(failed && sentinel >= 0);

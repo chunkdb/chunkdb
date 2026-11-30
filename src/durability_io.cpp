@@ -539,7 +539,7 @@ bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool in
 // failed close may still have released the descriptor (EINTR on Linux does),
 // and another thread may already own its number, so it is never closed
 // again; an interrupted close is reported like any other failure.
-void CloseFdChecked(int& fd, const std::filesystem::path& path, const std::string& action) {
+void CloseFdChecked(int& fd, const std::filesystem::path& path, const char* action) {
     const int closing = std::exchange(fd, -1);
     int close_error = ::close(closing) == 0 ? 0 : errno;
     if (g_descriptor_close_observed.load(std::memory_order_acquire)) {

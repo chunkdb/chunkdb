@@ -37,6 +37,7 @@ using LogSink = std::function<void(const std::string&)>;
 void SetLogLevel(LogLevel level) noexcept;
 [[nodiscard]] LogLevel GetLogLevel() noexcept;
 
+void SetLogSink(LogSink sink);
 void SetLogSinkForTests(LogSink sink);
 void ResetLogSinkForTests();
 
