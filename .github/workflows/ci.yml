@@ -379,6 +379,7 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gdb
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-ccache
@@ -397,6 +398,9 @@ jobs:
         env:
           # Keep concurrency modest for the storage and server tests.
           CTEST_PARALLEL_LEVEL: '2'
+          # Debug the original run so an intermittent abort keeps its caller stack.
+          CMAKE_BUILD_TYPE: Debug
+          CHUNKDB_TXN_CONCURRENCY_GDB: 'ON'
           NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
           chmod +x scripts/test/quick.sh

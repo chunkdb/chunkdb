@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(CHUNKDB_BUILD_TESTS "Build chunkdb tests" ON)
 option(CHUNKDB_WITH_TLS "Enable TLS support (OpenSSL)" ON)
 option(CHUNKDB_WERROR "Treat compiler warnings as errors" OFF)
+option(CHUNKDB_TXN_CONCURRENCY_GDB "Run the txn_concurrency smoke test under GDB" OFF)
 option(CHUNKDB_FUZZ "Build local libFuzzer parser/decoder harnesses (Clang)" OFF)
 if(CHUNKDB_FUZZ)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -194,6 +195,13 @@ add_library(chunkdb_core STATIC
 target_include_directories(chunkdb_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+# Keep the mutex type consistent between the core and consumers, including
+# test targets that undefine NDEBUG even in release configurations.
+set(CHUNKDB_SHARED_MUTEX_CHECK_CONFIG "$<OR:$<CONFIG:Debug>,$<STREQUAL:$<CONFIG>,>>")
+target_compile_definitions(chunkdb_core
+    PUBLIC "$<${CHUNKDB_SHARED_MUTEX_CHECK_CONFIG}:CHUNKDB_CHECK_SHARED_MUTEX_OWNERS>"
 )
 
 if(WIN32)
@@ -1312,7 +1320,27 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_concurrency_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
-    add_test(NAME txn_concurrency COMMAND chunkdb_txn_concurrency_test)
+    set(txn_concurrency_gdb_probe_args)
+    if(CHUNKDB_TXN_CONCURRENCY_GDB)
+        find_program(CHUNKDB_TXN_GDB_EXECUTABLE NAMES gdb REQUIRED)
+        set(txn_concurrency_gdb_commands "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci/txn-concurrency.gdb")
+        add_test(NAME txn_concurrency
+            COMMAND "${CHUNKDB_TXN_GDB_EXECUTABLE}" --nx --batch --quiet -x "${txn_concurrency_gdb_commands}"
+                --args "$<TARGET_FILE:chunkdb_txn_concurrency_test>")
+        set(txn_concurrency_gdb_probe_args
+            "-DGDB_EXECUTABLE=${CHUNKDB_TXN_GDB_EXECUTABLE}"
+            "-DGDB_COMMANDS=${txn_concurrency_gdb_commands}")
+    else()
+        add_test(NAME txn_concurrency COMMAND chunkdb_txn_concurrency_test)
+    endif()
+    add_test(NAME txn_shared_mutex_reentry
+        COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:chunkdb_txn_concurrency_test>"
+            "-DCHECKED=${CHUNKDB_SHARED_MUTEX_CHECK_CONFIG}"
+            ${txn_concurrency_gdb_probe_args}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/txn_shared_mutex_reentry.cmake")
+    set_tests_properties(txn_shared_mutex_reentry PROPERTIES TIMEOUT 60
+        SKIP_REGULAR_EXPRESSION "Shared-mutex owner checks are disabled")
 
     add_executable(chunkdb_feed_order_test tests/feed_order_tests.cpp)
     target_link_libraries(chunkdb_feed_order_test PRIVATE chunkdb_core)
@@ -1739,6 +1767,7 @@ if(CHUNKDB_BUILD_TESTS)
         txn_commit
         txn_kill
         txn_concurrency
+        txn_shared_mutex_reentry
         docs_check
         alter_column
         schema_check
