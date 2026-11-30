@@ -23,6 +23,7 @@ struct Args {
     bool keep_data = false;
     bool help = false;
     bool lookup_breakdown = false;
+    bool lookup_query_hash = false;
     std::optional<std::uint64_t> replica_hash_seed{};
 };
 
@@ -34,6 +35,7 @@ inline constexpr char kUsage[] =
     "  --data-dir PATH  parent of a new benchmark workspace (default: temp dir)\n"
     "  --keep-data      keep the benchmark workspace\n"
     "  --lookup-breakdown     time the one-chunk map hits and coordinate hashers\n"
+    "  --lookup-query-hash    compare live and precomputed query hashes with --lookup-breakdown\n"
     "  --replica-hash-seed N  replay a replica map seed with --lookup-breakdown\n";
 
 inline Args ParseArgs(int argc, const char* const* argv) {
@@ -68,6 +70,8 @@ inline Args ParseArgs(int argc, const char* const* argv) {
             args.keep_data = true;
         } else if (arg == "--lookup-breakdown") {
             args.lookup_breakdown = true;
+        } else if (arg == "--lookup-query-hash") {
+            args.lookup_query_hash = true;
         } else if (arg == "--replica-hash-seed") {
             args.replica_hash_seed = bench::ParseSize<std::uint64_t>(
                 require_value("--replica-hash-seed"), "--replica-hash-seed", 0U);
@@ -79,6 +83,9 @@ inline Args ParseArgs(int argc, const char* const* argv) {
     }
     if (args.replica_hash_seed && !args.lookup_breakdown) {
         throw std::invalid_argument("--replica-hash-seed requires --lookup-breakdown");
+    }
+    if (args.lookup_query_hash && !args.lookup_breakdown) {
+        throw std::invalid_argument("--lookup-query-hash requires --lookup-breakdown");
     }
     return args;
 }

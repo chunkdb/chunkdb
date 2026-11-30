@@ -277,6 +277,13 @@ void TestLookupBreakdownIsOptIn() {
     assert(Rejected({"--lookup-breakdown", "1"}));
 }
 
+void TestQueryHashRequiresBreakdown() {
+    assert(!Parse({"--lookup-breakdown"}).lookup_query_hash);
+    assert(Parse({"--lookup-query-hash", "--lookup-breakdown"}).lookup_query_hash);
+    assert(Rejected({"--lookup-query-hash"}));
+    assert(Rejected({"--lookup-breakdown", "--lookup-query-hash", "1"}));
+}
+
 void TestReplicaHashSeedRequiresBreakdown() {
     assert(!Parse({"--lookup-breakdown"}).replica_hash_seed.has_value());
     assert(Parse({"--replica-hash-seed", "0", "--lookup-breakdown"}).replica_hash_seed == 0U);
@@ -305,6 +312,7 @@ int main() {
     TestLatencyPercentilesInterpolateSmallSamples();
     TestSizesMustBePositiveDigits();
     TestLookupBreakdownIsOptIn();
+    TestQueryHashRequiresBreakdown();
     TestReplicaHashSeedRequiresBreakdown();
     return 0;
 }

@@ -1,7 +1,8 @@
 #pragma once
 
-#include <cstdint>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 
 namespace chunkdb {
 
@@ -46,38 +47,54 @@ namespace detail {
     return value ^ (value >> 31U);
 }
 
+struct CoordinateHashSalts {
+    std::uint64_t x = 0;
+    std::uint64_t y = 0;
+    std::uint64_t z = 0;
+};
+
+[[nodiscard]] constexpr CoordinateHashSalts MakeCoordinateHashSalts(std::uint64_t seed) noexcept {
+    return {MixCoordinateWord(seed), MixCoordinateWord(seed ^ UINT64_C(0x9e3779b97f4a7c15)),
+        MixCoordinateWord(seed ^ UINT64_C(0xd1b54a32d192ed03))};
+}
+
 [[nodiscard]] constexpr std::size_t HashCoordinates(
-    std::int64_t x, std::int64_t y, std::int64_t z, std::uint64_t seed) noexcept {
-    auto mixed = MixCoordinateWord(static_cast<std::uint64_t>(x) + seed);
-    mixed = MixCoordinateWord(mixed ^ (static_cast<std::uint64_t>(y) + UINT64_C(0x9e3779b97f4a7c15)));
-    mixed = MixCoordinateWord(mixed ^ (static_cast<std::uint64_t>(z) + UINT64_C(0xd1b54a32d192ed03)));
+    std::int64_t x, std::int64_t y, std::int64_t z, const CoordinateHashSalts& salts) noexcept {
+    // The bucket probe waits for this result. Mix the axes independently so
+    // only one finalizer is on that dependency chain. Distinct secret salts
+    // and rotations keep equal or swapped axes from cancelling by symmetry.
+    const auto hx = MixCoordinateWord(static_cast<std::uint64_t>(x) + salts.x);
+    const auto hy = MixCoordinateWord(static_cast<std::uint64_t>(y) + salts.y);
+    const auto hz = MixCoordinateWord(static_cast<std::uint64_t>(z) + salts.z);
+    const auto mixed = hx ^ std::rotl(hy, 21) ^ std::rotl(hz, 42);
     if constexpr (sizeof(std::size_t) < sizeof(mixed)) return static_cast<std::size_t>(mixed ^ (mixed >> 32U));
     return static_cast<std::size_t>(mixed);
 }
 }  // namespace detail
 
 struct ChunkCoordHash {
-    ChunkCoordHash() : seed_(detail::CoordinateHashSeed()) {}
-    explicit constexpr ChunkCoordHash(std::uint64_t seed) noexcept : seed_(seed) {}
+    ChunkCoordHash() : ChunkCoordHash(detail::CoordinateHashSeed()) {}
+    explicit constexpr ChunkCoordHash(std::uint64_t seed) noexcept : salts_(detail::MakeCoordinateHashSalts(seed)) {}
 
     [[nodiscard]] std::size_t operator()(const ChunkCoord& c) const noexcept {
-        return detail::HashCoordinates(c.x, c.y, c.z, seed_);
+        return detail::HashCoordinates(c.x, c.y, c.z, salts_);
     }
 
   private:
-    std::uint64_t seed_;
+    detail::CoordinateHashSalts salts_{};
 };
 
 struct LargeChunkCoordHash {
-    LargeChunkCoordHash() : seed_(detail::CoordinateHashSeed()) {}
-    explicit constexpr LargeChunkCoordHash(std::uint64_t seed) noexcept : seed_(seed) {}
+    LargeChunkCoordHash() : LargeChunkCoordHash(detail::CoordinateHashSeed()) {}
+    explicit constexpr LargeChunkCoordHash(std::uint64_t seed) noexcept
+        : salts_(detail::MakeCoordinateHashSalts(seed)) {}
 
     [[nodiscard]] std::size_t operator()(const LargeChunkCoord& c) const noexcept {
-        return detail::HashCoordinates(c.x, c.y, c.z, seed_);
+        return detail::HashCoordinates(c.x, c.y, c.z, salts_);
     }
 
   private:
-    std::uint64_t seed_;
+    detail::CoordinateHashSalts salts_{};
 };
 
 }  // namespace chunkdb

@@ -251,12 +251,12 @@ struct ReplicaChunk {
     std::uint64_t marker = 0;
 };
 
-template <typename Hash>
+template <typename Hash, template <typename> class KeyEqual>
 struct ReplicaLargeChunk {
     explicit ReplicaLargeChunk(const Hash& hash) : chunks(0U, hash) {}
 
     std::mutex mutex;
-    std::unordered_map<chunkdb::ChunkCoord, std::shared_ptr<ReplicaChunk>, Hash> chunks;
+    std::unordered_map<chunkdb::ChunkCoord, std::shared_ptr<ReplicaChunk>, Hash, KeyEqual<chunkdb::ChunkCoord>> chunks;
 };
 
 struct BucketPosition {
@@ -286,9 +286,9 @@ BucketPosition InspectBucket(const Map& map, const typename Map::key_type& key) 
     return result;
 }
 
-template <typename RegularHash, typename LargeHash>
+template <typename RegularHash, typename LargeHash, template <typename> class KeyEqual = std::equal_to>
 class ReplicaMaps {
-    using LargeChunk = ReplicaLargeChunk<RegularHash>;
+    using LargeChunk = ReplicaLargeChunk<RegularHash, KeyEqual>;
 
   public:
     ReplicaMaps(const RegularHash& regular_hash, const LargeHash& large_hash)
@@ -302,12 +302,14 @@ class ReplicaMaps {
         large->chunks.emplace(coord, std::shared_ptr<ReplicaChunk>(new ReplicaChunk{marker}));
     }
 
-    [[nodiscard]] std::uint64_t Find(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord) {
-        const auto large = FindLarge(geometry.ChunkToLarge(coord));
-        return FindRegular(*large, coord)->marker;
+    template <typename MakeLargeQuery = std::identity, typename MakeRegularQuery = std::identity>
+    [[nodiscard]] std::uint64_t Find(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord,
+        const MakeLargeQuery& large_query = {}, const MakeRegularQuery& regular_query = {}) {
+        const auto large = FindLarge(large_query(geometry.ChunkToLarge(coord)));
+        return FindRegular(*large, regular_query(coord))->marker;
     }
 
-    [[nodiscard]] std::shared_ptr<LargeChunk> FindLarge(const chunkdb::LargeChunkCoord& coord) {
+    [[nodiscard]] std::shared_ptr<LargeChunk> FindLarge(const auto& coord) {
         std::lock_guard lock(mutex_);
         const auto it = large_chunks_.find(coord);
         if (it == large_chunks_.end()) {
@@ -316,8 +318,7 @@ class ReplicaMaps {
         return it->second;
     }
 
-    [[nodiscard]] static std::shared_ptr<ReplicaChunk> FindRegular(
-        LargeChunk& large, const chunkdb::ChunkCoord& coord) {
+    [[nodiscard]] static std::shared_ptr<ReplicaChunk> FindRegular(LargeChunk& large, const auto& coord) {
         std::lock_guard lock(large.mutex);
         const auto it = large.chunks.find(coord);
         if (it == large.chunks.end()) {
@@ -339,7 +340,8 @@ class ReplicaMaps {
   private:
     RegularHash regular_hash_;
     std::mutex mutex_;
-    std::unordered_map<chunkdb::LargeChunkCoord, std::shared_ptr<LargeChunk>, LargeHash> large_chunks_;
+    std::unordered_map<chunkdb::LargeChunkCoord, std::shared_ptr<LargeChunk>, LargeHash,
+        KeyEqual<chunkdb::LargeChunkCoord>> large_chunks_;
 };
 
 using SeededReplicaMaps = ReplicaMaps<chunkdb::ChunkCoordHash, chunkdb::LargeChunkCoordHash>;
@@ -356,6 +358,48 @@ struct LegacyCoordHash {
 };
 
 using LegacyReplicaMaps = ReplicaMaps<LegacyCoordHash, LegacyCoordHash>;
+
+// The seeded hash used for the a4417503 replay, kept as a timing control.
+struct PreviousCoordHash {
+    std::uint64_t seed = 0;
+
+    [[nodiscard]] std::size_t operator()(const auto& c) const noexcept {
+        using chunkdb::detail::MixCoordinateWord;
+        auto mixed = MixCoordinateWord(static_cast<std::uint64_t>(c.x) + seed);
+        mixed = MixCoordinateWord(mixed ^ (static_cast<std::uint64_t>(c.y) + UINT64_C(0x9e3779b97f4a7c15)));
+        mixed = MixCoordinateWord(mixed ^ (static_cast<std::uint64_t>(c.z) + UINT64_C(0xd1b54a32d192ed03)));
+        if constexpr (sizeof(std::size_t) < sizeof(mixed)) return static_cast<std::size_t>(mixed ^ (mixed >> 32U));
+        return static_cast<std::size_t>(mixed);
+    }
+};
+
+template <typename Coord, bool Precomputed>
+struct HashQuery {
+    const Coord& coord;
+    const volatile std::size_t* hash = nullptr;
+
+    friend bool operator==(const HashQuery& query, const Coord& key) noexcept { return query.coord == key; }
+};
+
+template <typename Hash>
+struct QueryHasher : Hash {
+    using is_transparent = void;
+    using Hash::operator();
+
+    explicit QueryHasher(const Hash& hash) : Hash(hash) {}
+
+    template <typename Coord, bool Precomputed>
+    [[nodiscard]] std::size_t operator()(const HashQuery<Coord, Precomputed>& query) const noexcept {
+        if constexpr (Precomputed) {
+            return *query.hash;
+        } else {
+            return Hash::operator()(query.coord);
+        }
+    }
+};
+
+template <typename>
+using QueryEqual = std::equal_to<>;
 
 // ---------------------------------------------------------------------------
 // Timing.
@@ -407,9 +451,24 @@ enum MapVariant { kSeededFull, kLegacyFull, kSeededHead, kLegacyHead, kMapVarian
 constexpr const char* kMapHashNames[kMapVariantCount] = {"seeded", "legacy", "seeded", "legacy"};
 constexpr const char* kMapLayoutNames[kMapVariantCount] = {"full", "full", "head", "head"};
 enum HashWindow { kSeededHash, kLegacyHash, kHashControl, kHashWindowCount };
+enum QueryHash { kQuerySeeded, kQueryLegacy, kQueryPrevious, kQueryHashCount };
+enum QuerySeries { kSeededQueryGap = kQueryHashCount, kPreviousQueryGap, kQuerySeriesCount };
+enum QueryMode { kLiveQuery, kPrecomputedQuery, kQueryModeCount };
+enum QueryLayout { kQueryFull, kQueryHead, kQueryLayoutCount };
+constexpr const char* kQueryHashNames[] = {"seeded", "legacy", "previous", "seeded-minus-legacy", "previous-minus-legacy"};
+constexpr const char* kQueryModeNames[] = {"live", "precomputed"};
+constexpr const char* kQueryLayoutNames[] = {"full", "head"};
+
+using LookupStageTimes = std::array<double, kLookupStageCount>;
 
 struct MapBreakdown {
-    std::array<double, kLookupStageCount> times{};
+    LookupStageTimes times{};
+    BucketPosition large_bucket{};
+    BucketPosition regular_bucket{};
+};
+
+struct QueryHashBreakdown {
+    std::array<LookupStageTimes, kQueryModeCount> times{};
     BucketPosition large_bucket{};
     BucketPosition regular_bucket{};
 };
@@ -417,6 +476,7 @@ struct MapBreakdown {
 struct LookupBreakdown {
     std::array<MapBreakdown, kMapVariantCount> maps{};
     std::array<double, kHashWindowCount> hashes{};
+    std::array<std::array<QueryHashBreakdown, kQueryLayoutCount>, kQueryHashCount> query_hashes{};
 };
 
 struct RunResult {
@@ -489,31 +549,89 @@ double TimeWarmWindow(std::size_t ops, const Op& op) {
     return TimeWindow(ops, op).ns_per_op;
 }
 
-template <typename Maps>
-MapBreakdown MeasureMaps(Maps& maps, const chunkdb::Geometry& geometry, const Sequence& one,
-    const std::vector<chunkdb::LargeChunkCoord>& large_coords) {
+template <typename Maps, typename MakeLargeQuery = std::identity, typename MakeRegularQuery = std::identity>
+LookupStageTimes MeasureMapHits(Maps& maps, const chunkdb::Geometry& geometry, const Sequence& one,
+    const std::vector<chunkdb::LargeChunkCoord>& large_coords,
+    const MakeLargeQuery& large_query = {}, const MakeRegularQuery& regular_query = {}) {
     const auto ops = one.chunk_coord.size();
     const auto large = maps.FindLarge(large_coords.front());
     const auto expected = static_cast<std::uint64_t>(one.chunk.front()) * ops * 2U;
 
-    MapBreakdown result;
+    LookupStageTimes times{};
     std::size_t mismatches = 0;
-    result.times[kLargeLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
-        mismatches += maps.FindLarge(large_coords[i]) != large ? 1U : 0U;
+    times[kLargeLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
+        mismatches += maps.FindLarge(large_query(large_coords[i])) != large ? 1U : 0U;
     });
     std::uint64_t markers = 0;
-    result.times[kRegularLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
-        markers += Maps::FindRegular(*large, one.chunk_coord[i])->marker;
+    times[kRegularLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
+        markers += Maps::FindRegular(*large, regular_query(one.chunk_coord[i]))->marker;
     });
     std::uint64_t combined = 0;
-    result.times[kCombinedLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
-        combined += maps.Find(geometry, one.chunk_coord[i]);
+    times[kCombinedLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
+        combined += maps.Find(geometry, one.chunk_coord[i], large_query, regular_query);
     });
     if (mismatches != 0 || markers != expected || combined != expected) {
         throw std::logic_error("one-chunk lookup breakdown did not find the expected values");
     }
-    result.large_bucket = maps.LargeBucket(large_coords.front());
-    result.regular_bucket = InspectBucket(large->chunks, one.chunk_coord.front());
+    return times;
+}
+
+template <typename Maps>
+MapBreakdown MeasureMaps(Maps& maps, const chunkdb::Geometry& geometry, const Sequence& one,
+    const std::vector<chunkdb::LargeChunkCoord>& large_coords) {
+    const auto& large_key = large_coords.front();
+    return {
+        .times = MeasureMapHits(maps, geometry, one, large_coords),
+        .large_bucket = maps.LargeBucket(large_key),
+        .regular_bucket = InspectBucket(maps.FindLarge(large_key)->chunks, one.chunk_coord.front()),
+    };
+}
+
+template <typename RegularHash, typename LargeHash>
+auto MeasureQueryHashes(const chunkdb::Geometry& geometry, const Sequence& one, std::size_t chunks,
+    const std::vector<chunkdb::LargeChunkCoord>& large_coords, const RegularHash& regular_hash,
+    const LargeHash& large_hash, bool precomputed_first) {
+    using LargeKey = chunkdb::LargeChunkCoord;
+    using RegularKey = chunkdb::ChunkCoord;
+    using Maps = ReplicaMaps<QueryHasher<RegularHash>, QueryHasher<LargeHash>, QueryEqual>;
+    const auto& large_key = large_coords.front();
+    const auto& regular_key = one.chunk_coord.front();
+    // The sequence repeats one key. Keep the hash values opaque to the
+    // optimizer so both modes perform the bucket reduction on a runtime value.
+    const volatile std::size_t large_code = large_hash(large_key);
+    const volatile std::size_t regular_code = regular_hash(regular_key);
+    const QueryHasher<RegularHash> query_regular_hash(regular_hash);
+    const QueryHasher<LargeHash> query_large_hash(large_hash);
+    Maps full(query_regular_hash, query_large_hash);
+    Maps head(query_regular_hash, query_large_hash);
+    for (std::uint32_t index = 0; index < chunks; ++index) full.Insert(geometry, ChunkOf(index), index);
+
+    std::array<QueryHashBreakdown, kQueryLayoutCount> result{};
+    const auto measure = [&](Maps& maps, QueryHashBreakdown& layout) {
+        layout.large_bucket = maps.LargeBucket(large_key);
+        layout.regular_bucket = InspectBucket(maps.FindLarge(large_key)->chunks, regular_key);
+        const auto live = [&] {
+            layout.times[kLiveQuery] = MeasureMapHits(maps, geometry, one, large_coords,
+                [](const LargeKey& key) { return HashQuery<LargeKey, false>{key}; },
+                [](const RegularKey& key) { return HashQuery<RegularKey, false>{key}; });
+        };
+        const auto precomputed = [&] {
+            layout.times[kPrecomputedQuery] = MeasureMapHits(maps, geometry, one, large_coords,
+                [&](const LargeKey& key) { return HashQuery<LargeKey, true>{key, &large_code}; },
+                [&](const RegularKey& key) { return HashQuery<RegularKey, true>{key, &regular_code}; });
+        };
+        if (precomputed_first) {
+            precomputed();
+            live();
+        } else {
+            live();
+            precomputed();
+        }
+    };
+    measure(full, result[kQueryFull]);
+    head.Insert(geometry, regular_key, one.chunk.front());
+    head.SetBucketCounts(large_key, result[kQueryFull].large_bucket.count, result[kQueryFull].regular_bucket.count);
+    measure(head, result[kQueryHead]);
     return result;
 }
 
@@ -535,8 +653,8 @@ double MeasureHash(const Sequence& one, const Operation& operation) {
     return time;
 }
 
-LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, std::size_t chunks,
-    std::uint64_t replica_hash_seed) {
+LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const Args& args,
+    std::uint64_t replica_hash_seed, bool precomputed_first) {
     const auto& geometry = world.store->geometry();
     std::vector<chunkdb::LargeChunkCoord> large_coords;
     large_coords.reserve(one.chunk_coord.size());
@@ -546,7 +664,7 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, std::s
     const chunkdb::LargeChunkCoordHash seeded_large_hash(replica_hash_seed);
     const LegacyCoordHash legacy_hash;
     LegacyReplicaMaps legacy(legacy_hash, legacy_hash);
-    for (std::uint32_t index = 0; index < chunks; ++index) legacy.Insert(geometry, ChunkOf(index), index);
+    for (std::uint32_t index = 0; index < args.chunks; ++index) legacy.Insert(geometry, ChunkOf(index), index);
 
     LookupBreakdown result;
     result.maps[kSeededFull] = MeasureMaps(world.replica, geometry, one, large_coords);
@@ -568,6 +686,15 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, std::s
     result.hashes[kHashControl] = MeasureHash(one, [](const chunkdb::ChunkCoord& coord) {
         return static_cast<std::size_t>(coord.x);
     });
+    if (args.lookup_query_hash) {
+        const PreviousCoordHash previous_hash{replica_hash_seed};
+        result.query_hashes[kQuerySeeded] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
+            seeded_hash, seeded_large_hash, precomputed_first);
+        result.query_hashes[kQueryLegacy] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
+            legacy_hash, legacy_hash, precomputed_first);
+        result.query_hashes[kQueryPrevious] = MeasureQueryHashes(geometry, one, args.chunks, large_coords,
+            previous_hash, previous_hash, precomputed_first);
+    }
     return result;
 }
 
@@ -633,7 +760,7 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
     RequireUnchanged(before, world.store->RuntimeStats());
 
     if (args.lookup_breakdown) {
-        result.lookup = MeasureLookupBreakdown(world, sequences[kOne], args.chunks, replica_hash_seed);
+        result.lookup = MeasureLookupBreakdown(world, sequences[kOne], args, replica_hash_seed, !many_first);
     }
     return result;
 }
@@ -653,17 +780,19 @@ Spread SpreadOf(const std::vector<double>& values) {
 }
 
 void PrintSpread(const char* metric, const char* side, std::size_t runs, const Spread& spread,
-    const char* hash = nullptr, const char* layout = nullptr) {
+    const char* hash = nullptr, const char* layout = nullptr, const char* query_hash = nullptr) {
     std::cout << "summary metric=" << metric << " side=" << side << " runs=" << runs << std::fixed
               << std::setprecision(1) << " median_ns_per_op=" << spread.median << " min_ns_per_op=" << spread.min
               << " max_ns_per_op=" << spread.max;
     if (hash) std::cout << " hash=" << hash;
     if (layout) std::cout << " layout=" << layout;
+    if (query_hash) std::cout << " query_hash=" << query_hash;
     std::cout << '\n';
 }
 
-void PrintBucket(const char* map, const BucketPosition& bucket, const char* hash, const char* layout) {
-    std::cout << "bucket map=" << map << " side=one index=" << bucket.index << " count=" << bucket.count
+void PrintBucket(const char* map, const BucketPosition& bucket, const char* hash, const char* layout,
+    const char* prefix = "bucket") {
+    std::cout << prefix << " map=" << map << " side=one index=" << bucket.index << " count=" << bucket.count
               << " occupants=" << bucket.occupants << " predecessors=" << bucket.predecessors.size()
               << " hash=" << hash << " layout=" << layout << " keys=";
     if (bucket.predecessors.empty()) std::cout << '-';
@@ -671,6 +800,48 @@ void PrintBucket(const char* map, const BucketPosition& bucket, const char* hash
         std::cout << '(' << coord.x << ',' << coord.y << ',' << coord.z << ')';
     }
     std::cout << '\n';
+}
+
+using QuerySamples = std::array<std::array<std::array<std::array<std::vector<double>, kLookupStageCount>,
+    kQueryModeCount>, kQueryLayoutCount>, kQuerySeriesCount>;
+
+void RecordQueryHashes(QuerySamples& samples, const LookupBreakdown& lookup, bool print_buckets) {
+    for (int layout = 0; layout < kQueryLayoutCount; ++layout) {
+        for (int hash = 0; hash < kQueryHashCount; ++hash) {
+            const auto& map = lookup.query_hashes[hash][layout];
+            if (print_buckets) {
+                PrintBucket("large", map.large_bucket, kQueryHashNames[hash], kQueryLayoutNames[layout], "query_bucket");
+                PrintBucket("regular", map.regular_bucket, kQueryHashNames[hash], kQueryLayoutNames[layout], "query_bucket");
+            }
+            for (int mode = 0; mode < kQueryModeCount; ++mode) {
+                for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                    samples[hash][layout][mode][stage].push_back(map.times[mode][stage]);
+                }
+            }
+        }
+        for (int mode = 0; mode < kQueryModeCount; ++mode) {
+            for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                const auto legacy = lookup.query_hashes[kQueryLegacy][layout].times[mode][stage];
+                const auto seeded = lookup.query_hashes[kQuerySeeded][layout].times[mode][stage];
+                const auto previous = lookup.query_hashes[kQueryPrevious][layout].times[mode][stage];
+                samples[kSeededQueryGap][layout][mode][stage].push_back(seeded - legacy);
+                samples[kPreviousQueryGap][layout][mode][stage].push_back(previous - legacy);
+            }
+        }
+    }
+}
+
+void PrintQueryHashes(const QuerySamples& samples, std::size_t runs) {
+    for (int hash = 0; hash < kQuerySeriesCount; ++hash) {
+        for (int layout = 0; layout < kQueryLayoutCount; ++layout) {
+            for (int mode = 0; mode < kQueryModeCount; ++mode) {
+                for (int stage = 0; stage < kLookupStageCount; ++stage) {
+                    PrintSpread(kLookupStageNames[stage], "one", runs, SpreadOf(samples[hash][layout][mode][stage]),
+                        kQueryHashNames[hash], kQueryLayoutNames[layout], kQueryModeNames[mode]);
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -711,6 +882,7 @@ int main(int argc, char** argv) {
         std::array<std::array<std::vector<double>, kSideCount + 1>, kMetricCount> values;
         std::array<std::array<std::vector<double>, kLookupStageCount>, kMapVariantCount> lookup_values;
         std::array<std::vector<double>, kHashWindowCount> hash_values;
+        QuerySamples query_samples;
         std::set<std::pair<std::int64_t, std::int64_t>> large_chunks;
         for (std::uint32_t index = 0; index < args.chunks; ++index) {
             const auto coord = ChunkOf(index);
@@ -759,6 +931,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < kHashWindowCount; ++i) {
                     hash_values[i].push_back(result.lookup.hashes[i]);
                 }
+                if (args.lookup_query_hash) RecordQueryHashes(query_samples, result.lookup, run == 0);
             }
             std::cout << std::flush;
         }
@@ -779,6 +952,7 @@ int main(int argc, char** argv) {
             PrintSpread("coord_hash", "one", args.runs, SpreadOf(hash_values[kSeededHash]), "seeded");
             PrintSpread("coord_hash", "one", args.runs, SpreadOf(hash_values[kLegacyHash]), "legacy");
             PrintSpread("coord_control", "one", args.runs, SpreadOf(hash_values[kHashControl]));
+            if (args.lookup_query_hash) PrintQueryHashes(query_samples, args.runs);
         }
         return 0;
     } catch (const std::exception& e) {

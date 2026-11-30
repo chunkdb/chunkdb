@@ -1,0 +1,1 @@
+- Shorten the coordinate hash dependency chain on cached chunk lookups while retaining process-seeded hashing. (#324)
