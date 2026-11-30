@@ -1,0 +1,1 @@
+- Initialize shared read-write locks before worker threads can race on their first acquisition under MinGW on Windows. (#130)

@@ -667,6 +667,11 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_concurrency_eviction_stress_test PRIVATE chunkdb_core)
     add_test(NAME concurrency_eviction_stress COMMAND chunkdb_concurrency_eviction_stress_test)
 
+    add_executable(chunkdb_shared_mutex_first_use_test tests/shared_mutex_first_use_tests.cpp)
+    target_link_libraries(chunkdb_shared_mutex_first_use_test PRIVATE chunkdb_core)
+    add_test(NAME shared_mutex_first_use COMMAND chunkdb_shared_mutex_first_use_test --mutex)
+    add_test(NAME store_eviction_first_use COMMAND chunkdb_shared_mutex_first_use_test --eviction)
+
     add_executable(chunkdb_durability_kill_recovery_test tests/durability_kill_recovery_test.cpp)
     target_link_libraries(chunkdb_durability_kill_recovery_test PRIVATE chunkdb_core)
     add_test(NAME durability_kill_recovery COMMAND chunkdb_durability_kill_recovery_test)
@@ -1565,6 +1570,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_server_slots_protocol_test
         chunkdb_server_socket_test
         chunkdb_shared_file_input_test
+        chunkdb_shared_mutex_first_use_test
         chunkdb_snapshot_generation_linger_test
         chunkdb_statement_control_test
         chunkdb_statement_store_test
@@ -1742,6 +1748,7 @@ if(CHUNKDB_BUILD_TESTS)
         process_lock
         durability
         cache_eviction
+        store_eviction_first_use
         durability_kill_recovery
         wal_recovery_scenarios
         wal_checkpoint_cycle
@@ -1768,6 +1775,7 @@ if(CHUNKDB_BUILD_TESTS)
         txn_kill
         txn_concurrency
         txn_shared_mutex_reentry
+        shared_mutex_first_use
         docs_check
         alter_column
         schema_check
