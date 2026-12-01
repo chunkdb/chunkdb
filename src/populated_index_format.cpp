@@ -189,6 +189,11 @@ ChunkIndexRecord ReadChunkCountRecord(const std::filesystem::path& path,
     const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
     SharedFileInput input(path);
     if (!input) throw std::runtime_error("missing or unreadable coordinate count " + path.string());
+    return ReadChunkCountRecord(input, geometry, table_id, coord);
+}
+
+ChunkIndexRecord ReadChunkCountRecord(std::istream& input,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
     std::array<std::uint8_t, 60U> buffer{};
     const auto large = geometry.ChunkToLarge(coord);
     const auto header = std::span(buffer).first(28U + 8U * geometry.dims());
