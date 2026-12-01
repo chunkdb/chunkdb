@@ -1,0 +1,1 @@
+- Document the proposed directory-wide membership, automatic election, and synchronous quorum durability for replication and failover (#155)
