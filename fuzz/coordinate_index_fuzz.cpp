@@ -6,8 +6,8 @@
 
 namespace {
 using chunkdb::fuzz::Bytes;
-std::size_t HeaderBytes(const chunkdb::Geometry& geometry) { return 28U + 8U * geometry.dims(); }
-std::size_t RecordBytes(const chunkdb::Geometry& geometry) { return 36U + 8U * geometry.dims(); }
+using chunkdb::fuzz::IndexLogHeaderBytes;
+using chunkdb::fuzz::IndexLogRecordBytes;
 
 void Parse(const Bytes& bytes, unsigned model) {
     const auto& geometry = chunkdb::fuzz::IndexModel(model);
@@ -20,13 +20,18 @@ void Parse(const Bytes& bytes, unsigned model) {
             parse(input);
         });
     };
-    // A shard log: whole, and cut at the boundary its inventory commits.
+    // A shard log: whole, cut after its first record, and cut where the
+    // input selects, aligned to a record or not.
     read([&](std::istream& input) {
         (void)chunkdb::ReadChunkIndexLog(input, text.size(), geometry, chunkdb::fuzz::kId, large);
     });
     read([&](std::istream& input) {
         (void)chunkdb::ReadChunkIndexLog(input, text.size(), geometry, chunkdb::fuzz::kId, large,
-            HeaderBytes(geometry) + RecordBytes(geometry), [](const chunkdb::ChunkIndexRecord&) {});
+            IndexLogHeaderBytes(geometry) + IndexLogRecordBytes(geometry), [](const chunkdb::ChunkIndexRecord&) {});
+    });
+    read([&](std::istream& input) {
+        (void)chunkdb::ReadChunkIndexLog(input, text.size(), geometry, chunkdb::fuzz::kId, large,
+            chunkdb::fuzz::IndexLogCut(geometry, model), [](const chunkdb::ChunkIndexRecord&) {});
     });
     read([&](std::istream& input) {
         (void)chunkdb::ReadIndexInventoryHeader(input, text.size(), geometry, chunkdb::fuzz::kId);
@@ -47,8 +52,8 @@ void RepairChecksums(Bytes& bytes, unsigned model) {
         return;
     }
     // A log or a count file: the header, then whole records.
-    const auto header = HeaderBytes(geometry);
-    const auto record = RecordBytes(geometry);
+    const auto header = IndexLogHeaderBytes(geometry);
+    const auto record = IndexLogRecordBytes(geometry);
     if (bytes.size() < header) return;
     chunkdb::fuzz::RepairCrcAt(bytes, header - 4U);
     for (auto end = header + record; end <= bytes.size(); end += record) {

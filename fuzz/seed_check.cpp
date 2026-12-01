@@ -2,6 +2,7 @@
 // rejected before the decoders they are meant to reach.
 #include "commit_fuzz_common.hpp"
 #include "catalog_revision.hpp"
+#include "chunk_file_header.hpp"
 #include "chunk_form.hpp"
 #include "chunk_store_internal.hpp"
 #include "commit_group_wal.hpp"
@@ -24,6 +25,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace {
 using namespace chunkdb;
@@ -67,25 +71,52 @@ void ChunkForms() {
     }
 }
 
+// The WAL replay of a seed under `features`.
+WalReplayResult Replay(const Bytes& bytes, const Geometry& geometry, const FeatureFlags& features) {
+    Bytes payload(geometry.ChunkPayloadBytes(), 0U);
+    Bytes presence(ChunkPresenceBitmapBytes(geometry), 0U);
+    ChunkVars vars;
+    return ReplayWal(bytes, geometry, fuzz::kCoord, fuzz::kId, features, 0U, 1U, &payload, &presence, &vars);
+}
+
 void Wal() {
     ModelSeed("wal", "message-write-tag", [](unsigned index, const Bytes& bytes) {
         const auto& geometry = fuzz::Model(index);
-        Bytes payload(geometry.ChunkPayloadBytes(), 0U);
-        Bytes presence(ChunkPresenceBitmapBytes(geometry), 0U);
-        ChunkVars vars;
-        const auto result = ReplayWal(bytes, geometry, fuzz::kCoord, fuzz::kId, kKnownFeatures, 0U, 1U,
-            &payload, &presence, &vars);
+        const auto result = Replay(bytes, geometry, kKnownFeatures);
         if (!result.stop_reason.empty() || result.valid_end != bytes.size() || result.revision != 1U)
             throw std::runtime_error("frame was not replayed: " + result.stop_reason);
+        const Bytes frame(bytes.begin() + static_cast<std::ptrdiff_t>(ChunkWalHeaderBytes(geometry.dims())), bytes.end());
+        const auto info = InspectFeedFrame(frame, geometry, kKnownFeatures);
+        if (info.revision != 1U || info.message != FeedMessage{"events", "payload"} || info.tag != "tag-1")
+            throw std::runtime_error("frame does not carry its MESSAGE and WRITE_TAG fields");
     });
     ModelSeed("wal", "group", [](unsigned index, const Bytes& bytes) {
         std::istringstream input(std::string(bytes.begin(), bytes.end()), std::ios::binary);
-        unsigned groups = 0U;
+        std::vector<CommitGroupWalFrame> groups;
         const auto scan = ScanCommitGroupWal(input, bytes.size(), fuzz::Model(index), fuzz::kCoord, fuzz::kId,
-            kKnownFeatures, [&](const CommitGroupWalFrame&) { ++groups; });
-        if (scan.end != CommitGroupWalEnd::kComplete || scan.complete_bytes != bytes.size() || groups != 1U)
+            kKnownFeatures, [&](const CommitGroupWalFrame& frame) { groups.push_back(frame); });
+        if (scan.end != CommitGroupWalEnd::kComplete || scan.complete_bytes != bytes.size() || groups.size() != 1U ||
+            groups.front().revision != 2U || groups.front().group != WalGroupRef{fuzz::kGroupId, 2U, 1U})
             throw std::runtime_error("group frame was not scanned");
     });
+    // Admitted with every feature; refused under the features the header states.
+    for (const auto& refusal : {std::pair{"write-tag-without-feature", "tlv_write_tag_without_feature"},
+             std::pair{"message-without-feature", "tlv_message_without_feature"},
+             std::pair{"group-without-feature", "tlv_group_without_feature"}}) {
+        const std::string reason = refusal.second;
+        ModelSeed("wal", refusal.first, [&reason](unsigned index, const Bytes& bytes) {
+            const auto& geometry = fuzz::Model(index);
+            const auto stated = fuzz::WalHeaderFeatures(bytes);
+            if (!stated || (stated->incompat & ~kKnownFeatures.incompat) != 0U) throw std::runtime_error("seed header features");
+            const auto known = Replay(bytes, geometry, kKnownFeatures);
+            const bool grouped = reason == "tlv_group_without_feature";
+            if (known.stop_reason != (grouped ? "frame_group_unresolved" : ""))
+                throw std::runtime_error("frame refused with every feature: " + known.stop_reason);
+            const auto refused = Replay(bytes, geometry, *stated);
+            if (refused.stop_reason != reason || refused.stopped_at_crash_tail)
+                throw std::runtime_error("frame not refused for its missing feature: " + refused.stop_reason);
+        });
+    }
 }
 
 void Directory() {
@@ -98,8 +129,19 @@ void Directory() {
     });
     for (const auto* name : {"building", "ready"})
         Seed("index_manifest", name, [](const Bytes& bytes) { (void)ParseIndexManifest(bytes); });
-    Seed("txn_intent", "rollback-2d", [](const Bytes& bytes) { (void)ParseCheckedTxnIntent(bytes, 2U, fuzz::kId); });
-    Seed("txn_intent", "committed-3d", [](const Bytes& bytes) { (void)ParseCheckedTxnIntent(bytes, 3U, fuzz::kId); });
+    // Recovery parses the record and the rollback preflight checks it from a stream; both admit it.
+    const auto intent = [](std::uint8_t dims, TxnIntentState state, std::vector<TxnIntentEntry> entries) {
+        return [=](const Bytes& bytes) {
+            const auto parsed = ParseCheckedTxnIntent(bytes, dims, fuzz::kId);
+            std::istringstream input(std::string(bytes.begin(), bytes.end()), std::ios::binary);
+            ValidateCheckedTxnIntentStream(input, bytes.size(), dims, fuzz::kId);
+            const auto same = std::equal(parsed.entries.begin(), parsed.entries.end(), entries.begin(), entries.end(),
+                [](const TxnIntentEntry& a, const TxnIntentEntry& b) { return a.coord == b.coord && a.wal_boundary == b.wal_boundary; });
+            if (parsed.state != state || parsed.version != 9U || !same) throw std::runtime_error("seed intent fields differ");
+        };
+    };
+    Seed("txn_intent", "rollback-2d", intent(2U, TxnIntentState::kRollback, {{{-1, 2}, 64U}, {{3, 4}, 0U}}));
+    Seed("txn_intent", "committed-3d", intent(3U, TxnIntentState::kCommitted, {{{-1, 2, 3}, 72U}}));
     for (const auto* name : {"record", "covered", "timed"})
         Seed("wal_archive", name, [](const Bytes& bytes) { (void)ParseWalArchiveRecord(bytes); });
     for (const auto* name : {"chain", "timed-chain"})
@@ -119,6 +161,35 @@ void CoordinateIndex() {
                 geometry.ChunkToLarge(fuzz::IndexCoord(index)));
             if (log.valid_bytes != bytes.size() || log.empty_boundaries.size() != 1U)
                 throw std::runtime_error("seed log does not hold its records");
+        });
+        // The same log under a committed extent its first byte selects.
+        ModelSeed("coordinate_index", "log-" + name + "-cut-aligned", [&](unsigned index, const Bytes& bytes) {
+            const auto& geometry = fuzz::IndexModel(index);
+            const auto cut = fuzz::IndexLogCut(geometry, index);
+            if (cut != fuzz::IndexLogHeaderBytes(geometry) + 2U * fuzz::IndexLogRecordBytes(geometry))
+                throw std::runtime_error("seed selects another cut");
+            auto input = stream(bytes);
+            const auto coord = fuzz::IndexCoord(index);
+            const auto log = ReadChunkIndexLog(input, bytes.size(), geometry, fuzz::kId, geometry.ChunkToLarge(coord), cut);
+            // The second record is the last committed one; the third is an uncommitted tail.
+            if (log.valid_bytes != cut || !log.interrupted_tail || !log.latest.contains(coord) ||
+                log.latest.at(coord).kind != ChunkIndexKind::kDeleted)
+                throw std::runtime_error("seed log cut does not commit its second record");
+        });
+        ModelSeed("coordinate_index", "log-" + name + "-cut-misaligned", [&](unsigned index, const Bytes& bytes) {
+            const auto& geometry = fuzz::IndexModel(index);
+            const auto cut = fuzz::IndexLogCut(geometry, index);
+            if (cut != fuzz::IndexLogHeaderBytes(geometry) + fuzz::IndexLogRecordBytes(geometry) + 1U)
+                throw std::runtime_error("seed selects another cut");
+            auto input = stream(bytes);
+            try {
+                (void)ReadChunkIndexLog(input, bytes.size(), geometry, fuzz::kId,
+                    geometry.ChunkToLarge(fuzz::IndexCoord(index)), cut);
+            } catch (const std::invalid_argument& error) {
+                if (std::string_view(error.what()) == "index log committed boundary is not whole") return;
+                throw;
+            }
+            throw std::runtime_error("a cut inside a record was admitted");
         });
         ModelSeed("coordinate_index", "count-" + name, [&](unsigned index, const Bytes& bytes) {
             auto input = stream(bytes);
@@ -179,15 +250,20 @@ void CommitOwner() {
         Seed("commit_owner", name, [&](const Bytes& bytes) {
             (void)ParseCommitOwnerObservation(bytes, scope, kSelecting, fuzz::kMemberKey);
         });
-    for (const std::string name : {"producer", "covered", "rollback", "feed", "id", "transition"}) {
-        // Each edge decodes under the key written beside it.
-        const auto key_text = Read(root / "commit_owner" / ("edge-key-" + name));
-        std::array<std::uint8_t, kCommitOwnerEdgeKeyBytes> key{};
-        if (key_text.size() == key.size()) std::copy(key_text.begin(), key_text.end(), key.begin());
-        Seed("commit_owner", "edge-" + name, [&](const Bytes& bytes) {
-            (void)ParseCommitOwnerEdge(bytes, scope, kSelecting, key);
+    // Each edge decodes under the key its input carries, as the harness splits it.
+    const std::array<std::string, 6U> edges{"producer", "covered", "rollback", "feed", "id", "transition"};
+    for (std::size_t source = 0; source < edges.size(); ++source)
+        Seed("commit_owner", "edge-" + edges[source], [&](const Bytes& bytes) {
+            const auto input = fuzz::SplitEdgeInput(bytes);
+            if (!input) throw std::runtime_error("seed is shorter than an edge key");
+            const auto edge = ParseCommitOwnerEdge(input->value, scope, kSelecting, input->key);
+            if (edge.source.index() != source || edge.group_id != fuzz::kGroupId || edge.generation != 2U)
+                throw std::runtime_error("seed edge fields differ");
         });
-    }
+    Seed("commit_owner", "edge-value-id", [&](const Bytes& bytes) {
+        if (!std::holds_alternative<CommitOwnerIdEdge>(ParseCommitOwnerEdge(bytes, scope, kSelecting, fuzz::kEdgeKey).source))
+            throw std::runtime_error("seed is not an ID edge");
+    });
     Seed("commit_owner", "edge-key-id", [](const Bytes& bytes) {
         if (!std::equal(bytes.begin(), bytes.end(), fuzz::kEdgeKey.begin(), fuzz::kEdgeKey.end()))
             throw std::runtime_error("seed edge key differs from the harness key");

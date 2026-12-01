@@ -265,6 +265,9 @@ It starts from seeds written by `chunkdb_fuzz_seeds` with the production seriali
 Metadata harnesses test both the raw input and a copy with its outer CRC repaired.
 Storage harnesses also repair WAL header and frame checksums or the image directory checksum.
 The archive, coordinate index and commit harnesses repair the inner checksums, digests and stated extents of their formats the same way.
+The commit harnesses parse a copy with only checksums repaired, so a changed length reaches its extent check, and then a copy with the extents set from the input.
+The WAL harness replays with every known feature and with only the features the WAL header states.
+The first byte of a coordinate index input selects its model and the committed extent of its shard log.
 The request harness feeds fragments to the same `PendingLineBuffer` and `ParameterFrameDecoder` that the server uses.
 
 CI runs every target for 30 seconds on each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
@@ -272,7 +275,7 @@ A failing run uploads the crash inputs as an artifact.
 
 To keep a crash as a regression, fix the bug and copy the input to `fuzz/regression/NAME/`.
 Every normal test build replays those files and the generated seeds through the same entry points without libFuzzer (`ctest -R fuzz_replay`).
-The same build requires the positive seeds to decode (`ctest -R fuzz_seed_check`), so they keep reaching the decoders behind the checksums.
+The same build requires the positive seeds to decode to their fields and the refusal seeds to reach their refusal (`ctest -R fuzz_seed_check`), so they keep reaching the decoders behind the checksums.
 Reproduce a finding with `build/fuzz/fuzz/bin/chunkdb_fuzz_NAME PATH_TO_INPUT`.
 
 ## Checked documentation examples

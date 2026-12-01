@@ -25,6 +25,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <utility>
 
 namespace {
 using chunkdb::fuzz::Bytes;
@@ -83,15 +84,36 @@ void WalSeeds() {
     const auto state = BuildChunkStateBytes(geometry, payload, FullPresenceBitmap(geometry));
     const FeedMessage message{"events", "payload"};
     const std::string write_tag = "tag-1";
-    auto wal = BuildWalHeader(fuzz::kCoord, fuzz::kId, kKnownFeatures);
-    WalFrameBuilder tagged(&wal, 1U, Bytes{}, "admin", false, &message, &write_tag);
-    tagged.AppendSpan(0U, state.data(), state.size());
-    (void)tagged.Finish(1U, 10U);
+    // A header without a feature makes the field of that feature a refusal.
+    const auto header = [](std::uint32_t lacking) {
+        auto features = kKnownFeatures;
+        features.incompat &= ~lacking;
+        return BuildWalHeader(fuzz::kCoord, fuzz::kId, features);
+    };
+    const auto tagged = [&](Bytes& wal, std::uint64_t revision) {
+        WalFrameBuilder frame(&wal, 1U, Bytes{}, "admin", false, &message, &write_tag);
+        frame.AppendSpan(0U, state.data(), state.size());
+        (void)frame.Finish(revision, 10U);
+    };
+    const auto grouped = [&](Bytes& wal, std::uint64_t revision) {
+        WalFrameBuilder frame(&wal, 1U, Text("fixture"), "admin", false, WalGroupRef{fuzz::kGroupId, 2U, 1U});
+        frame.AppendSpan(0U, state.data(), state.size());
+        (void)frame.Finish(revision, 11U);
+    };
+    auto wal = header(0U);
+    tagged(wal, 1U);
     ModelFixture("wal", "message-write-tag", 1U, wal);
-    WalFrameBuilder group(&wal, 1U, Text("fixture"), "admin", false, WalGroupRef{fuzz::kGroupId, 2U, 1U});
-    group.AppendSpan(0U, state.data(), state.size());
-    (void)group.Finish(2U, 11U);
+    grouped(wal, 2U);
     ModelFixture("wal", "group", 1U, wal);
+    for (const auto& [name, lacking] : {std::pair{"write-tag-without-feature", kFeatureWriteTags},
+             std::pair{"message-without-feature", kFeatureMessages}}) {
+        auto off = header(lacking);
+        tagged(off, 1U);
+        ModelFixture("wal", name, 1U, off);
+    }
+    auto off = header(kFeatureCommitGroups);
+    grouped(off, 1U);
+    ModelFixture("wal", "group-without-feature", 1U, off);
 }
 
 void DirectorySeeds() {
@@ -186,6 +208,10 @@ void CoordinateIndexSeeds() {
         append(log, {ChunkIndexKind::kDeleted, coord, 8U, 12U, 1U});
         append(log, {ChunkIndexKind::kForget, coord, 8U, 12U, 1U});
         ModelFixture("coordinate_index", "log-" + name, model, log);
+        // The log with a committed extent selected after the model bit: two
+        // whole records, and one byte into the second record.
+        ModelFixture("coordinate_index", "log-" + name + "-cut-aligned", model + fuzz::kIndexModelCount * 4U, log);
+        ModelFixture("coordinate_index", "log-" + name + "-cut-misaligned", model + fuzz::kIndexModelCount * 3U, log);
         const auto inventory = [&](const IndexInventoryHeader& fixed, const IndexInventoryEntry& entry) {
             std::ostringstream output(std::ios::binary);
             WriteIndexInventory(output, fixed, std::span(&entry, 1U));
@@ -381,10 +407,13 @@ void CommitOwnerSeeds() {
         CommitOwnerIdEdge{{CommitOwnerObjectKind::kIdInventory, 400U, Digest(9U)}, 1U, 160U, 113U, Digest(8U), Digest(7U)},
         CommitOwnerTransitionEdge{{CommitOwnerObjectKind::kReplacementPlan, 68U, Digest(9U)}, 1U, 256U}};
     static constexpr std::array<std::string_view, 6U> names{"producer", "covered", "rollback", "feed", "id", "transition"};
+    // Each edge after the key it is stored under; the ID edge also alone, under the harness key.
     for (std::size_t i = 0; i < sources.size(); ++i) {
-        Fixture("commit_owner", "edge-" + std::string(names[i]),
-            SerializeCommitOwnerEdge({scope, 2U, fuzz::kGroupId, Digest(5U), sources[i]}));
-        Fixture("commit_owner", "edge-key-" + std::string(names[i]), Raw(EncodeCommitOwnerEdgeKey(sources[i])));
+        const auto key = EncodeCommitOwnerEdgeKey(sources[i]);
+        const auto value = SerializeCommitOwnerEdge({scope, 2U, fuzz::kGroupId, Digest(5U), sources[i]});
+        Fixture("commit_owner", "edge-" + std::string(names[i]), fuzz::JoinEdgeInput(key, value));
+        Fixture("commit_owner", "edge-key-" + std::string(names[i]), Raw(key));
+        if (names[i] == "id") Fixture("commit_owner", "edge-value-id", value);
     }
 }
 

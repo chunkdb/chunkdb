@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -70,8 +71,22 @@ inline void Put64(Bytes& bytes, std::size_t offset, std::uint64_t value) {
 inline void RepairCrcAt(Bytes& bytes, std::size_t at) {
     if (at <= bytes.size() && bytes.size() - at >= 4U) Put32(bytes, at, Crc32(bytes.data(), at));
 }
-inline bool HasMagic(const Bytes& bytes, std::string_view magic) {
-    return bytes.size() >= magic.size() && std::equal(magic.begin(), magic.end(), bytes.begin());
+inline bool HasMagicAt(const Bytes& bytes, std::size_t at, std::string_view magic) {
+    return at <= bytes.size() && bytes.size() - at >= magic.size() &&
+        std::equal(magic.begin(), magic.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at));
+}
+inline bool HasMagic(const Bytes& bytes, std::string_view magic) { return HasMagicAt(bytes, 0U, magic); }
+inline std::uint64_t Le64(const Bytes& bytes, std::size_t offset) {
+    return Le32(bytes, offset) | std::uint64_t(Le32(bytes, offset + 4U)) << 32U;
+}
+// The CRC stored at `at` over the bytes from `from` up to it.
+inline void RepairCrcOver(Bytes& bytes, std::size_t from, std::size_t at) {
+    if (from <= at && at <= bytes.size() && bytes.size() - at >= 4U) Put32(bytes, at, Crc32(bytes.data() + from, at - from));
+}
+// The features a WAL header states: a table admitting only these opens the file.
+inline std::optional<FeatureFlags> WalHeaderFeatures(const Bytes& bytes) {
+    if (bytes.size() < 28U) return std::nullopt;
+    return FeatureFlags{.incompat = Le32(bytes, 16U), .ro_compat = Le32(bytes, 20U), .compat = Le32(bytes, 24U)};
 }
 // Coordinate index shapes: two and three axes.
 inline constexpr unsigned kIndexModelCount = 2;
@@ -82,5 +97,14 @@ inline const Geometry& IndexModel(unsigned index) {
 }
 inline ChunkCoord IndexCoord(unsigned index) {
     return index % kIndexModelCount == 0U ? ChunkCoord{-3, 7} : ChunkCoord{-3, 7, 5};
+}
+// A shard log: its header, then whole records.
+inline std::size_t IndexLogHeaderBytes(const Geometry& geometry) { return 28U + 8U * geometry.dims(); }
+inline std::size_t IndexLogRecordBytes(const Geometry& geometry) { return 36U + 8U * geometry.dims(); }
+// The committed extent a coordinate index input selects with the bits above
+// its model bit: a count of whole records, then one byte more when odd.
+inline std::uint64_t IndexLogCut(const Geometry& geometry, unsigned selector) {
+    const unsigned cut = selector / kIndexModelCount;
+    return IndexLogHeaderBytes(geometry) + (cut / 2U) * IndexLogRecordBytes(geometry) + cut % 2U;
 }
 }  // namespace chunkdb::fuzz
