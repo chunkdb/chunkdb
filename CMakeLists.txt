@@ -256,6 +256,15 @@ add_executable(chunkdb_maintenance_bench bench/maintenance_bench.cpp)
 target_link_libraries(chunkdb_maintenance_bench PRIVATE chunkdb_core)
 target_link_libraries(chunkdb_large_world_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 
+# Keep the global allocator replacement out of the stock timing benchmark.
+add_executable(chunkdb_large_world_heap_bench
+    bench/large_world_bench.cpp
+    bench/heap_accounting.cpp
+    bench/server_bench_system.cpp
+)
+target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING=1)
+target_link_libraries(chunkdb_large_world_heap_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
+
 add_executable(chunkdb_compression_bench
     bench/compression_bench.cpp
 )
@@ -358,6 +367,7 @@ if(WIN32)
     target_link_libraries(chunkdb_server_bench_lib PUBLIC ws2_32)
     target_link_libraries(chunkdb_budget_compare_lib PUBLIC ws2_32 shell32)
     target_link_libraries(chunkdb_large_world_bench PRIVATE psapi)
+    target_link_libraries(chunkdb_large_world_heap_bench PRIVATE psapi)
 endif()
 
 if(CHUNKDB_WITH_TLS)
@@ -1233,6 +1243,7 @@ if(CHUNKDB_BUILD_TESTS)
         COMMAND "${CMAKE_COMMAND}"
             "-DSMALL_BENCH=$<TARGET_FILE:chunkdb_bench>"
             "-DLARGE_BENCH=$<TARGET_FILE:chunkdb_large_world_bench>"
+            "-DLARGE_HEAP_BENCH=$<TARGET_FILE:chunkdb_large_world_heap_bench>"
             "-DCOMPRESSION_BENCH=$<TARGET_FILE:chunkdb_compression_bench>"
             "-DCRC32_BENCH=$<TARGET_FILE:chunkdb_crc32_bench>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_bench_tests.cmake")

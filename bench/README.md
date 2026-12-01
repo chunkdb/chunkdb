@@ -93,6 +93,27 @@ In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams ope
 
 On Linux, `--profile-warmup` writes a baseline and warm profile as `HEAPPROFILE.run-N.baseline.heap` and `HEAPPROFILE.run-N.warm.heap` using the configured `HEAPPROFILE` prefix and preloaded gperftools `libtcmalloc`. `--warmup-memory-details` reports anonymous, file-backed and shared RSS on stderr. With the stock glibc allocator, `--trim-warmup` adds an RSS sample after asking glibc to return free heap pages. [Paired measurement commands](../docs/design/RESIDENT_CHUNK_MEMORY.md#reproduce-and-attribute)
 
+### Resident chunk heap
+
+Build the counting executable from the same large-world benchmark source. The stock `chunkdb_large_world_bench` target uses the regular allocator for timing and RSS runs.
+
+```sh
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
+cmake --build build-bench --target chunkdb_large_world_heap_bench
+./build-bench/chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
+  --cache 16384 --repeats 1 --durability relaxed --data-dir "$EXT4_PARENT"
+./build-bench/chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
+  --cache 16384 --repeats 1 --durability fsync-wal --data-dir "$EXT4_PARENT"
+```
+
+Set `EXT4_PARENT` to the same existing writable directory on the measured filesystem for both commands. Use the same descriptor limit. Repeat the fsync-wal run with `--max-open-wal-streams 1` to see how much of the measured heap follows the stream cap.
+
+`--heap-accounting` fills the cache with one sparse write per chunk on the caller thread. Each repeat emits one JSON object on stdout with `baseline` after opening an empty store, `after_load` after loading `--cache N` chunks, and `after_checkpoint` after checkpointing each of those chunks with the store still open. Each sample includes the resident chunk, open WAL stream and completed checkpoint counts. The flag replaces the timed write window and its output options. Logs go to stderr.
+
+`live_heap_bytes` sums the requested sizes of live allocations seen by the executable's replacement C++ `operator new`. `live_allocations` counts those outstanding allocations and `total_allocations` counts successful allocations since process startup. `live_heap_bytes_per_chunk` subtracts the baseline live bytes and divides by the sample's resident chunk count. The baseline ratio is `null` because the cache is empty. Checkpoint ratios still use the empty-store baseline.
+
+The counters exclude allocator bookkeeping, freed heap pages, file mappings and direct C allocations such as POSIX stdio buffers. Use the stock benchmark's RSS and external profiles to account for those costs. [Resident chunk memory inventory](../docs/design/RESIDENT_CHUNK_MEMORY.md#retained-bytes-in-the-sparse-write-workload)
+
 Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
 
 `chunkdb_compression_bench` accepts raw states up to 64 MiB and at most 8,388,608 iterations. The iteration limit bounds both latency sample buffers to 128 MiB together.
