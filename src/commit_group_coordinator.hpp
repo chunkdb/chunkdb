@@ -102,6 +102,12 @@ class CommitGroupCoordinator {
     [[nodiscard]] CommitGroupRecoveryNativeProofs VerifyRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
 
+    // Under exclusive quiescence, verify one selected checkpoint leaf and
+    // its native artifact. Covered memberships, ownership and WAL replay
+    // require separate admission.
+    [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifyRecoveryCoverage(
+        std::string_view table, const CommitOwnerCoverageKey& key) const;
+
     // With exclusive quiescence, bind the selected capsule to its decision in
     // the certified journal or a selected immutable seal. A missing group or a
     // member requiring no capsule returns none.

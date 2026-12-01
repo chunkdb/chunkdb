@@ -649,6 +649,17 @@ void ValidateCommitOwnerObservationBinding(const CommitOwnerObservation& observa
     auto actual = observation.member, expected = member; actual.generation = expected.generation;
     if (actual != expected) Bad("original observation membership binding");
 }
+void ValidateCommitOwnerFloorBinding(const CommitOwnerCoverageValue& coverage, std::uint64_t generation,
+    std::uint64_t floor, std::uint64_t bytes, const crypto::Sha256Digest& sha256) {
+    Coverage(coverage);
+    if (!coverage.floor) Bad("missing forgotten deletion floor");
+    const auto& proof = *coverage.floor;
+    const auto original = Inventory(proof.inventory_header, proof.inventory_bytes, proof.inventory_sha256, coverage.key);
+    if (generation < original.generation || floor < original.floor) Bad("current deletion floor or inventory generation regressed");
+    if (generation == original.generation &&
+            (floor != original.floor || bytes != proof.inventory_bytes || sha256 != proof.inventory_sha256))
+        Bad("current inventory differs at the certified deletion floor generation");
+}
 void ValidateCommitOwnerEdgeBinding(const CommitOwnerEdge& edge, const CommitOwnerGroupValue& target) {
     Edge(edge); Group(target);
     if (edge.scope != target.scope || edge.generation > target.generation || edge.group_id != target.group_id || edge.decision_sha256 != target.decision_sha256)

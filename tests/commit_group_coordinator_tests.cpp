@@ -994,6 +994,137 @@ std::pair<CommitOwnerRetainedProof, Bytes> RecoveryRetainedProof(const Geometry&
     return {proof, std::move(inventory)};
 }
 
+void RecoveryCheckpointCoverage() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    const auto table = f.root / "tables" / "alpha";
+    const EmptyAnchorFiles native(table);
+    const auto& geometry = native.geometry;
+    const auto& image_path = native.native.image_path;
+    const auto& deletion = native.deletion;
+    const CommitOwnerCoverageKey key{kRecoveryEpoch, geometry.dims(), deletion.coord};
+    const auto encoded_key = EncodeCommitOwnerCoverageKey(key);
+    const auto verify = [&] { return owner.VerifyRecoveryCoverage("alpha", key); };
+    auto root = files.selected;
+    CommitOwnerCoverageValue coverage;
+    coverage.scope = kScope;
+    coverage.generation = root.generation;
+    coverage.key = key;
+    coverage.covered = files.Set(io, CommitOwnerTreeKind::kMembers, {});
+    const auto select = [&] {
+        const auto ref = files.SaveObject(CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(coverage));
+        root.coverage_tree = io.StagePage(files.LeafPage(CommitOwnerTreeKind::kCoverage, encoded_key, ref)).reference;
+        Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+        return ref;
+    };
+
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    assert(!verify());
+    const CommitGroupCoordinator reader(f.root, kScope);
+    RejectWith("requires the exclusive writer", [&] { (void)reader.VerifyRecoveryCoverage("alpha", key); });
+    const auto unwritten_leaf = select();
+    RejectWith("missing rollback coordinate inventory", [&] { (void)verify(); });
+    Save(native.inventory_path, native.Inventory());
+    assert(verify() == coverage);
+    const CommitOwnerCoverageKey other{kRecoveryEpoch, geometry.dims(), kRecoveryCoords[1U]};
+    assert(!owner.VerifyRecoveryCoverage("alpha", other));
+    auto substituted = coverage;
+    --substituted.generation;
+    Save(files.ObjectPath(unwritten_leaf.sha256), SerializeCommitOwnerCoverage(substituted));
+    RejectWith("object raw digest mismatch", [&] { (void)verify(); });
+    Save(files.ObjectPath(unwritten_leaf.sha256), SerializeCommitOwnerCoverage(coverage));
+
+    std::filesystem::create_directories(image_path.parent_path());
+    Save(native.log_path, native.log);
+    assert(verify() == coverage);  // The unlisted log supplies no boundary.
+    Save(native.inventory_path, native.Inventory(native.log.size()));
+    RejectWith("never-written coverage conflicts", [&] { (void)verify(); });
+    const auto record = SerializeChunkIndexRecord(deletion, geometry, native.large);
+    const auto retained = RecoveryRetainedProof(geometry, native.large, record).first;
+    const auto image_at = [&](std::uint64_t revision, std::uint64_t time, bool populated) {
+        return SerializeChunkImage(geometry, deletion.coord, Bytes(geometry.ChunkPayloadBytes(), populated ? 7U : 0U),
+            populated ? FullPresenceBitmap(geometry) : Bytes(ChunkPresenceBitmapBytes(geometry)),
+            CheckpointCompression::kNone, revision, time, kRecoveryEpoch);
+    };
+    const auto newer = image_at(3U, 30U, true);
+    Save(image_path, newer);
+    coverage.state = CommitOwnerCoverageState::kImage;
+    coverage.identity = {3U, 30U, 1U};
+    coverage.image = CommitOwnerNativeRef{CommitOwnerNativeKind::kImage, newer.size(), crypto::Sha256Of(newer)};
+    (void)select();
+    assert(verify() == coverage);  // The older retained boundary loses to the image.
+    const auto older = image_at(1U, 10U, true);
+    Save(image_path, older);
+    RejectWith("coverage image digest differs", [&] { (void)verify(); });
+    coverage.identity = {1U, 10U, 1U};
+    coverage.image = CommitOwnerNativeRef{CommitOwnerNativeKind::kImage, older.size(), crypto::Sha256Of(older)};
+    (void)select();
+    RejectWith("coverage image is superseded", [&] { (void)verify(); });
+
+    coverage.state = CommitOwnerCoverageState::kRetainedEmpty;
+    coverage.identity = {deletion.revision, deletion.commit_time_ms, deletion.schema_version};
+    coverage.image.reset();
+    coverage.retained = retained;
+    (void)select();
+    assert(verify() == coverage && LoadFile(image_path) == older);  // Collection may leave an older image.
+    const auto empty = image_at(deletion.revision, deletion.commit_time_ms, false);
+    Save(image_path, empty);
+    assert(verify() == coverage && LoadFile(image_path) == empty);
+    Save(image_path, image_at(deletion.revision, deletion.commit_time_ms, true));
+    RejectWith("populated equal-version image", [&] { (void)verify(); });
+    Save(image_path, image_at(deletion.revision, deletion.commit_time_ms + 1U, false));
+    RejectWith("equal-version producing time", [&] { (void)verify(); });
+    Save(image_path, newer);
+    RejectWith("newer canonical image", [&] { (void)verify(); });
+    std::filesystem::remove(image_path);
+    assert(verify() == coverage);
+    Save(native.inventory_path, native.Inventory());
+    RejectWith("differs from its owned deletion", [&] { (void)verify(); });
+
+    auto forget = deletion;
+    forget.kind = ChunkIndexKind::kForget;
+    Append(native.log_path, SerializeChunkIndexRecord(forget, geometry, native.large));
+    const auto log_size = std::filesystem::file_size(native.log_path);
+    const auto floor = native.Inventory(log_size, deletion.revision);
+    coverage.state = CommitOwnerCoverageState::kForgottenEmpty;
+    coverage.identity = {};
+    coverage.floor = CommitOwnerFloorProof{floor.size(), crypto::Sha256Of(floor), {}};
+    std::copy_n(floor.begin(), coverage.floor->inventory_header.size(), coverage.floor->inventory_header.begin());
+    (void)select();
+    Save(native.inventory_path, floor);
+    assert(verify() == coverage);
+    Save(image_path, empty);
+    assert(verify() == coverage && LoadFile(image_path) == empty);
+    std::filesystem::remove(image_path);
+    Save(native.inventory_path, native.Inventory(log_size, deletion.revision + 1U));
+    RejectWith("differs at the certified deletion floor generation", [&] { (void)verify(); });
+    Save(native.inventory_path, native.Inventory(log_size, deletion.revision - 1U));
+    RejectWith("forget record exceeds the retained deletion floor", [&] { (void)verify(); });
+    Save(native.inventory_path, native.Inventory(0U, deletion.revision));
+    RejectWith("inventory generation regressed", [&] { (void)verify(); });
+    IndexInventoryHeader successor{.table_id = kRecoveryEpoch, .dims = geometry.dims(), .generation = 3U};
+    Save(native.inventory_path, RecoveryIndexInventory(successor));
+    RejectWith("deletion floor or inventory generation regressed", [&] { (void)verify(); });
+    successor.retained_deletion_floor = deletion.revision;
+    const auto compacted = RecoveryIndexInventory(successor);
+    Save(native.inventory_path, compacted);
+    std::filesystem::remove(native.log_path);
+    assert(verify() == coverage && LoadFile(native.inventory_path) == compacted && !std::filesystem::exists(image_path));
+    auto pending = successor;
+    pending.compaction_pending = true;
+    pending.compaction_through = deletion.revision;
+    const auto pending_inventory = RecoveryIndexInventory(pending);
+    Save(native.inventory_path, pending_inventory);
+    RejectWith("pending coordinate compaction", [&] { (void)verify(); });
+    assert(LoadFile(native.inventory_path) == pending_inventory);
+    Save(native.inventory_path, compacted);
+    Save(image_path, older);
+    RejectWith("without a committed forget boundary", [&] { (void)verify(); });
+    f.Sentinel();
+}
+
 void RecoverySelectedObservations() {
     Fixture f;
     CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
@@ -2138,6 +2269,7 @@ int main(int argc, char** argv) {
         Case{"recovery-membership", RecoveryMembership}, Case{"recovery-native-proofs", RecoveryNativeProofs},
         Case{"recovery-empty-anchors", RecoveryEmptyAnchors},
         Case{"recovery-selected-observations", RecoverySelectedObservations},
+        Case{"recovery-checkpoint-coverage", RecoveryCheckpointCoverage},
         Case{"recovery-sealed-observation", RecoverySealedObservation},
         Case{"recovery-observation-native-sources", RecoveryObservationNativeSources},
         Case{"recovery-observation-wal-sources", RecoveryObservationWalSources},

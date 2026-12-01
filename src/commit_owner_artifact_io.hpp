@@ -152,6 +152,8 @@ class CommitOwnerArtifactIo {
         const CommitGroupWalFrameVisitor& require_group) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
+    [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifySelectedCoverage(
+        const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key) const;
     // Keep the selected native generation pinned through the proof and check
     // both its name and exact bytes again before returning.
     void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,

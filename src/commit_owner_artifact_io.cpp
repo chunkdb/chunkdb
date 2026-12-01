@@ -75,7 +75,7 @@ void CheckReference(const CommitOwnerObjectRef& reference, CommitOwnerObjectKind
     switch (kind) {
         case CommitOwnerObjectKind::kRoot: bounded = bytes == kCommitOwnerRootBytes; break;
         case CommitOwnerObjectKind::kPage: bounded = bytes >= kCommitOwnerEmptyPageBytes && bytes <= kMaxCommitOwnerPageBytes; break;
-        case CommitOwnerObjectKind::kGroupValue: case CommitOwnerObjectKind::kObservation:
+        case CommitOwnerObjectKind::kCoverageValue: case CommitOwnerObjectKind::kGroupValue: case CommitOwnerObjectKind::kObservation:
             bounded = bytes >= kCommitOwnerHeaderBytes + 4U && bytes <= kMaxCommitOwnerPageBytes; break;
         case CommitOwnerObjectKind::kMemberValue: bounded = bytes == kCommitOwnerMemberBytes; break;
         case CommitOwnerObjectKind::kJournalInventory: bounded = bytes == kCommitJournalInventoryBytes; break;
@@ -816,7 +816,14 @@ void ScanTableWals(const Native& table, const std::filesystem::path& table_label
     });
 }
 
-std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, const std::filesystem::path& label,
+struct CommittedCoordinateEvidence {
+    IndexInventoryHeader inventory{};
+    std::uint64_t bytes = 0U;
+    crypto::Sha256Digest sha256{};
+    std::optional<ChunkIndexRecord> boundary{};
+};
+
+CommittedCoordinateEvidence ReadCommittedCoordinateEvidence(const Native& table, const std::filesystem::path& label,
     const Native& large, const std::filesystem::path& large_path, const Geometry& geometry, const CommitOwnerCoverageKey& key) {
     const auto name = std::string(kChunkIndexFileName);
     const auto inventory_path = label / name;
@@ -854,7 +861,12 @@ std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, 
     }
     RequireChildBinding(table, inventory, name, false, inventory_path);
     RequireProofBytes(inventory, inventory_bytes, inventory_bytes, inventory_digest);
-    return boundary;
+    return {header, inventory_bytes, inventory_digest, boundary};
+}
+
+std::optional<ChunkIndexRecord> ReadCommittedEmptyBoundary(const Native& table, const std::filesystem::path& label,
+    const Native& large, const std::filesystem::path& large_path, const Geometry& geometry, const CommitOwnerCoverageKey& key) {
+    return ReadCommittedCoordinateEvidence(table, label, large, large_path, geometry, key).boundary;
 }
 
 [[nodiscard]] ChunkStateImage ReadImageProof(const Native& image, const std::filesystem::path& path, const Geometry& geometry,
@@ -987,7 +999,7 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
     return proofs;
 }
 
-[[nodiscard]] ChunkIndexRecord ReadObservationRetained(const Geometry& geometry, const CommitOwnerCoverageKey& key,
+[[nodiscard]] ChunkIndexRecord ReadOwnedRetainedDeletion(const Geometry& geometry, const CommitOwnerCoverageKey& key,
     const CommitOwnerRetainedProof& source) {
     // The capsule owns its historical copy independently of the live index.
     const auto large = geometry.ChunkToLarge(key.coord);
@@ -995,9 +1007,9 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
     (void)ParseChunkIndexHeader(std::span(source.log_header).first(28U + coord_bytes), geometry, key.table_epoch, large);
     const auto record = ParseChunkIndexRecord(std::span(source.record).first(36U + coord_bytes), geometry, large);
     if (record.kind != ChunkIndexKind::kDeleted || record.coord != key.coord)
-        Damage("observation retained record differs from the producing identity");
+        Damage("owned retained record differs from the producing identity");
     if (record.schema_version > geometry.layout().schema().version)
-        Damage("observation retained record schema is newer than the table");
+        Damage("owned retained record schema is newer than the table");
     (void)geometry.LayoutAt(record.schema_version);
     if (geometry.has_chunk_column_history()) (void)geometry.ChunkColumnsLayoutAt(record.schema_version);
     return record;
@@ -1047,7 +1059,7 @@ void CheckObservationWal(const Native& table, const std::filesystem::path& label
     } else {
         if (image) Damage("empty observation WAL base conflicts with a canonical image");
         if (const auto* retained = std::get_if<CommitOwnerRetainedProof>(&source.base)) {
-            const auto record = ReadObservationRetained(geometry, key, *retained);
+            const auto record = ReadOwnedRetainedDeletion(geometry, key, *retained);
             schema = record.schema_version;
             state = EmptyWalBase(geometry, record);
         }
@@ -1097,7 +1109,7 @@ void CheckObservationSource(const Native& table, const std::filesystem::path& la
         return;
     }
     if (const auto* source = std::get_if<CommitOwnerRetainedProof>(&capsule.source)) {
-        const auto record = ReadObservationRetained(geometry, key, *source);
+        const auto record = ReadOwnedRetainedDeletion(geometry, key, *source);
         if (CommitOwnerIdentity{record.revision, record.commit_time_ms, record.schema_version} != expected)
             Damage("observation retained record differs from the producing identity");
         return;
@@ -1106,12 +1118,80 @@ void CheckObservationSource(const Native& table, const std::filesystem::path& la
         std::get<CommitOwnerObservationWal>(capsule.source), require_group);
 }
 
-class ObservationTrees {
+void CheckCoverageEmpty(const Geometry& geometry, FeatureFlags features, const CommitOwnerCoverageValue& coverage,
+    const CommittedCoordinateEvidence& index, const Native& image, const std::filesystem::path& path) {
+    const auto& boundary = index.boundary;
+    if (coverage.state == CommitOwnerCoverageState::kNeverWritten) {
+        if (image || boundary) Damage("never-written coverage conflicts with a canonical image or committed empty boundary");
+        return;
+    }
+    const auto retained = ReadOwnedRetainedDeletion(geometry, coverage.key, *coverage.retained);
+    const bool forgotten = coverage.state == CommitOwnerCoverageState::kForgottenEmpty;
+    if (forgotten) ValidateCommitOwnerFloorBinding(coverage, index.inventory.generation,
+        index.inventory.retained_deletion_floor, index.bytes, index.sha256);
+    const auto expected_kind = forgotten ? ChunkIndexKind::kForget : ChunkIndexKind::kDeleted;
+    if ((!forgotten && !boundary) || (boundary && (boundary->kind != expected_kind ||
+            boundary->revision != retained.revision || boundary->commit_time_ms != retained.commit_time_ms ||
+            boundary->schema_version != retained.schema_version)))
+        Damage("coverage empty boundary differs from its owned deletion");
+    if (!image) return;
+    if (!boundary) Damage("forgotten coverage has an image without a committed forget boundary");
+    const auto bytes = Extent(image);
+    NativeFileInput buffer(image, bytes);
+    std::istream input(&buffer);
+    input.exceptions(std::ios_base::badbit);
+    const auto& key = coverage.key;
+    const auto raw = ReadChunkImageStream(input, bytes, path, geometry, key.coord, key.table_epoch, features);
+    auto state = ParseChunkImage(raw, geometry, key.coord, key.table_epoch, features);
+    if (!ApplyRetainedEmptyBase(geometry, *boundary, state.revision, state.commit_time_ms, state.schema_version,
+            state.payload, state.presence_bitmap, state.vars, state.chunk_columns))
+        Damage("coverage empty boundary is superseded by a newer canonical image");
+    RequireProofBytes(image, bytes, bytes, crypto::Sha256Of(raw));
+}
+
+void CheckCoverageSource(const Native& table, const std::filesystem::path& label, const StoreManifest& manifest,
+    const Geometry& geometry, const CommitOwnerCoverageValue& coverage) {
+    const auto& key = coverage.key;
+    RequireNoRecoveryWalIntents(table, label, geometry, key.coord);
+    const auto path = ChunkDataPath(label, geometry, key.coord);
+    const auto large_path = path.parent_path();
+    const auto large_name = large_path.filename().string();
+    const auto name = path.filename().string();
+    const auto large = OpenChild(table, large_name, true, false, false, true, large_path);
+    const auto image = large ? OpenChild(large, name, false, false, false, true, path) : Native{};
+    const auto index = ReadCommittedCoordinateEvidence(table, label, large, large_path, geometry, key);
+    if (coverage.state == CommitOwnerCoverageState::kImage) {
+        if (index.boundary && index.boundary->revision >= coverage.identity.revision)
+            Damage("coverage image is superseded by the committed empty boundary");
+        (void)ReadImageProof(image, path, geometry, key, manifest.features,
+            {coverage.identity, *coverage.image}, "coverage image");
+        RequireProofBytes(image, coverage.image->bytes, coverage.image->bytes, coverage.image->sha256);
+    } else {
+        CheckCoverageEmpty(geometry, manifest.features, coverage, index, image, path);
+    }
+    if (image) RequireChildBinding(large, image, name, false, path);
+    else if (large && OpenChild(large, name, false, false, false, true, path))
+        Damage("canonical image appeared during coverage admission");
+    if (large) RequireChildBinding(table, large, large_name, true, large_path);
+    else if (OpenChild(table, large_name, true, false, false, true, large_path))
+        Damage("large-chunk path appeared during coverage admission");
+    RequireNoRecoveryWalIntents(table, label, geometry, key.coord);
+}
+
+class RecoveryOwnerTrees {
   public:
-    ObservationTrees(const Native& objects, const std::filesystem::path& label, const CommitOwnerScope& scope)
+    RecoveryOwnerTrees(const Native& objects, const std::filesystem::path& label, const CommitOwnerScope& scope)
         : objects_(objects), label_(label), scope_(scope) {}
 
-    std::optional<CommitOwnerSelectedObservation> Select(const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const {
+    std::optional<CommitOwnerCoverageValue> SelectCoverage(const CommitOwnerRoot& root, const CommitOwnerCoverageKey& key) const {
+        auto page = ReadPage(root.coverage_tree, CommitOwnerTreeKind::kCoverage, root.generation);
+        ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kCoverage, page, root.coverage_tree);
+        const auto ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerCoverageKey(key));
+        if (!ref) return {};
+        return ParseCommitOwnerCoverage(Read(*ref, CommitOwnerObjectKind::kCoverageValue, root.generation), scope_, root.generation, key);
+    }
+
+    std::optional<CommitOwnerSelectedObservation> SelectObservation(const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const {
         auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
         ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
         const auto group_ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerGroupKey(key.group_id));
@@ -1858,7 +1938,24 @@ std::optional<CommitOwnerSelectedObservation> CommitOwnerArtifactIo::ReadSelecte
     RequireNoPendingMetadata();
     const auto objects = impl_->ObjectDirectory();
     const auto label = impl_->directory / kObjects;
-    auto selected = ObservationTrees(objects, label, impl_->scope).Select(root, key);
+    auto selected = RecoveryOwnerTrees(objects, label, impl_->scope).SelectObservation(root, key);
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    RequireNoPendingMetadata();
+    return selected;
+}
+
+std::optional<CommitOwnerCoverageValue> CommitOwnerArtifactIo::VerifySelectedCoverage(
+    const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key) const {
+    RequireNoPendingMetadata();
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    auto selected = RecoveryOwnerTrees(objects, label, impl_->scope).SelectCoverage(root, key);
+    if (selected) {
+        impl_->WithRecoveryProofTable(table, key, [&](const Native& native_table, const std::filesystem::path& table_path,
+            const StoreManifest& manifest, const Geometry& geometry) {
+            CheckCoverageSource(native_table, table_path, manifest, geometry, *selected);
+        });
+    }
     RequireChildBinding(impl_->root, objects, kObjects, true, label);
     RequireNoPendingMetadata();
     return selected;

@@ -70,7 +70,7 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
     if (root.scope != scope_) Fail("owner root names another scope");
     if (root.state == CommitOwnerState::kPending) Fail("pending owner replacement is not admitted by this build");
     if (root.state != CommitOwnerState::kActive) Fail("owner root has no selections");
-    // Observation lookup alone cannot admit all coverage and owner references.
+    // Point proofs cannot admit the complete coverage and owner reference closure.
     for (const auto tree : {CommitOwnerTreeKind::kCoverage, CommitOwnerTreeKind::kGroups}) {
         const auto& reference = tree == CommitOwnerTreeKind::kCoverage ? root.coverage_tree : root.group_tree;
         const auto page = io_.ReadPage(reference, tree, root.generation);
@@ -167,6 +167,17 @@ CommitGroupRecoveryNativeProofs CommitGroupCoordinator::VerifyRecoveryNativeProo
 
 std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObservation(const CommitOwnerMemberKey& key) const {
     return FindRecoveryObservation(key, std::nullopt);
+}
+
+std::optional<CommitOwnerCoverageValue> CommitGroupCoordinator::VerifyRecoveryCoverage(
+    std::string_view table, const CommitOwnerCoverageKey& key) const {
+    if (!writable_) Fail("recovery coverage requires the exclusive writer");
+    const auto owner = ReadOwner();
+    if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("recovery coverage requires an ACTIVE owner");
+    auto coverage = io_.VerifySelectedCoverage(owner->value, table, key);
+    const auto current = ReadOwner();
+    if (!current || current->reference != owner->reference) Fail("canonical owner changed during recovery coverage");
+    return coverage;
 }
 
 std::optional<CommitOwnerObservation> CommitGroupCoordinator::VerifyRecoveryObservation(
