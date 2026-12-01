@@ -58,6 +58,24 @@ struct SlotAckDeadlineTestAccess {
     static void ProgressDue(SlotWatch& watch) { watch.next_progress_ = {}; }
 };
 struct AckDeadlineIoTestAccess {
+    static void PartialSlotBatch(ChunkServer& server, const std::shared_ptr<SlotWatch>& slot,
+        std::uint64_t first, std::uint64_t second) {
+        FeedIo io(server);
+        FeedIo::Watch watch;
+        watch.connection = std::make_shared<ServerConnection>();
+        watch.connection->session.slot_watch = slot;
+        const auto bytes = std::make_shared<const std::string>("frame");
+        io.Queue(watch, bytes, first);
+        io.Queue(watch, bytes, second);
+        io.Advance(watch, bytes->size() + 1U);
+        assert(watch.offset == 1U && slot->Ack(first) == SlotWatch::AckResult::kAccepted);
+        bool rejected = false;
+        try { (void)slot->Ack(second); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+        io.Advance(watch, watch.bytes);
+        assert(slot->Ack(second) == SlotWatch::AckResult::kAccepted);
+    }
     static void RebalancingMember(ChunkServer& server, const std::shared_ptr<SlotWatch>& slot,
         const std::function<void()>& fence) {
         FeedIo io(server);
@@ -1959,6 +1977,74 @@ void AdmittedChangeSurvivesShareShrink(bool tls) {
     watch->Line("ACK " + std::to_string(revision)); Unwatch(*watch);
     assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == revision);
     for (auto& client : ordinary) Unwatch(*client);
+}
+
+void SlotPushBatching(bool tls) {
+    struct ObserveBatch : FeedDeliveryTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool held = false, released = false;
+        std::size_t admissions = 0U, offered = 0U;
+        void Run(Point point, std::size_t count) override {
+            std::unique_lock lock(mutex);
+            if (point == Point::kBeforeIoScan && !held) {
+                held = true;
+                changed.notify_all();
+                changed.wait(lock, [&] { return released; });
+            } else if (point == Point::kAfterAdmission) {
+                ++admissions;
+                changed.notify_all();
+            } else if (point == Point::kBeforePlainFeedWrite) {
+                offered = std::max(offered, count);
+            }
+        }
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+    } hook;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    writer->Ok("CREATE SLOT 'partial' ON t");
+    const auto table = harness.catalog->Find("t");
+    auto partial = SlotWatch::Create(table, "partial", {});
+    auto watch = harness.Connect(); (void)Start(watch->Command("WATCH t SLOT 'consumer'"));
+    // Prove the I/O thread has activated the watch before pausing its pulls.
+    const auto first = Set(*writer, 1U);
+    FeedSlotTestAccess::Sync(*table);
+    assert(Change(NextChange(*watch)) == first);
+    auto witness = table->SubscribeFeed();
+    FeedDeliveryTestAccess::SetHook(harness.server(), &hook);
+    Cleanup clear([&] { hook.Release(); FeedDeliveryTestAccess::SetHook(harness.server(), nullptr); });
+    {
+        std::unique_lock lock(hook.mutex);
+        assert(hook.changed.wait_for(lock, 10s, [&] { return hook.held; }));
+    }
+    std::vector<std::uint64_t> revisions;
+    for (unsigned value = 2U; value <= 33U; ++value) revisions.push_back(Set(*writer, value));
+    for (const auto revision : revisions) {
+        const auto entry = witness->Next(10s);
+        assert(entry && entry->position.revision == revision);
+    }
+    FeedSlotTestAccess::Sync(*table);
+    {
+        std::unique_lock lock(hook.mutex);
+        assert(hook.changed.wait_for(lock, 10s, [&] { return hook.admissions == revisions.size(); }));
+    }
+    const auto future = Set(*writer, 34U);
+    const auto entry = witness->Next(10s);
+    assert(entry && entry->position.revision == future);
+    hook.Release();
+    for (const auto revision : revisions) assert(Change(watch->Read()) == revision);
+    if (!tls) {
+        std::lock_guard lock(hook.mutex);
+        assert(hook.offered == revisions.size());
+    }
+    watch->Line("ACK " + std::to_string(future));
+    Error(watch->Read(), "INVALID_ARGUMENT");
+    watch->Line("ACK " + std::to_string(revisions.back()));
+    Unwatch(*watch);
+    assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == revisions.back());
+    AckDeadlineIoTestAccess::PartialSlotBatch(harness.server(), partial, revisions[0], revisions[1]);
+    partial->Cancel();
+    assert(partial->WorkStep());
 }
 
 void LostAndDrop(bool tls) {
@@ -5180,6 +5266,7 @@ int main(int argc, char** argv) {
         run("slot-member-disconnect", SlotMemberDisconnect); run("slot-member-handoff-failure", SlotMemberHandoffFailure);
         run("feed-registration-failure", FeedRegistrationFailure); run("slot-controls-before-half-close", SlotControlsBeforeHalfClose);
         run("ACK-deadline-wakes-worker", AckDeadlineWakesWorker); run("slot-progress-stays-targeted", SlotProgressStaysTargeted);
+        run("slot-push-batching", SlotPushBatching);
         run("snapshot-busy-on-first-write", SnapshotBusyOnFirstWrite);
         run("snapshot-busy-early-writer-reply", SnapshotBusyReportsEarlyWriterReply);
         run("subscriber-reply-diagnostics", SubscriberReplyDiagnostics);

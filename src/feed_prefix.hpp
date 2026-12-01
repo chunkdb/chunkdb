@@ -17,7 +17,8 @@
 namespace chunkdb {
 class Geometry;
 struct FeedWalPrefixTestHook {
-    enum class Point { kImageRead, kBeforeCatchUpSeed, kBeforeDirectoryRead, kAfterRecoveryTrim, kWalRead };
+    enum class Point { kImageRead, kBeforeCatchUpSeed, kBeforeDirectoryRead, kAfterRecoveryTrim, kWalRead,
+        kBeforeArchiveLookup };
     virtual ~FeedWalPrefixTestHook() = default;
     virtual void Run(Point point, ChunkCoord coord) = 0;
 };

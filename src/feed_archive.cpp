@@ -4,9 +4,11 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -66,6 +68,7 @@ std::optional<std::int64_t> Absolute(std::int64_t chunk, std::uint32_t width, st
 struct Cursor {
     ChunkCoord coord;
     std::filesystem::path path;
+    std::filesystem::path descriptor{};
     std::uint64_t first = 0;
     std::uint64_t last = 0;  // Zero for the captured prefix of a live WAL.
     std::uint64_t limit = 0;
@@ -166,6 +169,9 @@ struct FeedArchiveReader::Impl {
     std::uint64_t through;
     std::shared_ptr<void> pin;
     std::vector<Cursor> cursors;
+    // Index tie-breaks preserve coordinate order for a multi-chunk revision.
+    using Ready = std::pair<std::uint64_t, std::size_t>;
+    std::priority_queue<Ready, std::vector<Ready>, std::greater<>> ready;
     // Only immutable generations are retained, up to four per reader.
     std::array<CachedWal, 4U> archived_wals{};
     std::size_t next_archive_eviction = 0U;
@@ -189,6 +195,7 @@ struct FeedArchiveReader::Impl {
         if (from.revision > through) throw std::invalid_argument("feed archive position exceeds the durable frontier");
         if (prefixes) {
             CaptureCompletedPrefixes(*prefixes);
+            QueueCursors();
             return;
         }
         const auto generation_path = root / "chunkdb.snapshot";
@@ -292,6 +299,15 @@ struct FeedArchiveReader::Impl {
         }
         if (ReadSnapshotGenerationForScan(generation_path, generation_required) != generation)
             throw std::runtime_error("feed archive snapshot changed while it was captured");
+        QueueCursors();
+    }
+
+    void QueueCursors() {
+        std::vector<Ready> initial;
+        initial.reserve(cursors.size());
+        for (std::size_t i = 0U; i < cursors.size(); ++i)
+            if (!cursors[i].done) initial.emplace_back(cursors[i].next, i);
+        ready = decltype(ready)(std::greater<>{}, std::move(initial));
     }
 
     void CaptureCompletedPrefixes(const std::vector<FeedWalPrefix>& prefixes) {
@@ -329,6 +345,7 @@ struct FeedArchiveReader::Impl {
             Cursor cursor;
             cursor.coord = prefix.coord;
             cursor.path = ChunkWalPath(root, geometry, prefix.coord);
+            cursor.descriptor = directory / ArchiveBaseFileName(prefix.coord, geometry.dims(), prefix.first);
             cursor.first = prefix.first;
             cursor.last = prefix.last;
             cursor.limit = prefix.limit;
@@ -349,6 +366,7 @@ struct FeedArchiveReader::Impl {
 
     std::filesystem::path Resolve(const Cursor& cursor) const {
         if (cursor.last != 0U && !cursor.movable) return cursor.path;
+        FeedWalPrefixTestAccess::Run(FeedWalPrefixTestHook::Point::kBeforeArchiveLookup, cursor.coord);
         const auto directory = root / kFeedArchiveDirName;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
             const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
@@ -358,6 +376,18 @@ struct FeedArchiveReader::Impl {
     }
 
     std::pair<std::filesystem::path, std::unique_ptr<SharedFileHandle>> OpenByName(const Cursor& cursor) const {
+        // Checkpoint publishes the generation's descriptor before it moves
+        // the WAL. If it is still absent after opening the live name, the
+        // handle cannot belong to a newer generation. The reader's pin
+        // prevents removal of the old descriptor while we resolve it.
+        if (cursor.movable && !std::filesystem::exists(cursor.descriptor)) {
+            std::unique_ptr<SharedFileHandle> live;
+            try { live = std::make_unique<SharedFileHandle>(cursor.path); }
+            catch (const std::system_error& error) {
+                if (error.code() != std::errc::no_such_file_or_directory) throw;
+            }
+            if (live && !std::filesystem::exists(cursor.descriptor)) return {cursor.path, std::move(live)};
+        }
         auto path = Resolve(cursor);
         std::unique_ptr<SharedFileHandle> file;
         try { file = std::make_unique<SharedFileHandle>(path); }
@@ -649,10 +679,30 @@ struct FeedArchiveReader::Impl {
             };
             const auto width = geometry.config().chunk_width_blocks;
             const auto height = geometry.config().chunk_height_blocks;
+            const bool same_vars = before.vars == cursor.state.vars;
             for (std::size_t b = 0U; kept && !chunk_forms && b < geometry.ChunkBlockCount(); ++b) {
+                const bool was = BlockPresent(before.presence_bitmap, b);
+                const bool now = BlockPresent(cursor.state.presence_bitmap, b);
+                if (!was && !now) continue;
+                // Equal storage proves an identical row. Adjacent bit-packed
+                // values may share the compared bytes; decode on any doubt.
+                bool same = was == now && same_vars;
+                if (same) for (const auto& fixed : layout.fixed_columns()) {
+                    const auto bit = b * fixed.width;
+                    const auto offset = fixed.values + bit / 8U;
+                    const auto bytes = (bit % 8U + fixed.width + 7U) / 8U;
+                    const auto mask = 1U << (b % 8U);
+                    if (std::memcmp(before.payload.data() + offset, cursor.state.payload.data() + offset, bytes) != 0 ||
+                        (fixed.validity != ChunkLayout::kNoValidity &&
+                         ((before.payload[fixed.validity + b / 8U] ^ cursor.state.payload[fixed.validity + b / 8U]) & mask) != 0U)) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) continue;
                 std::optional<std::vector<ColumnValue>> old_values, new_values;
-                if (BlockPresent(before.presence_bitmap, b)) old_values = DecodeBlockColumns(layout, before.payload, before.vars, b);
-                if (BlockPresent(cursor.state.presence_bitmap, b)) new_values = DecodeBlockColumns(layout, cursor.state.payload, cursor.state.vars, b);
+                if (was) old_values = DecodeBlockColumns(layout, before.payload, before.vars, b);
+                if (now) new_values = DecodeBlockColumns(layout, cursor.state.payload, cursor.state.vars, b);
                 if (old_values.has_value() == new_values.has_value() &&
                     (!old_values || SameFeedValues(*old_values, *new_values))) continue;
                 if (no_before) old_values.reset();
@@ -681,18 +731,21 @@ struct FeedArchiveReader::Impl {
     }
 
     std::shared_ptr<const FeedEntry> Next() {
-        for (;;) {
-            std::uint64_t revision = 0U;
-            for (const auto& cursor : cursors) if (!cursor.done && (revision == 0U || cursor.next < revision)) revision = cursor.next;
-            if (revision == 0U) return nullptr;
+        while (!ready.empty()) {
+            const auto revision = ready.top().first;
             auto entry = std::make_shared<FeedEntry>();
             entry->position = {epoch, revision};
             const bool deliver = revision > position.revision;
             bool consumed = false;
             std::size_t frame_bytes = 0U;
             std::optional<FeedMessage> message;
-            for (auto& cursor : cursors) if (!cursor.done && cursor.next == revision)
+            do {
+                const auto index = ready.top().second;
+                ready.pop();
+                auto& cursor = cursors[index];
                 consumed = Apply(cursor, deliver ? entry.get() : nullptr, &frame_bytes, message) || consumed;
+                if (!cursor.done) ready.emplace(cursor.next, index);
+            } while (!ready.empty() && ready.top().first == revision);
             if (!deliver) continue;
             if (entry->schema_version == 0U) {
                 if (consumed) position.revision = revision;
@@ -719,6 +772,7 @@ struct FeedArchiveReader::Impl {
             position.revision = revision;
             return entry;
         }
+        return nullptr;
     }
 };
 

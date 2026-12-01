@@ -49,7 +49,7 @@ struct FeedDeliveryTestHook {
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
         kAfterPipelineReleaseQueued,
-        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork };
+        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -274,7 +274,10 @@ class SlotWatch {
     void Finish(std::optional<Output> control, FeedSlotGroup::End end = FeedSlotGroup::End::kLeave);
     void CancelAt(std::chrono::steady_clock::time_point now) noexcept;
     void ReleaseMember() noexcept;
-    bool Work();
+    static constexpr std::size_t kDeliveryBatch = 64U;
+    std::size_t WorkBatch();
+    bool WorkStep(bool flush_ack);
+    bool Work(bool flush_ack);
     bool FlushAck(bool force);
     // True when it published a progress frame, or the merged pushes before it.
     bool Progress(std::uint64_t durable_watermark);
@@ -312,7 +315,7 @@ class SlotWatch {
         std::uint64_t schema_version;
         std::size_t size, receipt_bytes;
         std::shared_ptr<const FeedEntry> entry;
-        std::deque<Output> next;
+        std::list<Output> next;
         std::list<MutationReceipt> receipt;
         void Drop() noexcept { built = false; entry.reset(); next.clear(); receipt.clear(); }
     };
@@ -347,7 +350,7 @@ class SlotWatch {
     bool member_finishing_ = false;
     FeedSlotGroup::End member_end_ = FeedSlotGroup::End::kAbandon;
     std::optional<std::chrono::steady_clock::time_point> disconnected_at_{};
-    std::deque<Output> output_;
+    std::list<Output> output_;
     std::size_t bytes_ = 0, unsent_ = 0;
     // The front of the unsent output charged to the pool: one frame above
     // the share, admitted only when nothing else was unsent.
@@ -359,6 +362,8 @@ class SlotWatch {
     bool ack_expired_ = false;
     bool cancelled_ = false, unwatch_ = false, finished_ = false, active_ = false;
     // Worker-only fields.
+    // Engaged during a server batch. The value records a pending socket wake.
+    std::optional<bool> batch_published_{};
     bool waiting_table_credit_ = false;
     bool waiting_pool_turn_ = false;
     bool resync_, joined_ = false;

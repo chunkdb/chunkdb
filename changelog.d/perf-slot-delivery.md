@@ -1,0 +1,1 @@
+- Batch ready slot pushes and reduce work replaying durable history when a slot falls behind the live feed. (#140)

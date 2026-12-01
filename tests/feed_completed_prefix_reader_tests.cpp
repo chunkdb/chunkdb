@@ -168,6 +168,37 @@ void TransactionAcrossPrefixes() {
     for (const auto& block : entry->blocks) { assert(!block.before); Value(block.after, block.chunk.x == 0 ? 8U : 9U); }
     assert(!reader.Next());
 }
+void LivePrefixesReplayWithoutArchiveLookups() {
+    struct CountLookups : FeedWalPrefixTestHook {
+        std::size_t lookups = 0U;
+        void Run(Point point, ChunkCoord) override {
+            if (point == Point::kBeforeArchiveLookup) ++lookups;
+        }
+    } count;
+    Fixture fixture;
+    const ChunkCoord other{1, 0};
+    const auto a = fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(4U, 10U), fixture.Frame(7U, 12U)});
+    const auto b = fixture.Wal(other, {fixture.Frame(3U, 9U), fixture.Frame(4U, 11U), fixture.Frame(6U, 13U)});
+    Save(fixture.Live(), a);
+    Save(fixture.Live(other), b);
+    fixture.NeverWritten({2, 0});
+    Save(fixture.Archive({2, 0}, 2U, 2U), fixture.Wal({2, 0}, {fixture.Frame(2U, 14U)}));
+    auto reader = fixture.Reader({{{0, 0}, 2U, 7U, a.size()}, {other, 3U, 6U, b.size()}}, 7U, 2U);
+    FeedWalPrefixTestAccess::SetHook(&count);
+    const auto first = reader.Next();
+    assert(first && first->position.revision == 3U && first->blocks.size() == 1U);
+    const auto transaction = reader.Next();
+    assert(transaction && transaction->position.revision == 4U && transaction->blocks.size() == 2U);
+    assert(transaction->blocks[0].chunk == (ChunkCoord{0, 0}) && transaction->blocks[1].chunk == other);
+    Value(transaction->blocks[0].before, 8U);
+    Value(transaction->blocks[1].before, 9U);
+    for (const auto revision : {6U, 7U}) {
+        const auto entry = reader.Next();
+        assert(entry && entry->position.revision == revision && entry->blocks.size() == 1U);
+    }
+    assert(!reader.Next() && count.lookups == 0U);
+    FeedWalPrefixTestAccess::SetHook(nullptr);
+}
 void CompletedPrefixDamageIsTerminal() {
     for (const bool archived : {false, true}) {
         for (const unsigned torn : {0U, 1U, 2U, 3U}) {
@@ -731,7 +762,7 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
-    CurrentOriginalBase(); TransactionAcrossPrefixes(); CompletedPrefixDamageIsTerminal();
+    CurrentOriginalBase(); TransactionAcrossPrefixes(); LivePrefixesReplayWithoutArchiveLookups(); CompletedPrefixDamageIsTerminal();
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
     ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
     IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
@@ -741,5 +772,5 @@ int main(int argc, char** argv) {
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "6 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "7 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
 }

@@ -295,7 +295,7 @@ std::optional<SlotWatch::Output> SlotWatch::Take(std::size_t room, bool terminal
     return result;
 }
 void SlotWatch::Sent(std::uint64_t revision) {
-    SentAt(revision, std::chrono::steady_clock::now());
+    SentAt(revision, options_.ack_timeout_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{});
 }
 void SlotWatch::SentAt(std::uint64_t revision, std::chrono::steady_clock::time_point now) {
     std::lock_guard lock(mutex_);
@@ -658,13 +658,17 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
         for (auto& output : prepared.next) output.excess = true;
     }
     receipts_.splice(receipts_.end(), prepared.receipt);
-    output_.swap(prepared.next);
+    output_.splice(output_.end(), prepared.next);
     bytes_ += size;
     unsent_ += size;
     return Admission::kAdmitted;
 }
 bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool filtered) {
-    { std::lock_guard lock(mutex_); if (!output_.empty()) return false; }
+    {
+        std::lock_guard lock(mutex_);
+        const auto limit = batch_published_ ? kDeliveryBatch : 1U;
+        if (output_.size() >= limit) return false;
+    }
     if (!prepared_ || prepared_->original != original || prepared_->schema != schema_ || prepared_->filtered != filtered) {
         // A different entry gives up this watch's place in the pool queue.
         if (LeaveExcessQueue()) NotifyWork(WorkSignal::kPoolTurn);
@@ -697,7 +701,8 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kSchema) schema_ = schema_version;
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kProgress)
         next_progress_ = std::chrono::steady_clock::now() + options_.progress_interval;
-    NotifySocket();
+    if (batch_published_) *batch_published_ = true;
+    else NotifySocket();
     return true;
 }
 bool SlotWatch::Progress(std::uint64_t durable_watermark) {
@@ -718,7 +723,7 @@ bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     entry->position = position;
     return Publish(entry);
 }
-bool SlotWatch::Work() {
+bool SlotWatch::Work(bool flush_ack) {
     bool cancelled, unwatch, takeover, admitted, expired;
     {
         std::lock_guard lock(mutex_);
@@ -772,7 +777,10 @@ bool SlotWatch::Work() {
         }
     }
     const auto slot = table_->ReadClaimedFeedSlotStatus(claim_);
-    FlushAck(false);
+    if (flush_ack) {
+        written_ = slot.position.revision;
+        FlushAck(false);
+    }
     if (resync_) {
         auto entry = std::make_shared<FeedEntry>();
         entry->kind = FeedEntry::Kind::kResync;
@@ -902,7 +910,21 @@ bool SlotWatch::FlushMerge() {
     merged_.reset();
     return true;
 }
-bool SlotWatch::WorkStep() {
+std::size_t SlotWatch::WorkBatch() {
+    // Build several bounded pushes before waking the transport. A lone
+    // push is ready at the end of the same pass. CHUNKS keeps waking I/O
+    // immediately so its existing lag-driven merge sees transport progress.
+    if (!options_.chunks) batch_published_ = false;
+    std::size_t step = 0U;
+    for (; step < kDeliveryBatch; ++step)
+        if (!WorkStep(step == 0U)) break;
+    const bool published = batch_published_.value_or(false);
+    batch_published_.reset();
+    if (published) NotifySocket();
+    return step;
+}
+bool SlotWatch::WorkStep() { return WorkStep(true); }
+bool SlotWatch::WorkStep(bool flush_ack) {
     progress_wait_.reset();
     waiting_table_credit_ = false;
     waiting_pool_turn_ = false;
@@ -957,7 +979,7 @@ bool SlotWatch::WorkStep() {
         }
         finish_failure(code, error.what(), error);
     };
-    try { return Work(); }
+    try { return Work(flush_ack); }
     catch (const FeatureRecoveryRequiredError& error) { finish_failure("INTERNAL", error.what(), error); }
     catch (const MigrationRecoveryRequiredError& error) { finish_failure("INTERNAL", kMigrationRecoveryRequiredMessage, error); }
     catch (const TableNotFoundError& error) { fail("NO_TABLE", error); }
