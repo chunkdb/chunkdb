@@ -244,6 +244,7 @@ void ValidateCommitOwnerFloorBinding(const CommitOwnerCoverageValue& coverage, s
     std::uint64_t floor, std::uint64_t bytes, const crypto::Sha256Digest& sha256);
 void ValidateCommitOwnerEdgeBinding(const CommitOwnerEdge& edge, const CommitOwnerGroupValue& target);
 void ValidateCommitOwnerProducerSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage);
+void ValidateCommitOwnerCoveredMember(const CommitOwnerCoverageValue& coverage, const CommitOwnerMemberValue& member);
 void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage,
     const CommitOwnerMemberValue& member);
 void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntry& entry,

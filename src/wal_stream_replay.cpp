@@ -66,14 +66,14 @@ class StreamSource final : public wal_detail::GroupReplaySource {
 
     bool HasLaterFrameHeader(std::size_t cursor) override { return HasLaterFrame<false>(cursor, false); }
     bool HasLaterGroupFrameHeader(std::size_t cursor) override { return HasLaterFrame<true>(cursor, false); }
-    bool HasLaterCompleteFrame(std::size_t cursor, const PayloadContains& contains) override {
+    bool HasLaterCompleteFrame(std::size_t cursor) override {
         constexpr auto minimum = kWalFrameFixedHeaderSize + kWalFrameHeaderCrcSize + kWalFrameTrailerSize;
-        return size_ - cursor > minimum && HasLaterFrame<true>(cursor, true, contains);
+        return size_ - cursor > minimum && HasLaterFrame<true>(cursor, true);
     }
 
   private:
     template <bool GroupDiscovery>
-    bool HasLaterFrame(std::size_t cursor, bool require_body, const PayloadContains& contains = {}) {
+    bool HasLaterFrame(std::size_t cursor, bool require_body) {
         [[maybe_unused]] auto budget = size_ > cursor ? size_ - cursor - 1U : 0U;
         const auto charge = [&]([[maybe_unused]] std::size_t bytes) {
             if constexpr (GroupDiscovery) {
@@ -106,7 +106,6 @@ class StreamSource final : public wal_detail::GroupReplaySource {
                 const auto body_size = ReadLe32(candidate, 28U);
                 const auto total = static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
                 if (total > size_ - at || total > kMaxWalFrameBytes) continue;
-                if (contains && contains(at, static_cast<std::size_t>(total))) continue;
                 charge(static_cast<std::size_t>(body_size) + kWalFrameTrailerSize);
                 if (HasCheckedBody(at, header_size, body_size)) return true;
             }

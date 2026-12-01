@@ -1186,9 +1186,7 @@ class CoverageOwnerLinks {
 
     void Add(const CommitOwnerCoverageValue& coverage, const CommitOwnerObjectRef& ref,
         const CommitOwnerMemberValue& member, CommitOwnerEdgeClass kind) {
-        if (member.coverage != coverage.key ||
-                (coverage.state == CommitOwnerCoverageState::kNeverWritten && member.revision != 0U))
-            Damage("covered member conflicts with its coverage source");
+        if (kind == CommitOwnerEdgeClass::kCovered) ValidateCommitOwnerCoveredMember(coverage, member);
         const auto key = Key({member.group_id, member.ordinal}, kind);
         if (links_.Find(key)) Damage("multiple coverage sources for one group member and edge class");
         Index::Value value{};

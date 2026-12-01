@@ -532,30 +532,20 @@ template <bool KeepReplay = true>
     return false;
 }
 
-// The TLV and its enclosing header delimit the available MESSAGE payload,
-// including when some of the payload or header CRC is missing.
-// Only a candidate fully contained in its binary payload is excluded.
-[[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> DelimitedMessagePayload(
-    const wal_detail::FrameWindow& window, std::size_t file_offset) {
+// Only surviving checksum bytes can corroborate a final partial header's
+// extent. Binary TLV lengths alone can just as easily cover a later append.
+[[nodiscard]] bool HasMatchingPartialHeaderChecksum(const wal_detail::FrameWindow& window) {
     const auto& wal = window.bytes;
     const auto start = window.offset;
-    if (wal.size() - start < kWalFrameFixedHeaderSize || ReadLe16(wal, start + 20U) != 0U) return {};
-    const auto tlv_end = start + kWalFrameFixedHeaderSize + ReadLe16(wal, start + 22U);
-    const auto available = std::min(tlv_end, wal.size());
-    std::optional<std::pair<std::size_t, std::size_t>> payload;
-    for (auto at = start + kWalFrameFixedHeaderSize; available - at >= kWalTlvHeaderSize;) {
-        const auto body = at + kWalTlvHeaderSize;
-        const auto length = ReadLe16(wal, at + 2U);
-        if (length > tlv_end - body) return {};
-        if (ReadLe16(wal, at) == kWalTlvMessage) {
-            if (payload || !ValidMessageValue(wal, body, length)) return {};
-            payload.emplace(file_offset + (body - start) + 1U + wal[body],
-                file_offset + (std::min(body + length, available) - start));
-        }
-        at = body + length;
-        if (at >= available) break;
+    if (wal.size() - start < kWalFrameFixedHeaderSize) return false;
+    const auto crc_at = start + kWalFrameFixedHeaderSize + ReadLe16(wal, start + 22U);
+    if (crc_at >= wal.size() || wal.size() - crc_at >= kWalFrameHeaderCrcSize) return false;
+    auto crc = Crc32(wal.data() + start + kWalFrameMagicSize, crc_at - start - kWalFrameMagicSize);
+    for (auto at = crc_at; at < wal.size(); ++at) {
+        if (wal[at] != static_cast<std::uint8_t>(crc)) return false;
+        crc >>= 8U;
     }
-    return payload;
+    return true;
 }
 
 [[nodiscard]] bool HasFramingAfterDamagedBody(wal_detail::GroupReplaySource& source,
@@ -579,30 +569,9 @@ template <bool KeepReplay = true>
         // the declared body length, which can point inside the later frame.
         return source.HasLaterGroupFrameHeader(offset + (end - start) + kWalFrameTrailerSize - 1U);
     }
-    // Unchecked record lengths cannot advance the search start. Only exempt
-    // VAR_PUT values whose separate value length agrees with the record length
-    // and fits the checked body. The search visits candidates in byte order.
-    const auto body_end = start + declared_bytes - kWalFrameTrailerSize;
-    const auto available = std::min(body_end, wal.size());
-    const auto contains = [&, at = body, i = 0U](std::size_t candidate, std::size_t bytes) mutable {
-        const auto position = start + (candidate - offset);
-        for (; i < count && available - at >= kWalRecordHeaderSize; ++i) {
-            const auto value = at + kWalRecordHeaderSize;
-            const auto extent = ReadLe32(wal, at + 1U);
-            if (extent > body_end - value || position < value) break;
-            const auto next = value + extent;
-            if (position < next) {
-                return wal[at] == kWalRecordVarPut && extent >= kVarEntryHeaderBytes &&
-                    available - value >= kVarEntryHeaderBytes && extent - kVarEntryHeaderBytes == ReadLe32(wal, value + 8U) &&
-                    position >= value + kVarEntryHeaderBytes && position < available && bytes <= std::min(next, available) - position;
-            }
-            if (next >= available) break;
-            at = next;
-        }
-        return false;
-    };
+    // Record and inline value lengths both belong to the unchecked body.
     return (declared_bytes < source.Size() - offset && source.HasLaterGroupFrameHeader(offset + declared_bytes - 1U)) ||
-        source.HasLaterCompleteFrame(offset + (body - start) - 1U, contains);
+        source.HasLaterCompleteFrame(offset + (body - start) - 1U);
 }
 
 // Applies a frame's value records the way spans apply: blindly, so a WAL
@@ -917,16 +886,10 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
                     if (!HasFramingAfterDamagedBody(source, window, offset))
                         return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
                 } else if (reason == "partial_frame_header" || reason == "frame_header_crc_mismatch") {
-                    const auto payload = (features.incompat & kFeatureMessages) != 0U
-                        ? DelimitedMessagePayload(window, offset) : std::nullopt;
-                    // A tentative extent may be wrong in more than one field.
-                    // A complete later frame makes the unchecked suffix ambiguous.
-                    const bool later = reason == "frame_header_crc_mismatch" && !payload
+                    const bool later = reason == "frame_header_crc_mismatch"
                         ? source.HasLaterGroupFrameHeader(offset)
                         : HasFrameAfterDamagedTlvLength(window.bytes, window.offset) ||
-                            source.HasLaterCompleteFrame(offset, [&](std::size_t at, std::size_t bytes) {
-                                return payload && at >= payload->first && at < payload->second && bytes <= payload->second - at;
-                            });
+                            (!HasMatchingPartialHeaderChecksum(window) && source.HasLaterCompleteFrame(offset));
                     if (!later)
                         return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
                 } else if (reaches_end || !source.HasLaterGroupFrameHeader(offset)) {

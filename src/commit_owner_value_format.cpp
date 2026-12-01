@@ -680,6 +680,14 @@ void ValidateCommitOwnerProducerSource(const CommitOwnerEdge& edge, const Commit
         !coverage.producer || coverage.producer->group_id != edge.group_id || coverage.producer->decision_sha256 != edge.decision_sha256 ||
         coverage.producer->ordinal != source->target_ordinal) Bad("producer source incarnation");
 }
+void ValidateCommitOwnerCoveredMember(const CommitOwnerCoverageValue& coverage, const CommitOwnerMemberValue& member) {
+    if (member.coverage != coverage.key) Bad("covered member differs from its coverage coordinate");
+    // A forgotten leaf exposes no identity; its historical deletion bounds what it covers.
+    const bool forgotten = coverage.state == CommitOwnerCoverageState::kForgottenEmpty;
+    if (forgotten && !coverage.retained) Bad("forgotten state shape");
+    const auto revision = forgotten ? Retained(*coverage.retained, coverage.key).revision : coverage.identity.revision;
+    if (member.revision > revision) Bad("covered member is newer than the checkpoint");
+}
 void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage,
     const CommitOwnerMemberValue& member) {
     Edge(edge); Coverage(coverage); Member(member, edge.scope, edge.generation);
@@ -687,9 +695,9 @@ void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitO
     const auto raw = SerializeCommitOwnerCoverage(coverage);
     if (!source || edge.scope != coverage.scope || coverage.generation > edge.generation || source->coverage != coverage.key ||
         source->value != CommitOwnerObjectRef{CommitOwnerObjectKind::kCoverageValue, raw.size(), crypto::Sha256Of(raw)} ||
-        member.group_id != edge.group_id || member.decision_sha256 != edge.decision_sha256 || member.ordinal != source->target_ordinal ||
-        member.coverage != coverage.key || (coverage.state == CommitOwnerCoverageState::kNeverWritten && member.revision != 0U))
+        member.group_id != edge.group_id || member.decision_sha256 != edge.decision_sha256 || member.ordinal != source->target_ordinal)
         Bad("covered source incarnation");
+    ValidateCommitOwnerCoveredMember(coverage, member);
     // Membership in coverage.covered still requires the complete native path.
 }
 void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntry& entry,

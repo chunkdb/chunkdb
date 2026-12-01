@@ -248,7 +248,7 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
                 const auto boundary = RecoverCommitDecisionBoundary(header, remaining,
                     [&](std::uint64_t at, std::span<std::uint8_t> bytes) { read(offset + at, bytes); });
                 if (boundary) {
-                    next = std::min(next, offset + *boundary);
+                    next = offset + *boundary;
                 } else {
                     // A claimed tag can enclose a later record. With no
                     // corroborated boundary, search the entire disputed range.

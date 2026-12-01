@@ -242,6 +242,18 @@ void TailShapes() {
     RejectWith("framing continues at offset " + std::to_string(cut + 104U), [&] { (void)Scan(seal.bytes, inventory); });
     // Payload bytes that form a checksum-valid header behave the same way.
     const auto header = Receipt(kC, c);
+    Bytes length_tag(16U, 0xA5U);
+    length_tag.insert(length_tag.end(), header.begin(), header.end());
+    const auto tagged = Decision(kB, 1U, length_tag);
+    for (const auto declared : {b.size(), tagged.size() + 1U}) {
+        auto corrected = base;
+        corrected.Add(tagged);
+        SetDecisionExtent(corrected.bytes, cut, declared);
+        tail(corrected.bytes, cut);
+        corrected.Add(c);
+        RejectWith("framing continues at offset " + std::to_string(corrected.ends[2]),
+            [&] { (void)Scan(corrected.bytes, inventory); });
+    }
     auto embedded = base; embedded.Add(Decision(kB, 1U, Bytes(header.begin(), header.begin() + 64)));
     std::fill_n(embedded.bytes.begin() + static_cast<std::ptrdiff_t>(cut), 64U, 0U);
     RejectWith("framing continues", [&] { (void)Scan(embedded.bytes, inventory); });

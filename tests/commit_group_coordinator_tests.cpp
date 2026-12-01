@@ -1259,6 +1259,13 @@ void RecoveryCheckpointOwners() {
     root.reference_replay = cut;
 
     coverage.producer.reset();
+    save_image(11U);
+    const auto older = save_coverage();
+    group.owners = files.SetOne(io, edge_leaf(CommitOwnerCoveredEdge{key, older, 0U}));
+    publish_group();
+    RejectWith("covered member is newer than the checkpoint", [&] { (void)verify(); });
+    RejectWith("covered member is newer than the checkpoint", [&] { owner.VerifyRecoveryCoverageOwnership(); });
+
     save_image(13U);
     const auto historical = save_coverage();
     publish_group();
@@ -1266,6 +1273,7 @@ void RecoveryCheckpointOwners() {
     group.owners = files.SetOne(io, edge_leaf(CommitOwnerCoveredEdge{key, historical, 0U}));
     publish_group();
     assert(verify() == coverage);  // Preserve the explicitly covered old identity.
+    owner.VerifyRecoveryCoverageOwnership();
 
     auto wrong = members[0];
     ++wrong.commit_time_ms;
@@ -2022,7 +2030,6 @@ void RecoveryObservationDependencyChain() {
 }
 
 void RecoveryObservationJournalReplacement() {
-#ifndef _WIN32
     Fixture f;
     CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
     CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
@@ -2034,7 +2041,7 @@ void RecoveryObservationJournalReplacement() {
     const auto original = LoadFile(journal);
     const auto replacement = f.root / "replacement-journal";
     const auto displaced = f.root / "displaced-journal";
-    Save(replacement, SerializeCommitJournalHeader(context));
+    Save(replacement, original);
     struct ResetObserver {
         ~ResetObserver() { SetRecoveryObservationJournalRecheckObserverForTests({}); }
     } reset;
@@ -2045,9 +2052,8 @@ void RecoveryObservationJournalReplacement() {
     RejectWith("selected journal changed during recovery observation", [&] {
         (void)owner.FindRecoveryObservation({kRecoveryGroup, 0U});
     });
-    assert(LoadFile(displaced) == original && LoadFile(journal).size() == kCommitJournalHeaderBytes);
+    assert(LoadFile(displaced) == original && LoadFile(journal) == original);
     assert(LoadFile(f.root / kRoot) == Bytes(owner_bytes.begin(), owner_bytes.end()));
-#endif
 }
 
 void RecoveryMembership() {
