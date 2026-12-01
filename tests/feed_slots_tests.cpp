@@ -86,6 +86,48 @@ void ConditionalSlotChanges() {
     assert(table->ListFeedSlots(true).empty());
 }
 
+void IndexedSlotStatus() {
+    struct LookupCount : FeedSlotTestHook {
+        std::atomic<std::size_t> lookups{0U};
+        void Run(Point point, std::uint64_t probes) override {
+            if (point != Point::kSlotLookup) return;
+            assert(probes > 0U && probes <= 7U);
+            ++lookups;
+        }
+    } count;
+    ScopedTempDir dir("chunkdb-indexed-slot-status");
+    const auto config = SlotsConfig(dir.path());
+    StoreId epoch{};
+    {
+        TableCatalog catalog(config);
+        epoch = CreateDefault(catalog)->store_id();
+    }
+    FeedSlotRecords records{epoch, 0U, {}};
+    // Keep the persisted record vector in descending name order. The index
+    // must be built on open without changing listing order.
+    for (unsigned i = 164U; i > 100U; --i) records.slots.push_back({"s" + std::to_string(i), 0U});
+    MarkFeedSlotRecordLost(records.slots.back());
+    WriteFeedSlotRecords(dir.path() / "tables" / "default", records);
+    TableCatalog catalog(config);
+    const auto table = catalog.Find("default");
+    FeedSlotTestAccess::SetHook(*table, &count);
+    const auto status = [&](std::string_view name) { return FeedSlotTestAccess::GetStatus(*table, name); };
+    assert(status("s102").position.epoch == epoch && count.lookups == 1U);
+    try { (void)status("s101"); assert(false); }
+    catch (const FeedSlotLostError& error) { assert(error.reason() == "retention_limit"); }
+    assert(table->ListFeedSlots(true).front().name == "s164");
+    // Removing the first vector record shifts every other offset. Reusing
+    // its name appends a new record and requires another index publication.
+    table->DropFeedSlot("s164");
+    assert(status("s102").position.epoch == epoch);
+    try { (void)status("s164"); assert(false); }
+    catch (const FeedSlotNotFoundError&) {}
+    const auto recreated = table->CreateFeedSlot("s164");
+    assert(status("s164").position == recreated.position);
+    assert(table->ListFeedSlots(true).back().name == "s164");
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+}
+
 void ConcurrentConditionalSlots() {
     ScopedTempDir dir("chunkdb-feed-slots-conditional-concurrent");
     TableCatalog catalog(SlotsConfig(dir.path()));
@@ -1189,6 +1231,7 @@ int main() {
     UnownedSlotBindsAtFirstAttach();
     PersistentFilters();
     ConditionalSlotChanges();
+    IndexedSlotStatus();
     ConcurrentConditionalSlots();
     ConditionalLostSlot();
     AllMutationsAndRelease();

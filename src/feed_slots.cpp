@@ -6,6 +6,7 @@
 #include <chrono>
 #include <limits>
 #include <map>
+#include <numeric>
 
 #include "change_feed.hpp"
 #include "checkpoint.hpp"
@@ -34,6 +35,14 @@ namespace {
 void RequireLiveSlot(const FeedSlotRecord& slot) {
     if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
         slot.schema_filter_lost ? "schema_filter" : "retention_limit");
+}
+std::vector<std::size_t> BuildSlotIndex(const FeedSlotRecords& records) {
+    std::vector<std::size_t> index(records.slots.size());
+    std::iota(index.begin(), index.end(), std::size_t{0U});
+    std::sort(index.begin(), index.end(), [&](auto a, auto b) {
+        return records.slots[a].name < records.slots[b].name;
+    });
+    return index;
 }
 
 struct Segment {
@@ -181,6 +190,11 @@ void FeedSlotTestAccess::Sync(Table& table) {
     auto& store = lease->store();
     store.feed_slots_->Sync(store.feed_.load(std::memory_order_seq_cst)->CompletedWatermark());
 }
+FeedSlotStatus FeedSlotTestAccess::GetStatus(Table& table, std::string_view name) {
+    const auto lease = table.Acquire();
+    if (!lease) throw TableNotFoundError("table was dropped");
+    return lease->store().feed_slots_->GetStatus(name);
+}
 std::size_t FeedSlotTestAccess::PrefixEntries(Table& table) {
     const auto lease = table.Acquire();
     if (!lease) throw TableNotFoundError("table was dropped");
@@ -239,6 +253,7 @@ FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::mill
     : store_(store), max_bytes_(max_bytes), interval_(interval),
       records_(ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims()).value_or(
           FeedSlotRecords{store.store_id_, 0U, {}, false, store.geometry_.dims()})),
+      slot_index_(BuildSlotIndex(records_)),
       readers_(ReaderPins(store.store_id_)), wal_archive_(wal_archive) {
     if (wal_archive_ && (store.features_.incompat & kFeatureFeedSlots) == 0U)
         throw std::runtime_error("WAL archiving requires the feed_slots table feature; run ENABLE FEATURE 'feed_slots'");
@@ -411,8 +426,11 @@ void FeedSlots::Run() {
         lock.lock();
     }
 }
-void FeedSlots::Persist(FeedSlotRecords next) {
+void FeedSlots::Persist(FeedSlotRecords next, bool rebuild_index) {
     store_.ThrowIfDurabilityPoisoned();
+    // Reserve all index storage before the same durable publication that
+    // changes the records. A failed publication keeps the current index.
+    auto next_index = rebuild_index ? BuildSlotIndex(next) : std::vector<std::size_t>{};
     const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
     next.filter_format = next.filter_format || std::any_of(next.slots.begin(), next.slots.end(),
         [](const auto& slot) { return !slot.filters.empty() || slot.schema_filter_lost; });
@@ -432,6 +450,7 @@ void FeedSlots::Persist(FeedSlotRecords next) {
         throw;
     }
     records_ = std::move(next);
+    if (rebuild_index) slot_index_.swap(next_index);
     store_.feed_slots_active_.store(
         std::any_of(records_.slots.begin(), records_.slots.end(), [](const auto& slot) { return !slot.lost; }),
         std::memory_order_release);
@@ -467,7 +486,7 @@ FeedSlot FeedSlots::Create(std::string_view name, std::uint64_t completed, bool 
     if (partitions > 1U) created.partitions.assign(partitions, FeedSlotPartition{completed, false});
     RequireFeedSlotRoom(next, created);
     next.slots.push_back(std::move(created));
-    Persist(std::move(next));
+    Persist(std::move(next), true);
     FeedSlot slot{std::string(name), {store_.store_id_, completed}, records_.durable_watermark, 0U, false, filters, false, std::move(owner)};
     slot.partitions = records_.slots.back().partitions;
     return slot;
@@ -486,7 +505,7 @@ void FeedSlots::Drop(std::string_view name, bool if_exists) {
         throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
     }
     next.slots.erase(it);
-    Persist(std::move(next));
+    Persist(std::move(next), true);
     acknowledgements_->Erase(name);
 }
 std::string FeedSlots::BindOwner(std::string_view name, std::string user,
@@ -590,14 +609,12 @@ bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now)
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterAckPersist, records_.durable_watermark);
     }
     std::erase_if(acknowledgements_->pending, [&](const auto& pending) {
-        const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
-            [&](const auto& record) { return record.name == pending.first; });
-        return slot == records_.slots.end() || slot->lost || pending.second <= slot->written;
+        const auto* slot = LookupSlot(pending.first);
+        return !slot || slot->lost || pending.second <= slot->written;
     });
     std::erase_if(acknowledgements_->partition_pending, [&](const auto& pending) {
-        const auto slot = std::find_if(records_.slots.begin(), records_.slots.end(),
-            [&](const auto& record) { return record.name == pending.first.first; });
-        return slot == records_.slots.end() || slot->lost || pending.first.second >= slot->partitions.size() ||
+        const auto* slot = LookupSlot(pending.first.first);
+        return !slot || slot->lost || pending.first.second >= slot->partitions.size() ||
             pending.second <= slot->partitions[pending.first.second].written;
     });
     return changed;
@@ -664,11 +681,21 @@ std::size_t FeedSlots::size() const {
     std::lock_guard lock(mutex_);
     return records_.slots.size();
 }
+const FeedSlotRecord* FeedSlots::LookupSlot(std::string_view name) const {
+    std::size_t probes = 0U;
+    const auto it = std::lower_bound(slot_index_.begin(), slot_index_.end(), name,
+        [&](std::size_t index, std::string_view value) {
+            ++probes;
+            return records_.slots[index].name < value;
+        });
+    if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kSlotLookup, probes);
+    if (it == slot_index_.end()) return nullptr;
+    const auto& slot = records_.slots[*it];
+    return slot.name == name ? &slot : nullptr;
+}
 const FeedSlotRecord& FeedSlots::FindSlot(std::string_view name) const {
-    const auto it = std::find_if(records_.slots.begin(), records_.slots.end(),
-        [&](const auto& slot) { return slot.name == name; });
-    if (it == records_.slots.end()) throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
-    return *it;
+    if (const auto* slot = LookupSlot(name)) return *slot;
+    throw FeedSlotNotFoundError("unknown feed slot: " + std::string(name));
 }
 FeedSlot FeedSlots::Get(std::string_view name) const {
     store_.ThrowIfDurabilityPoisoned();

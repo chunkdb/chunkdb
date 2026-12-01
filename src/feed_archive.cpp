@@ -381,6 +381,7 @@ struct FeedArchiveReader::Impl {
         // handle cannot belong to a newer generation. The reader's pin
         // prevents removal of the old descriptor while we resolve it.
         if (cursor.movable && !std::filesystem::exists(cursor.descriptor)) {
+            FeedWalPrefixTestAccess::Run(FeedWalPrefixTestHook::Point::kBeforeArchiveLiveOpen, cursor.coord);
             std::unique_ptr<SharedFileHandle> live;
             try { live = std::make_unique<SharedFileHandle>(cursor.path); }
             catch (const std::system_error& error) {
@@ -679,8 +680,13 @@ struct FeedArchiveReader::Impl {
             };
             const auto width = geometry.config().chunk_width_blocks;
             const auto height = geometry.config().chunk_height_blocks;
-            const bool same_vars = before.vars == cursor.state.vars;
-            for (std::size_t b = 0U; kept && !chunk_forms && b < geometry.ChunkBlockCount(); ++b) {
+            const bool compare_rows = kept && !chunk_forms;
+            const auto same_variable_storage = [&] {
+                FeedWalPrefixTestAccess::Run(FeedWalPrefixTestHook::Point::kBeforeArchiveVarComparison, cursor.coord);
+                return before.vars == cursor.state.vars;
+            };
+            const bool same_vars = compare_rows && same_variable_storage();
+            for (std::size_t b = 0U; compare_rows && b < geometry.ChunkBlockCount(); ++b) {
                 const bool was = BlockPresent(before.presence_bitmap, b);
                 const bool now = BlockPresent(cursor.state.presence_bitmap, b);
                 if (!was && !now) continue;

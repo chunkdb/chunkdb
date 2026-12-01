@@ -14,9 +14,10 @@
 
 namespace chunkdb {
 class ChangeFeed;
+struct FeedSlotStatus;
 struct FeedSlotTestHook {
     enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain,
-        kBeforeOwnerPersist, kBeforeMemberGroupCreate, kAfterMemberClaim, kAfterMemberHolder };
+        kBeforeOwnerPersist, kBeforeMemberGroupCreate, kAfterMemberClaim, kAfterMemberHolder, kSlotLookup };
     virtual ~FeedSlotTestHook() = default;
     virtual void Run(Point point, std::uint64_t captured) = 0;
     // Only the diagnostic timestamps use this clock.
@@ -25,6 +26,7 @@ struct FeedSlotTestHook {
 };
 struct FeedSlotTestAccess {
     static void Sync(Table& table);
+    static FeedSlotStatus GetStatus(Table& table, std::string_view name);
     static std::size_t PrefixEntries(Table& table);
     static FeedArchiveReader CompletedPrefix(Table& table, std::string_view name, FeedPosition after);
     static void EnableChunkForms(FeedArchiveReader& reader, std::size_t budget);
@@ -118,9 +120,10 @@ class FeedSlots {
     friend struct FeedSlotTestAccess;
     struct SyncTiming;
     // Under mutex_.
+    [[nodiscard]] const FeedSlotRecord* LookupSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
-    void Persist(FeedSlotRecords next);
+    void Persist(FeedSlotRecords next, bool rebuild_index = false);
     void Run();
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing);
     void RecoverAliases();
@@ -131,6 +134,9 @@ class FeedSlots {
     const std::chrono::milliseconds interval_;
     mutable std::mutex mutex_;
     FeedSlotRecords records_;
+    // Indices into records_.slots in name order. Record rewrites preserve
+    // vector order except for CREATE and DROP, which publish a new index.
+    std::vector<std::size_t> slot_index_{};
     FeedWalPrefixIndex prefix_index_;
     std::shared_ptr<FeedSlotAckState> acknowledgements_ = std::make_shared<FeedSlotAckState>();
     std::shared_ptr<std::atomic<std::size_t>> readers_;

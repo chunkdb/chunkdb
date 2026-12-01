@@ -49,7 +49,8 @@ struct FeedDeliveryTestHook {
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
         kAfterPipelineReleaseQueued,
-        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite };
+        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
+        kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -322,7 +323,7 @@ class SlotWatch {
     void Build(Prepared& prepared) const;
     enum class Admission { kAdmitted, kWait, kBuild };
     // Sets left_head when this watch gave up the head of the pool queue.
-    Admission Admit(Prepared& prepared, bool& left_head);
+    Admission Admit(Prepared& prepared, bool& left_head, bool& wake_socket);
     // True when this watch was at the head of the pool queue.
     bool LeaveExcessQueue() noexcept;
     const std::shared_ptr<Table> table_;
@@ -362,8 +363,7 @@ class SlotWatch {
     bool ack_expired_ = false;
     bool cancelled_ = false, unwatch_ = false, finished_ = false, active_ = false;
     // Worker-only fields.
-    // Engaged during a server batch. The value records a pending socket wake.
-    std::optional<bool> batch_published_{};
+    bool batching_ = false;
     bool waiting_table_credit_ = false;
     bool waiting_pool_turn_ = false;
     bool resync_, joined_ = false;

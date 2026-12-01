@@ -480,6 +480,16 @@ void SlotWatch::SocketClosed() noexcept {
 bool SlotWatch::Finished() const { std::lock_guard lock(mutex_); return finished_; }
 bool SlotWatch::AckTimedOut() const { std::lock_guard lock(mutex_); return finished_ && ack_expired_; }
 void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
+    // Reserve the node while cancellation can still use the claim. The
+    // queue insertion after teardown is an allocation-free splice.
+    std::optional<std::list<Output>> terminal;
+    if (control) {
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotTerminalAllocation, 0U);
+        terminal.emplace();
+        control->terminal = true;
+        terminal->push_back(std::move(*control));
+    }
     if (end == FeedSlotGroup::End::kLeave && claim_)
         if (const auto group = claim_->group.lock()) (void)group->BeginLeave(claim_);
     // Archive/subscription destruction can enter table control; never do it
@@ -505,12 +515,12 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
             Release(bytes_ - excess, excess);
             output_.clear(); bytes_ = 0U;
         }
-        if (!cancelled_ && !takeover_ && control) {
-            control->terminal = true;
-            bytes_ += control->bytes->size();
-            unsent_ += control->bytes->size();
-            table_bytes_->fetch_add(control->bytes->size(), std::memory_order_acq_rel);
-            output_.push_back(std::move(*control));
+        if (!cancelled_ && !takeover_ && terminal) {
+            const auto size = terminal->front().bytes->size();
+            bytes_ += size;
+            unsent_ += size;
+            table_bytes_->fetch_add(size, std::memory_order_acq_rel);
+            output_.splice(output_.end(), *terminal);
         }
         ClearReceipts();
         if (!member_generation_.empty() && ack_expired_) end = FeedSlotGroup::End::kLeave;
@@ -586,7 +596,7 @@ void SlotWatch::Build(Prepared& prepared) const {
     if (options_.ack_timeout_ms && data) prepared.receipt.push_back({entry->position.revision, {}});
     prepared.receipt_bytes = prepared.receipt.size() * kReceiptBytes;
 }
-SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
+SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool& wake_socket) {
     std::lock_guard lock(mutex_);
     if (cancelled_ || unwatch_ || ack_expired_ || takeover_) return Admission::kWait;
     const auto size = prepared.size, receipt_bytes = prepared.receipt_bytes;
@@ -658,6 +668,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
         for (auto& output : prepared.next) output.excess = true;
     }
     receipts_.splice(receipts_.end(), prepared.receipt);
+    wake_socket = output_.empty();
     output_.splice(output_.end(), prepared.next);
     bytes_ += size;
     unsent_ += size;
@@ -666,7 +677,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
 bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool filtered) {
     {
         std::lock_guard lock(mutex_);
-        const auto limit = batch_published_ ? kDeliveryBatch : 1U;
+        const auto limit = batching_ ? kDeliveryBatch : 1U;
         if (output_.size() >= limit) return false;
     }
     if (!prepared_ || prepared_->original != original || prepared_->schema != schema_ || prepared_->filtered != filtered) {
@@ -679,9 +690,10 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
         Build(*prepared_);
     }
     if (!prepared_->send) { prepared_.reset(); return true; }
+    bool wake_socket = false;
     for (;;) {
         bool left_head = false;
-        const auto admission = Admit(*prepared_, left_head);
+        const auto admission = Admit(*prepared_, left_head, wake_socket);
         if (left_head) NotifyWork(WorkSignal::kPoolTurn); // The next waiter may proceed.
         if (admission == Admission::kAdmitted) break;
         if (admission == Admission::kWait) return false;
@@ -701,8 +713,9 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kSchema) schema_ = schema_version;
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kProgress)
         next_progress_ = std::chrono::steady_clock::now() + options_.progress_interval;
-    if (batch_published_) *batch_published_ = true;
-    else NotifySocket();
+    // Once the queue is ready, I/O can pull it even if the next step waits
+    // for a table lease or a WAL read. Additional ready frames share this wake.
+    if (wake_socket) NotifySocket();
     return true;
 }
 bool SlotWatch::Progress(std::uint64_t durable_watermark) {
@@ -834,6 +847,8 @@ bool SlotWatch::Work(bool flush_ack) {
             // Decoding stops once the frame of an archived change would
             // exceed the table budget Admit applies.
             archive_->SetEntryBudget(budget());
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveRead, 0U);
             pending_ = archive_->Next();
         }
         if (pending_) return Deliver(Filtered()) || changed;
@@ -860,6 +875,8 @@ bool SlotWatch::Work(bool flush_ack) {
     if (pending_->position.revision > slot.durable_watermark) {
         // The pending entry is already read from the live ring. Progress
         // may cover the processed prefix, with any merged pushes sent first.
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kSlotWaitingForDurable, 0U);
         return Progress(slot.durable_watermark) || changed;
     }
     return Deliver(false) || changed;
@@ -911,16 +928,13 @@ bool SlotWatch::FlushMerge() {
     return true;
 }
 std::size_t SlotWatch::WorkBatch() {
-    // Build several bounded pushes before waking the transport. A lone
-    // push is ready at the end of the same pass. CHUNKS keeps waking I/O
-    // immediately so its existing lag-driven merge sees transport progress.
-    if (!options_.chunks) batch_published_ = false;
+    // CHUNKS keeps one queued push so its lag-driven merge still observes
+    // the same unsent-output boundary.
+    batching_ = !options_.chunks;
     std::size_t step = 0U;
     for (; step < kDeliveryBatch; ++step)
         if (!WorkStep(step == 0U)) break;
-    const bool published = batch_published_.value_or(false);
-    batch_published_.reset();
-    if (published) NotifySocket();
+    batching_ = false;
     return step;
 }
 bool SlotWatch::WorkStep() { return WorkStep(true); }

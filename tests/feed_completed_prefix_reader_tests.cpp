@@ -146,6 +146,36 @@ void RenameAndReusedPartialLive(bool had_base) {
     }
     assert(weak.expired());
 }
+void RolloverBetweenDescriptorCheckAndOpen() {
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 9U)});
+    Save(fixture.Live(), wal);
+    auto reader = fixture.Reader({{{0, 0}, 2U, 3U, wal.size()}}, 3U);
+    struct Rollover : FeedWalPrefixTestHook {
+        explicit Rollover(Fixture& fixture) : fixture(fixture) {}
+        Fixture& fixture;
+        bool moved = false;
+        void Run(Point point, ChunkCoord coord) override {
+            if (point != Point::kBeforeArchiveLiveOpen) return;
+            assert((coord == ChunkCoord{0, 0}) && !moved);
+            fixture.NeverWritten();
+            std::filesystem::rename(fixture.Live(), fixture.Archive({}, 2U, 3U));
+            Save(fixture.Live(), {0xffU, 0x01U});
+            moved = true;
+        }
+    } rollover(fixture);
+    FeedWalPrefixTestAccess::SetHook(&rollover);
+    const auto first = reader.Next();
+    assert(rollover.moved && first && first->position.revision == 2U);
+    assert(!first->blocks[0].before);
+    Value(first->blocks[0].after, 8U);
+    const auto second = reader.Next();
+    assert(second && second->position.revision == 3U);
+    Value(second->blocks[0].before, 8U);
+    Value(second->blocks[0].after, 9U);
+    assert(!reader.Next() && LoadFile(fixture.Live()) == std::vector<std::uint8_t>({0xffU, 0x01U}));
+    FeedWalPrefixTestAccess::SetHook(nullptr);
+}
 void CurrentOriginalBase() {
     Fixture fixture;
     const auto current = ChunkDataPath(fixture.directory.path(), fixture.geometry, {});
@@ -197,6 +227,31 @@ void LivePrefixesReplayWithoutArchiveLookups() {
         assert(entry && entry->position.revision == revision && entry->blocks.size() == 1U);
     }
     assert(!reader.Next() && count.lookups == 0U);
+    FeedWalPrefixTestAccess::SetHook(nullptr);
+}
+void CompareVarsOnlyForRetainedRows() {
+    struct CountComparisons : FeedWalPrefixTestHook {
+        std::size_t comparisons = 0U;
+        void Run(Point point, ChunkCoord) override {
+            if (point == Point::kBeforeArchiveVarComparison) ++comparisons;
+        }
+    } count;
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U)});
+    Save(fixture.Live(), wal);
+    const auto reader = [&] { return fixture.Reader({{{0, 0}, 2U, 2U, wal.size()}}, 2U); };
+    FeedWalPrefixTestAccess::SetHook(&count);
+    auto excluded = reader();
+    FeedSlotTestAccess::Filter(excluded, {.areas = {{{1, 0}, {1, 0}}}});
+    const auto skipped = excluded.Next();
+    assert(skipped && skipped->blocks.empty() && !skipped->protocol_frame && count.comparisons == 0U);
+    auto chunks = reader();
+    FeedSlotTestAccess::Filter(chunks, {.chunks = true});
+    const auto form = chunks.Next();
+    assert(form && form->kind == FeedEntry::Kind::kChunks && form->chunk_forms.size() == 1U && count.comparisons == 0U);
+    auto rows = reader();
+    const auto row = rows.Next();
+    assert(row && row->blocks.size() == 1U && count.comparisons == 1U);
     FeedWalPrefixTestAccess::SetHook(nullptr);
 }
 void CompletedPrefixDamageIsTerminal() {
@@ -762,7 +817,8 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
-    CurrentOriginalBase(); TransactionAcrossPrefixes(); LivePrefixesReplayWithoutArchiveLookups(); CompletedPrefixDamageIsTerminal();
+    RolloverBetweenDescriptorCheckAndOpen(); CurrentOriginalBase(); TransactionAcrossPrefixes();
+    LivePrefixesReplayWithoutArchiveLookups(); CompareVarsOnlyForRetainedRows(); CompletedPrefixDamageIsTerminal();
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
     ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
     IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
@@ -772,5 +828,5 @@ int main(int argc, char** argv) {
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "7 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "9 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
 }
