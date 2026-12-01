@@ -25,6 +25,9 @@ class StatementControl;
 class FeedSlotGroup;
 struct ConnectionRecord;
 struct ServerConnection;
+namespace server_detail {
+struct ParameterFrameProgress;
+}
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops. Transport fixtures can script received chunks and
@@ -40,7 +43,8 @@ struct FeedDeliveryTestHook {
         kBeforeQueuedStopScan, kAfterQueuedStopClaim, kBeforeStatementStart, kAfterStatementStartRefused,
         kAfterStatementQueued, kAfterFeedReplyQueue, kFeedInputBackpressure, kAfterRunningStopPublication,
         kBeforeReplyBufferWrite, kAfterReplyBufferWrite, kAfterBlockedReplyWrite, kAfterAuthReplyScheduled,
-        kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterStatementTrackerScan,
+        kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterPayloadCreditRefused, kAfterStatementTrackerScan,
+        kAfterInputReadRegistered,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
         kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
         kAfterSlotCancel, kAfterSlotSocketClose,
@@ -53,6 +57,8 @@ struct FeedDeliveryTestHook {
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
+    // The snapshot is valid for this call. Null marks the end of framing.
+    virtual void ClientFrameProgress(std::uint64_t, const server_detail::ParameterFrameProgress*) {}
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
     // Leave this reply pending without socket readiness so the deadline drives its next step.
     virtual bool HoldReplyWrite(std::uint64_t) { return false; }

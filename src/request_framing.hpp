@@ -130,6 +130,16 @@ struct ParameterFrameRules {
     std::size_t opaque_limit = std::numeric_limits<std::size_t>::max();
 };
 
+struct ParameterFrameProgress {
+    std::size_t frame = 0U;
+    std::string_view phase{};
+    std::size_t body_bytes_received = 0U;
+    std::size_t body_bytes_declared = 0U;
+    std::size_t buffered_bytes = 0U;
+
+    [[nodiscard]] std::string Describe() const;
+};
+
 // Incremental framing owns retained values; its rules refer to the request's
 // immutable payload plan, which must outlive the decoder.
 class ParameterFrameDecoder {
@@ -153,8 +163,8 @@ class ParameterFrameDecoder {
     [[nodiscard]] std::size_t retained_capacity() const noexcept { return value_.capacity(); }
     // The lengths the headers of kept frames gave so far.
     [[nodiscard]] std::size_t kept_bytes() const noexcept { return kept_; }
-    // A deadline diagnostic, using the existing counters for kept and drained frames.
-    [[nodiscard]] std::string DescribeProgress() const;
+    // Uses the existing counters for kept and drained frames.
+    [[nodiscard]] ParameterFrameProgress Progress(std::size_t buffered_bytes) const noexcept;
   private:
     enum class Phase { kHeader, kBody, kTerminator };
     void FinishFrame();

@@ -38,10 +38,16 @@ class FeedPhaseWatchdog {
   public:
     explicit FeedPhaseWatchdog(std::string name,
                               std::chrono::milliseconds limit = std::chrono::seconds(60))
+        : FeedPhaseWatchdog(std::move(name), limit, {}, {}) {}
+
+    // A watchdog test can capture the report and continue its fixture after expiry.
+    FeedPhaseWatchdog(std::string name, std::chrono::milliseconds limit, std::function<std::string()> detail,
+        std::function<void(std::string)> capture_timeout)
         : name_(std::move(name)), limit_(limit), previous_(active_) {
+        state_->timeout_detail = std::move(detail);
         std::fprintf(stderr, "BEGIN %s pid=%ld at=%s\n", name_.c_str(), Pid(), HostClocks::Now().utc.data());
         std::fflush(stderr);
-        observer_ = std::thread([state = state_, name = name_, limit = limit_] {
+        observer_ = std::thread([state = state_, name = name_, limit = limit_, capture_timeout = std::move(capture_timeout)] {
             std::unique_lock lock(state->mutex);
             auto wait = limit;
             while (!state->done) {
@@ -75,14 +81,20 @@ class FeedPhaseWatchdog {
                 }
                 auto detail = std::move(state->timeout_detail);
                 lock.unlock();
+                std::string report;
                 if (detail) {
                     try {
-                        std::fprintf(stderr, "DETAIL pid=%ld case=%s %s\n", Pid(), name.c_str(), detail().c_str());
+                        report = detail();
+                        std::fprintf(stderr, "DETAIL pid=%ld case=%s %s\n", Pid(), name.c_str(), report.c_str());
                     } catch (const std::bad_alloc&) {
                         std::fprintf(stderr, "DETAIL pid=%ld case=%s unavailable: allocation failed\n", Pid(), name.c_str());
                     }
                 }
                 std::fflush(stderr);
+                if (capture_timeout) {
+                    capture_timeout(std::move(report));
+                    return;
+                }
                 std::_Exit(124);
             }
         });
