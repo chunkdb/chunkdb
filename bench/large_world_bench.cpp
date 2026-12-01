@@ -1394,6 +1394,12 @@ double StdDev(const std::vector<double>& values) {
 
 int main(int argc, char** argv) {
     try {
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING_TESTS
+        if (argc == 2 && std::string_view(argv[1]) == "--check-heap-accounting") {
+            chunkdb::bench::CheckHeapAccounting();
+            return 0;
+        }
+#endif
         Args args = ParseArgs(argc, argv);
         chunkdb::SetLogLevel(args.log_level);
         if (args.csv || args.heap_accounting) {
@@ -1408,6 +1414,7 @@ int main(int argc, char** argv) {
 
 #ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
         if (args.heap_accounting) {
+            const chunkdb::bench::HeapAccountingScope accounting;
             for (std::size_t run = 1; run <= args.repeats; ++run) {
                 RunHeapRepeat(args, run);
             }

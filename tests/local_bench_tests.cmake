@@ -56,6 +56,16 @@ if(NOT output MATCHES "^run,threads,cache,[^\r\n]*,wal_streams_after_warmup\r?\n
     message(FATAL_ERROR "Relaxed sparse warm-up must report clean CSV with zero open streams: ${output}")
 endif()
 
+if(MINGW)
+    execute_process(COMMAND "${OBJDUMP}" -p "${LARGE_HEAP_BENCH}"
+        RESULT_VARIABLE status OUTPUT_VARIABLE imports ERROR_VARIABLE error TIMEOUT 10)
+    string(TOLOWER "${imports}" imports)
+    if(NOT status STREQUAL "0" OR NOT imports MATCHES "dll name:"
+       OR imports MATCHES "dll name:[^\r\n]*libstdc")
+        message(FATAL_ERROR "Expected the counting benchmark to link libstdc++ statically (${status}): ${error}\n${imports}")
+    endif()
+endif()
+
 function(check_heap_samples durability warm_streams)
     execute_process(COMMAND "${LARGE_HEAP_BENCH}" --data-dir "${large}" --cache 8 --repeats 2
         --durability "${durability}" --heap-accounting --max-open-wal-streams 1 --log-level info
@@ -126,6 +136,20 @@ endfunction()
 
 check_heap_samples(relaxed 0)
 check_heap_samples(fsync-wal 1)
+
+set(failed_heap "${fixture}/failed-heap")
+file(MAKE_DIRECTORY "${failed_heap}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE=1"
+    "${LARGE_HEAP_BENCH}" --data-dir "${failed_heap}" --cache 1 --repeats 1 --durability fsync-wal --heap-accounting
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "large_world_bench error: injected checkpoint failure before image replacement"
+   OR NOT output STREQUAL "")
+    message(FATAL_ERROR "Expected a failed checkpoint and no heap JSON row (${status}): ${error}\n${output}")
+endif()
+file(GLOB failed_heap_contents "${failed_heap}/*")
+if(NOT IS_DIRECTORY "${failed_heap}" OR failed_heap_contents)
+    message(FATAL_ERROR "Heap benchmark failed to clean up its owned workspace: ${failed_heap_contents}")
+endif()
 
 execute_process(COMMAND "${LARGE_BENCH}" --heap-accounting
     RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)

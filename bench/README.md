@@ -110,7 +110,9 @@ Set `EXT4_PARENT` to the same existing writable directory on the measured filesy
 
 `--heap-accounting` fills the cache with one sparse write per chunk on the caller thread. Each repeat emits one JSON object on stdout with `baseline` after opening an empty store, `after_load` after loading `--cache N` chunks, and `after_checkpoint` after checkpointing each of those chunks with the store still open. Each sample includes the resident chunk, open WAL stream and completed checkpoint counts. The flag replaces the timed write window and its output options. Logs go to stderr.
 
-`live_heap_bytes` sums the requested sizes of live allocations seen by the executable's replacement C++ `operator new`. `live_allocations` counts those outstanding allocations and `total_allocations` counts successful allocations since process startup. `live_heap_bytes_per_chunk` subtracts the baseline live bytes and divides by the sample's resident chunk count. The baseline ratio is `null` because the cache is empty. Checkpoint ratios still use the empty-store baseline.
+`live_heap_bytes` sums the requested sizes of live C++ `operator new` allocations originating on the workload thread during the heap runs. `live_allocations` counts those outstanding allocations and `total_allocations` counts successful allocations since the benchmark began counting, across all repeats. A free on any thread removes the tracked allocation from the live counters. Allocations originating on background threads, such as writer heartbeat refreshes, are excluded.
+
+`live_heap_bytes_per_chunk` subtracts the baseline live bytes and divides by the sample's resident chunk count. The baseline ratio is `null` because the cache is empty. Checkpoint ratios still use the empty-store baseline.
 
 The counters exclude allocator bookkeeping, freed heap pages, file mappings and direct C allocations such as POSIX stdio buffers. Use the stock benchmark's RSS and external profiles to account for those costs. [Resident chunk memory inventory](../docs/design/RESIDENT_CHUNK_MEMORY.md#retained-bytes-in-the-sparse-write-workload)
 

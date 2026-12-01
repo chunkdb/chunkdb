@@ -19,7 +19,7 @@ The fsync-wal success path bypasses the unsynced file and directory tracking use
 
 ## Retained bytes in the sparse-write workload
 
-These estimates use 64-bit types and the 16,384-chunk workload with 256 populated large-chunk directories. Actual container sizes and path capacities depend on the C++ library. The bench-only counter samples a fresh empty store, the full cache, and the full cache after one checkpoint per chunk. [Counting benchmark commands and fields](../../bench/README.md#resident-chunk-heap)
+These estimates use 64-bit types and the 16,384-chunk workload with 256 populated large-chunk directories. Actual container sizes and path capacities depend on the C++ library. The bench-only counter tracks allocations originating on the workload thread so background writer heartbeats do not affect the samples. It samples a fresh empty store, the full cache, and the full cache after one checkpoint per chunk. [Counting benchmark commands and fields](../../bench/README.md#resident-chunk-heap)
 
 | State | Difference at the sample boundaries | Estimated bytes and source |
 | --- | --- | --- |

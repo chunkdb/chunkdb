@@ -7,18 +7,20 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <utility>
 
 namespace {
 
 struct Allocation {
     void* base = nullptr;
     std::size_t requested_bytes = 0;
+    bool counted = false;
 };
 
-// Constant initialization and trivial destruction let the replacement count
-// allocations made by other translation units before main and during exit.
+// The replacement can be called before main and during static destruction.
 constinit chunkdb::bench::HeapCounters counters{};
 constinit std::atomic_flag counters_locked{};
+constinit thread_local bool record_allocations = false;
 
 class CounterGuard {
 public:
@@ -46,8 +48,9 @@ void* TryAllocate(std::size_t bytes, std::size_t alignment) noexcept {
     void* buffer = static_cast<std::byte*>(base) + sizeof(Allocation);
     std::size_t space = size + overhead - sizeof(Allocation);
     void* const result = std::align(alignment, size, buffer, space);
-    ::new (static_cast<std::byte*>(result) - sizeof(Allocation)) Allocation{base, bytes};
-    {
+    const bool counted = record_allocations;
+    ::new (static_cast<std::byte*>(result) - sizeof(Allocation)) Allocation{base, bytes, counted};
+    if (counted) {
         const CounterGuard guard;
         counters.live_bytes += bytes;
         ++counters.live_allocations;
@@ -69,7 +72,7 @@ void Deallocate(void* ptr) noexcept {
     if (ptr == nullptr) return;
     const auto* allocation = std::launder(reinterpret_cast<const Allocation*>(
         static_cast<std::byte*>(ptr) - sizeof(Allocation)));
-    {
+    if (allocation->counted) {
         const CounterGuard guard;
         counters.live_bytes -= allocation->requested_bytes;
         --counters.live_allocations;
@@ -80,6 +83,11 @@ void Deallocate(void* ptr) noexcept {
 }  // namespace
 
 namespace chunkdb::bench {
+
+HeapAccountingScope::HeapAccountingScope() noexcept
+    : previously_recording_(std::exchange(record_allocations, true)) {}
+
+HeapAccountingScope::~HeapAccountingScope() { record_allocations = previously_recording_; }
 
 HeapCounters ReadHeapCounters() noexcept {
     const CounterGuard guard;
