@@ -251,6 +251,17 @@ std::optional<CommitOwnerCoverageValue> CommitGroupCoordinator::VerifyRecoveryCo
     return coverage;
 }
 
+void CommitGroupCoordinator::VerifyRecoveryCoverageOwnership() const {
+    if (!writable_) Fail("recovery coverage ownership requires the exclusive writer");
+    const auto owner = ReadOwner();
+    if (!owner || owner->value.state != CommitOwnerState::kActive)
+        Fail("recovery coverage ownership requires an ACTIVE owner");
+    io_.VerifyCoverageOwnership(owner->value);
+    const auto current = ReadOwner();
+    if (!current || current->reference != owner->reference)
+        Fail("canonical owner changed during recovery coverage ownership");
+}
+
 std::optional<CommitOwnerObservation> CommitGroupCoordinator::VerifyRecoveryObservation(
     std::string_view table, const CommitOwnerMemberKey& key) const {
     return FindRecoveryObservation(key, table);

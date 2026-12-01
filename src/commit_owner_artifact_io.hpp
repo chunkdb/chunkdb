@@ -156,6 +156,7 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifySelectedCoverage(
         const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
         const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const;
+    void VerifyCoverageOwnership(const CommitOwnerRoot& root) const;
     // Keep the selected native generation pinned through the proof and check
     // both its name and exact bytes again before returning.
     void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,

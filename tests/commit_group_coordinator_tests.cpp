@@ -1232,6 +1232,7 @@ void RecoveryCheckpointOwners() {
     group.owners = both;
     publish_group();
     assert(verify() == coverage);
+    owner.VerifyRecoveryCoverageOwnership();
 
     auto bad = coverage.covered;
     bad.sha256[0] ^= 1U;
@@ -1303,6 +1304,105 @@ void RecoveryCheckpointOwners() {
     Append(next_journal, SerializeCommitGroupDecision(conflicting));
     RejectWith("selected seal conflicts with a live journal decision", [&] { (void)verify(); });
     assert(LoadFile(files.ObjectPath(sealed.sha256)) == seal);
+    f.Sentinel();
+}
+
+void RecoveryDirectoryCoverageOwnership() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    const auto verify = [&] { owner.VerifyRecoveryCoverageOwnership(); };
+    RejectWith("requires an ACTIVE owner", verify);
+    const CommitGroupCoordinator reader(f.root, kScope);
+    RejectWith("requires the exclusive writer", [&] { reader.VerifyRecoveryCoverageOwnership(); });
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(files.empty));
+    verify();
+
+    auto root = files.selected;
+    auto group = files.group;
+    const auto save_coverage = [&](const CommitOwnerCoverageValue& coverage) {
+        const auto raw = SerializeCommitOwnerCoverage(coverage);
+        const auto ref = files.SaveObject(CommitOwnerObjectKind::kCoverageValue, raw);
+        return files.LeafPage(CommitOwnerTreeKind::kCoverage, EncodeCommitOwnerCoverageKey(coverage.key), ref);
+    };
+    const auto coverage_for = [&](std::size_t ordinal) {
+        const auto& member = files.members[ordinal];
+        CommitOwnerCoverageValue value;
+        value.scope = kScope;
+        value.generation = root.generation;
+        value.key = member.coverage;
+        value.state = CommitOwnerCoverageState::kImage;
+        value.identity = {member.revision, member.commit_time_ms, member.schema_version};
+        value.image = CommitOwnerNativeRef{CommitOwnerNativeKind::kImage, 1024U, {9U}};
+        const auto key = EncodeCommitOwnerMemberKey({member.group_id, member.ordinal});
+        auto copy = member;
+        --copy.generation;
+        const auto ref = files.SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(copy));
+        value.covered = files.SetOne(io, files.LeafPage(CommitOwnerTreeKind::kMembers, key, ref));
+        return value;
+    };
+    const auto first = coverage_for(0U);
+    auto second = coverage_for(1U);
+    const auto first_page = save_coverage(first);
+    const auto second_page = save_coverage(second);
+    const auto both_coverage = files.SetTwo(io, first_page, second_page).root;
+    const auto publish = [&] {
+        root.group_tree = files.GroupPage(io, group);
+        Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    };
+    const auto edge_page = [&](const CommitOwnerCoverageValue& coverage, const CommitOwnerObjectRef& ref, std::uint64_t ordinal) {
+        const CommitOwnerEdge edge{kScope, root.generation, group.group_id, group.decision_sha256,
+            CommitOwnerCoveredEdge{coverage.key, ref, ordinal}};
+        const auto raw = SerializeCommitOwnerEdge(edge);
+        return files.LeafPage(CommitOwnerTreeKind::kOwnerEdges, EncodeCommitOwnerEdgeKey(edge.source),
+            files.SaveObject(CommitOwnerObjectKind::kOwnerEdge, raw));
+    };
+    const auto first_edge = edge_page(first, *first_page.value, 0U);
+    const auto second_edge = edge_page(second, *second_page.value, 1U);
+    const auto both_edges = files.SetTwo(io, first_edge, second_edge);
+    root.coverage_tree = both_coverage;
+    group.owners = both_edges;
+    publish();
+    verify();
+
+    group.owners = files.SetOne(io, first_edge);
+    publish();
+    RejectWith("coverage source has no selected owner edge", verify);
+    group.owners = both_edges;
+
+    root.coverage_tree = io.StagePage(first_page).reference;
+    publish();
+    RejectWith("selected coverage owner edge has no source membership", verify);
+
+    // A selected coverage leaf alone does not authorize a reverse edge.
+    second.covered = files.Set(io, CommitOwnerTreeKind::kMembers, {});
+    const auto uncovered = save_coverage(second);
+    root.coverage_tree = files.SetTwo(io, first_page, uncovered).root;
+    group.owners = files.SetTwo(io, first_edge, edge_page(second, *uncovered.value, 1U));
+    publish();
+    RejectWith("selected coverage owner edge has no source membership", verify);
+
+    second = coverage_for(1U);
+    second.image->sha256[0] ^= 1U;
+    root.coverage_tree = files.SetTwo(io, first_page, save_coverage(second)).root;
+    group.owners = both_edges;
+    publish();
+    RejectWith("selected coverage owner edge names a different coverage source", verify);
+
+    root.coverage_tree = both_coverage;
+    auto wrong = files.members[1];
+    ++wrong.commit_time_ms;
+    const std::array refs{files.member_refs[0],
+        files.SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(wrong))};
+    group.members = files.Set(io, CommitOwnerTreeKind::kMembers, refs);
+    publish();
+    RejectWith("coverage source differs from the selected group member", verify);
+    group.members = files.group.members;
+    publish();
+    const auto selected = LoadFile(f.root / kRoot);
+    verify();
+    assert(LoadFile(f.root / kRoot) == selected);
     f.Sentinel();
 }
 
@@ -2452,6 +2552,7 @@ int main(int argc, char** argv) {
         Case{"recovery-selected-observations", RecoverySelectedObservations},
         Case{"recovery-checkpoint-coverage", RecoveryCheckpointCoverage},
         Case{"recovery-checkpoint-owners", RecoveryCheckpointOwners},
+        Case{"recovery-directory-coverage-ownership", RecoveryDirectoryCoverageOwnership},
         Case{"recovery-sealed-observation", RecoverySealedObservation},
         Case{"recovery-observation-native-sources", RecoveryObservationNativeSources},
         Case{"recovery-observation-wal-sources", RecoveryObservationWalSources},

@@ -1179,6 +1179,93 @@ void CheckCoverageSource(const Native& table, const std::filesystem::path& label
     RequireNoRecoveryWalIntents(table, label, geometry, key.coord);
 }
 
+// Match the two directions without retaining the selected trees in memory.
+class CoverageOwnerLinks {
+  public:
+    explicit CoverageOwnerLinks(const CommitGroupScratchIo& scratch) : records_(scratch), links_(records_) {}
+
+    void Add(const CommitOwnerCoverageValue& coverage, const CommitOwnerObjectRef& ref,
+        const CommitOwnerMemberValue& member, CommitOwnerEdgeClass kind) {
+        if (member.coverage != coverage.key ||
+                (coverage.state == CommitOwnerCoverageState::kNeverWritten && member.revision != 0U))
+            Damage("covered member conflicts with its coverage source");
+        const auto key = Key({member.group_id, member.ordinal}, kind);
+        if (links_.Find(key)) Damage("multiple coverage sources for one group member and edge class");
+        Index::Value value{};
+        group_scratch::Store(value, kExtent, ref.bytes);
+        group_scratch::Store(value, kGeneration, coverage.generation);
+        const auto coordinate = EncodeCommitOwnerCoverageKey(coverage.key);
+        const auto member_digest = MemberDigest(member);
+        std::copy(coordinate.begin(), coordinate.end(), value.begin() + kCoverageKey);
+        std::copy(ref.sha256.begin(), ref.sha256.end(), value.begin() + kCoverageDigest);
+        std::copy(member_digest.begin(), member_digest.end(), value.begin() + kMemberDigest);
+        links_.Put(key, value);
+    }
+
+    void MatchMember(const CommitOwnerMemberKey& member_key, const CommitOwnerMemberValue& member) {
+        const auto digest = MemberDigest(member);
+        for (const auto kind : {CommitOwnerEdgeClass::kProducer, CommitOwnerEdgeClass::kCovered}) {
+            const auto key = Key(member_key, kind);
+            auto link = links_.Find(key);
+            if (!link) continue;
+            if (!std::equal(digest.begin(), digest.end(), link->begin() + kMemberDigest))
+                Damage("coverage source differs from the selected group member");
+            (*link)[kState] = kMemberMatched;
+            links_.Put(key, *link);
+        }
+    }
+
+    template <typename Source>
+    void MatchEdge(const CommitOwnerEdge& edge, const Source& source, CommitOwnerEdgeClass kind) {
+        const auto key = Key({edge.group_id, source.target_ordinal}, kind);
+        auto link = links_.Find(key);
+        if (!link) Damage("selected coverage owner edge has no source membership");
+        if ((*link)[kState] != kMemberMatched) Damage("selected coverage owner edge has no unmatched target member");
+        const auto coordinate = EncodeCommitOwnerCoverageKey(source.coverage);
+        if (source.value.bytes != group_scratch::Load<std::uint64_t>(*link, kExtent) ||
+                edge.generation < group_scratch::Load<std::uint64_t>(*link, kGeneration) ||
+                !std::equal(coordinate.begin(), coordinate.end(), link->begin() + kCoverageKey) ||
+                !std::equal(source.value.sha256.begin(), source.value.sha256.end(), link->begin() + kCoverageDigest))
+            Damage("selected coverage owner edge names a different coverage source");
+        (*link)[kState] = kEdgeMatched;
+        links_.Put(key, *link);
+    }
+
+    void RequireComplete() const {
+        links_.VisitLeaves([](const Index::Key&, const Index::Value& value) {
+            if (value[kState] != kEdgeMatched) Damage("coverage source has no selected owner edge");
+        });
+    }
+
+  private:
+    static constexpr std::size_t kExtent = 0U;
+    static constexpr std::size_t kGeneration = kExtent + sizeof(std::uint64_t);
+    static constexpr std::size_t kCoverageKey = kGeneration + sizeof(std::uint64_t);
+    static constexpr std::size_t kCoverageDigest = kCoverageKey + 41U;
+    static constexpr std::size_t kMemberDigest = kCoverageDigest + crypto::Sha256Digest{}.size();
+    static constexpr std::size_t kState = kMemberDigest + crypto::Sha256Digest{}.size();
+    static constexpr std::uint8_t kMemberMatched = 1U;
+    static constexpr std::uint8_t kEdgeMatched = 2U;
+    using Index = group_scratch::Index<25U, kState + 1U>;
+
+    static Index::Key Key(const CommitOwnerMemberKey& member, CommitOwnerEdgeClass kind) {
+        const auto encoded = EncodeCommitOwnerMemberKey(member);
+        Index::Key key{};
+        std::copy(encoded.begin(), encoded.end(), key.begin());
+        key.back() = static_cast<std::uint8_t>(kind);
+        return key;
+    }
+
+    static crypto::Sha256Digest MemberDigest(CommitOwnerMemberValue member) {
+        // Compare the original membership independently of when it was copied.
+        member.generation = 1U;
+        return crypto::Sha256Of(SerializeCommitOwnerMember(member));
+    }
+
+    group_scratch::Records records_;
+    Index links_;
+};
+
 class RecoveryOwnerTrees {
   public:
     RecoveryOwnerTrees(const Native& objects, const std::filesystem::path& label, const CommitOwnerScope& scope)
@@ -1195,18 +1282,13 @@ class RecoveryOwnerTrees {
     template <typename Verify>
     void VerifyCoverageReferences(const CommitOwnerRoot& root, const CommitOwnerCoverageValue& coverage, const Verify& verify) const {
         const auto ref = Reference(CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(coverage));
-        VisitSet(coverage.covered, CommitOwnerTreeKind::kMembers, coverage.generation,
-            [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& member_ref) {
-                const auto key = DecodeCommitOwnerMemberKey(encoded);
-                const auto member = ReadMember(member_ref, coverage.generation);
-                if (member.group_id != key.group_id || member.ordinal != key.ordinal)
-                    Damage("covered member differs from its selected key");
-                const CommitOwnerCoveredEdge source{coverage.key, ref, key.ordinal};
-                const auto group = RequireCoverageTarget(root, member);
-                const auto edge = RequireCoverageEdge(group, source);
-                ValidateCommitOwnerCoveredSource(edge, coverage, member);
-                verify(group, member);
-            });
+        VisitCoveredMembers(coverage, [&](const CommitOwnerMemberValue& member) {
+            const CommitOwnerCoveredEdge source{coverage.key, ref, member.ordinal};
+            const auto group = RequireCoverageTarget(root, member);
+            const auto edge = RequireCoverageEdge(group, source);
+            ValidateCommitOwnerCoveredSource(edge, coverage, member);
+            verify(group, member);
+        });
         if (coverage.producer) {
             const auto& member = *coverage.producer;
             const CommitOwnerProducerEdge source{coverage.key, ref, member.ordinal};
@@ -1215,6 +1297,26 @@ class RecoveryOwnerTrees {
             ValidateCommitOwnerProducerSource(edge, coverage);
             verify(group, member);
         }
+    }
+
+    void VerifyCoverageOwnership(const CommitOwnerRoot& root, const CommitGroupScratchIo& scratch) const {
+        CoverageOwnerLinks links(scratch);
+        VisitRootTree(root, CommitOwnerTreeKind::kCoverage,
+            [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
+                const auto coverage = ParseCommitOwnerCoverage(Read(ref, CommitOwnerObjectKind::kCoverageValue, root.generation),
+                    scope_, root.generation, DecodeCommitOwnerCoverageKey(key));
+                VisitCoveredMembers(coverage, [&](const CommitOwnerMemberValue& member) {
+                    links.Add(coverage, ref, member, CommitOwnerEdgeClass::kCovered);
+                });
+                if (coverage.producer) links.Add(coverage, ref, *coverage.producer, CommitOwnerEdgeClass::kProducer);
+            });
+        VisitRootTree(root, CommitOwnerTreeKind::kGroups,
+            [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
+                const auto group = ParseCommitOwnerGroup(Read(ref, CommitOwnerObjectKind::kGroupValue, root.generation),
+                    scope_, root.generation, DecodeCommitOwnerGroupKey(key));
+                VerifyGroupCoverageLinks(group, links);
+            });
+        links.RequireComplete();
     }
 
     std::optional<CommitOwnerSelectedObservation> SelectObservation(const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const {
@@ -1241,6 +1343,41 @@ class RecoveryOwnerTrees {
     }
 
   private:
+    template <typename Visit>
+    void VisitCoveredMembers(const CommitOwnerCoverageValue& coverage, const Visit& visit) const {
+        VisitSet(coverage.covered, CommitOwnerTreeKind::kMembers, coverage.generation,
+            [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
+                const auto key = DecodeCommitOwnerMemberKey(encoded);
+                const auto member = ReadMember(ref, coverage.generation);
+                if (member.group_id != key.group_id || member.ordinal != key.ordinal)
+                    Damage("covered member differs from its selected key");
+                visit(member);
+            });
+    }
+
+    void VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links) const {
+        VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
+            [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
+                const auto key = DecodeCommitOwnerMemberKey(encoded);
+                const auto member = ReadMember(ref, group.generation);
+                if (key.group_id != group.group_id || member.group_id != key.group_id || member.ordinal != key.ordinal ||
+                        member.decision_sha256 != group.decision_sha256 || member.member_count != group.members.count)
+                    Damage("selected group membership differs from its group or key");
+                links.MatchMember(key, member);
+            });
+        VisitSet(group.owners, CommitOwnerTreeKind::kOwnerEdges, group.generation,
+            [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
+                // VisitSet checks the exact key width before delivering each leaf.
+                const auto edge = ParseCommitOwnerEdge(Read(ref, CommitOwnerObjectKind::kOwnerEdge, group.generation),
+                    scope_, group.generation, key.first<kCommitOwnerEdgeKeyBytes>());
+                ValidateCommitOwnerEdgeBinding(edge, group);
+                if (const auto* producer = std::get_if<CommitOwnerProducerEdge>(&edge.source))
+                    links.MatchEdge(edge, *producer, CommitOwnerEdgeClass::kProducer);
+                else if (const auto* covered = std::get_if<CommitOwnerCoveredEdge>(&edge.source))
+                    links.MatchEdge(edge, *covered, CommitOwnerEdgeClass::kCovered);
+            });
+    }
+
     std::optional<CommitOwnerGroupValue> SelectGroup(const CommitOwnerRoot& root, const CommitGroupId& key) const {
         auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
         ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
@@ -1313,13 +1450,18 @@ class RecoveryOwnerTrees {
     }
 
     template <typename Visit>
-    void WalkSet(const CommitOwnerPage& page, std::uint64_t generation, CommitOwnerSetHasher& hash, const Visit& visit) const {
-        if (page.value) {
-            hash.Add(page.prefix, *page.value);
-            visit(page.prefix, *page.value);
-        }
+    void WalkTree(const CommitOwnerPage& page, std::uint64_t generation, const Visit& visit) const {
+        if (page.value) visit(page.prefix, *page.value);
         // Each checked child has a longer prefix, bounding recursion by key width.
-        for (std::size_t i = 0U; i < page.children.size(); ++i) WalkSet(ReadChild(page, i, generation), generation, hash, visit);
+        for (std::size_t i = 0U; i < page.children.size(); ++i) WalkTree(ReadChild(page, i, generation), generation, visit);
+    }
+
+    template <typename Visit>
+    void VisitRootTree(const CommitOwnerRoot& root, CommitOwnerTreeKind tree, const Visit& visit) const {
+        const auto& ref = tree == CommitOwnerTreeKind::kCoverage ? root.coverage_tree : root.group_tree;
+        const auto page = ReadPage(ref, tree, root.generation);
+        ValidateCommitOwnerRootPage(root, tree, page, ref);
+        WalkTree(page, root.generation, visit);
     }
 
     template <typename Visit>
@@ -1327,7 +1469,10 @@ class RecoveryOwnerTrees {
         const auto page = ReadPage(set.root, tree, generation);
         ValidateCommitOwnerSetRoot(set, tree, scope_, page, set.root, generation);
         CommitOwnerSetHasher hash(tree);
-        WalkSet(page, generation, hash, visit);
+        WalkTree(page, generation, [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
+            hash.Add(key, ref);
+            visit(key, ref);
+        });
         if (hash.count() != set.count || hash.Finish() != set.sha256) Damage("selected set digest or count differs");
     }
 
@@ -2047,6 +2192,16 @@ std::optional<CommitOwnerCoverageValue> CommitOwnerArtifactIo::VerifySelectedCov
     RequireChildBinding(impl_->root, objects, kObjects, true, label);
     RequireNoPendingMetadata();
     return selected;
+}
+
+void CommitOwnerArtifactIo::VerifyCoverageOwnership(const CommitOwnerRoot& root) const {
+    RequireNoPendingMetadata();
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    const auto scratch = MakeRecoveryScratch();
+    RecoveryOwnerTrees(objects, label, impl_->scope).VerifyCoverageOwnership(root, scratch);
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    RequireNoPendingMetadata();
 }
 
 void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,

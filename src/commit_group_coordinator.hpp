@@ -108,6 +108,11 @@ class CommitGroupCoordinator {
     [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifyRecoveryCoverage(
         std::string_view table, const CommitOwnerCoverageKey& key) const;
 
+    // Verify both directions of all selected producer and covered owner edges
+    // under one ACTIVE root and exclusive quiescence. This is a metadata
+    // check, independent of native producing artifacts and group outcomes.
+    void VerifyRecoveryCoverageOwnership() const;
+
     // With exclusive quiescence, bind the selected capsule to its decision in
     // the certified journal or a selected immutable seal. A missing group or a
     // member requiring no capsule returns none.
