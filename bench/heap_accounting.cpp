@@ -45,11 +45,11 @@ void* TryAllocate(std::size_t bytes, std::size_t alignment) noexcept {
     if (base == nullptr) return nullptr;
 
     // Reserve space for the header immediately before the aligned result.
-    void* buffer = static_cast<std::byte*>(base) + sizeof(Allocation);
+    void* buffer = static_cast<unsigned char*>(base) + sizeof(Allocation);
     std::size_t space = size + overhead - sizeof(Allocation);
     void* const result = std::align(alignment, size, buffer, space);
     const bool counted = record_allocations;
-    ::new (static_cast<std::byte*>(result) - sizeof(Allocation)) Allocation{base, bytes, counted};
+    ::new (static_cast<unsigned char*>(result) - sizeof(Allocation)) Allocation{base, bytes, counted};
     if (counted) {
         const CounterGuard guard;
         counters.live_bytes += bytes;
@@ -71,7 +71,7 @@ void* Allocate(std::size_t bytes, std::size_t alignment) {
 void Deallocate(void* ptr) noexcept {
     if (ptr == nullptr) return;
     const auto* allocation = std::launder(reinterpret_cast<const Allocation*>(
-        static_cast<std::byte*>(ptr) - sizeof(Allocation)));
+        static_cast<unsigned char*>(ptr) - sizeof(Allocation)));
     if (allocation->counted) {
         const CounterGuard guard;
         counters.live_bytes -= allocation->requested_bytes;
