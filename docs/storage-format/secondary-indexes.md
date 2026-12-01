@@ -33,7 +33,8 @@ A manifest larger than 448 bytes or whose epoch, dims, index id, column id or pr
 While hashing a prefix run, admission validates each data block's size and CRC32 and every key's length, escapes, terminator and padding. An invalid key triggers a rebuild.
 The verifier checks each run’s block checksums, block index and order. It requires persisted coverage at or above the revision of each checkpoint image and each retained deletion boundary. It compares ordered entry digests at matching recovered revisions and validates WAL-only state by replay.
 A run is written under a temporary name, synced, renamed and its directory synced before the manifest that lists it replaces the previous one the same way.
+The existing table snapshot generation brackets live ready-manifest replacement through directory sync. Writer recovery resolves an uncertain replacement before publishing a stable generation.
 On writer open, the manifest records any higher generation found in an unlisted run before that run is removed.
-A read-only table open loads the definitions without changing index files. The verifier opens validated runs read-only.
+A read-only table open loads the definitions without changing index files. For indexed lookups it opens only the ready manifest's listed runs and validates their effective producing revisions against the recovered coordinate identities at one stable snapshot generation. Warm reads check that the run paths still name the validated files. The reader can use the existing `chunkdb.snapshot.changes` history when the manifest and run identities are unchanged. The verifier also opens validated runs read-only.
 A run can hold entries with the same key, coordinates and block if their removal revisions differ.
 A flush that would make more than 8 runs merges instead; flushes and merges drop entries removed at or before the oldest open snapshot's revision.

@@ -161,6 +161,21 @@ void SharedFileHandle::Close() noexcept {
         std::string("shared file input ") + operation + ": " + path_.string());
 }
 
+bool SharedFileHandle::SameFile(const SharedFileHandle& other) const {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION first{}, second{};
+    if (!GetFileInformationByHandle(handle_, &first)) Error(static_cast<int>(GetLastError()), "inspect");
+    if (!GetFileInformationByHandle(other.handle_, &second)) other.Error(static_cast<int>(GetLastError()), "inspect");
+    return first.dwVolumeSerialNumber == second.dwVolumeSerialNumber &&
+        first.nFileIndexHigh == second.nFileIndexHigh && first.nFileIndexLow == second.nFileIndexLow;
+#else
+    struct stat first {}, second {};
+    if (fstat(handle_, &first) != 0) Error(errno, "inspect");
+    if (fstat(other.handle_, &second) != 0) other.Error(errno, "inspect");
+    return first.st_dev == second.st_dev && first.st_ino == second.st_ino;
+#endif
+}
+
 std::uint64_t SharedFileHandle::Size() const {
 #ifdef _WIN32
     LARGE_INTEGER size{};
@@ -259,6 +274,10 @@ class SharedFileInput::Buffer final : public std::streambuf {
 #endif
     [[nodiscard]] bool IsOpen() const noexcept { return file_.IsOpen(); }
     [[nodiscard]] std::uint64_t Size() const { return file_.Size(); }
+    [[nodiscard]] bool NamesFile(const std::filesystem::path& path) const {
+        const SharedFileHandle current(path);
+        return current.IsOpen() && file_.SameFile(current);
+    }
     void Close() noexcept { file_.Close(); Empty(); }
     void Reposition(std::uint64_t offset) {
         if (offset == native_position_ - static_cast<std::uint64_t>(egptr() - gptr())) return;
@@ -345,6 +364,7 @@ SharedFileInput::~SharedFileInput() = default;
 bool SharedFileInput::is_open() const noexcept { return buffer_->IsOpen(); }
 void SharedFileInput::close() noexcept { buffer_->Close(); }
 std::uint64_t SharedFileInput::Size() const { return buffer_->Size(); }
+bool SharedFileInput::NamesFile(const std::filesystem::path& path) const { return buffer_->NamesFile(path); }
 void SharedFileInput::Reposition(std::uint64_t offset) { buffer_->Reposition(offset); }
 std::size_t SharedFileInput::ReadSome(std::span<std::uint8_t> bytes) {
     if (bytes.size() > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))

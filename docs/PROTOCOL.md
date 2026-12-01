@@ -24,7 +24,7 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - [SCAN CHUNKS and block selection](protocol/scan-chunks.md)
 - [Aggregate replies](protocol/aggregate.md)
 - <a name="block-batches"></a>[Block batches](protocol/block-batches.md)
-- <a name="block-lookups-by-value"></a>[Block lookups by value](protocol/secondary-indexes.md#block-lookups-by-value)
+- <a name="block-lookups-by-value"></a>[Block lookups by value, including transactions and read-only servers](protocol/secondary-indexes.md#block-lookups-by-value)
 - <a name="returning"></a>[RETURNING](protocol/returning.md)
 - <a name="write-tags"></a>[Write tags](protocol/write-tags.md)
 - <a name="messages"></a>[Messages](protocol/messages.md)

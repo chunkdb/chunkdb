@@ -296,6 +296,8 @@ struct TableIndexDefinition {
 inline constexpr std::size_t kMaxTableIndexes = 16U;
 inline constexpr std::uint32_t kMaxIndexKeyBytes = 256U;
 class TableSecondaryIndexes;
+struct ReadOnlySecondaryIndexes;
+struct ReadOnlyIndexLookup;
 struct TableIndexBuild;
 class StatementMutex;
 struct StoreManifest;
@@ -1455,6 +1457,7 @@ class ChunkStore {
     friend struct TableIndexBuild;
     friend class Table;
     friend class CommandEngine;
+    friend class SecondaryIndex;
     friend class ChangeFeed;
     friend class FeedWriteGuard;
     friend struct FeedTestAccess;
@@ -1521,7 +1524,9 @@ class ChunkStore {
 
     class SnapshotGenerationWriteGuard {
       public:
-        explicit SnapshotGenerationWriteGuard(ChunkStore* store, std::span<const ChunkCoord> coordinates = {});
+        enum class Scope { kChunkArtifacts, kIndexManifest };
+        explicit SnapshotGenerationWriteGuard(ChunkStore* store, std::span<const ChunkCoord> coordinates = {},
+            Scope scope = Scope::kChunkArtifacts);
         SnapshotGenerationWriteGuard(ChunkStore* store, const ChunkCoord& coordinate)
             : SnapshotGenerationWriteGuard(store, std::span(&coordinate, 1U)) {}
         ~SnapshotGenerationWriteGuard();
@@ -1536,6 +1541,7 @@ class ChunkStore {
       private:
         ChunkStore* store_ = nullptr;
         bool nested_on_same_thread_ = false;
+        Scope scope_ = Scope::kChunkArtifacts;
         bool finished_ = false;
     };
 
@@ -2076,6 +2082,8 @@ class ChunkStore {
     void PrepareCoordinateIndex();
     void InitializeCoordinateIndex();
     void InitializeSecondaryIndexes(const StoreManifest& manifest);
+    [[nodiscard]] ReadOnlyIndexLookup OpenReadOnlyIndex(std::uint32_t id);
+    void ValidateReadOnlyIndex(const ReadOnlyIndexLookup& lookup) const;
     using IndexCheckpoint = void (*)(ChunkStore&);
     static void SkipSecondaryIndexFlush(ChunkStore&) noexcept {}
     static void FlushSecondaryIndexes(ChunkStore& store);
@@ -2084,13 +2092,14 @@ class ChunkStore {
     template <typename Mutation>
     decltype(auto) WithSecondaryIndexMutation(Mutation&& mutation, bool writes = true);
     [[nodiscard]] bool SecondaryIndexRecoveryRequired() const noexcept;
-    static void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes);
+    void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes);
     template <bool Indexed, typename Visit, typename Commit>
     IndexCheckpoint CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit);
     // Catalog health is read without a lease, while index DDL can install
     // or remove the layer owner with ordinary admission paused.
     std::atomic<bool> secondary_index_recovery_required_{false};
     std::unique_ptr<TableSecondaryIndexes> secondary_indexes_{};
+    std::unique_ptr<ReadOnlySecondaryIndexes> read_only_secondary_indexes_{};
     std::shared_ptr<const std::vector<TableIndexDefinition>> index_definitions_{};
 
     [[nodiscard]] std::shared_ptr<ChunkCoordinateIndex> CoordinateIndexForScan(bool only_if_idle = false);

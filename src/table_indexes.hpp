@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <exception>
@@ -18,9 +19,11 @@
 namespace chunkdb {
 
 inline constexpr std::size_t kTableIndexStageBytes = 64U * 1024U * 1024U;
+[[nodiscard]] std::size_t ReadOnlyIndexHandleLimit() noexcept;
 
 struct StoreManifest;
 struct TableIndexBuild;
+struct ReadOnlyIndexCharge;
 class IndexRecoveryError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -44,6 +47,8 @@ class IndexLookupBusyError : public std::runtime_error {
     const char* reason_;
 };
 
+[[nodiscard]] bool IndexFileResourceExhausted(const std::error_code& code);
+
 class TableSecondaryIndexes {
   public:
     explicit TableSecondaryIndexes(std::atomic<bool>& recovery) : recovery_required(recovery) {}
@@ -56,6 +61,9 @@ class TableSecondaryIndexes {
         // Charged under mutation admission across both listed and resident capture.
         std::size_t captured_bytes = 0U;
     };
+    // Declared before the layers so their buffers and handles close before
+    // the reservation returns to the process-wide cache.
+    std::shared_ptr<ReadOnlyIndexCharge> read_only_charge{};
     std::vector<Index> indexes{};
     std::size_t staging_budget = kTableIndexStageBytes;
     std::size_t capture_budget = kTableIndexStageBytes;
@@ -70,11 +78,31 @@ class TableSecondaryIndexes {
     // publication. Resident key encoding and WAL I/O happen outside it.
     std::mutex mutex;
     std::atomic<bool>& recovery_required;
+    // A reader can reopen its cached files after detecting damage. Writer
+    // recovery uses the store-wide fence above.
+    std::atomic<bool> read_only_failed{false};
 #ifdef CHUNKDB_FAILPOINTS
     std::atomic<const std::function<void()>*> before_admission_for_tests{nullptr};
 #endif
     void NoteFailedLayersLocked() noexcept;
-    void FlushLocked(bool include_capture = true);
+    void FlushLocked(ChunkStore& store, bool include_capture = true);
+};
+
+struct ReadOnlyIndexLookup {
+    std::shared_ptr<TableSecondaryIndexes> owner{};
+    std::pair<std::uint64_t, std::uint64_t> generation{};
+};
+
+struct ReadOnlySecondaryIndexes {
+    struct Slot {
+        std::weak_ptr<TableSecondaryIndexes> owner{};
+        std::pair<std::uint64_t, std::uint64_t> generation{};
+        std::optional<std::uint64_t> changes_cursor{};
+        IndexManifest manifest{};
+    };
+    ~ReadOnlySecondaryIndexes();
+    StatementMutex mutex;
+    std::array<Slot, kMaxTableIndexes> slots{};
 };
 
 struct TableIndexBuild {
