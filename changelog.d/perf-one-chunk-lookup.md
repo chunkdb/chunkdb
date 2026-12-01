@@ -1,0 +1,1 @@
+- Use signed shifts to map chunks to power-of-two large-chunk geometry on reads and writes. (#324)

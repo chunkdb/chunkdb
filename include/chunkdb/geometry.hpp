@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -90,6 +91,7 @@ class Geometry {
     };
 
     GeometryConfig config_;
+    std::optional<std::array<std::uint8_t, 3>> large_chunk_shifts_{};
     std::shared_ptr<const ChunkLayout> layout_;
     std::shared_ptr<EarlierLayouts> earlier_ = std::make_shared<EarlierLayouts>();
     TableSchema chunk_schema_;
