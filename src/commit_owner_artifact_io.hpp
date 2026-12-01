@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -151,6 +152,10 @@ class CommitOwnerArtifactIo {
         const CommitGroupWalFrameVisitor& require_group) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
+    // Keep the selected native generation pinned through the proof and check
+    // both its name and exact bytes again before returning.
+    void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,
+        const std::function<void(const CommitGroupSeal&)>& verify) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;
     [[nodiscard]] static std::shared_ptr<CommitOwnerArtifactIo> OpenBootstrapDirectory(const std::filesystem::path& directory);
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadBootstrapBytes() const;

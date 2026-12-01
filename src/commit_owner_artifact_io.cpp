@@ -1864,6 +1864,38 @@ std::optional<CommitOwnerSelectedObservation> CommitOwnerArtifactIo::ReadSelecte
     return selected;
 }
 
+void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,
+    const std::function<void(const CommitGroupSeal&)>& verify) const {
+    RequireNoPendingMetadata();
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    const auto leaf = Hex(source.sha256);
+    const auto path = label / leaf;
+    const auto file = OpenChild(objects, leaf, false, false, false, true, path);
+    if (!file) Damage("missing selected commit group seal");
+    const auto extent = Extent(file);
+    std::array<std::uint8_t, kCommitRecordHeaderBytes> header{};
+    if (extent != source.bytes || extent < header.size() || extent > kMaxCommitSealBytes)
+        Damage("commit group seal measured extent mismatch");
+    ReadAt(file, 0U, header);
+    const auto checked = InspectCommitGroupRecordHeader(header, impl_->scope.directory_id);
+    if (checked.kind != CommitRecordKind::kSeal || checked.id != group || checked.record_bytes != extent)
+        Damage("commit group seal header differs from selection");
+    const auto seal = [&] {
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(extent));
+        std::copy(header.begin(), header.end(), bytes.begin());
+        ReadAt(file, header.size(), std::span(bytes).subspan(header.size()));
+        if (Extent(file) != extent) Damage("commit group seal extent changed during read");
+        if (crypto::Sha256Of(bytes) != source.sha256) Damage("commit group seal raw digest mismatch");
+        return ParseCommitGroupSeal(bytes, impl_->scope.directory_id);
+    }();
+    verify(seal);
+    RequireChildBinding(objects, file, leaf, false, path);
+    RequireProofBytes(file, extent, extent, source.sha256);
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    RequireNoPendingMetadata();
+}
+
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
     const CommitGroupLiveWalVisitor& visit_wal) const {
     const auto& scope = impl_->scope;

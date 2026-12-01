@@ -102,9 +102,9 @@ class CommitGroupCoordinator {
     [[nodiscard]] CommitGroupRecoveryNativeProofs VerifyRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
 
-    // With exclusive quiescence, bind the selected capsule to a certified decision in
-    // the current journal. A missing group or a member requiring no capsule
-    // returns none. Native producing-state admission belongs to replay.
+    // With exclusive quiescence, bind the selected capsule to its decision in
+    // the certified journal or a selected immutable seal. A missing group or a
+    // member requiring no capsule returns none.
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
 
     // Also checks the selected native source. WAL dependency replay requires
@@ -130,6 +130,7 @@ class CommitGroupCoordinator {
   private:
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(
         const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
+    void RecheckObservationJournal(const CommitJournalContext& context, const crypto::Sha256Digest& binding) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
         const crypto::Sha256Digest& journal_binding) const;

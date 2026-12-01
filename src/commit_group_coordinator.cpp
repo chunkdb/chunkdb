@@ -28,6 +28,16 @@ CommitOwnerPage EmptyPage(const CommitOwnerScope& scope, CommitOwnerTreeKind tre
     CommitOwnerPage page; page.scope = scope; page.generation = generation; page.tree = tree; return page;
 }
 
+void BindObservationDecision(const CommitOwnerSelectedObservation& selected, const CommitOwnerMemberKey& key,
+    const CommitGroupDecision& decision, const crypto::Sha256Digest& sha256) {
+    const auto observed = std::count_if(decision.members.begin(), decision.members.end(), [](const auto& member) {
+        return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
+    });
+    ValidateCommitOwnerGroupBinding(selected.group, {decision.directory_id, decision.id, sha256,
+        decision.durability, decision.members.size(), static_cast<std::uint64_t>(observed)});
+    ValidateCommitOwnerMemberBinding(selected.member, key, selected.member.coverage, decision, sha256);
+}
+
 }  // namespace
 
 #ifdef CHUNKDB_FAILPOINTS
@@ -164,13 +174,38 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::VerifyRecoveryObse
     return FindRecoveryObservation(key, table);
 }
 
+void CommitGroupCoordinator::RecheckObservationJournal(const CommitJournalContext& context,
+    const crypto::Sha256Digest& binding) const {
+#ifdef CHUNKDB_FAILPOINTS
+    if (observation_journal_recheck_observer) observation_journal_recheck_observer();
+#endif
+    if (io_.OpenJournalReadOnly(context).ReadBinding() != binding)
+        Fail("selected journal changed during recovery observation");
+}
+
 std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObservation(
     const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const {
     if (!writable_) Fail("recovery observation requires the exclusive writer");
     const auto owner = ReadOwner();
     if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("recovery observation requires an ACTIVE owner");
     auto selected = io_.ReadSelectedObservation(owner->value, key);
-    if (selected) {
+    const auto* seal_source = selected ? std::get_if<CommitOwnerSealSource>(&selected->group.source) : nullptr;
+    if (seal_source) {
+        io_.WithRecoverySeal(*seal_source, key.group_id, [&](const CommitGroupSeal& seal) {
+            BindObservationDecision(*selected, key, seal.decision, seal.decision_sha256);
+            crypto::Sha256Digest binding{};
+            const auto journal = AdmitJournalSelection(owner->value,
+                [&](const CommitJournalRecord& record, bool, const CommitJournalValue&) {
+                    if (record.kind == CommitRecordKind::kDecision && record.group == key.group_id &&
+                        record.sha256 != seal.decision_sha256) Fail("selected seal conflicts with a live journal decision");
+                }, &binding);
+            if (proof_table && selected->capsule)
+                io_.VerifyObservationSource(*proof_table, *selected->capsule, [](const CommitGroupWalFrame&) {
+                    Fail("sealed observation WAL needs ordered GROUP dependency admission");
+                });
+            RecheckObservationJournal(journal.journal.value.context, binding);
+        });
+    } else if (selected) {
         const auto* source = std::get_if<CommitOwnerJournalRecord>(&selected->group.source);
         if (!source || source->kind != CommitRecordKind::kDecision || source->context != owner->value.reference_context)
             Fail("observation requires a decision in the selected journal generation");
@@ -190,12 +225,7 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
             const auto cut = owner->value.reference_replay.bytes;
             if (record.offset > cut || record.bytes > cut - record.offset)
                 Fail("observation source is past the selected reference replay cut");
-            const auto observed = std::count_if(decision->members.begin(), decision->members.end(), [](const auto& member) {
-                return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
-            });
-            ValidateCommitOwnerGroupBinding(selected->group, {decision->directory_id, decision->id, record.sha256,
-                decision->durability, decision->members.size(), static_cast<std::uint64_t>(observed)});
-            ValidateCommitOwnerMemberBinding(selected->member, key, selected->member.coverage, *decision, record.sha256);
+            BindObservationDecision(*selected, key, *decision, record.sha256);
             synced = decision->durability == CommitGroupDurability::kSynced;
             found = true;
         }, &binding);
@@ -214,11 +244,7 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
             else if (selected->group.durability == CommitOwnerDurabilityProof::kUnsettled) durable_before = 0U;
             VerifyObservationPrefix(*proof_table, *owner, *selected->capsule, source->offset, durable_before, binding);
         }
-#ifdef CHUNKDB_FAILPOINTS
-        if (observation_journal_recheck_observer) observation_journal_recheck_observer();
-#endif
-        if (io_.OpenJournalReadOnly(journal.journal.value.context).ReadBinding() != binding)
-            Fail("selected journal changed during recovery observation");
+        RecheckObservationJournal(journal.journal.value.context, binding);
     }
     const auto current = ReadOwner();
     if (!current || current->reference != owner->reference) Fail("canonical owner changed during recovery observation");

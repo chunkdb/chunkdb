@@ -11,3 +11,4 @@
 - Verify observations backed by an exact ordinary WAL prefix replayed over its checked base. (#136)
 - Verify an observation prefix that depends on one earlier certified synced group by checking and replaying every live changed member. (#136)
 - Verify chained same-table WAL observation dependencies in journal order, including complete relaxed groups and certified receipt ordering. (#136)
+- Verify an observation against its selected immutable seal after the original journal decision retires. (#136)

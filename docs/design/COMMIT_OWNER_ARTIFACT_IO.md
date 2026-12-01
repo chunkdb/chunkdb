@@ -106,6 +106,8 @@ On failure, uncertain private or digest names are retained without unlink or rep
 ## Inventory objects
 
 Journal inventories (kind 9) and ID inventories (kind 10) are digest-named objects in `chunkdb.groups.objects` and keep their native [CKGC and CKID encodings](COMMIT_GROUP_FORMAT.md#journal-header-and-certified-inventory) without an owner envelope.
+
+The point verifier reads selected immutable seals from the same scoped namespace under their raw SHA-256 names. It checks the measured extent and native CKGR header before allocating the bounded record, checks the raw digest, and decodes the exact nested decision. The seal and object directory stay pinned until the verifier rechecks their native bindings. The selected group binds the nested decision digest independently of the seal digest.
 A kind 9 reference must name exactly 128 bytes; a kind 10 reference must name between 164 bytes and the ID-inventory ceiling.
 Both readers require the measured extent to equal the reference before any body read.
 A kind 10 reader admits its 160-byte header against the expected journal context and requires the declared extent to equal the measured extent before allocating the complete buffer.
