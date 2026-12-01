@@ -22,6 +22,7 @@ namespace chunkdb {
 using namespace server_detail;
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr std::size_t kSlotWriteBytes = 64U * 1024U;
 
 bool WouldBlock(int error) {
 #ifdef _WIN32
@@ -332,7 +333,7 @@ void FeedIo::CatchUp() {
             const auto state = slot->state;
             if (stop) state->Cancel();
             // An idle step waits for the wake of the event it needs, or the sweep.
-            const auto step = state->WorkBatch();
+            const bool more = state->WorkBatch();
             if (state->Finished()) {
                 deadlines.Remove(*slot->deadline);
                 std::lock_guard lock(catchup_mutex_);
@@ -341,7 +342,7 @@ void FeedIo::CatchUp() {
                 if (--table->second.watches == 0U) slot_tables_.erase(table);
                 slot_count_.store(slots_.size(), std::memory_order_release);
             } else if (!stop) {
-                if (step == SlotWatch::kDeliveryBatch) {
+                if (more) {
                     batch_exhausted = true;
                     WakeSlotWork(*state, SlotWatch::WorkSignal::kLocal);
                 }
@@ -704,10 +705,12 @@ void FeedIo::Write(Watch& watch) {
     watch.write_blocked = false;
 #ifdef CHUNKDB_WITH_OPENSSL
     if (!watch.connection->tls) { WritePlain(watch); return; }
-    for (std::size_t i = 0; i < 64U && !watch.output.empty(); ++i) {
+    auto remaining = watch.connection->session.slot_watch ? kSlotWriteBytes : std::numeric_limits<std::size_t>::max();
+    for (std::size_t i = 0; i < 64U && remaining != 0U && !watch.output.empty(); ++i) {
         const auto& bytes = *watch.output.front().bytes;
         // One TLS record per call: every completed call is write progress.
-        if (watch.write_size == 0) watch.write_size = static_cast<int>(std::min<std::size_t>(bytes.size() - watch.offset, 16384U));
+        if (watch.write_size == 0)
+            watch.write_size = static_cast<int>(std::min({bytes.size() - watch.offset, std::size_t{16384U}, remaining}));
         ERR_clear_error();
         const auto result = SSL_write(watch.connection->tls, bytes.data() + watch.offset, watch.write_size);
         if (result <= 0) {
@@ -723,6 +726,7 @@ void FeedIo::Write(Watch& watch) {
             watch.dead = true; return;
         }
         Advance(watch, static_cast<std::size_t>(result));
+        remaining -= static_cast<std::size_t>(result);
         watch.write_size = 0;
         watch.write_wait = POLLOUT;
     }
@@ -772,24 +776,26 @@ void FeedIo::WritePlain(Watch& watch) {
 #else
     std::array<iovec, 64> buffers{};
 #endif
+    const bool slot = static_cast<bool>(watch.connection->session.slot_watch);
+    auto* hook = slot ? hook_.load(std::memory_order_acquire) : nullptr;
+    auto limit = slot ? kSlotWriteBytes : static_cast<std::size_t>(INT_MAX);
+    if (hook) limit = std::clamp(hook->PlainSlotWriteLimit(limit), std::size_t{1U}, limit);
     std::size_t count = 0U, total = 0U;
     for (const auto& frame : watch.output) {
         const auto offset = count == 0U ? watch.offset : 0U;
-        const auto size = std::min(frame.bytes->size() - offset, static_cast<std::size_t>(INT_MAX) - total);
+        const auto size = std::min(frame.bytes->size() - offset, limit - total);
 #ifdef _WIN32
         buffers[count] = {static_cast<ULONG>(size), const_cast<char*>(frame.bytes->data() + offset)};
 #else
         buffers[count] = {const_cast<char*>(frame.bytes->data() + offset), size};
 #endif
         total += size;
-        if (++count == buffers.size() || total == static_cast<std::size_t>(INT_MAX)) break;
+        if (++count == buffers.size() || total == limit) break;
     }
     // Send shared frames directly, preserving the same fair 64-frame batch.
     // A partial scatter write advances across complete frames and pins only
     // the actually started front frame for subsequent resync.
-    if (watch.connection->session.slot_watch)
-        if (auto* hook = hook_.load(std::memory_order_acquire))
-            hook->Run(FeedDeliveryTestHook::Point::kBeforePlainFeedWrite, count);
+    if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforePlainFeedWrite, count);
     for (;;) {
 #ifdef _WIN32
         DWORD written = 0U;

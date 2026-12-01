@@ -50,11 +50,12 @@ struct FeedDeliveryTestHook {
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
         kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
-        kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable };
+        kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
+    virtual std::size_t PlainSlotWriteLimit(std::size_t limit) const noexcept { return limit; }
     // Leave this reply pending without socket readiness so the deadline drives its next step.
     virtual bool HoldReplyWrite(std::uint64_t) { return false; }
     // Inject the socket error for this send attempt, or use the real syscall.
@@ -276,10 +277,12 @@ class SlotWatch {
     void CancelAt(std::chrono::steady_clock::time_point now) noexcept;
     void ReleaseMember() noexcept;
     static constexpr std::size_t kDeliveryBatch = 64U;
-    std::size_t WorkBatch();
-    bool WorkStep(bool flush_ack);
-    bool Work(bool flush_ack);
-    bool FlushAck(bool force);
+    // True when the worker must schedule another turn without an external wake.
+    bool WorkBatch();
+    bool WorkStep(bool stage_ack, std::size_t* replay_budget);
+    bool Work(bool stage_ack, std::size_t* replay_budget);
+    void StageAck();
+    bool FlushAck();
     // True when it published a progress frame, or the merged pushes before it.
     bool Progress(std::uint64_t durable_watermark);
     // Publishes or merges `pending_`, which the archive reader already
@@ -359,6 +362,7 @@ class SlotWatch {
     bool queued_ = false;  // Worker-only; pool_->waiters itself is guarded by pool_->mutex.
     std::size_t quota_;
     std::uint64_t sent_, acknowledged_, written_;
+    std::uint64_t staged_ = 0U;
     std::list<MutationReceipt> receipts_;
     bool ack_expired_ = false;
     bool cancelled_ = false, unwatch_ = false, finished_ = false, active_ = false;

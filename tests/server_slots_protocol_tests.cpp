@@ -2110,6 +2110,82 @@ void SlotArchiveReadDoesNotHoldReadyPush(bool tls) {
     Unwatch(*watch);
 }
 
+void ManySlotsResumeReplayAndPartialWrites(bool tls) {
+    constexpr std::size_t watches = 8U;
+    constexpr std::size_t feed_bytes = 4096U;
+    struct ReplaySchedule : FeedDeliveryTestHook {
+        explicit ReplaySchedule(std::size_t watches) : watches(watches) {}
+        const std::size_t watches;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered = false, all_polled = false, released = false;
+        std::size_t yields = 0U, partials = 0U;
+        std::size_t PlainSlotWriteLimit(std::size_t limit) const noexcept override {
+            assert(limit == 64U * 1024U);
+            return 53U;
+        }
+        void Run(Point point, std::size_t count) override {
+            std::unique_lock lock(mutex);
+            if (point == Point::kBeforeSlotArchiveRead && !entered) {
+                entered = true;
+                changed.notify_all();
+                changed.wait(lock, [&] { return released; });
+            } else if (point == Point::kBeforeIoPoll && count == watches) {
+                all_polled = true;
+                changed.notify_all();
+            } else if (point == Point::kSlotReplayYield) {
+                ++yields;
+            } else if (point == Point::kAfterPartialFeedWrite) {
+                ++partials;
+            }
+        }
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+    } schedule(watches);
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, feed_bytes, {}, 1h);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u16) CHUNK 4 x 4");
+    const auto table = harness.catalog->Find("t");
+    for (std::size_t i = 0U; i < watches; ++i) writer->Ok("CREATE SLOT 's" + std::to_string(i) + "' ON t");
+    std::uint64_t after = 0U;
+    for (unsigned value = 1U; value <= 160U; ++value) after = Set(*writer, value);
+    std::vector<std::uint64_t> expected;
+    for (unsigned value = 161U; value <= 224U; ++value) expected.push_back(Set(*writer, value));
+    assert(expected.size() * 64U >= feed_bytes); // Each change frame alone exceeds 64 bytes.
+    FeedSlotTestAccess::Sync(*table);
+    const auto listed = writer->Command("SHOW SLOTS ON t");
+    const auto& epoch = Field(Slot(listed, "t", "s0"), "epoch");
+    ExpectType(epoch, '$');
+
+    std::vector<std::unique_ptr<Client>> clients;
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &schedule);
+    Cleanup clear([&] { schedule.Release(); FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    for (std::size_t i = 0U; i < watches; ++i) {
+        auto watch = harness.Connect();
+        const auto start = Start(watch->Command("WATCH t SLOT 's" + std::to_string(i) + "' AFTER " +
+            epoch.value + " " + std::to_string(after)));
+        assert(start.first == epoch.value && start.second == after);
+        clients.push_back(std::move(watch));
+    }
+    {
+        std::unique_lock lock(schedule.mutex);
+        assert(schedule.changed.wait_for(lock, 10s, [&] { return schedule.entered && schedule.all_polled; }));
+    }
+    schedule.Release();
+    for (auto& watch : clients) assert(Change(NextChange(*watch)) == expected.front());
+    for (std::size_t j = 1U; j < expected.size(); ++j)
+        for (auto& watch : clients) assert(Change(watch->Read()) == expected[j]);
+    {
+        std::lock_guard lock(schedule.mutex);
+        assert(schedule.yields >= 2U * watches);
+        if (!tls) assert(schedule.partials >= watches);
+    }
+    for (auto& watch : clients) {
+        watch->Line("ACK " + std::to_string(expected.back()));
+        watch->Ok("UNWATCH");
+    }
+    for (const auto& slot : table->ListFeedSlots()) assert(slot.position.revision == expected.back());
+}
+
 void LostAndDrop(bool tls) {
     Harness harness(tls, false, 1U, 1h);
     auto writer = harness.Connect(); Create(*writer);
@@ -5369,6 +5445,7 @@ int main(int argc, char** argv) {
         run("ACK-deadline-wakes-worker", AckDeadlineWakesWorker); run("slot-progress-stays-targeted", SlotProgressStaysTargeted);
         run("slot-push-batching", SlotPushBatching);
         run("slot-archive-read-keeps-ready-push", SlotArchiveReadDoesNotHoldReadyPush);
+        run("many-slots-resume-replay-and-partial-writes", ManySlotsResumeReplayAndPartialWrites);
         run("snapshot-busy-on-first-write", SnapshotBusyOnFirstWrite);
         run("snapshot-busy-early-writer-reply", SnapshotBusyReportsEarlyWriterReply);
         run("subscriber-reply-diagnostics", SubscriberReplyDiagnostics);

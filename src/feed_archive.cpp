@@ -281,7 +281,8 @@ struct FeedArchiveReader::Impl {
                     if (cursor.limit < cut->second) throw std::runtime_error("feed archive WAL is shorter than its intent boundary");
                     cursor.limit = cut->second;
                 }
-                Initialize(cursor);
+                auto opened = Open(cursor);
+                Initialize(cursor, *opened.file);
                 if (cursor.done || cursor.next > through) continue;
                 cursor.had_current_base = HasOriginalBase(ChunkDataPath(root, geometry, cursor.coord), cursor.coord,
                     epoch, features, cursor.first, geometry.dims());
@@ -439,10 +440,8 @@ struct FeedArchiveReader::Impl {
             if (cached.cursor == &cursor) { cached = {}; return; }
     }
 
-    void Initialize(Cursor& cursor) {
+    void Initialize(Cursor& cursor, SharedFileHandle& file) {
         cursor.initialized = true;
-        auto opened = Open(cursor);
-        auto& file = *opened.file;
         const auto header_size = ChunkWalHeaderBytes(geometry.dims());
         cursor.offset = header_size;
         const auto header = file.ReadAt(0U, static_cast<std::size_t>(std::min<std::uint64_t>(cursor.limit, header_size)));
@@ -476,7 +475,10 @@ struct FeedArchiveReader::Impl {
             return;
         }
         const auto remaining = cursor.limit - cursor.offset;
-        const auto fixed = file.ReadAt(cursor.offset, static_cast<std::size_t>(std::min<std::uint64_t>(remaining, kWalFrameFixedHeaderSize)));
+        // The common header and its checksum fit in the initial window.
+        // Never look past the captured byte cut of a live WAL.
+        constexpr std::uint64_t kHeaderWindow = 128U;
+        const auto fixed = file.ReadAt(cursor.offset, static_cast<std::size_t>(std::min(remaining, kHeaderWindow)));
         if (fixed.size() < kWalFrameFixedHeaderSize) {
             if (cursor.completed_prefix || cursor.last != 0U) throw std::runtime_error("completed feed WAL prefix has a partial frame header");
             cursor.done = true; return;
@@ -488,8 +490,9 @@ struct FeedArchiveReader::Impl {
             if (cursor.completed_prefix || cursor.last != 0U) throw std::runtime_error("completed feed WAL prefix ends inside a frame header");
             cursor.done = true; return;
         }
-        const auto header = file.ReadAt(cursor.offset, header_size);
-        if (header.size() != header_size) throw std::runtime_error("feed archive WAL shortened while reading");
+        const auto extended = header_size > fixed.size() ? file.ReadAt(cursor.offset, header_size) : std::vector<std::uint8_t>{};
+        const auto& header = header_size <= fixed.size() ? fixed : extended;
+        if (header.size() < header_size) throw std::runtime_error("feed archive WAL shortened while reading");
         if (ReadLe32(header, header_size - 4U) != Crc32(header.data() + kWalFrameMagicSize, header_size - 8U))
             throw std::runtime_error("feed archive frame header checksum mismatch");
         const auto frame_size = static_cast<std::uint64_t>(header_size) + ReadLe32(fixed, 28U) + kWalFrameTrailerSize;
@@ -578,12 +581,11 @@ struct FeedArchiveReader::Impl {
         return !filter || filter->channels.empty() || (message && FeedChannelHolds(filter->channels, message->channel));
     }
 
-    bool Apply(Cursor& cursor, FeedEntry* entry, std::size_t* frame_bytes, std::optional<FeedMessage>& message) {
+    bool Apply(Cursor& cursor, const OpenWal& opened, FeedEntry* entry, std::size_t* frame_bytes, std::optional<FeedMessage>& message) {
         if (!cursor.initialized) {
-            Initialize(cursor);
+            Initialize(cursor, *opened.file);
             if (cursor.done) return false;
         }
-        auto opened = Open(cursor);
         const auto bytes = opened.file->ReadAt(cursor.offset, cursor.frame_size);
         if (bytes.size() != cursor.frame_size) throw std::runtime_error("feed archive WAL shortened while reading");
         auto info = InspectFeedFrame(bytes, geometry, features);
@@ -597,9 +599,9 @@ struct FeedArchiveReader::Impl {
                 cursor.state.presence_bitmap, &cursor.state.payload, &cursor.state.vars);
             ++cursor.schema_version;
         }
-        const auto before = cursor.state;
-        if (info.gc && ChunkPresent(before.presence_bitmap))
+        if (info.gc && ChunkPresent(cursor.state.presence_bitmap))
             throw std::runtime_error("feed archive collection frame would delete present blocks");
+        const auto before = entry && !info.gc ? cursor.state : ChunkState{};
         (void)ReplayFeedFrame(bytes, geometry, &cursor.state, features);
         if (entry && !info.gc) {
             const bool first = entry->schema_version == 0U;
@@ -736,12 +738,28 @@ struct FeedArchiveReader::Impl {
         return true;
     }
 
-    std::shared_ptr<const FeedEntry> Next() {
-        while (!ready.empty()) {
+    std::shared_ptr<const FeedEntry> Next(std::size_t* frame_budget) {
+        const auto has_budget = [&] { return frame_budget == nullptr || *frame_budget != 0U; };
+        const auto charge = [&] { if (frame_budget && *frame_budget != 0U) --*frame_budget; };
+        while (!ready.empty() && has_budget()) {
             const auto revision = ready.top().first;
+            if (revision <= position.revision) {
+                // Before the start position each chunk reconstructs only its
+                // own state. Reuse its handle for consecutive earlier frames.
+                const auto index = ready.top().second;
+                ready.pop();
+                auto& cursor = cursors[index];
+                const auto opened = Open(cursor);
+                std::optional<FeedMessage> message;
+                do {
+                    (void)Apply(cursor, opened, nullptr, nullptr, message);
+                    charge();
+                } while (!cursor.done && cursor.next <= position.revision && has_budget());
+                if (!cursor.done) ready.emplace(cursor.next, index);
+                continue;
+            }
             auto entry = std::make_shared<FeedEntry>();
             entry->position = {epoch, revision};
-            const bool deliver = revision > position.revision;
             bool consumed = false;
             std::size_t frame_bytes = 0U;
             std::optional<FeedMessage> message;
@@ -749,10 +767,11 @@ struct FeedArchiveReader::Impl {
                 const auto index = ready.top().second;
                 ready.pop();
                 auto& cursor = cursors[index];
-                consumed = Apply(cursor, deliver ? entry.get() : nullptr, &frame_bytes, message) || consumed;
+                const auto opened = Open(cursor);
+                consumed = Apply(cursor, opened, entry.get(), &frame_bytes, message) || consumed;
+                charge();
                 if (!cursor.done) ready.emplace(cursor.next, index);
             } while (!ready.empty() && ready.top().first == revision);
-            if (!deliver) continue;
             if (entry->schema_version == 0U) {
                 if (consumed) position.revision = revision;
                 continue;  // Only the GC maintenance frame.
@@ -787,13 +806,16 @@ FeedArchiveReader::~FeedArchiveReader() = default;
 FeedArchiveReader::FeedArchiveReader(FeedArchiveReader&&) noexcept = default;
 FeedArchiveReader& FeedArchiveReader::operator=(FeedArchiveReader&&) noexcept = default;
 std::shared_ptr<const FeedEntry> FeedArchiveReader::Next() {
+    return ScanNext(nullptr);
+}
+std::shared_ptr<const FeedEntry> FeedArchiveReader::ScanNext(std::size_t* frame_budget) {
     if (!impl_) return nullptr;
     if (!impl_->usable) throw std::runtime_error("feed archive reader is unusable after a read failure");
     // Several file cursors can advance while merging one transaction. An
     // exception must not permit a later call to emit only the remaining part.
     impl_->started = true;
     impl_->usable = false;
-    auto entry = impl_->Next();
+    auto entry = impl_->Next(frame_budget);
     impl_->usable = true;
     return entry;
 }

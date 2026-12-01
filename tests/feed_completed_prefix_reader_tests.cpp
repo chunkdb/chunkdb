@@ -194,9 +194,28 @@ void TransactionAcrossPrefixes() {
     const auto b = fixture.Wal({1, 0}, {fixture.Frame(2U, 9U)});
     Save(fixture.Live(), a); Save(fixture.Archive({1, 0}, 2U, 2U), b);
     auto reader = fixture.Reader({{{0, 0}, 2U, 2U, a.size()}, {{1, 0}, 2U, 2U, b.size()}}, 2U);
-    const auto entry = reader.Next(); assert(entry && entry->position.revision == 2U && entry->blocks.size() == 2U);
+    std::size_t budget = 1U;
+    const auto entry = FeedSlotTestAccess::Next(reader, budget);
+    assert(budget == 0U && entry && entry->position.revision == 2U && entry->blocks.size() == 2U);
     for (const auto& block : entry->blocks) { assert(!block.before); Value(block.after, block.chunk.x == 0 ? 8U : 9U); }
     assert(!reader.Next());
+}
+void EarlierFramesYieldAndResume() {
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 9U), fixture.Frame(4U, 10U)});
+    Save(fixture.Live(), wal);
+    auto reader = fixture.Reader({{{0, 0}, 2U, 4U, wal.size()}}, 4U, 3U);
+    for (unsigned frame = 0U; frame < 2U; ++frame) {
+        std::size_t budget = 1U;
+        assert(!FeedSlotTestAccess::Next(reader, budget) && budget == 0U && reader.position().revision == 3U);
+    }
+    std::size_t budget = 1U;
+    const auto entry = FeedSlotTestAccess::Next(reader, budget);
+    assert(budget == 0U && entry && entry->position.revision == 4U && entry->blocks.size() == 1U);
+    Value(entry->blocks[0].before, 9U);
+    Value(entry->blocks[0].after, 10U);
+    budget = 1U;
+    assert(!FeedSlotTestAccess::Next(reader, budget) && budget == 1U);
 }
 void LivePrefixesReplayWithoutArchiveLookups() {
     struct CountLookups : FeedWalPrefixTestHook {
@@ -817,7 +836,7 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
-    RolloverBetweenDescriptorCheckAndOpen(); CurrentOriginalBase(); TransactionAcrossPrefixes();
+    RolloverBetweenDescriptorCheckAndOpen(); CurrentOriginalBase(); TransactionAcrossPrefixes(); EarlierFramesYieldAndResume();
     LivePrefixesReplayWithoutArchiveLookups(); CompareVarsOnlyForRetainedRows(); CompletedPrefixDamageIsTerminal();
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
     ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
@@ -828,5 +847,5 @@ int main(int argc, char** argv) {
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "9 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "10 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
 }

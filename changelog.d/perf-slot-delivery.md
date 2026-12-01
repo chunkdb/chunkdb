@@ -1,2 +1,3 @@
 - Batch ready slot pushes and reduce work replaying durable history when a slot falls behind the live feed. (#140)
 - Wake slot sockets as soon as pushes are ready and use indexed slot lookups during delivery. (#140)
+- Let other slot watches continue while a lagging watch reconstructs its earlier WAL history. (#140)

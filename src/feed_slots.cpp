@@ -297,6 +297,9 @@ void FeedSlotTestAccess::EnableChunkForms(FeedArchiveReader& reader, std::size_t
 void FeedSlotTestAccess::SetEntryBudget(FeedArchiveReader& reader, std::size_t budget) {
     reader.SetEntryBudget(budget);
 }
+std::shared_ptr<const FeedEntry> FeedSlotTestAccess::Next(FeedArchiveReader& reader, std::size_t& frame_budget) {
+    return reader.ScanNext(&frame_budget);
+}
 void FeedSlotTestAccess::Filter(FeedArchiveReader& reader, const FeedSlotFilters& filters) {
     reader.Filter(filters);
 }

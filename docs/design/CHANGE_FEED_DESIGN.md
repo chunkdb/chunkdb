@@ -25,7 +25,7 @@ Its connection closes, releasing its charges at once, when no byte of its queued
 A watch waiting for the pool sends no progress, and reads no ACK while more than its share of a pool frame is unsent.
 Only the catch-up worker charges either counter; while waiting, only frames within a share and the head of the pool queue keep their encoded form.
 Within-share slot output and receipts use another table counter bounded by the budget, so a pending large frame never delays them.
-The catch-up worker wakes the socket thread as soon as it fills an empty slot queue. Several ready pushes can share that wake while the worker fills the queue within the watch's share. Later table admission or WAL replay can wait while the socket sends queued pushes. The worker and plain scatter writer each process up to 64 steps or frames per turn. A partial write advances the ACK bound only through complete eligible frames. CHUNKS retains its lag-driven merge.
+The catch-up worker wakes the socket thread as soon as it fills an empty slot queue. Several ready pushes can share that wake while the worker fills the queue within the watch's share. Later table admission or WAL replay can wait while the socket sends queued pushes. A socket turn writes up to 64 KiB for a slot, with at most 64 frames in a plain scatter write or 64 TLS calls. A partial write leaves the suffix registered for writing and advances the ACK bound only through complete eligible frames. CHUNKS retains its lag-driven merge.
 Write captures evict the oldest retained changes before they are refused, so only readers below the evicted floor resync.
 An admitted frame remains valid when output shares change, and teardown releases ownership before rewatch.
 
@@ -35,6 +35,7 @@ Activation drains table work and syncs an exact pre-slot baseline before persist
 Checkpoint durably links the old base image, publishes the new live image and archives the complete WAL instead of deleting it.
 Catch-up replays archive/live prefixes through the durable frontier and follows rollback decisions, merging transaction frames and historical schemas.
 Replay orders ready WAL cursors by revision and then by cursor order, so a transaction still merges its chunks in the same order. On the retained block-row path, it skips value decoding when presence, fixed fields and variable storage prove the row is equal.
+After opening an archive, a slot schedules another turn to read it. A turn processes at most 64 steps or WAL frames and checks a 250 µs deadline every eight steps. A budget stop explicitly requeues the watch, even if it scanned only frames at or before its start and has no output. Each chunk can reconstruct those earlier frames using one open handle within its turn. A delivered revision is read as a unit across its WAL frames, including when it uses the remainder of the budget. Archive open, filesystem reads, and an individual revision can exceed the time target.
 For a captured live WAL, the reader can use the live name when its generation's base descriptor is absent before and after opening. Checkpoint publishes that descriptor before moving the old WAL. A reader still resolves an archive when the descriptor exists or the live name disappears, and the retention pin keeps the old archive available.
 Immutable archive truncation and damage in a completed live prefix are errors; ordinary torn crash tails are excluded during validation.
 Boundary publication tokens prevent delayed catch-up seeding from replacing newer chunk observations.
@@ -53,6 +54,7 @@ These C++ interfaces are internal and are outside the public compatibility promi
 ## Acknowledgement persistence
 
 Eligible ACKs share a table batch persisted at most every 100 ms.
+Delivery turns stage each new accepted position once. The table's frontier worker persists the periodic batch and handles its retention work.
 UNWATCH persists its own eligible ACK before replying, syncing its position first when necessary.
 An already admitted change remains deliverable after a later limit reduction.
 New admission waits until charged output fits the current table budget.
@@ -67,6 +69,10 @@ Once a watch leaves the live ring, it opens a reader at its cursor through one c
 
 The issue #140 baseline recorded about 9.16 million changes for 100 slots in 430–473 seconds of catch-up, or about 19–21 thousand aggregate changes per second. The 10- and 100-slot logs show archive replay. The one-slot run was already about 55,000 revisions behind when writes finished. The benchmark reader sends ACKs asynchronously, so these timings do not include a required ACK reply per change.
 
+In the paired runs of `9a730c67` against `a298ced2`, one slot drained in 0.22–0.24 s and ten in 4.02–4.20 s. At 100 slots, two runs timed out after a five-second gap without a push. The successful run took 7.69 s from the first archive-open log to the last. Each watch's old replay call reconstructed every preceding frame before returning its first push. The single catch-up worker could spend that time on one watch while every later watch waited, even with the frontier already persisted. In the two failed runs only 70 and 68 archive opens were logged before teardown. Slicing replay allows other watches to advance while earlier prefixes are still being reconstructed.
+
+The ten-slot SET p99 rose from 230–270 µs to 492–540 µs, with p50 at 54–55 µs. The ten-slot runs on `9a730c67` recorded no archive fallback. The socket owner and catch-up worker run separately from the request workers. Larger delivery bursts can contend for CPU and share table state with writers, and periodic ACK persistence could acquire the checkpoint publication lock for retention. The run reports aggregate CPU and latency, so it cannot attribute the p99 increase to a particular lock or syscall. The socket byte cap, replay turn limit, and table-worker ACK persistence bound or remove those sources of delivery work. Recheck SET p99 alongside catch-up and timeout counts.
+
 Save the block below as `measure-slots.sh`. Run `sh measure-slots.sh /path/to/baseline/chunkdb_server_bench a298ced2` and repeat with the patched Release binary and its revision. The script runs the matrix three times and puts benchmark JSON and server logs under `slot-delivery-results/<revision>`. Use the Linux 12-thread host from the baseline if available.
 
 ```sh
@@ -79,9 +85,9 @@ mkdir -p "$results"
 measure() {
   sample=$1
   shift
-  "$bench" --server-mode spawn --tests set --durability-mode relaxed \
+  "$bench" --server-mode spawn --port 0 --tests set --durability-mode relaxed \
     --clients 4 --server-workers 4 --pipeline 1 --requests 100000 \
-    --report-cpu --output json "$@" > "$results/$sample.stdout" \
+    --system-stats --report-cpu --output json "$@" > "$results/$sample.stdout" \
     2> "$results/$sample.stderr"
   sed -n '/^{"server_mode":/p' "$results/$sample.stdout" > "$results/$sample.json"
   sed '/^{"server_mode":/d' "$results/$sample.stdout" > "$results/$sample.server.log"
