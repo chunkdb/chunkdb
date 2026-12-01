@@ -5,6 +5,7 @@
 #include <string>
 #include <utility>
 
+#include "commit_group_scratch.hpp"
 #include "process_lock.hpp"
 #include "store_manifest.hpp"
 
@@ -28,15 +29,51 @@ CommitOwnerPage EmptyPage(const CommitOwnerScope& scope, CommitOwnerTreeKind tre
     CommitOwnerPage page; page.scope = scope; page.generation = generation; page.tree = tree; return page;
 }
 
-void BindObservationDecision(const CommitOwnerSelectedObservation& selected, const CommitOwnerMemberKey& key,
+void BindOwnerDecision(const CommitOwnerGroupValue& group, const CommitOwnerMemberValue& member, const CommitOwnerMemberKey& key,
     const CommitGroupDecision& decision, const crypto::Sha256Digest& sha256) {
-    const auto observed = std::count_if(decision.members.begin(), decision.members.end(), [](const auto& member) {
-        return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
+    const auto observed = std::count_if(decision.members.begin(), decision.members.end(), [](const auto& candidate) {
+        return candidate.kind == CommitGroupMemberKind::kObserved && candidate.revision != 0U;
     });
-    ValidateCommitOwnerGroupBinding(selected.group, {decision.directory_id, decision.id, sha256,
+    ValidateCommitOwnerGroupBinding(group, {decision.directory_id, decision.id, sha256,
         decision.durability, decision.members.size(), static_cast<std::uint64_t>(observed)});
-    ValidateCommitOwnerMemberBinding(selected.member, key, selected.member.coverage, decision, sha256);
+    ValidateCommitOwnerMemberBinding(member, key, member.coverage, decision, sha256);
 }
+
+// Index exact decision locations from one admitted scan. Only the requested
+// decisions are decoded again, even when the coverage set exceeds memory.
+class CoverageJournalDecisions {
+  public:
+    struct Entry {
+        CommitJournalRecord record{};
+        bool certified = false;
+    };
+
+    explicit CoverageJournalDecisions(const CommitGroupScratchIo& scratch) : records_(scratch), index_(records_) {}
+
+    void Add(const CommitJournalRecord& record, bool certified) {
+        if (record.kind != CommitRecordKind::kDecision) return;
+        Index::Value bytes{};
+        group_scratch::Store(bytes, 0U, record.offset);
+        group_scratch::Store(bytes, 8U, record.bytes);
+        std::copy(record.sha256.begin(), record.sha256.end(), bytes.begin() + 16);
+        bytes.back() = certified ? 1U : 0U;
+        index_.Put(record.group, bytes);
+    }
+
+    std::optional<Entry> Find(const CommitGroupId& group) const {
+        const auto bytes = index_.Find(group);
+        if (!bytes) return {};
+        Entry entry{{group_scratch::Load<std::uint64_t>(*bytes, 0U), group_scratch::Load<std::uint64_t>(*bytes, 8U),
+            CommitRecordKind::kDecision, group, {}}, bytes->back() != 0U};
+        std::copy_n(bytes->begin() + 16, entry.record.sha256.size(), entry.record.sha256.begin());
+        return entry;
+    }
+
+  private:
+    using Index = group_scratch::Index<CommitGroupId{}.size(), 2U * sizeof(std::uint64_t) + crypto::Sha256Digest{}.size() + 1U>;
+    group_scratch::Records records_;
+    Index index_;
+};
 
 }  // namespace
 
@@ -174,7 +211,41 @@ std::optional<CommitOwnerCoverageValue> CommitGroupCoordinator::VerifyRecoveryCo
     if (!writable_) Fail("recovery coverage requires the exclusive writer");
     const auto owner = ReadOwner();
     if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("recovery coverage requires an ACTIVE owner");
-    auto coverage = io_.VerifySelectedCoverage(owner->value, table, key);
+    const auto scratch = io_.NewRecoveryScratch();
+    CoverageJournalDecisions decisions(scratch);
+    std::optional<CommitGroupJournalFile> journal;
+    crypto::Sha256Digest binding{};
+    auto coverage = io_.VerifySelectedCoverage(owner->value, table, key,
+        [&](const CommitOwnerGroupValue& group, const CommitOwnerMemberValue& member) {
+            if (!journal) {
+                const auto admitted = AdmitJournalSelection(owner->value,
+                    [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue&) {
+                        decisions.Add(record, certified);
+                    }, &binding);
+                journal.emplace(io_.OpenJournalReadOnly(admitted.journal.value.context));
+            }
+            const CommitOwnerMemberKey member_key{member.group_id, member.ordinal};
+            const auto live = decisions.Find(group.group_id);
+            if (const auto* seal_source = std::get_if<CommitOwnerSealSource>(&group.source)) {
+                io_.WithRecoverySeal(*seal_source, group.group_id, [&](const CommitGroupSeal& seal) {
+                    if (live && live->record.sha256 != seal.decision_sha256)
+                        Fail("selected seal conflicts with a live journal decision");
+                    BindOwnerDecision(group, member, member_key, seal.decision, seal.decision_sha256);
+                });
+                return;
+            }
+            const auto& source = std::get<CommitOwnerJournalRecord>(group.source);
+            if (!live || !live->certified || source.context != journal->context() || source.kind != live->record.kind ||
+                    source.offset != live->record.offset || source.bytes != live->record.bytes || source.sha256 != live->record.sha256)
+                Fail("coverage source differs from the certified journal decision");
+            const auto cut = owner->value.reference_replay.bytes;
+            if (source.offset > cut || source.bytes > cut - source.offset)
+                Fail("coverage source is past the selected reference replay cut");
+            const auto decision = journal->ReadRecoveryDecision(live->record);
+            BindOwnerDecision(group, member, member_key, decision, live->record.sha256);
+        });
+    if (journal && io_.OpenJournalReadOnly(journal->context()).ReadBinding() != binding)
+        Fail("selected journal changed during recovery coverage");
     const auto current = ReadOwner();
     if (!current || current->reference != owner->reference) Fail("canonical owner changed during recovery coverage");
     return coverage;
@@ -203,7 +274,7 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
     const auto* seal_source = selected ? std::get_if<CommitOwnerSealSource>(&selected->group.source) : nullptr;
     if (seal_source) {
         io_.WithRecoverySeal(*seal_source, key.group_id, [&](const CommitGroupSeal& seal) {
-            BindObservationDecision(*selected, key, seal.decision, seal.decision_sha256);
+            BindOwnerDecision(selected->group, selected->member, key, seal.decision, seal.decision_sha256);
             crypto::Sha256Digest binding{};
             const auto journal = AdmitJournalSelection(owner->value,
                 [&](const CommitJournalRecord& record, bool, const CommitJournalValue&) {
@@ -236,7 +307,7 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
             const auto cut = owner->value.reference_replay.bytes;
             if (record.offset > cut || record.bytes > cut - record.offset)
                 Fail("observation source is past the selected reference replay cut");
-            BindObservationDecision(*selected, key, *decision, record.sha256);
+            BindOwnerDecision(selected->group, selected->member, key, *decision, record.sha256);
             synced = decision->durability == CommitGroupDurability::kSynced;
             found = true;
         }, &binding);

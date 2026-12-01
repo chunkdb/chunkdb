@@ -75,7 +75,8 @@ void CheckReference(const CommitOwnerObjectRef& reference, CommitOwnerObjectKind
     switch (kind) {
         case CommitOwnerObjectKind::kRoot: bounded = bytes == kCommitOwnerRootBytes; break;
         case CommitOwnerObjectKind::kPage: bounded = bytes >= kCommitOwnerEmptyPageBytes && bytes <= kMaxCommitOwnerPageBytes; break;
-        case CommitOwnerObjectKind::kCoverageValue: case CommitOwnerObjectKind::kGroupValue: case CommitOwnerObjectKind::kObservation:
+        case CommitOwnerObjectKind::kCoverageValue: case CommitOwnerObjectKind::kGroupValue:
+        case CommitOwnerObjectKind::kObservation: case CommitOwnerObjectKind::kOwnerEdge:
             bounded = bytes >= kCommitOwnerHeaderBytes + 4U && bytes <= kMaxCommitOwnerPageBytes; break;
         case CommitOwnerObjectKind::kMemberValue: bounded = bytes == kCommitOwnerMemberBytes; break;
         case CommitOwnerObjectKind::kJournalInventory: bounded = bytes == kCommitJournalInventoryBytes; break;
@@ -1191,19 +1192,40 @@ class RecoveryOwnerTrees {
         return ParseCommitOwnerCoverage(Read(*ref, CommitOwnerObjectKind::kCoverageValue, root.generation), scope_, root.generation, key);
     }
 
+    template <typename Verify>
+    void VerifyCoverageReferences(const CommitOwnerRoot& root, const CommitOwnerCoverageValue& coverage, const Verify& verify) const {
+        const auto ref = Reference(CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(coverage));
+        VisitSet(coverage.covered, CommitOwnerTreeKind::kMembers, coverage.generation,
+            [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& member_ref) {
+                const auto key = DecodeCommitOwnerMemberKey(encoded);
+                const auto member = ReadMember(member_ref, coverage.generation);
+                if (member.group_id != key.group_id || member.ordinal != key.ordinal)
+                    Damage("covered member differs from its selected key");
+                const CommitOwnerCoveredEdge source{coverage.key, ref, key.ordinal};
+                const auto group = RequireCoverageTarget(root, member);
+                const auto edge = RequireCoverageEdge(group, source);
+                ValidateCommitOwnerCoveredSource(edge, coverage, member);
+                verify(group, member);
+            });
+        if (coverage.producer) {
+            const auto& member = *coverage.producer;
+            const CommitOwnerProducerEdge source{coverage.key, ref, member.ordinal};
+            const auto group = RequireCoverageTarget(root, member);
+            const auto edge = RequireCoverageEdge(group, source);
+            ValidateCommitOwnerProducerSource(edge, coverage);
+            verify(group, member);
+        }
+    }
+
     std::optional<CommitOwnerSelectedObservation> SelectObservation(const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const {
-        auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
-        ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
-        const auto group_ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerGroupKey(key.group_id));
-        if (!group_ref) return {};
-        auto group = ParseCommitOwnerGroup(Read(*group_ref, CommitOwnerObjectKind::kGroupValue, root.generation),
-            scope_, root.generation, key.group_id);
+        auto selected_group = SelectGroup(root, key.group_id);
+        if (!selected_group) return {};
+        auto& group = *selected_group;
         if (key.ordinal >= group.members.count) Damage("observation ordinal is outside the selected member set");
         const auto encoded = EncodeCommitOwnerMemberKey(key);
         const auto member_ref = FindSetLeaf(group.members, CommitOwnerTreeKind::kMembers, group.generation, encoded);
         if (!member_ref) Damage("selected observation member is missing");
-        auto member = ParseCommitOwnerMember(Read(*member_ref, CommitOwnerObjectKind::kMemberValue, group.generation),
-            scope_, group.generation);
+        auto member = ReadMember(*member_ref, group.generation);
         if (member.group_id != key.group_id || member.ordinal != key.ordinal || member.member_count != group.members.count ||
             member.decision_sha256 != group.decision_sha256) Damage("selected observation member binding differs");
         const auto ref = FindSetLeaf(group.observations, CommitOwnerTreeKind::kObservations, group.generation, encoded);
@@ -1219,6 +1241,43 @@ class RecoveryOwnerTrees {
     }
 
   private:
+    std::optional<CommitOwnerGroupValue> SelectGroup(const CommitOwnerRoot& root, const CommitGroupId& key) const {
+        auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
+        ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
+        const auto ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerGroupKey(key));
+        if (!ref) return {};
+        return ParseCommitOwnerGroup(Read(*ref, CommitOwnerObjectKind::kGroupValue, root.generation),
+            scope_, root.generation, key);
+    }
+
+    CommitOwnerMemberValue ReadMember(const CommitOwnerObjectRef& ref, std::uint64_t generation) const {
+        return ParseCommitOwnerMember(Read(ref, CommitOwnerObjectKind::kMemberValue, generation), scope_, generation);
+    }
+
+    CommitOwnerGroupValue RequireCoverageTarget(const CommitOwnerRoot& root, const CommitOwnerMemberValue& member) const {
+        const auto group = SelectGroup(root, member.group_id);
+        if (!group || group->decision_sha256 != member.decision_sha256 || group->members.count != member.member_count)
+            Damage("coverage member has no matching selected group");
+        const auto ref = FindSetLeaf(group->members, CommitOwnerTreeKind::kMembers, group->generation,
+            EncodeCommitOwnerMemberKey({member.group_id, member.ordinal}));
+        if (!ref) Damage("coverage member is absent from the selected group member set");
+        auto target = ReadMember(*ref, group->generation);
+        // The two trees can copy the same original member at different generations.
+        target.generation = member.generation;
+        if (target != member) Damage("coverage member differs from the selected group member");
+        return *group;
+    }
+
+    CommitOwnerEdge RequireCoverageEdge(const CommitOwnerGroupValue& group, const CommitOwnerEdgeSource& source) const {
+        const auto key = EncodeCommitOwnerEdgeKey(source);
+        const auto ref = FindSetLeaf(group.owners, CommitOwnerTreeKind::kOwnerEdges, group.generation, key);
+        if (!ref) Damage("coverage member is missing its selected owner edge");
+        auto edge = ParseCommitOwnerEdge(Read(*ref, CommitOwnerObjectKind::kOwnerEdge, group.generation),
+            scope_, group.generation, key);
+        ValidateCommitOwnerEdgeBinding(edge, group);
+        return edge;
+    }
+
     std::vector<std::uint8_t> Read(const CommitOwnerObjectRef& ref, CommitOwnerObjectKind kind, std::uint64_t generation) const {
         CheckReference(ref, kind);
         const auto name = Hex(ref.sha256);
@@ -1253,24 +1312,31 @@ class RecoveryOwnerTrees {
         return {};
     }
 
-    void HashSet(const CommitOwnerPage& page, std::uint64_t generation, std::span<const std::uint8_t> key,
-        CommitOwnerSetHasher& hash, std::optional<CommitOwnerObjectRef>& found) const {
+    template <typename Visit>
+    void WalkSet(const CommitOwnerPage& page, std::uint64_t generation, CommitOwnerSetHasher& hash, const Visit& visit) const {
         if (page.value) {
             hash.Add(page.prefix, *page.value);
-            if (std::equal(page.prefix.begin(), page.prefix.end(), key.begin(), key.end())) found = page.value;
+            visit(page.prefix, *page.value);
         }
         // Each checked child has a longer prefix, bounding recursion by key width.
-        for (std::size_t i = 0U; i < page.children.size(); ++i) HashSet(ReadChild(page, i, generation), generation, key, hash, found);
+        for (std::size_t i = 0U; i < page.children.size(); ++i) WalkSet(ReadChild(page, i, generation), generation, hash, visit);
+    }
+
+    template <typename Visit>
+    void VisitSet(const CommitOwnerSet& set, CommitOwnerTreeKind tree, std::uint64_t generation, const Visit& visit) const {
+        const auto page = ReadPage(set.root, tree, generation);
+        ValidateCommitOwnerSetRoot(set, tree, scope_, page, set.root, generation);
+        CommitOwnerSetHasher hash(tree);
+        WalkSet(page, generation, hash, visit);
+        if (hash.count() != set.count || hash.Finish() != set.sha256) Damage("selected set digest or count differs");
     }
 
     std::optional<CommitOwnerObjectRef> FindSetLeaf(const CommitOwnerSet& set, CommitOwnerTreeKind tree,
         std::uint64_t generation, std::span<const std::uint8_t> key) const {
-        const auto page = ReadPage(set.root, tree, generation);
-        ValidateCommitOwnerSetRoot(set, tree, scope_, page, set.root, generation);
-        CommitOwnerSetHasher hash(tree);
         std::optional<CommitOwnerObjectRef> found;
-        HashSet(page, generation, key, hash, found);
-        if (hash.count() != set.count || hash.Finish() != set.sha256) Damage("selected observation set digest or count differs");
+        VisitSet(set, tree, generation, [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
+            if (std::equal(encoded.begin(), encoded.end(), key.begin(), key.end())) found = ref;
+        });
         return found;
     }
 
@@ -1335,6 +1401,25 @@ CommitJournalScan CommitGroupJournalFile::ScanForRecovery(const CommitJournalInv
     auto scan = ScanCommitJournal(certified, measured, read, cursors, visit, &scratch);
     if (Extent(file) != measured) Damage("journal changed during admission");
     return scan;
+}
+CommitGroupDecision CommitGroupJournalFile::ReadRecoveryDecision(const CommitJournalRecord& admitted) const {
+    const auto& file = impl_->file;
+    const auto extent = Extent(file);
+    if (impl_->writable || admitted.kind != CommitRecordKind::kDecision ||
+            admitted.offset < kCommitJournalHeaderBytes || admitted.offset > extent ||
+            admitted.bytes < kCommitRecordHeaderBytes || admitted.bytes > extent - admitted.offset)
+        Damage("invalid recovery decision extent");
+    std::array<std::uint8_t, kCommitRecordHeaderBytes> header{};
+    ReadAt(file, admitted.offset, header);
+    const auto checked = InspectCommitGroupRecordHeader(header, impl_->context.directory_id);
+    if (checked.kind != admitted.kind || checked.id != admitted.group || checked.record_bytes != admitted.bytes)
+        Damage("recovery decision header differs from the admitted record");
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(admitted.bytes));
+    std::copy(header.begin(), header.end(), bytes.begin());
+    ReadAt(file, admitted.offset + header.size(), std::span(bytes).subspan(header.size()));
+    if (Extent(file) != extent || crypto::Sha256Of(bytes) != admitted.sha256)
+        Damage("recovery decision bytes differ from the admitted record");
+    return ParseCommitGroupDecision(bytes, impl_->context.directory_id);
 }
 std::uint64_t CommitGroupJournalFile::Append(std::span<const std::uint8_t> record) {
     auto& state = *impl_;
@@ -1945,15 +2030,18 @@ std::optional<CommitOwnerSelectedObservation> CommitOwnerArtifactIo::ReadSelecte
 }
 
 std::optional<CommitOwnerCoverageValue> CommitOwnerArtifactIo::VerifySelectedCoverage(
-    const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key) const {
+    const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
+    const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const {
     RequireNoPendingMetadata();
     const auto objects = impl_->ObjectDirectory();
     const auto label = impl_->directory / kObjects;
-    auto selected = RecoveryOwnerTrees(objects, label, impl_->scope).SelectCoverage(root, key);
+    const RecoveryOwnerTrees trees(objects, label, impl_->scope);
+    auto selected = trees.SelectCoverage(root, key);
     if (selected) {
         impl_->WithRecoveryProofTable(table, key, [&](const Native& native_table, const std::filesystem::path& table_path,
             const StoreManifest& manifest, const Geometry& geometry) {
             CheckCoverageSource(native_table, table_path, manifest, geometry, *selected);
+            trees.VerifyCoverageReferences(root, *selected, verify_decision);
         });
     }
     RequireChildBinding(impl_->root, objects, kObjects, true, label);

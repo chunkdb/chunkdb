@@ -13,3 +13,4 @@
 - Verify chained same-table WAL observation dependencies in journal order, including complete relaxed groups and certified receipt ordering. (#136)
 - Verify an observation against its selected immutable seal after the original journal decision retires. (#136)
 - Verify selected checkpoint bases against canonical images, committed tombstones and deletion floors in internal recovery checks. (#136)
+- Bind checkpoint covered members and producers to original journal decisions or seals and their selected owner edges. (#136)

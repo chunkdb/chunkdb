@@ -82,6 +82,7 @@ class CommitGroupJournalFile {
     [[nodiscard]] crypto::Sha256Digest ReadBinding(const CommitJournalScan* scan = nullptr) const;
     [[nodiscard]] CommitJournalScan ScanForRecovery(const CommitJournalInventory& certified,
         std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) const;
+    [[nodiscard]] CommitGroupDecision ReadRecoveryDecision(const CommitJournalRecord& admitted) const;
     struct Impl;
     explicit CommitGroupJournalFile(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
@@ -153,7 +154,8 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
     [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifySelectedCoverage(
-        const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key) const;
+        const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
+        const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const;
     // Keep the selected native generation pinned through the proof and check
     // both its name and exact bytes again before returning.
     void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,
