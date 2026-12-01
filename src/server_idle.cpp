@@ -194,7 +194,9 @@ void IdleIo::RestartPieceDeadline(ServerConnection& connection, std::chrono::ste
 }
 
 void IdleIo::ExpireFrame(ServerConnection& connection) {
-    LogTransportTimeout(connection, MakePhaseDeadlineTermination("read", "payload deadline exceeded"));
+    LogTransportTimeout(connection, MakePhaseDeadlineTermination("read", "payload deadline exceeded: " +
+        connection.frames->DescribeProgress() + " buffered_bytes=" +
+        std::to_string(connection.pending.unconsumed_size())));
     connection.frames.reset();
     connection.input_deadline.reset();
     ReplyTerminalInputError(connection, Protocol::Error("PROTOCOL", "incomplete parameter frame",
@@ -1221,6 +1223,7 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
             // Unread frames follow the line, so the refused request closes.
             LogMessage(LogLevel::kWarn, LogComponent::kServer, "request refused", {
                 {"reason", "input_budget"}, {"error", "payload credit was not granted within the I/O timeout"},
+                {"phase", "input_credit"}, {"requested_bytes", std::to_string(connection->payload_credit_bytes)},
                 {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
             });
             connection->waiting_credit = false;

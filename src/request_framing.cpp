@@ -26,6 +26,12 @@ void ParameterFrameDecoder::FinishFrame() {
     phase_ = Phase::kHeader;
 }
 
+std::string ParameterFrameDecoder::DescribeProgress() const {
+    const char* phase = phase_ == Phase::kHeader ? "header" : phase_ == Phase::kBody ? "body" : "terminator";
+    return "frame=" + std::to_string(frame_ + 1U) + " frame_phase=" + phase +
+        " body_bytes_received=" + std::to_string(total_ - remaining_) + " body_bytes_declared=" + std::to_string(total_);
+}
+
 bool ParameterFrameDecoder::Consume(PendingLineBuffer& pending, std::size_t max_line_bytes, std::size_t charged) {
     while (!complete()) {
         if (phase_ == Phase::kHeader) {

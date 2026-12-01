@@ -153,6 +153,8 @@ class ParameterFrameDecoder {
     [[nodiscard]] std::size_t retained_capacity() const noexcept { return value_.capacity(); }
     // The lengths the headers of kept frames gave so far.
     [[nodiscard]] std::size_t kept_bytes() const noexcept { return kept_; }
+    // A deadline diagnostic, using the existing counters for kept and drained frames.
+    [[nodiscard]] std::string DescribeProgress() const;
   private:
     enum class Phase { kHeader, kBody, kTerminator };
     void FinishFrame();
