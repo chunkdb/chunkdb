@@ -27,11 +27,13 @@
 #include "chunkdb/server_defaults.hpp"
 #include "chunkdb/server.hpp"
 #include "server_socket.hpp"
+#include "server_tls.hpp"
 #include "audit_log.hpp"
 #include "crypto.hpp"
 #include "decimal.hpp"
 #include "scram.hpp"
 #include "secret_file.hpp"
+#include "replication_group.hpp"
 #include "user_registry.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/uri.hpp"
@@ -127,6 +129,10 @@ void PrintUsage() {
         << "      The first administrator, created when the data directory has no users\n"
         << "      (also CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD).\n"
         << "  --data-dir <path>\n"
+        << "  --print-replication-genesis\n"
+        << "      Print the genesis SHA-256 of a stopped standalone data directory and exit.\n"
+        << "  --replication-bootstrap <path> --replication-member <id>\n"
+        << "      Bootstrap fenced group membership from a checked offline copy.\n"
         << "  --read-only\n"
         << "      Serve the data directory, or a completed backup, without writing to it;\n"
         << "      statements that change anything are refused.\n"
@@ -169,6 +175,9 @@ int main(int argc, char** argv) {
         chunkdb::ServerConfig server_config;
         chunkdb::StoreConfig store_config;
         chunkdb::WalArchiveConfig wal_archive;
+        std::filesystem::path replication_bootstrap;
+        std::string replication_member;
+        bool print_replication_genesis = false;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
@@ -315,6 +324,14 @@ int main(int argc, char** argv) {
                 admin_password_file = require_value("--admin-password-file");
             } else if (arg == "--data-dir") {
                 store_config.data_dir = require_value("--data-dir");
+            } else if (arg == "--print-replication-genesis") {
+                print_replication_genesis = true;
+            } else if (arg == "--replication-bootstrap") {
+                replication_bootstrap = require_value("--replication-bootstrap");
+                if (replication_bootstrap.empty()) throw std::invalid_argument("--replication-bootstrap must not be empty");
+            } else if (arg == "--replication-member") {
+                replication_member = require_value("--replication-member");
+                if (replication_member.empty()) throw std::invalid_argument("--replication-member must not be empty");
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
             } else if (arg == "--archive-dir") {
@@ -387,6 +404,14 @@ int main(int argc, char** argv) {
         chunkdb::SetLogLevel(log_level);
 
         engine_config.require_auth = auth_mode == "scram";
+        if (print_replication_genesis) {
+            if (!replication_bootstrap.empty() || !replication_member.empty())
+                throw std::invalid_argument("print the replication genesis before specifying bootstrap flags");
+            chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
+            const auto digest = chunkdb::PrintReplicationGenesis(store_config.data_dir);
+            std::cout << digest << '\n';
+            return 0;
+        }
         // The first administrator, used only when the data directory has no
         // users yet.
         std::optional<std::pair<std::string, chunkdb::scram::Verifier>> first_admin;
@@ -550,6 +575,18 @@ int main(int argc, char** argv) {
         catalog_config.min_free_disk_bytes = min_free_disk_bytes;
         catalog_config.disk_check_interval = std::chrono::milliseconds(disk_check_ms);
         catalog_config.wal_archive = wal_archive;
+        catalog_config.replication_bootstrap = std::move(replication_bootstrap);
+        catalog_config.replication_member = std::move(replication_member);
+        std::shared_ptr<ssl_ctx_st> prepared_tls;
+        catalog_config.replication_transport_check = [&] {
+            if (!engine_config.require_auth || !server_config.tls_enabled)
+                throw std::invalid_argument("managed replication requires SCRAM authentication and a TLS listener");
+#ifdef CHUNKDB_WITH_OPENSSL
+            prepared_tls = std::shared_ptr<SSL_CTX>(chunkdb::server_detail::BuildTlsContext(server_config), SSL_CTX_free);
+#else
+            throw std::invalid_argument("managed replication requires a server built with TLS");
+#endif
+        };
         std::shared_ptr<chunkdb::TableCatalog> catalog;
         try {
             catalog = std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config));
@@ -568,14 +605,15 @@ int main(int argc, char** argv) {
             std::array<std::uint8_t, 32> secret{};
             std::copy(secret_bytes.begin(), secret_bytes.end(), secret.begin());
             engine_config.users =
-                std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, std::move(first_admin), secret, read_only);
+                std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, std::move(first_admin), secret,
+                    catalog->access_mode() == chunkdb::AccessMode::kReadOnly);
         }
         if (audit_log_path.has_value()) {
             engine_config.audit = std::make_shared<chunkdb::AuditLog>(*audit_log_path);
         }
         const auto audit = engine_config.audit;
         auto engine = std::make_shared<chunkdb::CommandEngine>(engine_config, catalog);
-        chunkdb::ChunkServer server(server_config, engine);
+        chunkdb::ChunkServer server(server_config, engine, std::move(prepared_tls));
 
         std::signal(SIGINT, OnSignal);
         std::signal(SIGTERM, OnSignal);

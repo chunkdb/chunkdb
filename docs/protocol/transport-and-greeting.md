@@ -51,7 +51,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `max_line_bytes` | Configured request-line limit. |
 | `max_parameters` | 65535. |
 | `max_area_chunks` | Configured requested cells per area or page; default 4096. |
-| `max_response_bytes` | Configured complete area or point-list response bytes; default 67108864. |
+| `max_response_bytes` | Configured reply byte limit for GET AREA, all GET BLOCKS forms, AGGREGATE and replies with RETURNING rows. Default 67108864. |
 | `max_scan_limit` | 1024. |
 | `server_signature` | Bulk SCRAM `v=<signature>`, or null without authentication. |
 | `connection_id` | Nonzero unsigned process-local connection identifier. |

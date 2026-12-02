@@ -77,7 +77,8 @@ struct ServerConfig {
 
 class ChunkServer {
   public:
-    ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> engine);
+    ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> engine,
+        std::shared_ptr<ssl_ctx_st> prepared_tls = {});
     ~ChunkServer();
 
     void Run();
@@ -132,7 +133,7 @@ class ChunkServer {
     // Null unless the server was built with TLS support and TLS is enabled.
     // Replaced by ReloadTls under tls_context_mutex_; a session takes its
     // own reference when it is created.
-    ssl_ctx_st* tls_context_ = nullptr;
+    std::shared_ptr<ssl_ctx_st> tls_context_{};
     std::mutex tls_context_mutex_;
 
 #ifdef _WIN32

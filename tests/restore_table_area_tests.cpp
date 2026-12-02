@@ -3,7 +3,10 @@
 // offline to a data directory as a new table; an area that splits a commit
 // needs --allow-split.
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -19,6 +22,8 @@
 #include "catalog_revision.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "slot_watch.hpp"
+#include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
@@ -176,6 +181,49 @@ void Areas(const Fixture& f) {
     assert(f.Run(f.Args("--table t --as cube --area 0 0 0 TO 1 1 1", target), &output) == 1 && Contains(output, "dimensions"));
 }
 
+void AreaResumeAtBackupCut(const Fixture& f) {
+    const auto backup = ReadBackupRecord(f.backup);
+    const auto cut = std::find_if(backup.tables.begin(), backup.tables.end(), [](const auto& table) { return table.name == "t"; });
+    assert(cut != backup.tables.end());
+    const auto check = [&](const std::filesystem::path& target, std::string_view bounds, bool discarded) {
+        std::string output;
+        assert(f.Run(f.Args("--table t --area " + std::string(bounds), target), &output) == 0);
+        CatalogConfig config;
+        config.data_dir = target;
+        auto catalog = std::make_shared<TableCatalog>(config);
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+        Reply(engine.Execute(session, "GET BLOCK 0 0 FROM t\r\n"), "*1\r\n:1\r\n");
+        Reply(engine.Execute(session, "GET BLOCK 10 10 FROM t\r\n"), discarded ? "_\r\n" : "*1\r\n:3\r\n");
+        const auto epoch = catalog->Require("t")->store_id();
+        assert(epoch != cut->epoch);
+        const auto after = " AFTER " + StoreIdHex(cut->epoch) + " " + std::to_string(cut->revision) + "\r\n";
+        const auto lineage = "$32\r\n" + StoreIdHex(cut->epoch) + "\r\n:" + std::to_string(cut->revision) + "\r\n";
+        const auto reply = engine.Execute(session, "WATCH t" + after);
+        assert(reply.starts_with('%') && session.watch);
+        const auto push = session.watch->Next(std::chrono::milliseconds{0});
+        if (discarded) {
+            assert(push && push->kind == FeedEntry::Kind::kResync && push->position.epoch == epoch);
+            assert(push->protocol_frame->ends_with(lineage));
+
+            SessionState slot;
+            assert(engine.Execute(slot, "HELLO 3\r\n").starts_with('%'));
+            Reply(engine.Execute(slot, "CREATE SLOT 'resume' ON t\r\n"), "+OK\r\n");
+            assert(engine.Execute(slot, "WATCH t SLOT 'resume'" + after).starts_with('%') && slot.slot_watch);
+            slot.slot_watch->Activate();
+            slot.slot_watch->WorkStep();
+            const auto slot_resync = slot.slot_watch->Take(SIZE_MAX);
+            assert(slot_resync && slot_resync->bytes->starts_with(">5\r\n$6\r\nresync\r\n") && slot_resync->bytes->ends_with(lineage));
+        } else {
+            assert(!push && session.watch->position() == (FeedPosition{epoch, cut->revision}));
+        }
+    };
+    // Neither area splits a commit. Only the first drops a populated chunk.
+    check(f.root / "resume-cropped", "0 0 TO 3 0", true);
+    check(f.root / "resume-complete", "0 0 TO 7 7", false);
+}
+
 void MarksExistingCatalogAtPublication(const Fixture& f) {
     const auto target = f.root / "catalog-revision";
     std::string output;
@@ -277,6 +325,7 @@ int main(int argc, char** argv) {
     const Fixture f(std::filesystem::absolute(argv[1]).string());
     WholeTable(f);
     Areas(f);
+    AreaResumeAtBackupCut(f);
     MarksExistingCatalogAtPublication(f);
     Usage(f);
     CompetingDestination(f);

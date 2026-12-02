@@ -101,6 +101,11 @@ Participants ValidateParticipants(const std::filesystem::path& root, const Featu
     const auto directory = ReadDataDirManifest(root);
     if (!directory || directory->data_dir_id != journal.data_dir_id) Bad("data-directory identity changed");
     RequireOpenableFeatures(directory->features, AccessMode::kReadWrite);
+    if ((directory->features.incompat & kFeatureQuorumFailover) != 0U &&
+        (journal.feature != kFeatureQuorumFailover || directory->replication_membership))
+        Bad("managed replication forbids feature activation after bootstrap");
+    if (journal.feature == kFeatureQuorumFailover && !journal.tables.empty() && !directory->commit_owner)
+        Bad("replication with tables requires checked commit_groups catalog ownership");
     if (directory->commit_owner || journal.feature == kFeatureCommitGroups)
         CommitOwnerBootstrap::ValidateManagedDirectories(root);
     if (journal.feature == kFeatureCommitGroups && directory->commit_owner && directory->commit_owner != journal.commit_owner)
@@ -216,6 +221,8 @@ void WriteFeatureActivationJournal(const std::filesystem::path& root, const Feat
 
 void CompleteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal,
     const ProcessLock* exclusive_lock) {
+    if (journal.feature == kFeatureQuorumFailover && !exclusive_lock)
+        Bad("replication activation requires the exclusive writer lock");
     auto participants = ValidateParticipants(root, journal);
     const auto decision = ReadFeatureActivationJournal(root);
     if (!decision || *decision != journal) Bad("decision identity changed");

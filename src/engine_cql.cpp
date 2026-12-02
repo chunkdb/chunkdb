@@ -66,6 +66,7 @@
 #include "returning.hpp"
 #include "statement_control.hpp"
 #include "replication_push.hpp"
+#include "replication_group.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_block_memory.hpp"
 #include "txn_block_rows.hpp"
@@ -1422,6 +1423,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ShowUsers>(statement) || std::holds_alternative<cql::ShowSlots>(statement) ||
            std::holds_alternative<cql::ShowMigrations>(statement) || std::holds_alternative<cql::ShowMetrics>(statement) ||
            std::holds_alternative<cql::ShowStatus>(statement) ||
+           std::holds_alternative<cql::ShowReplicationGroup>(statement) ||
+           std::holds_alternative<cql::ReplicationHello>(statement) ||
            std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
            std::holds_alternative<cql::ReloadTls>(statement) || std::holds_alternative<cql::Ping>(statement) ||
            std::holds_alternative<cql::Commit>(statement) || std::holds_alternative<cql::Rollback>(statement) ||
@@ -1704,6 +1707,8 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ShowMetrics&) { info.verb = "SHOW METRICS"; },
             [&](const cql::ReloadTls&) { info.verb = "RELOAD TLS"; info.audit_event = "reload_tls"; },
             [&](const cql::ShowStatus&) { info.verb = "SHOW STATUS"; },
+            [&](const cql::ShowReplicationGroup&) { info.verb = "SHOW REPLICATION GROUP"; },
+            [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
             [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
             [&](const cql::ShowConnections&) { info.verb = "SHOW CONNECTIONS"; },
             [&](const cql::Cancel& cancel) {
@@ -2355,12 +2360,22 @@ std::string CommandEngine::ExecuteStatement(
                 "the statement takes " + std::to_string(parsed.parameters) + " parameters, got " +
                     std::to_string(parameters.size()));
         }
-        if (catalog_->access_mode() == AccessMode::kReadOnly && !AvailableReadOnly(parsed.statement)) {
-            StatementLogInfo described;
-            DescribeStatement(parsed.statement, described);
-            return Protocol::Error(
-                "INVALID_ARGUMENT",
-                std::string(described.verb) + " is not available: the server opened its data directory read-only");
+        if (catalog_->access_mode() == AccessMode::kReadOnly) {
+            if (session.replication_peer && !std::holds_alternative<cql::Ping>(parsed.statement) &&
+                !std::holds_alternative<cql::ReplicationHello>(parsed.statement)) {
+                return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
+                    {{"reason", "peer_connection"}});
+            }
+            if (!AvailableReadOnly(parsed.statement)) {
+                if (catalog_->replication_group())
+                    return Protocol::Error("INVALID_ARGUMENT", "managed replication has fenced writes",
+                        {{"reason", "replication_fenced"}});
+                StatementLogInfo described;
+                DescribeStatement(parsed.statement, described);
+                return Protocol::Error(
+                    "INVALID_ARGUMENT",
+                    std::string(described.verb) + " is not available: the server opened its data directory read-only");
+            }
         }
         if (session.transaction != nullptr && session.transaction->aborted.has_value() && !SessionControl(parsed.statement)) {
             // Ended by a conflict: only COMMIT or ROLLBACK closes it.
@@ -4424,6 +4439,32 @@ std::string CommandEngine::ExecuteStatement(
                     RequireRightOnEveryTable(session, Right::kAdmin);
                     (void)catalog_->EnableFeature(enable.name);
                     return Protocol::SimpleString("OK");
+                },
+                [&](const cql::ShowReplicationGroup&) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireMonitor(session);
+                    std::string reply;
+                    AppendReplicationGroup(reply, catalog_->replication_group(), true);
+                    return reply;
+                },
+                [&](const cql::ReplicationHello& hello) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    const auto* group = catalog_->replication_group();
+                    if (!group || !group->membership)
+                        return Protocol::Error("INVALID_ARGUMENT", "replication peer admission is fenced",
+                            {{"reason", "replication_fenced"}});
+                    std::string reply;
+                    AppendReplicationGroup(reply, group, false);
+                    const auto admitted = group->AdmitPeer(session.user,
+                        config_.require_auth && session.channel_bound_login, hello.group, hello.member,
+                        hello.genesis, hello.roster, session.replication_peer);
+                    if (admitted == ReplicationGroup::Admission::kMismatch)
+                        return Protocol::Error("AUTH_FAILED", "peer identity or bootstrap does not match",
+                            {{"reason", "peer_mismatch"}});
+                    if (admitted == ReplicationGroup::Admission::kDuplicate)
+                        return Protocol::Error("INVALID_ARGUMENT", "a peer connection already holds this member",
+                            {{"reason", "duplicate_peer"}});
+                    return reply;
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

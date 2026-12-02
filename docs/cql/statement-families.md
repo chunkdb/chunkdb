@@ -13,7 +13,7 @@ Run the examples in order as the first administrator in the [chunk-cli shell](..
 | [Transactions](../reference/transactions/transaction-statements.md) | Read a consistent view with BEGIN READ ONLY and COMMIT. BEGIN also opens a read-write transaction, and ROLLBACK discards pending changes. |
 | [Change feed](../reference/FEED.md) | Create a durable slot with CREATE SLOT. The family also includes WATCH, WATCH AREA, WATCH CATALOG, WATCH REPLICATION, ACK, UNWATCH, DROP SLOT, SHOW SLOTS, APPLY, APPLY CATALOG, and SHOW APPLIED CATALOG. |
 | [Users and rights](../reference/users/user-statements.md) | Check login identities and grants with SHOW USERS. Use CREATE USER, ALTER USER, DROP USER, GRANT, and REVOKE to manage them. |
-| [Server](../reference/SERVER.md) | Check connectivity with PING. This family also includes FLUSH WAL, SHOW METRICS, BACKUP TO, BACKUP STREAM, RESTORE TABLE, RELOAD TLS, SHOW CONNECTIONS, CANCEL, and KILL CONNECTION. |
+| [Server](../reference/SERVER.md) | Check connectivity with PING. This family also includes FLUSH WAL, SHOW METRICS, SHOW REPLICATION GROUP, BACKUP TO, BACKUP STREAM, RESTORE TABLE, RELOAD TLS, SHOW CONNECTIONS, CANCEL, and KILL CONNECTION. |
 
 ## Create, write, and read a grid
 ```cql docs-check

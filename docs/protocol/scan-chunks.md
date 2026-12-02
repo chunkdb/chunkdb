@@ -11,3 +11,4 @@ Its rows are `[coordinates..., chunk_version]`, with a form-or-null appended und
 Rows ascend by cx, then cy, then cz.
 SINCE compares stored producing revisions, includes retained deletions and refuses a revision below the deletion floor with `RESYNC_REQUIRED reason=history_lost floor=... epoch=...`, adding `current` when known.
 A SCAN CHUNKS with SINCE requires WITH DATA when it uses WHERE or BLOCKS.
+LIMIT defaults to 1024 and accepts 1 through 1024. The scan uses a fixed 67108864-byte data budget. It can end a page early, or return OUT_OF_RANGE when the first candidate alone exceeds that budget. The server returns INVALID_ARGUMENT if the encoded rows exceed the scan response limit.

@@ -1132,7 +1132,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
         if (server_.config_.tls_enabled) {
             if (connection.tls == nullptr) {
                 std::lock_guard lock(server_.tls_context_mutex_);
-                connection.tls = SSL_new(server_.tls_context_);
+                connection.tls = SSL_new(server_.tls_context_.get());
                 if (!connection.tls) return false;
                 SSL_set_fd(connection.tls, static_cast<int>(connection.socket));
             }

@@ -16,8 +16,9 @@ The `tag` in a change or chunks push is bulk bytes (possibly empty) for a tagged
 A schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
 The trailing `messages` element is specific to change and chunks pushes. Replication commits carry ten elements.
 Resync lineage fields are null when no parent lineage is recorded.
+After an offline area restore that discards chunk state, WATCH AFTER from the backed-up epoch receives `resync` even at the backup cut. The push still includes the recorded parent epoch and fork revision.
 
-Rows are in schema order. Change rows use the [reply types above](reply-encoding.md). Null denotes absent rows or NULL values and an anonymous user.
+Block rows follow the requested COLUMNS order, or schema order when there is no projection. Chunk metadata rows follow their schema order. Change rows use the [reply types](reply-encoding.md). Null denotes absent rows or NULL values and an anonymous user.
 In ordinary changes, coordinates beyond int64 absolute range are represented as `[chunk_coordinate, local_block_offset]` on that axis.
 One transaction forms one change. AREA keeps chunks inside any listed area, and a partitioned watch keeps chunks of the partitions it holds above their saved positions.
 AREA drops a change that keeps no matching data, along with its message. Without AREA, COLUMNS, NO BEFORE and CHUNKS preserve messages even when there are no blocks.
