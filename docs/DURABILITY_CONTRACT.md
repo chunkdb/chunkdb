@@ -11,6 +11,7 @@ Durability means an acknowledged change survives a process crash or power loss o
 - <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
+- [Replication group bootstrap durability](durability/replication-group.md)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
 - <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
 - <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)

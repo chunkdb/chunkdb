@@ -15,6 +15,7 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)
+- [Replication group membership and peer admission](protocol/replication-group.md)
 - <a name="wal-archive-restore"></a>[WAL archive restore](protocol/wal-archive-restore.md)
 - <a name="parameters"></a>[Parameters](protocol/parameters.md)
 - <a name="read-metadata"></a>[Read metadata](protocol/read-metadata.md)

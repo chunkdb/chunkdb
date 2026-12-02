@@ -1,7 +1,7 @@
 # Server flags
 
 `chunkdb_server --help` (or `-h`) prints the accepted options.
-`--background-maintenance`, `--read-only` and `--help` take no value. Other flags take the following argument as their value.
+`--background-maintenance`, `--read-only`, `--print-replication-genesis` and `--help` take no value. Other flags take the following argument as their value.
 Numeric flags take decimal digits within their documented bounds and the range of the corresponding setting. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
 
 ## Connection and authentication
@@ -53,6 +53,16 @@ Use [Users and rights](USERS.md) for password changes and offline recovery.
 
 A source address is an IPv4 address or an IPv6 /64.
 A successful login from a source address clears the failures of its own user name only.
+
+## Replication group
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, print its genesis SHA-256, and exit. |
+| `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
+| `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
+
+Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only`, multiple-process access, or WAL archiving. The server validates TLS before publishing or recovering membership. Managed members serve reads with writes and elections fenced even when the bootstrap flags are omitted. [Bootstrap a group](reference/server/replication-group.md)
 
 ## TLS
 
@@ -108,6 +118,7 @@ These events are recorded:
 | `restore_table`, `swap_tables` | RESTORE TABLE, with the new table, and SWAP TABLES, with both tables as `a,b`. |
 | `reload_tls` | RELOAD TLS. |
 | `enable_feature` | ENABLE FEATURE. |
+| `replication_hello` | REPLICATION HELLO peer admission. |
 | `migrate` | MIGRATE, with the table its statement names. |
 | `create_slot`, `drop_slot` | Durable feed slot statements. |
 | `cancel`, `kill_connection` | CANCEL and KILL CONNECTION, with the connection they name. |

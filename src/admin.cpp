@@ -13,6 +13,7 @@
 #include "commit_owner_bootstrap.hpp"
 #include "feature_flags.hpp"
 #include "process_lock.hpp"
+#include "replication_group.hpp"
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -57,6 +58,7 @@ void ResetPassword(const std::filesystem::path& data_dir, const std::string& use
     if (const auto users = ReadUsersFileImage(data_dir)) ValidateUsersImage(*users);
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
+    RequireStandaloneMutation(data_dir);
     // The reset writes where a read-write open writes, so it admits only what
     // such an open admits, before recovery changes anything.
     if (const auto root = ReadDataDirManifest(data_dir)) RequireOpenableFeatures(root->features, AccessMode::kReadWrite);
@@ -109,6 +111,7 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
     }
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
+    RequireStandaloneMutation(data_dir);
     // The revision survey would miss a table parked by a pending swap.
     RequireNoPendingTableSwap(data_dir);
     const auto survey = SurveyRevisions(data_dir, findings);
@@ -258,6 +261,7 @@ QuarantinedChunk QuarantineChunk(const std::filesystem::path& data_dir, const st
         throw std::invalid_argument("the directory " + data_dir.string() + " is not a chunkdb data directory");
     const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
+    RequireStandaloneMutation(data_dir);
     const auto directory = ReadDataDirManifest(data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
     RequireNoPendingTableSwap(data_dir);
