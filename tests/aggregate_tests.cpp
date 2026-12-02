@@ -21,6 +21,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "login_helpers.hpp"
 #include "statement_control.hpp"
 #include "test_utils.hpp"
 
@@ -186,6 +187,27 @@ void Refusals() {
     assert(missing.find("DESCRIBE") == missing.rfind("DESCRIBE"));
     Error(f.Run("AGGREGATE CHUNK 0 0 FROM missing COUNT(*)"), "NO_TABLE");
     Error(f.Run("AGGREGATE AREA 1 0 TO 0 0 FROM t COUNT(*)"), "INVALID_ARGUMENT");
+}
+
+void ReadGrant() {
+    test::ScopedTempDir directory("chunkdb-aggregate-rights");
+    CatalogConfig config;
+    config.data_dir = directory.path();
+    config.background_maintenance = false;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    const auto users = test::MakeUsers(directory.path(), "admin", "admin-password");
+    CommandEngine engine(EngineConfig{.users = users}, catalog);
+    SessionState admin, reader;
+    assert(test::LoginOnEngine(engine, admin, "admin", "admin-password").starts_with('%'));
+    Same(engine.Execute(admin, "CREATE TABLE t (v u8) CHUNK 2 x 2\r\n"), "+OK\r\n");
+    const std::array<std::uint8_t, 16U> salt{};
+    const auto verifier = scram::FormatVerifier(test::PrepareLoginVerifier("pw", salt, scram::kMinIterations));
+    Same(engine.Execute(admin, "CREATE USER reader VERIFIER '" + verifier + "'\r\n"), "+OK\r\n");
+    assert(test::LoginOnEngine(engine, reader, "reader", "pw").starts_with('%'));
+    constexpr auto aggregate = "AGGREGATE CHUNK 0 0 FROM t COUNT(*)\r\n";
+    Error(engine.Execute(reader, aggregate), "NO_TABLE");
+    Same(engine.Execute(admin, "GRANT READ ON t TO reader\r\n"), "+OK\r\n");
+    Same(engine.Execute(reader, aggregate), Map({{"count(*)", UInt(0U)}}));
 }
 
 void Bounds() {
@@ -534,6 +556,7 @@ int main() {
     Floats();
     ByChunk();
     Refusals();
+    ReadGrant();
     Bounds();
     Transactions();
     MetaOnlyChunk();

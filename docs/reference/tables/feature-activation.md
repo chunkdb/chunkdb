@@ -9,6 +9,7 @@ Its protected snapshot refuses unhealthy serving state instead of guessing wheth
 
 New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, `slot_partitions`, `write_tags`, and `catalog_apply`.
 `commit_groups` installs the INACTIVE [commit owner](../../storage-format/commit-group-owner.md#commit-group-owner). [Transactions](../transactions/transaction-statements.md) can read several tables and commit writes to one.
+COMMIT makes its writes [durable in every table mode](../../durability/write-acknowledgements.md).
 `catalog_revision` keeps the [catalog revision](../feed/watch-catalog.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.

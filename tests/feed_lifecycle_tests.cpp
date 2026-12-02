@@ -1021,6 +1021,16 @@ void ProjectionGroupsShareTheBudget() {
     std::vector<std::unique_ptr<FeedSubscription>> others;
     for (std::int64_t i = 1; i < 64; ++i) others.push_back(table->SubscribeFeed({.areas = {FeedArea{{i, i}, {i, i}}}}));
     assert(alone.expired());
+    assert(Next(*slow)->kind == FeedEntry::Kind::kChange);
+    // A fresh projection that exceeds this share cannot be reused by a peer.
+    write();
+    {
+        const auto first = Next(*fast);
+        const auto second = Next(*slow);
+        assert(first->kind == FeedEntry::Kind::kChange && second->kind == FeedEntry::Kind::kChange);
+        assert(first != second && first->position == second->position);
+        assert(first->protocol_frame && second->protocol_frame && *first->protocol_frame == *second->protocol_frame);
+    }
     others.clear();
     // An item that still fits the share goes once the ring floor has passed it.
     write();

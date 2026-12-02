@@ -573,23 +573,28 @@ std::vector<std::uint8_t> LoadChunkImageFile(
     input.seekg(0, std::ios::end);
     const auto end = input.tellg();
     if (end < 0) throw std::runtime_error("failed to measure chunk image: " + path.string());
-    const auto file_size = static_cast<std::uint64_t>(end);
-    if (file_size < 12U) throw std::runtime_error("chunk image too small: " + path.string());
+    return ReadChunkImageStream(input, static_cast<std::uint64_t>(end), path, geometry, coord, store_id, store_features);
+}
+
+std::vector<std::uint8_t> ReadChunkImageStream(
+    std::istream& input, std::uint64_t file_size, const std::filesystem::path& label,
+    const Geometry& geometry, ChunkCoord coord, const StoreId& store_id, FeatureFlags store_features) {
+    if (file_size < 12U) throw std::runtime_error("chunk image too small: " + label.string());
     input.seekg(0, std::ios::beg);
     const auto read_exact = [&](std::uint8_t* bytes, std::size_t count) {
         input.read(reinterpret_cast<char*>(bytes), static_cast<std::streamsize>(count));
         if (input.gcount() != static_cast<std::streamsize>(count))
-            throw std::runtime_error("short read of chunk image: " + path.string());
+            throw std::runtime_error("short read of chunk image: " + label.string());
     };
     std::vector<std::uint8_t> bytes(12U);
     read_exact(bytes.data(), bytes.size());
     if (std::memcmp(bytes.data(), kImageMagic, kImageMagicSize) != 0)
-        throw std::runtime_error("chunk image magic mismatch: " + path.string());
+        throw std::runtime_error("chunk image magic mismatch: " + label.string());
     if (ReadLe16(bytes, 8U) == 1U) throw EarlierDevelopmentFormatError();
     if (ReadLe16(bytes, 8U) != kImageFormatVersion)
-        throw std::runtime_error("unsupported chunk image version: " + path.string());
+        throw std::runtime_error("unsupported chunk image version: " + label.string());
     if (file_size > kMaxChunkImageFileBytes)
-        throw std::runtime_error("chunk image exceeds file byte limit: " + path.string());
+        throw std::runtime_error("chunk image exceeds file byte limit: " + label.string());
     const auto count = ReadLe16(bytes, 10U);
     if (count > kImageMaxSections) throw std::runtime_error("chunk image has too many sections");
     const auto header_size = ChunkImageHeaderBytes(geometry.dims(), count);

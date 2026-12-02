@@ -88,7 +88,7 @@ CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `
 The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.
 The frontier can include terminal gaps from abandoned reservations and recovery.
 Read-only servers return null for revision because they cannot establish the writer's completed frontier.
-A fenced table also returns null for revision.
+DESCRIBE of a fenced table with available metadata also returns null for revision.
 The `dims` field is 2 or 3 and determines coordinate and geometry tuple lengths.
 The `chunk_columns` list uses the same column-description maps as `columns`.
 

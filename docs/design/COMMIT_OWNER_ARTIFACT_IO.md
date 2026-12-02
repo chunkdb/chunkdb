@@ -106,6 +106,8 @@ On failure, uncertain private or digest names are retained without unlink or rep
 ## Inventory objects
 
 Journal inventories (kind 9) and ID inventories (kind 10) are digest-named objects in `chunkdb.groups.objects` and keep their native [CKGC and CKID encodings](COMMIT_GROUP_FORMAT.md#journal-header-and-certified-inventory) without an owner envelope.
+
+The point verifier reads selected immutable seals from the same scoped namespace under their raw SHA-256 names. It checks the measured extent and native CKGR header before allocating the bounded record, checks the raw digest, and decodes the exact nested decision. The seal and object directory stay pinned until the verifier rechecks their native bindings. The selected group binds the nested decision digest independently of the seal digest.
 A kind 9 reference must name exactly 128 bytes; a kind 10 reference must name between 164 bytes and the ID-inventory ceiling.
 Both readers require the measured extent to equal the reference before any body read.
 A kind 10 reader admits its 160-byte header against the expected journal context and requires the declared extent to equal the measured extent before allocating the complete buffer.
@@ -123,9 +125,13 @@ A no-replace hard-link fallback leaves the stage link as a second name of the li
 A returned file pins the journal directory and the leaf; on Windows the directory handle denies delete sharing while it lives.
 A writable file appends only at an end it admitted itself: its own creation or appends, or a scan from disk with no tail.
 A refused scan withdraws any end that the file admitted before it.
+The scan that admits an append end takes no callback. Only the read-only recovery scan delivers provisional records to a visitor.
 An append requires the measured extent to equal that end, admits the complete record against the directory and the group rules of the generation, and writes it without syncing; a separate sync makes it durable.
 A failed write or sync fences that file object; only a fresh object whose scan from disk admits a new end can append again.
 Read-only views open both handles without write rights and refuse append and sync.
+The recovery journal scan and live membership join each open private scratch on their first indexed entry in the system temporary directory. POSIX unlinks the name before use, and Windows opens the file with delete-on-close. Scratch files are never selected by an owner root. Scratch I/O or validation failure refuses the observation.
+The native rollback proof reader opens the canonical image and WAL relative to a pinned table and large-chunk directory without following redirects. It measures and validates a borrowed stream on the same handle, then rechecks the names, extents and proof digests before returning. The WAL stream exposes only the certified prefix to its parser.
+For an empty anchor the reader rechecks image absence and reads the checked coordinate inventory and the one committed log prefix it selects for the member. It rechecks the inventory's full digest and the log's committed prefix digest on their pinned handles. It retains only the requested coordinate's history and leaves uncommitted bytes untouched.
 Tail truncation is not implemented, so a generation with a tail above the cut cannot be appended to in this build.
 
 ## Canonical INACTIVE root
@@ -166,7 +172,7 @@ Crash children stop after the stage, leaf and directory syncs of journal creatio
 Journal append crash children stop after each decision and receipt append and sync, and after the inventory temporary, published file and directory syncs.
 The journal file's post-sync observer drives both sync stops. Append stops and inventory staging check the number of journal syncs already completed.
 Reopening against the original inventory finds only uncertified records beyond its original cut. A visible new inventory checks against the exact complete journal prefix and remains unselected under the canonical INACTIVE root.
-Failed journal writes and changes during a native journal scan have review coverage only.
+The coordinator recovery-input case checks a journal append during the native scan and verifies refusal before WAL discovery. The same case checks a later change in extent and a byte-identical replacement of the journal generation. Failed journal writes have review coverage only.
 Live-WAL discovery tests cover an append to an open WAL and, on POSIX, replacement of its canonical name during the scan. They also replace an already visited WAL while a later table is being scanned and require the final binding check to refuse it.
 Isolated omission controls target no-follow and native type admission, digest and measured-length checks, namespace scope, correct writer ownership and publication ordering.
 Pure identity checks distinguish equal low 64-bit IDs with different upper halves, and native Windows hard links and distinct files validate the full identity query.

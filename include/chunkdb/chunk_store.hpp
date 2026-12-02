@@ -241,6 +241,8 @@ using StoreId = std::array<std::uint8_t, 16>;
 struct TableLineage {
     StoreId parent_epoch{};
     std::uint64_t fork_revision = 0U;
+    // The source cut identifies the backup but cannot resume a consumer.
+    bool partial_restore = false;
     friend bool operator==(const TableLineage&, const TableLineage&) = default;
 };
 

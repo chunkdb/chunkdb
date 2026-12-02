@@ -1017,11 +1017,14 @@ void TestLineageManifestCodec() {
     const auto original_options = manifest.options;
     for (const auto revision : {std::uint64_t{0}, UINT64_MAX}) {
         manifest.lineage->fork_revision = revision;
-        const auto bytes = chunkdb::SerializeStoreManifest(manifest);
-        const auto decoded = chunkdb::ParseStoreManifest(bytes);
-        assert(decoded.lineage == manifest.lineage);
-        assert(decoded.options == original_options);
-        assert(chunkdb::SerializeStoreManifest(decoded) == bytes);
+        for (const bool partial : {false, true}) {
+            manifest.lineage->partial_restore = partial;
+            const auto bytes = chunkdb::SerializeStoreManifest(manifest);
+            const auto decoded = chunkdb::ParseStoreManifest(bytes);
+            assert(decoded.lineage == manifest.lineage);
+            assert(decoded.options == original_options);
+            assert(chunkdb::SerializeStoreManifest(decoded) == bytes);
+        }
     }
     auto decoded = chunkdb::ParseStoreManifest(chunkdb::SerializeStoreManifest(manifest));
     decoded.features.compat = 1U << 9U;
@@ -1066,6 +1069,10 @@ void TestLineageManifestCodec() {
     refuse(bad, "parent epoch has invalid length");
     bad = raw_pair; bad[22] = 7; bad.pop_back();
     refuse(bad, "fork revision has invalid length");
+    bad = raw_pair; bad[22] = 9; bad.push_back(0U);
+    refuse(bad, "partial restore marker is invalid");
+    bad.back() = 2U;
+    refuse(bad, "partial restore marker is invalid");
     bad = raw_pair; std::fill(bad.begin() + 4, bad.begin() + 20, 0U);
     refuse(bad, "parent epoch is zero");
     bad = raw_pair; std::copy(epoch.begin(), epoch.end(), bad.begin() + 4);
