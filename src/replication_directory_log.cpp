@@ -14,6 +14,9 @@ namespace chunkdb {
 namespace {
 
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'R', 'L'};
+constexpr std::array<std::uint8_t, 4> kAppliedMagic{'C', 'K', 'M', 'P'};
+constexpr std::size_t kAppliedBytes = 140U;
+constexpr std::size_t kAppliedIndexOffset = 96U;
 constexpr std::size_t kHeaderBytes = 108U;
 constexpr std::size_t kCrcBytes = 4U;
 constexpr std::size_t kEntryHeaderBytes = 20U;
@@ -22,6 +25,20 @@ constexpr std::size_t kMaxEntries = 65536U;
 
 [[noreturn]] void InvalidLog(const char* detail) {
     throw std::runtime_error(std::string("replication directory log: ") + detail);
+}
+
+crypto::Sha256Digest ExtendPrefix(const crypto::Sha256Digest& prefix, const DirectoryLogEntry& entry) {
+    std::vector<std::uint8_t> header;
+    header.reserve(kEntryHeaderBytes);
+    WriteLe64(header, entry.position.term);
+    WriteLe64(header, entry.position.index);
+    WriteLe32(header, static_cast<std::uint32_t>(entry.payload.size()));
+    crypto::Sha256 hash;
+    hash.Update("chunkdb replication applied prefix v1");
+    hash.Update(prefix);
+    hash.Update(header);
+    hash.Update(entry.payload);
+    return hash.Finish();
 }
 
 std::size_t CountBytes(std::span<const DirectoryLogEntry> entries, std::size_t used) {
@@ -47,7 +64,7 @@ void ReplicationDirectoryLog::Initialize(const std::filesystem::path& root, cons
         InvalidLog("initialization would replace a published file");
     ReplicationDirectoryLog log(path, directory, membership);
     log.inventory_digest_ = inventory;
-    log.Publish({}, 0U, 0U);
+    log.Publish({}, 0U);
 }
 
 std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::filesystem::path& root,
@@ -55,6 +72,8 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
     const auto path = root / kReplicationDirectoryLogName;
     const auto input = ReadOptionalRegularFile(path, kMaxLogBytes, "replication directory log");
     if (!input) {
+        if (std::filesystem::symlink_status(root / kReplicationAppliedName).type() != std::filesystem::file_type::not_found)
+            InvalidLog("applied position requires a committed directory log");
         if (manifest.replication_log_required) InvalidLog("required file is missing");
         return std::nullopt;
     }
@@ -73,10 +92,9 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
         InvalidLog("file belongs to another directory or membership");
     std::ranges::copy(std::span(bytes).subspan(56U, 32U), log.inventory_digest_.begin());
     log.committed_ = ReadLe64(bytes, 88U);
-    log.applied_ = ReadLe64(bytes, 96U);
     const auto count = ReadLe32(bytes, 104U);
     if (count > kMaxEntries || count > (end - kHeaderBytes) / kEntryHeaderBytes ||
-        log.committed_ > count || log.applied_ > log.committed_)
+        log.committed_ > count || ReadLe64(bytes, 96U) != 0U)
         InvalidLog("invalid log boundaries");
     if ((!manifest.replication_log_required || pending) && count != 0U)
         InvalidLog("nonempty log before bootstrap publication completed");
@@ -98,6 +116,7 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
         last_term = position.term;
     }
     if (offset != end) InvalidLog("trailing log bytes");
+    log.ReadApplied();
     return log;
 }
 
@@ -134,6 +153,7 @@ void ReplicationDirectoryLog::Confirm() {
     RequireUsable();
     if (confirmed_) return;
     SyncFilePath(path_);
+    if (applied_ != 0U) SyncFilePath(path_.parent_path() / kReplicationAppliedName);
     SyncParentDirectory(path_);
     confirmed_ = true;
 }
@@ -143,14 +163,52 @@ void ReplicationDirectoryLog::AdvanceApplied(DirectoryLogPosition position) {
     if (position.index != applied_ + 1U || position.index > committed_ ||
         entries_[static_cast<std::size_t>(position.index - 1U)].position != position)
         InvalidLog("applied position must advance through the committed prefix in order");
-    Publish(entries_, committed_, position.index);
+    const auto prefix = ExtendPrefix(applied_prefix_, entries_[static_cast<std::size_t>(applied_)]);
+    AtomicWrite(path_.parent_path() / kReplicationAppliedName, EncodeApplied(position, prefix), true, true,
+        &uncertain_, nullptr, false, [] {
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_BEFORE_RENAME_ONCE");
+        }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_AFTER_RENAME_ONCE");
+    uncertain_ = false;
     applied_ = position.index;
+    applied_prefix_ = prefix;
+}
+
+std::vector<std::uint8_t> ReplicationDirectoryLog::EncodeApplied(DirectoryLogPosition position,
+    const crypto::Sha256Digest& prefix) const {
+    std::vector<std::uint8_t> bytes(kAppliedMagic.begin(), kAppliedMagic.end());
+    bytes.reserve(kAppliedBytes);
+    WriteLe16(bytes, 1U);
+    WriteLe16(bytes, 0U);
+    bytes.insert(bytes.end(), directory_.begin(), directory_.end());
+    bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
+    bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
+    WriteLe64(bytes, position.term);
+    WriteLe64(bytes, position.index);
+    bytes.insert(bytes.end(), prefix.begin(), prefix.end());
+    WriteLe32(bytes, Crc32(bytes));
+    return bytes;
+}
+
+void ReplicationDirectoryLog::ReadApplied() {
+    const auto bytes = ReadOptionalRegularFile(path_.parent_path() / kReplicationAppliedName, kAppliedBytes,
+        "replication applied position");
+    if (!bytes) return;
+    if (bytes->size() != kAppliedBytes) InvalidLog("invalid applied position length");
+    const auto index = ReadLe64(*bytes, kAppliedIndexOffset);
+    if (index == 0U || index > committed_) InvalidLog("applied position is outside the committed prefix");
+    const auto prefix = std::span(entries_).first(static_cast<std::size_t>(index));
+    for (const auto& entry : prefix) applied_prefix_ = ExtendPrefix(applied_prefix_, entry);
+    if (*bytes != EncodeApplied(prefix.back().position, applied_prefix_))
+        InvalidLog("applied position does not match the committed prefix");
+    applied_ = index;
 }
 
 std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLogPosition previous,
     std::span<const DirectoryLogEntry> entries, std::uint64_t leader_commit) {
     RequireUsable();
-    if (!can_append_) InvalidLog("append requires completed bootstrap and distinct peer endpoints");
+    if (!can_append_ || std::filesystem::symlink_status(path_.parent_path() / kReplicationGenesisFileName).type() !=
+            std::filesystem::file_type::not_found)
+        InvalidLog("append requires completed bootstrap and distinct peer endpoints");
     if (previous.index > entries_.size() || previous.term !=
             (previous.index == 0U ? 0U : entries_[static_cast<std::size_t>(previous.index - 1U)].position.term))
         return std::nullopt;
@@ -180,7 +238,7 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
 
     const auto commit = std::max(committed_, std::min(leader_commit, matched.index));
     if (changed == entries.size()) {
-        if (commit != committed_) Publish(entries_, commit, applied_);
+        if (commit != committed_) Publish(entries_, commit);
         else Confirm();
     } else {
         const auto keep = static_cast<std::size_t>(previous.index) + changed;
@@ -191,15 +249,14 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
         replacement.reserve(keep + suffix.size());
         replacement.insert(replacement.end(), prefix.begin(), prefix.end());
         replacement.insert(replacement.end(), suffix.begin(), suffix.end());
-        Publish(replacement, commit, applied_);
+        Publish(replacement, commit);
         entries_.swap(replacement);
     }
     committed_ = commit;
     return matched;
 }
 
-void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed,
-    std::uint64_t applied) {
+void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed) {
     std::vector<std::uint8_t> bytes;
     bytes.reserve(CountBytes(entries, kHeaderBytes + kCrcBytes));
     bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
@@ -209,7 +266,7 @@ void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries
     bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
     bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
     WriteLe64(bytes, committed);
-    WriteLe64(bytes, applied);
+    WriteLe64(bytes, 0U);
     WriteLe32(bytes, static_cast<std::uint32_t>(entries.size()));
     for (const auto& entry : entries) {
         WriteLe64(bytes, entry.position.term);

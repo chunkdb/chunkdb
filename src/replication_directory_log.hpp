@@ -12,6 +12,7 @@
 namespace chunkdb {
 
 inline constexpr std::string_view kReplicationDirectoryLogName = "chunkdb.replication.log";
+inline constexpr std::string_view kReplicationAppliedName = "chunkdb.replication.applied";
 
 struct DirectoryLogPosition {
     std::uint64_t term = 0;
@@ -60,7 +61,10 @@ class ReplicationDirectoryLog {
     ReplicationDirectoryLog(std::filesystem::path path, const StoreId& directory,
         const ReplicationMembership& membership);
     void RequireUsable() const;
-    void Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed, std::uint64_t applied);
+    void Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed);
+    void ReadApplied();
+    [[nodiscard]] std::vector<std::uint8_t> EncodeApplied(DirectoryLogPosition position,
+        const crypto::Sha256Digest& prefix) const;
 
     std::filesystem::path path_;
     StoreId directory_{};
@@ -69,6 +73,7 @@ class ReplicationDirectoryLog {
     std::vector<DirectoryLogEntry> entries_{};
     std::uint64_t committed_ = 0;
     std::uint64_t applied_ = 0;
+    crypto::Sha256Digest applied_prefix_{};
     bool confirmed_ = false;
     bool uncertain_ = false;
     bool can_append_ = false;

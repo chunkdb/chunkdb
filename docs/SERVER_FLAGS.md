@@ -58,7 +58,7 @@ A successful login from a source address clears the failures of its own user nam
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, print its genesis SHA-256, and exit. |
+| `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
 
@@ -147,7 +147,7 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 |---|---|---|
 | `--data-dir` | `data` | Directory containing manifests, users and `tables/`; a fresh directory starts with no tables. |
 | `--backup-dir` | unset | Enables BACKUP TO and RESTORE TABLE. Supply a directory path with safe relative destinations and sources below its resolved root. |
-| `--read-only` | off | Boolean switch serving the data directory, or a completed backup, without writing to it; see [Read-only](#read-only). |
+| `--read-only` | off | Boolean switch serving a live data directory or a completed backup without accepting changes; see [Read-only](#read-only). |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
 | `--background-maintenance` | off | Boolean switch running checkpoint and eviction work on shared workers; acknowledgement durability is unchanged. |
@@ -208,8 +208,8 @@ An archive command gets up to 30 seconds per invocation, and a clean shutdown gi
 
 ## Read-only
 
-`--read-only` serves a data directory, or a completed [backup](BACKUP.md#3-inspect-a-backup), without writing to its files.
-It takes no writer lock, so it can run next to the server that writes the directory.
+`--read-only` serves a live directory or a completed [backup](BACKUP.md#3-inspect-a-backup). A live reader holds a shared serving lease under `.chunkdb.lock` and creates its lock file if needed. To open an older live directory on a read-only mount, open it first on a writable mount to create the lease. A completed backup opens without a lease and retains its files unchanged.
+A live reader can run alongside a standalone writer. Managed replication requires the exclusive serving lease.
 It runs no recovery, checkpoints or maintenance, and reserves no revisions.
 It leaves the users file and its permissions as they are, and logs a warning when the file is not owner-only.
 GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work. [GET BLOCKS WHERE](reference/blocks/block-value-lookups.md) can use a secondary index whose persisted coverage matches the readable chunk state. A writer checkpoint can refresh that coverage while the reader stays open. ALLOW SCAN permits a scan from the first page if valid coverage or a usable index is unavailable.

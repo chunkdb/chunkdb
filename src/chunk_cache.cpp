@@ -501,10 +501,9 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
                     PauseReadOnlySnapshotForTests(
                         collection, artifact);
                 },
-                [&] { if (!recovery_index) retained_index = RetainedIndexForSnapshot(); });
+                [&] { if (!recovery_index) retained_index = RetainedIndexForSnapshot(); }, genesis.get());
         if (genesis) {
             genesis->CheckArtifact(data_path, snapshot.image.present, snapshot.image.bytes);
-            genesis->CheckArtifact(wal_path, snapshot.wal.present, snapshot.wal.bytes);
             genesis->CheckArtifact(intent_path, snapshot.intent.present, snapshot.intent.bytes);
             genesis->CheckTxnIntentCount(intent_dir, snapshot.txn_intents.size());
         }

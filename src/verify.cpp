@@ -1327,6 +1327,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             replication_pending = chunkdb::ReadReplicationDecision(data_dir, *manifest);
             if (!replication_pending)
                 throw std::runtime_error("bootstrap decision disappeared during verification");
+            if (chunkdb::ReplicationGenesis::Digest(data_dir, *manifest, false) != replication_pending->genesis)
+                throw std::runtime_error("bootstrap cut differs from the decided genesis");
             Report(counters, false, "replication_recovery_pending", replication_pending_path,
                 "genesis decision requires a managed server start to finish bootstrap");
         } catch (const std::exception& error) {
@@ -1336,8 +1338,9 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     const auto replication_log_path = data_dir / chunkdb::kReplicationDirectoryLogName;
     const auto replication_inventory_path = data_dir / chunkdb::kReplicationInventoryName;
     const auto replication_apply_path = data_dir / chunkdb::kReplicationApplyName;
+    const auto replication_applied_path = data_dir / chunkdb::kReplicationAppliedName;
     if ((manifest && manifest->replication_log_required) || Present(replication_log_path) ||
-            Present(replication_inventory_path) || Present(replication_apply_path)) {
+            Present(replication_inventory_path) || Present(replication_apply_path) || Present(replication_applied_path)) {
         ++counters->checked;
         try {
             if (!manifest) throw std::runtime_error("directory log has no valid data-directory manifest");
@@ -1368,6 +1371,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             name == chunkdb::kTableSwapPendingFileName || name == chunkdb::kReplicationGenesisFileName ||
             name == chunkdb::kReplicationDirectoryLogName ||
             name == chunkdb::kReplicationInventoryName || name == chunkdb::kReplicationApplyName ||
+            name == chunkdb::kReplicationAppliedName ||
             name.rfind(".chunkdb.lock", 0) == 0) {
             continue;
         }

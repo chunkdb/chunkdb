@@ -25,6 +25,7 @@
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_activation_records.hpp"
+#include "feed_slot_records.hpp"
 #include "checkpoint.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
@@ -234,6 +235,9 @@ void BootstrapAndPeerAdmission() {
         const auto* group = catalog->replication_group();
         assert(group && group->membership && group->membership->local_member == "a");
         assert(second->replication_group()->membership->local_member == "b");
+        auto independent = fixture.Config(fixture.root);
+        independent.access_mode = AccessMode::kReadOnly;
+        Reject([&] { TableCatalog refused(independent); }, "replication serving lease is held");
         assert(group->roster_digest == second->replication_group()->roster_digest);
         assert(group->membership->genesis == second->replication_group()->membership->genesis);
         auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
@@ -384,6 +388,14 @@ void RestartRejectsOlderWal() {
         Reject([&] { (void)lease->store().GetBlock(0, 0); }, "chunk artifact differs from the sealed genesis");
     }
     AtomicWrite(wal, sealed, true, true);
+    {
+        TableCatalog catalog(fixture.Config(fixture.root));
+        auto lease = catalog.Find("blocks")->Acquire();
+        assert(lease);
+        std::filesystem::resize_file(wal, sealed.size() + 1024U * 1024U);
+        Reject([&] { (void)lease->store().GetBlock(0, 0); }, "WAL extent differs from the sealed genesis");
+    }
+    AtomicWrite(wal, sealed, true, true);
     assert(read() == "*1\r\n:42\r\n");
 }
 
@@ -408,6 +420,29 @@ void StreamedGenesisInventory() {
     bytes.pop_back();
     AtomicWrite(path, bytes, true, true);
     Reject([&] { (void)ReplicationGenesis::Read(fixture.root, manifest, digest); }, "truncated record");
+}
+
+void ArchivedGenesisIsCheckedOffline() {
+    Fixture fixture;
+    const auto archive = fixture.root / "tables/blocks" / kFeedArchiveDirName;
+    std::filesystem::create_directory(archive);
+    // An interrupted archive publication can leave a sealed temporary file.
+    // The feed verifier skips its format, so the genesis check must catch
+    // the same-size change when the offline verifier scans the directory.
+    const auto segment = archive / "segment.wal.tmp.123.456.789.1";
+    AtomicWrite(segment, {1U, 2U}, true, true);
+    fixture.genesis = PrintReplicationGenesis(fixture.root);
+    fixture.SaveBootstrap(kGroup, fixture.genesis, kRoster);
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    std::ostringstream valid;
+    assert(VerifyDataDirectory(fixture.root, valid).errors == 0U);
+    AtomicWrite(segment, {1U, 3U}, true, true);
+    { TableCatalog restarted(fixture.Config(fixture.root)); }
+    std::ostringstream damaged;
+    assert(VerifyDataDirectory(fixture.root, damaged).errors != 0U);
+    assert(damaged.str().find("artifact bytes differ from the sealed genesis") != std::string::npos);
+    AtomicWrite(segment, {1U}, true, true);
+    Reject([&] { TableCatalog restarted(fixture.Config(fixture.root)); }, "artifact size differs from the sealed genesis");
 }
 
 void OrphanedLogFencesWrites() {
@@ -704,10 +739,21 @@ void StartupCatalogReplay() {
     std::ostringstream pending;
     assert(VerifyDataDirectory(fixture.root, pending).errors == 0U);
     assert(pending.str().find("replication_apply_pending") != std::string::npos);
-    CheckReplayedCatalog(fixture, history.back());
     const auto log_before = ReadTestFile(fixture.root / kReplicationDirectoryLogName);
     CheckReplayedCatalog(fixture, history.back());
+    const auto path = fixture.root / kReplicationAppliedName;
+    const auto progress = ReadTestFile(path);
+    assert(progress.size() == 140U);
+    CheckReplayedCatalog(fixture, history.back());
     assert(ReadTestFile(fixture.root / kReplicationDirectoryLogName) == log_before);
+    assert(ReadTestFile(path) == progress);
+    auto foreign = progress;
+    foreign[104U] ^= 1U;  // Prefix digest, with a valid outer checksum.
+    foreign.resize(foreign.size() - 4U);
+    WriteLe32(foreign, Crc32(foreign));
+    AtomicWrite(path, foreign, true, true);
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "applied position does not match the committed prefix");
+    AtomicWrite(path, progress, true, true);
     std::ostringstream settled;
     assert(VerifyDataDirectory(fixture.root, settled).errors == 0U);
     assert(settled.str().find("replication_apply_pending") == std::string::npos);
@@ -715,6 +761,65 @@ void StartupCatalogReplay() {
     // A stale but valid users record cannot be adopted as the current cut.
     AtomicWrite(fixture.root / kUsersFileName, history.front().after_users, true, true);
     Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "metadata differs from the applied or guarded cut");
+}
+
+void BootstrapSettlesCatalogBaseline() {
+    Fixture fixture(false);
+    const auto path = fixture.root / kCatalogRevisionFileName;
+    assert(std::filesystem::remove(path));
+    Reject([&] { TableCatalog bootstrap(fixture.Config(fixture.root, "a")); }, "settle the catalog baseline");
+    const auto genesis = PrintReplicationGenesis(fixture.root);
+    const auto baseline = ReadCatalogRevision(fixture.root).value();
+    assert(!baseline.in_progress && PrintReplicationGenesis(fixture.root) == genesis);
+    MarkCatalogRevision(fixture.root);
+    assert(ReadCatalogRevision(fixture.root)->in_progress);
+    const auto settled_genesis = PrintReplicationGenesis(fixture.root);
+    const auto settled = ReadCatalogRevision(fixture.root).value();
+    assert(!settled.in_progress && settled.epoch == baseline.epoch && settled.revision == baseline.revision + 1U);
+    fixture.SaveBootstrap(kGroup, settled_genesis, kRoster);
+    TableCatalog member(fixture.Config(fixture.root, "a"));
+    assert(member.replication_group()->membership);
+}
+
+void ReplayLegacyCatalogBaseline() {
+    for (const bool missing : {true, false}) {
+        Fixture fixture(false);
+        const auto catalog = fixture.root / kCatalogRevisionFileName;
+        if (missing) assert(std::filesystem::remove(catalog));
+        else MarkCatalogRevision(fixture.root);
+        const auto before = ReadCatalogRevision(fixture.root);
+        assert(missing ? !before : before && before->in_progress);
+        {
+            const ProcessLock lock(fixture.root);
+            auto manifest = *ReadDataDirManifest(fixture.root);
+            const auto genesis = ReplicationDigestHex(ReplicationGenesis::Digest(fixture.root, manifest, false));
+            fixture.SaveBootstrap(kGroup, genesis, kRoster);
+            ActivateReplicationGroup(fixture.root, manifest, lock);
+            manifest = *ReadDataDirManifest(fixture.root);
+            manifest.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "a");
+            assert(!manifest.replication_log_required);
+            AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
+        }
+        { TableCatalog upgrade(fixture.Config(fixture.root)); }
+        auto after = before.value_or(CatalogRevisionRecord{.epoch = NewStoreId()});
+        after.in_progress = false;
+        ++after.revision;
+        {
+            const ProcessLock lock(fixture.root);
+            const auto users = ReadUsersFileImage(fixture.root).value();
+            const std::array batch{DirectoryLogEntry{{1U, 1U}, EncodeManagedCatalogEntry({
+                .before_users = crypto::Sha256Of(users), .before_catalog = before.value_or(CatalogRevisionRecord{}),
+                .after_catalog = after, .after_users = users,
+            })}};
+            auto log = ReplicationDirectoryLog::Read(fixture.root, *ReadDataDirManifest(fixture.root), std::nullopt).value();
+            assert(log.Append({}, batch, 1U) == batch.back().position);
+        }
+        for (int restart = 0; restart < 2; ++restart) {
+            TableCatalog member(fixture.Config(fixture.root));
+            assert(ReadCatalogRevision(fixture.root) == after);
+            assert(ReplicationDirectoryLog::Read(fixture.root, *ReadDataDirManifest(fixture.root), std::nullopt)->applied() == 1U);
+        }
+    }
 }
 
 void StartupRefusesDiscontinuousCatalogReplay() {
@@ -874,7 +979,22 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         }
         if (std::string_view(point.point) == "CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE") {
             AssertAppendFenced(fixture.root, disk, ReadReplicationDecision(fixture.root, disk));
+            AssertAppendFenced(fixture.root, disk, std::nullopt);
             VerifyPendingDecision(fixture, disk);
+        }
+        if (std::string_view(point.point) == "CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE") {
+            assert(!std::filesystem::exists(fixture.root / kReplicationDirectoryLogName));
+            const auto extra = fixture.root / "changed-cut";
+            AtomicWrite(extra, {1U}, true, true);
+            std::ostringstream invalid;
+            assert(VerifyDataDirectory(fixture.root, invalid).errors != 0U);
+            assert(invalid.str().find("bootstrap cut differs from the decided genesis") != std::string::npos);
+            assert(invalid.str().find("replication_recovery_pending") == std::string::npos);
+            Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "differs from the sealed genesis");
+            assert(std::filesystem::remove(extra));
+            std::ostringstream valid;
+            assert(VerifyDataDirectory(fixture.root, valid).errors == 0U);
+            assert(valid.str().find("replication_recovery_pending") != std::string::npos);
         }
         const bool bootstrapped = point.genesis || point.membership;
         {
@@ -945,11 +1065,14 @@ void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_GUARD_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_GUARD_RENAME_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_GUARD_SYNC_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_USERS_RENAME_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_RENAME_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_SYNC_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_CATALOG_RENAME_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_RENAME_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_SYNC_ONCE",
-        "CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_BEFORE_RENAME_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_AFTER_RENAME_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_POSITION_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_REMOVE_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_AFTER_UNLINK_ONCE",
@@ -957,6 +1080,11 @@ void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
     };
     for (const auto* point : points) {
         Fixture fixture;
+        const auto legacy_temp = fixture.root / "chunkdb.users.tmp.123.456.789.1";
+        const std::vector<std::uint8_t> sealed_temp{42U};
+        AtomicWrite(legacy_temp, sealed_temp, true, true);
+        fixture.genesis = PrintReplicationGenesis(fixture.root);
+        fixture.SaveBootstrap(kGroup, fixture.genesis, kRoster);
         const auto history = CommitCatalogHistory(fixture);
         assert(Child(Quoted(executable) + " --apply-child " + Quoted(fixture.root) + ' ' + point) == 86);
         const auto manifest = *ReadDataDirManifest(fixture.root);
@@ -983,6 +1111,7 @@ void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
         }
         CheckReplayedCatalog(fixture, history.back());
         CheckReplayedCatalog(fixture, history.back());
+        assert(ReadTestFile(legacy_temp) == sealed_temp);
     }
 }
 
@@ -1028,6 +1157,7 @@ int main(int argc, char** argv) {
     BootstrapComments();
     RestartRejectsOlderWal();
     StreamedGenesisInventory();
+    ArchivedGenesisIsCheckedOffline();
     OrphanedLogFencesWrites();
     UpgradeMembership();
     RejectLegacyLogVersion();
@@ -1036,6 +1166,8 @@ int main(int argc, char** argv) {
     LogSyncErrorFencesInstance();
     LogPrefixReconciliation();
     StartupCatalogReplay();
+    BootstrapSettlesCatalogBaseline();
+    ReplayLegacyCatalogBaseline();
     StartupRefusesDiscontinuousCatalogReplay();
     CopySeedToAnotherHost();
     BootstrapRefusesUngrouped();

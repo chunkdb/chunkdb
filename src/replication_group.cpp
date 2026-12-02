@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -161,7 +162,8 @@ void RequireSettledCut(const std::filesystem::path& root) {
 }
 
 void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
-    for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName, kReplicationApplyName}) {
+    for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName, kReplicationApplyName,
+            kReplicationAppliedName}) {
         if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
             Bad("replication artifact has no bootstrap or membership owner");
     }
@@ -274,6 +276,16 @@ std::string PrintReplicationGenesis(const std::filesystem::path& root) {
     const auto manifest = ReadDataDirManifest(root);
     if (!manifest) Bad("directory manifest disappeared");
     RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
+    if ((manifest->features.incompat & kFeatureCatalogRevision) == 0U)
+        Bad("new replication seeds require catalog_revision");
+    const auto before = ReadCatalogRevision(root);
+    if (!before || before->in_progress || before->revision == std::numeric_limits<std::uint64_t>::max()) {
+        const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
+        const auto baseline = before && before->revision < std::numeric_limits<std::uint64_t>::max()
+            ? CatalogRevisionRecord{.epoch = before->epoch, .revision = before->revision + 1U, .digest = before->digest}
+            : CatalogRevisionRecord{.epoch = NewStoreId()};
+        AtomicWrite(root / kCatalogRevisionFileName, EncodeCatalogRevision(baseline), true, true);
+    }
     return ReplicationDigestHex(ReplicationGenesis::Digest(root, *manifest, false));
 }
 
@@ -285,6 +297,10 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
     prospective.features.incompat |= kFeatureQuorumFailover;
     prospective.replication_membership = requested;
     (void)SerializeDataDirManifest(prospective);
+    const auto catalog = ReadCatalogRevision(root);
+    if ((manifest.features.incompat & kFeatureCatalogRevision) == 0U || !catalog || catalog->in_progress ||
+            catalog->revision == std::numeric_limits<std::uint64_t>::max())
+        Bad("settle the catalog baseline with --print-replication-genesis before bootstrapping");
     const auto users = ReadUsersFile(root);
     if (!users || std::ranges::any_of(requested.voters, [&](const auto& voter) {
             return !users->users.contains(voter.user);

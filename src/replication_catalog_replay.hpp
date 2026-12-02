@@ -15,6 +15,8 @@ class ReplicationDirectoryLog;
 class ReplicationGenesis;
 
 inline constexpr std::string_view kReplicationApplyName = "chunkdb.replication.apply";
+inline constexpr std::string_view kReplicationApplyUsersTempStem = "chunkdb.replication.apply.users";
+inline constexpr std::string_view kReplicationApplyCatalogTempStem = "chunkdb.replication.apply.catalog";
 
 // Prepared registry bytes and catalog positions assigned by the producer.
 struct ManagedCatalogEntry {

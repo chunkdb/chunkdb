@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -33,7 +34,7 @@ constexpr std::size_t kGuardBytes = 76U;
 
 struct Change {
     Digest before_users{};
-    Digest before_catalog{};
+    std::optional<Digest> before_catalog{};
     Digest after_users{};
     Digest after_catalog{};
     std::span<const std::uint8_t> users{};
@@ -50,13 +51,21 @@ Change Decode(const DirectoryLogEntry& entry, const ReplicationMembership& membe
     const auto after = input.subspan(kAfterCatalogOffset, kCatalogRevisionFileSize);
     Change change;
     std::ranges::copy(input.subspan(kUsersDigestOffset, Digest{}.size()), change.before_users.begin());
-    change.before_catalog = crypto::Sha256Of(before);
     change.after_catalog = crypto::Sha256Of(after);
     change.catalog.assign(after.begin(), after.end());
-    const auto from = DecodeCatalogRevision(Bytes(before.begin(), before.end()));
     const auto to = DecodeCatalogRevision(change.catalog);
-    if (from.in_progress || to.in_progress || from.epoch != to.epoch || to.revision <= from.revision)
-        BadReplay("catalog epoch or revision would regress or change lineage");
+    if (to.in_progress) BadReplay("catalog after-image is not settled");
+    if (std::ranges::all_of(before, [](auto byte) { return byte == 0U; })) {
+        if (entry.position.index != 1U || to.revision == 0U) BadReplay("invalid absent catalog baseline");
+    } else {
+        change.before_catalog = crypto::Sha256Of(before);
+        const auto from = DecodeCatalogRevision(Bytes(before.begin(), before.end()));
+        const bool exhausted = entry.position.index == 1U && from.revision == std::numeric_limits<std::uint64_t>::max();
+        const bool advance = from.epoch == to.epoch && to.revision > from.revision;
+        const bool reset = exhausted && from.epoch != to.epoch && to.revision != 0U;
+        if ((from.in_progress && entry.position.index != 1U) || (!advance && !reset))
+            BadReplay("catalog epoch or revision would regress or change lineage");
+    }
     change.users = input.subspan(kUsersOffset);
     if (change.users.size() > kMaxUsersFileBytes) BadReplay("users image is too large");
     const auto users = DecodeUsers(Bytes(change.users.begin(), change.users.end()));
@@ -132,7 +141,7 @@ std::shared_ptr<const ReplicationGenesis> VerifyCut(const std::filesystem::path&
     const DataDirManifest& manifest, const ReplicationDirectoryLog& log, const ReplayPlan& plan, bool full) {
     const auto metadata = plan.committed.empty() ? std::span<const ReplicationMetadataCut>{}
         : std::span<const ReplicationMetadataCut>(plan.metadata);
-    return ReplicationGenesis::Read(root, manifest, log.inventory_digest(), full, metadata, plan.pending != 0U);
+    return ReplicationGenesis::Read(root, manifest, log.inventory_digest(), full, metadata);
 }
 
 void VerifyAfter(const std::filesystem::path& root, const Change& change) {
@@ -147,11 +156,13 @@ void Apply(const std::filesystem::path& root, ReplicationDirectoryLog& log, cons
     // Replacing an already applied file with the same bytes is safe when a
     // surviving guard names the entry and the entire cut was verified first.
     Bytes users(change.users.begin(), change.users.end());
-    AtomicWrite(root / kUsersFileName, users, true, true, nullptr, nullptr, false, {},
-        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_RENAME_ONCE");
+    AtomicWrite(root / kUsersFileName, users, true, true, nullptr, nullptr, false, [] {
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_USERS_RENAME_ONCE");
+    }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_RENAME_ONCE", true, kReplicationApplyUsersTempStem);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_SYNC_ONCE");
-    AtomicWrite(root / kCatalogRevisionFileName, change.catalog, true, true, nullptr, nullptr, false, {},
-        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_RENAME_ONCE");
+    AtomicWrite(root / kCatalogRevisionFileName, change.catalog, true, true, nullptr, nullptr, false, [] {
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_CATALOG_RENAME_ONCE");
+    }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_RENAME_ONCE", true, kReplicationApplyCatalogTempStem);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_SYNC_ONCE");
     VerifyAfter(root, change);
     log.AdvanceApplied(entry.position);
@@ -174,7 +185,8 @@ Bytes EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry) {
     WriteLe16(bytes, 1U);
     WriteLe16(bytes, 0U);
     bytes.insert(bytes.end(), entry.before_users.begin(), entry.before_users.end());
-    const auto before = EncodeCatalogRevision(entry.before_catalog);
+    const auto before = entry.before_catalog == CatalogRevisionRecord{}
+        ? Bytes(kCatalogRevisionFileSize, 0U) : EncodeCatalogRevision(entry.before_catalog);
     const auto after = EncodeCatalogRevision(entry.after_catalog);
     bytes.insert(bytes.end(), before.begin(), before.end());
     bytes.insert(bytes.end(), after.begin(), after.end());
@@ -190,8 +202,8 @@ std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesy
     if (plan.pending != 0U) {
         SyncFilePath(guard);
         SyncDirectoryPath(root);
-        CleanupAtomicTmpArtifacts(root / kUsersFileName);
-        CleanupAtomicTmpArtifacts(root / kCatalogRevisionFileName);
+        CleanupAtomicTmpArtifacts(root / kReplicationApplyUsersTempStem);
+        CleanupAtomicTmpArtifacts(root / kReplicationApplyCatalogTempStem);
         if (plan.pending > log.applied())
             Apply(root, log, log.entries()[plan.pending - 1U], plan.committed[plan.pending - 1U]);
         Retire(root);
@@ -207,6 +219,7 @@ std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesy
         Retire(root);
     }
     CleanupAtomicTmpArtifacts(guard);
+    CleanupAtomicTmpArtifacts(root / kReplicationAppliedName);
     return inventory;
 }
 
