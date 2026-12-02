@@ -34,8 +34,10 @@ struct ReplicationMembership {
     friend bool operator==(const ReplicationMembership&, const ReplicationMembership&) = default;
 };
 
-[[nodiscard]] std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership);
-[[nodiscard]] ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes);
+[[nodiscard]] std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership,
+    bool requires_log = false);
+[[nodiscard]] ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes,
+    bool* requires_log = nullptr);
 [[nodiscard]] ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path, std::string member);
 [[nodiscard]] std::string ReplicationDigestHex(const crypto::Sha256Digest& digest);
 [[nodiscard]] std::string PrintReplicationGenesis(const std::filesystem::path& root);

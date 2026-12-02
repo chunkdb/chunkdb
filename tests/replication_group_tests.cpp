@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -24,6 +25,8 @@
 #include "chunkdb/table_catalog.hpp"
 #include "feature_activation_records.hpp"
 #include "checkpoint.hpp"
+#include "process_lock.hpp"
+#include "replication_directory_log.hpp"
 #include "replication_group.hpp"
 #include "scram.hpp"
 #include "shared_file_input.hpp"
@@ -280,6 +283,7 @@ void BootstrapAndPeerAdmission() {
     }
     const auto disk = *ReadDataDirManifest(fixture.root);
     assert(disk.replication_membership && disk.replication_membership->local_member == "a");
+    assert(disk.replication_log_required);
     assert(!ReadReplicationDecision(fixture.root, disk));
     const auto check_restart = [&](CatalogConfig config) {
         TableCatalog restarted(std::move(config));
@@ -299,7 +303,30 @@ void BootstrapAndPeerAdmission() {
     Reject([&] { TableCatalog refused(read_only); }, "exclusive writer lock");
     check_restart(fixture.Config(fixture.root));
     std::ofstream(fixture.root / "different-file") << "a changed genesis";
-    Reject([&] { TableCatalog damaged(fixture.Config(fixture.root)); }, "differs from the sealed genesis");
+    check_restart(fixture.Config(fixture.root));
+    const auto table_path = fixture.root / "tables/blocks";
+    const auto parked = fixture.temp.path() / "parked";
+    std::filesystem::rename(table_path, parked);
+    Reject([&] { TableCatalog damaged(fixture.Config(fixture.root)); }, "table catalog differs from the sealed genesis");
+    std::filesystem::rename(parked, table_path);
+
+    const auto log_path = fixture.root / kReplicationDirectoryLogName;
+    const auto saved_log = *ReadOptionalRegularFile(log_path, 1024U, "directory log");
+    assert(ReadDataDirManifest(other)->data_dir_id == disk.data_dir_id);
+    const auto other_log = *ReadOptionalRegularFile(other / kReplicationDirectoryLogName, 1024U, "directory log");
+    AtomicWrite(log_path, other_log, true, true);
+    Reject([&] { TableCatalog damaged(fixture.Config(fixture.root)); }, "another directory or membership");
+    auto corrupt = saved_log;
+    corrupt.back() ^= 1U;
+    AtomicWrite(log_path, corrupt, true, true);
+    Reject([&] { TableCatalog damaged(fixture.Config(fixture.root)); }, "checksum mismatch");
+    assert(std::filesystem::remove(log_path));
+    Reject([&] { TableCatalog damaged(fixture.Config(fixture.root)); }, "required file is missing");
+    std::ostringstream output;
+    assert(VerifyDataDirectory(fixture.root, output).errors != 0U);
+    assert(output.str().find("replication_log_invalid") != std::string::npos);
+    AtomicWrite(log_path, saved_log, true, true);
+    check_restart(fixture.Config(fixture.root));
 }
 
 void BootstrapRefusals() {
@@ -318,6 +345,93 @@ void BootstrapRefusals() {
     fixture.SaveBootstrap(kGroup, fixture.genesis,
         "voter a chunks://[::1]:4242/ peer_a\nvoter b chunks://[0:0:0:0:0:0:0:1]:4242/ peer_b\n");
     Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate peer endpoint");
+    fixture.SaveBootstrap(kGroup, fixture.genesis,
+        "voter a chunks://[::ffff:10.0.0.1]:4242/ peer_a\nvoter b chunks://10.0.0.1:4242/ peer_b\n");
+    Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate peer endpoint");
+}
+
+void BootstrapComments() {
+    Fixture fixture;
+    std::ofstream(fixture.bootstrap, std::ios::binary | std::ios::trunc)
+        << "\n # voters\r\ngroup " << kGroup << " # group ID\n\n"
+        << "genesis " << fixture.genesis << "\n\t\n" << kRoster << "\n# done\n\n";
+    TableCatalog member(fixture.Config(fixture.root, "a"));
+    assert(member.replication_group()->membership->voters.size() == 3U);
+}
+
+void UpgradeMembership() {
+    Fixture fixture;
+    const auto root = fixture.root;
+    auto legacy = *ReadDataDirManifest(root);
+    {
+        const ProcessLock lock(root);
+        ActivateReplicationGroup(root, legacy, lock);
+    }
+    legacy = *ReadDataDirManifest(root);
+    legacy.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "a");
+    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(legacy), true, true);
+    assert(!ReadDataDirManifest(root)->replication_log_required);
+    const auto changed = root / "wrong-cut";
+    std::ofstream(changed) << "wrong cut";
+    Reject([&] { TableCatalog member(fixture.Config(root)); }, "differs from the sealed genesis cut");
+    assert(!std::filesystem::exists(root / kReplicationDirectoryLogName));
+    assert(std::filesystem::remove(changed));
+    {
+        TableCatalog member(fixture.Config(root));
+        assert(member.replication_group()->membership == legacy.replication_membership);
+    }
+    const auto current = *ReadDataDirManifest(root);
+    assert(current.replication_log_required && current.replication_membership == legacy.replication_membership);
+    const auto log = ReplicationDirectoryLog::Read(root, current, std::nullopt);
+    assert(log && log->last() == DirectoryLogPosition{} && log->committed() == 0U);
+}
+
+void LogPrefixReconciliation() {
+    Fixture fixture;
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    const auto disk = *ReadDataDirManifest(fixture.root);
+    const auto open = [&] { return ReplicationDirectoryLog::Read(fixture.root, disk, std::nullopt).value(); };
+    const std::array local{
+        DirectoryLogEntry{{1U, 1U}, {10U}}, DirectoryLogEntry{{1U, 2U}, {20U}}, DirectoryLogEntry{{2U, 3U}, {30U}},
+    };
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(log.Append({}, local, 0U) == local.back().position);
+        assert(!log.Append({9U, 1U}, {}, 3U));
+        assert(log.committed() == 0U);
+        assert(log.Append(local[0].position, {}, 3U) == local[0].position);
+        assert(log.committed() == 1U && std::ranges::equal(log.entries(), local));
+    }
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(log.committed() == 1U && std::ranges::equal(log.entries(), local));
+        assert(log.Append(local[0].position, std::span(local).subspan(1U, 1U), 3U) == local[1].position);
+        assert(log.committed() == 2U && std::ranges::equal(log.entries(), local));
+        assert(log.Append(local[0].position, {}, 0U) == local[0].position);
+        assert(log.committed() == 2U && log.last() == local.back().position);
+        const std::array replace_committed{DirectoryLogEntry{{3U, 2U}, {21U}}};
+        Reject([&] { (void)log.Append(local[0].position, replace_committed, 0U); }, "replace committed history");
+        const std::array conflicting_payload{DirectoryLogEntry{{1U, 2U}, {21U}}};
+        Reject([&] { (void)log.Append(local[0].position, conflicting_payload, 0U); }, "different payloads");
+        const std::array gap{DirectoryLogEntry{{3U, 4U}, {40U}}};
+        Reject([&] { (void)log.Append(local[1].position, gap, 0U); }, "out of order");
+        const std::array successor{DirectoryLogEntry{{3U, 3U}, {31U}}};
+        assert(log.Append(local[1].position, successor, 4U) == successor.front().position);
+        assert(log.committed() == 3U && log.entries().back() == successor.front());
+    }
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(log.committed() == 3U);
+        assert((log.last() == DirectoryLogPosition{3U, 3U}));
+        assert((log.entries().back().payload == std::vector<std::uint8_t>{31U}));
+        const std::array later{DirectoryLogEntry{{3U, 4U}, {40U}}};
+        assert(log.Append(log.last(), later, 4U) == later.front().position);
+        assert(log.committed() == 4U);
+    }
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "requires managed apply before startup");
 }
 
 int Child(const std::string& command) {
@@ -407,6 +521,7 @@ void VerifyPendingDecision(const Fixture& fixture, const DataDirManifest& manife
 
     auto unowned = manifest;
     unowned.replication_membership.reset();
+    unowned.replication_log_required = false;
     unowned.features.incompat &= ~kFeatureQuorumFailover;
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(unowned), true, true);
     verify("replication_pending_invalid", "requires quorum_failover", true);
@@ -419,6 +534,7 @@ void VerifyPendingDecision(const Fixture& fixture, const DataDirManifest& manife
         .options = manifest.options,
         .commit_owner = manifest.commit_owner,
         .replication_membership = std::move(membership),
+        .replication_log_required = manifest.replication_log_required,
     };
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(mismatch), true, true);
     verify("replication_pending_invalid", "differs from published membership", true);
@@ -437,6 +553,9 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_GENESIS_ONCE", true, false, false},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE", true, true, false},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", true, true, false},
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE", true, true, false},
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE", true, true, false},
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_SYNC_ONCE", true, true, false},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE", true, true, false},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE", true, true, true},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE", true, true, true},
@@ -486,12 +605,57 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         assert(!ReadReplicationDecision(fixture.root, after));
         TableCatalog explicit_restart(fixture.Config(fixture.root, "a"));
         assert(explicit_restart.replication_group()->membership->local_member == "a");
+        assert(ReadDataDirManifest(fixture.root)->replication_log_required);
+    }
+}
+
+void LogCrashBoundaries(const std::filesystem::path& executable) {
+    struct Boundary { const char* point; bool replaced; };
+    const Boundary points[]{
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_SYNC_ONCE", true},
+    };
+    const std::array local{
+        DirectoryLogEntry{{1U, 1U}, {10U}}, DirectoryLogEntry{{1U, 2U}, {20U}}, DirectoryLogEntry{{1U, 3U}, {30U}},
+    };
+    for (const auto& point : points) {
+        Fixture fixture;
+        { TableCatalog member(fixture.Config(fixture.root, "a")); }
+        const auto manifest = *ReadDataDirManifest(fixture.root);
+        {
+            const ProcessLock lock(fixture.root);
+            auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+            assert(log.Append({}, local, 0U) == local.back().position);
+        }
+        assert(Child(Quoted(executable) + " --log-child " + Quoted(fixture.root) + ' ' + point.point) == 86);
+        const auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+        if (point.replaced) {
+            assert(log.committed() == 2U && log.entries().size() == 2U);
+            assert(log.entries().front() == local.front());
+            assert((log.entries().back() == DirectoryLogEntry{{2U, 2U}, {21U}}));
+            Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "requires managed apply before startup");
+        } else {
+            assert(log.committed() == 0U && std::ranges::equal(log.entries(), local));
+            TableCatalog member(fixture.Config(fixture.root));
+            assert(member.replication_group()->membership == manifest.replication_membership);
+        }
     }
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--log-child") {
+        const std::filesystem::path root(argv[2]);
+        const ProcessLock lock(root);
+        const auto manifest = *ReadDataDirManifest(root);
+        auto log = ReplicationDirectoryLog::Read(root, manifest, std::nullopt).value();
+        const std::array replacement{DirectoryLogEntry{{2U, 2U}, {21U}}};
+        txn_test::ScopedEnv failpoint(argv[3], "1");
+        (void)log.Append({1U, 1U}, replacement, 2U);
+        return 3;
+    }
     if (argc == 5 && std::string_view(argv[1]) == "--child") {
         txn_test::ScopedEnv failpoint(argv[4], "1");
         CatalogConfig config;
@@ -504,11 +668,15 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         BootstrapRefusesUngrouped();
         CrashBoundaries(argv[0]);
+        LogCrashBoundaries(argv[0]);
         return 0;
     }
     assert(argc == 1);
     BootstrapAndPeerAdmission();
     BootstrapRefusals();
+    BootstrapComments();
+    UpgradeMembership();
+    LogPrefixReconciliation();
     CopySeedToAnotherHost();
     BootstrapRefusesUngrouped();
 }

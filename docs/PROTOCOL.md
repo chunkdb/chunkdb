@@ -6,6 +6,8 @@ WATCH changes the connection into a push stream, where a successful ACK has no r
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 [CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
 
+For managed groups, [peer admission](protocol/replication-group.md) and PING are the control protocol. The directory log is [local storage](storage-format/replication-membership.md#managed-directory-log).
+
 ## Contents
 
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)

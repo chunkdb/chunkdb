@@ -34,9 +34,11 @@ Managed replication currently supports bootstrap, restart and authenticated peer
      --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key
    ```
 
-The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each voter. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. Voter lines can appear in any order. Each server stores them in member-ID order.
+The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each voter. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Voter lines can appear in any order. Each server stores them in member-ID order.
 
 After membership is published, restart with the data directory, SCRAM authentication, and a `chunks://` listener with a valid certificate and key. If you repeat the bootstrap flags, the group ID, local ID, genesis and roster must match the stored values. A crash that leaves an activation bit alone can be resumed with the bootstrap flags. A surviving bootstrap decision resumes without those flags. A managed member always holds the exclusive writer lock. [Replication group bootstrap durability](../../durability/replication-group.md)
+
+Keep `chunkdb.replication.log` with the member's data directory. Once membership has been upgraded, startup checks the local log and table manifests without recomputing the full genesis digest. A missing or invalid required file prevents startup. Check the directory with `chunkdb_verify` if startup reports damage. Peers can authenticate while log transfer and snapshot installation are pending. [Managed directory log durability](../../durability/replication-group.md)
 
 ## Inspect membership
 

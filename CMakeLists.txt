@@ -134,6 +134,7 @@ add_library(chunkdb_core STATIC
     src/feature_flags.cpp
     src/feature_activation_records.cpp
     src/replication_group.cpp
+    src/replication_directory_log.cpp
     src/file_layout.cpp
     src/geometry.cpp
     src/lifecycle_log.cpp

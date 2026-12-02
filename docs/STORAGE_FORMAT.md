@@ -16,6 +16,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="table-manifest"></a>[Table manifest](storage-format/table-manifest.md)
 - <a name="feature-activation-decision"></a>[Feature activation decision](storage-format/feature-activation.md)
 - [Replication membership and genesis decision](storage-format/replication-membership.md)
+- [Managed directory log](storage-format/replication-membership.md#managed-directory-log)
 - <a name="schema-area-and-history"></a>[Schema area and history](storage-format/schema-history.md)
 - <a name="packed-chunk-state"></a>[Packed chunk state](storage-format/packed-chunk-state.md) · <a name="variable-values-vars"></a>[Variable values (VARS)](storage-format/packed-chunk-state.md#variable-values-vars)
 - <a name="checkpoint-images-chk"></a>[Checkpoint images (`.chk`)](storage-format/checkpoint-images.md) · <a name="zrle"></a>[zrle](storage-format/checkpoint-images.md#zrle)
