@@ -398,6 +398,7 @@ constexpr char kUsage[] =
     "  --max-open-wal-streams N  override the stream cap for sparse-writes\n"
     "  --heap-accounting  emit sparse warm-up and checkpoint heap samples as JSON\n"
     "                     (chunkdb_large_world_heap_bench only)\n"
+    "                     incompatible with --chunks, --threads and --trim-warmup\n"
     "  --profile-warmup dump baseline and warm heap profiles for sparse-writes\n"
     "                   (Linux with gperftools libtcmalloc and HEAPPROFILE)\n"
     "  --warmup-memory-details  report anonymous, file and shared RSS at warm-up boundaries (Linux)\n"
@@ -409,6 +410,7 @@ Args ParseArgs(int argc, char** argv) {
     Args args;
     bool profile_warmup = false;
     bool output_set = false;
+    std::string_view heap_incompatible_option;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -452,11 +454,13 @@ Args ParseArgs(int argc, char** argv) {
                     require_value("--grid-width"), "--grid-width", 1, std::numeric_limits<std::int64_t>::max() / 16));
         } else if (arg == "--chunks") {
             args.chunks = chunkdb::bench::ParseSize<std::size_t>(require_value("--chunks"), "--chunks", 1, kMaxChunkCount);
+            heap_incompatible_option = arg;
         } else if (arg == "--cache") {
             args.cache = chunkdb::bench::ParseSize<std::size_t>(require_value("--cache"), "--cache", 1, kMaxChunkCount);
         } else if (arg == "--threads") {
             args.threads = chunkdb::bench::ParseSize<unsigned>(
                 require_value("--threads"), "--threads", 1U, std::numeric_limits<unsigned>::max() - 1U);
+            heap_incompatible_option = arg;
         } else if (arg == "--repeats") {
             args.repeats = chunkdb::bench::ParseSize<std::size_t>(
                 require_value("--repeats"), "--repeats", 1, std::numeric_limits<std::size_t>::max() - 1);
@@ -505,6 +509,7 @@ Args ParseArgs(int argc, char** argv) {
         } else if (arg == "--trim-warmup") {
             args.warmup_memory_details = true;
             args.trim_warmup = true;
+            heap_incompatible_option = arg;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << kUsage;
             std::exit(0);
@@ -525,6 +530,10 @@ Args ParseArgs(int argc, char** argv) {
     if (args.heap_accounting) {
         if (args.scenario != Scenario::kSparseWrites) {
             throw std::invalid_argument("--heap-accounting requires the sparse-writes scenario");
+        }
+        if (!heap_incompatible_option.empty()) {
+            throw std::invalid_argument("--heap-accounting cannot be combined with " +
+                std::string(heap_incompatible_option));
         }
         if (output_set || args.system_stats || args.close_store || profile_warmup || args.warmup_memory_details) {
             throw std::invalid_argument("--heap-accounting supplies its own JSON output and warm-up diagnostics");

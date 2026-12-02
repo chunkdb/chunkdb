@@ -175,6 +175,21 @@ if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting supplies its 
     message(FATAL_ERROR "Expected heap accounting to reject CSV output (${status}): ${error}")
 endif()
 
+function(expect_heap_flag_rejected flag)
+    # Use a file as the data parent so an ignored flag cannot start the workload.
+    execute_process(COMMAND "${LARGE_HEAP_BENCH}" "${flag}" ${ARGN} --heap-accounting
+        --data-dir "${large}/chunkdb-sync-probe.tmp"
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 5)
+    if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting cannot be combined with ${flag}"
+       OR NOT output STREQUAL "")
+        message(FATAL_ERROR "Expected heap accounting to reject ${flag} (${status}): ${error}\n${output}")
+    endif()
+endfunction()
+
+expect_heap_flag_rejected(--trim-warmup)
+expect_heap_flag_rejected(--chunks 5000)
+expect_heap_flag_rejected(--threads 1)
+
 execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 2
     --threads 2 --repeats 2 --output csv --system-stats
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
