@@ -2565,42 +2565,88 @@ class ShutdownPublicationHook : public RateQueueHook {
   public:
     void Run(Point point, std::size_t value) override {
         RateQueueHook::Run(point, value);
+        std::unique_lock lock(mutex_);
         if (point == Point::kAfterRunningStopPublication && value != 0U) {
-            std::unique_lock lock(mutex_);
-            stopped_ = true; changed_.notify_all();
-            changed_.wait(lock, [&] { return released_; });
+            stop_published_ = true; changed_.notify_all();
+            changed_.wait(lock, [&] { return stop_released_; });
+        } else if (point == Point::kBeforeQueuedStopScan && idle_scan_armed_) {
+            idle_scan_entered_ = true; changed_.notify_all();
+            changed_.wait(lock, [&] { return idle_scan_released_; });
+        } else if (point == Point::kBeforeWorkerJoin) {
+            // JoinWorkers joins IdleIo before reaching this hook.
+            idle_io_joined_ = true; changed_.notify_all();
         }
     }
-    void WaitPublication() {
-        std::unique_lock lock(mutex_);
-        assert(changed_.wait_for(lock, std::chrono::seconds(10), [&] { return stopped_; }));
+    void ArmIdleScan() { std::lock_guard lock(mutex_); idle_scan_armed_ = true; }
+    void WaitIdleScan() { Wait(idle_scan_entered_); }
+    void WaitPublication() { Wait(stop_published_); }
+    void WaitIdleIoJoined() { Wait(idle_io_joined_); }
+    void ReleaseIdleScan() {
+        { std::lock_guard lock(mutex_); idle_scan_released_ = true; }
+        changed_.notify_all();
     }
-    void ReleasePublication() { { std::lock_guard lock(mutex_); released_ = true; } changed_.notify_all(); }
+    void Release() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_released_ = true;
+            idle_scan_released_ = true;
+        }
+        changed_.notify_all();
+        RateQueueHook::Release();
+    }
   private:
+    void Wait(const bool& reached) {
+        std::unique_lock lock(mutex_);
+        assert(changed_.wait_for(lock, std::chrono::seconds(10), [&] { return reached; }));
+    }
     std::mutex mutex_;
     std::condition_variable changed_;
-    bool stopped_ = false, released_ = false;
+    bool stop_published_ = false, stop_released_ = false;
+    bool idle_scan_armed_ = false, idle_scan_entered_ = false, idle_scan_released_ = false;
+    bool idle_io_joined_ = false;
 };
 
-void TestStopPublicationGapClosesQueuedOwner() {
+void CheckStopPublicationGap(bool hold_idle_io) {
     ShutdownPublicationHook hook;
     auto config = BaseServerConfig(); config.worker_threads = 1U;
     ServerHarness harness("stop-publication-gap", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
     RawClient worker("127.0.0.1", harness.port); worker.Hello();
     RawClient target("127.0.0.1", harness.port); target.SendLine("HELLO 3");
     const auto id = std::stoull(ReadHelloReply(target).at("connection_id"));
+    std::future<void> stopping;
+    struct Release { ShutdownPublicationHook& hook; ~Release() { hook.Release(); } } release{hook};
     hook.SetTarget(id);
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
     worker.SendLine("PING"); hook.WaitWorker();
     target.SendLine("PING"); hook.WaitQueued();
-    auto stopping = std::async(std::launch::async, [&] { harness.server->Stop(); });
+    if (hold_idle_io) {
+        hook.ArmIdleScan();
+        chunkdb::FeedDeliveryTestAccess::WakeTransport(*harness.server);
+        hook.WaitIdleScan();
+    }
+    stopping = std::async(std::launch::async, [&] { harness.server->Stop(); });
     hook.WaitPublication();
     chunkdb::FeedDeliveryTestAccess::WakeTransport(*harness.server);
     assert(target.WaitForClose(std::chrono::seconds(10)));
+    if (hold_idle_io) {
+        // Run can shut down the socket while the idle owner is still held.
+        assert(target.Received().empty());
+        assert(chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, id));
+        hook.ReleaseIdleScan();
+    }
+    hook.WaitIdleIoJoined();
     assert(!chunkdb::FeedDeliveryTestAccess::ConnectionStillOwned(*harness.server, id));
-    hook.ReleasePublication(); hook.Release();
+    hook.Release();
     stopping.get();
     harness.JoinStopped();
+}
+
+void TestStopPublicationGapClosesQueuedOwner() {
+    CheckStopPublicationGap(false);
+}
+
+void TestStopPeerClosePrecedesQueuedOwnerRelease() {
+    CheckStopPublicationGap(true);
 }
 
 void TestQueuedCancellationConsumesUserRate() {
@@ -11079,6 +11125,7 @@ int main(int argc, char** argv) {
         run("TestKillRunningWriteReplies", TestKillRunningWriteReplies);
         run("TestMonitorListsConnectionsWithoutControl", TestMonitorListsConnectionsWithoutControl);
         run("TestStopPublicationGapClosesQueuedOwner", TestStopPublicationGapClosesQueuedOwner);
+        run("TestStopPeerClosePrecedesQueuedOwnerRelease", TestStopPeerClosePrecedesQueuedOwnerRelease);
         run("TestOrdinaryWatchRateRepliesAreBounded", TestOrdinaryWatchRateRepliesAreBounded);
         run("TestExpiredQueueRetainsTransportOwner", TestExpiredQueueRetainsTransportOwner);
         run("TestStopDoesNotCloseQueuedReplyOwner", TestStopDoesNotCloseQueuedReplyOwner);

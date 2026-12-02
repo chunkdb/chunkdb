@@ -1,0 +1,1 @@
+- Stabilize the server shutdown test for a connection queued for a worker (#130)
