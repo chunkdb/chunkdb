@@ -54,7 +54,7 @@ Recovery writes the repaired ranges in place for a single-link WAL. A WAL with m
 
 ## Settled prefix
 
-The optional 60-byte `.chunkdb.durability/settled` record is atomically replaced and synced with its directory after recovery makes the accepted WAL prefixes durable and resolves native intents, or after a successful shutdown barrier.
+The optional 60-byte `.chunkdb.durability/settled` record is atomically replaced and synced with its directory after crash recovery makes the accepted WAL prefixes durable and resolves native intents, or after a successful shutdown barrier. An open that finds a matching clean-close certificate does not replace it, so the certificate stays in place for the whole next session; a record that names an odd snapshot generation is refused. The writer starts redo at the settled cut, while `chunkdb_verify` scans the whole segment: a native WAL removed outside chunkdb after a clean close is reported by the verifier as pending repair, but the writer does not restore redo before the cut.
 
 | Offset | Encoding | Value |
 |---|---|---|
