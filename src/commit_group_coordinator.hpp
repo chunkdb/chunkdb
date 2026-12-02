@@ -27,7 +27,7 @@ struct CommitGroupActivation {
 // Facts admitted for one ACTIVE root; scan.cursors holds the ID cursor, then the reference cursor.
 struct CommitGroupSelection {
     CommitJournalInventoryArtifact journal;
-    CommitIdInventoryArtifact ids;
+    CommitIdInventoryHeader ids{};
     CommitJournalScan scan;
     CommitOwnerCounterProof counter{};
 };
@@ -118,8 +118,9 @@ class CommitGroupCoordinator {
     void VerifyRecoveryCoverageOwnership() const;
 
     // Check all selected native checkpoint artifacts and their group links
-    // under one ACTIVE root and exclusive quiescence. A complete-coverage
-    // claim requires a checkpoint proof for every nonzero member.
+    // and the selected retained-ID ownership under one ACTIVE root and
+    // exclusive quiescence. A complete-coverage claim requires a checkpoint
+    // proof for every nonzero member.
     void VerifyRecoveryCheckpointCoverage() const;
 
     // With exclusive quiescence, bind the selected capsule to its decision in
@@ -154,12 +155,14 @@ class CommitGroupCoordinator {
     void RecheckObservationJournal(const CommitJournalContext& context, const crypto::Sha256Digest& binding) const;
     void RecheckCounter(const CommitOwnerRoot& root, const CommitOwnerCounterProof& expected) const;
     void WithCoverageDecisions(const CommitOwnerRoot& root,
-        const std::function<void(const CommitOwnerDecisionProof&)>& verify) const;
+        const std::function<void(const CommitOwnerDecisionProof&)>& verify,
+        const CommitIdInventoryHeader* checkpoint_ids = nullptr) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
         const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;
     [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
-        const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
+        const CommitJournalVisitor& visit, crypto::Sha256Digest* binding,
+        const CommitIdInventoryHeader* checkpoint_ids = nullptr) const;
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     CommitOwnerScope scope_;

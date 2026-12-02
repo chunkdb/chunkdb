@@ -248,6 +248,7 @@ void ValidateCommitOwnerProducerSource(const CommitOwnerEdge& edge, const Commit
 void ValidateCommitOwnerCoveredMember(const CommitOwnerCoverageValue& coverage, const CommitOwnerMemberValue& member);
 void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage,
     const CommitOwnerMemberValue& member);
+[[nodiscard]] crypto::Sha256Digest CommitOwnerIdKey(const CommitIdEntry& entry);
 void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntry& entry,
     const CommitOwnerObjectRef& selected_inventory, std::uint64_t inventory_generation,
     const crypto::Sha256Digest& measured_entry_sha256);

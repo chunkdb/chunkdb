@@ -171,7 +171,10 @@ class CommitOwnerArtifactIo {
         const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
         const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const;
     void VerifyCoverageOwnership(const CommitOwnerRoot& root) const;
-    void VerifyCheckpointCoverage(const CommitOwnerRoot& root, const CommitOwnerDecisionProof& with_decision) const;
+    void WithRecoveryIdInventory(const CommitOwnerRoot& root,
+        const std::function<void(const CommitIdInventoryHeader&, std::span<const std::uint8_t>)>& verify) const;
+    void VerifyCheckpointCoverage(const CommitOwnerRoot& root, const CommitOwnerDecisionProof& with_decision,
+        const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> id_bytes) const;
     // Keep the selected native generation pinned through the proof and check
     // both its name and exact bytes again before returning.
     void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,

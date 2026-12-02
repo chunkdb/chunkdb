@@ -1,0 +1,1 @@
+- Verify selected retained-ID inventory entries and their matching owner edges during commit-group checkpoint preflight. (#136)

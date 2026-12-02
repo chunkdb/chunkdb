@@ -11,7 +11,7 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)
 - [HELLO capabilities](protocol/hello-features.md)
 - [Statement and reply deadlines](protocol/deadlines.md)
-- [Transaction protocol and write-table limit](protocol/transactions.md)
+- [Transaction protocol, write-table limit and commit-group availability](protocol/transactions.md)
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)
