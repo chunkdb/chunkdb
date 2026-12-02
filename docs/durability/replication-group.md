@@ -1,0 +1,7 @@
+# Replication group bootstrap durability
+
+Bootstrap holds the exclusive writer lock and opens the table stores for reads. Logical writes, feeds and write-side maintenance stay fenced. Before recording membership, the server checks the shared genesis input and completes and syncs a checked feature activation. A legacy server can open for writes only before either the activation decision or the incompatibility bit survives. An older server rejects a pending decision for an unknown feature or a manifest with an unknown incompatibility bit.
+
+After activation, the server syncs and seals the directory cut. It publishes a checked bootstrap decision with the group ID, cut, local member and roster. It then publishes membership in the data-directory manifest, syncs the manifest and directory, and retires the decision. Restart checks surviving records and re-verifies the cut. A surviving decision completes membership even when no bootstrap flags are present. A surviving activation without a bootstrap decision or membership leaves both writes and elections fenced and waits for explicit bootstrap flags. A conflicting record or a changed cut prevents startup.
+
+A persisted member retains its local identity across restart. Ordinary restore cannot install managed membership. Group elections, a directory log, and quorum write acknowledgements are absent in this stage. [Replication membership storage format](../storage-format/replication-membership.md)

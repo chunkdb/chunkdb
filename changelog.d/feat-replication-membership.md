@@ -1,0 +1,1 @@
+- Add checked replication group bootstrap, persisted voter membership, authenticated peer admission and SHOW REPLICATION GROUP with writes and elections fenced (#155)

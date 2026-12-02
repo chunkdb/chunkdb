@@ -36,6 +36,7 @@ namespace chunkdb {
 class WalArchiver;
 
 struct StoreManifest;
+class ReplicationGroup;
 struct BackupOptions;
 struct BackupResult;
 struct BackupTestHook;
@@ -144,6 +145,8 @@ struct CatalogConfig {
     std::chrono::milliseconds disk_check_interval{1000};
     // Continuous WAL archiving; a writer only.
     WalArchiveConfig wal_archive{};
+    std::filesystem::path replication_bootstrap{};
+    std::string replication_member{};
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -666,6 +669,7 @@ class TableCatalog {
     [[nodiscard]] std::size_t TableCount() const;
     // Local role summary for HELLO, without inspecting individual stores.
     [[nodiscard]] std::string_view ReplicationRole() const;
+    [[nodiscard]] const ReplicationGroup* replication_group() const noexcept { return replication_group_.get(); }
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -862,6 +866,7 @@ class TableCatalog {
     [[nodiscard]] std::filesystem::path StagingDir() const;
     [[nodiscard]] std::filesystem::path DroppedDir() const;
     void OpenDataDirManifest();
+    std::unique_ptr<ReplicationGroup> replication_group_{};
     // Raises the data directory's version floor (chunkdb.manifest) durably.
     void RaiseVersionFloor(std::uint64_t floor);
     // Records the version floor as the name floor of the ordinary table in `dir`

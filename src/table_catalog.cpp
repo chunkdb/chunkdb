@@ -30,6 +30,7 @@
 #include "slot_watch.hpp"
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
+#include "replication_group.hpp"
 #include "catalog_revision.hpp"
 #include "catalog_apply.hpp"
 #include "store_manifest.hpp"
@@ -1451,6 +1452,17 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     resources_->catalog_fenced_ = std::shared_ptr<const std::atomic<bool>>(migration_health_, &migration_health_->failed);
 
     const bool writable = config_.access_mode == AccessMode::kReadWrite;
+    const bool bootstrap_group = !config_.replication_bootstrap.empty();
+    if (bootstrap_group != !config_.replication_member.empty())
+        throw std::invalid_argument("--replication-bootstrap and --replication-member must be supplied together");
+    if (bootstrap_group && (!writable || config_.allow_multiple_processes || config_.wal_archive.enabled()))
+        throw std::invalid_argument("replication bootstrap needs the exclusive writer lock with WAL archiving off");
+    std::optional<ReplicationMembership> requested_membership;
+    if (bootstrap_group) {
+        requested_membership = ReadReplicationBootstrap(config_.replication_bootstrap, config_.replication_member);
+        if (!ReadDataDirManifest(config_.data_dir))
+            throw std::invalid_argument("replication bootstrap needs an initialized data directory");
+    }
     if (writable) {
         EnsureDirectoryPathExists(config_.data_dir, false);
     } else if (!IsDirectory(config_.data_dir)) {
@@ -1509,12 +1521,29 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     // Validate conflicting decisions before either recovery can publish files.
     if (activation) ValidateFeatureActivationJournal(config_.data_dir, *activation);
     RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get());
+    const auto read_directory = [&] {
+        auto manifest = ReadDataDirManifest(config_.data_dir);
+        if (!manifest) throw std::runtime_error("data directory manifest disappeared during startup");
+        return std::move(*manifest);
+    };
+    auto directory = read_directory();
+    const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
+    const auto group_decision = ReadReplicationDecision(config_.data_dir, directory.data_dir_id);
+    if (group_decision && !managed)
+        throw std::runtime_error("replication bootstrap decision requires quorum_failover");
+    if (managed || bootstrap_group) {
+        if (!process_lock_ || config_.wal_archive.enabled())
+            throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
+        // This stage has no group mutation admission. Keep the exclusive
+        // process lock, but open stores and session admission read-only.
+        config_.access_mode = AccessMode::kReadOnly;
+    }
     CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode);
     RecoverMigrations(config_.data_dir, config_.access_mode);
-    if (process_lock_) RecoverPendingTableSwap(config_.data_dir);
+    if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) RecoverPendingTableSwap(config_.data_dir);
     else RequireNoPendingTableSwap(config_.data_dir);
     if (config_.wal_archive.enabled()) {
-        auto manifest = *ReadDataDirManifest(config_.data_dir);
+        auto manifest = read_directory();
         if ((manifest.features.incompat & kFeatureWalArchiveTime) != 0U)
             archive_time_floor_ms_.store(PrepareWalArchiveTimeFloor(config_.data_dir, manifest.data_dir_id, true),
                 std::memory_order_relaxed);
@@ -1525,12 +1554,12 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     }
     commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
     if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
-    if (writable && process_lock_)
+    if (config_.access_mode == AccessMode::kReadWrite && process_lock_)
         (void)CleanupAtomicTmpArtifacts(config_.data_dir / kAppliedCatalogFileName);
-    const auto directory = ReadDataDirManifest(config_.data_dir);
-    version_floor_ = DataDirVersionFloor(*directory);
-    write_tags_enabled_.store((directory->features.incompat & kFeatureWriteTags) != 0U, std::memory_order_relaxed);
-    if (writable) {
+    if (config_.access_mode == AccessMode::kReadWrite) directory = read_directory();
+    version_floor_ = DataDirVersionFloor(directory);
+    write_tags_enabled_.store((directory.features.incompat & kFeatureWriteTags) != 0U, std::memory_order_relaxed);
+    if (config_.access_mode == AccessMode::kReadWrite) {
         EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
         // A process crash can leave a visible name move before its sync.
         // Confirm the namespace before discarding interrupted-operation evidence.
@@ -1543,10 +1572,25 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (!writable && startup_hook)
         startup_hook->Run(MigrationTestHook::Point::kBeforeReadOnlyTableInventory, {});
     OpenExistingTables();
+    if (managed || bootstrap_group) {
+        if (!fenced_.empty()) throw std::runtime_error("replication genesis has a fenced table");
+        if (!managed) {
+            ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
+            ActivateReplicationGroup(config_.data_dir, directory, *process_lock_);
+            directory = read_directory();
+        } else if (requested_membership && !group_decision && !directory.replication_membership) {
+            ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
+        }
+        AdmitReplicationMembership(config_.data_dir, directory, requested_membership, group_decision);
+        replication_group_ = std::make_unique<ReplicationGroup>(std::move(directory.replication_membership));
+    }
     if (!writable) {
         RequireNoPendingTableSwap(config_.data_dir);
         if (ReadTablePublicationGeneration(config_.data_dir) != publication_generation)
             throw std::runtime_error("table directory publication changed during read-only startup");
+        if (const auto live = ReadDataDirManifest(config_.data_dir);
+            live && (live->features.incompat & kFeatureQuorumFailover) != 0U)
+            throw std::runtime_error("managed replication requires the exclusive writer lock");
     }
 
     LogMessage(
@@ -1561,7 +1605,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             {"max_open_wal_streams", std::to_string(resources_->max_open_wal_streams())},
         });
     StartExpiryTicker();
-    if (writable) {
+    if (config_.access_mode == AccessMode::kReadWrite) {
         // Refuses writes from the start when the disk is already nearly full.
         SampleDisk();
         disk_sampler_ = std::jthread([this](std::stop_token stop) { RunDiskSampler(std::move(stop)); });
@@ -2044,6 +2088,7 @@ std::string TableCatalog::FencedMessage(std::string_view table, std::string_view
 }
 
 std::string_view TableCatalog::ReplicationRole() const {
+    if (replication_group_) return "unknown";
     std::shared_lock lock(tables_mutex_);
     if (!fenced_.empty() || migration_health_->failed.load(std::memory_order_acquire)) return "unknown";
     bool follower = false, primary = false;
@@ -3606,6 +3651,9 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         throw std::invalid_argument("ENABLE FEATURE requires a single-process catalog");
     const auto* feature = FindFeature(name);
     if (!feature) throw FeatureAdmissionError("unknown_feature", std::string(name), "unknown feature name");
+    if (feature->incompat == kFeatureQuorumFailover)
+        throw FeatureAdmissionError("startup_required", std::string(name),
+            "quorum_failover is activated by explicit replication bootstrap at startup");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);

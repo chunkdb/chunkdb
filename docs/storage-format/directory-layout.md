@@ -10,6 +10,7 @@ data_dir/
   chunkdb.migration.pending           decided migration, or DROP TABLE or RENAME TO grant change, awaiting completion, when present
   chunkdb.groups.owner                commit owner root, initially INACTIVE
   chunkdb.bootstrap.pending           creation decision, until creation completes
+  chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
   .chunkdb.lock/                      writer-process lock
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present

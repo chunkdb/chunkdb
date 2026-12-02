@@ -19,6 +19,7 @@ An exhausted directory floor can still be persisted as an ordinary table's clock
 Missing floor is zero; new clocks start at least at 1, and duplicate floor entries or a wrong length are invalid.
 Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_groups` is set.
 It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
+Type 3 stores the published group and local member, genesis digest and voter roster when `quorum_failover` is set and bootstrap is complete. [Replication membership](replication-membership.md)
 
 A writer starts fresh catalog creation only when its lock is the sole chunkdb-owned entry.
 A checked creation decision permits recovery of its matching manifest temporary files.

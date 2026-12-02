@@ -1,0 +1,37 @@
+# Replication group membership
+
+Managed replication currently supports bootstrap, restart and authenticated peer admission. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
+
+## Bootstrap a group
+
+1. Start a standalone directory and create a dedicated SCRAM user for each voter. Use a different credential for each member. Peer users need no CQL grants. Finish any pending recovery, run `FLUSH WAL`, and stop the server.
+2. Compute the genesis digest on the stopped directory.
+
+   ```sh
+   chunkdb_server --data-dir ./seed --print-replication-genesis
+   ```
+
+3. Copy that stopped directory byte for byte to each member before bootstrapping any copy. Choose a nonzero group ID made of 32 lowercase hexadecimal digits. Create the same bootstrap file for every member using the printed digest in place of `<genesis-sha256>`.
+
+   ```text
+   group 3a78d434c7124ad8a8baa1b094e8b041
+   genesis <genesis-sha256>
+   voter a chunks://a.example:4242/ peer_a
+   voter b chunks://b.example:4242/ peer_b
+   voter c chunks://c.example:4242/ peer_c
+   ```
+
+4. Start each copy with its own member ID, TLS certificate and private key. Keep the bootstrap file, TLS files, and logs outside the data directories.
+
+   ```sh
+   chunkdb_server --data-dir ./member-a --replication-bootstrap ./voters.txt --replication-member a \
+     --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key
+   ```
+
+The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each voter. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. Voter lines can appear in any order. Each server stores them in member-ID order.
+
+After membership is published, restart with the data directory and ordinary listener flags. If you repeat the bootstrap flags, the group ID, local ID, genesis and roster must match the stored values. A crash that leaves an activation bit alone can be resumed with the bootstrap flags. A surviving bootstrap decision resumes without those flags. A managed member always holds the exclusive writer lock. [Replication group bootstrap durability](../../durability/replication-group.md)
+
+## Inspect membership
+
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. [Replication group protocol](../../protocol/replication-group.md)
