@@ -86,6 +86,7 @@ add_library(chunkdb_core STATIC
     src/commit_request_fingerprint.cpp
     src/commit_group_journal.cpp
     src/commit_group_coordinator.cpp
+    src/commit_group_recovery.cpp
     src/commit_group_owner_format.cpp
     src/commit_owner_value_format.cpp
     src/commit_owner_artifact_io.cpp
@@ -560,6 +561,10 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_area_scale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME area_scale COMMAND chunkdb_area_scale_test)
     set_tests_properties(area_scale PROPERTIES TIMEOUT 60 LABELS "smoke")
+
+    chunkdb_add_crash_test(commit_group_recovery_inputs_crash chunkdb_commit_group_coordinator_test --case recovery-input-crash)
+    chunkdb_add_crash_test(commit_group_native_proofs_crash chunkdb_commit_group_coordinator_test --case native-proof-crash)
+    set_tests_properties(commit_group_recovery_inputs_crash commit_group_native_proofs_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_aggregate_test tests/aggregate_tests.cpp)
     target_link_libraries(chunkdb_aggregate_test PRIVATE chunkdb_core)

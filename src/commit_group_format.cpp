@@ -295,6 +295,66 @@ CommitRecordHeader InspectCommitGroupRecordHeader(Bytes bytes, const CommitGroup
     return header;
 }
 
+std::optional<std::uint64_t> RecoverCommitDecisionBoundary(
+    std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read) {
+    constexpr auto start = kCommitRecordHeaderBytes + kDecisionPrefixBytes;
+    if (available < start) return {};
+    const auto payload_limit = std::min<std::uint64_t>(available, kMaxCommitDecisionBytes - 4U);
+    std::array<std::uint8_t, kDecisionPrefixBytes> prefix{};
+    read(kCommitRecordHeaderBytes, prefix);
+    Reader fields(prefix);
+    const auto mode = fields.UInt(1U);
+    const auto flags = fields.UInt(1U);
+    const auto reserved = fields.Array<6U>();
+    const auto txn = fields.UInt(8U);
+    (void)fields.UInt(8U);  // Time.
+    const auto members = fields.UInt(8U);
+    const auto results = fields.UInt(8U);
+    const auto user = fields.UInt(4U), id = fields.UInt(4U), tag = fields.UInt(4U);
+    const auto padding = fields.Array<4U>();
+    const auto fingerprint = fields.Array<32U>();
+    const bool request = (flags & 1U) != 0U;
+    if (mode > 1U || flags > 3U || !Zero(reserved) || !Zero(padding) ||
+        (!request && (user != 0U || id != 0U || !Zero(fingerprint))) || id > 64U ||
+        ((flags & 2U) == 0U && tag != 0U) || tag > 256U || ((request || results > 1U) != (txn != 0U))) return {};
+
+    const auto declared_payload_end = Reader(Bytes(header).subspan(8U)).UInt(8U) - 4U;
+    auto end = start + user + id + tag;
+    if (end > payload_limit || members > (payload_limit - end) / kCommitGroupMemberBytes) return {};
+    end += members * kCommitGroupMemberBytes;
+    if (results > (payload_limit - end) / kResultPrefixBytes) return {};
+    std::array<std::uint8_t, kResultPrefixBytes> result{};
+    for (std::uint64_t i = 0U; i < results; ++i) {
+        if (payload_limit - end < result.size()) return {};
+        read(end, result);
+        const auto name = Reader(Bytes(result).subspan(24U)).UInt(4U);
+        if (name == 0U || name > payload_limit - end - result.size()) return {};
+        end += result.size() + name;
+    }
+    std::array<std::uint8_t, 4U> trailer{};
+    const auto surviving = static_cast<std::size_t>(std::min<std::uint64_t>(trailer.size(), available - end));
+    if (surviving == 0U || (surviving < trailer.size() && end != declared_payload_end)) return {};
+
+    // A corrected length must reproduce the complete original final CRC. At
+    // EOF the original length already matches, so compare the surviving bytes.
+    Writer(std::span(header).subspan(8U, 8U)).UInt(end + 4U, 8U);
+    Writer(std::span(header).subspan(48U, 8U)).UInt(end - kCommitRecordHeaderBytes, 8U);
+    PutCrc(header, 60U);
+    auto crc = Crc32(header.data(), header.size());
+    std::array<std::uint8_t, 64U * 1024U> block;
+    for (std::uint64_t at = kCommitRecordHeaderBytes; at < end;) {
+        const auto amount = static_cast<std::size_t>(std::min<std::uint64_t>(block.size(), end - at));
+        read(at, std::span(block).first(amount));
+        crc = Crc32Extend(crc, block.data(), amount);
+        at += amount;
+    }
+    read(end, std::span(trailer).first(surviving));
+    std::array<std::uint8_t, 4U> expected{};
+    Writer(expected).UInt(crc, 4U);
+    if (!std::equal(trailer.data(), trailer.data() + surviving, expected.data())) return {};
+    return end + surviving;
+}
+
 std::vector<std::uint8_t> SerializeCommitGroupDecision(const CommitGroupDecision& decision) {
     std::vector<std::uint8_t> bytes(DecisionSize(decision));
     EnvelopeHeader(bytes, CommitRecordKind::kDecision, decision.directory_id, decision.id);
@@ -333,6 +393,20 @@ CommitGroupDecision ParseCommitGroupDecision(Bytes bytes, const CommitGroupId& e
         result.table_name.assign(reinterpret_cast<const char*>(name.data()), name.size()); decision.versions.push_back(std::move(result));
     }
     return decision;
+}
+
+void ValidateCommitGroupMember(const CommitGroupMember& member) { RequireMember(member); }
+
+std::array<std::uint8_t, kCommitGroupMemberBytes> EncodeCommitGroupMember(const CommitGroupMember& member, std::uint64_t ordinal) {
+    std::array<std::uint8_t, kCommitGroupMemberBytes> bytes{};
+    Writer writer(bytes);
+    WriteMember(writer, member, ordinal);
+    return bytes;
+}
+
+CommitGroupMember DecodeCommitGroupMember(std::span<const std::uint8_t, kCommitGroupMemberBytes> bytes, std::uint64_t ordinal) {
+    Reader reader(bytes);
+    return ReadMember(reader, ordinal);
 }
 
 std::array<std::uint8_t, kCommitReceiptBytes> SerializeCommitGroupReceipt(const CommitGroupReceipt& receipt) {

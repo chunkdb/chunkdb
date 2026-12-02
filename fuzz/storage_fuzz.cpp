@@ -1,11 +1,15 @@
 #include "fuzz_common.hpp"
 #include "chunk_store_internal.hpp"
+#include "commit_group_wal.hpp"
 #include "feature_flags.hpp"
 #include "wal_replay.hpp"
 
+#include <sstream>
+#include <string>
+
 namespace {
 using chunkdb::fuzz::Bytes;
-void Parse(const Bytes& bytes, const chunkdb::Geometry& geometry) {
+void Parse(const Bytes& bytes, const chunkdb::Geometry& geometry, const chunkdb::FeatureFlags& features) {
 #if CHUNKDB_FUZZ_STORAGE == 1
     chunkdb::fuzz::Rejectable([&] {
         Bytes payload(geometry.ChunkPayloadBytes(), 0U);
@@ -13,14 +17,28 @@ void Parse(const Bytes& bytes, const chunkdb::Geometry& geometry) {
         chunkdb::ChunkVars vars;
         std::vector<chunkdb::WalFrameBoundary> boundaries;
         (void)chunkdb::ReplayWal(bytes, geometry, chunkdb::fuzz::kCoord,
-            chunkdb::fuzz::kId, chunkdb::kKnownFeatures, 0U, 1U,
+            chunkdb::fuzz::kId, features, 0U, 1U,
             &payload, &presence, &vars, &boundaries);
+    });
+    chunkdb::fuzz::Rejectable([&] {
+        // The commit group owner scans the same frames without replaying them.
+        std::istringstream input(std::string(bytes.begin(), bytes.end()), std::ios::binary);
+        (void)chunkdb::ScanCommitGroupWal(input, bytes.size(), geometry, chunkdb::fuzz::kCoord,
+            chunkdb::fuzz::kId, features, [](const chunkdb::CommitGroupWalFrame&) {});
     });
 #else
     chunkdb::fuzz::Rejectable([&] {
         (void)chunkdb::ParseChunkImage(bytes, geometry, chunkdb::fuzz::kCoord,
-            chunkdb::fuzz::kId, chunkdb::kKnownFeatures);
+            chunkdb::fuzz::kId, features);
     });
+#endif
+}
+// Every known feature admitted, and only those the WAL header states: a frame
+// field of a feature the table lacks is refused.
+void Parse(const Bytes& bytes, const chunkdb::Geometry& geometry) {
+    Parse(bytes, geometry, chunkdb::kKnownFeatures);
+#if CHUNKDB_FUZZ_STORAGE == 1
+    if (const auto stated = chunkdb::fuzz::WalHeaderFeatures(bytes)) Parse(bytes, geometry, *stated);
 #endif
 }
 void RepairChecksums(Bytes& bytes) {

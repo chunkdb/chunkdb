@@ -1,6 +1,7 @@
 #include "wal_replay_source.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -12,7 +13,7 @@
 namespace chunkdb {
 namespace {
 
-class StreamSource final : public wal_detail::ReplaySource {
+class StreamSource final : public wal_detail::GroupReplaySource {
   public:
     StreamSource(std::istream& input, std::uint64_t measured_bytes, std::uint8_t dims,
         const std::function<void()>& read_checkpoint) : input_(input), read_checkpoint_(read_checkpoint) {
@@ -63,7 +64,23 @@ class StreamSource final : public wal_detail::ReplaySource {
         return true;
     }
 
-    bool HasLaterFrameHeader(std::size_t cursor) override {
+    bool HasLaterFrameHeader(std::size_t cursor) override { return HasLaterFrame<false>(cursor, false); }
+    bool HasLaterGroupFrameHeader(std::size_t cursor) override { return HasLaterFrame<true>(cursor, false); }
+    bool HasLaterCompleteFrame(std::size_t cursor) override {
+        constexpr auto minimum = kWalFrameFixedHeaderSize + kWalFrameHeaderCrcSize + kWalFrameTrailerSize;
+        return size_ - cursor > minimum && HasLaterFrame<true>(cursor, true);
+    }
+
+  private:
+    template <bool GroupDiscovery>
+    bool HasLaterFrame(std::size_t cursor, bool require_body) {
+        [[maybe_unused]] auto budget = size_ > cursor ? size_ - cursor - 1U : 0U;
+        const auto charge = [&]([[maybe_unused]] std::size_t bytes) {
+            if constexpr (GroupDiscovery) {
+                if (bytes > budget) throw std::runtime_error("commit group WAL: damaged tail candidate checks exceed byte budget");
+                budget -= bytes;
+            }
+        };
         std::vector<std::uint8_t> block(kScanBytes + kWalFrameMagicSize - 1U);
         std::vector<std::uint8_t> candidate;
         for (auto position = cursor + 1U; position < size_;) {
@@ -74,22 +91,44 @@ class StreamSource final : public wal_detail::ReplaySource {
                 if (std::memcmp(block.data() + offset, kWalFrameMagic, kWalFrameMagicSize) != 0) continue;
                 const auto at = position + offset;
                 if (size_ - at < kWalFrameFixedHeaderSize) continue;
+                charge(kWalFrameFixedHeaderSize);
                 candidate.resize(kWalFrameFixedHeaderSize);
                 ReadAt(at, candidate.data(), candidate.size());
                 const auto header_size = kWalFrameFixedHeaderSize + ReadLe16(candidate, 22U) + kWalFrameHeaderCrcSize;
                 if (header_size > size_ - at) continue;
+                charge(header_size - kWalFrameFixedHeaderSize);
                 candidate.resize(header_size);
                 ReadAt(at + kWalFrameFixedHeaderSize, candidate.data() + kWalFrameFixedHeaderSize,
                     header_size - kWalFrameFixedHeaderSize);
-                if (Crc32(candidate.data() + kWalFrameMagicSize, header_size - kWalFrameMagicSize - kWalFrameHeaderCrcSize) ==
-                    ReadLe32(candidate, header_size - kWalFrameHeaderCrcSize)) return true;
+                if (Crc32(candidate.data() + kWalFrameMagicSize, header_size - kWalFrameMagicSize - kWalFrameHeaderCrcSize) !=
+                    ReadLe32(candidate, header_size - kWalFrameHeaderCrcSize)) continue;
+                if (!require_body) return true;
+                const auto body_size = ReadLe32(candidate, 28U);
+                const auto total = static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
+                if (total > size_ - at || total > kMaxWalFrameBytes) continue;
+                charge(static_cast<std::size_t>(body_size) + kWalFrameTrailerSize);
+                if (HasCheckedBody(at, header_size, body_size)) return true;
             }
             position += step;
         }
         return false;
     }
 
-  private:
+    bool HasCheckedBody(std::size_t at, std::size_t header_size, std::uint32_t body_size) {
+        const auto body_start = at + header_size;
+        std::array<std::uint8_t, kScanBytes> block;
+        std::uint32_t crc = 0U;
+        for (std::size_t used = 0U; used < body_size;) {
+            const auto count = std::min<std::size_t>(block.size(), body_size - used);
+            ReadAt(body_start + used, block.data(), count);
+            crc = Crc32Extend(crc, block.data(), count);
+            used += count;
+        }
+        std::vector<std::uint8_t> trailer(kWalFrameTrailerSize);
+        ReadAt(body_start + body_size, trailer.data(), trailer.size());
+        return crc == ReadLe32(trailer, 0U);
+    }
+
     void ReadAt(std::size_t position, std::uint8_t* output, std::size_t count) {
         if (read_checkpoint_) read_checkpoint_();
         if (input_.bad()) throw std::runtime_error("failed to read WAL stream");
